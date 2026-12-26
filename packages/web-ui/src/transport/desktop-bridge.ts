@@ -530,6 +530,12 @@ export interface RokBotDesktopBridge {
     saveBatch?(req: {
       files: Array<{ defaultName: string; dataBase64: string }>;
     }): Promise<{ dirPath: string; savedPaths: string[]; count: number } | null>;
+    /** Subscribe to native browser/iframe download completion or failure events. */
+    onDownloadEvent?(cb: (event: DesktopDownloadEvent) => void): Unsub;
+    /** Reveal a recently downloaded or saved file in the OS file manager. */
+    showInFolder?(filePath: string): Promise<boolean>;
+    /** Open a recently downloaded or saved file with the OS default application. */
+    openPath?(filePath: string): Promise<boolean>;
     /** Safely resolve local OS path for a dropped File object via Electron webUtils.getPathForFile. */
     getPathForFile?(file: File): string;
   };
@@ -693,6 +699,14 @@ export function getDroppedFilePath(file: File): string {
   }
   const legacy = (file as unknown as { path?: unknown }).path;
   return typeof legacy === 'string' ? legacy : '';
+}
+
+export interface DesktopDownloadEvent {
+  id: string;
+  state: 'completed' | 'interrupted' | 'cancelled';
+  fileName: string;
+  savePath?: string;
+  totalBytes?: number;
 }
 
 /** Open Host Admin via desktop bridge (authenticated ticket) or fallback to web `/admin/`. */

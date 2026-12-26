@@ -1,6 +1,7 @@
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { ToastHost } from '@/components/common/ToastHost';
 import { PluginMarketplacePanel } from '@/components/plugins/PluginMarketplacePanel';
 import {
   clearPluginRuntimeCacheForTesting,
@@ -300,5 +301,140 @@ describe('r76 strict plugin gating, workbench recovery & titlebar clearance', ()
     render(<PluginMarketplacePanel />);
     await waitFor(() => expect(screen.getByText('编码工作台')).toBeInTheDocument());
     expect(screen.queryByTestId('plugin-open-ui-coding-workbench')).toBeNull();
+  });
+
+  it('workbench-external-btn preserves selected machineId and ticket when opening externally', async () => {
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    vi.spyOn(api, 'getPluginRuntime').mockResolvedValue(
+      makeEmptyRuntime({
+        workbenchTabs: [
+          {
+            id: 'agy-remote',
+            pluginId: 'agy-remote',
+            title: { zh: 'Antigravity 远程', en: 'Antigravity Remote' },
+            icon: 'monitor',
+            renderMode: 'iframe',
+            uiPath: '/plugins/agy-remote/',
+          },
+        ],
+      }),
+    );
+    vi.spyOn(api, 'listAgyMachines').mockResolvedValue([
+      { machineId: 'mbp-1', label: 'MBP', platform: 'darwin', hubOnline: true, hubPid: 1, hubPort: 5000, runningCount: 0, tailcatLink: null, lanUrl: null, source: 'tunnel', caffeinate: { enabled: false, pid: null, since: null } },
+    ]);
+    vi.spyOn(api, 'issuePluginUiTicket').mockResolvedValue({
+      ok: true,
+      ticket: 'ext-ticket-1',
+      uiUrl: '/plugins/agy-remote/?ticket=ext-ticket-1',
+    });
+    const origResolve = api.transport.resolvePluginUiUrl;
+    api.transport.resolvePluginUiUrl = vi.fn(async (raw) => `http://127.0.0.1:18996${raw}`);
+
+    try {
+      useUiStore.getState().openWorkbenchTab('agy-remote', { machineId: 'mbp-1' });
+      render(<PluginWorkbenchHub />);
+      await waitFor(() => expect(screen.getByTitle('Antigravity 远程')).toBeInTheDocument());
+      fireEvent.click(screen.getByTestId('workbench-external-btn'));
+      await waitFor(() => expect(openSpy).toHaveBeenCalledTimes(1));
+      const openedUrl = String(openSpy.mock.calls[0]?.[0] ?? '');
+      expect(openedUrl).toContain('http://127.0.0.1:18996/plugins/agy-remote/');
+      expect(openedUrl).toContain('machine=mbp-1');
+      expect(openedUrl).toContain('ticket=ext-ticket-1');
+    } finally {
+      api.transport.resolvePluginUiUrl = origResolve;
+    }
+  });
+
+  it('WorkbenchIframePane does not re-issue tickets when runtime emits a new tab object with identical target', async () => {
+    const ticketSpy = vi.spyOn(api, 'issuePluginUiTicket').mockResolvedValue({
+      ok: true,
+      ticket: 'stable-t1',
+      uiUrl: '/plugins/agy-remote/?ticket=stable-t1',
+    });
+    vi.spyOn(api, 'listAgyMachines').mockResolvedValue([
+      { machineId: 'mbp-1', label: 'MBP', platform: 'darwin', hubOnline: true, hubPid: 1, hubPort: 5000, runningCount: 0, tailcatLink: null, lanUrl: null, source: 'tunnel', caffeinate: { enabled: false, pid: null, since: null } },
+    ]);
+    vi.spyOn(api, 'getPluginRuntime').mockImplementation(async () =>
+      makeEmptyRuntime({
+        workbenchTabs: [
+          {
+            id: 'agy-remote',
+            pluginId: 'agy-remote',
+            title: { zh: 'Antigravity 远程', en: 'Antigravity Remote' },
+            icon: 'monitor',
+            renderMode: 'iframe',
+            uiPath: '/plugins/agy-remote/',
+          },
+        ],
+      }),
+    );
+
+    useUiStore.getState().openWorkbenchTab('agy-remote', { machineId: 'mbp-1' });
+    render(<PluginWorkbenchHub />);
+    await waitFor(() => expect(ticketSpy).toHaveBeenCalledTimes(1));
+    const iframe = screen.getByTitle('Antigravity 远程') as HTMLIFrameElement;
+    expect(iframe.getAttribute('sandbox')).toContain('allow-storage-access-by-user-activation');
+    expect(iframe.getAttribute('sandbox')).toContain('allow-popups-to-escape-sandbox');
+    expect(iframe.getAttribute('allow')).toContain('clipboard-write');
+
+    // Trigger plugin runtime reload returning a brand-new tab object with identical fields
+    useUiStore.setState((s) => ({ pluginRuntimeRevision: s.pluginRuntimeRevision + 1 }));
+    await waitFor(() => expect(api.getPluginRuntime).toHaveBeenCalledTimes(2));
+    expect(ticketSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('WorkbenchPortsGridPane onOpenPort builds /plugins/agy-remote/__lan/127.0.0.1:<port>/ with machine and ticket', async () => {
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    vi.spyOn(api, 'getPluginRuntime').mockResolvedValue(
+      makeEmptyRuntime({
+        workbenchTabs: [
+          {
+            id: 'agy-lan-ports',
+            pluginId: 'agy-remote',
+            title: { zh: '本地端口预览', en: 'Local Port Preview' },
+            icon: 'globe',
+            renderMode: 'ports-grid',
+          },
+        ],
+      }),
+    );
+    vi.spyOn(api, 'listAgyMachines').mockResolvedValue([
+      { machineId: 'mbp-p', label: 'MBP', platform: 'darwin', hubOnline: true, hubPid: 1, hubPort: 5000, runningCount: 0, tailcatLink: null, lanUrl: null, source: 'tunnel', caffeinate: { enabled: false, pid: null, since: null } },
+    ]);
+    vi.spyOn(api, 'getAgyLanPorts').mockResolvedValue([{ port: 3000, title: 'Vite' }]);
+    vi.spyOn(api, 'issuePluginUiTicket').mockResolvedValue({
+      ok: true,
+      ticket: 'port-t1',
+      uiUrl: '/plugins/agy-remote/?ticket=port-t1',
+    });
+    const origResolve = api.transport.resolvePluginUiUrl;
+    api.transport.resolvePluginUiUrl = vi.fn(async (raw) => `http://127.0.0.1:18996${raw}`);
+
+    try {
+      useUiStore.getState().openWorkbenchTab('agy-lan-ports', { machineId: 'mbp-p' });
+      render(<PluginWorkbenchHub />);
+      await waitFor(() => expect(screen.getByText(':3000')).toBeInTheDocument());
+      fireEvent.click(screen.getByText(':3000'));
+      await waitFor(() => expect(openSpy).toHaveBeenCalledTimes(1));
+      const openedUrl = String(openSpy.mock.calls[0]?.[0] ?? '');
+      expect(openedUrl).toBe('http://127.0.0.1:18996/plugins/agy-remote/__lan/127.0.0.1:3000/?machine=mbp-p&ticket=port-t1');
+    } finally {
+      api.transport.resolvePluginUiUrl = origResolve;
+    }
+  });
+
+  it('ToastHost renders an interactive action button when pushToast provides action', () => {
+    const onAction = vi.fn();
+    render(<ToastHost />);
+    useUiStore.getState().pushToast('已下载：report.pdf', 'success', {
+      durationMs: 6500,
+      action: { label: '打开文件夹', onClick: onAction },
+    });
+    return waitFor(() => {
+      const btn = screen.getByText('打开文件夹');
+      expect(btn).toBeInTheDocument();
+      fireEvent.click(btn);
+      expect(onAction).toHaveBeenCalledTimes(1);
+    });
   });
 });

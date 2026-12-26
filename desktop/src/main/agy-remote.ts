@@ -68,6 +68,34 @@ function buildLocalThemeShimScript(): string {
   if (window.__rokbotAgyLocalThemeShim) return;
   window.__rokbotAgyLocalThemeShim = true;
   try {
+    var inIframe = false;
+    try { inIframe = window.self !== window.top; } catch (e) { inIframe = true; }
+    var isSecureOrLoopback =
+      location.protocol === 'https:' ||
+      location.hostname === '127.0.0.1' ||
+      location.hostname === 'localhost' ||
+      location.hostname === '[::1]';
+    var upgradeIframeCookie = function (raw) {
+      if (!inIframe || !isSecureOrLoopback || typeof raw !== 'string') return raw;
+      var s = raw.replace(/;\\s*SameSite=[^;]*/gi, '');
+      s += '; SameSite=None';
+      if (!/;\\s*Secure\\b/i.test(s)) s += '; Secure';
+      return s;
+    };
+    var cookieSameSite = (inIframe && isSecureOrLoopback) ? '; SameSite=None; Secure' : '; SameSite=Lax';
+    if (inIframe && isSecureOrLoopback) {
+      try {
+        var cookieDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie');
+        if (cookieDesc && cookieDesc.get && cookieDesc.set && cookieDesc.configurable) {
+          Object.defineProperty(document, 'cookie', {
+            configurable: true,
+            enumerable: true,
+            get: function () { return cookieDesc.get.call(this); },
+            set: function (val) { return cookieDesc.set.call(this, upgradeIframeCookie(String(val))); }
+          });
+        }
+      } catch (e) {}
+    }
     var initParams = new URL(location.href).searchParams;
     var initTheme = initParams.get('theme') || initParams.get('hostTheme');
     if (initTheme === 'dark' || initTheme === 'light') {
@@ -76,7 +104,7 @@ function buildLocalThemeShimScript(): string {
     }
     var initLang = initParams.get('lang');
     if (initLang === 'en' || initLang === 'zh') {
-      document.cookie = 'agy_lang=' + initLang + '; Path=/; SameSite=Lax; Max-Age=31536000';
+      document.cookie = 'agy_lang=' + initLang + '; Path=/' + cookieSameSite + '; Max-Age=31536000';
     }
     window.addEventListener('message', function (ev) {
       var d = ev && ev.data;
@@ -86,7 +114,7 @@ function buildLocalThemeShimScript(): string {
         document.documentElement.classList.toggle('dark', d.theme === 'dark');
       }
       if (d.lang === 'en' || d.lang === 'zh') {
-        document.cookie = 'agy_lang=' + d.lang + '; Path=/; SameSite=Lax; Max-Age=31536000';
+        document.cookie = 'agy_lang=' + d.lang + '; Path=/' + cookieSameSite + '; Max-Age=31536000';
       }
     });
   } catch (e) {}
@@ -303,6 +331,7 @@ export class DesktopAgyEmbeddedProxy {
   private readonly daemonDir?: string;
   private readonly brainDir: string;
   private readonly verifyDesktopProcess?: boolean;
+  private readonly fallbackEphemeral: boolean;
   private server: http.Server | null = null;
   private actualPort = 0;
   private hubCache: { ts: number; hub: DiscoveredAgyHub | null } = { ts: 0, hub: null };
@@ -369,12 +398,14 @@ export class DesktopAgyEmbeddedProxy {
     daemonDir?: string;
     brainDir?: string;
     verifyDesktopProcess?: boolean;
+    fallbackEphemeral?: boolean;
   } = {}) {
     this.host = opts.host ?? '127.0.0.1';
     this.requestedPort = opts.port ?? 0;
     this.daemonDir = opts.daemonDir;
     this.brainDir = opts.brainDir ?? getBrainDir();
     this.verifyDesktopProcess = opts.verifyDesktopProcess;
+    this.fallbackEphemeral = opts.fallbackEphemeral ?? false;
   }
 
   get port(): number {
@@ -488,21 +519,46 @@ export class DesktopAgyEmbeddedProxy {
 
   async start(): Promise<string> {
     if (this.url) return this.url;
-    return new Promise<string>((resolve, reject) => {
-      const server = http.createServer((req, res) => {
-        void this.handleHttp(req, res);
+    const listenOnce = (server: http.Server, port: number) =>
+      new Promise<number>((resolve, reject) => {
+        const onErr = (err: NodeJS.ErrnoException) => {
+          server.off('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          server.off('error', onErr);
+          const addr = server.address();
+          resolve(typeof addr === 'object' && addr ? addr.port : port);
+        };
+        server.once('error', onErr);
+        server.once('listening', onListening);
+        server.listen(port, this.host);
       });
-      server.on('upgrade', (req, socket, head) => {
-        this.handleUpgrade(req, socket, head);
-      });
-      server.once('error', reject);
-      server.listen(this.requestedPort, this.host, () => {
-        this.server = server;
-        const addr = server.address();
-        this.actualPort = typeof addr === 'object' && addr ? addr.port : this.requestedPort;
-        resolve(this.url!);
-      });
+
+    const server = http.createServer((req, res) => {
+      void this.handleHttp(req, res);
     });
+    server.requestTimeout = 0;
+    server.on('upgrade', (req, socket, head) => {
+      this.handleUpgrade(req, socket, head);
+    });
+    let boundPort: number;
+    try {
+      boundPort = await listenOnce(server, this.requestedPort);
+    } catch (err) {
+      if (
+        this.requestedPort > 0 &&
+        this.fallbackEphemeral &&
+        (err as NodeJS.ErrnoException)?.code === 'EADDRINUSE'
+      ) {
+        boundPort = await listenOnce(server, 0);
+      } else {
+        throw err;
+      }
+    }
+    this.server = server;
+    this.actualPort = boundPort;
+    return this.url!;
   }
 
   async stop(): Promise<void> {
@@ -627,7 +683,38 @@ export class DesktopAgyEmbeddedProxy {
         return;
       }
       const st = fsSync.statSync(file);
-      res.writeHead(200, { 'content-length': String(st.size), 'cache-control': 'public, max-age=60' });
+      const ext = path.extname(file).toLowerCase();
+      const brainMime: Record<string, string> = {
+        '.png': 'image/png',
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.gif': 'image/gif',
+        '.webp': 'image/webp',
+        '.svg': 'image/svg+xml',
+        '.pdf': 'application/pdf',
+        '.txt': 'text/plain; charset=utf-8',
+        '.md': 'text/markdown; charset=utf-8',
+        '.json': 'application/json; charset=utf-8',
+        '.csv': 'text/csv; charset=utf-8',
+        '.html': 'text/html; charset=utf-8',
+        '.mp4': 'video/mp4',
+        '.webm': 'video/webm',
+        '.mp3': 'audio/mpeg',
+        '.ogg': 'audio/ogg',
+        '.wav': 'audio/wav',
+        '.zip': 'application/zip',
+      };
+      const brainHeaders: http.OutgoingHttpHeaders = {
+        'content-type': brainMime[ext] || 'application/octet-stream',
+        'content-length': String(st.size),
+        'cache-control': 'public, max-age=60',
+      };
+      const parsedReqUrl = new URL(rawUrl, 'http://127.0.0.1');
+      if (parsedReqUrl.searchParams.get('download') === '1' || parsedReqUrl.searchParams.has('download')) {
+        const baseName = path.basename(file).replace(/["\r\n]/g, '_');
+        brainHeaders['content-disposition'] = `attachment; filename="${baseName}"; filename*=UTF-8''${encodeURIComponent(baseName)}`;
+      }
+      res.writeHead(200, brainHeaders);
       fsSync.createReadStream(file).pipe(res);
       return;
     }
@@ -672,6 +759,7 @@ export class DesktopAgyEmbeddedProxy {
               body = shim + body;
             }
             const buf = Buffer.from(body, 'utf8');
+            outHeaders['cache-control'] = 'no-store';
             outHeaders['content-length'] = String(buf.length);
             delete outHeaders['transfer-encoding'];
             delete outHeaders['content-encoding'];
@@ -718,10 +806,27 @@ export class DesktopAgyEmbeddedProxy {
           });
           return;
         }
-        res.writeHead(pRes.statusCode ?? 200, outHeaders as http.OutgoingHttpHeaders);
+        const isStream =
+          ct.includes('text/event-stream') ||
+          ct.includes('application/connect+') ||
+          ct.includes('application/grpc') ||
+          ct.includes('application/x-ndjson');
+        if (isStream) {
+          outHeaders['cache-control'] = 'no-cache, no-transform';
+          outHeaders['x-accel-buffering'] = 'no';
+          delete outHeaders['content-length'];
+          res.setTimeout?.(0);
+          res.writeHead(pRes.statusCode ?? 200, outHeaders as http.OutgoingHttpHeaders);
+          res.flushHeaders?.();
+        } else {
+          res.writeHead(pRes.statusCode ?? 200, outHeaders as http.OutgoingHttpHeaders);
+        }
         pRes.pipe(res);
       },
     );
+    res.on('close', () => {
+      if (!res.writableEnded) pReq.destroy();
+    });
     pReq.on('error', (err) => {
       if ((err as NodeJS.ErrnoException)?.code === 'ECONNREFUSED') {
         this.markPortUnreachable(hub.httpPort);
@@ -1240,6 +1345,7 @@ export interface DesktopAgyRemoteOptions {
   brainDir?: string;
   verifyDesktopProcess?: boolean;
   tailcatBinaryPath?: string;
+  preferredProxyPort?: number;
   getAccount: () => Promise<{ gatewayUrl: string; token: string; id?: string } | null>;
   getTailcatBaseUrl?: () => string | null;
 }
@@ -1265,7 +1371,8 @@ export class DesktopAgyRemoteService {
     this.opts = opts;
     this.proxy = new DesktopAgyEmbeddedProxy({
       host: '127.0.0.1',
-      port: 0,
+      port: opts.preferredProxyPort ?? 0,
+      fallbackEphemeral: Boolean(opts.preferredProxyPort),
       daemonDir: opts.daemonDir,
       brainDir: opts.brainDir,
       verifyDesktopProcess: opts.verifyDesktopProcess,
@@ -1489,19 +1596,52 @@ export class DesktopAgyRemoteService {
       const reqId = String(msg.reqId ?? '');
       const method = String(msg.method ?? 'GET');
       const reqPath = String(msg.path ?? '/');
-      const headers = (msg.headers && typeof msg.headers === 'object' ? msg.headers : {}) as Record<string, string | string[]>;
+      const rawHeaders = (msg.headers && typeof msg.headers === 'object' ? msg.headers : {}) as Record<string, string | string[]>;
+      const fwdHeaders: Record<string, string | string[]> = {};
+      for (const [k, v] of Object.entries(rawHeaders)) {
+        const lower = k.toLowerCase();
+        if (
+          lower === 'host' ||
+          lower === 'connection' ||
+          lower === 'keep-alive' ||
+          lower === 'transfer-encoding' ||
+          lower === 'upgrade' ||
+          lower === 'proxy-connection' ||
+          lower === 'content-length'
+        ) {
+          continue;
+        }
+        fwdHeaders[k] = v;
+      }
+      fwdHeaders.host = `127.0.0.1:${this.proxy.port}`;
       const bodyBuf = typeof msg.body === 'string' ? Buffer.from(msg.body, 'base64') : undefined;
+      if (bodyBuf && bodyBuf.length > 0) {
+        fwdHeaders['content-length'] = String(bodyBuf.length);
+      }
       if (!this.proxy.port) {
         this.sendFrame({ type: 'http_res_error', reqId, error: 'Embedded AGY proxy not started' });
         return;
       }
+      let finished = false;
+      const finishEnd = () => {
+        if (finished) return;
+        finished = true;
+        this.activeHttpReqs.delete(reqId);
+        this.sendFrame({ type: 'http_res_end', reqId });
+      };
+      const finishError = (errMsg: string) => {
+        if (finished) return;
+        finished = true;
+        this.activeHttpReqs.delete(reqId);
+        this.sendFrame({ type: 'http_res_error', reqId, error: errMsg });
+      };
       const pReq = http.request(
         {
           host: '127.0.0.1',
           port: this.proxy.port,
           method,
           path: reqPath,
-          headers: { ...headers, host: `127.0.0.1:${this.proxy.port}` },
+          headers: fwdHeaders,
         },
         (pRes) => {
           const outHeaders: Record<string, string | string[]> = {};
@@ -1515,23 +1655,19 @@ export class DesktopAgyRemoteService {
             headers: outHeaders,
           });
           pRes.on('data', (chunk: Buffer) => {
-            this.sendFrame({ type: 'http_res_chunk', reqId, data: chunk.toString('base64') });
+            if (!finished) {
+              this.sendFrame({ type: 'http_res_chunk', reqId, data: chunk.toString('base64') });
+            }
           });
-          pRes.on('end', () => {
-            this.activeHttpReqs.delete(reqId);
-            this.sendFrame({ type: 'http_res_end', reqId });
+          pRes.on('end', finishEnd);
+          pRes.on('close', () => {
+            if (!finished) finishEnd();
           });
-          pRes.on('error', (err) => {
-            this.activeHttpReqs.delete(reqId);
-            this.sendFrame({ type: 'http_res_error', reqId, error: err.message });
-          });
+          pRes.on('error', (err) => finishError(err.message));
         },
       );
       this.activeHttpReqs.set(reqId, pReq);
-      pReq.on('error', (err) => {
-        this.activeHttpReqs.delete(reqId);
-        this.sendFrame({ type: 'http_res_error', reqId, error: err.message });
-      });
+      pReq.on('error', (err) => finishError(err.message));
       if (bodyBuf && bodyBuf.length > 0) pReq.write(bodyBuf);
       pReq.end();
       return;

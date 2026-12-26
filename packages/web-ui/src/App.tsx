@@ -281,10 +281,37 @@ export const App: React.FC = () => {
       }).catch(() => undefined);
     });
 
+    const unsubDownload = bridge.files?.onDownloadEvent?.((ev) => {
+      const curLang = useSessionStore.getState().lang;
+      const toast = useUiStore.getState().pushToast;
+      if (ev.state === 'completed') {
+        toast(
+          bi(`已下载：${ev.fileName}`, `Downloaded: ${ev.fileName}`, curLang),
+          'success',
+          {
+            durationMs: 6500,
+            ...(ev.savePath && bridge.files.showInFolder
+              ? {
+                  action: {
+                    label: bi('打开文件夹', 'Show in Folder', curLang),
+                    onClick: () => {
+                      void bridge.files.showInFolder?.(ev.savePath!);
+                    },
+                  },
+                }
+              : {}),
+          },
+        );
+      } else if (ev.state === 'interrupted') {
+        toast(bi(`下载失败：${ev.fileName}`, `Download failed: ${ev.fileName}`, curLang), 'danger');
+      }
+    });
+
     return () => {
       unsubDeep();
       unsubCua?.();
       unsubAccounts?.();
+      unsubDownload?.();
     };
   }, [openConnectors, openSettings, setAppearance, setCuaStatus, setPendingConnectLink, setRoute]);
 

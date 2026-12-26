@@ -29,6 +29,21 @@ export const ToastHost: React.FC = () => {
             className={`pointer-events-auto flex items-center gap-2 px-4 py-2.5 rounded-full shadow-lg text-sm font-medium ${bg}`}
           >
             <span>{t.message}</span>
+            {t.action && (
+              <button
+                type="button"
+                onClick={() => {
+                  try {
+                    t.action!.onClick();
+                  } finally {
+                    dismiss(t.id);
+                  }
+                }}
+                className="px-2 py-0.5 rounded-full bg-white/20 hover:bg-white/30 text-xs font-semibold cursor-pointer transition whitespace-nowrap"
+              >
+                {t.action.label}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => dismiss(t.id)}

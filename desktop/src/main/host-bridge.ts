@@ -52,6 +52,8 @@ export interface HostBridgeOptions {
   startTailcatForward?: (link: string) => Promise<string | null>;
   /** Returns local Desktop embedded AGY proxy status for loopback fast-path routing. */
   getLocalAgyProxy?: () => { proxyUrl: string | null; machineId: string; hubOnline: boolean } | null;
+  /** Returns stable localhost proxy URL fronting Tailcat/Host plugin UI routes across reconnects. */
+  getStablePluginUiBaseUrl?: () => string | null;
 }
 
 function isLoopbackOrigin(rawUrl: string): boolean {
@@ -491,6 +493,7 @@ export class HostBridge {
   private readonly getTailcatStatus?: () => { enabled: boolean; state: string; localUrl?: string | null; path?: string | null };
   private readonly startTailcatForward?: (link: string) => Promise<string | null>;
   private readonly getLocalAgyProxy?: () => { proxyUrl: string | null; machineId: string; hubOnline: boolean } | null;
+  private readonly getStablePluginUiBaseUrl?: () => string | null;
   private readonly streams = new Map<'events' | 'notifications', ManagedSseStream>();
   private readonly streamStates = new Map<'events' | 'notifications', HostConnectionState>();
   private readonly inflightRequests = new Map<string, AbortController>();
@@ -518,6 +521,7 @@ export class HostBridge {
     this.getTailcatStatus = options.getTailcatStatus;
     this.startTailcatForward = options.startTailcatForward;
     this.getLocalAgyProxy = options.getLocalAgyProxy;
+    this.getStablePluginUiBaseUrl = options.getStablePluginUiBaseUrl;
   }
 
   private async confirmAuthInvalid(accountId: string, baseUrl: string, token: string): Promise<void> {
@@ -1583,6 +1587,14 @@ export class HostBridge {
           // ignore
         }
       }
+      const stableBase = this.getStablePluginUiBaseUrl?.();
+      if (stableBase) {
+        try {
+          allowedOrigins.add(new URL(stableBase).origin);
+        } catch {
+          // ignore
+        }
+      }
       if (!allowedOrigins.has(absOrigin)) {
         throw buildRpcError(400, { error: 'Invalid plugin UI path' }, 'Invalid plugin UI path');
       }
@@ -1626,8 +1638,9 @@ export class HostBridge {
     }
 
     const effective = this.resolveEffectiveBaseUrl(creds.account);
+    const stableBase = this.getStablePluginUiBaseUrl?.()?.replace(/\/+$/, '');
     const finalUrl = effective.viaTailcat
-      ? new URL(`${effective.url}${resolved.pathname}${resolved.search}`)
+      ? new URL(`${stableBase || effective.url}${resolved.pathname}${resolved.search}`)
       : resolved;
 
     return finalUrl.toString();
@@ -1669,6 +1682,14 @@ export class HostBridge {
     if (tcBase) {
       try {
         allowedOrigins.add(new URL(tcBase).origin);
+      } catch {
+        // ignore
+      }
+    }
+    const stableBase = this.getStablePluginUiBaseUrl?.();
+    if (stableBase) {
+      try {
+        allowedOrigins.add(new URL(stableBase).origin);
       } catch {
         // ignore
       }

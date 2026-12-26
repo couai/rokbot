@@ -76,9 +76,16 @@ import {
   renderWindowsBadgeOverlayPng,
   type NotificationDecision,
 } from './notifications.js';
+import {
+  normalizeCookieOrigin,
+  PluginSessionCookieJar,
+  rewritePluginSetCookieHeader,
+  sanitizeDownloadFilename,
+} from './plugin-session.js';
 import { PluginHost } from './plugin-sdk.js';
 import { CUSTOM_SOUND_EXTENSIONS, readAudioFileAsDataUrl, readSoundBase64 } from './sound-assets.js';
 import { detectSetupWizardMode, runDesktopSetupWizard } from './setup-wizard.js';
+import { StableLoopbackProxy } from './stable-loopback-proxy.js';
 import { buildTrayStateSignature, StreamEventCoalescer } from './stream-coalescer.js';
 import { getTailcatBinaryName, TailcatManager } from './tailcat.js';
 import { ToastWindowManager } from './toast-window.js';
@@ -736,6 +743,72 @@ async function main(): Promise<void> {
 
   let hostSettingsPermSyncSeq = 0;
 
+  const pluginCookieJar = new PluginSessionCookieJar({
+    filePath: path.join(userDataDir, 'plugin-session-cookies.json'),
+  });
+  pluginCookieJar.loadSync();
+
+  const recentDownloadedPaths = new Set<string>();
+  const recordDownloadedPath = (rawPath: string) => {
+    const abs = path.resolve(rawPath);
+    if (recentDownloadedPaths.has(abs)) recentDownloadedPaths.delete(abs);
+    recentDownloadedPaths.add(abs);
+    while (recentDownloadedPaths.size > 200) {
+      const oldest = recentDownloadedPaths.values().next().value;
+      if (oldest === undefined) break;
+      recentDownloadedPaths.delete(oldest);
+    }
+  };
+
+  const isLocalAgyUrl = (rawUrl: string): boolean => {
+    const proxyUrl = agyRemoteServiceRef?.getStatus().proxyUrl;
+    if (!proxyUrl) return false;
+    const reqOrigin = normalizeCookieOrigin(rawUrl);
+    const proxyOrigin = normalizeCookieOrigin(proxyUrl);
+    return Boolean(reqOrigin && proxyOrigin && reqOrigin === proxyOrigin);
+  };
+
+  const stablePluginProxy = new StableLoopbackProxy({
+    preferredPort: 18996,
+    resolveUpstream: async () => {
+      const directTailcat = tailcat.getLocalBaseUrl();
+      if (directTailcat) return directTailcat;
+      if (tailcat.getStatus().state === 'starting') {
+        const deadline = Date.now() + 3_000;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 100));
+          const ready = tailcat.getLocalBaseUrl();
+          if (ready) return ready;
+          if (tailcat.getStatus().state !== 'starting') break;
+        }
+      }
+      const acc = await credentialStore.getActiveAccount().catch(() => null);
+      if (!acc) return null;
+      const candidates = [acc.publicServer, acc.gatewayUrl].filter((v): v is string => Boolean(v));
+      for (const raw of candidates) {
+        try {
+          const u = new URL(raw);
+          const h = u.hostname.toLowerCase();
+          if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') {
+            return raw.replace(/\/+$/, '');
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return acc.gatewayUrl ? acc.gatewayUrl.replace(/\/+$/, '') : null;
+    },
+  });
+
+  const clearStableProxyCookies = async () => {
+    const stableUrl = stablePluginProxy.url;
+    if (!stableUrl) return;
+    pluginCookieJar.clearOrigin(stableUrl);
+    await session.defaultSession
+      .clearStorageData({ origin: stableUrl, storages: ['cookies'] })
+      .catch(() => undefined);
+  };
+
   const hostBridge = new HostBridge({
     store: credentialStore,
     platform: desktopPlatform(),
@@ -747,6 +820,7 @@ async function main(): Promise<void> {
       const st = agyRemoteServiceRef?.getStatus();
       return st ? { proxyUrl: st.proxyUrl, machineId: clientDeviceId, hubOnline: st.hubOnline } : null;
     },
+    getStablePluginUiBaseUrl: () => stablePluginProxy.url,
     requiredEventChannels: [
       'agents',
       'agent-upserted',
@@ -927,6 +1001,7 @@ async function main(): Promise<void> {
         updater.stopPeriodicChecks();
         cuaRelay.stop();
         void agyRemoteServiceRef?.stop();
+        void stablePluginProxy.stop();
         hostBridge.stopAllStreams();
         void pluginHost.closeAll();
         toastManager.destroy();
@@ -1203,6 +1278,7 @@ async function main(): Promise<void> {
   const agyRemoteService = new DesktopAgyRemoteService({
     stateDir: path.join(userDataDir, 'agy-remote'),
     machineId: clientDeviceId,
+    preferredProxyPort: 18997,
     getAccount: async () => {
       const creds = await credentialStore.getCredentials();
       if (!creds) return null;
@@ -1562,9 +1638,10 @@ async function main(): Promise<void> {
       }
     });
 
-    win.webContents.setWindowOpenHandler(({ url, frameName }) => {
+    win.webContents.setWindowOpenHandler(({ url, frameName, disposition }) => {
+      let parsed: URL | null = null;
       try {
-        const parsed = new URL(url);
+        parsed = new URL(url);
         const canvasMatch = /^\/canvas\/app\/([^/?#]+)/i.exec(parsed.pathname);
         if (canvasMatch?.[1]) {
           const canvasWin = new BrowserWindow({
@@ -1589,6 +1666,23 @@ async function main(): Promise<void> {
         // ignore URL parse errors and fall through
       }
       if (url.startsWith('rokbot-host://')) {
+        win.webContents.downloadURL(url);
+        return { action: 'deny' };
+      }
+      if (url.startsWith('blob:') && isAllowedSubframeNavigation(url)) {
+        win.webContents.downloadURL(url);
+        return { action: 'deny' };
+      }
+      if ((disposition as string) === 'save-to-disk' && isAllowedExternalUrl(url)) {
+        win.webContents.downloadURL(url);
+        return { action: 'deny' };
+      }
+      if (
+        parsed &&
+        isAllowedExternalUrl(url) &&
+        (hostBridge.getPluginUiRequestAuthHeaders(url) || isLocalAgyUrl(url)) &&
+        (parsed.pathname.includes('/__agy_brain/') || parsed.searchParams.has('download'))
+      ) {
         win.webContents.downloadURL(url);
         return { action: 'deny' };
       }
@@ -1954,6 +2048,7 @@ async function main(): Promise<void> {
     IPC_ARG_SCHEMAS[IPC.ACCOUNTS_SWITCH],
     async (_event, id) => {
       const account = await credentialStore.switchActive(id);
+      await clearStableProxyCookies();
       await tailcat.syncAccount(account).catch(() => undefined);
       currentAccountIsAdmin = account?.user?.role?.toLowerCase() === 'admin';
       resetAccountTrayState();
@@ -1983,7 +2078,21 @@ async function main(): Promise<void> {
     IPC.ACCOUNTS_REMOVE,
     IPC_ARG_SCHEMAS[IPC.ACCOUNTS_REMOVE],
     async (_event, id) => {
+      const removedAcc = (await credentialStore.listAccounts()).find((a) => a.id === id);
       const nextActive = await credentialStore.removeAccount(id);
+      await clearStableProxyCookies();
+      if (!nextActive) {
+        pluginCookieJar.clearAll();
+      } else if (removedAcc) {
+        for (const raw of [removedAcc.gatewayUrl, removedAcc.publicServer]) {
+          if (!raw) continue;
+          try {
+            pluginCookieJar.clearOrigin(new URL(raw).origin);
+          } catch {
+            // ignore
+          }
+        }
+      }
       await session.defaultSession.clearCache().catch(() => undefined);
       await tailcat.syncAccount(nextActive).catch(() => undefined);
       currentAccountIsAdmin = nextActive?.user?.role?.toLowerCase() === 'admin';
@@ -2356,6 +2465,7 @@ async function main(): Promise<void> {
     });
     if (result.canceled || !result.filePath) return null;
     await fs.writeFile(result.filePath, Buffer.from(req.dataBase64, 'base64'));
+    recordDownloadedPath(result.filePath);
     return result.filePath;
   });
 
@@ -2375,10 +2485,33 @@ async function main(): Promise<void> {
       const safeName = sanitizeBatchFileName(item.defaultName, usedNames, i);
       const outPath = await pickAvailableBatchPath(chosenDir, safeName);
       await fs.writeFile(outPath, Buffer.from(item.dataBase64, 'base64'));
+      recordDownloadedPath(outPath);
       savedPaths.push(outPath);
     }
     return { dirPath: chosenDir, savedPaths, count: savedPaths.length };
   });
+
+  secureIpc.handleValidated(
+    IPC.FILES_SHOW_IN_FOLDER,
+    IPC_ARG_SCHEMAS[IPC.FILES_SHOW_IN_FOLDER],
+    (_event, filePath) => {
+      const abs = path.resolve(filePath);
+      if (!recentDownloadedPaths.has(abs)) return false;
+      shell.showItemInFolder(abs);
+      return true;
+    },
+  );
+
+  secureIpc.handleValidated(
+    IPC.FILES_OPEN_PATH,
+    IPC_ARG_SCHEMAS[IPC.FILES_OPEN_PATH],
+    async (_event, filePath) => {
+      const abs = path.resolve(filePath);
+      if (!recentDownloadedPaths.has(abs)) return false;
+      const err = await shell.openPath(abs);
+      return !err;
+    },
+  );
 
   secureIpc.handleValidated(IPC.EXEC_RUN, IPC_ARG_SCHEMAS[IPC.EXEC_RUN], (_event, req) =>
     executeLocalCommand(req, { userDataDir, permissionStore: localPermissions }),
@@ -2593,9 +2726,9 @@ async function main(): Promise<void> {
 
   mainWindow.webContents.session.setSpellCheckerEnabled(runtimeSettingsStore.get().spellCheckEnabled);
 
-  // Strip X-Frame-Options / CSP frame-ancestors and relax SameSite for active Host / Tailcat /vnc/*
-  // and plugin UI (/plugins/agy-remote/*, /plugin-ui/*, /local/plugins/*/ui) responses so cookies &
-  // sub-resources (CSS/JS/SVG/WS) load cleanly inside Electron iframes.
+  // Strip X-Frame-Options / CSP frame-ancestors and relax SameSite for active Host / Tailcat /vnc/*,
+  // plugin UI (/plugins/agy-remote/*, /plugin-ui/*, /local/plugins/*/ui), and local AGY embedded proxy responses
+  // so cookies & sub-resources (CSS/JS/SVG/WS) persist cleanly inside Electron cross-site iframes.
   mainWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
     const responseHeaders = details.responseHeaders;
     const isVnc = details.url.includes('/vnc/');
@@ -2603,20 +2736,17 @@ async function main(): Promise<void> {
       details.url.includes('/plugins/') ||
       details.url.includes('/plugin-ui/') ||
       details.url.includes('/local/plugins/');
-    if (!responseHeaders || (!isVnc && !isPluginUi)) {
+    const isLocalAgy = isLocalAgyUrl(details.url);
+    if (!responseHeaders || (!isVnc && !isPluginUi && !isLocalAgy)) {
       callback({ responseHeaders });
       return;
     }
     const vncAuth = isVnc ? hostBridge.getVncRequestAuthHeaders(details.url) : null;
     const pluginAuth = !vncAuth && isPluginUi ? hostBridge.getPluginUiRequestAuthHeaders(details.url) : null;
-    if (!vncAuth && !pluginAuth) {
+    if (!vncAuth && !pluginAuth && !isLocalAgy) {
       callback({ responseHeaders });
       return;
     }
-    const isHttps = details.url.startsWith('https://');
-    const cookiePattern = vncAuth
-      ? /rokbot_vnc_/i
-      : /rokbot_agy_session|rokbot_agy_machine|rokbot_plugin_ui|agy_lang/i;
     const filtered: Record<string, string[]> = {};
     for (const [k, v] of Object.entries(responseHeaders)) {
       const lower = k.toLowerCase();
@@ -2634,15 +2764,21 @@ async function main(): Promise<void> {
         continue;
       }
       if (lower === 'set-cookie' && Array.isArray(v)) {
-        filtered[k] = v.map((cookie) => {
-          if (!cookiePattern.test(cookie)) return cookie;
-          const stripped = cookie.replace(/;\s*SameSite=[^;]*/gi, '');
-          if (isHttps) {
-            const withSameSite = `${stripped}; SameSite=None`;
-            return /;\s*Secure\b/i.test(withSameSite) ? withSameSite : `${withSameSite}; Secure`;
-          }
-          return stripped.replace(/;\s*Secure\b/gi, '');
-        });
+        if (vncAuth) {
+          const isHttps = details.url.startsWith('https://');
+          filtered[k] = v.map((cookie) => {
+            if (!/rokbot_vnc_/i.test(cookie)) return cookie;
+            const stripped = cookie.replace(/;\s*SameSite=[^;]*/gi, '');
+            if (isHttps) {
+              const withSameSite = `${stripped}; SameSite=None`;
+              return /;\s*Secure\b/i.test(withSameSite) ? withSameSite : `${withSameSite}; Secure`;
+            }
+            return stripped.replace(/;\s*Secure\b/gi, '');
+          });
+        } else {
+          pluginCookieJar.captureSetCookieHeaders(details.url, v);
+          filtered[k] = v.map((cookie) => rewritePluginSetCookieHeader(cookie, details.url));
+        }
         continue;
       }
       filtered[k] = v;
@@ -2651,7 +2787,7 @@ async function main(): Promise<void> {
   });
 
   // Rewrite Origin header for /local/voice/ WebSockets so Legacy Host accepts Electron desktop connections,
-  // and handle /vnc/* and plugin UI auth & Origin so Host accepts both HTTP assets and WebSocket upgrades.
+  // and handle /vnc/*, plugin UI, and local AGY auth, cookies & Origin so HTTP assets and WebSockets persist cleanly.
   mainWindow.webContents.session.webRequest.onBeforeSendHeaders(
     { urls: ['ws://*/*', 'wss://*/*', 'http://*/*', 'https://*/*'] },
     (details, callback) => {
@@ -2661,7 +2797,8 @@ async function main(): Promise<void> {
         details.url.includes('/plugins/') ||
         details.url.includes('/plugin-ui/') ||
         details.url.includes('/local/plugins/');
-      if (!maybeVoice && !maybeVnc && !maybePluginUi) {
+      const isLocalAgy = isLocalAgyUrl(details.url);
+      if (!maybeVoice && !maybeVnc && !maybePluginUi && !isLocalAgy) {
         callback({ requestHeaders: details.requestHeaders });
         return;
       }
@@ -2723,10 +2860,39 @@ async function main(): Promise<void> {
             return;
           }
         }
+        if (isLocalAgy) {
+          const requestHeaders = { ...details.requestHeaders };
+          const cookieKey = Object.keys(requestHeaders).find((k) => k.toLowerCase() === 'cookie');
+          const mergedCookie = pluginCookieJar.buildMergedCookieHeader(
+            details.url,
+            cookieKey ? requestHeaders[cookieKey] : undefined,
+          );
+          if (mergedCookie) {
+            requestHeaders[cookieKey ?? 'Cookie'] = mergedCookie;
+          }
+          const isWs = parsed.protocol === 'ws:' || parsed.protocol === 'wss:';
+          if (isWs) {
+            for (const key of Object.keys(requestHeaders)) {
+              if (key.toLowerCase() === 'origin') {
+                delete requestHeaders[key];
+              }
+            }
+          }
+          callback({ requestHeaders });
+          return;
+        }
         if (maybePluginUi) {
           const pluginAuth = hostBridge.getPluginUiRequestAuthHeaders(details.url);
           if (pluginAuth) {
             const requestHeaders = { ...details.requestHeaders };
+            const cookieKey = Object.keys(requestHeaders).find((k) => k.toLowerCase() === 'cookie');
+            const mergedCookie = pluginCookieJar.buildMergedCookieHeader(
+              details.url,
+              cookieKey ? requestHeaders[cookieKey] : undefined,
+            );
+            if (mergedCookie) {
+              requestHeaders[cookieKey ?? 'Cookie'] = mergedCookie;
+            }
             if (pluginAuth.authorization) {
               const hasAuth = Object.keys(requestHeaders).some((k) => k.toLowerCase() === 'authorization');
               if (!hasAuth) {
@@ -2760,6 +2926,67 @@ async function main(): Promise<void> {
       callback({ requestHeaders: details.requestHeaders });
     },
   );
+
+  // Present native Save As dialogs for downloads and emit completion/failure results to UI & toast window.
+  const dlSession = session.defaultSession as typeof session.defaultSession & {
+    __rokbotWillDownloadAttached?: boolean;
+  };
+  if (!dlSession.__rokbotWillDownloadAttached) {
+    dlSession.__rokbotWillDownloadAttached = true;
+    dlSession.on('will-download', (_event, item) => {
+      const downloadId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const suggestedName = sanitizeDownloadFilename(item.getFilename());
+      if (!isHeadlessSmoke) {
+        try {
+          const defaultPath = path.join(app.getPath('downloads'), suggestedName);
+          item.setSaveDialogOptions({
+            title: currentLanguage.startsWith('zh') ? '保存文件' : 'Save File',
+            defaultPath,
+          });
+        } catch {
+          // ignore if downloads path unavailable
+        }
+      }
+      item.once('done', (_doneEvent, state) => {
+        if (state === 'completed') {
+          const savePath = item.getSavePath();
+          const fileName = savePath ? path.basename(savePath) : suggestedName;
+          if (savePath) recordDownloadedPath(savePath);
+          broadcastToAllRenderers(IPC.FILES_DOWNLOAD_EVENT, {
+            id: downloadId,
+            state: 'completed',
+            fileName,
+            ...(savePath ? { savePath } : {}),
+            totalBytes: item.getReceivedBytes(),
+          });
+          if (!isHeadlessSmoke) {
+            try {
+              toastManager.show({
+                id: `download-${downloadId}`,
+                title: currentLanguage.startsWith('zh') ? '文件下载完成' : 'Download Complete',
+                body:
+                  currentLanguage.startsWith('zh')
+                    ? `${fileName} — 点击在文件夹中显示`
+                    : `${fileName} — Click to show in folder`,
+                appIconPath: resolveIconAsset(assetsDir, 'rokbot-icon-128.png'),
+                onClick: () => {
+                  if (savePath) shell.showItemInFolder(savePath);
+                },
+              });
+            } catch {
+              // ignore toast errors
+            }
+          }
+        } else if (state === 'interrupted') {
+          broadcastToAllRenderers(IPC.FILES_DOWNLOAD_EVENT, {
+            id: downloadId,
+            state: 'interrupted',
+            fileName: suggestedName,
+          });
+        }
+      });
+    });
+  }
 
   // Inject RokBot's VNC embed bridge and hide stock noVNC chrome inside trusted Host /vnc/ viewer subframes.
   mainWindow.webContents.on('did-frame-finish-load', () => {
@@ -3061,6 +3288,7 @@ async function main(): Promise<void> {
   await mainWindow.loadURL(resolveBaseAppUrl());
 
   if (!isHeadlessSmoke) {
+    void stablePluginProxy.start().catch(() => undefined);
     void credentialStore.getActiveAccount().then((acc) => {
       if (acc) {
         void cuaRelay.registerNow().catch(() => undefined);
@@ -3084,6 +3312,7 @@ async function main(): Promise<void> {
     updater.stopPeriodicChecks();
     cuaRelay.stop();
     void agyRemoteService.stop();
+    void stablePluginProxy.stop();
     hostBridge.stopAllStreams();
     void pluginHost.closeAll();
     toastManager.destroy();
