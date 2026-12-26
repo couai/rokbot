@@ -4,6 +4,12 @@ import { badRequest, notFound } from '../util/http.js';
 import { classifyModelModality, extractModelFamily } from './model-catalog.js';
 import { findCommonProviderById } from './provider-catalog.js';
 import { ProviderPluginManager } from './provider-plugins.js';
+import {
+  maskApiKeyPreview,
+  normalizeApiKeyInput,
+  normalizeOpenRouterBaseUrl,
+  resolveActiveProviderCredentials,
+} from './router.js';
 
 export interface FreeModelPreset {
   id: string;
@@ -160,6 +166,17 @@ export interface SanitizedModelConfigSummary {
     apiFormat: string;
     baseUrl: string;
     hasApiKey: boolean;
+    keyPreview?: string;
+    apiKeys?: Array<{
+      id: string;
+      label?: string;
+      hasApiKey: boolean;
+      keyPreview?: string;
+      protocol: 'any' | 'openai' | 'openai-responses' | 'anthropic';
+      concurrencyLimit?: number;
+      spendLimitUsd?: number;
+      active: boolean;
+    }>;
     authType?: ModelProvider['authType'];
     oauthProviderId?: string;
     oauthAccountId?: string;
@@ -217,30 +234,49 @@ function makeUniqueProfileId(presetId: string, model: string, existingIds: Set<s
 export function sanitizeModelConfig(config: ModelRoutingConfig): SanitizedModelConfigSummary {
   return {
     version: 1,
-    providers: config.providers.map((p) => ({
-      id: p.id,
-      name: p.name,
-      apiFormat: p.apiFormat,
-      baseUrl: p.baseUrl,
-      hasApiKey:
-        p.baseUrl === 'demo://local'
-          ? true
-          : p.authType === 'oauth'
-            ? Boolean(p.oauthAccountId && p.oauthStatus !== 'expired')
-            : Boolean(
-                (p.apiKey && p.apiKey.length > 0) ||
-                  (Array.isArray(p.apiKeys) && p.apiKeys.some((k) => Boolean(k?.apiKey && k.apiKey.length > 0))),
-              ),
-      ...(p.keyPreview ? { keyPreview: p.keyPreview } : {}),
-      ...(p.iconKey !== undefined ? { iconKey: p.iconKey } : {}),
-      ...(p.extraEndpoints !== undefined ? { extraEndpoints: p.extraEndpoints } : {}),
-      ...(p.authType !== undefined ? { authType: p.authType } : {}),
-      ...(p.oauthProviderId !== undefined ? { oauthProviderId: p.oauthProviderId } : {}),
-      ...(p.oauthAccountId !== undefined ? { oauthAccountId: p.oauthAccountId } : {}),
-      ...(p.accountLabel !== undefined ? { accountLabel: p.accountLabel } : {}),
-      ...(p.oauthStatus !== undefined ? { oauthStatus: p.oauthStatus } : {}),
-      ...(p.oauthExpiresAtMs !== undefined ? { oauthExpiresAtMs: p.oauthExpiresAtMs } : {}),
-    })),
+    providers: config.providers.map((p) => {
+      const activeCred = resolveActiveProviderCredentials(p);
+      const isSpecial = p.authType === 'oauth' || p.baseUrl === 'demo://local';
+      const keyPreview = isSpecial ? undefined : maskApiKeyPreview(activeCred.apiKey);
+      const redactedApiKeys = Array.isArray(p.apiKeys)
+        ? p.apiKeys.map((k) => {
+            const norm = normalizeApiKeyInput(k.apiKey);
+            const kp = maskApiKeyPreview(norm);
+            return {
+              id: k.id,
+              ...(k.label ? { label: k.label } : {}),
+              hasApiKey: Boolean(norm),
+              ...(kp ? { keyPreview: kp } : {}),
+              protocol: k.protocol ?? 'any',
+              ...(k.concurrencyLimit !== undefined ? { concurrencyLimit: k.concurrencyLimit } : {}),
+              ...(k.spendLimitUsd !== undefined ? { spendLimitUsd: k.spendLimitUsd } : {}),
+              active: k.active !== false,
+            };
+          })
+        : undefined;
+      return {
+        id: p.id,
+        name: p.name,
+        apiFormat: p.apiFormat,
+        baseUrl: p.baseUrl,
+        hasApiKey:
+          p.baseUrl === 'demo://local'
+            ? true
+            : p.authType === 'oauth'
+              ? Boolean(p.oauthAccountId && p.oauthStatus !== 'expired')
+              : Boolean(activeCred.apiKey),
+        ...(keyPreview ? { keyPreview } : {}),
+        ...(redactedApiKeys && redactedApiKeys.length > 0 ? { apiKeys: redactedApiKeys } : {}),
+        ...(p.iconKey !== undefined ? { iconKey: p.iconKey } : {}),
+        ...(p.extraEndpoints !== undefined ? { extraEndpoints: p.extraEndpoints } : {}),
+        ...(p.authType !== undefined ? { authType: p.authType } : {}),
+        ...(p.oauthProviderId !== undefined ? { oauthProviderId: p.oauthProviderId } : {}),
+        ...(p.oauthAccountId !== undefined ? { oauthAccountId: p.oauthAccountId } : {}),
+        ...(p.accountLabel !== undefined ? { accountLabel: p.accountLabel } : {}),
+        ...(p.oauthStatus !== undefined ? { oauthStatus: p.oauthStatus } : {}),
+        ...(p.oauthExpiresAtMs !== undefined ? { oauthExpiresAtMs: p.oauthExpiresAtMs } : {}),
+      };
+    }),
     profiles: config.profiles,
     defaultRoute: config.defaultRoute,
     botRoutes: config.botRoutes ?? {},
@@ -340,8 +376,12 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
       : `prov-${preset.id}`;
 
   const existingProviderPre = curPre.providers.find((p) => p.id === providerId);
-  const incomingKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
-  const effectiveKeyCheck = incomingKey || existingProviderPre?.apiKey || '';
+  const incomingKey = normalizeApiKeyInput(body.apiKey) ?? '';
+  if (incomingKey && /^https?:\/\//i.test(incomingKey)) {
+    throw badRequest('API Key 不能是网址，请粘贴有效的 API 密钥 (例如 sk-...)');
+  }
+  const effectiveKeyCheck =
+    incomingKey || (existingProviderPre ? resolveActiveProviderCredentials(existingProviderPre).apiKey : '') || '';
 
   if (preset.requiresKey && !effectiveKeyCheck) {
     throw badRequest(`apiKey is required for preset: ${preset.id}`);
@@ -389,7 +429,7 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
   }
 
   const setAsDefault = body.setAsDefault === true;
-  const normalizedBaseUrl = parsedUrl.toString().replace(/\/+$/, '');
+  const normalizedBaseUrl = normalizeOpenRouterBaseUrl(parsedUrl.toString().replace(/\/+$/, ''));
 
   const mutated = db.mutateModelConfig<{
     primaryChatProfileId: string;
@@ -398,26 +438,33 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
     connectedProfileIds: string[];
   }>((cur) => {
     const existingProvider = cur.providers.find((p) => p.id === providerId);
-    const effectiveKey = incomingKey || existingProvider?.apiKey || '';
+    const effectiveKey =
+      incomingKey || (existingProvider ? resolveActiveProviderCredentials(existingProvider).apiKey : '') || '';
     const mergedEndpoints =
       preset.extraEndpoints || existingProvider?.extraEndpoints
         ? { ...(preset.extraEndpoints ?? {}), ...(existingProvider?.extraEndpoints ?? {}) }
         : undefined;
-    const nextApiKeys =
-      existingProvider?.apiKeys && existingProvider.apiKeys.length > 0
-        ? existingProvider.apiKeys.map((k, idx) =>
-            incomingKey && (k.active || idx === 0) ? { ...k, apiKey: incomingKey, active: true } : k,
-          )
-        : effectiveKey
-          ? [
-              {
-                id: 'key-primary',
-                apiKey: effectiveKey,
-                protocol: 'any' as const,
-                active: true,
-              },
-            ]
-          : undefined;
+    let nextApiKeys: ModelProvider['apiKeys'];
+    if (existingProvider?.apiKeys && existingProvider.apiKeys.length > 0) {
+      if (incomingKey) {
+        const actIdx = existingProvider.apiKeys.findIndex((k) => k.active !== false);
+        const targetIdx = actIdx >= 0 ? actIdx : 0;
+        nextApiKeys = existingProvider.apiKeys.map((k, idx) =>
+          idx === targetIdx ? { ...k, apiKey: incomingKey, active: true } : k,
+        );
+      } else {
+        nextApiKeys = existingProvider.apiKeys;
+      }
+    } else if (effectiveKey) {
+      nextApiKeys = [
+        {
+          id: 'key-primary',
+          apiKey: effectiveKey,
+          protocol: 'any' as const,
+          active: true,
+        },
+      ];
+    }
     const nextProvider: ModelProvider = {
       ...(existingProvider ?? {}),
       id: providerId,

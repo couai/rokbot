@@ -629,6 +629,26 @@ export async function syncModelsDevCatalog(
   }
 }
 
+const syncedCatalogIndexCache = new WeakMap<SyncedModelEntry[], Map<string, SyncedModelEntry>>();
+
+function findSyncedModelById(
+  list: SyncedModelEntry[],
+  rawLower: string,
+): SyncedModelEntry | undefined {
+  let idx = syncedCatalogIndexCache.get(list);
+  if (!idx || idx.size !== list.length) {
+    idx = new Map<string, SyncedModelEntry>();
+    for (const entry of list) {
+      if (entry && typeof entry.id === 'string') {
+        const key = entry.id.toLowerCase();
+        if (!idx.has(key)) idx.set(key, entry);
+      }
+    }
+    syncedCatalogIndexCache.set(list, idx);
+  }
+  return idx.get(rawLower);
+}
+
 export function resolveModelReference(
   modelId: string,
   opts: {
@@ -636,6 +656,7 @@ export function resolveModelReference(
     providerId?: string;
     provider?: Pick<ModelProvider, 'id' | 'modelPricing' | 'oauthProviderId' | 'baseUrl'>;
     syncedCatalogs?: Record<string, { models?: SyncedModelEntry[] }>;
+    mdCache?: CompactModelsDevCache | null;
   } = {},
 ): {
   pricing?: ModelPricingPerMillion;
@@ -662,7 +683,7 @@ export function resolveModelReference(
   const syncedList = pId && opts.syncedCatalogs?.[pId]?.models;
   if (Array.isArray(syncedList) && syncedList.length > 0) {
     const rawLower = raw.toLowerCase();
-    const matched = syncedList.find((m) => m.id.toLowerCase() === rawLower);
+    const matched = findSyncedModelById(syncedList, rawLower);
     if (matched) {
       if (!pricing && matched.costPerMillion) {
         pricing = { ...matched.costPerMillion };
@@ -696,7 +717,7 @@ export function resolveModelReference(
   const candidates = normalizePricingModelCandidates(raw);
 
   // 3. Cached models.dev catalog
-  const mdCache = loadModelsDevCache(opts.dataDir);
+  const mdCache = opts.mdCache !== undefined ? opts.mdCache : loadModelsDevCache(opts.dataDir);
   if (mdCache && (!pricing || !contextWindowTokens || !maxOutputTokens)) {
     const providerHint = inferModelsDevProviderHint(opts.provider);
     const tryKeys = providerHint
@@ -784,6 +805,7 @@ export function resolveModelPricing(
     providerId?: string;
     provider?: Pick<ModelProvider, 'id' | 'modelPricing' | 'oauthProviderId' | 'baseUrl'>;
     syncedCatalogs?: Record<string, { models?: SyncedModelEntry[] }>;
+    mdCache?: CompactModelsDevCache | null;
   } = {},
 ): ModelPricingPerMillion | undefined {
   if (opts.profilePricing && typeof opts.profilePricing.input === 'number' && typeof opts.profilePricing.output === 'number') {
@@ -908,6 +930,7 @@ export function buildUsagePricesMap(
         providerId: pr.providerId,
         provider: prov,
         syncedCatalogs,
+        mdCache,
       });
       if (!resolved) continue;
       const entry = toUsagePriceEntry(resolved);
@@ -923,6 +946,8 @@ export function buildUsagePricesMap(
   return out;
 }
 
+const lastExportedPricesJsonByDir = new Map<string, string>();
+
 export function exportUsagePricesFile(
   dataDir: string | undefined,
   config?: ModelRoutingConfig | null,
@@ -932,7 +957,15 @@ export function exportUsagePricesFile(
   try {
     const map = buildUsagePricesMap(dataDir, config, syncedCatalogs);
     const file = path.join(dataDir, USAGE_PRICES_FILE);
-    writeAtomicJsonFile(file, map, 0o600);
+    const serialized = JSON.stringify(map);
+    if (lastExportedPricesJsonByDir.get(dataDir) === serialized && fs.existsSync(file)) {
+      return file;
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, serialized, { mode: 0o600 });
+    fs.renameSync(tmp, file);
+    lastExportedPricesJsonByDir.set(dataDir, serialized);
     return file;
   } catch {
     return null;

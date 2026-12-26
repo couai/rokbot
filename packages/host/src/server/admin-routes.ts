@@ -2585,9 +2585,10 @@ export async function handleAdminApi(
     const body = (await readJson(req, 512 * 1024)) as Record<string, unknown>;
     const updated = deps.router.updateConfig(body, Boolean(body.migrateLegacyRouting));
     const reloaded = deps.hotReloadConfig?.('models');
+    const omitCatalog = url.searchParams.get('omitCatalog') === '1';
     sendJson(res, 200, {
       ...updated,
-      syncedCatalogs: deps.router.getSyncedCatalogV2(),
+      ...(!omitCatalog ? { syncedCatalogs: deps.router.getSyncedCatalogV2() } : {}),
       pid: reloaded?.pid ?? process.pid,
       uptimeSec: reloaded?.uptimeSec ?? Math.round(process.uptime()),
     });
@@ -2730,10 +2731,14 @@ export async function handleAdminApi(
       ? deps.db.getModelConfigRow().config.providers.find((p) => p.id === providerId)
       : undefined;
     const apiKey =
-      (typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : '') ||
-      storedProv?.apiKey ||
+      (typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim().replace(/^bearer\s+/i, '').trim() : '') ||
+      (storedProv ? resolveActiveProviderCredentials(storedProv).apiKey : '') ||
       '';
     const extraHeaders: Record<string, string> = {};
+    if (cleanBase.toLowerCase().includes('openrouter.ai')) {
+      extraHeaders['HTTP-Referer'] = 'https://rokbot.dev';
+      extraHeaders['X-Title'] = 'RokBot';
+    }
     if (body.headers && typeof body.headers === 'object' && !Array.isArray(body.headers)) {
       for (const [hk, hv] of Object.entries(body.headers as Record<string, unknown>)) {
         const k = hk.trim();
@@ -2818,7 +2823,7 @@ export async function handleAdminApi(
         `${baseNoV1}/v1/messages`,
         {
           'anthropic-version': '2023-06-01',
-          ...(apiKey ? { 'x-api-key': apiKey } : {}),
+          ...(apiKey ? { 'x-api-key': apiKey, ...(cleanBase.toLowerCase().includes('openrouter.ai') ? { Authorization: `Bearer ${apiKey}` } : {}) } : {}),
         },
         { model: probeModel, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] },
       ),
@@ -2853,10 +2858,14 @@ export async function handleAdminApi(
       ? deps.db.getModelConfigRow().config.providers.find((p) => p.id === providerId)
       : undefined;
     const apiKey =
-      (typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : '') ||
-      storedProv?.apiKey ||
+      (typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim().replace(/^bearer\s+/i, '').trim() : '') ||
+      (storedProv ? resolveActiveProviderCredentials(storedProv).apiKey : '') ||
       '';
     const extraHeaders: Record<string, string> = {};
+    if (cleanBase.toLowerCase().includes('openrouter.ai')) {
+      extraHeaders['HTTP-Referer'] = 'https://rokbot.dev';
+      extraHeaders['X-Title'] = 'RokBot';
+    }
     if (body.headers && typeof body.headers === 'object' && !Array.isArray(body.headers)) {
       for (const [hk, hv] of Object.entries(body.headers as Record<string, unknown>)) {
         const k = hk.trim();
@@ -2950,7 +2959,12 @@ export async function handleAdminApi(
       } else if (apiFormat === 'anthropic') {
         targetUrl = `${baseNoV1}/v1/messages`;
         headers['anthropic-version'] = '2023-06-01';
-        if (apiKey) headers['x-api-key'] = apiKey;
+        if (apiKey) {
+          headers['x-api-key'] = apiKey;
+          if (cleanBase.toLowerCase().includes('openrouter.ai')) {
+            headers.Authorization = `Bearer ${apiKey}`;
+          }
+        }
         payload = { model, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] };
       } else if (apiKey) {
         headers.Authorization = `Bearer ${apiKey}`;
@@ -3107,6 +3121,10 @@ export async function handleAdminApi(
       sendJson(res, 200, { ok: false, error: '未配置 API Key，无法查询余额' });
       return true;
     }
+    if (/^https?:\/\//i.test(apiKey)) {
+      sendJson(res, 200, { ok: false, error: '当前 API Key 误填为网址，请点击编辑替换为有效密钥 (sk-or-v1-...)' });
+      return true;
+    }
     const cleanBase = provider.baseUrl.replace(/\/+$/, '');
     const creditsUrl = cleanBase.includes('openrouter.ai')
       ? `${getOriginOrCleanBase(cleanBase)}/api/v1/credits`
@@ -3122,8 +3140,22 @@ export async function handleAdminApi(
         signal: AbortSignal.timeout(8_000),
       });
       if (!r.ok) {
-        const txt = (await r.text().catch(() => '')).slice(0, 160);
-        sendJson(res, 200, { ok: false, status: r.status, error: txt || `HTTP ${r.status}` });
+        const rawTxt = await r.text().catch(() => '');
+        let errMsg = '';
+        if (rawTxt) {
+          try {
+            const parsedErr = JSON.parse(rawTxt) as { error?: { message?: unknown } | string; message?: unknown };
+            if (typeof parsedErr?.error === 'string') errMsg = parsedErr.error;
+            else if (parsedErr?.error && typeof parsedErr.error === 'object' && typeof parsedErr.error.message === 'string') {
+              errMsg = parsedErr.error.message;
+            } else if (typeof parsedErr?.message === 'string') {
+              errMsg = parsedErr.message;
+            }
+          } catch {
+            // fallback to plain snippet
+          }
+        }
+        sendJson(res, 200, { ok: false, status: r.status, error: (errMsg || rawTxt.slice(0, 160) || `HTTP ${r.status}`).slice(0, 200) });
         return true;
       }
       const j = (await r.json()) as {

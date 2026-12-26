@@ -418,10 +418,15 @@ export function createOpenAiChatProvider(
 
       const headers: Record<string, string> = {};
       if (cfg.apiKey) {
-        headers.authorization = `Bearer ${cfg.apiKey}`;
+        headers.Authorization = `Bearer ${cfg.apiKey}`;
       }
       if (cfg.headers) {
-        Object.assign(headers, cfg.headers);
+        for (const [hk, hv] of Object.entries(cfg.headers)) {
+          if (hk.toLowerCase() === 'authorization' && (!String(hv ?? '').trim() || headers.Authorization)) {
+            continue;
+          }
+          headers[hk] = hv;
+        }
       }
 
       const buildPayload = (): Record<string, unknown> => {

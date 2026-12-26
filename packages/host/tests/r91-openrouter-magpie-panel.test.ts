@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createHostServer } from '../src/server/app.js';
 import { ADMIN_HTML } from '../src/server/admin-ui.js';
 import { parseOpenRouterModelsPayload } from '../src/kernel/model-catalog.js';
+import { quickConnectPreset, sanitizeModelConfig } from '../src/kernel/model-presets.js';
 import { maskApiKeyPreview, resolveActiveProviderCredentials } from '../src/kernel/router.js';
 import {
   generateMediaImageDirect,
@@ -453,5 +454,292 @@ describe('r91: OpenRouter full multi-modal support & Magpie panel', () => {
     expect(ADMIN_HTML).toContain('filterProviderModelsList');
     expect(ADMIN_HTML).toContain('getProviderMediaEnabledIds');
     expect(ADMIN_HTML).toContain('getProviderCatalogByModality');
+    expect(ADMIN_HTML).toContain('pdmModelsSlot_');
+    expect(ADMIN_HTML).toContain('pdmAccountsSlot_');
+    expect(ADMIN_HTML).toContain('data-edit-key-inline');
+    expect(ADMIN_HTML).toContain('data-expand-more-models');
+    expect(ADMIN_HTML).toContain('omitCatalog=1');
+    expect(ADMIN_HTML).toContain('oauthPanelHtml + connectedProvidersHtml + subscriptionPanelHtml + commonCatalogPanelHtml');
+    expect(ADMIN_HTML).toContain('connectedProvidersHtml + oauthPanelHtml + subscriptionPanelHtml + commonCatalogPanelHtml');
+    const modalBackdropMatch = ADMIN_HTML.match(/\.modal-backdrop\s*\{[^}]*\}/);
+    expect(modalBackdropMatch).toBeTruthy();
+    expect(modalBackdropMatch?.[0]).not.toContain('backdrop-filter: blur(');
+  });
+
+  it('updates active key via top-level apiKey with redacted apiKeys, clears label with null, and honors ?omitCatalog=1', async () => {
+    const dataDir = makeTmpDir();
+    const server = createHostServer({
+      dataDir,
+      port: 0,
+      forceDemoLlm: true,
+    });
+    server.auth.setupFirstRun({ username: 'admin', password: 'test-password-123' });
+    await server.start(false);
+    try {
+      const baseUrl = server.url;
+      const cookieHeader = await adminLogin(baseUrl);
+
+      const getRes = await fetch(`${baseUrl}/admin/api/model`, { headers: { Cookie: cookieHeader } });
+      const getJson = (await getRes.json()) as { config: { version: number; providers: Array<Record<string, unknown>>; profiles: Array<Record<string, unknown>>; defaultRoute: Record<string, unknown> } };
+      const cfg = getJson.config;
+      cfg.providers.push({
+        id: 'prov-openrouter-free',
+        name: 'OpenRouter',
+        apiFormat: 'openai',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        apiKeys: [
+          {
+            id: 'key-1',
+            label: 'Primary',
+            apiKey: 'sk-or-v1-oldsecret1111',
+            protocol: 'any',
+            active: true,
+          },
+        ],
+      });
+
+      const createRes = await fetch(`${baseUrl}/admin/api/model`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: cookieHeader, 'x-rokbot-csrf': '1' },
+        body: JSON.stringify(cfg),
+      });
+      expect(createRes.status).toBe(200);
+      const createdJson = (await createRes.json()) as { config: { providers: Array<Record<string, unknown>> }; syncedCatalogs?: unknown };
+      expect(createdJson.syncedCatalogs).toBeDefined();
+
+      // Re-save with top-level Bearer-prefixed apiKey while sending redacted apiKeys (no secret in array) and label: null
+      const updatePayload = JSON.parse(JSON.stringify(createdJson.config)) as { providers: Array<Record<string, unknown>> };
+      const targetOr = updatePayload.providers.find((p) => p.id === 'prov-openrouter-free')!;
+      targetOr.apiKey = 'Bearer sk-or-v1-newsecret2222';
+      (targetOr.apiKeys as Array<Record<string, unknown>>)[0]!.label = null;
+
+      const omitRes = await fetch(`${baseUrl}/admin/api/model?omitCatalog=1`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: cookieHeader, 'x-rokbot-csrf': '1' },
+        body: JSON.stringify(updatePayload),
+      });
+      expect(omitRes.status).toBe(200);
+      const omitJson = (await omitRes.json()) as { config: { providers: Array<Record<string, unknown>> }; syncedCatalogs?: unknown };
+      expect('syncedCatalogs' in omitJson).toBe(false);
+
+      const orAfter = omitJson.config.providers.find((p) => p.id === 'prov-openrouter-free')!;
+      expect(orAfter.keyPreview).toBe('sk-o...2222');
+      expect((orAfter as { apiKey?: string }).apiKey).toBeUndefined();
+      const afterKeys = orAfter.apiKeys as Array<Record<string, unknown>>;
+      expect(afterKeys[0]?.keyPreview).toBe('sk-o...2222');
+      expect(afterKeys[0]?.label).toBeUndefined();
+      expect(afterKeys[0]?.apiKey).toBeUndefined();
+
+      // Confirm DB persisted normalized secret on both top-level and active entry
+      const dbOr = server.db.getModelConfigRow().config.providers.find((p) => p.id === 'prov-openrouter-free')!;
+      expect(dbOr.apiKey).toBe('sk-or-v1-newsecret2222');
+      expect(dbOr.apiKeys?.[0]?.apiKey).toBe('sk-or-v1-newsecret2222');
+      expect(dbOr.apiKeys?.[0]?.label).toBeUndefined();
+
+      // Default PUT /admin/api/model still includes syncedCatalogs
+      const defaultRes = await fetch(`${baseUrl}/admin/api/model`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: cookieHeader, 'x-rokbot-csrf': '1' },
+        body: JSON.stringify(omitJson.config),
+      });
+      expect(defaultRes.status).toBe(200);
+      const defaultJson = (await defaultRes.json()) as { syncedCatalogs?: unknown };
+      expect('syncedCatalogs' in defaultJson).toBe(true);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it('routes OpenRouter testProfile auth/headers/URLs accurately and rejects URL-as-key or missing key', async () => {
+    const dataDir = makeTmpDir();
+    const seen: Array<{ url: string; headers: Record<string, string> }> = [];
+
+    const mockFetch: FetchLike = async (url, init) => {
+      const hdrs: Record<string, string> = {};
+      if (init?.headers) {
+        const h = new Headers(init.headers as HeadersInit);
+        h.forEach((v, k) => { hdrs[k.toLowerCase()] = v; });
+      }
+      const u = String(url);
+      seen.push({ url: u, headers: hdrs });
+
+      if (u === 'https://openrouter.ai/api/v1/chat/completions') {
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"pong"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        );
+      }
+      if (u === 'https://openrouter.ai/api/v1/messages') {
+        return new Response(
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"pong"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        );
+      }
+      return new Response('unexpected url: ' + u, { status: 404 });
+    };
+
+    const server = createHostServer({
+      dataDir,
+      port: 0,
+      forceDemoLlm: false,
+      fetchImpl: mockFetch,
+    });
+    server.auth.setupFirstRun({ username: 'admin', password: 'test-password-123' });
+    await server.start(false);
+    try {
+      const baseUrl = server.url;
+      const cookieHeader = await adminLogin(baseUrl);
+
+      server.db.mutateModelConfig((cur) => {
+        cur.providers.push(
+          {
+            id: 'prov-or-chat',
+            name: 'OR Chat',
+            apiFormat: 'openai',
+            baseUrl: 'http://openrouter.ai/api/v1',
+            apiKeys: [{ id: 'kc1', apiKey: 'sk-or-v1-chatkey1234', protocol: 'any', active: true }],
+          },
+          {
+            id: 'prov-or-anth',
+            name: 'OR Anth',
+            apiFormat: 'openai',
+            baseUrl: 'https://openrouter.ai/api/v1',
+            extraEndpoints: { anthropic: 'https://openrouter.ai/api' },
+            apiKeys: [{ id: 'ka1', apiKey: 'sk-or-v1-anthkey5678', protocol: 'anthropic', active: true }],
+          },
+          {
+            id: 'prov-or-urlkey',
+            name: 'OR UrlKey',
+            apiFormat: 'openai',
+            baseUrl: 'https://openrouter.ai/api/v1',
+            apiKey: 'https://openrouter.ai/',
+          },
+          {
+            id: 'prov-or-empty',
+            name: 'OR Empty',
+            apiFormat: 'openai',
+            baseUrl: 'https://openrouter.ai/api/v1',
+          },
+        );
+        cur.profiles.push(
+          { id: 'prof-or-chat', name: 'OR Chat', providerId: 'prov-or-chat', model: 'prime-intellect/intellect-4:free', efforts: ['default'] },
+          { id: 'prof-or-anth', name: 'OR Anth', providerId: 'prov-or-anth', model: 'anthropic/claude-sonnet-4', efforts: ['default'] },
+          { id: 'prof-or-urlkey', name: 'OR UrlKey', providerId: 'prov-or-urlkey', model: 'openrouter/free', efforts: ['default'] },
+          { id: 'prof-or-empty', name: 'OR Empty', providerId: 'prov-or-empty', model: 'openrouter/free', efforts: ['default'] },
+        );
+        return { config: cur, result: undefined };
+      });
+
+      // 1) apiKeys-only OpenRouter provider with http:// baseUrl normalizes to https:// and sends OR headers
+      const chatRes = await server.router.testProfile({ profileId: 'prof-or-chat' });
+      expect(chatRes.ok).toBe(true);
+      expect(seen[0]?.url).toBe('https://openrouter.ai/api/v1/chat/completions');
+      expect(seen[0]?.headers.authorization).toBe('Bearer sk-or-v1-chatkey1234');
+      expect(seen[0]?.headers['http-referer']).toBe('https://rokbot.dev');
+      expect(seen[0]?.headers['x-title']).toBe('RokBot');
+
+      // 2) Active key with protocol: 'anthropic' hits /api/v1/messages with BOTH x-api-key and Authorization: Bearer
+      const anthRes = await server.router.testProfile({ profileId: 'prof-or-anth' });
+      expect(anthRes.ok).toBe(true);
+      expect(seen[1]?.url).toBe('https://openrouter.ai/api/v1/messages');
+      expect(seen[1]?.headers['x-api-key']).toBe('sk-or-v1-anthkey5678');
+      expect(seen[1]?.headers.authorization).toBe('Bearer sk-or-v1-anthkey5678');
+      expect(seen[1]?.headers['http-referer']).toBe('https://rokbot.dev');
+      expect(seen[1]?.headers['x-title']).toBe('RokBot');
+
+      // 3) Stored URL-as-key fast-fails (400) without calling upstream fetch
+      const countBeforeGuards = seen.length;
+      const urlKeyRes = await server.router.testProfile({ profileId: 'prof-or-urlkey' });
+      expect(urlKeyRes.ok).toBe(false);
+      expect(urlKeyRes.statusCode).toBe(400);
+      expect(urlKeyRes.error).toMatch(/网址|API Key/);
+      expect(seen.length).toBe(countBeforeGuards);
+
+      // 4) /credits endpoint also rejects URL-as-key with actionable Chinese message
+      const credRes = await fetch(`${baseUrl}/admin/api/model/providers/prov-or-urlkey/credits`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookieHeader, 'x-rokbot-csrf': '1' },
+        body: JSON.stringify({}),
+      });
+      const credJson = (await credRes.json()) as { ok: boolean; error?: string };
+      expect(credJson.ok).toBe(false);
+      expect(credJson.error).toMatch(/网址|API Key/);
+      expect(seen.length).toBe(countBeforeGuards);
+
+      // 5) Missing OpenRouter key fast-fails (401) without calling upstream fetch
+      const emptyRes = await server.router.testProfile({ profileId: 'prof-or-empty' });
+      expect(emptyRes.ok).toBe(false);
+      expect(emptyRes.statusCode).toBe(401);
+      expect(emptyRes.error).toMatch(/OpenRouter API Key/);
+      expect(seen.length).toBe(countBeforeGuards);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it('guards quickConnectPreset against URL keys, updates only the active key, and redacts sanitizeModelConfig', async () => {
+    const dataDir = makeTmpDir();
+    const server = createHostServer({
+      dataDir,
+      port: 0,
+      forceDemoLlm: true,
+    });
+    await server.start(false);
+    try {
+      // Reject URL-as-key with 400
+      let caughtStatus: number | undefined;
+      try {
+        quickConnectPreset(server.db, {
+          presetId: 'openrouter-free',
+          apiKey: 'https://openrouter.ai/',
+        });
+      } catch (err) {
+        caughtStatus = (err as { status?: number }).status;
+      }
+      expect(caughtStatus).toBe(400);
+
+      // Seed existing 2-key OpenRouter provider (index 0 inactive, index 1 active)
+      server.db.mutateModelConfig((cur) => {
+        cur.providers.push({
+          id: 'prov-openrouter-free',
+          name: 'OpenRouter',
+          apiFormat: 'openai',
+          baseUrl: 'https://openrouter.ai/api/v1',
+          apiKey: 'sk-or-v1-old11111',
+          apiKeys: [
+            { id: 'k0', apiKey: 'sk-or-v1-keep0000', protocol: 'any', active: false },
+            { id: 'k1', apiKey: 'sk-or-v1-old11111', protocol: 'any', active: true },
+          ],
+        });
+        return { config: cur, result: undefined };
+      });
+
+      quickConnectPreset(server.db, {
+        presetId: 'openrouter-free',
+        baseUrl: 'http://openrouter.ai/api/v1',
+        apiKey: 'Bearer sk-or-v1-new22222',
+        model: 'openrouter/free',
+        autoSync: false,
+      });
+
+      const cfg = server.db.getModelConfigRow().config;
+      const stored = cfg.providers.find((p) => p.id === 'prov-openrouter-free')!;
+      expect(stored.baseUrl).toBe('https://openrouter.ai/api/v1');
+      expect(stored.apiKey).toBe('sk-or-v1-new22222');
+      expect(stored.apiKeys?.[0]?.apiKey).toBe('sk-or-v1-keep0000');
+      expect(stored.apiKeys?.[1]?.apiKey).toBe('sk-or-v1-new22222');
+
+      const sanitized = sanitizeModelConfig(cfg);
+      const sanProv = sanitized.providers.find((p) => p.id === 'prov-openrouter-free')!;
+      expect(sanProv.hasApiKey).toBe(true);
+      expect(sanProv.keyPreview).toBe('sk-o...2222');
+      expect((sanProv as { apiKey?: string }).apiKey).toBeUndefined();
+      expect(sanProv.apiKeys?.[0]?.keyPreview).toBe('sk-o...0000');
+      expect(sanProv.apiKeys?.[1]?.keyPreview).toBe('sk-o...2222');
+      expect((sanProv.apiKeys?.[0] as { apiKey?: string } | undefined)?.apiKey).toBeUndefined();
+      expect((sanProv.apiKeys?.[1] as { apiKey?: string } | undefined)?.apiKey).toBeUndefined();
+    } finally {
+      await server.stop();
+    }
   });
 });

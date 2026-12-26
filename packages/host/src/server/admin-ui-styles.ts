@@ -1326,8 +1326,7 @@ tr:last-child td {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background-color: rgba(0, 0, 0, 0.48);
-  backdrop-filter: blur(4px);
+  background-color: rgba(15, 23, 42, 0.52);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1340,6 +1339,8 @@ tr:last-child td {
   max-width: 540px;
   max-height: 88vh;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  contain: layout style;
   background-color: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: 20px;
@@ -3162,7 +3163,7 @@ tr:last-child td {
   font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: all 120ms ease;
+  transition: background-color 100ms ease, border-color 100ms ease, color 100ms ease;
 }
 
 .mq-model-chip:hover {
@@ -3218,7 +3219,7 @@ tr:last-child td {
   font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: all 120ms ease;
+  transition: background-color 100ms ease, border-color 100ms ease, color 100ms ease;
 }
 
 .mq-media-chip:hover {
@@ -3320,6 +3321,46 @@ tr:last-child td {
 
 .mq-vendor-group {
   margin-bottom: 8px;
+  contain: layout style;
+}
+
+.mq-key-warn-row,
+.mq-key-err-row {
+  padding: 5px 12px 8px 42px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.mq-key-warn-row {
+  color: var(--danger);
+  background: var(--danger-bg);
+}
+
+.mq-key-err-row {
+  color: var(--danger);
+}
+
+.mq-test-inline-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 7px 11px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.mq-test-inline-banner.is-ok {
+  background: var(--success-bg);
+  color: var(--text-primary);
+}
+
+.mq-test-inline-banner.is-err {
+  background: var(--danger-bg);
+  color: var(--danger);
 }
 
 .mq-vendor-group:last-child {

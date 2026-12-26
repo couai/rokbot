@@ -16,6 +16,7 @@ import type {
 import {
   exportUsagePricesFile,
   getModelsDevCatalogMeta,
+  loadModelsDevCache,
   resolveModelPricing,
   resolveModelReference,
   setModelsDevCacheDir,
@@ -95,6 +96,26 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+export function normalizeApiKeyInput(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  let cleaned = raw.trim();
+  if (!cleaned) return undefined;
+  cleaned = cleaned.replace(/^bearer\s+/i, '').trim();
+  return cleaned || undefined;
+}
+
+export function normalizeOpenRouterBaseUrl(baseUrl: string): string {
+  if (!isOpenRouterBaseUrl(baseUrl)) return baseUrl;
+  try {
+    const u = new URL(baseUrl);
+    if (u.protocol === 'http:') u.protocol = 'https:';
+    if (u.hostname.toLowerCase() === 'www.openrouter.ai') u.hostname = 'openrouter.ai';
+    return u.toString().replace(/\/+$/, '');
+  } catch {
+    return baseUrl.replace(/^http:\/\//i, 'https://').replace(/\/+$/, '');
+  }
+}
+
 export function maskApiKeyPreview(key?: string): string | undefined {
   if (!key || typeof key !== 'string') return undefined;
   const trimmed = key.trim();
@@ -112,9 +133,9 @@ export function resolveActiveProviderCredentials(provCfg: ModelProvider): {
 } {
   const keys = Array.isArray(provCfg.apiKeys) ? provCfg.apiKeys : [];
   const activeEntry =
-    keys.find((k) => k && k.active !== false && typeof k.apiKey === 'string' && k.apiKey.trim().length > 0) ??
-    keys.find((k) => k && typeof k.apiKey === 'string' && k.apiKey.trim().length > 0);
-  const apiKey = (activeEntry?.apiKey?.trim() || provCfg.apiKey?.trim() || undefined);
+    keys.find((k) => k && k.active !== false && Boolean(normalizeApiKeyInput(k.apiKey))) ??
+    keys.find((k) => k && Boolean(normalizeApiKeyInput(k.apiKey)));
+  const apiKey = normalizeApiKeyInput(activeEntry?.apiKey) ?? normalizeApiKeyInput(provCfg.apiKey);
   const isOR = isOpenRouterBaseUrl(provCfg.baseUrl) || isOpenRouterBaseUrl(provCfg.extraEndpoints?.openai);
   const proto = activeEntry?.protocol && activeEntry.protocol !== 'any' ? activeEntry.protocol : undefined;
   let apiFormat: 'openai' | 'openai-responses' | 'anthropic' = provCfg.apiFormat;
@@ -128,6 +149,9 @@ export function resolveActiveProviderCredentials(provCfg: ModelProvider): {
   } else if (proto === 'openai') {
     apiFormat = 'openai';
     baseUrl = provCfg.extraEndpoints?.openai || provCfg.baseUrl;
+  }
+  if (isOR || isOpenRouterBaseUrl(baseUrl)) {
+    baseUrl = normalizeOpenRouterBaseUrl(baseUrl);
   }
   const mergedHeaders: Record<string, string> = {};
   if (isOR || isOpenRouterBaseUrl(baseUrl)) {
@@ -303,7 +327,7 @@ export class ModelRouter {
     return config.providers.some((p) => {
       if (p.baseUrl === 'demo://local') return false;
       if (p.authType === 'oauth') return this.isOAuthProviderConnected(p);
-      return typeof p.apiKey === 'string' && p.apiKey.trim().length > 0;
+      return Boolean(resolveActiveProviderCredentials(p).apiKey);
     });
   }
 
@@ -318,6 +342,7 @@ export class ModelRouter {
     const row = this.db.getModelConfigRow();
     const rawSynced = this.db.getJsonScope<Record<string, { models?: SyncedModelEntry[] }>>('model_catalog_synced_v2', {});
     const provById = new Map(row.config.providers.map((p) => [p.id, p]));
+    const mdCache = loadModelsDevCache(this.db.dataDir);
     const publicConfig = {
       version: 1 as const,
       providers: row.config.providers.map((p) => {
@@ -400,6 +425,7 @@ export class ModelRouter {
           providerId: pr.providerId,
           provider: prov,
           syncedCatalogs: rawSynced,
+          mdCache,
         });
         return {
           ...pr,
@@ -463,7 +489,7 @@ export class ModelRouter {
       }
       const prev = oldProviders.get(id);
       // Write-only apiKey: preserve existing key if omitted
-      const incomingKey = typeof p.apiKey === 'string' && p.apiKey.length > 0 ? p.apiKey : undefined;
+      const incomingKey = normalizeApiKeyInput(p.apiKey);
       const apiKey = incomingKey ?? prev?.apiKey;
       const authType =
         p.authType === 'api-key' || p.authType === 'oauth' || p.authType === 'none'
@@ -682,12 +708,14 @@ export class ModelRouter {
       } else if (Array.isArray(p.apiKeys)) {
         const prevById = new Map((prev?.apiKeys ?? []).map((k) => [k.id, k]));
         const nextKeys: NonNullable<ModelProvider['apiKeys']> = [];
+        let anyEntryProvidedSecret = false;
         for (const rawEntry of p.apiKeys) {
           if (!rawEntry || typeof rawEntry !== 'object') continue;
           const ke = rawEntry as Record<string, unknown>;
           const kid = String(ke.id ?? '').trim() || `key-${nextKeys.length + 1}`;
           const prevEntry = prevById.get(kid);
-          const rawSecret = typeof ke.apiKey === 'string' && ke.apiKey.trim().length > 0 ? ke.apiKey.trim() : undefined;
+          const rawSecret = normalizeApiKeyInput(ke.apiKey);
+          if (rawSecret) anyEntryProvidedSecret = true;
           const keptSecret = rawSecret ?? prevEntry?.apiKey ?? (nextKeys.length === 0 && !prev?.apiKeys?.length ? prev?.apiKey : undefined);
           const protoRaw = String(ke.protocol ?? prevEntry?.protocol ?? 'any');
           const protocol = (['any', 'openai', 'openai-responses', 'anthropic'].includes(protoRaw)
@@ -706,7 +734,12 @@ export class ModelRouter {
                 ? ke.spendLimitUsd
                 : prevEntry?.spendLimitUsd;
           const active = typeof ke.active === 'boolean' ? ke.active : (prevEntry?.active ?? false);
-          const label = typeof ke.label === 'string' && ke.label.trim() ? ke.label.trim() : prevEntry?.label;
+          const label =
+            ke.label === null || ke.label === ''
+              ? undefined
+              : typeof ke.label === 'string' && ke.label.trim()
+                ? ke.label.trim()
+                : prevEntry?.label;
           nextKeys.push({
             id: kid,
             ...(label ? { label } : {}),
@@ -721,15 +754,23 @@ export class ModelRouter {
           if (!nextKeys.some((k) => k.active)) {
             nextKeys[0]!.active = true;
           }
+          if (incomingKey && !anyEntryProvidedSecret) {
+            const actIdx = nextKeys.findIndex((k) => k.active);
+            const targetIdx = actIdx >= 0 ? actIdx : 0;
+            nextKeys[targetIdx] = { ...nextKeys[targetIdx]!, apiKey: incomingKey, active: true };
+          }
           apiKeys = nextKeys;
           const activeKeyEntry = nextKeys.find((k) => k.active && k.apiKey) ?? nextKeys.find((k) => k.apiKey);
-          if (activeKeyEntry?.apiKey) syncedTopApiKey = activeKeyEntry.apiKey;
+          syncedTopApiKey = activeKeyEntry?.apiKey ?? incomingKey;
         } else {
           apiKeys = undefined;
+          syncedTopApiKey = incomingKey;
         }
       } else if (incomingKey && Array.isArray(prev?.apiKeys) && prev.apiKeys.length > 0) {
+        const actIdx = prev.apiKeys.findIndex((k) => k.active !== false);
+        const targetIdx = actIdx >= 0 ? actIdx : 0;
         apiKeys = prev.apiKeys.map((k, idx) =>
-          k.active || idx === 0 ? { ...k, apiKey: incomingKey, active: true } : k,
+          idx === targetIdx ? { ...k, apiKey: incomingKey, active: true } : k,
         );
       }
 
@@ -2109,14 +2150,23 @@ export class ModelRouter {
       throw new HttpError(404, `unknown provider: ${savedProfile?.providerId ?? opts.providerId ?? 'unknown'}`);
     }
 
-    const baseUrl = opts.baseUrl?.trim() || savedProvider?.baseUrl || 'demo://local';
-    const apiFormat = opts.apiFormat || (baseUrl === 'demo://local' ? 'demo' : savedProvider?.apiFormat ?? 'openai');
+    const savedProvActiveCred =
+      savedProvider && savedProvider.baseUrl !== 'demo://local' && savedProvider.authType !== 'oauth'
+        ? resolveActiveProviderCredentials(savedProvider)
+        : null;
+    const rawBaseUrl = opts.baseUrl?.trim() || savedProvActiveCred?.baseUrl || savedProvider?.baseUrl || 'demo://local';
+    const baseUrl = normalizeOpenRouterBaseUrl(rawBaseUrl);
+    const apiFormat =
+      opts.apiFormat ||
+      (baseUrl === 'demo://local' ? 'demo' : savedProvActiveCred?.apiFormat ?? savedProvider?.apiFormat ?? 'openai');
     const isOAuth =
       !opts.apiKey &&
       savedProvider?.authType === 'oauth' &&
       Boolean(savedProvider.oauthAccountId) &&
       Boolean(this.oauthManager);
-    let apiKey = opts.apiKey !== undefined && opts.apiKey !== '' ? opts.apiKey : savedProvider?.apiKey;
+    let apiKey =
+      normalizeApiKeyInput(opts.apiKey) ??
+      (isOAuth ? undefined : savedProvActiveCred?.apiKey ?? normalizeApiKeyInput(savedProvider?.apiKey));
     if (isOAuth && savedProvider?.oauthAccountId && this.oauthManager) {
       try {
         apiKey = await this.oauthManager.resolveAccessToken(savedProvider.oauthAccountId);
@@ -2142,6 +2192,47 @@ export class ModelRouter {
     if (!opts.profileId && opts.baseUrl) pid = 'inline-profile';
 
     const useDemo = baseUrl === 'demo://local' || apiFormat === 'demo';
+    if (!useDemo && !isOAuth) {
+      if (apiKey && /^https?:\/\//i.test(apiKey)) {
+        const msg = '当前 API Key 误填为网址而非密钥，请在「账号」中点击编辑并填入有效的 API Key (如 sk-or-v1-...)';
+        return {
+          ok: false,
+          profileId: pid,
+          providerId,
+          model,
+          reply: '',
+          replyPreview: '',
+          latencyMs: Date.now() - start,
+          statusCode: 400,
+          error: msg,
+          message: msg,
+          testedAtMs: Date.now(),
+        };
+      }
+      if (!apiKey && isOpenRouterBaseUrl(baseUrl)) {
+        const msg = '未配置 OpenRouter API Key，请先在「账号」中填写有效密钥 (sk-or-v1-...)';
+        return {
+          ok: false,
+          profileId: pid,
+          providerId,
+          model,
+          reply: '',
+          replyPreview: '',
+          latencyMs: Date.now() - start,
+          statusCode: 401,
+          error: msg,
+          message: msg,
+          testedAtMs: Date.now(),
+        };
+      }
+    }
+    const extraOrHeaders = isOpenRouterBaseUrl(baseUrl)
+      ? { 'HTTP-Referer': 'https://rokbot.dev', 'X-Title': 'RokBot' }
+      : undefined;
+    const baseCredHeaders =
+      savedProvActiveCred?.headers || extraOrHeaders
+        ? { ...(extraOrHeaders ?? {}), ...(savedProvActiveCred?.headers ?? {}) }
+        : savedProvider?.headers;
     const isMagpieTest =
       isOAuth &&
       Boolean(savedProvider?.oauthProviderId?.startsWith('magpie:')) &&
@@ -2165,8 +2256,12 @@ export class ModelRouter {
         : isCursorTest && tok
           ? createCursorChatFetch(tok, { customFetchImpl: this.opts.fetchImpl })
           : this.opts.fetchImpl;
-    const buildTestProvider = (tok?: string, customFetch?: FetchLike) =>
-      useDemo
+    const buildTestProvider = (tok?: string, customFetch?: FetchLike) => {
+      const mergedHdrs =
+        baseCredHeaders || oauthHeaders || magpieRuntime?.headers
+          ? { ...(baseCredHeaders ?? {}), ...(oauthHeaders ?? {}), ...(magpieRuntime?.headers ?? {}) }
+          : undefined;
+      return useDemo
         ? new DemoLlmProvider(providerId, 0)
         : createProvider(
             {
@@ -2176,12 +2271,11 @@ export class ModelRouter {
               baseUrl: magpieRuntime?.baseUrl || baseUrl,
               ...(magpieRuntime?.apiKey || tok ? { apiKey: magpieRuntime?.apiKey || tok } : {}),
               ...(isOAuth ? { authMode: 'oauth' as const } : {}),
-              ...(oauthHeaders || magpieRuntime?.headers
-                ? { headers: { ...(oauthHeaders ?? {}), ...(magpieRuntime?.headers ?? {}) } }
-                : {}),
+              ...(mergedHdrs ? { headers: mergedHdrs } : {}),
             },
             customFetch ?? this.opts.fetchImpl,
           );
+    };
 
     const decisionKind = !useDemo
       ? detectDecisionProviderKind(
@@ -2201,8 +2295,8 @@ export class ModelRouter {
       if (isDecisionTest) {
         const epOverride = savedProvider?.extraEndpoints?.decision?.trim() || undefined;
         const mergedHeaders =
-          oauthHeaders || magpieRuntime?.headers || savedProvider?.headers
-            ? { ...(savedProvider?.headers ?? {}), ...(oauthHeaders ?? {}), ...(magpieRuntime?.headers ?? {}) }
+          oauthHeaders || magpieRuntime?.headers || baseCredHeaders
+            ? { ...(baseCredHeaders ?? {}), ...(oauthHeaders ?? {}), ...(magpieRuntime?.headers ?? {}) }
             : undefined;
         const buildDecisionTestProvider = (tok?: string, customFetch?: FetchLike): DecisionProvider => {
           const effBase = magpieRuntime?.baseUrl || baseUrl;
@@ -2551,7 +2645,9 @@ export class ModelRouter {
     const isGeminiNative =
       (oauthProviderId === 'google-gemini' || baseUrl.toLowerCase().includes('generativelanguage.googleapis.com')) &&
       !baseUrl.toLowerCase().includes('/openai');
-    let apiKey = opts.apiKey || provider?.apiKey;
+    let apiKey =
+      normalizeApiKeyInput(opts.apiKey) ??
+      (provider ? resolveActiveProviderCredentials(provider).apiKey : undefined);
     let chatgptAccountId: string | null = null;
     const syncedAtMs = Date.now();
 
