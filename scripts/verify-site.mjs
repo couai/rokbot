@@ -74,6 +74,10 @@ const htmlFiles = [
   path.join(SITE_DIR, 'en/index.html'),
   path.join(SITE_DIR, 'changelog/index.html'),
   path.join(SITE_DIR, 'en/changelog/index.html'),
+  path.join(SITE_DIR, 'blog/index.html'),
+  path.join(SITE_DIR, 'en/blog/index.html'),
+  path.join(SITE_DIR, 'blog/7-agent-runtime-patterns/index.html'),
+  path.join(SITE_DIR, 'en/blog/7-agent-runtime-patterns/index.html'),
   path.join(SITE_DIR, '404.html'),
 ];
 

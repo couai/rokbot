@@ -43,11 +43,15 @@ import {
   USAGE_COMPOSITION_COLORS,
   contextHealthColor,
   formatClockTime,
+  formatCacheHitPct,
   formatCompactCount,
   formatDeltaPct,
   formatKindLabel,
   formatLatencyMs,
+  formatSpeedTps,
   formatTokenShort,
+  resolveRequestCacheHitRate,
+  resolveRequestOutputTps,
   normalizeContextBreakdown,
   resolveContextCategoryStyle,
   usageSeriesColor,
@@ -2049,6 +2053,24 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
                   <div className="divide-y divide-[var(--rok-border-subtle)]">
                     {recentItems.map((it, idx) => {
                       const failed = String(it.status ?? '').toLowerCase() === 'error' || String(it.status ?? '').toLowerCase() === 'failed';
+                      const reqInput = Number(it.input ?? 0);
+                      const reqOutput = Number(it.output ?? 0);
+                      const reqCached = Number(it.cached ?? 0);
+                      const reqDurationMs =
+                        typeof it.durationMs === 'number' && Number.isFinite(it.durationMs) ? it.durationMs : null;
+                      const reqTtftMs =
+                        typeof it.ttftMs === 'number' && Number.isFinite(it.ttftMs) ? it.ttftMs : null;
+                      const reqCacheHitRate = resolveRequestCacheHitRate({
+                        cacheHitRate: it.cacheHitRate,
+                        cached: reqCached,
+                        input: reqInput,
+                      });
+                      const reqOutputTps = resolveRequestOutputTps({
+                        outputTokensPerSec: it.outputTokensPerSec,
+                        output: reqOutput,
+                        generationMs: it.generationMs,
+                        durationMs: reqDurationMs,
+                      });
                       return (
                         <div key={String(it.id ?? idx)} className="py-1.5 first:pt-0 last:pb-0 space-y-0.5 text-[11px]">
                           <div className="flex items-center justify-between gap-2">
@@ -2066,15 +2088,26 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
                               {formatClockTime((it.at as string | undefined) ?? (it.createdAtMs as number | undefined))}
                             </span>
                           </div>
-                          <div className="flex items-center justify-between gap-2 font-mono tabular-nums text-[10.5px] text-[var(--rok-text-muted)] pl-3.5">
-                            <span>{formatLatencyMs(typeof it.durationMs === 'number' ? it.durationMs : null)}</span>
-                            <span>
-                              <span className="text-[#2A78D6]">{Number(it.input ?? 0).toLocaleString()}↑</span>
-                              {Number(it.cached ?? 0) > 0 && (
-                                <span className="text-[#1BAF7A] ml-1.5">⚡{Number(it.cached).toLocaleString()}</span>
-                              )}
-                              <span className="text-[#EB6834] ml-1.5">{Number(it.output ?? 0).toLocaleString()}↓</span>
+                          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono tabular-nums text-[10.5px] text-[var(--rok-text-muted)] pl-3.5">
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="text-[#2A78D6]" title={`${reqInput.toLocaleString()} tokens`}>
+                                {formatTokenShort(reqInput)}↑
+                              </span>
+                              <span className="text-[#EB6834]" title={`${reqOutput.toLocaleString()} tokens`}>
+                                {formatTokenShort(reqOutput)}↓
+                              </span>
+                              <span
+                                className={reqCacheHitRate !== null && reqCacheHitRate > 0 ? 'text-[#1BAF7A]' : undefined}
+                                title={`${reqCached.toLocaleString()} / ${reqInput.toLocaleString()} tokens`}
+                              >
+                                {bi('缓存', 'Cache', lang)} {formatCacheHitPct(reqCacheHitRate)}
+                              </span>
                             </span>
+                            <span>{formatLatencyMs(reqDurationMs)}</span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono tabular-nums text-[10px] text-[var(--rok-text-muted)] pl-3.5">
+                            <span>{bi('首字', 'TTFT', lang)} {formatLatencyMs(reqTtftMs)}</span>
+                            <span>{bi('速度', 'Speed', lang)} {formatSpeedTps(reqOutputTps)}</span>
                           </div>
                         </div>
                       );

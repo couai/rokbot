@@ -1,3 +1,4 @@
+import { CUA_LONG_RUNNING_THRESHOLD_MS } from '@/lib/cua-visibility';
 import {
   DESKTOP_BRIDGE_VERSION,
   type CuaActionLogEntry,
@@ -26,7 +27,7 @@ export type DemoOverlayCommand =
   | 'settings-search';
 
 export interface DemoDesktopBridgeController {
-  startDemoCuaTask: (lang?: DemoLang) => CuaDriverSnapshot;
+  startDemoCuaTask: (lang?: DemoLang, agentId?: string) => CuaDriverSnapshot;
   stopDemoCuaTask: (reason?: string) => CuaDriverSnapshot;
   setLang: (lang: DemoLang) => void;
   getCuaStatus: () => CuaDriverSnapshot;
@@ -118,6 +119,7 @@ export function installDemoDesktopBridge(
   let runtimePrefs: DesktopRuntimePreferences = {
     spellCheckEnabled: true,
     hardwareAccelerationEnabled: true,
+    cuaIndicatorEnabled: true,
     tailcatEnabled: true,
     openAtLogin: false,
     language: lang,
@@ -246,11 +248,16 @@ export function installDemoDesktopBridge(
     (action: 'hangup' | 'toggle-mute' | 'focus-chat' | 'toggle-vision') => void
   >();
   const notifyListeners = new Set<(prefs: DesktopNotificationPreferences) => void>();
+  const runtimePrefsListeners = new Set<(prefs: DesktopRuntimePreferences) => void>();
   const overlayCommandListeners = new Set<(cmd: DemoOverlayCommand) => void>();
 
   const emitCua = () => {
     cuaStatus = { ...cuaStatus, updatedAtMs: Date.now() };
-    const snap = { ...cuaStatus, activeTask: cuaStatus.activeTask ? { ...cuaStatus.activeTask } : undefined };
+    const snap = {
+      ...cuaStatus,
+      activeTask: cuaStatus.activeTask ? { ...cuaStatus.activeTask } : undefined,
+      activeTasks: cuaStatus.activeTasks ? cuaStatus.activeTasks.map((t) => ({ ...t })) : undefined,
+    };
     for (const cb of cuaListeners) {
       try {
         cb(snap);
@@ -317,26 +324,30 @@ export function installDemoDesktopBridge(
     return arr[(Math.max(1, step) - 1) % arr.length]!;
   };
 
-  const startDemoCuaTask = (overrideLang?: DemoLang): CuaDriverSnapshot => {
+  const startDemoCuaTask = (overrideLang?: DemoLang, agentId = 'atlas'): CuaDriverSnapshot => {
     if (overrideLang) lang = overrideLang;
     clearCuaTimer();
     const totalSteps = 4;
     let stepIndex = 1;
-    const startedAtMs = Date.now();
+    const startedAtMs = Date.now() - CUA_LONG_RUNNING_THRESHOLD_MS;
+    const initialTask = {
+      action: 'boxd.gui_verify',
+      summary: stepSummary(stepIndex, lang),
+      startedAtMs,
+      stepIndex,
+      totalSteps,
+      previewDataUrl: buildSyntheticPreviewSvg(stepIndex, totalSteps, lang === 'en'),
+      agentId,
+      conversationAgentId: agentId,
+    };
     cuaStatus = {
       ...cuaStatus,
       enabled: true,
       available: true,
       running: true,
       emergencyStopped: false,
-      activeTask: {
-        action: 'boxd.gui_verify',
-        summary: stepSummary(stepIndex, lang),
-        startedAtMs,
-        stepIndex,
-        totalSteps,
-        previewDataUrl: buildSyntheticPreviewSvg(stepIndex, totalSteps, lang === 'en'),
-      },
+      activeTask: initialTask,
+      activeTasks: [initialTask],
     };
     emitCua();
 
@@ -346,16 +357,20 @@ export function installDemoDesktopBridge(
         return;
       }
       stepIndex = stepIndex >= totalSteps ? 1 : stepIndex + 1;
+      const nextTask = {
+        action: 'boxd.gui_verify',
+        summary: stepSummary(stepIndex, lang),
+        startedAtMs,
+        stepIndex,
+        totalSteps,
+        previewDataUrl: buildSyntheticPreviewSvg(stepIndex, totalSteps, lang === 'en'),
+        agentId,
+        conversationAgentId: agentId,
+      };
       cuaStatus = {
         ...cuaStatus,
-        activeTask: {
-          action: 'boxd.gui_verify',
-          summary: stepSummary(stepIndex, lang),
-          startedAtMs,
-          stepIndex,
-          totalSteps,
-          previewDataUrl: buildSyntheticPreviewSvg(stepIndex, totalSteps, lang === 'en'),
-        },
+        activeTask: nextTask,
+        activeTasks: [nextTask],
       };
       emitCua();
     }, 2400);
@@ -370,6 +385,7 @@ export function installDemoDesktopBridge(
       running: false,
       emergencyStopped: true,
       activeTask: undefined,
+      activeTasks: undefined,
     };
     emitCua();
     return { ...cuaStatus };
@@ -420,6 +436,12 @@ export function installDemoDesktopBridge(
       dismissUpdateRestart: async () => undefined,
       quitAndInstallUpdate: async () => undefined,
       getRuntimePreferences: async () => ({ ...runtimePrefs }),
+      onRuntimePreferencesChanged: (cb) => {
+        runtimePrefsListeners.add(cb);
+        return () => {
+          runtimePrefsListeners.delete(cb);
+        };
+      },
       setSpellCheckEnabled: async (enabled) => {
         runtimePrefs = { ...runtimePrefs, spellCheckEnabled: enabled };
         return { ...runtimePrefs };
@@ -427,6 +449,18 @@ export function installDemoDesktopBridge(
       setHardwareAccelerationEnabled: async (enabled) => {
         runtimePrefs = { ...runtimePrefs, hardwareAccelerationEnabled: enabled };
         return { ...runtimePrefs };
+      },
+      setCuaIndicatorEnabled: async (enabled) => {
+        runtimePrefs = { ...runtimePrefs, cuaIndicatorEnabled: enabled };
+        const snap = { ...runtimePrefs };
+        for (const cb of runtimePrefsListeners) {
+          try {
+            cb(snap);
+          } catch {
+            // ignore listener errors
+          }
+        }
+        return snap;
       },
       getOpenAtLogin: async () => Boolean(runtimePrefs.openAtLogin),
       setOpenAtLogin: async (enabled) => {
@@ -646,13 +680,35 @@ export function installDemoDesktopBridge(
     callBar: {
       getState: async () => ({ ...callBarState }),
       show: async (state) => {
-        callBarState = { ...callBarState, ...state, visible: true };
+        const wasVisible = callBarState.visible;
+        const nextShowSeq = wasVisible ? (callBarState.showSeq ?? 1) : (callBarState.showSeq ?? 0) + 1;
+        const base: DesktopCallBarState = wasVisible
+          ? callBarState
+          : {
+              ...callBarState,
+              phase: 'connecting',
+              activity: 'quiet',
+              elapsedSec: 0,
+              caption: undefined,
+              transcript: undefined,
+              streamingText: undefined,
+            };
+        callBarState = { ...base, ...state, visible: true, showSeq: nextShowSeq };
         emitCallBar();
         triggerOverlayCommand('call-bar');
         return { ...callBarState };
       },
       hide: async () => {
-        callBarState = { ...callBarState, visible: false };
+        callBarState = {
+          ...callBarState,
+          visible: false,
+          phase: 'ended',
+          activity: 'quiet',
+          elapsedSec: 0,
+          caption: undefined,
+          transcript: undefined,
+          streamingText: undefined,
+        };
         emitCallBar();
         return { ...callBarState };
       },
@@ -763,13 +819,15 @@ export function installDemoDesktopBridge(
       if (cuaStatus.running && cuaStatus.activeTask) {
         const step = cuaStatus.activeTask.stepIndex ?? 1;
         const total = cuaStatus.activeTask.totalSteps ?? 4;
+        const nextTask = {
+          ...cuaStatus.activeTask,
+          summary: stepSummary(step, lang),
+          previewDataUrl: buildSyntheticPreviewSvg(step, total, lang === 'en'),
+        };
         cuaStatus = {
           ...cuaStatus,
-          activeTask: {
-            ...cuaStatus.activeTask,
-            summary: stepSummary(step, lang),
-            previewDataUrl: buildSyntheticPreviewSvg(step, total, lang === 'en'),
-          },
+          activeTask: nextTask,
+          activeTasks: [nextTask],
         };
         emitCua();
       }

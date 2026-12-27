@@ -54,6 +54,7 @@ export async function syncWindowsAutoStartRegistry(enabled: boolean, exePath: st
 export const DEFAULT_RUNTIME_PREFERENCES: DesktopRuntimePreferences = {
   spellCheckEnabled: true,
   hardwareAccelerationEnabled: true,
+  cuaIndicatorEnabled: true,
 };
 
 /**
@@ -73,6 +74,10 @@ export function readRuntimePreferencesSync(filePath: string): DesktopRuntimePref
         typeof parsed.hardwareAccelerationEnabled === 'boolean'
           ? parsed.hardwareAccelerationEnabled
           : DEFAULT_RUNTIME_PREFERENCES.hardwareAccelerationEnabled,
+      cuaIndicatorEnabled:
+        typeof parsed.cuaIndicatorEnabled === 'boolean'
+          ? parsed.cuaIndicatorEnabled
+          : DEFAULT_RUNTIME_PREFERENCES.cuaIndicatorEnabled,
     };
   } catch {
     return { ...DEFAULT_RUNTIME_PREFERENCES };
@@ -234,6 +239,12 @@ export class DesktopRuntimeSettingsStore {
     return this.get();
   }
 
+  async setCuaIndicatorEnabled(enabled: boolean): Promise<DesktopRuntimePreferences> {
+    this.prefs = { ...this.prefs, cuaIndicatorEnabled: Boolean(enabled) };
+    await this.persist();
+    return this.get();
+  }
+
   getThemeSource(): DesktopThemeSource | undefined {
     return this.themeSource;
   }
@@ -328,6 +339,7 @@ export class DesktopRuntimeSettingsStore {
         {
           spellCheckEnabled: this.prefs.spellCheckEnabled,
           hardwareAccelerationEnabled: this.prefs.hardwareAccelerationEnabled,
+          cuaIndicatorEnabled: this.prefs.cuaIndicatorEnabled !== false,
           openAtLogin: this.openAtLogin,
           tailcatEnabled: this.tailcatEnabled,
           ...(this.themeSource ? { themeSource: this.themeSource } : {}),

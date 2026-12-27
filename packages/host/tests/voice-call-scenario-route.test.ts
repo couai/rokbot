@@ -3,6 +3,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import WebSocket from 'ws';
 import { ScenarioKeySchema } from '@rokbot/protocol';
 import { createHostServer, type HostServer } from '../src/server/app.js';
 
@@ -21,10 +22,81 @@ afterEach(async () => {
 interface RecordedCall {
   model: string;
   messages: Array<{ role: string; content: unknown; tool_calls?: unknown[] }>;
-  tools?: unknown[];
+  tools?: Array<{ type: string; function?: { name: string } }>;
+  reasoning_effort?: string;
 }
 
-function startMockOpenAi() {
+type MockHandler = (
+  body: RecordedCall,
+  callIndex: number,
+  res: http.ServerResponse,
+) => void | Promise<void>;
+
+function writeSseReply(res: http.ServerResponse, reply: string, usage = true) {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+  res.write(
+    `data: ${JSON.stringify({
+      id: 'chatcmpl-voice-test',
+      object: 'chat.completion.chunk',
+      choices: [{ index: 0, delta: { role: 'assistant', content: reply }, finish_reason: null }],
+    })}\n\n`,
+  );
+  res.write(
+    `data: ${JSON.stringify({
+      id: 'chatcmpl-voice-test',
+      object: 'chat.completion.chunk',
+      choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+      ...(usage ? { usage: { prompt_tokens: 120, completion_tokens: 12, total_tokens: 132 } } : {}),
+    })}\n\n`,
+  );
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
+function writeSseToolCall(
+  res: http.ServerResponse,
+  toolCall: { id: string; name: string; arguments: Record<string, unknown> },
+) {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+  res.write(
+    `data: ${JSON.stringify({
+      id: 'chatcmpl-voice-tool',
+      object: 'chat.completion.chunk',
+      choices: [
+        {
+          index: 0,
+          delta: {
+            role: 'assistant',
+            tool_calls: [
+              {
+                index: 0,
+                id: toolCall.id,
+                type: 'function',
+                function: {
+                  name: toolCall.name,
+                  arguments: JSON.stringify(toolCall.arguments),
+                },
+              },
+            ],
+          },
+          finish_reason: null,
+        },
+      ],
+    })}\n\n`,
+  );
+  res.write(
+    `data: ${JSON.stringify({
+      id: 'chatcmpl-voice-tool',
+      object: 'chat.completion.chunk',
+      choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+      usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+    })}\n\n`,
+  );
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
+function startMockOpenAi(handler?: MockHandler) {
   return new Promise<{ url: string; calls: RecordedCall[]; close: () => Promise<void> }>((resolve) => {
     const calls: RecordedCall[] = [];
     const srv = http.createServer(async (req, res) => {
@@ -32,26 +104,13 @@ function startMockOpenAi() {
         const chunks: Buffer[] = [];
         for await (const ch of req) chunks.push(ch as Buffer);
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as RecordedCall;
+        const idx = calls.length;
         calls.push(body);
-        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
-        const reply = `Reply from ${body.model}`;
-        res.write(
-          `data: ${JSON.stringify({
-            id: 'chatcmpl-voice-test',
-            object: 'chat.completion.chunk',
-            choices: [{ index: 0, delta: { role: 'assistant', content: reply }, finish_reason: null }],
-          })}\n\n`,
-        );
-        res.write(
-          `data: ${JSON.stringify({
-            id: 'chatcmpl-voice-test',
-            object: 'chat.completion.chunk',
-            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-            usage: { prompt_tokens: 120, completion_tokens: 12, total_tokens: 132 },
-          })}\n\n`,
-        );
-        res.write('data: [DONE]\n\n');
-        res.end();
+        if (handler) {
+          await handler(body, idx, res);
+          return;
+        }
+        writeSseReply(res, `Reply from ${body.model}`);
         return;
       }
       res.writeHead(404);
@@ -66,20 +125,29 @@ function startMockOpenAi() {
   });
 }
 
-describe('voiceCall scenario route (lightweight voice sidecar)', () => {
-  it('routes streamVoiceTurn to scenarioRoutes.voiceCall with sanitized history and no tools when configured', async () => {
+function createServerAndAdmin() {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-voice-route-'));
+  tmpDirs.push(dataDir);
+  const server = createHostServer({ dataDir, port: 0, forceDemoLlm: false });
+  servers.push(server);
+  const admin = server.auth.setupFirstRun({
+    username: 'admin',
+    displayName: 'Admin',
+    password: 'password123',
+  });
+  return { server, admin, dataDir };
+}
+
+function getToolNames(call: RecordedCall): string[] {
+  return (call.tools ?? []).map((t) => t.function?.name ?? '').filter(Boolean);
+}
+
+describe('voice frontdesk architecture & dedicated voice call model routing', () => {
+  it('uses scenarioRoutes.voiceCall with sanitized history and lightweight orchestration tools only', async () => {
     expect(ScenarioKeySchema.safeParse('voiceCall').success).toBe(true);
 
     const mock = await startMockOpenAi();
-    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-voice-route-'));
-    tmpDirs.push(dataDir);
-    const server = createHostServer({ dataDir, port: 0, forceDemoLlm: false });
-    servers.push(server);
-    const admin = server.auth.setupFirstRun({
-      username: 'admin',
-      displayName: 'Admin',
-      password: 'password123',
-    });
+    const { server, admin } = createServerAndAdmin();
 
     server.db.saveModelConfig(
       {
@@ -91,6 +159,7 @@ describe('voiceCall scenario route (lightweight voice sidecar)', () => {
         ],
         defaultRoute: { profileId: 'prof-primary', effort: 'medium', fallbacks: [] },
         botRoutes: {},
+        botVoiceRoutes: {},
         scenarioRoutes: {
           voiceCall: { profileId: 'prof-voice', effort: 'default' },
         },
@@ -134,7 +203,10 @@ describe('voiceCall scenario route (lightweight voice sidecar)', () => {
       'What tea do I like?',
       (d) => deltas.push(d),
       undefined,
-      [{ speaker: 'user', text: 'Hey there' }, { speaker: 'assistant', text: 'Hi, how can I help?' }],
+      [
+        { speaker: 'user', text: 'Hey there' },
+        { speaker: 'assistant', text: 'Hi, how can I help?' },
+      ],
     );
 
     expect(res.ok).toBe(true);
@@ -144,14 +216,21 @@ describe('voiceCall scenario route (lightweight voice sidecar)', () => {
     expect(mock.calls).toHaveLength(1);
     const call = mock.calls[0]!;
     expect(call.model).toBe('voice-fast-chat');
-    expect(!call.tools || call.tools.length === 0).toBe(true);
-    // Tool history must be stripped in voice sidecar mode
+    // Only lightweight voice orchestration tools are exposed (never heavy computer/box tools)
+    const toolNames = getToolNames(call);
+    expect(toolNames).toContain('DispatchToMainThread');
+    expect(toolNames).toContain('CheckMainThreadStatus');
+    expect(toolNames).toContain('CancelMainThreadTask');
+    expect(toolNames).not.toContain('HostSystemInfo');
+    expect(toolNames).not.toContain('box_exec');
+    // Tool history must be stripped in voice frontdesk mode
     expect(call.messages.some((m) => m.role === 'tool')).toBe(false);
     expect(call.messages.some((m) => Array.isArray(m.tool_calls) && m.tool_calls.length > 0)).toBe(false);
     // Prior text conversation + prior call turns are preserved
     const serialized = JSON.stringify(call.messages);
     expect(serialized).toContain('oolong');
     expect(serialized).toContain('Hi, how can I help?');
+    expect(serialized).toContain('[Main thread live status]');
 
     // Usage recorded under kind='voice' with the voiceCall model
     const usageRows = server.db.db
@@ -161,28 +240,21 @@ describe('voiceCall scenario route (lightweight voice sidecar)', () => {
     expect(usageRows[0]?.model).toBe('voice-fast-chat');
   });
 
-  it('keeps default behavior (primary model + tools) when scenarioRoutes.voiceCall is unset', async () => {
+  it('defaults to Bot model (with sanitized history and lightweight tools) when no voice model is set', async () => {
     const mock = await startMockOpenAi();
-    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-voice-default-'));
-    tmpDirs.push(dataDir);
-    const server = createHostServer({ dataDir, port: 0, forceDemoLlm: false });
-    servers.push(server);
-    const admin = server.auth.setupFirstRun({
-      username: 'admin',
-      displayName: 'Admin',
-      password: 'password123',
-    });
+    const { server, admin } = createServerAndAdmin();
 
     server.db.saveModelConfig(
       {
         version: 1,
         providers: [{ id: 'p-mock', name: 'Mock', apiFormat: 'openai', baseUrl: mock.url, apiKey: 'sk-test' }],
         profiles: [
-          { id: 'prof-primary', name: 'Primary', providerId: 'p-mock', model: 'primary-heavy-model' },
-          { id: 'prof-voice', name: 'VoiceFast', providerId: 'p-mock', model: 'voice-fast-chat' },
+          { id: 'prof-default', name: 'Default', providerId: 'p-mock', model: 'default-model' },
+          { id: 'prof-bot', name: 'BotModel', providerId: 'p-mock', model: 'bot-own-model' },
         ],
-        defaultRoute: { profileId: 'prof-primary', effort: 'medium', fallbacks: [] },
-        botRoutes: {},
+        defaultRoute: { profileId: 'prof-default', effort: 'high', fallbacks: [] },
+        botRoutes: { main: { profileId: 'prof-bot', effort: 'high', fallbacks: [] } },
+        botVoiceRoutes: {},
         scenarioRoutes: {},
       },
       'ok',
@@ -191,44 +263,79 @@ describe('voiceCall scenario route (lightweight voice sidecar)', () => {
 
     const res = await server.kernel.streamVoiceTurn('main', admin.id, 'Hello', () => {});
     expect(res.ok).toBe(true);
-    expect(res.text).toBe('Reply from primary-heavy-model');
+    expect(res.text).toBe('Reply from bot-own-model');
     expect(mock.calls).toHaveLength(1);
-    expect(mock.calls[0]!.model).toBe('primary-heavy-model');
-    expect(Array.isArray(mock.calls[0]!.tools) && mock.calls[0]!.tools!.length > 0).toBe(true);
+    const call = mock.calls[0]!;
+    expect(call.model).toBe('bot-own-model');
+    // High effort inherited from main chat route is downgraded for low-latency voice turns
+    expect(call.reasoning_effort).toBe('low');
+    const toolNames = getToolNames(call);
+    expect(toolNames).toContain('DispatchToMainThread');
+    expect(toolNames).not.toContain('HostSystemInfo');
   });
 
-  it('normalizes leading assistant turns and merges consecutive same-role turns in voice sidecar mode', async () => {
+  it('enforces precedence botVoiceRoutes > scenarioRoutes.voiceCall > botRoutes > defaultRoute and skips stale IDs', async () => {
     const mock = await startMockOpenAi();
-    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-voice-norm-'));
-    tmpDirs.push(dataDir);
-    const server = createHostServer({ dataDir, port: 0, forceDemoLlm: false });
-    servers.push(server);
-    const admin = server.auth.setupFirstRun({
-      username: 'admin',
-      displayName: 'Admin',
-      password: 'password123',
-    });
+    const { server, admin } = createServerAndAdmin();
 
     server.db.saveModelConfig(
       {
         version: 1,
         providers: [{ id: 'p-mock', name: 'Mock', apiFormat: 'openai', baseUrl: mock.url, apiKey: 'sk-test' }],
         profiles: [
-          { id: 'prof-primary', name: 'Primary', providerId: 'p-mock', model: 'primary-heavy-model' },
-          { id: 'prof-voice', name: 'VoiceFast', providerId: 'p-mock', model: 'voice-fast-chat' },
+          { id: 'prof-default', name: 'Default', providerId: 'p-mock', model: 'default-model' },
+          { id: 'prof-bot', name: 'Bot', providerId: 'p-mock', model: 'bot-model' },
+          { id: 'prof-global-voice', name: 'GlobalVoice', providerId: 'p-mock', model: 'global-voice-model' },
+          { id: 'prof-bot-voice', name: 'BotVoice', providerId: 'p-mock', model: 'bot-voice-model' },
         ],
-        defaultRoute: { profileId: 'prof-primary', effort: 'medium', fallbacks: [] },
-        botRoutes: {},
-        scenarioRoutes: {
-          voiceCall: { profileId: 'prof-voice', effort: 'default' },
-        },
+        defaultRoute: { profileId: 'prof-default', effort: 'default', fallbacks: [] },
+        botRoutes: { main: { profileId: 'prof-bot', effort: 'default', fallbacks: [] } },
+        botVoiceRoutes: { main: { profileId: 'prof-bot-voice', effort: 'default' } },
+        scenarioRoutes: { voiceCall: { profileId: 'prof-global-voice', effort: 'default' } },
       },
       'ok',
       null,
     );
 
-    // Seed 13 messages so .slice(-12) starts on an assistant turn ('a-0'), and insert a tool-only assistant turn
-    // between two user messages so consecutive user turns appear after tool stripping.
+    const r1 = await server.kernel.streamVoiceTurn('main', admin.id, 'hi 1', () => {});
+    expect(r1.text).toBe('Reply from bot-voice-model');
+
+    // Stale botVoiceRoutes entry falls back to global scenarioRoutes.voiceCall
+    server.db.mutateModelConfig((cfg) => {
+      cfg.botVoiceRoutes = { main: { profileId: 'prof-stale-missing', effort: 'default' } };
+      return { config: cfg, result: null };
+    });
+    const r2 = await server.kernel.streamVoiceTurn('main', admin.id, 'hi 2', () => {});
+    expect(r2.text).toBe('Reply from global-voice-model');
+
+    // Stale global scenarioRoutes.voiceCall falls back to botRoutes[main]
+    server.db.mutateModelConfig((cfg) => {
+      cfg.botVoiceRoutes = {};
+      cfg.scenarioRoutes = { voiceCall: { profileId: 'prof-deleted-global', effort: 'default' } };
+      return { config: cfg, result: null };
+    });
+    const r3 = await server.kernel.streamVoiceTurn('main', admin.id, 'hi 3', () => {});
+    expect(r3.text).toBe('Reply from bot-model');
+  });
+
+  it('normalizes leading assistant turns and merges consecutive same-role turns even without a dedicated voice route', async () => {
+    const mock = await startMockOpenAi();
+    const { server, admin } = createServerAndAdmin();
+
+    server.db.saveModelConfig(
+      {
+        version: 1,
+        providers: [{ id: 'p-mock', name: 'Mock', apiFormat: 'openai', baseUrl: mock.url, apiKey: 'sk-test' }],
+        profiles: [{ id: 'prof-primary', name: 'Primary', providerId: 'p-mock', model: 'primary-model' }],
+        defaultRoute: { profileId: 'prof-primary', effort: 'medium', fallbacks: [] },
+        botRoutes: {},
+        botVoiceRoutes: {},
+        scenarioRoutes: {},
+      },
+      'ok',
+      null,
+    );
+
     server.db.appendTranscriptEntry('main', {
       id: 'u-0',
       kind: 'message',
@@ -255,7 +362,6 @@ describe('voiceCall scenario route (lightweight voice sidecar)', () => {
         content: `Assistant turn ${i}`,
       } as never);
     }
-    // Consecutive user turns separated only by a tool-only assistant turn
     server.db.appendTranscriptEntry('main', {
       id: 'u-tool-a',
       kind: 'message',
@@ -289,7 +395,6 @@ describe('voiceCall scenario route (lightweight voice sidecar)', () => {
       content: 'All healthy.',
     } as never);
 
-    // Also include consecutive user priorCallTurns ending with user right before voicePrompt (user)
     const res = await server.kernel.streamVoiceTurn(
       'main',
       admin.id,
@@ -307,60 +412,339 @@ describe('voiceCall scenario route (lightweight voice sidecar)', () => {
     expect(mock.calls).toHaveLength(1);
     const nonSys = mock.calls[0]!.messages.filter((m) => m.role !== 'system');
     expect(nonSys.length).toBeGreaterThan(0);
-    // 1) Never starts with assistant
     expect(nonSys[0]!.role).toBe('user');
     expect(JSON.stringify(nonSys)).not.toContain('Leading assistant after slice');
-    // 2) Strictly alternating user/assistant roles (no adjacent same-role turns)
     for (let i = 1; i < nonSys.length; i++) {
       expect(nonSys[i]!.role).not.toBe(nonSys[i - 1]!.role);
     }
-    // 3) Consecutive same-role content merged with '\n\n'
     const mergedToolUsers = nonSys.find(
       (m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('Check disk space'),
     );
     expect(mergedToolUsers?.content).toContain('Check disk space\n\nAnd check memory too');
-
     const finalUser = nonSys[nonSys.length - 1]!;
     expect(finalUser.role).toBe('user');
     expect(String(finalUser.content)).toContain('First call user turn\n\nSecond call user turn\n\n[Voice call');
     expect(String(finalUser.content)).toContain('Final caller question');
   });
 
-  it('ignores stale scenarioRoutes.voiceCall.profileId missing from config.profiles', async () => {
-    const mock = await startMockOpenAi();
-    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-voice-stale-'));
-    tmpDirs.push(dataDir);
-    const server = createHostServer({ dataDir, port: 0, forceDemoLlm: false });
-    servers.push(server);
-    const admin = server.auth.setupFirstRun({
-      username: 'admin',
-      displayName: 'Admin',
-      password: 'password123',
+  it('dispatches action requests asynchronously to main thread via DispatchToMainThread with live screen attachment', async () => {
+    let voiceCalls = 0;
+    const mock = await startMockOpenAi((body, _idx, res) => {
+      if (body.model === 'voice-fast-chat') {
+        if (voiceCalls === 0) {
+          voiceCalls++;
+          writeSseToolCall(res, {
+            id: 'call_dispatch_1',
+            name: 'DispatchToMainThread',
+            arguments: { task: '打开 MBP 上的 Safari 检查当前网页', includeLiveScreen: true },
+          });
+          return;
+        }
+        writeSseReply(res, '好的，我已经在后台帮你派发操作任务了。');
+        return;
+      }
+      writeSseReply(res, '主线程已收到并执行完毕。');
     });
 
+    const { server, admin } = createServerAndAdmin();
     server.db.saveModelConfig(
       {
         version: 1,
         providers: [{ id: 'p-mock', name: 'Mock', apiFormat: 'openai', baseUrl: mock.url, apiKey: 'sk-test' }],
         profiles: [
           { id: 'prof-primary', name: 'Primary', providerId: 'p-mock', model: 'primary-heavy-model' },
+          { id: 'prof-voice', name: 'VoiceFast', providerId: 'p-mock', model: 'voice-fast-chat' },
         ],
-        defaultRoute: { profileId: 'prof-primary', effort: 'medium', fallbacks: [] },
+        defaultRoute: { profileId: 'prof-primary', effort: 'default', fallbacks: [] },
         botRoutes: {},
-        scenarioRoutes: {
-          voiceCall: { profileId: 'prof-deleted-stale', effort: 'default' },
-        },
+        botVoiceRoutes: {},
+        scenarioRoutes: { voiceCall: { profileId: 'prof-voice', effort: 'default' } },
       },
       'ok',
       null,
     );
 
-    const res = await server.kernel.streamVoiceTurn('main', admin.id, 'Still works?', () => {});
+    const fakePngBase64 = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString('base64');
+    const res = await server.kernel.streamVoiceTurn(
+      'main',
+      admin.id,
+      '帮我操作 MBP 打开 Safari',
+      () => {},
+      undefined,
+      [],
+      { images: [{ mimeType: 'image/png', base64: fakePngBase64 }], note: 'app: "Finder"' },
+    );
+
     expect(res.ok).toBe(true);
-    expect(res.text).toBe('Reply from primary-heavy-model');
-    expect(mock.calls).toHaveLength(1);
-    expect(mock.calls[0]!.model).toBe('primary-heavy-model');
-    // Primary fallback keeps full tool access instead of silently disabling tools
-    expect(Array.isArray(mock.calls[0]!.tools) && mock.calls[0]!.tools!.length > 0).toBe(true);
+    expect(res.dispatchedToMainThread).toBe(true);
+    expect(res.text).toContain('后台');
+
+    await server.kernel.drainAgent('main');
+    const tail = server.db.getTranscriptTail('main', undefined, 20).entries;
+    expect(tail.some((e) => e.kind === 'user-attachment')).toBe(true);
+    expect(
+      tail.some(
+        (e) =>
+          e.kind === 'message' &&
+          (e as { role?: string; content?: string }).role === 'user' &&
+          String((e as { content?: string }).content).includes('打开 MBP 上的 Safari'),
+      ),
+    ).toBe(true);
+    expect(mock.calls.some((c) => c.model === 'primary-heavy-model')).toBe(true);
+  });
+
+  it('handles CancelMainThreadTask and injects [Main thread live status] including pending approvals', async () => {
+    let voiceCalls = 0;
+    const mock = await startMockOpenAi((_body, _idx, res) => {
+      if (voiceCalls === 0) {
+        voiceCalls++;
+        writeSseToolCall(res, {
+          id: 'call_cancel_1',
+          name: 'CancelMainThreadTask',
+          arguments: { reason: 'user asked to stop' },
+        });
+        return;
+      }
+      writeSseReply(res, '已为你停止后台任务。');
+    });
+
+    const { server, admin } = createServerAndAdmin();
+    server.db.saveModelConfig(
+      {
+        version: 1,
+        providers: [{ id: 'p-mock', name: 'Mock', apiFormat: 'openai', baseUrl: mock.url, apiKey: 'sk-test' }],
+        profiles: [{ id: 'prof-primary', name: 'Primary', providerId: 'p-mock', model: 'voice-model' }],
+        defaultRoute: { profileId: 'prof-primary', effort: 'default', fallbacks: [] },
+        botRoutes: {},
+        botVoiceRoutes: {},
+        scenarioRoutes: {},
+      },
+      'ok',
+      null,
+    );
+
+    const now = Date.now();
+    server.db.db
+      .prepare(
+        `INSERT INTO approvals (id, agent_id, entry_id, approval_type, tool_name, action_signature, tool_args_json, status, expires_at_ms, created_at_ms)
+         VALUES (?, 'main', 'entry-1', 'cua-approval', 'cua_click', 'sig-1', '{}', 'pending', ?, ?)`,
+      )
+      .run('apr-voice-1', now + 60_000, now);
+
+    const res = await server.kernel.streamVoiceTurn('main', admin.id, '停一下别点了', () => {});
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain('停止');
+    const firstPrompt = String(mock.calls[0]?.messages.at(-1)?.content ?? '');
+    expect(firstPrompt).toContain('[Main thread live status]');
+    expect(firstPrompt).toContain('waiting for user approval (cua_click)');
+  });
+
+  it('retries Step 0 once without tools when provider rejects tools with HTTP 400', async () => {
+    let attempt = 0;
+    const mock = await startMockOpenAi((body, _idx, res) => {
+      if (attempt === 0 && Array.isArray(body.tools) && body.tools.length > 0) {
+        attempt++;
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Model does not support tools parameter' } }));
+        return;
+      }
+      writeSseReply(res, 'Retry without tools succeeded');
+    });
+
+    const { server, admin } = createServerAndAdmin();
+    server.db.saveModelConfig(
+      {
+        version: 1,
+        providers: [{ id: 'p-mock', name: 'Mock', apiFormat: 'openai', baseUrl: mock.url, apiKey: 'sk-test' }],
+        profiles: [{ id: 'prof-primary', name: 'Primary', providerId: 'p-mock', model: 'no-tools-local' }],
+        defaultRoute: { profileId: 'prof-primary', effort: 'default', fallbacks: [] },
+        botRoutes: {},
+        botVoiceRoutes: {},
+        scenarioRoutes: {},
+      },
+      'ok',
+      null,
+    );
+
+    const res = await server.kernel.streamVoiceTurn('main', admin.id, 'Hello local model', () => {});
+    expect(res.ok).toBe(true);
+    expect(res.text).toBe('Retry without tools succeeded');
+    expect(mock.calls).toHaveLength(2);
+    expect((mock.calls[0]!.tools ?? []).length).toBeGreaterThan(0);
+    expect((mock.calls[1]!.tools ?? []).length).toBe(0);
+  });
+
+  it('surfaces real voice LLM errors and empty replies via WS instead of fake buildVoiceReply template', async () => {
+    const mock = await startMockOpenAi((_body, idx, res) => {
+      if (idx === 0) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'local backend crashed' } }));
+        return;
+      }
+      // Second call: reasoning-only reply (no spoken text)
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      res.write(
+        `data: ${JSON.stringify({
+          id: 'chatcmpl-think-only',
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: { role: 'assistant', content: '<think>still thinking</think>' }, finish_reason: null }],
+        })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          id: 'chatcmpl-think-only',
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+        })}\n\n`,
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+
+    const { server, admin } = createServerAndAdmin();
+    await server.start(false);
+    // Keyless local provider on botRoutes while defaultRoute stays prov-demo
+    server.db.saveModelConfig(
+      {
+        version: 1,
+        providers: [
+          { id: 'prov-demo', name: 'Demo', apiFormat: 'openai', baseUrl: 'demo://local', apiKey: '' },
+          { id: 'p-local-qwen', name: 'LocalQwen', apiFormat: 'openai', baseUrl: mock.url, apiKey: '' },
+        ],
+        profiles: [
+          { id: 'prof-demo', name: 'Demo', providerId: 'prov-demo', model: 'rokbot-demo-1' },
+          { id: 'prof-qwen', name: 'Local Qwen', providerId: 'p-local-qwen', model: 'local-qwen4' },
+        ],
+        defaultRoute: { profileId: 'prof-demo', effort: 'default', fallbacks: [] },
+        botRoutes: { main: { profileId: 'prof-qwen', effort: 'default', fallbacks: [] } },
+        botVoiceRoutes: {},
+        scenarioRoutes: {},
+      },
+      'ok',
+      null,
+    );
+
+    // Keyless localhost provider on botRoutes must NOT be treated as demo mode
+    expect(server.kernel.isDemoVoiceRoute('main')).toBe(false);
+
+    const sess = server.voice.createSession({
+      agentId: 'main',
+      userId: admin.id,
+      deviceId: 'dev-ws-err',
+      origin: server.url,
+    });
+    const ws = new WebSocket(sess.websocketUrl, ['realtime', `xai-client-secret.${sess.clientSecret}`]);
+    const events: Array<Record<string, unknown>> = [];
+    await new Promise<void>((resolve, reject) => {
+      ws.on('open', () => resolve());
+      ws.on('error', reject);
+    });
+    ws.on('message', (raw) => {
+      events.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+    });
+
+    const waitForCount = async (pred: () => boolean, timeoutMs = 4000) => {
+      const start = Date.now();
+      while (!pred() && Date.now() - start < timeoutMs) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(pred()).toBe(true);
+    };
+
+    // Turn 1: HTTP 500 error -> error event (voice_llm_failed), response.done(failed), NO fake template
+    ws.send(
+      JSON.stringify({
+        type: 'conversation.item.create',
+        item: { role: 'user', content: [{ type: 'input_text', text: '操作MBP' }] },
+      }),
+    );
+    await waitForCount(() => events.filter((e) => e.type === 'response.done').length >= 1);
+    const err1 = events.find((e) => e.type === 'error');
+    expect(err1).toBeTruthy();
+    expect(err1?.code).toBe('voice_llm_failed');
+    expect(JSON.stringify(events)).not.toContain('已收到你的语音消息');
+
+    // Turn 2: reasoning-only empty reply -> error event (voice_empty_reply), NO fake template
+    ws.send(
+      JSON.stringify({
+        type: 'conversation.item.create',
+        item: { role: 'user', content: [{ type: 'input_text', text: '还是没有反应' }] },
+      }),
+    );
+    await waitForCount(() => events.filter((e) => e.type === 'response.done').length >= 2);
+    const err2 = events.filter((e) => e.type === 'error')[1];
+    expect(err2?.code).toBe('voice_empty_reply');
+    expect(String(err2?.message ?? '')).toContain('reasoning');
+    expect(JSON.stringify(events)).not.toContain('已收到你的语音消息');
+
+    ws.close();
+  });
+
+  it('persists and clears voice call models via HTTP endpoints /local/model/summary, /voice-call-route, and /agents/:id/voice-model', async () => {
+    const mock = await startMockOpenAi();
+    const { server } = createServerAndAdmin();
+    await server.start(false);
+    const token = server.auth.login(
+      { deviceName: 'Test', platform: 'desktop', clientDeviceId: 'voice-api-dev', username: 'admin', password: 'password123' },
+      server.url,
+    ).token;
+
+    server.db.saveModelConfig(
+      {
+        version: 1,
+        providers: [{ id: 'p-mock', name: 'Mock', apiFormat: 'openai', baseUrl: mock.url, apiKey: 'sk-test' }],
+        profiles: [
+          { id: 'prof-primary', name: 'Primary', providerId: 'p-mock', model: 'primary-model' },
+          { id: 'prof-voice', name: 'Voice', providerId: 'p-mock', model: 'voice-model' },
+        ],
+        defaultRoute: { profileId: 'prof-primary', effort: 'default', fallbacks: [] },
+        botRoutes: {},
+        botVoiceRoutes: {},
+        scenarioRoutes: {},
+      },
+      'ok',
+      null,
+    );
+
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+    const setGlobal = await fetch(`${server.url}/local/model/voice-call-route`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'prof-voice', effort: 'low' }),
+    });
+    expect(setGlobal.status).toBe(200);
+    expect(await setGlobal.json()).toMatchObject({
+      ok: true,
+      voiceCallRoute: { profileId: 'prof-voice', effort: 'low' },
+    });
+
+    const setBot = await fetch(`${server.url}/local/agents/main/voice-model`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'prof-primary', effort: 'minimal' }),
+    });
+    expect(setBot.status).toBe(200);
+    expect(await setBot.json()).toMatchObject({
+      ok: true,
+      agentId: 'main',
+      route: { profileId: 'prof-primary', effort: 'minimal' },
+    });
+
+    const sumRes = await fetch(`${server.url}/local/model/summary`, { headers });
+    expect(sumRes.status).toBe(200);
+    const sumJson = (await sumRes.json()) as Record<string, unknown>;
+    expect(sumJson.voiceCallRoute).toEqual({ profileId: 'prof-voice', effort: 'low' });
+    expect((sumJson.botVoiceRoutes as Record<string, unknown>)?.main).toEqual({
+      profileId: 'prof-primary',
+      effort: 'minimal',
+    });
+
+    const clearBot = await fetch(`${server.url}/local/agents/main/voice-model`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: null }),
+    });
+    expect(clearBot.status).toBe(200);
+    expect(await clearBot.json()).toMatchObject({ ok: true, agentId: 'main', route: null });
   });
 });

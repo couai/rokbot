@@ -6,6 +6,7 @@ import {
   BOT_AVATAR_STYLE_IDS,
   NOTIFICATION_SOUND_IDS,
   derivePendingAction,
+  normalizeLocaleCode,
   type AgentSummary,
   type BotAvatarStyle,
   type HostSettings,
@@ -14,6 +15,7 @@ import {
   type ModelRoutingConfig,
   type NotificationSound,
   type PushMessageContent,
+  type SupportedLocale,
   type TolerantTranscriptEntry,
 } from '@rokbot/protocol';
 import { openSqlite } from './schema.js';
@@ -123,6 +125,7 @@ export const USER_SCOPED_SETTING_KEYS = new Set<string>([
   'playNotificationSound',
   'userTimeZone',
   'userTimeZoneOverride',
+  'osLocale',
   'notifications',
   'mainAgentId',
 ]);
@@ -798,6 +801,7 @@ export class HostDatabase {
           fallbacks: [],
         },
         botRoutes: {},
+        botVoiceRoutes: {},
         scenarioRoutes: {},
       };
       this.db
@@ -2297,6 +2301,11 @@ export class HostDatabase {
             throw badRequest(`notificationSound must be one of: ${NOTIFICATION_SOUND_IDS.join(', ')}`);
           }
           userSettings[k] = v as NotificationSound;
+        } else if (k === 'osLocale') {
+          if (typeof v !== 'string' || !v.trim() || v.trim().length > 32) {
+            throw badRequest('osLocale must be a non-empty locale string (<= 32 chars)');
+          }
+          userSettings[k] = normalizeLocaleCode(v);
         } else {
           userSettings[k] = v;
         }
@@ -2394,6 +2403,88 @@ export class HostDatabase {
       fields,
       userScopedOnly: (userDirty || memberOwnedMachineUpdated) && role !== 'admin' ? true : userDirty && !globalDirty,
     };
+  }
+
+  /* ---------------------------- Device & User Locale ---------------------------- */
+
+  setDeviceLocale(deviceId: string, rawLocale: string): SupportedLocale {
+    const normalized = normalizeLocaleCode(rawLocale);
+    const map = { ...this.getJsonScope<Record<string, string>>('device_locales', {}) };
+    map[deviceId] = normalized;
+    const keys = Object.keys(map);
+    if (keys.length > 200) {
+      const existingRows = this.db.prepare('SELECT id FROM devices').all() as Array<{ id: string }>;
+      const validIds = new Set(existingRows.map((r) => r.id));
+      for (const k of keys) {
+        if (!validIds.has(k)) delete map[k];
+      }
+    }
+    this.setJsonScope('device_locales', map);
+    return normalized;
+  }
+
+  getDeviceLocale(deviceId: string): SupportedLocale | undefined {
+    const map = this.getJsonScope<Record<string, string>>('device_locales', {});
+    const val = map[deviceId];
+    return typeof val === 'string' && val.trim() ? normalizeLocaleCode(val) : undefined;
+  }
+
+  resolveUserPreferredLocale(
+    userId: string,
+    opts?: { deviceId?: string; fallbackLocale?: string },
+  ): SupportedLocale {
+    if (opts?.deviceId) {
+      const devLocale = this.getDeviceLocale(opts.deviceId);
+      if (devLocale) return devLocale;
+    }
+
+    const userRow = this.db
+      .prepare('SELECT settings_json FROM host_settings WHERE scope = ?')
+      .get(`user:${userId}`) as { settings_json: string } | undefined;
+    const userSettings = safeJsonParse<Record<string, unknown>>(userRow?.settings_json, {});
+    if (typeof userSettings.osLocale === 'string' && userSettings.osLocale.trim()) {
+      return normalizeLocaleCode(userSettings.osLocale);
+    }
+
+    const map = this.getJsonScope<Record<string, string>>('device_locales', {});
+    for (const dev of this.listDevices(userId)) {
+      if (dev.revokedAtMs != null) continue;
+      const loc = map[dev.id];
+      if (typeof loc === 'string' && loc.trim()) {
+        return normalizeLocaleCode(loc);
+      }
+    }
+
+    if (opts?.fallbackLocale && opts.fallbackLocale.trim()) {
+      return normalizeLocaleCode(opts.fallbackLocale);
+    }
+
+    const envRaw = (process.env.ROKBOT_LOCALE || process.env.LC_ALL || process.env.LANG || '').trim();
+    if (envRaw) {
+      const cleaned = envRaw.split('.')[0]?.split('@')[0]?.trim() ?? '';
+      if (cleaned && cleaned !== 'C' && cleaned !== 'POSIX') {
+        const normalized = normalizeLocaleCode(cleaned);
+        const primary = cleaned.toLowerCase().replace(/_/g, '-').split('-')[0] || '';
+        if (normalized !== 'en' || primary === 'en') {
+          return normalized;
+        }
+      }
+    }
+
+    try {
+      const intlLocale = Intl.DateTimeFormat().resolvedOptions().locale;
+      if (intlLocale) {
+        const normalized = normalizeLocaleCode(intlLocale);
+        const primary = intlLocale.toLowerCase().replace(/_/g, '-').split('-')[0] || '';
+        if (normalized !== 'en' || primary === 'en') {
+          return normalized;
+        }
+      }
+    } catch {
+      // ignore Intl errors
+    }
+
+    return 'en';
   }
 
   /* ---------------------------- Agent Tasks & Progress ---------------------------- */

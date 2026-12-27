@@ -40,6 +40,7 @@ import { handleCanvasProtocolRequest, mimeTypeForPath } from './canvas-protocol.
 import { pickAvailableBatchPath, sanitizeBatchFileName } from './batch-save.js';
 import { probeCodexCli } from './codex-bridge.js';
 import { CodingWorkbenchService } from './coding-workbench/index.js';
+import { DesktopCodingWorkbenchRemoteService } from './coding-workbench/remote-server.js';
 import { attachWebContentsContextMenu, showProgrammaticContextMenu } from './context-menu.js';
 import { CredentialStore } from './credential-store.js';
 import { AttachmentStagingManager } from './attachment-staging.js';
@@ -51,6 +52,7 @@ import {
   ScreenPickController,
 } from './screen-pick.js';
 import { probeWaylandGlobalShortcutsPortal } from './wayland-shortcuts.js';
+import { CuaIndicatorVisibilityController } from './cua-indicator-visibility.js';
 import {
   CUA_PLUGIN_ID,
   createElectronPlatformAdapter,
@@ -68,6 +70,8 @@ import {
   clampOrbPosition,
   computeAnchoredCallBarBounds,
   computeAnchoredMountBounds,
+  createHiddenCallBarState,
+  createShownCallBarState,
   DESKTOP_MOUNT_COMPACT_SIZE,
 } from './desktop-mount-geometry.js';
 import {
@@ -145,14 +149,18 @@ import {
 } from './asset-cache.js';
 import { DiskMediaRangeCache } from './media-range-cache.js';
 import {
+  buildDesktopMountWindowOptions,
   buildFramelessChromeOptions,
   buildPopoutWindowOptions,
   buildRendererAppUrl,
   buildSpotlightWindowOptions,
   clampSpotlightDragPosition,
   computeSpotlightBounds,
+  enforceAuxiliaryWindowSkipTaskbar,
   getSurfaceBackgroundColor,
   getTitleBarOverlayOptions,
+  resolveFloatingOverlayWindowType,
+  setAuxiliaryWindowFocusable,
   WindowStateStore,
 } from './window-state.js';
 
@@ -347,6 +355,7 @@ async function main(): Promise<void> {
   let spotlightShouldRestoreOnPickCancel = false;
   const screenPickOverlays = new Map<string, BrowserWindow>();
   let cuaEscRegistered = false;
+  let cuaIndicatorShowGen = 0;
   let callBarAnchor: { x: number; y: number } | null = null;
   let callBarVerticalAlign: 'top' | 'bottom' = 'top';
   let callBarDragSession: {
@@ -371,6 +380,7 @@ async function main(): Promise<void> {
   };
   let currentCallBarState: {
     visible: boolean;
+    showSeq?: number;
     agentId?: string;
     agentName?: string;
     avatarColor?: string;
@@ -760,6 +770,7 @@ async function main(): Promise<void> {
   let cuaDriverRef: CuaDriver | null = null;
   let cuaRelayRef: CuaHostRelay | null = null;
   let agyRemoteServiceRef: DesktopAgyRemoteService | null = null;
+  let workbenchRemoteServiceRef: DesktopCodingWorkbenchRemoteService | null = null;
   let updaterRef: UpdaterController | null = null;
 
   let dockMenuSyncedRef: (() => void) | null = null;
@@ -1135,6 +1146,7 @@ async function main(): Promise<void> {
         updater.stopPeriodicChecks();
         cuaRelay.stop();
         void agyRemoteServiceRef?.stop();
+        void workbenchRemoteServiceRef?.stop();
         void stablePluginProxy.stop();
         hostBridge.stopAllStreams();
         hostBridge.disposeVoiceProxy();
@@ -1279,6 +1291,47 @@ async function main(): Promise<void> {
 
   await app.whenReady();
 
+  const cuaIndicatorVisibility = new CuaIndicatorVisibilityController({
+    enabled: runtimeSettingsStore.get().cuaIndicatorEnabled !== false,
+    onShow: () => {
+      const gen = ++cuaIndicatorShowGen;
+      if (!cuaEscRegistered) {
+        try {
+          cuaEscRegistered = globalShortcut.register('Escape', () => {
+            void triggerCuaEmergencyStop();
+          });
+        } catch {
+          cuaEscRegistered = false;
+        }
+      }
+      void ensureCuaIndicatorWindow()
+        .then((win) => {
+          if (gen !== cuaIndicatorShowGen || !cuaIndicatorVisibility.isVisible()) {
+            return;
+          }
+          if (!win.isDestroyed() && !win.isVisible()) {
+            if (typeof win.showInactive === 'function') win.showInactive();
+            else win.show();
+          }
+        })
+        .catch(() => undefined);
+    },
+    onHide: () => {
+      cuaIndicatorShowGen += 1;
+      if (cuaEscRegistered) {
+        try {
+          globalShortcut.unregister('Escape');
+        } catch {
+          // ignore
+        }
+        cuaEscRegistered = false;
+      }
+      if (cuaIndicatorWindow && !cuaIndicatorWindow.isDestroyed() && cuaIndicatorWindow.isVisible()) {
+        cuaIndicatorWindow.hide();
+      }
+    },
+  });
+
   const cuaDriver = new CuaDriver({
     platform: desktopPlatform(),
     machineId: clientDeviceId,
@@ -1295,37 +1348,7 @@ async function main(): Promise<void> {
       shell,
     }),
     onStatusChange: (snap) => {
-      // Dynamically claim global Escape ONLY while CUA is actively running.
-      if (snap.running && !cuaEscRegistered) {
-        try {
-          cuaEscRegistered = globalShortcut.register('Escape', () => {
-            void triggerCuaEmergencyStop();
-          });
-        } catch {
-          cuaEscRegistered = false;
-        }
-      } else if (!snap.running && cuaEscRegistered) {
-        try {
-          globalShortcut.unregister('Escape');
-        } catch {
-          // ignore
-        }
-        cuaEscRegistered = false;
-      }
-
-      if (snap.running || snap.activeTask) {
-        void ensureCuaIndicatorWindow()
-          .then((win) => {
-            if (!win.isDestroyed() && !win.isVisible()) {
-              if (typeof win.showInactive === 'function') win.showInactive();
-              else win.show();
-            }
-          })
-          .catch(() => undefined);
-      } else if (cuaIndicatorWindow && !cuaIndicatorWindow.isDestroyed() && cuaIndicatorWindow.isVisible()) {
-        cuaIndicatorWindow.hide();
-      }
-
+      cuaIndicatorVisibility.update(snap);
       broadcastToAllRenderers(IPC.CUA_STATUS_CHANGED, snap);
       syncTrayStatus();
     },
@@ -1758,6 +1781,12 @@ async function main(): Promise<void> {
     return false;
   };
 
+  const attachAuxiliarySkipTaskbarGuards = (win: BrowserWindow) => {
+    enforceAuxiliaryWindowSkipTaskbar(win);
+    win.on('show', () => enforceAuxiliaryWindowSkipTaskbar(win));
+    win.on('focus', () => enforceAuxiliaryWindowSkipTaskbar(win));
+  };
+
   const attachWindowNavigationAndState = (win: BrowserWindow) => {
     win.on('maximize', () => pushWindowState(win));
     win.on('unmaximize', () => pushWindowState(win));
@@ -2042,6 +2071,7 @@ async function main(): Promise<void> {
     attachWindowNavigationAndState(win);
 
     win.on('show', () => {
+      enforceAuxiliaryWindowSkipTaskbar(win);
       suspendDesktopMountForSpotlight();
     });
 
@@ -2099,6 +2129,7 @@ async function main(): Promise<void> {
     for (const d of displaysList) {
       let win = screenPickOverlays.get(d.id);
       if (!win || win.isDestroyed()) {
+        const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
         win = new BrowserWindow({
           x: d.bounds.x,
           y: d.bounds.y,
@@ -2117,7 +2148,7 @@ async function main(): Promise<void> {
           focusable: true,
           acceptFirstMouse: true,
           show: false,
-          ...(process.platform === 'darwin' ? { type: 'panel' } : {}),
+          ...(overlayWindowType ? { type: overlayWindowType } : {}),
           webPreferences: {
             preload: preloadPath,
             contextIsolation: true,
@@ -2125,6 +2156,7 @@ async function main(): Promise<void> {
             sandbox: true,
           },
         });
+        attachAuxiliarySkipTaskbarGuards(win);
         if (process.platform === 'darwin') {
           win.setAlwaysOnTop(true, 'pop-up-menu', 1);
           win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -2256,7 +2288,7 @@ async function main(): Promise<void> {
     },
     listWindowsFallback: async () => {
       try {
-        const res = await cuaDriver.executeCommand('cua_list_windows', {}, { skipPermissionCheck: true });
+        const res = await cuaDriver.executeCommand('cua_list_windows', {}, { skipPermissionCheck: true, silent: true });
         const list = Array.isArray(res.windows) ? res.windows : [];
         return list.map((w: Record<string, unknown>) => ({
           appName: String(w.appName ?? ''),
@@ -2403,6 +2435,7 @@ async function main(): Promise<void> {
     const area = getActiveDisplayWorkArea();
     const width = 420;
     const height = 276;
+    const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
     const win = new BrowserWindow({
       x: Math.round(area.x + area.width - width - 20),
       y: Math.round(area.y + 20),
@@ -2412,13 +2445,16 @@ async function main(): Promise<void> {
       transparent: true,
       alwaysOnTop: true,
       resizable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
       skipTaskbar: true,
       hasShadow: false,
       roundedCorners: false,
       acceptFirstMouse: true,
       show: false,
       backgroundColor: '#00000000',
-      ...(process.platform === 'darwin' ? { type: 'panel' } : {}),
+      ...(overlayWindowType ? { type: overlayWindowType } : {}),
       webPreferences: {
         preload: preloadPath,
         contextIsolation: true,
@@ -2426,6 +2462,7 @@ async function main(): Promise<void> {
         sandbox: true,
       },
     });
+    attachAuxiliarySkipTaskbarGuards(win);
     if (process.platform === 'darwin') {
       win.setAlwaysOnTop(true, 'pop-up-menu', 3);
       win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -2497,22 +2534,12 @@ async function main(): Promise<void> {
     const width = DESKTOP_MOUNT_COMPACT_SIZE;
     const height = DESKTOP_MOUNT_COMPACT_SIZE;
     const win = new BrowserWindow({
-      x: anchor.x,
-      y: anchor.y,
-      width,
-      height,
-      frame: false,
-      transparent: true,
-      alwaysOnTop: true,
-      focusable: true,
-      ...(process.platform === 'darwin' ? { type: 'panel' } : {}),
-      skipTaskbar: true,
-      hasShadow: false,
-      resizable: false,
-      roundedCorners: false,
-      acceptFirstMouse: true,
-      show: false,
-      backgroundColor: '#00000000',
+      ...buildDesktopMountWindowOptions(process.platform, {
+        x: anchor.x,
+        y: anchor.y,
+        width,
+        height,
+      }),
       webPreferences: {
         preload: preloadPath,
         contextIsolation: true,
@@ -2520,6 +2547,7 @@ async function main(): Promise<void> {
         sandbox: true,
       },
     });
+    attachAuxiliarySkipTaskbarGuards(win);
     if (process.platform === 'darwin') {
       win.setAlwaysOnTop(true, 'floating');
       win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -2566,6 +2594,7 @@ async function main(): Promise<void> {
     });
     if (typeof win.showInactive === 'function') win.showInactive();
     else win.show();
+    enforceAuxiliaryWindowSkipTaskbar(win);
     broadcastDesktopMountState();
     return { ...currentDesktopMountState };
   };
@@ -2593,6 +2622,7 @@ async function main(): Promise<void> {
     ) {
       if (typeof desktopMountWindow.showInactive === 'function') desktopMountWindow.showInactive();
       else desktopMountWindow.show();
+      enforceAuxiliaryWindowSkipTaskbar(desktopMountWindow);
     }
   };
 
@@ -2621,6 +2651,7 @@ async function main(): Promise<void> {
     );
     callBarAnchor = initialPos;
     callBarVerticalAlign = 'top';
+    const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
     const win = new BrowserWindow({
       x: initialPos.x,
       y: initialPos.y,
@@ -2630,10 +2661,13 @@ async function main(): Promise<void> {
       transparent: true,
       alwaysOnTop: true,
       focusable: false,
-      ...(process.platform === 'darwin' ? { type: 'panel' } : {}),
+      ...(overlayWindowType ? { type: overlayWindowType } : {}),
       skipTaskbar: true,
       hasShadow: false,
       resizable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
       roundedCorners: false,
       acceptFirstMouse: true,
       show: false,
@@ -2645,6 +2679,7 @@ async function main(): Promise<void> {
         sandbox: true,
       },
     });
+    attachAuxiliarySkipTaskbarGuards(win);
     if (process.platform === 'darwin') {
       win.setAlwaysOnTop(true, 'floating');
       win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -2672,6 +2707,7 @@ async function main(): Promise<void> {
     const height = 58;
     const x = Math.round(area.x + (area.width - width) / 2);
     const y = Math.round(area.y + area.height - height - 22);
+    const overlayWindowType = resolveFloatingOverlayWindowType(process.platform);
     const win = new BrowserWindow({
       x,
       y,
@@ -2681,9 +2717,13 @@ async function main(): Promise<void> {
       transparent: true,
       alwaysOnTop: true,
       focusable: false,
+      ...(overlayWindowType ? { type: overlayWindowType } : {}),
       skipTaskbar: true,
       hasShadow: false,
       resizable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
       roundedCorners: false,
       acceptFirstMouse: true,
       show: false,
@@ -2695,6 +2735,7 @@ async function main(): Promise<void> {
         sandbox: true,
       },
     });
+    attachAuxiliarySkipTaskbarGuards(win);
     if (process.platform === 'darwin') {
       win.setAlwaysOnTop(true, 'floating');
       win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -2718,7 +2759,7 @@ async function main(): Promise<void> {
         const res = await cuaDriver.executeCommand(
           'cua_screenshot',
           { format: 'jpeg', quality: 68 },
-          { skipPermissionCheck: true },
+          { skipPermissionCheck: true, silent: true },
         );
         if (typeof res.screenshotBase64 === 'string' && res.screenshotBase64.length > 0) {
           return {
@@ -2738,7 +2779,7 @@ async function main(): Promise<void> {
         const winRes = await cuaDriver.executeCommand(
           'cua_active_window',
           {},
-          { skipPermissionCheck: true },
+          { skipPermissionCheck: true, silent: true },
         );
         const w = (winRes.window ?? null) as { appName?: string; title?: string } | null;
         if (!w) return null;
@@ -2941,6 +2982,16 @@ async function main(): Promise<void> {
     IPC_ARG_SCHEMAS[IPC.APP_SET_HW_ACCEL],
     (_event, enabled: boolean) => runtimeSettingsStore.setHardwareAccelerationEnabled(enabled),
   );
+  secureIpc.handleValidated(
+    IPC.APP_SET_CUA_INDICATOR_ENABLED,
+    IPC_ARG_SCHEMAS[IPC.APP_SET_CUA_INDICATOR_ENABLED],
+    async (_event, enabled: boolean) => {
+      const next = await runtimeSettingsStore.setCuaIndicatorEnabled(enabled);
+      cuaIndicatorVisibility.setEnabled(next.cuaIndicatorEnabled !== false);
+      broadcastToAllRenderers(IPC.APP_RUNTIME_PREFS_CHANGED, next);
+      return next;
+    },
+  );
   secureIpc.handle(IPC.APP_GET_OPEN_AT_LOGIN, () => getOpenAtLogin());
   secureIpc.handleValidated(
     IPC.APP_SET_OPEN_AT_LOGIN,
@@ -3033,6 +3084,7 @@ async function main(): Promise<void> {
         broadcastToAllRenderers(IPC.ACCOUNTS_CHANGED, account);
         cuaRelay.reconnect();
         void agyRemoteService.start().catch(() => undefined);
+        void workbenchRemoteServiceRef?.start().catch(() => undefined);
         return { ok: true, value: account };
       } catch (err) {
         return serializeRpcFailure(err);
@@ -3070,6 +3122,7 @@ async function main(): Promise<void> {
       broadcastToAllRenderers(IPC.ACCOUNTS_CHANGED, account);
       cuaRelay.reconnect();
       agyRemoteService.reconnect();
+      workbenchRemoteServiceRef?.reconnect();
       return account;
     },
   );
@@ -3116,9 +3169,11 @@ async function main(): Promise<void> {
       if (!nextActive) {
         cuaRelay.stop();
         void agyRemoteService.stop().catch(() => undefined);
+        void workbenchRemoteServiceRef?.stop().catch(() => undefined);
       } else {
         cuaRelay.reconnect();
         agyRemoteService.reconnect();
+        workbenchRemoteServiceRef?.reconnect();
       }
     },
   );
@@ -3544,9 +3599,10 @@ async function main(): Promise<void> {
       });
       if (size?.focusable === true) {
         desktopMountMenuOpen = true;
-        desktopMountWindow.setFocusable(true);
+        setAuxiliaryWindowFocusable(desktopMountWindow, true);
         desktopMountWindow.show();
         desktopMountWindow.focus();
+        enforceAuxiliaryWindowSkipTaskbar(desktopMountWindow);
       } else if (size?.focusable === false) {
         desktopMountMenuOpen = false;
         if (desktopMountWindow.isFocused()) {
@@ -3620,23 +3676,42 @@ async function main(): Promise<void> {
   });
 
   // Floating voice call capsule (CallBar)
+  const getCallBarDisplayWorkArea = (anchor: { x: number; y: number } | null) => {
+    if (!anchor) return getActiveDisplayWorkArea();
+    try {
+      return screen.getDisplayNearestPoint({
+        x: Math.round(anchor.x + CALL_BAR_WIDTH / 2),
+        y: Math.round(anchor.y + CALL_BAR_COMPACT_HEIGHT / 2),
+      }).workArea;
+    } catch {
+      return getActiveDisplayWorkArea();
+    }
+  };
+  const setCallBarWindowBounds = (
+    win: BrowserWindow,
+    bounds: { x: number; y: number; width: number; height: number },
+  ) => {
+    if (process.platform === 'win32') {
+      // Avoid Electron Windows HiDPI hit-test drift when resizing a `resizable: false` HWND.
+      win.setResizable(true);
+      win.setBounds(bounds);
+      win.setResizable(false);
+    } else {
+      win.setBounds(bounds);
+    }
+  };
+
   secureIpc.handle(IPC.CALL_BAR_GET, () => ({ ...currentCallBarState }));
   secureIpc.handle(IPC.CALL_BAR_SHOW, async (_event, patch?: Record<string, unknown>) => {
     const win = await ensureCallBarWindow();
     const wasVisible = win.isVisible();
-    currentCallBarState = { ...currentCallBarState, ...(patch ?? {}), visible: true };
+    currentCallBarState = createShownCallBarState(
+      currentCallBarState,
+      patch as Partial<typeof currentCallBarState> | undefined,
+      wasVisible,
+    );
     if (!wasVisible) {
-      let area = getActiveDisplayWorkArea();
-      if (callBarAnchor) {
-        try {
-          area = screen.getDisplayNearestPoint({
-            x: Math.round(callBarAnchor.x + CALL_BAR_WIDTH / 2),
-            y: Math.round(callBarAnchor.y + CALL_BAR_COMPACT_HEIGHT / 2),
-          }).workArea;
-        } catch {
-          area = getActiveDisplayWorkArea();
-        }
-      }
+      const area = getCallBarDisplayWorkArea(callBarAnchor);
       const clamped = clampCallBarPosition(
         callBarAnchor?.x,
         callBarAnchor?.y,
@@ -3644,9 +3719,11 @@ async function main(): Promise<void> {
         CALL_BAR_WIDTH,
         CALL_BAR_COMPACT_HEIGHT,
       );
+      callBarDragSession = null;
       callBarAnchor = clamped;
       callBarVerticalAlign = 'top';
-      win.setBounds({
+      setAuxiliaryWindowFocusable(win, false);
+      setCallBarWindowBounds(win, {
         x: clamped.x,
         y: clamped.y,
         width: CALL_BAR_WIDTH,
@@ -3655,6 +3732,7 @@ async function main(): Promise<void> {
       win.setIgnoreMouseEvents(true, { forward: true });
       if (typeof win.showInactive === 'function') win.showInactive();
       else win.show();
+      enforceAuxiliaryWindowSkipTaskbar(win);
     }
     broadcastCallBarState();
     return { ...currentCallBarState };
@@ -3665,8 +3743,8 @@ async function main(): Promise<void> {
       if (callBarWindow.isFocused()) {
         callBarWindow.blur();
       }
-      callBarWindow.setFocusable(false);
-      const area = getActiveDisplayWorkArea();
+      setAuxiliaryWindowFocusable(callBarWindow, false);
+      const area = getCallBarDisplayWorkArea(callBarAnchor);
       const clamped = clampCallBarPosition(
         callBarAnchor?.x,
         callBarAnchor?.y,
@@ -3676,21 +3754,16 @@ async function main(): Promise<void> {
       );
       callBarAnchor = clamped;
       callBarVerticalAlign = 'top';
-      callBarWindow.setBounds({
+      setCallBarWindowBounds(callBarWindow, {
         x: clamped.x,
         y: clamped.y,
         width: CALL_BAR_WIDTH,
         height: CALL_BAR_COMPACT_HEIGHT,
       });
+      callBarWindow.setIgnoreMouseEvents(true, { forward: true });
       callBarWindow.hide();
     }
-    currentCallBarState = {
-      ...currentCallBarState,
-      visible: false,
-      transcript: undefined,
-      streamingText: undefined,
-      caption: undefined,
-    };
+    currentCallBarState = createHiddenCallBarState(currentCallBarState);
     broadcastCallBarState();
     return { ...currentCallBarState };
   });
@@ -3707,18 +3780,10 @@ async function main(): Promise<void> {
   secureIpc.handle(
     IPC.CALL_BAR_RESIZE,
     (_event, payload?: { width?: number; height?: number; focusable?: boolean }) => {
-      if (!callBarWindow || callBarWindow.isDestroyed()) return;
+      if (!callBarWindow || callBarWindow.isDestroyed() || !currentCallBarState.visible) return;
       const bounds = callBarWindow.getBounds();
       const anchor = callBarAnchor ?? { x: bounds.x, y: bounds.y };
-      let area = getActiveDisplayWorkArea();
-      try {
-        area = screen.getDisplayNearestPoint({
-          x: Math.round(anchor.x + CALL_BAR_WIDTH / 2),
-          y: Math.round(anchor.y + CALL_BAR_COMPACT_HEIGHT / 2),
-        }).workArea;
-      } catch {
-        area = getActiveDisplayWorkArea();
-      }
+      const area = getCallBarDisplayWorkArea(anchor);
       const next = computeAnchoredCallBarBounds(
         anchor,
         {
@@ -3730,7 +3795,7 @@ async function main(): Promise<void> {
       );
       callBarAnchor = { x: next.anchorX, y: next.anchorY };
       callBarVerticalAlign = next.verticalAlign;
-      callBarWindow.setBounds({
+      setCallBarWindowBounds(callBarWindow, {
         x: next.x,
         y: next.y,
         width: next.width,
@@ -3738,14 +3803,15 @@ async function main(): Promise<void> {
       });
       if (payload?.focusable === true) {
         callBarWindow.setIgnoreMouseEvents(false);
-        callBarWindow.setFocusable(true);
+        setAuxiliaryWindowFocusable(callBarWindow, true);
         callBarWindow.show();
         callBarWindow.focus();
+        enforceAuxiliaryWindowSkipTaskbar(callBarWindow);
       } else if (payload?.focusable === false) {
         if (callBarWindow.isFocused()) {
           callBarWindow.blur();
         }
-        callBarWindow.setFocusable(false);
+        setAuxiliaryWindowFocusable(callBarWindow, false);
       }
       return {
         x: next.x,
@@ -4189,10 +4255,11 @@ async function main(): Promise<void> {
         const key = `${c.domain}\t${c.path}\t${c.name}`;
         if (seen.has(key)) continue;
         seen.add(key);
+        const secure = Boolean(c.secure);
         const sameSite =
           c.sameSite === 'strict'
             ? 'Strict'
-            : c.sameSite === 'no_restriction'
+            : c.sameSite === 'no_restriction' && secure
               ? 'None'
               : 'Lax';
         cookies.push({
@@ -4200,7 +4267,7 @@ async function main(): Promise<void> {
           value: c.value,
           domain: c.domain ?? domain,
           path: c.path ?? '/',
-          secure: Boolean(c.secure),
+          secure,
           httpOnly: Boolean(c.httpOnly),
           sameSite,
           ...(typeof c.expirationDate === 'number' && c.expirationDate > 0
@@ -4376,10 +4443,10 @@ async function main(): Promise<void> {
     (_event, actionOrTool, args) => cuaDriver.executeCommand(actionOrTool, args ?? {}),
   );
   secureIpc.handleValidated(IPC.CUA_SCREENSHOT, IPC_ARG_SCHEMAS[IPC.CUA_SCREENSHOT], (_event, opts) =>
-    cuaDriver.executeCommand('cua_screenshot', opts ?? {}),
+    cuaDriver.executeCommand('cua_screenshot', opts ?? {}, { silent: true }),
   );
   secureIpc.handleValidated(IPC.CUA_UI_TREE, IPC_ARG_SCHEMAS[IPC.CUA_UI_TREE], (_event, opts) =>
-    cuaDriver.executeCommand('cua_ui_tree', opts ?? {}),
+    cuaDriver.executeCommand('cua_ui_tree', opts ?? {}, { silent: true }),
   );
   secureIpc.handle(IPC.CUA_ACTION_LOG, () => cuaDriver.getActionLog());
   secureIpc.handleValidated(IPC.CUA_EMERGENCY_STOP, IPC_ARG_SCHEMAS[IPC.CUA_EMERGENCY_STOP], (_event, reason) =>
@@ -4389,9 +4456,38 @@ async function main(): Promise<void> {
 
   secureIpc.handle(IPC.CODEX_STATUS, () => probeCodexCli());
 
-  const codingWorkbench = new CodingWorkbenchService(app.getPath('userData'), (event) => {
-    broadcastToAllRenderers(IPC.WORKBENCH_EVENT, event);
+  const codingWorkbench = new CodingWorkbenchService(
+    app.getPath('userData'),
+    (event) => {
+      broadcastToAllRenderers(IPC.WORKBENCH_EVENT, event);
+    },
+    {
+      onLifecycleEvent: (ev) => {
+        workbenchRemoteServiceRef?.notifyLifecycleEvent(ev);
+      },
+    },
+  );
+  const workbenchRemoteService = new DesktopCodingWorkbenchRemoteService({
+    machineId: clientDeviceId,
+    label: os.hostname(),
+    preferredPort: 18998,
+    service: codingWorkbench,
+    pickDirectory: async () => {
+      const res = await dialog.showOpenDialog({
+        properties: ['openDirectory'],
+        title: '选择项目文件夹',
+      });
+      if (res.canceled || !res.filePaths[0]) return null;
+      return res.filePaths[0];
+    },
+    getAccount: async () => {
+      const creds = await credentialStore.getCredentials();
+      if (!creds) return null;
+      return { id: creds.account.id, gatewayUrl: creds.account.gatewayUrl, token: creds.token };
+    },
+    getTailcatBaseUrl: () => tailcat.getLocalBaseUrl(),
   });
+  workbenchRemoteServiceRef = workbenchRemoteService;
   secureIpc.handle(IPC.WORKBENCH_SNAPSHOT, () => codingWorkbench.getSnapshot());
   secureIpc.handleValidated(IPC.WORKBENCH_DETECT_ENGINES, IPC_ARG_SCHEMAS[IPC.WORKBENCH_DETECT_ENGINES], (_e, force) =>
     codingWorkbench.detectEngines(Boolean(force)),
@@ -4439,7 +4535,10 @@ async function main(): Promise<void> {
   secureIpc.handleValidated(IPC.WORKBENCH_RUN_COMMAND, IPC_ARG_SCHEMAS[IPC.WORKBENCH_RUN_COMMAND], (_e, payload) =>
     codingWorkbench.runCommand(payload.threadId, payload.command),
   );
-  app.once('before-quit', () => codingWorkbench.dispose());
+  app.once('before-quit', () => {
+    void workbenchRemoteService.stop().catch(() => undefined);
+    codingWorkbench.dispose();
+  });
 
   secureIpc.handle(IPC.TAILCAT_STATUS, () => tailcat.getStatus());
   secureIpc.handleValidated(
@@ -4463,6 +4562,7 @@ async function main(): Promise<void> {
     hostBridge.restartStreams();
     cuaRelay.reconnect();
     agyRemoteService.reconnect();
+    workbenchRemoteServiceRef?.reconnect();
   });
   tailcat.setOnUnhealthy(() => {
     void refreshTailcatLinkFromHost({ force: true, minIntervalMs: 15_000 });
@@ -5134,6 +5234,7 @@ async function main(): Promise<void> {
         void cuaRelay.registerNow().catch(() => undefined);
         cuaRelay.start();
         void agyRemoteService.start().catch(() => undefined);
+        void workbenchRemoteServiceRef?.start().catch(() => undefined);
       }
     });
   }
@@ -5150,8 +5251,10 @@ async function main(): Promise<void> {
       blurIdleTimer = null;
     }
     updater.stopPeriodicChecks();
+    cuaIndicatorVisibility.dispose();
     cuaRelay.stop();
     void agyRemoteService.stop();
+    void workbenchRemoteServiceRef?.stop().catch(() => undefined);
     void stablePluginProxy.stop();
     hostBridge.stopAllStreams();
     hostBridge.disposeVoiceProxy();

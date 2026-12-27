@@ -8,7 +8,7 @@ import { isBlockedIpv4, isBlockedIpv6, isForbiddenHostname } from './link-previe
 import { hashPassword } from '../auth/passwords.js';
 import { ADMIN_COOKIE_NAME, type AuthService } from '../auth/service.js';
 import os from 'node:os';
-import { SUPPORTED_LOCALES, normalizeLocaleCode, isSupportedLocale } from '@rokbot/protocol';
+import { SUPPORTED_LOCALES, normalizeLocaleCode, isSupportedLocale, parseAcceptLanguageHeader } from '@rokbot/protocol';
 import type { BoxManager } from '../box/client.js';
 import {
   InstaboxClient,
@@ -40,9 +40,7 @@ import type { OAuthQuotaService, QuotaHistoryRange } from '../kernel/oauth-quota
 import type { ModelModality } from '@rokbot/protocol';
 import { classifyModelModality } from '../kernel/model-catalog.js';
 import {
-  createGoogleDecisionProvider,
-  createOpenAiModerationProvider,
-  createRerankDecisionProvider,
+  createDedicatedDecisionProvider,
   detectDecisionProviderKind,
 } from '../kernel/providers/index.js';
 import type { ModelRouter } from '../kernel/router.js';
@@ -86,11 +84,25 @@ import {
   getOriginOrCleanBase,
   mergeMediaSection,
   normalizeMediaConfig,
+  promoteMediaConnectionToUnifiedProvider,
   redactMediaConfig,
   resolveAllAdminMediaSectionsLive,
   resolveConnectionForTest,
   resolveMediaSectionFromModelProvider,
 } from './admin-media-config.js';
+import {
+  fetchVoicesForProvider,
+  getMediaProviderDescriptor,
+  getMediaShortcutPreset,
+  getWebSearchProviderDescriptor,
+  KEY_OPTIONAL_MEDIA_PROVIDERS,
+  MEDIA_SECTION_EXTRA_ENDPOINT_KEY,
+  normalizeWebSearchBaseUrl,
+  resolveImageProviderEntry,
+  resolveMediaProviderId,
+  resolveVideoProviderEntry,
+  SUPPORTED_WEB_SEARCH_ADAPTERS,
+} from './media-provider-registry.js';
 import { resolveActiveProviderCredentials } from '../kernel/router.js';
 import type { AttachmentService } from './attachments.js';
 import {
@@ -143,14 +155,14 @@ const ADMIN_BUILTIN_PLUGIN_CATALOG = [
     id: 'coding-workbench',
     name: { zh: '编码工作台', en: 'Coding Workbench' },
     description: {
-      zh: '在本机并行驱动 Codex、Claude Code 编码会话：Git Worktree 隔离、实时流式输出、审批与 Diff 审查。需在桌面端使用。',
-      en: 'Run local Codex and Claude Code sessions in parallel with Git worktree isolation, live streaming, approvals, and diff review. Requires the desktop app.',
+      zh: '经由 RokBot 反向隧道在全端并行驱动本机 Codex、Claude Code：Git Worktree 隔离、交互审批与问答、行级 Diff 批注、检查点回滚、PTY 终端与历史会话导入。',
+      en: 'Remote T3 Code-style Coding Workbench over RokBot tunnel for Codex and Claude Code: Git worktrees, approvals & user-input, inline diff review comments, checkpoints, PTY terminal, and local session import.',
     },
-    version: '1.0.0',
+    version: '2.0.0',
     author: 'RokBot Official',
     icon: 'terminal',
     category: 'development',
-    slots: [],
+    slots: ['chat.message.actions', 'computer.node.card', 'settings.panel'],
   },
   {
     id: 'markdown-exporter',
@@ -462,6 +474,7 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
     (typeof sttCfg.endpoint === 'string' ||
       typeof sttCfg.baseUrl === 'string' ||
       typeof sttCfg.model === 'string' ||
+      typeof sttCfg.providerId === 'string' ||
       typeof sttCfg.oauthAccountId === 'string' ||
       Array.isArray(sttCfg.connections))
   ) {
@@ -483,6 +496,11 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
         } else {
           delete obj.apiKey;
         }
+      }
+      if (sttCfg.headers && typeof sttCfg.headers === 'object' && !Array.isArray(sttCfg.headers) && Object.keys(sttCfg.headers).length > 0) {
+        obj.headers = sttCfg.headers;
+      } else {
+        delete obj.headers;
       }
       if (typeof sttCfg.model === 'string') obj.model = sttCfg.model;
       if (typeof sttCfg.language === 'string') obj.language = sttCfg.language;
@@ -513,6 +531,9 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
           if (ep) fb.endpoint = ep;
           if (typeof c.model === 'string' && c.model.trim()) fb.model = c.model.trim();
           if (typeof c.language === 'string' && c.language.trim()) fb.language = c.language.trim();
+          if (c.headers && typeof c.headers === 'object' && !Array.isArray(c.headers) && Object.keys(c.headers).length > 0) {
+            fb.headers = c.headers;
+          }
           return fb;
         })
         .filter((x): x is Record<string, unknown> => x !== null);
@@ -549,17 +570,18 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
             delete ttsObj.apiKey;
           }
         }
+        const ttsDesc = getMediaProviderDescriptor(typeof ttsCfg.provider === 'string' ? ttsCfg.provider : '');
         if (typeof ttsCfg.model === 'string') ttsObj.model = ttsCfg.model;
         if (typeof ttsCfg.voice === 'string') ttsObj.voice = ttsCfg.voice;
         if (typeof ttsCfg.referenceId === 'string' && ttsCfg.referenceId.trim()) {
           ttsObj.referenceId = ttsCfg.referenceId.trim();
-        } else if (ttsCfg.provider === 'fish' && typeof ttsCfg.voice === 'string' && ttsCfg.voice.trim()) {
+        } else if (ttsDesc?.tts?.clearRedundantVoice && typeof ttsCfg.voice === 'string' && ttsCfg.voice.trim()) {
           ttsObj.referenceId = ttsCfg.voice.trim();
         } else {
           delete ttsObj.referenceId;
         }
         if (
-          ttsCfg.provider === 'fish' &&
+          ttsDesc?.tts?.clearRedundantVoice &&
           typeof ttsObj.referenceId === 'string' &&
           ttsObj.referenceId.trim() &&
           (ttsObj.voice === 'alloy' || ttsObj.voice === ttsObj.referenceId)
@@ -567,6 +589,11 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
           ttsObj.voice = '';
         }
         if (typeof ttsCfg.speed === 'number') ttsObj.speed = ttsCfg.speed;
+        if (ttsCfg.headers && typeof ttsCfg.headers === 'object' && !Array.isArray(ttsCfg.headers) && Object.keys(ttsCfg.headers).length > 0) {
+          ttsObj.headers = ttsCfg.headers;
+        } else {
+          delete ttsObj.headers;
+        }
         const ttsEp =
           (typeof ttsCfg.endpoint === 'string' && ttsCfg.endpoint.trim()) ||
           (typeof ttsCfg.baseUrl === 'string' && ttsCfg.baseUrl.trim()) ||
@@ -577,20 +604,20 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
           const cleanCandidates = ttsCfg.voiceCandidates
             .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
             .map((c) => {
-              const id = String(c.id || c.referenceId || c.voice || '').trim();
+              const refVal = String(c.referenceId || c.voice || c.id || '').trim();
+              const id = String(c.id || refVal).trim();
               const name = String(c.name || id).trim();
               const langs = Array.isArray(c.languages) ? c.languages.map(String).filter(Boolean) : undefined;
-              const tags = Array.isArray(c.tags) ? c.tags.map(String).filter(Boolean) : undefined;
+              const tags = Array.isArray(c.tags)
+                ? c.tags.map(String).filter(Boolean)
+                : Array.isArray(c.keywords)
+                  ? c.keywords.map(String).filter(Boolean)
+                  : undefined;
               return {
                 id,
                 name,
-                provider: String(c.provider || ttsCfg.provider || 'openai'),
-                ...(typeof c.referenceId === 'string' && c.referenceId.trim()
-                  ? { referenceId: c.referenceId.trim() }
-                  : ttsCfg.provider === 'fish'
-                    ? { referenceId: id }
-                    : {}),
-                ...(typeof c.voice === 'string' && c.voice.trim() ? { voice: c.voice.trim() } : { voice: id }),
+                ...(c.provider || ttsCfg.provider ? { provider: String(c.provider || ttsCfg.provider) } : {}),
+                ...(refVal ? { referenceId: refVal, voice: refVal } : {}),
                 ...(langs && langs.length > 0 ? { languages: langs } : {}),
                 ...(tags && tags.length > 0 ? { keywords: tags } : {}),
               };
@@ -611,9 +638,10 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
               '';
             if (!ep && !c.oauthAccountId && !c.providerId) return null;
             const prov = String(c.provider || 'openai').trim().toLowerCase();
+            const fbDesc = getMediaProviderDescriptor(prov);
             let refId = typeof c.referenceId === 'string' ? c.referenceId.trim() : '';
             let voice = typeof c.voice === 'string' ? c.voice.trim() : '';
-            if (prov === 'fish') {
+            if (fbDesc?.tts?.clearRedundantVoice) {
               if (!refId && voice && voice !== 'alloy') refId = voice;
               if (refId && (voice === 'alloy' || voice === refId)) voice = '';
             }
@@ -628,6 +656,9 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
             if (typeof c.model === 'string' && c.model.trim()) fb.model = c.model.trim();
             if (refId) fb.referenceId = refId;
             if (typeof c.speed === 'number' && Number.isFinite(c.speed)) fb.speed = c.speed;
+            if (c.headers && typeof c.headers === 'object' && !Array.isArray(c.headers) && Object.keys(c.headers).length > 0) {
+              fb.headers = c.headers;
+            }
             return fb;
           })
           .filter((x): x is Record<string, unknown> => x !== null);
@@ -648,18 +679,11 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
       const c = imgConns[i]!;
       if (c.enabled === false) continue;
       const modelName = typeof c.model === 'string' ? c.model.trim() : '';
-      const imgBase =
-        (typeof c.baseUrl === 'string' && c.baseUrl.trim()) ||
-        (typeof c.endpoint === 'string' && c.endpoint.trim().replace(/\/(images\/generations|responses)\/?$/i, '')) ||
-        '';
-      const isOpenRouterImg = c.provider === 'openrouter' || imgBase.toLowerCase().includes('openrouter.ai');
-      const isCodexImg = c.provider === 'openai-codex' || imgBase.toLowerCase().includes('chatgpt.com/backend-api/codex');
+      const resolvedImg = resolveImageProviderEntry(c);
       const oauthAcctId = typeof c.oauthAccountId === 'string' ? c.oauthAccountId.trim() : '';
       const apiKey = typeof c.apiKey === 'string' ? c.apiKey.trim() : '';
-      if (!modelName || (!imgBase && !oauthAcctId)) continue;
-      const baseProvId =
-        (typeof c.providerId === 'string' && c.providerId.trim()) ||
-        (isCodexImg ? 'prov-oauth-openai-codex' : isOpenRouterImg ? 'prov-openrouter-free' : 'admin-image-default');
+      if (!modelName || (!resolvedImg.baseUrl && !oauthAcctId)) continue;
+      const baseProvId = resolvedImg.providerId;
       const connKey = typeof c.id === 'string' && c.id.trim() ? c.id.trim() : `img-${i + 1}`;
       const mediaProvId = i === 0 && imgConns.length === 1 ? baseProvId : `${baseProvId}:${connKey}`;
       const mediaModelId =
@@ -668,12 +692,15 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
           : `admin-img:${connKey}:${modelName}`;
       imgProvEntries.push({
         id: mediaProvId,
-        name: typeof c.providerName === 'string' ? c.providerName : String(c.provider || 'OpenAI'),
-        adapter: isOpenRouterImg ? 'openrouter-images' : isCodexImg ? 'chatgpt-codex-images' : 'openai-images',
-        baseUrl: (imgBase.replace(/\/chat\/completions\/?$/i, '') || 'https://chatgpt.com/backend-api/codex').replace(/\/+$/, ''),
+        name: typeof c.providerName === 'string' ? c.providerName : String(c.provider || resolvedImg.providerKind || 'OpenAI'),
+        adapter: resolvedImg.adapter,
+        baseUrl: resolvedImg.baseUrl || 'https://chatgpt.com/backend-api/codex',
         enabled: imgCfg.enabled !== false && c.enabled !== false,
         ...(oauthAcctId ? { oauthAccountId: oauthAcctId } : {}),
         ...(apiKey && !oauthAcctId ? { apiKey } : {}),
+        ...(c.headers && typeof c.headers === 'object' && !Array.isArray(c.headers) && Object.keys(c.headers).length > 0
+          ? { headers: c.headers }
+          : {}),
       });
       imgModelEntries.push({
         id: mediaModelId,
@@ -709,16 +736,10 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
       const c = vidConns[i]!;
       if (c.enabled === false) continue;
       const modelName = typeof c.model === 'string' ? c.model.trim() : '';
-      const vidBase =
-        (typeof c.baseUrl === 'string' && c.baseUrl.trim()) ||
-        (typeof c.endpoint === 'string' && c.endpoint.trim().replace(/\/videos\/?$/i, '')) ||
-        '';
-      const isOpenRouterVid = c.provider === 'openrouter' || vidBase.toLowerCase().includes('openrouter.ai');
+      const resolvedVid = resolveVideoProviderEntry(c);
       const apiKey = typeof c.apiKey === 'string' ? c.apiKey.trim() : '';
-      if (!modelName || !vidBase) continue;
-      const baseProvId =
-        (typeof c.providerId === 'string' && c.providerId.trim()) ||
-        (isOpenRouterVid ? 'prov-openrouter-free' : 'admin-video-default');
+      if (!modelName || !resolvedVid.baseUrl) continue;
+      const baseProvId = resolvedVid.providerId;
       const connKey = typeof c.id === 'string' && c.id.trim() ? c.id.trim() : `vid-${i + 1}`;
       const vidProvKey = i === 0 && vidConns.length === 1 ? `${baseProvId}:video` : `${baseProvId}:video:${connKey}`;
       const mediaModelId =
@@ -727,11 +748,14 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
           : `admin-vid:${connKey}:${modelName}`;
       vidProvEntries.push({
         id: vidProvKey,
-        name: typeof c.providerName === 'string' ? c.providerName : String(c.provider || 'OpenRouter'),
-        adapter: isOpenRouterVid ? 'openrouter-videos' : 'openai-videos',
-        baseUrl: vidBase.replace(/\/videos\/?$/i, '').replace(/\/+$/, ''),
+        name: typeof c.providerName === 'string' ? c.providerName : String(c.provider || resolvedVid.providerKind || 'OpenRouter'),
+        adapter: resolvedVid.adapter,
+        baseUrl: resolvedVid.baseUrl,
         enabled: vidCfg.enabled !== false && c.enabled !== false,
         ...(apiKey ? { apiKey } : {}),
+        ...(c.headers && typeof c.headers === 'object' && !Array.isArray(c.headers) && Object.keys(c.headers).length > 0
+          ? { headers: c.headers }
+          : {}),
       });
       vidModelEntries.push({
         id: mediaModelId,
@@ -761,36 +785,6 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
     next.webSearch && typeof next.webSearch === 'object' ? (next.webSearch as Record<string, unknown>) : null;
   if (wsCfg) {
     const wsConns = getSectionConns(wsCfg);
-    const SUPPORTED_WEB_SEARCH_ADAPTERS = new Set([
-      'deepseek-tools',
-      'responses-search',
-      'tavily',
-      'brave',
-      'serper',
-      'duckduckgo',
-      'exa',
-      'http-json',
-      'anthropic-tools',
-    ]);
-    const defaultWsBaseByAdapter: Record<string, string> = {
-      'deepseek-tools': 'https://api.deepseek.com',
-      tavily: 'https://api.tavily.com',
-      brave: 'https://api.search.brave.com/res/v1/web/search',
-      serper: 'https://google.serper.dev/search',
-      duckduckgo: 'https://api.duckduckgo.com',
-      exa: 'https://api.exa.ai',
-    };
-    const wsLabelMap: Record<string, string> = {
-      'deepseek-tools': 'DeepSeek',
-      'responses-search': 'Responses Search',
-      tavily: 'Tavily',
-      brave: 'Brave Search',
-      serper: 'Serper',
-      duckduckgo: 'DuckDuckGo',
-      exa: 'Exa',
-      'http-json': 'Custom HTTP JSON Search',
-      'anthropic-tools': 'Anthropic Tools Search',
-    };
     syncJsonFile('web-services.json', (obj) => {
       obj.version = 1;
       const prevProvs = Array.isArray(obj.providers) ? [...(obj.providers as Array<Record<string, unknown>>)] : [];
@@ -800,25 +794,16 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
         const c = wsConns[i]!;
         if (c.enabled === false) continue;
         const wsProvider = typeof c.provider === 'string' ? c.provider.trim().toLowerCase() : '';
-        const wsAdapter = wsProvider === 'custom' ? 'http-json' : wsProvider;
-        if (!SUPPORTED_WEB_SEARCH_ADAPTERS.has(wsAdapter)) continue;
+        const wsDesc = getWebSearchProviderDescriptor(wsProvider);
+        if (!wsDesc || !SUPPORTED_WEB_SEARCH_ADAPTERS.has(wsDesc.adapter)) continue;
+        const wsAdapter = wsDesc.adapter;
         const rawWsBase =
-          (typeof c.baseUrl === 'string' && c.baseUrl.trim()) ||
           (typeof c.endpoint === 'string' && c.endpoint.trim()) ||
-          defaultWsBaseByAdapter[wsAdapter] ||
+          (typeof c.baseUrl === 'string' && c.baseUrl.trim()) ||
+          wsDesc.defaultBaseUrl ||
           '';
-        const shouldStripSuffix =
-          wsAdapter === 'deepseek-tools' ||
-          wsAdapter === 'responses-search' ||
-          wsAdapter === 'tavily' ||
-          wsAdapter === 'exa' ||
-          wsAdapter === 'http-json' ||
-          wsAdapter === 'anthropic-tools';
-        const wsBase = shouldStripSuffix
-          ? rawWsBase.replace(/\/(v1\/tools\/search|tools\/search|responses|messages|search)\/?$/i, '').replace(/\/+$/, '')
-          : rawWsBase.replace(/\/+$/, '');
-        const wsNeedsBase = wsAdapter === 'responses-search' || wsAdapter === 'http-json' || wsAdapter === 'anthropic-tools';
-        if (!wsBase && wsNeedsBase) continue;
+        const wsBase = normalizeWebSearchBaseUrl(wsAdapter, rawWsBase);
+        if (!wsBase && wsDesc.needsBaseUrl) continue;
         const wsKey = typeof c.apiKey === 'string' ? c.apiKey.trim() : '';
         const wsModel = typeof c.model === 'string' ? c.model.trim() : '';
         const isDefaultDeepSeek =
@@ -849,12 +834,15 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
           name:
             (typeof c.label === 'string' && c.label.trim()) ||
             (existingProv && typeof existingProv.name === 'string' && existingProv.name.trim()) ||
-            (wsAdapter === 'responses-search' && wsModel ? `Responses Search (${wsModel})` : wsLabelMap[wsAdapter] || wsAdapter),
+            (wsAdapter === 'responses-search' && wsModel ? `Responses Search (${wsModel})` : wsDesc.label || wsAdapter),
           adapter: wsAdapter,
           baseUrl: wsBase,
           enabled: wsCfg.enabled !== false && c.enabled !== false,
           model: wsModel,
           ...(wsKey ? { apiKey: wsKey } : {}),
+          ...(c.headers && typeof c.headers === 'object' && !Array.isArray(c.headers) && Object.keys(c.headers).length > 0
+            ? { headers: c.headers }
+            : {}),
         };
         if (matchIdx >= 0) prevProvs[matchIdx] = entry;
         else prevProvs.push(entry);
@@ -878,7 +866,7 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
   }
 }
 
-const KEY_OPTIONAL_PROVIDERS = new Set(['', 'demo', 'host-native', 'duckduckgo', 'local', 'ollama', 'none', 'builtin']);
+const KEY_OPTIONAL_PROVIDERS = KEY_OPTIONAL_MEDIA_PROVIDERS;
 
 async function testMediaSection(
   kind: MediaSectionKey,
@@ -982,15 +970,16 @@ async function testMediaSection(
     const timer = setTimeout(() => ac.abort(), 3500);
     timer.unref?.();
     try {
-      const isFishProbe = provider === 'fish' || /fish\.audio/i.test(rawUrl);
-      const isElevenProbe = provider === 'elevenlabs' || /elevenlabs\.io/i.test(rawUrl);
-      const isDeepSeekProbe = provider === 'deepseek-tools' || /api\.deepseek\.com/i.test(rawUrl);
-      const isOpenRouterProbe = provider === 'openrouter' || /openrouter\.ai/i.test(rawUrl);
+      const resolvedProvId = resolveMediaProviderId(provider, rawUrl);
+      const probeCfg =
+        kind === 'webSearch'
+          ? getWebSearchProviderDescriptor(provider)?.probe
+          : getMediaProviderDescriptor(resolvedProvId)?.probe;
       const isSttTranscriptionsRelay = kind === 'stt' && /\/transcriptions$/i.test(parsed.pathname);
       const headers: Record<string, string> = {};
       let probeUrl = parsed.toString();
       let probeMethod: 'HEAD' | 'GET' = 'HEAD';
-      if (isOpenRouterProbe) {
+      if (probeCfg?.strategy === 'openrouter-key-or-models') {
         probeUrl = apiKey
           ? `${parsed.origin}/api/v1/key`
           : kind === 'videoGen'
@@ -1002,18 +991,13 @@ async function testMediaSection(
                 : `${parsed.origin}/api/v1/models`;
         probeMethod = 'GET';
         if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-      } else if (isFishProbe) {
-        probeUrl = `${parsed.origin}/model?page_size=1`;
+      } else if (probeCfg?.strategy === 'origin-get' && probeCfg.path) {
+        probeUrl = `${parsed.origin}${probeCfg.path}`;
         probeMethod = 'GET';
-        if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-      } else if (isElevenProbe) {
-        probeUrl = `${parsed.origin}/v1/voices`;
-        probeMethod = 'GET';
-        if (apiKey) headers['xi-api-key'] = apiKey;
-      } else if (isDeepSeekProbe) {
-        probeUrl = `${parsed.origin}/models`;
-        probeMethod = 'GET';
-        if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+        if (apiKey) {
+          if (probeCfg.authHeader === 'xi-api-key') headers['xi-api-key'] = apiKey;
+          else headers.Authorization = `Bearer ${apiKey}`;
+        }
       } else if (apiKey) {
         headers.Authorization = `Bearer ${apiKey}`;
       }
@@ -1032,7 +1016,7 @@ async function testMediaSection(
         });
         postRelayProbe = true;
       }
-      const reachable = (isFishProbe || isElevenProbe || isDeepSeekProbe || isOpenRouterProbe)
+      const reachable = probeCfg?.require2xx
         ? (resp.status >= 200 && resp.status < 300)
         : postRelayProbe
           ? ((resp.status >= 200 && resp.status < 300) || resp.status === 400 || resp.status === 415 || resp.status === 422)
@@ -2819,44 +2803,20 @@ export async function handleAdminApi(
         model,
       );
       if (decisionKind !== 'chat-classifier' || classifyModelModality(model) === 'decision') {
-        if (decisionKind === 'google-decision' || decisionKind === 'openai-moderation' || decisionKind === 'rerank') {
+        if (decisionKind !== 'chat-classifier') {
           const epOverride = mergedExtraEndpoints.decision;
-          const decisionProv =
-            decisionKind === 'google-decision'
-              ? createGoogleDecisionProvider(
-                  {
-                    id: providerId || 'inline-test',
-                    model,
-                    baseUrl: cleanBase,
-                    ...(apiKey ? { apiKey } : {}),
-                    ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
-                    ...(epOverride ? { endpointUrl: epOverride } : {}),
-                  },
-                  fetchFn,
-                )
-              : decisionKind === 'openai-moderation'
-                ? createOpenAiModerationProvider(
-                    {
-                      id: providerId || 'inline-test',
-                      model,
-                      baseUrl: cleanBase,
-                      ...(apiKey ? { apiKey } : {}),
-                      ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
-                      ...(epOverride ? { endpointUrl: epOverride } : {}),
-                    },
-                    fetchFn,
-                  )
-                : createRerankDecisionProvider(
-                    {
-                      id: providerId || 'inline-test',
-                      model,
-                      baseUrl: cleanBase,
-                      ...(apiKey ? { apiKey } : {}),
-                      ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
-                      ...(epOverride ? { endpointUrl: epOverride } : {}),
-                    },
-                    fetchFn,
-                  );
+          const decisionProv = createDedicatedDecisionProvider(
+            decisionKind,
+            {
+              id: providerId || 'inline-test',
+              model,
+              baseUrl: cleanBase,
+              ...(apiKey ? { apiKey } : {}),
+              ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
+              ...(epOverride ? { endpointUrl: epOverride } : {}),
+            },
+            fetchFn,
+          );
           try {
             await decisionProv.decide({
               instruction: 'Connectivity check. Reply OK.',
@@ -3264,6 +3224,7 @@ export async function handleAdminApi(
       });
     } else if (target === 'tts') {
       const derived = deriveMediaEndpointForProvider('tts', providerKind, cleanBase);
+      const ttsDesc = getMediaProviderDescriptor(providerKind);
       next.tts = resolveMediaSectionFromModelProvider(deps.db, 'tts', cur.tts as Record<string, unknown>, {
         enabled: true,
         provider: providerKind,
@@ -3273,7 +3234,7 @@ export async function handleAdminApi(
         baseUrl: derived.baseUrl,
         endpoint: derived.endpoint,
         model,
-        ...(voice ? { voice, ...(providerKind === 'fish' ? { referenceId: voice } : {}) } : {}),
+        ...(voice ? { voice, ...(ttsDesc?.tts?.clearRedundantVoice ? { referenceId: voice } : {}) } : {}),
         ...(provKey ? { apiKey: provKey } : { clearApiKey: !provKey }),
       });
     } else if (target === 'realtime') {
@@ -4338,37 +4299,46 @@ export async function handleAdminApi(
 
   if (sub === '/media-config/voices' && method === 'GET') {
     const cache = deps.db.getJsonScope<Record<string, unknown>>('media_fetched_voices', {});
-    const hydrateFromVoiceJson = () => {
-      const voiceCfg = readVoiceConfig(deps.db.dataDir);
-      const cands = Array.isArray(voiceCfg?.selection?.candidates) ? voiceCfg!.selection!.candidates! : [];
+    const stored = normalizeMediaConfig(deps.db.getJsonScope<Record<string, unknown>>('media_config', {}));
+    const ttsStored = (stored.tts ?? {}) as Record<string, unknown>;
+    const activeProvider = String(ttsStored.provider || 'default');
+    const activeKey = String(ttsStored.providerId || ttsStored.provider || 'default');
+    const hydrateFallbackVoices = () => {
+      const fromMedia = Array.isArray(ttsStored.voiceCandidates) ? ttsStored.voiceCandidates : [];
+      const voiceCfg = fromMedia.length === 0 ? readVoiceConfig(deps.db.dataDir) : null;
+      const cands = fromMedia.length > 0
+        ? (fromMedia as Array<Record<string, unknown>>)
+        : (Array.isArray(voiceCfg?.selection?.candidates)
+            ? (voiceCfg!.selection!.candidates as unknown as Array<Record<string, unknown>>)
+            : []);
       if (cands.length === 0) return [];
       return cands
-        .filter((c) => c && (c.referenceId || c.id))
+        .filter((c) => Boolean(c && (c.referenceId || c.voice || c.id)))
         .map((c) => {
-          const refId = String(c.referenceId || c.id).trim();
+          const refId = String(c.referenceId || c.voice || c.id).trim();
+          const vid = String(c.id || refId).trim();
           return {
-            id: refId,
+            id: vid,
             referenceId: refId,
             voice: String(c.voice || refId).trim(),
             name: String(c.name || refId).trim(),
             ...(Array.isArray(c.languages) && c.languages.length > 0 ? { languages: c.languages } : {}),
-            ...(Array.isArray(c.keywords) && c.keywords.length > 0 ? { tags: c.keywords } : {}),
-            provider: String(c.provider || voiceCfg?.tts?.provider || 'fish'),
+            ...(Array.isArray(c.keywords) && c.keywords.length > 0
+              ? { tags: c.keywords }
+              : Array.isArray(c.tags) && c.tags.length > 0
+                ? { tags: c.tags }
+                : {}),
+            ...(c.provider ? { provider: String(c.provider) } : {}),
             isSelf: true,
           };
         });
     };
-    const stored = normalizeMediaConfig(deps.db.getJsonScope<Record<string, unknown>>('media_config', {}));
-    const ttsStored = (stored.tts ?? {}) as Record<string, unknown>;
-    const activeKey = String(ttsStored.providerId || ttsStored.provider || 'fish');
     const existingActive = cache[activeKey] as { voices?: unknown[] } | undefined;
-    const existingFish = cache.fish as { voices?: unknown[] } | undefined;
-    if ((!existingActive || !Array.isArray(existingActive.voices) || existingActive.voices.length === 0) && (!existingFish || !Array.isArray(existingFish.voices) || existingFish.voices.length === 0)) {
-      const fallbackVoices = hydrateFromVoiceJson();
+    if (!existingActive || !Array.isArray(existingActive.voices) || existingActive.voices.length === 0) {
+      const fallbackVoices = hydrateFallbackVoices();
       if (fallbackVoices.length > 0) {
-        const entry = { cacheKey: activeKey, provider: String(ttsStored.provider || 'fish'), voices: fallbackVoices, fetchedAtMs: Date.now() };
+        const entry = { cacheKey: activeKey, provider: activeProvider, voices: fallbackVoices, fetchedAtMs: Date.now() };
         cache[activeKey] = entry;
-        if (String(ttsStored.provider || '').toLowerCase() === 'fish') cache.fish = { ...entry, cacheKey: 'fish' };
       }
     }
     const providerIdFilter = (url.searchParams.get('providerId') || '').trim();
@@ -4400,224 +4370,55 @@ export async function handleAdminApi(
       (typeof body.apiKey === 'string' && body.apiKey.trim() && body.apiKey.trim() !== '••••••••' ? body.apiKey.trim() : '') ||
       (linkedProv ? resolveActiveProviderCredentials(linkedProv).apiKey : '') ||
       (typeof ttsStored.apiKey === 'string' ? ttsStored.apiKey.trim() : '');
-    const providerHint =
-      (typeof body.provider === 'string' && body.provider.trim().toLowerCase()) ||
-      detectMediaProviderKind(baseUrl, linkedProv?.oauthProviderId, linkedProv?.id || String(ttsStored.provider || ''));
+    const rawExplicitProv = typeof body.provider === 'string' ? body.provider.trim().toLowerCase() : '';
+    const providerHint = resolveMediaProviderId(
+      rawExplicitProv || (linkedProv ? '' : String(ttsStored.provider || '').trim()),
+      baseUrl,
+      linkedProv?.oauthProviderId,
+      linkedProv?.id || String(ttsStored.providerId || ''),
+    );
     const scope = body.scope === 'self' || body.scope === 'popular' ? body.scope : 'all';
     const query = typeof body.query === 'string' ? body.query.trim() : '';
     const language = typeof body.language === 'string' ? body.language.trim() : '';
     const sortBy = body.sortBy === 'score' ? 'score' : 'task_count';
     const pageSize = Math.max(1, Math.min(50, Number(body.pageSize) || 24));
     const commit = body.commit === true;
+    const targetModel =
+      typeof body.model === 'string' && body.model.trim()
+        ? body.model.trim()
+        : String(ttsStored.model || '');
+    const syncedModels = reqProviderId ? (deps.router.getSyncedCatalogV2()[reqProviderId]?.models ?? []) : [];
+    const fromSynced = syncedModels.find(
+      (m) => m.id === targetModel && Array.isArray(m.supportedVoices) && m.supportedVoices.length > 0,
+    );
 
-    type FetchedVoice = {
-      id: string;
-      referenceId?: string;
-      voice?: string;
-      name: string;
-      description?: string;
-      languages?: string[];
-      tags?: string[];
-      author?: string;
-      isSelf?: boolean;
-      provider: string;
-      previewUrl?: string;
-    };
-
-    let voices: FetchedVoice[] = [];
-    const lowBase = baseUrl.toLowerCase();
-
-    if (providerHint === 'fish' || lowBase.includes('fish.audio')) {
-      const origin = getOriginOrCleanBase(baseUrl || 'https://api.fish.audio/v1');
-      if (!apiKey) {
-        throw badRequest('Fish Audio API Key is required to fetch voices');
-      }
-      const mapFishItem = (item: Record<string, unknown>, isSelf: boolean): FetchedVoice | null => {
-        const id = String(item._id || item.id || '').trim();
-        if (!id) return null;
-        const name = String(item.title || item.name || id).trim();
-        const languages = Array.isArray(item.languages) ? item.languages.map(String).filter(Boolean) : [];
-        const tags = Array.isArray(item.tags) ? item.tags.map(String).filter(Boolean).slice(0, 6) : [];
-        const authorObj = item.author && typeof item.author === 'object' ? (item.author as Record<string, unknown>) : null;
-        const samples = Array.isArray(item.samples) ? (item.samples as Array<Record<string, unknown>>) : [];
-        const previewUrl = samples.find((s) => typeof s?.audio === 'string' && s.audio)?.audio as string | undefined;
-        return {
-          id,
-          referenceId: id,
-          voice: id,
-          name,
-          ...(typeof item.description === 'string' && item.description.trim()
-            ? { description: item.description.trim().slice(0, 120) }
-            : {}),
-          ...(languages.length > 0 ? { languages } : {}),
-          ...(tags.length > 0 ? { tags } : {}),
-          ...(authorObj && typeof authorObj.nickname === 'string' ? { author: authorObj.nickname } : {}),
-          isSelf,
-          provider: 'fish',
-          ...(previewUrl ? { previewUrl } : {}),
-        };
-      };
-
-      const fetchFishList = async (selfOnly: boolean): Promise<FetchedVoice[]> => {
-        const u = new URL(`${origin}/model`);
-        u.searchParams.set('page_number', '1');
-        u.searchParams.set('page_size', String(pageSize));
-        if (selfOnly) u.searchParams.set('self', 'true');
-        else u.searchParams.set('sort_by', sortBy);
-        if (query) u.searchParams.set('title', query);
-        if (language) u.searchParams.set('language', language);
-        const resp = await fetchFn(u.toString(), {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
-        });
-        if (!resp.ok) {
-          throw badRequest(`Fish Audio voice list failed (HTTP ${resp.status})`);
-        }
-        const json = (await resp.json()) as { items?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>;
-        const rawItems = Array.isArray(json) ? json : Array.isArray(json.items) ? json.items : [];
-        const out: FetchedVoice[] = [];
-        for (const it of rawItems) {
-          const mapped = mapFishItem(it, selfOnly);
-          if (mapped) out.push(mapped);
-        }
-        return out;
-      };
-
-      const seen = new Set<string>();
-      const pushUnique = (list: FetchedVoice[]) => {
-        for (const v of list) {
-          if (!seen.has(v.id)) {
-            seen.add(v.id);
-            voices.push(v);
-          }
-        }
-      };
-
-      if (scope === 'self') {
-        pushUnique(await fetchFishList(true));
-      } else if (scope === 'popular') {
-        pushUnique(await fetchFishList(false));
-      } else {
-        const [selfRes, pubRes] = await Promise.allSettled([fetchFishList(true), fetchFishList(false)]);
-        if (selfRes.status === 'fulfilled') pushUnique(selfRes.value);
-        if (pubRes.status === 'fulfilled') pushUnique(pubRes.value);
-        if (selfRes.status === 'rejected' && pubRes.status === 'rejected') {
-          throw selfRes.reason;
-        }
-      }
-    } else if (providerHint === 'elevenlabs' || lowBase.includes('elevenlabs.io')) {
-      const origin = getOriginOrCleanBase(baseUrl || 'https://api.elevenlabs.io/v1');
-      if (!apiKey) {
-        throw badRequest('ElevenLabs API Key is required to fetch voices');
-      }
-      const resp = await fetchFn(`${origin}/v1/voices`, {
-        method: 'GET',
-        headers: { 'xi-api-key': apiKey, Accept: 'application/json' },
+    let fetchResult;
+    try {
+      fetchResult = await fetchVoicesForProvider({
+        providerKind: providerHint,
+        baseUrl,
+        apiKey,
+        model: targetModel,
+        syncedSupportedVoices: fromSynced?.supportedVoices,
+        scope,
+        query,
+        language,
+        sortBy,
+        pageSize,
+        fetchImpl: fetchFn,
       });
-      if (!resp.ok) {
-        throw badRequest(`ElevenLabs voices failed (HTTP ${resp.status})`);
-      }
-      const json = (await resp.json()) as { voices?: Array<Record<string, unknown>> };
-      const raw = Array.isArray(json.voices) ? json.voices : [];
-      voices = raw
-        .map((v): FetchedVoice | null => {
-          const id = String(v.voice_id || '').trim();
-          if (!id) return null;
-          const labels = v.labels && typeof v.labels === 'object' ? (v.labels as Record<string, unknown>) : {};
-          const tags = Object.values(labels).map(String).filter(Boolean).slice(0, 4);
-          return {
-            id,
-            voice: id,
-            name: String(v.name || id).trim(),
-            ...(tags.length > 0 ? { tags } : {}),
-            ...(typeof v.preview_url === 'string' && v.preview_url ? { previewUrl: v.preview_url } : {}),
-            provider: 'elevenlabs',
-          };
-        })
-        .filter((x): x is FetchedVoice => Boolean(x));
-    } else if (lowBase.includes('dashscope.aliyuncs.com')) {
-      voices = [
-        ['longxiaochun_v2', '龙小淳 (中文女声)'],
-        ['longxiaoxia_v2', '龙小夏 (活泼女声)'],
-        ['longwan_v2', '龙婉 (温柔女声)'],
-        ['longcheng_v2', '龙橙 (阳光男声)'],
-        ['longhua_v2', '龙华 (沉稳男声)'],
-        ['longshu_v2', '龙书 (播音男声)'],
-      ].map(([id, name]) => ({ id: id!, voice: id!, name: name!, languages: ['zh'], provider: 'bailian' }));
-    } else if (lowBase.includes('siliconflow.cn')) {
-      voices = [
-        ['FunAudioLLM/CosyVoice2-0.5B:alex', 'Alex (男声)'],
-        ['FunAudioLLM/CosyVoice2-0.5B:benjamin', 'Benjamin (深沉男声)'],
-        ['FunAudioLLM/CosyVoice2-0.5B:charles', 'Charles (磁性男声)'],
-        ['FunAudioLLM/CosyVoice2-0.5B:david', 'David (青年男声)'],
-        ['FunAudioLLM/CosyVoice2-0.5B:anna', 'Anna (清晰女声)'],
-        ['FunAudioLLM/CosyVoice2-0.5B:bella', 'Bella (活泼女声)'],
-        ['FunAudioLLM/CosyVoice2-0.5B:claire', 'Claire (温柔女声)'],
-        ['FunAudioLLM/CosyVoice2-0.5B:diana', 'Diana (知性女声)'],
-      ].map(([id, name]) => ({ id: id!, voice: id!, name: name!, languages: ['zh', 'en'], provider: 'siliconflow' }));
-    } else if (providerHint === 'openrouter' || lowBase.includes('openrouter.ai')) {
-      const targetModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : String(ttsStored.model || '');
-      const syncedModels = reqProviderId ? (deps.router.getSyncedCatalogV2()[reqProviderId]?.models ?? []) : [];
-      let rawVoiceIds: string[] = [];
-      const fromSynced = syncedModels.find((m) => m.id === targetModel && Array.isArray(m.supportedVoices) && m.supportedVoices.length > 0);
-      if (fromSynced?.supportedVoices) {
-        rawVoiceIds = fromSynced.supportedVoices;
-      } else {
-        try {
-          const r = await fetchFn('https://openrouter.ai/api/v1/audio/speech/models', {
-            method: 'GET',
-            headers: { Accept: 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
-            signal: AbortSignal.timeout(8_000),
-          });
-          if (r.ok) {
-            const j = (await r.json()) as { data?: Array<Record<string, unknown>> };
-            const arr = Array.isArray(j.data) ? j.data : [];
-            const match = arr.find((m) => String(m.id || '') === targetModel) ?? arr[0];
-            const om = Array.isArray(match?.output_modalities) ? (match!.output_modalities as Array<Record<string, unknown>>) : [];
-            const speechOm = om.find((x) => x?.type === 'speech');
-            const sp = speechOm?.supported_parameters as { voice?: { values?: unknown } } | undefined;
-            if (Array.isArray(sp?.voice?.values)) {
-              rawVoiceIds = sp!.voice!.values.map(String).filter(Boolean);
-            }
-          }
-        } catch {
-          // fallback below
-        }
-      }
-      if (rawVoiceIds.length === 0) {
-        rawVoiceIds = ['default', 'alloy', 'ash', 'coral', 'echo', 'nova', 'sage', 'shimmer'];
-      }
-      const qLow = query.toLowerCase();
-      voices = rawVoiceIds
-        .filter((vid) => !qLow || vid.toLowerCase().includes(qLow))
-        .slice(0, pageSize)
-        .map((vid) => ({
-          id: vid,
-          voice: vid,
-          name: vid.charAt(0).toUpperCase() + vid.slice(1).replace(/_/g, ' '),
-          languages: language ? [language] : ['en', 'zh'],
-          provider: 'openrouter',
-        }));
-    } else {
-      voices = [
-        'alloy', 'ash', 'ballad', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer', 'verse',
-      ].map((id) => ({
-        id,
-        voice: id,
-        name: id.charAt(0).toUpperCase() + id.slice(1),
-        languages: ['en', 'zh'],
-        provider: providerHint || 'openai',
-      }));
+    } catch (err) {
+      throw badRequest(err instanceof Error ? err.message : String(err));
     }
 
-    const cacheKey = reqProviderId || providerHint || 'default';
+    const cacheKey = reqProviderId || fetchResult.provider || 'default';
     const fetchedAtMs = Date.now();
     if (commit) {
       const cache = deps.db.getJsonScope<Record<string, unknown>>('media_fetched_voices', {});
       cache[cacheKey] = {
         cacheKey,
-        provider: providerHint || 'openai',
-        voices,
+        provider: fetchResult.provider,
+        voices: fetchResult.voices,
         fetchedAtMs,
       };
       deps.db.setJsonScope('media_fetched_voices', cache);
@@ -4626,10 +4427,13 @@ export async function handleAdminApi(
     sendJson(res, 200, {
       ok: true,
       cacheKey,
-      provider: providerHint || 'openai',
+      provider: fetchResult.provider,
       language: language || null,
       committed: commit,
-      voices,
+      supportsVoiceFetch: fetchResult.supportsVoiceFetch,
+      supportsManualInput: fetchResult.supportsManualInput,
+      ...(fetchResult.manualReason ? { manualReason: fetchResult.manualReason } : {}),
+      voices: fetchResult.voices,
       fetchedAtMs,
     });
     return true;
@@ -4642,7 +4446,7 @@ export async function handleAdminApi(
     const reqProviderId = typeof body.providerId === 'string' ? body.providerId.trim() : '';
     const providerHint =
       (typeof body.provider === 'string' && body.provider.trim().toLowerCase()) ||
-      String(ttsStored.provider || 'fish').trim().toLowerCase();
+      String(ttsStored.provider || 'openai').trim().toLowerCase();
     const cacheKey =
       (typeof body.cacheKey === 'string' && body.cacheKey.trim()) ||
       reqProviderId ||
@@ -4653,8 +4457,12 @@ export async function handleAdminApi(
 
     const cache = deps.db.getJsonScope<Record<string, { cacheKey?: string; provider?: string; voices?: Array<Record<string, unknown>>; fetchedAtMs?: number }>>('media_fetched_voices', {});
     const prevEntry = cache[cacheKey] ?? (providerHint === 'fish' ? cache.fish : undefined);
-    const existingList = Array.isArray(prevEntry?.voices) ? [...prevEntry!.voices!] : [];
-    const keyOf = (v: Record<string, unknown>) => String(v.referenceId || v.id || v.voice || '').trim();
+    const existingList = Array.isArray(prevEntry?.voices)
+      ? [...prevEntry!.voices!]
+      : Array.isArray(ttsStored.voiceCandidates)
+        ? [...(ttsStored.voiceCandidates as Array<Record<string, unknown>>)]
+        : [];
+    const keyOf = (v: Record<string, unknown>) => String(v.referenceId || v.voice || v.id || '').trim();
 
     let nextList: Array<Record<string, unknown>> = existingList;
     let addedCount = 0;
@@ -4664,7 +4472,10 @@ export async function handleAdminApi(
       const targetId = String(body.voiceId || '').trim();
       if (!targetId) throw badRequest('voiceId is required for remove mode');
       nextList = existingList.filter((v) => {
-        const match = String(v.id || '').trim() === targetId || String(v.referenceId || '').trim() === targetId;
+        const match =
+          String(v.id || '').trim() === targetId ||
+          String(v.referenceId || '').trim() === targetId ||
+          String(v.voice || '').trim() === targetId;
         if (match) removedCount++;
         return !match;
       });
@@ -4675,9 +4486,10 @@ export async function handleAdminApi(
       const normalizeVoice = (v: Record<string, unknown>) => {
         const refId = keyOf(v);
         if (!refId) return null;
+        const vid = String(v.id || refId).trim();
         return {
-          id: refId,
-          referenceId: typeof v.referenceId === 'string' && v.referenceId.trim() ? v.referenceId.trim() : refId,
+          id: vid,
+          referenceId: refId,
           voice: typeof v.voice === 'string' && v.voice.trim() ? v.voice.trim() : refId,
           name: String(v.name || refId).trim(),
           ...(typeof v.description === 'string' && v.description.trim() ? { description: v.description.trim().slice(0, 120) } : {}),
@@ -4686,7 +4498,7 @@ export async function handleAdminApi(
           ...(typeof v.author === 'string' && v.author.trim() ? { author: v.author.trim() } : {}),
           ...(typeof v.previewUrl === 'string' && v.previewUrl.trim() ? { previewUrl: v.previewUrl.trim() } : {}),
           ...(v.isSelf ? { isSelf: true } : {}),
-          provider: String(v.provider || providerHint || 'fish'),
+          ...(v.provider || providerHint ? { provider: String(v.provider || providerHint) } : {}),
         };
       };
 
@@ -4706,8 +4518,8 @@ export async function handleAdminApi(
         nextList = [...existingList];
         for (const raw of incoming) {
           const norm = normalizeVoice(raw);
-          if (norm && !seen.has(norm.id)) {
-            seen.add(norm.id);
+          if (norm && !seen.has(keyOf(norm))) {
+            seen.add(keyOf(norm));
             nextList.push(norm);
             addedCount++;
           }
@@ -4728,21 +4540,32 @@ export async function handleAdminApi(
     }
     deps.db.setJsonScope('media_fetched_voices', cache);
 
-    // Sync selection.candidates in /data/voice.json
+    // Keep media_config.tts.voiceCandidates synced so switching primary TTS connection preserves the shared candidate library
+    const nextMedia = {
+      ...stored,
+      tts: {
+        ...ttsStored,
+        voiceCandidates: nextList.slice(0, 60),
+      },
+      updatedAtMs: now,
+    };
+    deps.db.setJsonScope('media_config', nextMedia);
+
+    // Sync selection.candidates in /data/voice.json (provider-agnostic, no hardcoded fish endpoint)
     try {
       const vp = path.join(deps.db.dataDir, 'voice.json');
       const existingVoice = fs.existsSync(vp) ? (JSON.parse(fs.readFileSync(vp, 'utf8')) as Record<string, unknown>) : { version: 1, enabled: true };
       const candidates = nextList.map((v) => {
         const refId = keyOf(v);
-        const isFish = String(v.provider || providerHint) === 'fish';
+        const vid = String(v.id || refId).trim();
         return {
-          id: isFish ? `fish-${refId.slice(0, 8)}` : refId,
+          id: vid,
           name: String(v.name || refId),
-          provider: String(v.provider || providerHint),
-          ...(isFish ? { referenceId: refId, voice: '' } : { voice: refId }),
+          ...(v.provider || providerHint ? { provider: String(v.provider || providerHint) } : {}),
+          referenceId: refId,
+          voice: typeof v.voice === 'string' && v.voice.trim() ? v.voice.trim() : refId,
           ...(Array.isArray(v.languages) && v.languages.length > 0 ? { languages: v.languages } : {}),
           ...(Array.isArray(v.tags) && v.tags.length > 0 ? { keywords: v.tags } : {}),
-          ...(isFish ? { endpoint: 'https://api.fish.audio/v1/tts' } : {}),
         };
       });
       existingVoice.selection = { enabled: true, candidates };
@@ -4795,8 +4618,14 @@ export async function handleAdminApi(
         : typeof merged.speed === 'number' && Number.isFinite(merged.speed)
           ? merged.speed
           : 1.0;
-    const providerKind = String(merged.provider || 'openai').trim().toLowerCase();
     const endpoint = String(merged.endpoint || merged.baseUrl || '').trim();
+    const providerKind = resolveMediaProviderId(
+      typeof merged.provider === 'string' ? merged.provider : '',
+      endpoint,
+      undefined,
+      typeof merged.providerId === 'string' ? merged.providerId : undefined,
+    );
+    const ttsDesc = getMediaProviderDescriptor(providerKind);
     const start = Date.now();
     const ttsRes = await synthesizeSpeechDirect(
       {
@@ -4805,14 +4634,17 @@ export async function handleAdminApi(
         tts: {
           provider: providerKind,
           endpoint,
-          model: String(merged.model || (providerKind === 'fish' ? 's3-pro-free' : 'tts-1')),
-          referenceId: providerKind === 'fish' ? reqVoice : String(merged.referenceId || ''),
+          model: String(merged.model || ttsDesc?.defaultModels?.tts || 'tts-1'),
+          referenceId: ttsDesc?.tts?.clearRedundantVoice ? reqVoice : String(merged.referenceId || ''),
           voice: reqVoice,
           apiKey: typeof merged.apiKey === 'string' ? merged.apiKey : '',
           oauthAccountId: typeof merged.oauthAccountId === 'string' ? merged.oauthAccountId : undefined,
           speed: reqSpeed,
           latency: typeof merged.latency === 'string' ? merged.latency : 'balanced',
           timeoutMs: 30_000,
+          ...(merged.headers && typeof merged.headers === 'object' && !Array.isArray(merged.headers)
+            ? { headers: merged.headers as Record<string, string> }
+            : {}),
         },
       },
       {
@@ -4877,8 +4709,12 @@ export async function handleAdminApi(
         (stored.tts ?? {}) as Record<string, unknown>,
         {},
       );
-      const ttsProvider = String(ttsStored.provider || 'openai').trim().toLowerCase();
       const ttsEp = String(ttsStored.endpoint || ttsStored.baseUrl || '').trim();
+      const ttsProvider = resolveMediaProviderId(
+        typeof ttsStored.provider === 'string' ? ttsStored.provider : '',
+        ttsEp,
+      );
+      const ttsSampleDesc = getMediaProviderDescriptor(ttsProvider);
       const ttsSample = await synthesizeSpeechDirect(
         {
           version: 1,
@@ -4886,7 +4722,7 @@ export async function handleAdminApi(
           tts: {
             provider: ttsProvider,
             endpoint: ttsEp,
-            model: String(ttsStored.model || (ttsProvider === 'fish' ? 's3-pro-free' : 'tts-1')),
+            model: String(ttsStored.model || ttsSampleDesc?.defaultModels?.tts || 'tts-1'),
             referenceId: String(ttsStored.referenceId || ''),
             voice: String(ttsStored.voice || ''),
             apiKey: typeof ttsStored.apiKey === 'string' ? ttsStored.apiKey : '',
@@ -4894,6 +4730,9 @@ export async function handleAdminApi(
             speed: typeof ttsStored.speed === 'number' ? ttsStored.speed : 1.0,
             latency: typeof ttsStored.latency === 'string' ? ttsStored.latency : 'balanced',
             timeoutMs: 30_000,
+            ...(ttsStored.headers && typeof ttsStored.headers === 'object' && !Array.isArray(ttsStored.headers)
+              ? { headers: ttsStored.headers as Record<string, string> }
+              : {}),
           },
         },
         {
@@ -4934,6 +4773,9 @@ export async function handleAdminApi(
         model: String(mergedStt.model || 'whisper-1'),
         language: String(mergedStt.language || 'auto'),
         timeoutMs: 45_000,
+        ...(mergedStt.headers && typeof mergedStt.headers === 'object' && !Array.isArray(mergedStt.headers)
+          ? { headers: mergedStt.headers as Record<string, string> }
+          : {}),
       },
       {
         audio: audioBuf,
@@ -4982,26 +4824,22 @@ export async function handleAdminApi(
       (typeof body.prompt === 'string' && body.prompt.trim()) ||
       '一只戴着墨镜在海边喝冰美式的柴犬，胶片摄影风格，阳光明媚，高清细节';
     const size = (typeof body.size === 'string' && body.size.trim()) || String(mergedImg.size || '1024x1024');
-    const rawBase = String(mergedImg.baseUrl || mergedImg.endpoint || '')
-      .trim()
-      .replace(/\/(images\/generations|responses)\/?$/i, '')
-      .replace(/\/+$/, '');
-    const isOpenRouter =
-      mergedImg.provider === 'openrouter' || rawBase.toLowerCase().includes('openrouter.ai');
-    const isCodex =
-      mergedImg.provider === 'openai-codex' || rawBase.toLowerCase().includes('chatgpt.com/backend-api/codex');
-    const modelName = String(mergedImg.model || (isOpenRouter ? 'google/gemini-2.5-flash-image' : 'gpt-image-1')).trim();
+    const resolvedImg = resolveImageProviderEntry(mergedImg);
+    const modelName = String(mergedImg.model || resolvedImg.defaultModel).trim();
     const start = Date.now();
     const imgRes = await generateMediaImageDirect({
       provider: {
-        id: String(mergedImg.providerId || (isCodex ? 'prov-oauth-openai-codex' : isOpenRouter ? 'prov-openrouter-free' : 'admin-image-test')),
-        name: String(mergedImg.providerName || mergedImg.provider || 'OpenAI'),
-        adapter: isOpenRouter ? 'openrouter-images' : isCodex ? 'chatgpt-codex-images' : 'openai-images',
-        baseUrl: rawBase.replace(/\/chat\/completions\/?$/i, '') || (isCodex ? 'https://chatgpt.com/backend-api/codex' : isOpenRouter ? 'https://openrouter.ai/api/v1' : ''),
+        id: resolvedImg.providerId,
+        name: String(mergedImg.providerName || mergedImg.provider || resolvedImg.providerKind || 'OpenAI'),
+        adapter: resolvedImg.adapter,
+        baseUrl: resolvedImg.baseUrl,
         enabled: true,
         ...(typeof mergedImg.apiKey === 'string' && mergedImg.apiKey.trim() ? { apiKey: mergedImg.apiKey.trim() } : {}),
         ...(typeof mergedImg.oauthAccountId === 'string' && mergedImg.oauthAccountId.trim()
           ? { oauthAccountId: mergedImg.oauthAccountId.trim() }
+          : {}),
+        ...(mergedImg.headers && typeof mergedImg.headers === 'object' && !Array.isArray(mergedImg.headers)
+          ? { headers: mergedImg.headers as Record<string, string> }
           : {}),
       },
       model: modelName,
@@ -5048,13 +4886,8 @@ export async function handleAdminApi(
     const prompt =
       (typeof body.prompt === 'string' && body.prompt.trim()) ||
       '阳光洒在海面上的缓慢航拍镜头，海浪轻拍金色沙滩，电影感画质';
-    const rawBase = String(mergedVid.baseUrl || mergedVid.endpoint || '')
-      .trim()
-      .replace(/\/videos\/?$/i, '')
-      .replace(/\/+$/, '');
-    const isOpenRouter =
-      mergedVid.provider === 'openrouter' || rawBase.toLowerCase().includes('openrouter.ai');
-    const modelName = String(mergedVid.model || 'bytedance/seedance-2.6-flash').trim();
+    const resolvedVid = resolveVideoProviderEntry(mergedVid);
+    const modelName = String(mergedVid.model || resolvedVid.defaultModel).trim();
     const duration = Number(body.duration || mergedVid.duration || 5) || 5;
     const resolution = String(body.resolution || mergedVid.resolution || '720p').trim();
     const aspectRatio = String(body.aspectRatio || mergedVid.aspectRatio || '16:9').trim();
@@ -5064,12 +4897,15 @@ export async function handleAdminApi(
     const start = Date.now();
     const vidRes = await generateMediaVideoDirect({
       provider: {
-        id: String(mergedVid.providerId || (isOpenRouter ? 'prov-openrouter-free' : 'admin-video-test')),
-        name: String(mergedVid.providerName || mergedVid.provider || 'OpenRouter'),
-        adapter: isOpenRouter ? 'openrouter-videos' : 'openai-videos',
-        baseUrl: rawBase || (isOpenRouter ? 'https://openrouter.ai/api/v1' : ''),
+        id: resolvedVid.providerId,
+        name: String(mergedVid.providerName || mergedVid.provider || resolvedVid.providerKind || 'OpenRouter'),
+        adapter: resolvedVid.adapter,
+        baseUrl: resolvedVid.baseUrl,
         enabled: true,
         ...(typeof mergedVid.apiKey === 'string' && mergedVid.apiKey.trim() ? { apiKey: mergedVid.apiKey.trim() } : {}),
+        ...(mergedVid.headers && typeof mergedVid.headers === 'object' && !Array.isArray(mergedVid.headers)
+          ? { headers: mergedVid.headers as Record<string, string> }
+          : {}),
       },
       model: modelName,
       prompt,
@@ -5117,22 +4953,14 @@ export async function handleAdminApi(
     const query = (typeof body.query === 'string' && body.query.trim()) || '今日 AI 科技新闻';
     const maxResults = Math.min(10, Math.max(1, Number(body.maxResults || mergedWs.maxResults || 5)));
     const rawAdapter = String(mergedWs.provider || 'duckduckgo').trim().toLowerCase();
-    const adapter = rawAdapter === 'custom' ? 'http-json' : rawAdapter;
-    const rawBaseUrl = String(mergedWs.baseUrl || mergedWs.endpoint || '').trim();
-    const shouldStripTestSuffix =
-      adapter === 'deepseek-tools' ||
-      adapter === 'responses-search' ||
-      adapter === 'tavily' ||
-      adapter === 'exa' ||
-      adapter === 'http-json' ||
-      adapter === 'anthropic-tools';
-    let baseUrl = shouldStripTestSuffix
-      ? rawBaseUrl.replace(/\/(v1\/tools\/search|tools\/search|responses|messages|search)\/?$/i, '').replace(/\/+$/, '')
-      : rawBaseUrl.replace(/\/+$/, '');
+    const wsDesc = getWebSearchProviderDescriptor(rawAdapter);
+    const adapter = wsDesc?.adapter ?? (rawAdapter === 'custom' ? 'http-json' : rawAdapter);
+    const rawBaseUrl = String(mergedWs.endpoint || mergedWs.baseUrl || '').trim();
+    let baseUrl = normalizeWebSearchBaseUrl(adapter, rawBaseUrl);
     let apiKey = typeof mergedWs.apiKey === 'string' ? mergedWs.apiKey.trim() : '';
     let model = typeof mergedWs.model === 'string' ? mergedWs.model.trim() : '';
 
-    if (!apiKey || (!baseUrl && (adapter === 'deepseek-tools' || adapter === 'responses-search'))) {
+    if (!apiKey || (!baseUrl && wsDesc?.needsBaseUrl)) {
       const wsFile = readWebServicesConfig(deps.db.dataDir);
       const match = (wsFile?.providers ?? []).find(
         (p) => p && p.adapter === adapter && p.enabled !== false && (!model || p.model === model),
@@ -5153,6 +4981,9 @@ export async function handleAdminApi(
         apiKey,
         model,
         enabled: true,
+        ...(mergedWs.headers && typeof mergedWs.headers === 'object' && !Array.isArray(mergedWs.headers)
+          ? { headers: mergedWs.headers as Record<string, string> }
+          : {}),
       },
       query,
       maxResults,
@@ -5191,6 +5022,164 @@ export async function handleAdminApi(
     );
     const result = await testMediaSection(kind, mergedSec, deps.fetchImpl);
     sendJson(res, 200, result);
+    return true;
+  }
+
+  if (sub === '/media-config/apply-shortcut' && method === 'POST') {
+    const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+    const shortcutId = typeof body.shortcutId === 'string' ? body.shortcutId.trim() : '';
+    const preset = getMediaShortcutPreset(shortcutId);
+    if (!preset) {
+      throw badRequest(`unknown media shortcut preset: ${shortcutId || '(empty)'}`);
+    }
+    const baseUrl = (typeof body.baseUrl === 'string' && body.baseUrl.trim()) || preset.baseUrl;
+    const apiKey = typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : undefined;
+    const qc = quickConnectPreset(deps.db, {
+      presetId: preset.catalogPresetId,
+      ...(apiKey ? { apiKey } : {}),
+      baseUrl,
+      models: [],
+      setAsDefault: false,
+    });
+
+    const extraEpsPatch: Record<string, string> = { ...(preset.extraEndpoints ?? {}) };
+    if (body.extraEndpoints && typeof body.extraEndpoints === 'object' && !Array.isArray(body.extraEndpoints)) {
+      for (const [k, v] of Object.entries(body.extraEndpoints as Record<string, unknown>)) {
+        if (typeof v === 'string' && v.trim()) extraEpsPatch[k] = v.trim();
+      }
+    }
+    if (Object.keys(extraEpsPatch).length > 0) {
+      deps.db.mutateModelConfig((cfg) => {
+        const prov = cfg.providers.find((p) => p.id === qc.providerId);
+        if (prov) {
+          prov.extraEndpoints = { ...extraEpsPatch, ...(prov.extraEndpoints ?? {}) };
+          for (const [k, v] of Object.entries(extraEpsPatch)) {
+            if (!prov.extraEndpoints[k]) prov.extraEndpoints[k] = v;
+          }
+        }
+        return { config: cfg };
+      });
+    }
+    const reloadedModels = deps.hotReloadConfig?.('models');
+    if (!reloadedModels) deps.router.reloadFromDb();
+
+    const requestedSections = Array.isArray(body.sections)
+      ? new Set(body.sections.map((s) => String(s).trim()))
+      : null;
+    const selectedBindings = preset.bindings.filter(
+      (b) => !requestedSections || requestedSections.size === 0 || requestedSections.has(b.section),
+    );
+    const bindingsToApply = selectedBindings.length > 0 ? selectedBindings : preset.bindings;
+
+    const curRaw = deps.db.getJsonScope<Record<string, unknown>>('media_config', {});
+    const cur = normalizeMediaConfig(curRaw);
+    const next: Record<string, unknown> = { ...cur, updatedAtMs: Date.now() };
+    const boundSections: MediaSectionKey[] = [];
+
+    for (const binding of bindingsToApply) {
+      const secKey = binding.section;
+      const curSec =
+        next[secKey] && typeof next[secKey] === 'object' && !Array.isArray(next[secKey])
+          ? (next[secKey] as Record<string, unknown>)
+          : {};
+      const existingConns = Array.isArray(curSec.connections)
+        ? (curSec.connections as Array<Record<string, unknown>>).filter((c) => c && typeof c === 'object')
+        : [];
+      const epKey = MEDIA_SECTION_EXTRA_ENDPOINT_KEY[secKey];
+      const epOverride =
+        extraEpsPatch[epKey] ||
+        binding.endpoint ||
+        '';
+      const existingMatch = existingConns.find((c) => String(c.providerId || '').trim() === qc.providerId);
+      const connId =
+        (existingMatch && typeof existingMatch.id === 'string' && existingMatch.id.trim()) ||
+        `conn-${qc.providerId}-${secKey}`;
+      const incomingConn: Record<string, unknown> = {
+        ...(existingMatch ?? {}),
+        id: connId,
+        enabled: true,
+        provider: preset.providerKind,
+        providerId: qc.providerId,
+        model: binding.model,
+        ...(epOverride ? { endpoint: epOverride } : {}),
+        ...(binding.voice ? { voice: binding.voice } : {}),
+        ...(binding.language ? { language: binding.language } : {}),
+        ...(binding.size ? { size: binding.size } : {}),
+        ...(binding.resolution ? { resolution: binding.resolution } : {}),
+        ...(binding.aspectRatio ? { aspectRatio: binding.aspectRatio } : {}),
+        ...(typeof binding.duration === 'number' ? { duration: binding.duration } : {}),
+      };
+      const others = existingConns.filter((c) => String(c.id || '') !== connId && String(c.providerId || '').trim() !== qc.providerId);
+      next[secKey] = resolveMediaSectionFromModelProvider(deps.db, secKey, curSec, {
+        enabled: true,
+        activeConnectionId: connId,
+        connections: [incomingConn, ...others],
+      });
+      boundSections.push(secKey);
+    }
+
+    deps.db.setJsonScope('media_config', next);
+    syncMediaFilesFromAdminConfig(deps.db.dataDir, next);
+    const reloadedMedia = deps.hotReloadConfig?.('media');
+    if (!reloadedMedia) clearExternalServiceConfigCache();
+
+    const liveConfig = resolveAllAdminMediaSectionsLive(deps.db);
+    let voicesFetch: Record<string, unknown> | undefined;
+    if (body.autoFetchVoices === true && boundSections.includes('tts')) {
+      const ttsLive =
+        liveConfig.tts && typeof liveConfig.tts === 'object' ? (liveConfig.tts as Record<string, unknown>) : {};
+      try {
+        const fetched = await fetchVoicesForProvider({
+          providerKind: String(ttsLive.provider || preset.providerKind || ''),
+          apiKey: typeof ttsLive.apiKey === 'string' ? ttsLive.apiKey : '',
+          baseUrl: String(ttsLive.baseUrl || baseUrl || ''),
+          model: String(ttsLive.model || ''),
+          query: typeof body.voiceQuery === 'string' ? body.voiceQuery : '',
+          language: typeof body.language === 'string' ? body.language : 'zh',
+          fetchImpl: deps.fetchImpl ?? (globalThis.fetch as unknown as FetchLike),
+        });
+        voicesFetch = { ok: true, ...fetched } as unknown as Record<string, unknown>;
+      } catch (err) {
+        voicesFetch = { ok: false, error: err instanceof Error ? err.message : String(err), voices: [] };
+      }
+    }
+
+    sendJson(res, 200, {
+      ok: true,
+      shortcutId: preset.id,
+      providerId: qc.providerId,
+      boundSections,
+      config: redactMediaConfig(liveConfig),
+      modelConfig: deps.router.getPublicResponse(true).config,
+      ...(voicesFetch ? { voicesFetch } : {}),
+    });
+    return true;
+  }
+
+  if (sub === '/media-config/promote-provider' && method === 'POST') {
+    const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
+    const rawKind = typeof body.kind === 'string' ? body.kind.trim() : '';
+    if (!(MEDIA_SECTION_KEYS as readonly string[]).includes(rawKind)) {
+      throw badRequest(`invalid media config kind: ${rawKind}`);
+    }
+    const result = promoteMediaConnectionToUnifiedProvider(
+      deps.db,
+      rawKind as MediaSectionKey,
+      typeof body.connectionId === 'string' ? body.connectionId : undefined,
+      typeof body.name === 'string' ? body.name : undefined,
+    );
+    syncMediaFilesFromAdminConfig(deps.db.dataDir, result.mediaConfig);
+    const reloadedModels = deps.hotReloadConfig?.('models');
+    if (!reloadedModels) deps.router.reloadFromDb();
+    const reloadedMedia = deps.hotReloadConfig?.('media');
+    if (!reloadedMedia) clearExternalServiceConfigCache();
+    sendJson(res, 200, {
+      ok: true,
+      providerId: result.providerId,
+      providerName: result.providerName,
+      config: redactMediaConfig(resolveAllAdminMediaSectionsLive(deps.db)),
+      modelConfig: deps.router.getPublicResponse(true).config,
+    });
     return true;
   }
 
@@ -5359,10 +5348,27 @@ export async function handleAdminApi(
       offset: 0,
       limit: 5000,
     });
-    const lines = ['id,agentId,providerId,profileId,model,input,output,cached,reasoning,durationMs,status,createdAtMs'];
+    const lines = ['id,agentId,providerId,profileId,model,input,output,cached,reasoning,durationMs,status,createdAtMs,ttftMs,generationMs,cacheHitRate,outputTokensPerSec'];
     for (const r of report.items) {
       lines.push(
-        [r.id, r.agentId, r.providerId, r.profileId, r.model, r.input, r.output, r.cached, r.reasoning, r.durationMs ?? '', r.status, r.createdAtMs]
+        [
+          r.id,
+          r.agentId,
+          r.providerId,
+          r.profileId,
+          r.model,
+          r.input,
+          r.output,
+          r.cached,
+          r.reasoning,
+          r.durationMs ?? '',
+          r.status,
+          r.createdAtMs,
+          r.ttftMs ?? '',
+          r.generationMs ?? '',
+          r.cacheHitRate ?? '',
+          r.outputTokensPerSec ?? '',
+        ]
           .map((v) => `"${String(v).replace(/"/g, '""')}"`)
           .join(','),
       );
@@ -6479,7 +6485,15 @@ export async function handleAdminApi(
     if (!deps.updates) throw new HttpError(503, 'updates service unavailable');
     const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
     const platform = typeof body.platform === 'string' && body.platform.trim() ? body.platform.trim() : 'all';
-    const result = await deps.updates.broadcastUpdateNotification(platform, undefined, { force: body.force !== false });
+    const rawAccept = req.headers['accept-language'];
+    const fallbackLocale =
+      typeof body.locale === 'string' && body.locale.trim()
+        ? body.locale.trim()
+        : parseAcceptLanguageHeader(Array.isArray(rawAccept) ? rawAccept.join(',') : rawAccept);
+    const result = await deps.updates.broadcastUpdateNotification(platform, undefined, {
+      force: body.force !== false,
+      fallbackLocale,
+    });
     sendJson(res, 200, { ok: true, ...result, status: deps.updates.getStatus() });
     return true;
   }

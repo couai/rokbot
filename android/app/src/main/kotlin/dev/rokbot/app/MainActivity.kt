@@ -83,6 +83,7 @@ import dev.rokbot.app.ui.pairing.ConnectDeepLink
 import dev.rokbot.app.ui.pairing.PairingScreen
 import dev.rokbot.app.ui.pairing.WelcomeScreen
 import dev.rokbot.app.ui.plugins.PluginWebPanelDialog
+import dev.rokbot.app.ui.plugins.PluginWorkbenchScreen
 import dev.rokbot.app.ui.settings.*
 import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.RokBotPalette
@@ -115,6 +116,7 @@ private data class RootConfig(
 
 class MainActivity : ComponentActivity() {
     private val pendingDeepLink = MutableStateFlow<Uri?>(null)
+    private val pendingWorkbenchRoute = MutableStateFlow<String?>(null)
     private val activePluginDeepLinkPanel = MutableStateFlow<Triple<String, String, String>?>(null)
     private var resumeRefreshJob: Job? = null
 
@@ -178,6 +180,7 @@ class MainActivity : ComponentActivity() {
             val voiceCallController = remember { VoiceCallSessionController() }
             val toastController = remember { RokBotToastController() }
             val deepLink by pendingDeepLink.collectAsState()
+            val workbenchDeepLink by pendingWorkbenchRoute.collectAsState()
             val pluginDeepLinkPanel by activePluginDeepLinkPanel.collectAsState()
             val initialConnectParams = remember {
                 intent?.data?.toString()?.let { ConnectDeepLink.parse(it) }
@@ -244,6 +247,13 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+            }
+
+            LaunchedEffect(workbenchDeepLink, rootConfig.isPaired) {
+                val wbRoute = workbenchDeepLink ?: return@LaunchedEffect
+                if (!rootConfig.isPaired) return@LaunchedEffect
+                pendingWorkbenchRoute.value = null
+                navController.navigate(wbRoute) { launchSingleTop = true }
             }
 
             LaunchedEffect(deepLink, rootConfig.isPaired) {
@@ -502,6 +512,11 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         val data = intent?.data ?: return
+        if (BuildConfig.DEBUG && data.scheme == "rokbot-local" && data.host == "debug" && data.path == "/live-activity") {
+            val mode = data.getQueryParameter("mode") ?: "all"
+            dev.rokbot.app.live.LiveActivityManager.triggerDebugPreview(this, mode)
+            return
+        }
         pendingDeepLink.value = data
     }
 
@@ -621,7 +636,16 @@ class MainActivity : ComponentActivity() {
             val activeRules = buildActivePluginDeepLinkRules(repository.homeState.value.pluginRuntime)
             val resolved = resolveActivePluginDeepLink(raw, activeRules)
             if (resolved != null) {
-                openPluginDeepLinkPanel(resolved, gatewayUrl)
+                if (resolved.rule.openMode == "workbench") {
+                    val tabId = resolved.rule.workbenchTabId ?: resolved.rule.pluginId
+                    val machine = resolved.target.queryParams.firstOrNull { it.first == "machine" || it.first == "machineId" }?.second.orEmpty()
+                    val conv = resolved.target.queryParams.firstOrNull { it.first == "c" || it.first == "conversationId" }?.second
+                        ?: resolved.target.relativePath?.let { Regex("/c/([^/?#]+)").find(it)?.groupValues?.getOrNull(1) }.orEmpty()
+                    pendingWorkbenchRoute.value =
+                        "workbench?tabId=${Uri.encode(tabId)}&machineId=${Uri.encode(machine)}&conversationId=${Uri.encode(conv)}&prompt="
+                } else {
+                    openPluginDeepLinkPanel(resolved, gatewayUrl)
+                }
             } else {
                 Toast.makeText(
                     this,
@@ -683,6 +707,11 @@ class MainActivity : ComponentActivity() {
                 }
                 "connection" -> {
                     navController.navigate("pairing?host=&username=&password=")
+                    return
+                }
+                "diagnostics", "diagnostic" -> {
+                    navController.navigate("settings?anchor=diagnostics")
+                    navController.navigate("settings/sub/${SettingsSubpageRoute.DIAGNOSTICS.route}")
                     return
                 }
                 "appearance", "theme" -> {
@@ -897,13 +926,19 @@ private fun RokBotNavHost(
                         dev.rokbot.app.ui.home.SettingsSearchTarget.Usage -> NativeActivityLauncher.launchUsage(navController.context)
                         dev.rokbot.app.ui.home.SettingsSearchTarget.Proactive -> NativeActivityLauncher.launchProactiveSettings(navController.context)
                         dev.rokbot.app.ui.home.SettingsSearchTarget.TaskProgress -> NativeActivityLauncher.launchTaskProgress(navController.context)
-                        dev.rokbot.app.ui.home.SettingsSearchTarget.CodingWorkbench -> NativeActivityLauncher.launchPluginWorkbench(navController.context)
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.CodingWorkbench ->
+                            navController.navigate("workbench?tabId=coding-workbench&machineId=&conversationId=&prompt=") { launchSingleTop = true }
                         dev.rokbot.app.ui.home.SettingsSearchTarget.Migrate -> NativeActivityLauncher.launchMigrate(navController.context)
                         dev.rokbot.app.ui.home.SettingsSearchTarget.About -> NativeActivityLauncher.launchAbout(navController.context)
                     }
                 },
                 onOpenConnectors = {
                     navController.navigate("connectors?agentId=")
+                },
+                onOpenWorkbench = { tabId ->
+                    navController.navigate("workbench?tabId=${Uri.encode(tabId.orEmpty())}&machineId=&conversationId=&prompt=") {
+                        launchSingleTop = true
+                    }
                 },
                 onOpenPairing = {
                     navController.navigate("pairing?host=&username=&password=")
@@ -926,6 +961,9 @@ private fun RokBotNavHost(
                     navController.navigate("updates?startDownload=false&autoInstall=$autoInstall") {
                         launchSingleTop = true
                     }
+                },
+                onOpenDiagnostics = {
+                    navController.navigate("settings/sub/${SettingsSubpageRoute.DIAGNOSTICS.route}")
                 },
                 scrollPositionHolder = homeScrollPositionHolder
             )
@@ -1007,6 +1045,9 @@ private fun RokBotNavHost(
                     initialOpenSearch = openSearch,
                     onConsumeJump = { token ->
                         entry.savedStateHandle["consumed_jump_token"] = token
+                    },
+                    onOpenDiagnostics = {
+                        navController.navigate("settings/sub/${SettingsSubpageRoute.DIAGNOSTICS.route}")
                     }
                 )
             }
@@ -1206,6 +1247,11 @@ private fun RokBotNavHost(
                     },
                     onOpenConnectors = {
                         navController.navigate("connectors?agentId=")
+                    },
+                    onOpenWorkbench = { tabId ->
+                        navController.navigate("workbench?tabId=${Uri.encode(tabId.orEmpty())}&machineId=&conversationId=&prompt=") {
+                            launchSingleTop = true
+                        }
                     },
                     onOpenAvatarStyle = {
                         navController.navigate("avatar-style?agentId=")
@@ -1417,6 +1463,11 @@ private fun RokBotNavHost(
                     SettingsSubpageRoute.MODELS.route -> ModelSettingsSubpage(
                         repository = repository,
                         onBack = buttonOrSystemBack
+                    )
+                    SettingsSubpageRoute.DIAGNOSTICS.route -> DiagnosticsSubpage(
+                        repository = repository,
+                        onBack = buttonOrSystemBack,
+                        onOpenPairing = { navController.navigate("pairing?host=&username=&password=") }
                     )
                 }
             }
@@ -1705,6 +1756,31 @@ private fun RokBotNavHost(
             }
         }
 
+        composable(
+            route = "workbench?tabId={tabId}&machineId={machineId}&conversationId={conversationId}&prompt={prompt}",
+            arguments = listOf(
+                navArgument("tabId") { type = NavType.StringType; defaultValue = "" },
+                navArgument("machineId") { type = NavType.StringType; defaultValue = "" },
+                navArgument("conversationId") { type = NavType.StringType; defaultValue = "" },
+                navArgument("prompt") { type = NavType.StringType; defaultValue = "" }
+            )
+        ) { entry ->
+            val tabId = Uri.decode(entry.arguments?.getString("tabId").orEmpty()).takeIf { it.isNotBlank() }
+            val machineId = Uri.decode(entry.arguments?.getString("machineId").orEmpty()).takeIf { it.isNotBlank() }
+            val convId = Uri.decode(entry.arguments?.getString("conversationId").orEmpty()).takeIf { it.isNotBlank() }
+            val prompt = Uri.decode(entry.arguments?.getString("prompt").orEmpty()).takeIf { it.isNotBlank() }
+            PluginWorkbenchScreen(
+                repository = repository,
+                initialTabId = tabId,
+                initialMachineId = machineId,
+                initialConversationId = convId,
+                initialPrompt = prompt,
+                onClose = { navController.popBackStack() },
+                onOpenMarketplace = {
+                    navController.navigate("connectors?agentId=") { launchSingleTop = true }
+                }
+            )
+        }
         composable(route = "manage-devices") {
             val context = LocalContext.current
             val buttonOrSystemBack: () -> Unit = {
@@ -1787,6 +1863,7 @@ private fun UnderlyingRoutePreview(
                 SettingsSubpageRoute.INPUT_SUGGESTIONS.route -> InputSuggestionsSubpage(repository) {}
                 SettingsSubpageRoute.ACCOUNT_PROFILE.route -> AccountProfileSubpage(repository = repository, onBack = {})
                 SettingsSubpageRoute.MODELS.route -> ModelSettingsSubpage(repository = repository, onBack = {})
+                SettingsSubpageRoute.DIAGNOSTICS.route -> DiagnosticsSubpage(repository = repository, onBack = {}, onOpenPairing = {})
             }
         }
         routePattern.startsWith("agent-exchange/") -> {
@@ -1881,6 +1958,11 @@ private fun UnderlyingRoutePreview(
                 onOpenConnectors = {
                     if (isBackCompleting) {
                         onQuickNavigateRoute?.invoke("connectors?agentId=")
+                    }
+                },
+                onOpenWorkbench = { tabId ->
+                    if (isBackCompleting) {
+                        onQuickNavigateRoute?.invoke("workbench?tabId=${Uri.encode(tabId.orEmpty())}&machineId=&conversationId=&prompt=")
                     }
                 },
                 onOpenPairing = {

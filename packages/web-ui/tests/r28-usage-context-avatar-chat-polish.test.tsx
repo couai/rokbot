@@ -13,7 +13,16 @@ import { api } from '@/transport';
 import { useRosterStore, classifyAgentGroup } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
-import { CONTEXT_CATEGORY_COLORS, USAGE_COMPOSITION_COLORS, contextHealthColor } from '@/lib/usage-palette';
+import { clearBotDetailCache } from '@/lib/bot-detail-cache';
+import {
+  CONTEXT_CATEGORY_COLORS,
+  USAGE_COMPOSITION_COLORS,
+  contextHealthColor,
+  formatCacheHitPct,
+  formatTokenShort,
+  resolveRequestCacheHitRate,
+  resolveRequestOutputTps,
+} from '@/lib/usage-palette';
 
 const BOT_A = {
   id: 'bot-a',
@@ -206,6 +215,110 @@ describe('Round 28: Colorful Usage & Context, Fluid Orb, Shapes & Silky Chat', (
     expect(screen.getByTestId('usage-agent-filter')).toBeTruthy();
     expect(screen.getByTestId('usage-svg-chart')).toBeTruthy();
     expect(screen.getByTestId('usage-composition-bar')).toBeTruthy();
+  });
+
+  it('renders abbreviated I/O tokens, cache hit rate, TTFT, and token speed in UsageSettingsPanel request log and BotDetailPanel recent calls', async () => {
+    expect(formatTokenShort(999_950)).toBe('1M');
+    expect(formatTokenShort(1_250_000_000)).toBe('1.3B');
+    expect(resolveRequestCacheHitRate({ cached: 780, input: 1000 })).toBe(0.78);
+    expect(resolveRequestCacheHitRate({ cached: 0, input: 0 })).toBeNull();
+    expect(formatCacheHitPct(0.004)).toBe('0.4%');
+    expect(formatCacheHitPct(0.78)).toBe('78%');
+    expect(formatCacheHitPct(0)).toBe('0%');
+    expect(formatCacheHitPct(null)).toBe('—');
+    expect(resolveRequestOutputTps({ output: 120, generationMs: 1, durationMs: 1200 })).toBe(100);
+
+    vi.spyOn(api, 'getUsageReport').mockResolvedValue({
+      ...SAMPLE_USAGE_REPORT,
+      requests: {
+        total: 3,
+        offset: 0,
+        limit: 20,
+        items: [
+          {
+            id: 'req-server-metrics',
+            at: '2026-12-19T11:30:00.000Z',
+            kind: 'chat',
+            model: 'claude-sonnet-4',
+            agent: 'RokBot',
+            input: 128_400,
+            output: 3_860,
+            cached: 100_152,
+            durationMs: 73_600,
+            ttftMs: 250,
+            generationMs: 73_350,
+            cacheHitRate: 0.78,
+            outputTokensPerSec: 52.6,
+            status: 'ok',
+          },
+          {
+            id: 'req-fallback-metrics',
+            at: '2026-12-19T11:25:00.000Z',
+            kind: 'chat',
+            model: 'gpt-5',
+            agent: 'RokBot',
+            input: 10_000,
+            output: 200,
+            cached: 5_000,
+            durationMs: 2_000,
+            ttftMs: 0,
+            generationMs: 2_000,
+            status: 'ok',
+          },
+          {
+            id: 'req-unrecorded',
+            at: '2026-12-19T11:20:00.000Z',
+            kind: 'chat',
+            model: 'gpt-5',
+            agent: 'RokBot',
+            input: 0,
+            output: 0,
+            cached: 0,
+            durationMs: null,
+            ttftMs: null,
+            generationMs: null,
+            status: 'ok',
+          },
+        ],
+      },
+    } as never);
+
+    const { unmount } = render(<UsageSettingsPanel />);
+    await waitFor(() => {
+      expect(screen.getAllByTestId('usage-request-row')).toHaveLength(3);
+    });
+    const rows = screen.getAllByTestId('usage-request-row');
+    expect(rows[0]!.querySelector('[data-testid="usage-request-input"]')?.textContent).toBe('128K↑');
+    expect(rows[0]!.querySelector('[data-testid="usage-request-input"]')?.getAttribute('title')).toBe('128,400 tokens');
+    expect(rows[0]!.querySelector('[data-testid="usage-request-output"]')?.textContent).toBe('3.9K↓');
+    expect(rows[0]!.querySelector('[data-testid="usage-request-output"]')?.getAttribute('title')).toBe('3,860 tokens');
+    expect(rows[0]!.querySelector('[data-testid="usage-request-cache-hit"]')?.textContent).toContain('缓存 78%');
+    expect(rows[0]!.querySelector('[data-testid="usage-request-ttft"]')?.textContent).toContain('首字 250ms');
+    expect(rows[0]!.querySelector('[data-testid="usage-request-speed"]')?.textContent).toContain('速度 52.6 tok/s');
+
+    // Fallback calculation + 0ms TTFT handling
+    expect(rows[1]!.querySelector('[data-testid="usage-request-cache-hit"]')?.textContent).toContain('缓存 50%');
+    expect(rows[1]!.querySelector('[data-testid="usage-request-ttft"]')?.textContent).toContain('首字 0ms');
+    expect(rows[1]!.querySelector('[data-testid="usage-request-speed"]')?.textContent).toContain('速度 100 tok/s');
+
+    // Unrecorded displays em-dash
+    expect(rows[2]!.querySelector('[data-testid="usage-request-cache-hit"]')?.textContent).toContain('缓存 —');
+    expect(rows[2]!.querySelector('[data-testid="usage-request-ttft"]')?.textContent).toContain('首字 —');
+    expect(rows[2]!.querySelector('[data-testid="usage-request-speed"]')?.textContent).toContain('速度 —');
+    unmount();
+
+    clearBotDetailCache();
+    // BotDetailPanel recent calls also displays abbreviated tokens + cache hit + TTFT + speed
+    render(<BotDetailPanel />);
+    fireEvent.click(screen.getByTestId('detail-nav-usage'));
+    await waitFor(() => {
+      const detailText = screen.getByTestId('detail-usage-subview').textContent ?? '';
+      expect(detailText).toContain('128K↑');
+      expect(detailText).toContain('3.9K↓');
+      expect(detailText).toContain('缓存 78%');
+      expect(detailText).toContain('首字 250ms');
+      expect(detailText).toContain('速度 52.6 tok/s');
+    });
   });
 
   it('renders matte Fluid Orb matching official color (zero glare/specular/core glow), single orbiting dot, and 20 borderless halo shapes', () => {

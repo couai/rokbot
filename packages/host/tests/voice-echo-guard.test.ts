@@ -190,11 +190,11 @@ describe('voice echo guard (pre-roll ring buffer, playback.done drain, STT self-
           for (let i = 0; i < 200; i++) {
             ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: quietFrameB64 }));
           }
-          // Speak for 140ms (7 frames) + silence 900ms (45 frames)
+          // Speak for 140ms (7 frames) + silence 1500ms (75 frames)
           for (let i = 0; i < 7; i++) {
             ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: speechFrameB64 }));
           }
-          for (let i = 0; i < 45; i++) {
+          for (let i = 0; i < 75; i++) {
             ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: quietFrameB64 }));
           }
         } else if (msg.type === 'response.done' && stage === 1) {
@@ -242,7 +242,7 @@ describe('voice echo guard (pre-roll ring buffer, playback.done drain, STT self-
 
     // Turn 1 WAV must NOT contain the 4 seconds (192KB) of idle pre-onset audio!
     expect(sttAudioSizes.length).toBeGreaterThanOrEqual(3);
-    expect(sttAudioSizes[0]!).toBeLessThan(90_000);
+    expect(sttAudioSizes[0]!).toBeLessThan(110_000);
 
     // Pure self-echo was dropped silently (never emitted in transcripts or replied to),
     // and Turn 3 had its echoed assistant prefix stripped cleanly!

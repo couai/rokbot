@@ -70,7 +70,7 @@ export const Modal: React.FC<ModalProps> = ({
             </button>
           </div>
         )}
-        <div className="overflow-y-auto flex-1">{children}</div>
+        <div className="overflow-y-auto flex-1 min-w-0">{children}</div>
       </div>
     </div>
   );

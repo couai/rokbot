@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 import RokBotCore
@@ -23,6 +24,7 @@ final class ChatGestureCoordinator {
     var isOverlayActive: Bool = false
     var isMultiSelectMode: Bool = false
     var isHoldOverlayActive: Bool = false
+    var isScrolling: Bool = false
 
     private var rows: [String: RowEntry] = [:]
 
@@ -88,6 +90,12 @@ struct ChatRowAnchorView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: AnchorUIView, context: Context) {
+        if uiView.entryId == entryId
+            && uiView.isMessageLike == isMessageLike
+            && uiView.deletable == deletable
+            && uiView.coordinator === coordinator {
+            return
+        }
         if uiView.entryId != entryId {
             uiView.coordinator?.unregisterRow(entryId: uiView.entryId, view: uiView)
             uiView.entryId = entryId
@@ -243,10 +251,10 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
         private var longPress: UILongPressGestureRecognizer?
         private var kvoTokens: [NSKeyValueObservation] = []
         private var lastScrolledPast: Bool?
-        private var lastNearBottom: Bool?
-        private var lastDraggedAway: Bool?
+        private var lastSettledAtBottom: Bool?
         private var metricsDispatchPending = false
         private var isScrollDragging = false
+        private var hasNotifiedUpwardDrag = false
 
         var isAttached: Bool {
             attachedScrollView != nil
@@ -306,24 +314,27 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
             scrollView.addGestureRecognizer(lp)
             longPress = lp
 
+            let dispatchMetrics: @Sendable (UIScrollView) -> Void = { [weak self] sv in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.scheduleEmitScrollMetrics(for: sv)
+                    }
+                } else {
+                    DispatchQueue.main.async { [weak self, weak sv] in
+                        guard let self, let sv else { return }
+                        self.scheduleEmitScrollMetrics(for: sv)
+                    }
+                }
+            }
             kvoTokens = [
-                scrollView.observe(\.contentOffset, options: [.new]) { [weak self] sv, _ in
-                    Task { @MainActor [weak self, weak sv] in
-                        guard let self, let sv else { return }
-                        self.scheduleEmitScrollMetrics(for: sv)
-                    }
+                scrollView.observe(\.contentOffset, options: [.new]) { sv, _ in
+                    dispatchMetrics(sv)
                 },
-                scrollView.observe(\.contentSize, options: [.new]) { [weak self] sv, _ in
-                    Task { @MainActor [weak self, weak sv] in
-                        guard let self, let sv else { return }
-                        self.scheduleEmitScrollMetrics(for: sv)
-                    }
+                scrollView.observe(\.contentSize, options: [.new]) { sv, _ in
+                    dispatchMetrics(sv)
                 },
-                scrollView.observe(\.bounds, options: [.new]) { [weak self] sv, _ in
-                    Task { @MainActor [weak self, weak sv] in
-                        guard let self, let sv else { return }
-                        self.scheduleEmitScrollMetrics(for: sv)
-                    }
+                scrollView.observe(\.bounds, options: [.new]) { sv, _ in
+                    dispatchMetrics(sv)
                 }
             ]
             scheduleEmitScrollMetrics(for: scrollView)
@@ -341,26 +352,27 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
         }
 
         private func emitScrollMetrics(for sv: UIScrollView) {
+            let interacting = sv.isDragging || sv.isTracking || sv.isDecelerating
+            gestureCoordinator?.isScrolling = interacting
             guard let cb = onScrollPositionChanged else { return }
             let distanceFromBottom = max(0, sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.height - sv.contentOffset.y)
             let isScrolledPast = sv.contentSize.height > sv.bounds.height + 60 && distanceFromBottom > 220
-            let isNearBottom = distanceFromBottom <= 36
-            let draggedAway = (sv.isDragging || sv.isTracking) && distanceFromBottom > 48
-            if isScrolledPast == lastScrolledPast && isNearBottom == lastNearBottom && draggedAway == lastDraggedAway {
+            let isSettledAtBottom = distanceFromBottom <= 24 && !interacting
+            if isScrolledPast == lastScrolledPast && isSettledAtBottom == lastSettledAtBottom {
                 return
             }
             lastScrolledPast = isScrolledPast
-            lastNearBottom = isNearBottom
-            lastDraggedAway = draggedAway
-            cb(isScrolledPast, isNearBottom, draggedAway)
+            lastSettledAtBottom = isSettledAtBottom
+            cb(isScrolledPast, isSettledAtBottom, interacting)
         }
 
         func detach() {
             kvoTokens.forEach { $0.invalidate() }
             kvoTokens.removeAll()
             lastScrolledPast = nil
-            lastNearBottom = nil
-            lastDraggedAway = nil
+            lastSettledAtBottom = nil
+            hasNotifiedUpwardDrag = false
+            gestureCoordinator?.isScrolling = false
             if let sv = attachedScrollView {
                 sv.panGestureRecognizer.removeTarget(self, action: #selector(handleScrollPan(_:)))
                 if let rPan = replyPan { sv.removeGestureRecognizer(rPan) }
@@ -379,20 +391,22 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
             case .began:
                 if !isScrollDragging {
                     isScrollDragging = true
-                    let dy = pan.translation(in: sv).y
-                    onScrollDragChanged(true, dy)
+                    hasNotifiedUpwardDrag = false
+                    gestureCoordinator?.isScrolling = true
+                    onScrollDragChanged(true, 0)
                 }
             case .changed:
-                // Only notify SwiftUI when user has dragged noticeably upward while pinned.
                 let dy = pan.translation(in: sv).y
-                let dist = max(0, sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.height - sv.contentOffset.y)
-                if dy > 12 && dist > 36 {
+                if dy > 4 && !hasNotifiedUpwardDrag {
+                    hasNotifiedUpwardDrag = true
                     onScrollDragChanged(true, dy)
                 }
             case .ended, .cancelled, .failed:
                 if isScrollDragging {
                     isScrollDragging = false
+                    hasNotifiedUpwardDrag = false
                     onScrollDragChanged(false, 0)
+                    scheduleEmitScrollMetrics(for: sv)
                 }
             default:
                 break
@@ -488,8 +502,9 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
 
             // Fast-path axis/state rejection BEFORE expensive UIKit hitTest traversal.
             if gestureRecognizer === replyPan, let pan = gestureRecognizer as? UIPanGestureRecognizer {
+                guard !sv.isDecelerating else { return false }
                 let v = pan.velocity(in: sv)
-                guard v.x > 0, abs(v.x) > abs(v.y) * 1.35 else { return false }
+                guard v.x > 40, abs(v.x) > abs(v.y) * 2.0 else { return false }
                 let localPt = gestureRecognizer.location(in: sv)
                 guard localPt.x > 20 else { return false }
                 let hitView = sv.hitTest(localPt, with: nil)
@@ -500,8 +515,9 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
                 return gc.hitRow(at: globalPt)?.deletable == true
             }
             if gestureRecognizer === peekPan, let pan = gestureRecognizer as? UIPanGestureRecognizer {
+                guard !sv.isDecelerating else { return false }
                 let v = pan.velocity(in: sv)
-                guard v.x < 0 && abs(v.x) > abs(v.y) * 1.5 else { return false }
+                guard v.x < -40 && abs(v.x) > abs(v.y) * 2.0 else { return false }
                 let localPt = gestureRecognizer.location(in: sv)
                 let hitView = sv.hitTest(localPt, with: nil)
                 return !ChatGestureCoordinator.isInsideHorizontalMediaOrTable(from: hitView, stopAt: sv)
@@ -855,6 +871,170 @@ struct LightboxZoomableScrollView: UIViewRepresentable {
             guard sv.zoomScale <= 1.02 else { return false }
             let v = pan.velocity(in: sv)
             return abs(v.y) > abs(v.x) * 1.45
+        }
+    }
+}
+
+/// Native UIKit `UIScrollView` pinch-to-zoom + double-tap + vertical pull-to-dismiss host for fullscreen video playback.
+/// Uses `AVPlayerLayer` directly inside the zoomed view so GPU compositing stays razor-sharp at 1x–5x zoom.
+struct ZoomableVideoPlayerView: UIViewRepresentable {
+    let player: AVPlayer
+    var resetZoomNonce: Int = 0
+    var onZoomScaleChanged: (CGFloat) -> Void
+    var onSingleTap: () -> Void
+    var onDismissDragChanged: (CGFloat) -> Void
+    var onDismissDragEnded: (CGFloat, CGFloat) -> Void
+
+    func makeCoordinator() -> VideoZoomCoordinator {
+        VideoZoomCoordinator(
+            onZoomScaleChanged: onZoomScaleChanged,
+            onSingleTap: onSingleTap,
+            onDismissDragChanged: onDismissDragChanged,
+            onDismissDragEnded: onDismissDragEnded
+        )
+    }
+
+    func makeUIView(context: Context) -> UIScrollView {
+        let sv = UIScrollView()
+        sv.delegate = context.coordinator
+        sv.minimumZoomScale = 1.0
+        sv.maximumZoomScale = 5.0
+        sv.showsHorizontalScrollIndicator = false
+        sv.showsVerticalScrollIndicator = false
+        sv.bouncesZoom = true
+        sv.contentInsetAdjustmentBehavior = .never
+        sv.backgroundColor = .clear
+
+        let playerView = PlayerContainerView()
+        playerView.backgroundColor = .clear
+        playerView.isUserInteractionEnabled = true
+        playerView.playerLayer.videoGravity = .resizeAspect
+        playerView.playerLayer.player = player
+        playerView.translatesAutoresizingMaskIntoConstraints = false
+        sv.addSubview(playerView)
+
+        NSLayoutConstraint.activate([
+            playerView.leadingAnchor.constraint(equalTo: sv.contentLayoutGuide.leadingAnchor),
+            playerView.trailingAnchor.constraint(equalTo: sv.contentLayoutGuide.trailingAnchor),
+            playerView.topAnchor.constraint(equalTo: sv.contentLayoutGuide.topAnchor),
+            playerView.bottomAnchor.constraint(equalTo: sv.contentLayoutGuide.bottomAnchor),
+            playerView.widthAnchor.constraint(equalTo: sv.frameLayoutGuide.widthAnchor),
+            playerView.heightAnchor.constraint(equalTo: sv.frameLayoutGuide.heightAnchor),
+        ])
+
+        context.coordinator.scrollView = sv
+        context.coordinator.playerView = playerView
+        context.coordinator.lastResetNonce = resetZoomNonce
+
+        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(VideoZoomCoordinator.handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        sv.addGestureRecognizer(doubleTap)
+
+        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(VideoZoomCoordinator.handleSingleTap(_:)))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.require(toFail: doubleTap)
+        sv.addGestureRecognizer(singleTap)
+
+        let dismissPan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(VideoZoomCoordinator.handleDismissPan(_:)))
+        dismissPan.delegate = context.coordinator
+        sv.addGestureRecognizer(dismissPan)
+        context.coordinator.dismissPan = dismissPan
+
+        return sv
+    }
+
+    func updateUIView(_ uiView: UIScrollView, context: Context) {
+        if let pv = context.coordinator.playerView, pv.playerLayer.player !== player {
+            pv.playerLayer.player = player
+        }
+        context.coordinator.onZoomScaleChanged = onZoomScaleChanged
+        context.coordinator.onSingleTap = onSingleTap
+        context.coordinator.onDismissDragChanged = onDismissDragChanged
+        context.coordinator.onDismissDragEnded = onDismissDragEnded
+        if context.coordinator.lastResetNonce != resetZoomNonce {
+            context.coordinator.lastResetNonce = resetZoomNonce
+            uiView.setZoomScale(1.0, animated: true)
+        }
+    }
+
+    final class PlayerContainerView: UIView {
+        override static var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+
+    @MainActor
+    final class VideoZoomCoordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+        weak var scrollView: UIScrollView?
+        weak var playerView: PlayerContainerView?
+        weak var dismissPan: UIPanGestureRecognizer?
+        var lastResetNonce: Int = 0
+
+        var onZoomScaleChanged: (CGFloat) -> Void
+        var onSingleTap: () -> Void
+        var onDismissDragChanged: (CGFloat) -> Void
+        var onDismissDragEnded: (CGFloat, CGFloat) -> Void
+
+        init(
+            onZoomScaleChanged: @escaping (CGFloat) -> Void,
+            onSingleTap: @escaping () -> Void,
+            onDismissDragChanged: @escaping (CGFloat) -> Void,
+            onDismissDragEnded: @escaping (CGFloat, CGFloat) -> Void
+        ) {
+            self.onZoomScaleChanged = onZoomScaleChanged
+            self.onSingleTap = onSingleTap
+            self.onDismissDragChanged = onDismissDragChanged
+            self.onDismissDragEnded = onDismissDragEnded
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+            playerView
+        }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            onZoomScaleChanged(scrollView.zoomScale)
+        }
+
+        @objc func handleDoubleTap(_ tap: UITapGestureRecognizer) {
+            guard let sv = scrollView, let pv = playerView else { return }
+            if sv.zoomScale > 1.05 {
+                sv.setZoomScale(1.0, animated: true)
+            } else {
+                let pt = tap.location(in: pv)
+                let targetScale: CGFloat = 2.5
+                let w = sv.bounds.width / targetScale
+                let h = sv.bounds.height / targetScale
+                let rect = CGRect(x: pt.x - w / 2, y: pt.y - h / 2, width: w, height: h)
+                sv.zoom(to: rect, animated: true)
+            }
+        }
+
+        @objc func handleSingleTap(_ tap: UITapGestureRecognizer) {
+            if tap.state == .ended {
+                onSingleTap()
+            }
+        }
+
+        @objc func handleDismissPan(_ pan: UIPanGestureRecognizer) {
+            guard let sv = scrollView else { return }
+            let ty = pan.translation(in: sv).y
+            let vy = pan.velocity(in: sv).y
+            switch pan.state {
+            case .began, .changed:
+                onDismissDragChanged(ty)
+            case .ended, .cancelled, .failed:
+                onDismissDragEnded(ty, vy)
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard gestureRecognizer === dismissPan,
+                  let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let sv = scrollView else { return true }
+            guard sv.zoomScale <= 1.02 else { return false }
+            let v = pan.velocity(in: sv)
+            return abs(v.y) > abs(v.x) * 1.35
         }
     }
 }

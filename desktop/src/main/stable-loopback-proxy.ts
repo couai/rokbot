@@ -71,7 +71,7 @@ export class StableLoopbackProxy {
 
   private isAllowedPath(rawUrl: string): boolean {
     const pathname = rawUrl.split('?')[0] || '/';
-    if (pathname === '/plugins/agy-remote') return true;
+    if (pathname === '/plugins/agy-remote' || pathname === '/plugins/coding-workbench') return true;
     return this.allowedPathPrefixes.some((prefix) => pathname.startsWith(prefix));
   }
 

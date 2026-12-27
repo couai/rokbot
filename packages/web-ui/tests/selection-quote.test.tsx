@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentSummary, TolerantTranscriptEntry } from '@rokbot/protocol';
 import { Composer } from '@/components/chat/Composer';
+import { MarkdownContent } from '@/components/chat/MarkdownContent';
 import { TranscriptEntryCard } from '@/components/chat/TranscriptEntryCard';
 import { formatSelectionQuoteExcerpt, MAX_SELECTION_QUOTE_CHARS } from '@/lib/selection-quote';
 import { useChatStore } from '@/stores/chat-store';
@@ -330,5 +331,106 @@ describe('Partial text selection quote and copy in chat bubbles', () => {
     expect(focusSpy).toHaveBeenCalledTimes(2);
 
     rafSpy.mockRestore();
+  });
+
+  it('preserves DOM node identity and active text selection when floating selection toolbar opens and dismisses', () => {
+    const entry: TolerantTranscriptEntry = {
+      id: 'msg-assistant-sel-persist',
+      seq: 10,
+      kind: 'message',
+      role: 'assistant',
+      content: 'First sentence kept intact. Highlighted text must stay selected. Ending sentence.',
+      timestampMs: 1_700_000_010_000,
+    };
+
+    const { container } = render(
+      <TranscriptEntryCard
+        agentId="bot-1"
+        item={{ kind: 'entry', entry }}
+        isGroup={false}
+        showAuthorHeader={false}
+        onOpenToolDrawer={vi.fn()}
+      />,
+    );
+
+    const target = 'Highlighted text must stay selected.';
+    selectSubstring(container, target);
+
+    const pBefore = container.querySelector('.rok-go-bubble p');
+    expect(pBefore).toBeTruthy();
+
+    const bubble = container.querySelector('.rok-go-bubble') as HTMLElement;
+    fireEvent.mouseUp(bubble);
+
+    expect(screen.getByTestId('selection-quote-toolbar')).toBeTruthy();
+    expect(container.querySelector('.rok-go-bubble p')).toBe(pBefore);
+    expect(window.getSelection()?.toString()).toBe(target);
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('selection-quote-toolbar')).toBeNull();
+    expect(container.querySelector('.rok-go-bubble p')).toBe(pBefore);
+    expect(window.getSelection()?.toString()).toBe(target);
+  });
+
+  it('preserves DOM node identity and active text selection when opening context menu on an assistant Markdown bubble', () => {
+    const entry: TolerantTranscriptEntry = {
+      id: 'msg-assistant-ctx-persist',
+      seq: 11,
+      kind: 'message',
+      role: 'assistant',
+      content: 'Prefix text. Selected clause for context menu. Suffix text.',
+      timestampMs: 1_700_000_011_000,
+    };
+
+    const { container } = render(
+      <TranscriptEntryCard
+        agentId="bot-1"
+        item={{ kind: 'entry', entry }}
+        isGroup={false}
+        showAuthorHeader={false}
+        onOpenToolDrawer={vi.fn()}
+      />,
+    );
+
+    const target = 'Selected clause for context menu.';
+    selectSubstring(container, target);
+
+    const pBefore = container.querySelector('.rok-go-bubble p');
+    expect(pBefore).toBeTruthy();
+
+    const bubble = container.querySelector('.rok-go-bubble') as HTMLElement;
+    fireEvent.contextMenu(bubble, { clientX: 120, clientY: 160 });
+
+    expect(screen.getByTestId('message-action-quote')).toBeTruthy();
+    expect(container.querySelector('.rok-go-bubble p')).toBe(pBefore);
+    expect(window.getSelection()?.toString()).toBe(target);
+  });
+
+  it('preserves DOM node identity and active text selection when MarkdownContent re-renders with new onReplyCode or agents', () => {
+    const content = 'Hello @Alpha, please keep this selected span mounted across updates.';
+    const target = 'selected span mounted';
+
+    const { container, rerender } = render(
+      <MarkdownContent content={content} onReplyCode={() => undefined} />,
+    );
+
+    selectSubstring(container, target);
+    const pBefore = container.querySelector('p');
+    expect(pBefore).toBeTruthy();
+    expect(window.getSelection()?.toString()).toBe(target);
+
+    // Re-render with a fresh onReplyCode function identity
+    rerender(<MarkdownContent content={content} onReplyCode={() => undefined} />);
+    expect(container.querySelector('p')).toBe(pBefore);
+    expect(window.getSelection()?.toString()).toBe(target);
+
+    // Update roster agents while content mentions @Alpha
+    act(() => {
+      useRosterStore.setState({
+        agents: [makeAgent('bot-1', 'Alpha'), makeAgent('bot-2', 'Beta')],
+      });
+    });
+    expect(container.querySelector('p')).toBe(pBefore);
+    expect(window.getSelection()?.toString()).toBe(target);
   });
 });

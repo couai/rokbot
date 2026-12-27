@@ -323,12 +323,16 @@ export function formatCompactCount(n: number, lang: SupportedLocale | 'zh'): str
   return `${(n / 1_000).toFixed(abs >= 100_000 ? 0 : 1).replace(/\.0$/, '')}K`;
 }
 
-/** Compact K/M abbreviation for context window token readouts (e.g. 500548 -> 501K, 1048576 -> 1M, 9100 -> 9.1K). */
+/** Compact K/M/B abbreviation for context window and request token readouts (e.g. 500548 -> 501K, 1048576 -> 1M, 9100 -> 9.1K). */
 export function formatTokenShort(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0';
   const abs = Math.abs(n);
   if (abs < 1000) return String(Math.round(n));
-  if (abs >= 1_000_000) {
+  if (abs >= 999_500_000) {
+    const val = n / 1_000_000_000;
+    return val >= 10 ? `${Math.round(val)}B` : `${val.toFixed(1).replace(/\.0$/, '')}B`;
+  }
+  if (abs >= 999_500) {
     const mib = abs / 1_048_576;
     if (mib >= 1 && Math.abs(mib - Math.round(mib)) < 0.005) {
       return `${Math.round(n / 1_048_576)}M`;
@@ -338,6 +342,58 @@ export function formatTokenShort(n: number): string {
   }
   const val = n / 1_000;
   return val >= 100 ? `${Math.round(val)}K` : `${val.toFixed(1).replace(/\.0$/, '')}K`;
+}
+
+export function resolveRequestCacheHitRate(item: {
+  cacheHitRate?: unknown;
+  cached?: unknown;
+  input?: unknown;
+}): number | null {
+  if (typeof item.cacheHitRate === 'number' && Number.isFinite(item.cacheHitRate) && item.cacheHitRate >= 0) {
+    return Math.min(1, item.cacheHitRate);
+  }
+  const input = Number(item.input ?? 0);
+  const cached = Number(item.cached ?? 0);
+  if (Number.isFinite(input) && input > 0 && Number.isFinite(cached) && cached >= 0) {
+    return Math.min(1, Math.max(0, cached / input));
+  }
+  return null;
+}
+
+export function formatCacheHitPct(rate: number | null | undefined): string {
+  if (rate === null || rate === undefined || !Number.isFinite(rate) || rate < 0) return '—';
+  const pct = rate * 100;
+  if (pct <= 0) return '0%';
+  if (pct < 1) return `${pct.toFixed(1)}%`;
+  return `${Math.round(pct)}%`;
+}
+
+export function resolveRequestOutputTps(item: {
+  outputTokensPerSec?: unknown;
+  output?: unknown;
+  generationMs?: unknown;
+  durationMs?: unknown;
+}): number | null {
+  if (
+    typeof item.outputTokensPerSec === 'number' &&
+    Number.isFinite(item.outputTokensPerSec) &&
+    item.outputTokensPerSec > 0
+  ) {
+    return item.outputTokensPerSec;
+  }
+  const output = Number(item.output ?? 0);
+  if (!Number.isFinite(output) || output <= 0) return null;
+  const genMs =
+    typeof item.generationMs === 'number' && Number.isFinite(item.generationMs) && item.generationMs > 0
+      ? item.generationMs
+      : null;
+  const durMs =
+    typeof item.durationMs === 'number' && Number.isFinite(item.durationMs) && item.durationMs > 0
+      ? item.durationMs
+      : null;
+  const effMs = genMs !== null && !(genMs <= 1 && durMs !== null && durMs > 50) ? genMs : durMs;
+  if (effMs === null || effMs <= 0) return null;
+  return Math.round((output / (effMs / 1000)) * 10) / 10;
 }
 
 export function formatLatencyMs(ms?: number | null): string {

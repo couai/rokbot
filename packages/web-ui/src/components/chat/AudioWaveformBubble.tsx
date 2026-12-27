@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { AlertCircle, AlertTriangle, Captions, Check, Copy, Download, Loader2, Pause, Play, RefreshCw } from 'lucide-react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { AlertCircle, AlertTriangle, Check, Copy, Download, ListVideo, Loader2, Pause, Play, RefreshCw } from 'lucide-react';
 import { bi } from '@/lib/i18n';
 import { Modal } from '@/components/common/Modal';
 import { MarkdownContent } from './MarkdownContent';
@@ -58,6 +58,166 @@ export function segmentTranscriptWords(text: string): string[] {
 }
 
 export type WaveformSpeed = 1 | 1.5 | 2;
+
+export interface TranscriptSeekToken {
+  text: string;
+  tokenIdx: number;
+  charStart: number;
+  startFraction: number;
+  endFraction: number;
+}
+
+const CJK_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+const LETTER_OR_DIGIT_RE = /[\p{L}\p{N}]/u;
+
+/** Estimates spoken duration immediately from transcript text so voice memos never show 0:00. */
+export function estimateSpokenDurationMs(text?: string): number {
+  const clean = text?.trim() ?? '';
+  if (!clean) return 0;
+  let cjkCount = 0;
+  let nonCjkChars = 0;
+  for (const ch of clean) {
+    if (/\s/.test(ch)) continue;
+    if (CJK_CHAR_RE.test(ch)) {
+      cjkCount += 1;
+    } else {
+      nonCjkChars += 1;
+    }
+  }
+  const wordCount =
+    nonCjkChars > 0
+      ? clean.split(/\s+/).filter((part) => {
+          for (const ch of part) {
+            if ((ch.codePointAt(0) ?? 0) < 0x2e80 && /[A-Za-z0-9]/.test(ch)) return true;
+          }
+          return false;
+        }).length
+      : 0;
+  const cjkMs = cjkCount * 240;
+  const wordMs = Math.max(wordCount * 380, nonCjkChars * 75);
+  return Math.min(600_000, Math.max(1000, cjkMs + wordMs));
+}
+
+function tokenSpokenWeight(token: string): number {
+  let weight = 0;
+  for (const ch of token) {
+    if (CJK_CHAR_RE.test(ch)) {
+      weight += 3;
+    } else if (LETTER_OR_DIGIT_RE.test(ch)) {
+      weight += 1;
+    } else {
+      weight += 0.8;
+    }
+  }
+  return Math.max(0.8, weight);
+}
+
+/** Builds verbatim transcript tokens with CJK-weighted seek fractions in [0, 1]. */
+export function buildTranscriptSeekTokens(text: string): TranscriptSeekToken[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  const rawSegments = segmentTranscriptWords(trimmed);
+  if (rawSegments.length === 0) return [];
+
+  const meta: Array<{ text: string; tokenIdx: number; charStart: number; weight: number }> = [];
+  let charCursor = 0;
+  let nonSpaceIdx = 0;
+  let totalWeight = 0;
+
+  for (const seg of rawSegments) {
+    const isSpace = /^\s+$/.test(seg);
+    const weight = isSpace ? 0 : tokenSpokenWeight(seg);
+    meta.push({
+      text: seg,
+      tokenIdx: isSpace ? -1 : nonSpaceIdx++,
+      charStart: charCursor,
+      weight,
+    });
+    charCursor += seg.length;
+    totalWeight += weight;
+  }
+
+  if (totalWeight <= 0) return [];
+
+  let cursor = 0;
+  let lastNonSpacePos = -1;
+  const tokens: TranscriptSeekToken[] = meta.map((item, idx) => {
+    if (item.tokenIdx < 0) {
+      return {
+        text: item.text,
+        tokenIdx: -1,
+        charStart: item.charStart,
+        startFraction: cursor,
+        endFraction: cursor,
+      };
+    }
+    lastNonSpacePos = idx;
+    const startFraction = cursor;
+    const endFraction = Math.min(1, cursor + item.weight / totalWeight);
+    cursor = endFraction;
+    return {
+      text: item.text,
+      tokenIdx: item.tokenIdx,
+      charStart: item.charStart,
+      startFraction,
+      endFraction,
+    };
+  });
+
+  if (lastNonSpacePos >= 0) {
+    tokens[lastNonSpacePos] = { ...tokens[lastNonSpacePos]!, endFraction: 1 };
+  }
+  return tokens;
+}
+
+/** Resolves the active non-whitespace token index for a normalized playback progress in [0, 1]. */
+export function resolveActiveTranscriptTokenIndex(
+  tokens: TranscriptSeekToken[],
+  progress: number,
+): number {
+  const nonSpace = tokens.filter((t) => t.tokenIdx >= 0);
+  if (nonSpace.length === 0) return -1;
+  if (!Number.isFinite(progress)) return nonSpace[0]!.tokenIdx;
+  const clamped = Math.min(1, Math.max(0, progress));
+  const hit = nonSpace.find((t) => clamped <= t.endFraction);
+  return (hit ?? nonSpace[nonSpace.length - 1]!).tokenIdx;
+}
+
+export type VoiceMemoTranscriptResult =
+  | { state: 'ready'; transcript: string }
+  | { state: 'gone' }
+  | { state: 'failed'; error?: string };
+
+const VOICE_MEMO_TRANSCRIPT_CACHE_LIMIT = 64;
+const voiceMemoTranscriptCache = new Map<string, string>();
+
+export function getCachedVoiceMemoTranscript(key?: string): string | undefined {
+  if (!key) return undefined;
+  const val = voiceMemoTranscriptCache.get(key);
+  if (val !== undefined) {
+    voiceMemoTranscriptCache.delete(key);
+    voiceMemoTranscriptCache.set(key, val);
+  }
+  return val;
+}
+
+export function setCachedVoiceMemoTranscript(key: string | undefined, text: string): void {
+  if (!key) return;
+  const clean = text.trim();
+  if (!clean) return;
+  if (voiceMemoTranscriptCache.has(key)) {
+    voiceMemoTranscriptCache.delete(key);
+  }
+  voiceMemoTranscriptCache.set(key, clean);
+  if (voiceMemoTranscriptCache.size > VOICE_MEMO_TRANSCRIPT_CACHE_LIMIT) {
+    const oldest = voiceMemoTranscriptCache.keys().next().value;
+    if (oldest !== undefined) voiceMemoTranscriptCache.delete(oldest);
+  }
+}
+
+export function clearVoiceMemoTranscriptCache(): void {
+  voiceMemoTranscriptCache.clear();
+}
 
 export function formatMediaClock(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
@@ -222,6 +382,9 @@ interface WaveformBarsProps {
   playing?: boolean;
   tone?: 'accent' | 'textPrimary';
   onSeekRatio?: (ratio: number) => void;
+  onScrubStart?: () => void;
+  onScrubChange?: (ratio: number) => void;
+  onScrubEnd?: (ratio: number) => void;
   onTap?: () => void;
   heightClass?: string;
 }
@@ -233,12 +396,15 @@ export const WaveformScrubBars: React.FC<WaveformBarsProps> = ({
   playing = false,
   tone = 'accent',
   onSeekRatio,
+  onScrubStart,
+  onScrubChange,
+  onScrubEnd,
   onTap,
   heightClass = 'h-5',
 }) => {
   const trackRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
-  const pointerStartRef = useRef<{ x: number; y: number; dragged: boolean } | null>(null);
+  const pointerStartRef = useRef<{ x: number; y: number; dragged: boolean; lastRatio: number } | null>(null);
   const suppressNextClickRef = useRef(false);
 
   const ratioFromClientX = useCallback((clientX: number): number => {
@@ -249,25 +415,40 @@ export const WaveformScrubBars: React.FC<WaveformBarsProps> = ({
     return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
   }, []);
 
+  const canScrub = Boolean(onSeekRatio || onScrubChange || onScrubEnd);
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    pointerStartRef.current = { x: e.clientX, y: e.clientY, dragged: false };
+    const initialRatio = ratioFromClientX(e.clientX);
+    pointerStartRef.current = { x: e.clientX, y: e.clientY, dragged: false, lastRatio: initialRatio };
     suppressNextClickRef.current = false;
     e.currentTarget.setPointerCapture?.(e.pointerId);
-    if (!onTap && onSeekRatio) {
+    if (!onTap && canScrub) {
       draggingRef.current = true;
-      onSeekRatio(ratioFromClientX(e.clientX));
+      onScrubStart?.();
+      if (onScrubChange) {
+        onScrubChange(initialRatio);
+      } else {
+        onSeekRatio?.(initialRatio);
+      }
     }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const start = pointerStartRef.current;
-    if (!start || !onSeekRatio) return;
+    if (!start || !canScrub) return;
     if (!start.dragged && Math.abs(e.clientX - start.x) >= 6) {
       start.dragged = true;
       draggingRef.current = true;
+      onScrubStart?.();
     }
     if (draggingRef.current) {
-      onSeekRatio(ratioFromClientX(e.clientX));
+      const ratio = ratioFromClientX(e.clientX);
+      start.lastRatio = ratio;
+      if (onScrubChange) {
+        onScrubChange(ratio);
+      } else {
+        onSeekRatio?.(ratio);
+      }
     }
   };
 
@@ -276,6 +457,15 @@ export const WaveformScrubBars: React.FC<WaveformBarsProps> = ({
     pointerStartRef.current = null;
     if (draggingRef.current || start?.dragged) {
       suppressNextClickRef.current = true;
+      const el = trackRef.current;
+      const rect = el?.getBoundingClientRect();
+      const finalRatio =
+        rect && rect.width > 0 ? ratioFromClientX(e.clientX) : (start?.lastRatio ?? 0);
+      if (onScrubEnd) {
+        onScrubEnd(finalRatio);
+      } else {
+        onSeekRatio?.(finalRatio);
+      }
     }
     draggingRef.current = false;
     e.currentTarget.releasePointerCapture?.(e.pointerId);
@@ -287,7 +477,7 @@ export const WaveformScrubBars: React.FC<WaveformBarsProps> = ({
     <div
       ref={trackRef}
       role="slider"
-      tabIndex={onSeekRatio || onTap ? 0 : undefined}
+      tabIndex={canScrub || onTap ? 0 : undefined}
       aria-label={label}
       aria-valuemin={0}
       aria-valuemax={100}
@@ -324,7 +514,7 @@ export const WaveformScrubBars: React.FC<WaveformBarsProps> = ({
         }
       }}
       className={`flex items-center gap-[2px] ${heightClass} select-none touch-none ${
-        onSeekRatio || onTap ? 'cursor-pointer' : ''
+        canScrub || onTap ? 'cursor-pointer' : ''
       }`}
     >
       {bars.map((amp, i) => {
@@ -354,13 +544,13 @@ export const WaveformScrubBars: React.FC<WaveformBarsProps> = ({
               tone === 'textPrimary'
                 ? active
                   ? 'bg-current'
-                  : 'bg-current opacity-30'
+                  : 'bg-current opacity-35'
                 : active
                   ? 'bg-[var(--rok-blue-accent)]'
                   : playing
                     ? 'bg-[var(--rok-text-muted)]/45'
                     : 'bg-[var(--rok-text-muted)]/35'
-            } ${onSeekRatio || onTap ? 'cursor-pointer' : ''}`}
+            } ${canScrub || onTap ? 'cursor-pointer' : ''}`}
           />
         );
       })}
@@ -368,21 +558,90 @@ export const WaveformScrubBars: React.FC<WaveformBarsProps> = ({
   );
 };
 
+export interface AudioPlaybackCoordinatorSnapshot {
+  activeId: string | null;
+  lastInteractedId: string | null;
+  autoAdvanceEnabled: boolean;
+}
+
 export class AudioPlaybackCoordinator {
   private activeId: string | null = null;
-  private entries = new Map<string, { pause: () => void; play: () => void }>();
+  private lastInteractedId: string | null = null;
+  private autoAdvanceEnabled = false;
+  private entries = new Map<
+    string,
+    { pause: () => void; play: () => void; sortOrder?: number; seq: number }
+  >();
   private order: string[] = [];
+  private seqCounter = 0;
+  private listeners = new Set<() => void>();
+  private snapshot: AudioPlaybackCoordinatorSnapshot = {
+    activeId: null,
+    lastInteractedId: null,
+    autoAdvanceEnabled: false,
+  };
 
-  register(id: string, handlers: { pause: () => void; play: () => void }): () => void {
-    if (!this.entries.has(id)) {
-      this.order.push(id);
+  private rebuildOrder(): void {
+    const items = Array.from(this.entries.entries());
+    const hasSortOrder = items.some(([, entry]) => entry.sortOrder !== undefined);
+    if (hasSortOrder) {
+      items.sort(([, a], [, b]) => {
+        if (a.sortOrder !== undefined && b.sortOrder !== undefined && a.sortOrder !== b.sortOrder) {
+          return a.sortOrder - b.sortOrder;
+        }
+        return a.seq - b.seq;
+      });
+    } else {
+      items.sort(([, a], [, b]) => a.seq - b.seq);
     }
-    this.entries.set(id, handlers);
+    this.order = items.map(([id]) => id);
+  }
+
+  private emit(): void {
+    this.snapshot = {
+      activeId: this.activeId,
+      lastInteractedId: this.lastInteractedId,
+      autoAdvanceEnabled: this.autoAdvanceEnabled,
+    };
+    for (const fn of this.listeners) {
+      fn();
+    }
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  getSnapshot(): AudioPlaybackCoordinatorSnapshot {
+    return this.snapshot;
+  }
+
+  register(
+    id: string,
+    handlers: { pause: () => void; play: () => void },
+    sortOrder?: number,
+  ): () => void {
+    const existing = this.entries.get(id);
+    const seq = existing ? existing.seq : this.seqCounter++;
+    this.entries.set(id, { ...handlers, sortOrder, seq });
+    this.rebuildOrder();
     return () => {
       this.entries.delete(id);
-      this.order = this.order.filter((x) => x !== id);
+      this.rebuildOrder();
+      let changed = false;
       if (this.activeId === id) {
         this.activeId = null;
+        changed = true;
+      }
+      if (this.lastInteractedId === id) {
+        this.lastInteractedId = null;
+        changed = true;
+      }
+      if (changed) {
+        this.emit();
       }
     };
   }
@@ -393,12 +652,30 @@ export class AudioPlaybackCoordinator {
       prev?.pause();
     }
     this.activeId = id;
+    this.lastInteractedId = id;
+    this.emit();
   }
 
   deactivate(id: string): void {
     if (this.activeId === id) {
       this.activeId = null;
+      this.emit();
     }
+  }
+
+  onPlaybackEnded(id: string): boolean {
+    if (this.activeId === id) {
+      this.activeId = null;
+    }
+    if (!this.autoAdvanceEnabled) {
+      this.emit();
+      return false;
+    }
+    const advanced = this.playNext(id);
+    if (!advanced) {
+      this.emit();
+    }
+    return advanced;
   }
 
   playNext(currentId: string): boolean {
@@ -412,14 +689,37 @@ export class AudioPlaybackCoordinator {
     return true;
   }
 
+  setAutoAdvanceEnabled(enabled: boolean): void {
+    if (this.autoAdvanceEnabled === enabled) return;
+    this.autoAdvanceEnabled = enabled;
+    this.emit();
+  }
+
+  toggleAutoAdvance(): boolean {
+    this.autoAdvanceEnabled = !this.autoAdvanceEnabled;
+    this.emit();
+    return this.autoAdvanceEnabled;
+  }
+
+  getAutoAdvanceEnabled(): boolean {
+    return this.autoAdvanceEnabled;
+  }
+
+  getLastInteractedId(): string | null {
+    return this.lastInteractedId;
+  }
+
   getActiveId(): string | null {
     return this.activeId;
   }
 
   reset(): void {
     this.activeId = null;
+    this.lastInteractedId = null;
+    this.autoAdvanceEnabled = false;
     this.entries.clear();
     this.order = [];
+    this.emit();
   }
 }
 
@@ -433,8 +733,11 @@ export interface AudioWaveformBubbleProps {
   peaks?: number[];
   voiceMemo?: boolean;
   transcript?: string;
+  cacheKey?: string;
+  sortOrder?: number;
   lang?: import('@/lib/i18n').Lang;
   onOpenTranscript?: () => void;
+  onRequestTranscript?: () => Promise<VoiceMemoTranscriptResult>;
   onDownload?: () => void;
 }
 
@@ -446,18 +749,47 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   peaks,
   voiceMemo = false,
   transcript,
+  cacheKey,
+  sortOrder,
   lang = 'zh',
   onOpenTranscript,
+  onRequestTranscript,
   onDownload,
 }) => {
   const instanceId = useId();
   const audioRef = useRef<HTMLAudioElement>(null);
+  const coordSnap = useSyncExternalStore(
+    (cb) => audioPlaybackCoordinator.subscribe(cb),
+    () => audioPlaybackCoordinator.getSnapshot(),
+  );
   const [playing, setPlaying] = useState(false);
   const [audioError, setAudioError] = useState(false);
-  const [karaokeOpen, setKaraokeOpen] = useState(false);
+  const [hasInteracted, setHasInteracted] = useState(false);
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const isScrubbingRef = useRef(false);
+  const [scrubFraction, setScrubFraction] = useState(0);
+  const pendingSeekRatioRef = useRef<number | null>(null);
   const [autoPlayNext, setAutoPlayNext] = useState(false);
   const autoPlayNextRef = useRef(false);
   autoPlayNextRef.current = autoPlayNext;
+  const resolvedCacheKey = cacheKey || src || undefined;
+  const resolveInitialInlineState = (): { state: VoiceMemoTranscriptState; text: string } => {
+    const inline = transcript?.trim();
+    if (inline) return { state: 'ready', text: inline };
+    const cached = getCachedVoiceMemoTranscript(resolvedCacheKey);
+    if (cached) return { state: 'ready', text: cached };
+    return { state: 'loading', text: '' };
+  };
+  const [inlineTranscriptOpen, setInlineTranscriptOpen] = useState(false);
+  const [inlineTranscriptState, setInlineTranscriptState] = useState<VoiceMemoTranscriptState>(
+    () => resolveInitialInlineState().state,
+  );
+  const [inlineTranscriptText, setInlineTranscriptText] = useState<string>(
+    () => resolveInitialInlineState().text,
+  );
+  const [inlineTranscriptError, setInlineTranscriptError] = useState<string | undefined>(undefined);
+  const [transcriptReloadNonce, setTranscriptReloadNonce] = useState(0);
+  const [transcriptCopied, setTranscriptCopied] = useState(false);
   const [duration, setDuration] = useState(() =>
     durationMs && Number.isFinite(durationMs) && durationMs > 0 ? durationMs / 1000 : 0,
   );
@@ -467,10 +799,84 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   const [ttsPlaying, setTtsPlaying] = useState(false);
   const speedRef = useRef<WaveformSpeed>(1);
   speedRef.current = speed;
+  const hadSelectionOnDownRef = useRef(false);
+  const pointerDownSeenRef = useRef(false);
   const transcriptRef = useRef(transcript);
   transcriptRef.current = transcript;
   const srcRef = useRef(src);
   srcRef.current = src;
+  const onRequestTranscriptRef = useRef(onRequestTranscript);
+  onRequestTranscriptRef.current = onRequestTranscript;
+  const lastCacheKeyRef = useRef(resolvedCacheKey);
+
+  useEffect(() => {
+    if (lastCacheKeyRef.current !== resolvedCacheKey) {
+      lastCacheKeyRef.current = resolvedCacheKey;
+      const next = resolveInitialInlineState();
+      setInlineTranscriptState(next.state);
+      setInlineTranscriptText(next.text);
+      setInlineTranscriptError(undefined);
+      return;
+    }
+    const cleanProp = transcript?.trim();
+    if (cleanProp) {
+      setInlineTranscriptText(cleanProp);
+      setInlineTranscriptState('ready');
+      setInlineTranscriptError(undefined);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resolvedCacheKey, transcript]);
+
+  useEffect(() => {
+    if (!transcriptCopied) return;
+    const timer = setTimeout(() => setTranscriptCopied(false), 1500);
+    return () => clearTimeout(timer);
+  }, [transcriptCopied]);
+
+  useEffect(() => {
+    if (!voiceMemo || !inlineTranscriptOpen || inlineTranscriptState !== 'loading') return;
+    const requester = onRequestTranscriptRef.current;
+    if (!requester) {
+      setInlineTranscriptState('gone');
+      return;
+    }
+    let cancelled = false;
+    void requester()
+      .then((res) => {
+        if (cancelled) return;
+        if (res.state === 'ready') {
+          const clean = res.transcript.trim();
+          if (clean) {
+            setCachedVoiceMemoTranscript(resolvedCacheKey, clean);
+            setInlineTranscriptText(clean);
+            setInlineTranscriptError(undefined);
+            setInlineTranscriptState('ready');
+          } else {
+            setInlineTranscriptError(bi('未能识别出语音内容', 'No speech detected in audio', lang));
+            setInlineTranscriptState('failed');
+          }
+        } else if (res.state === 'gone') {
+          setInlineTranscriptState('gone');
+        } else {
+          setInlineTranscriptError(res.error);
+          setInlineTranscriptState('failed');
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setInlineTranscriptError(err instanceof Error ? err.message : undefined);
+        setInlineTranscriptState('failed');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [voiceMemo, inlineTranscriptOpen, inlineTranscriptState, transcriptReloadNonce, resolvedCacheKey, lang]);
+
+  const resolvedTranscript =
+    inlineTranscriptState === 'ready' && inlineTranscriptText
+      ? inlineTranscriptText
+      : (transcript?.trim() ?? '');
+  transcriptRef.current = resolvedTranscript || transcript;
 
   const pauseInstance = useCallback(() => {
     const el = audioRef.current;
@@ -488,6 +894,7 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
     const curSrc = srcRef.current;
     const curTranscript = transcriptRef.current;
     const isTts = Boolean(voiceMemo && !curSrc && curTranscript && curTranscript.trim().length > 0);
+    setHasInteracted(true);
     if (isTts && curTranscript) {
       if (
         typeof window !== 'undefined' &&
@@ -498,9 +905,13 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
         utt.rate = speedRef.current;
         utt.onend = () => {
           setTtsPlaying(false);
-          audioPlaybackCoordinator.deactivate(instanceId);
-          if (autoPlayNextRef.current) {
-            audioPlaybackCoordinator.playNext(instanceId);
+          if (voiceMemo) {
+            audioPlaybackCoordinator.onPlaybackEnded(instanceId);
+          } else {
+            audioPlaybackCoordinator.deactivate(instanceId);
+            if (autoPlayNextRef.current) {
+              audioPlaybackCoordinator.playNext(instanceId);
+            }
           }
         };
         utt.onerror = () => {
@@ -527,11 +938,15 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   }, [instanceId, voiceMemo]);
 
   useEffect(() => {
-    return audioPlaybackCoordinator.register(instanceId, {
-      pause: pauseInstance,
-      play: startInstance,
-    });
-  }, [instanceId, pauseInstance, startInstance]);
+    return audioPlaybackCoordinator.register(
+      instanceId,
+      {
+        pause: pauseInstance,
+        play: startInstance,
+      },
+      sortOrder,
+    );
+  }, [instanceId, pauseInstance, startInstance, sortOrder]);
 
   useEffect(() => {
     setAudioError(false);
@@ -552,12 +967,17 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   }, [ttsPlaying]);
 
   const resolvedBars = useMemo(() => resampleWaveformBars(peaks, 44), [peaks]);
-  const isTextOnlyTts = Boolean(voiceMemo && !src && transcript && transcript.trim().length > 0);
+  const isTextOnlyTts = Boolean(voiceMemo && !src && resolvedTranscript.length > 0);
   const canPlay = Boolean(src || isTextOnlyTts);
   const effectivePlaying = playing || ttsPlaying;
+  const estimatedFallbackSec = useMemo(
+    () => estimateSpokenDurationMs(resolvedTranscript) / 1000,
+    [resolvedTranscript],
+  );
+  const effectiveDuration = duration > 0 ? duration : estimatedFallbackSec;
 
   const togglePlay = () => {
-    if (isTextOnlyTts && transcript) {
+    if (isTextOnlyTts && resolvedTranscript) {
       if (ttsPlaying) {
         if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
           window.speechSynthesis.cancel();
@@ -573,6 +993,7 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
     const el = audioRef.current;
     if (!el || !src) return;
     setAudioError(false);
+    setHasInteracted(true);
     if (el.paused) {
       audioPlaybackCoordinator.activate(instanceId);
       el.playbackRate = speed;
@@ -591,6 +1012,7 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
     const el = audioRef.current;
     if (!el || !src) return;
     setAudioError(false);
+    setHasInteracted(true);
     audioPlaybackCoordinator.activate(instanceId);
     el.load();
     el.playbackRate = speed;
@@ -608,238 +1030,442 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   };
 
   const seekByRatio = (ratio: number) => {
+    const clamped = Math.min(1, Math.max(0, ratio));
     const el = audioRef.current;
     if (!el || !src) return;
-    const total = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : duration;
-    if (!total) return;
-    const target = Math.min(total, Math.max(0, ratio * total));
-    el.currentTime = target;
-    setCurrentTime(target);
+    const total = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+    if (total > 0) {
+      const target = Math.min(total, Math.max(0, clamped * total));
+      pendingSeekRatioRef.current = null;
+      el.currentTime = target;
+      setCurrentTime(target);
+      return;
+    }
+    pendingSeekRatioRef.current = clamped;
+    if (effectiveDuration > 0) {
+      setCurrentTime(clamped * effectiveDuration);
+    }
   };
 
-  const handleWaveformTap =
-    onOpenTranscript ?? (transcript !== undefined || voiceMemo ? () => setInlineModalOpen(true) : undefined);
-
-  const progress = duration > 0 ? Math.min(1, currentTime / duration) : 0;
-  const karaokeWords = useMemo(
-    () => (transcript ? segmentTranscriptWords(transcript) : []),
-    [transcript],
-  );
-  const nonSpaceIndices = useMemo(() => {
-    const map: number[] = [];
-    let count = 0;
-    for (const seg of karaokeWords) {
-      if (/^\s+$/.test(seg)) {
-        map.push(-1);
+  const seekToTokenAndPlay = (tok: TranscriptSeekToken, clickDetail?: number) => {
+    const hadSelectionOnDown = hadSelectionOnDownRef.current;
+    hadSelectionOnDownRef.current = false;
+    if (hadSelectionOnDown) return;
+    if (typeof window !== 'undefined' && window.getSelection()?.toString()) return;
+    if (clickDetail && clickDetail >= 2) return;
+    const clamped = Math.min(1, Math.max(0, tok.startFraction));
+    if (isTextOnlyTts && resolvedTranscript) {
+      const slice = resolvedTranscript.slice(tok.charStart).trim() || resolvedTranscript;
+      setHasInteracted(true);
+      if (effectiveDuration > 0) {
+        setCurrentTime(clamped * effectiveDuration);
+      }
+      audioPlaybackCoordinator.activate(instanceId);
+      if (
+        typeof window !== 'undefined' &&
+        'speechSynthesis' in window &&
+        typeof SpeechSynthesisUtterance !== 'undefined'
+      ) {
+        const utt = new SpeechSynthesisUtterance(slice);
+        utt.rate = speedRef.current;
+        utt.onend = () => {
+          setTtsPlaying(false);
+          audioPlaybackCoordinator.onPlaybackEnded(instanceId);
+        };
+        utt.onerror = () => {
+          setTtsPlaying(false);
+          audioPlaybackCoordinator.deactivate(instanceId);
+        };
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.speak(utt);
+        setTtsPlaying(true);
       } else {
-        map.push(count);
-        count += 1;
+        setTtsPlaying(true);
+      }
+      return;
+    }
+    const el = audioRef.current;
+    if (!el || !src) return;
+    setAudioError(false);
+    setHasInteracted(true);
+    const total = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+    if (total > 0) {
+      const target = Math.min(total, Math.max(0, clamped * total));
+      pendingSeekRatioRef.current = null;
+      el.currentTime = target;
+      setCurrentTime(target);
+    } else {
+      pendingSeekRatioRef.current = clamped;
+      if (effectiveDuration > 0) {
+        setCurrentTime(clamped * effectiveDuration);
       }
     }
-    return { map, total: count };
-  }, [karaokeWords]);
-  const activeWordCount =
-    nonSpaceIndices.total > 0 ? Math.round(progress * nonSpaceIndices.total) : 0;
+    audioPlaybackCoordinator.activate(instanceId);
+    el.playbackRate = speedRef.current;
+    if (el.paused) {
+      void el.play().catch(() => {
+        setAudioError(true);
+        setPlaying(false);
+        audioPlaybackCoordinator.deactivate(instanceId);
+      });
+    }
+  };
+
+  const handleCopyInlineTranscript = async () => {
+    const text = resolvedTranscript;
+    if (!text) return;
+    try {
+      await navigator.clipboard?.writeText(text);
+      setTranscriptCopied(true);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleWaveformTap = voiceMemo
+    ? onOpenTranscript &&
+      !onRequestTranscript &&
+      transcript === undefined &&
+      !getCachedVoiceMemoTranscript(resolvedCacheKey)
+      ? onOpenTranscript
+      : () => setInlineTranscriptOpen((v) => !v)
+    : (onOpenTranscript ?? (transcript !== undefined ? () => setInlineModalOpen(true) : undefined));
+
+  const playbackProgress =
+    effectiveDuration > 0 ? Math.min(1, Math.max(0, currentTime / effectiveDuration)) : 0;
+  const displayProgress = isScrubbing ? scrubFraction : playbackProgress;
+  const displayTimeSec =
+    isScrubbing && effectiveDuration > 0 ? scrubFraction * effectiveDuration : currentTime;
+  const progress = duration > 0 ? Math.min(1, currentTime / duration) : 0;
+  const seekTokens = useMemo(
+    () => (resolvedTranscript ? buildTranscriptSeekTokens(resolvedTranscript) : []),
+    [resolvedTranscript],
+  );
+  const isHighlightActive = effectivePlaying || displayProgress > 0;
+  const activeTokenIdx = useMemo(
+    () =>
+      isHighlightActive && seekTokens.length > 0
+        ? resolveActiveTranscriptTokenIndex(seekTokens, displayProgress)
+        : -1,
+    [isHighlightActive, seekTokens, displayProgress],
+  );
 
   if (voiceMemo) {
-    const remainingSec = duration > 0 ? Math.max(0, duration - currentTime) : currentTime;
+    const remainingSec =
+      effectiveDuration > 0 ? Math.max(0, effectiveDuration - displayTimeSec) : 0;
     const countdownText = formatMediaClock(remainingSec);
+    const speedHighlighted = speed > 1;
+    const showAutoAdvanceChip =
+      effectivePlaying ||
+      coordSnap.activeId === instanceId ||
+      (hasInteracted && !effectivePlaying && coordSnap.lastInteractedId === instanceId);
 
     return (
-      <>
-        <div
-          data-testid="audio-waveform-bubble"
-          data-voice-memo="true"
-          data-pellet="true"
-          data-tts-fallback={isTextOnlyTts ? 'true' : undefined}
-          className="flex flex-col rounded-[26px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[var(--rok-text-primary)] shadow-xs min-w-[260px] max-w-[360px] px-2.5 py-1.5"
-        >
-          {src && (
-            <audio
-              ref={audioRef}
-              src={src}
-              preload="metadata"
-              onLoadedMetadata={(e) => {
-                const d = e.currentTarget.duration;
-                if (Number.isFinite(d) && d > 0) setDuration(d);
-              }}
-              onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-              onPlay={() => {
-                audioPlaybackCoordinator.activate(instanceId);
-                setAudioError(false);
-                setPlaying(true);
-              }}
-              onPause={() => {
-                setPlaying(false);
-                audioPlaybackCoordinator.deactivate(instanceId);
-              }}
-              onError={() => {
-                setPlaying(false);
-                setAudioError(true);
-                audioPlaybackCoordinator.deactivate(instanceId);
-              }}
-              onEnded={() => {
-                setPlaying(false);
-                setCurrentTime(0);
-                audioPlaybackCoordinator.deactivate(instanceId);
-                if (autoPlayNextRef.current) {
-                  audioPlaybackCoordinator.playNext(instanceId);
+      <div
+        data-testid="audio-waveform-bubble"
+        data-voice-memo="true"
+        data-pellet="true"
+        data-tts-fallback={isTextOnlyTts ? 'true' : undefined}
+        className="flex flex-col gap-1 min-w-[260px] max-w-[360px]"
+      >
+        {src && (
+          <audio
+            ref={audioRef}
+            src={src}
+            preload="metadata"
+            onLoadedMetadata={(e) => {
+              const d = e.currentTarget.duration;
+              if (Number.isFinite(d) && d > 0) {
+                setDuration(d);
+                if (pendingSeekRatioRef.current !== null) {
+                  const target = Math.min(d, Math.max(0, pendingSeekRatioRef.current * d));
+                  e.currentTarget.currentTime = target;
+                  setCurrentTime(target);
+                  pendingSeekRatioRef.current = null;
                 }
-              }}
-            />
-          )}
-
-          <div className="flex items-center gap-2">
-            {/* 38px ghost play button */}
-            <button
-              type="button"
-              data-testid="audio-waveform-play-btn"
-              onClick={togglePlay}
-              disabled={!canPlay}
-              aria-label={effectivePlaying ? 'Pause' : 'Play'}
-              className="w-[38px] h-[38px] rounded-full bg-transparent hover:bg-black/5 dark:hover:bg-white/10 flex items-center justify-center shrink-0 cursor-pointer transition active:scale-95 disabled:opacity-40 disabled:cursor-default"
-            >
-              {effectivePlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
-            </button>
-
-            <div
-              className={`flex-1 min-w-0 overflow-hidden ${handleWaveformTap ? 'cursor-pointer' : ''}`}
-              title={handleWaveformTap ? bi('点击查看语音转文字', 'Tap for transcript', lang) : undefined}
-            >
-              <WaveformScrubBars
-                progress={progress}
-                bars={resolvedBars}
-                label={name}
-                playing={effectivePlaying}
-                tone="accent"
-                onSeekRatio={src ? seekByRatio : undefined}
-                onTap={handleWaveformTap}
-              />
-            </div>
-
-            {/* Vertical speed + clean m:ss countdown */}
-            <div className="flex flex-col items-end justify-center gap-0.5 shrink-0">
-              <button
-                type="button"
-                data-testid="audio-waveform-speed-btn"
-                onClick={handleCycleSpeed}
-                className="h-5 px-1.5 rounded-full text-[10px] font-mono tabular-nums font-semibold cursor-pointer bg-[var(--rok-bg-surface-2)] hover:opacity-80 transition"
-              >
-                {formatWaveformSpeed(speed)}
-              </button>
-              <span
-                data-testid="audio-waveform-timer"
-                className="text-[10.5px] font-mono tabular-nums text-[var(--rok-text-muted)] leading-tight"
-              >
-                {countdownText}
-              </span>
-            </div>
-
-            {(transcript || handleWaveformTap) && (
-              <button
-                type="button"
-                data-testid="voice-memo-karaoke-toggle"
-                aria-pressed={karaokeOpen}
-                aria-label={bi('切换字幕', 'Toggle inline transcript', lang)}
-                title={bi('字幕', 'Transcript', lang)}
-                onClick={() => {
-                  if (transcript) {
-                    setKaraokeOpen((v) => !v);
-                  } else {
-                    handleWaveformTap?.();
-                  }
-                }}
-                className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition ${
-                  karaokeOpen ? 'bg-[var(--rok-bg-surface-2)]' : 'hover:bg-[var(--rok-bg-surface-2)] opacity-75'
-                }`}
-              >
-                <Captions className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
-
-          {effectivePlaying && (
-            <div className="mt-1 px-1 flex items-center justify-end">
-              <button
-                type="button"
-                data-testid="voice-memo-autoplay-toggle"
-                aria-pressed={autoPlayNext}
-                onClick={() => setAutoPlayNext((v) => !v)}
-                className={`h-5 px-2 rounded-full text-[10.5px] font-medium cursor-pointer transition ${
-                  autoPlayNext
-                    ? 'bg-[var(--rok-blue-accent)]/15 text-[var(--rok-blue-accent)]'
-                    : 'bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)] hover:text-[var(--rok-text-primary)]'
-                }`}
-              >
-                {bi('连续播放下一条', 'Auto-play next', lang)}
-              </button>
-            </div>
-          )}
-
-          {audioError && (
-            <div
-              data-testid="voice-memo-error-row"
-              className="mt-1 flex items-center justify-between gap-2 px-2 py-1 rounded-[10px] bg-[var(--rok-danger)]/15 text-[var(--rok-danger)] text-[11.5px]"
-            >
-              <span>{bi('音频加载失败', 'Audio playback failed', lang)}</span>
-              <button
-                type="button"
-                data-testid="voice-memo-retry-btn"
-                onClick={retryAudioLoad}
-                className="inline-flex items-center gap-1 font-semibold underline cursor-pointer"
-              >
-                <RefreshCw className="w-3 h-3" />
-                <span>{bi('重试', 'Retry', lang)}</span>
-              </button>
-            </div>
-          )}
-
-          {/* Expandable inline transcript well with divider & bottom scroll-fade mask */}
-          {karaokeOpen && karaokeWords.length > 0 && (
-            <div
-              data-testid="voice-memo-karaoke-view"
-              className="mt-1.5 pt-2 px-2 pb-2 border-t border-[var(--rok-border-subtle)] max-h-[140px] overflow-y-auto rok-transcript-well-mask text-[13px] leading-[1.5] select-text"
-            >
-              {karaokeWords.map((seg, idx) => {
-                const tokenIdx = nonSpaceIndices.map[idx]!;
-                if (tokenIdx < 0) return <React.Fragment key={idx}>{seg}</React.Fragment>;
-                const isSpoken = tokenIdx < activeWordCount;
-                const wordRatio =
-                  nonSpaceIndices.total > 0
-                    ? Math.min(1, Math.max(0, (tokenIdx + 0.25) / nonSpaceIndices.total))
-                    : 0;
-                return (
-                  <button
-                    key={idx}
-                    type="button"
-                    data-testid={`karaoke-word-${tokenIdx}`}
-                    onClick={() => {
-                      if (src) seekByRatio(wordRatio);
-                    }}
-                    className={`inline p-0 m-0 border-0 bg-transparent text-left cursor-pointer rounded-[4px] transition ${
-                      isSpoken
-                        ? 'font-semibold text-[var(--rok-text-primary)] bg-[var(--rok-blue-accent)]/12'
-                        : 'text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)]'
-                    }`}
-                  >
-                    {seg}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {!onOpenTranscript && (transcript !== undefined || voiceMemo) && (
-          <VoiceMemoTranscriptModal
-            open={inlineModalOpen}
-            onClose={() => setInlineModalOpen(false)}
-            state={transcript !== undefined ? 'ready' : 'gone'}
-            transcript={transcript}
-            lang={lang}
+              }
+            }}
+            onTimeUpdate={(e) => {
+              if (!isScrubbingRef.current && pendingSeekRatioRef.current === null) {
+                setCurrentTime(e.currentTarget.currentTime);
+              }
+            }}
+            onPlay={() => {
+              setHasInteracted(true);
+              audioPlaybackCoordinator.activate(instanceId);
+              setAudioError(false);
+              setPlaying(true);
+            }}
+            onPause={() => {
+              setPlaying(false);
+              audioPlaybackCoordinator.deactivate(instanceId);
+            }}
+            onError={() => {
+              setPlaying(false);
+              setAudioError(true);
+              pendingSeekRatioRef.current = null;
+              audioPlaybackCoordinator.deactivate(instanceId);
+            }}
+            onEnded={() => {
+              setPlaying(false);
+              setCurrentTime(0);
+              pendingSeekRatioRef.current = null;
+              audioPlaybackCoordinator.onPlaybackEnded(instanceId);
+            }}
           />
         )}
-      </>
+
+        {/* Voice Pellet matching Android */}
+        <div
+          data-testid="voice-memo-pellet"
+          className="flex items-center gap-2 rounded-[26px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[var(--rok-text-primary)] shadow-xs pl-[9px] pr-[13px] py-[9px]"
+        >
+          {/* 38px transparent ghost play button */}
+          <button
+            type="button"
+            data-testid="audio-waveform-play-btn"
+            onClick={togglePlay}
+            disabled={!canPlay}
+            aria-label={effectivePlaying ? 'Pause' : 'Play'}
+            className="w-[38px] h-[38px] rounded-full bg-transparent hover:bg-black/5 dark:hover:bg-white/10 active:opacity-75 flex items-center justify-center shrink-0 cursor-pointer transition disabled:opacity-40 disabled:cursor-default"
+          >
+            {effectivePlaying ? <Pause className="w-[18px] h-[18px]" /> : <Play className="w-[18px] h-[18px] ml-0.5" />}
+          </button>
+
+          <div
+            className={`flex-1 min-w-0 overflow-hidden ${handleWaveformTap ? 'cursor-pointer' : ''}`}
+            title={bi('点击展开/收起语音文字，左右拖动调节进度', 'Click for transcript, drag to scrub', lang)}
+          >
+            <WaveformScrubBars
+              progress={displayProgress}
+              bars={resolvedBars}
+              label={name}
+              playing={effectivePlaying}
+              tone="textPrimary"
+              heightClass="h-9"
+              onSeekRatio={src ? seekByRatio : undefined}
+              onScrubStart={() => {
+                isScrubbingRef.current = true;
+                pendingSeekRatioRef.current = null;
+                setIsScrubbing(true);
+              }}
+              onScrubChange={(ratio) => {
+                setScrubFraction(ratio);
+              }}
+              onScrubEnd={(ratio) => {
+                isScrubbingRef.current = false;
+                setIsScrubbing(false);
+                if (src) seekByRatio(ratio);
+              }}
+              onTap={handleWaveformTap}
+            />
+          </div>
+
+          {/* Vertical speed + countdown stack */}
+          <div className="flex flex-col items-center justify-center gap-[1px] shrink-0">
+            <button
+              type="button"
+              data-testid="audio-waveform-speed-btn"
+              onClick={handleCycleSpeed}
+              className={`min-w-[38px] h-5 px-1.5 rounded-full text-[11px] font-mono tabular-nums font-semibold cursor-pointer transition-colors ${
+                speedHighlighted
+                  ? 'bg-[var(--rok-text-primary)]/14'
+                  : 'bg-[var(--rok-quaternary-fill,var(--rok-bg-surface-2))] hover:opacity-80'
+              }`}
+            >
+              {formatWaveformSpeed(speed)}
+            </button>
+            <span
+              data-testid="audio-waveform-timer"
+              className="text-[11.5px] font-mono tabular-nums text-[var(--rok-text-muted)] leading-tight"
+            >
+              {countdownText}
+            </span>
+          </div>
+        </div>
+
+        {/* Inline expandable transcript card directly below the voice pellet */}
+        {inlineTranscriptOpen && (
+          <div
+            data-testid="voice-memo-karaoke-view"
+            className="rounded-[16px] bg-[var(--rok-bg-surface-2)]/75 text-[var(--rok-text-primary)] rok-transcript-card-reveal"
+          >
+            {inlineTranscriptState === 'loading' && (
+              <div
+                data-testid="voice-memo-inline-loading"
+                className="px-3 py-2.5 flex items-center gap-2 text-[12.5px] text-[var(--rok-text-muted)]"
+              >
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span>{bi('正在转文字…', 'Transcribing…', lang)}</span>
+              </div>
+            )}
+
+            {inlineTranscriptState === 'ready' && (
+              <div
+                data-testid="voice-memo-inline-ready"
+                className="pl-3 pr-1.5 py-2 flex items-start gap-1"
+              >
+                <div
+                  className="flex-1 min-w-0 text-[13.5px] leading-[1.45] select-text break-words"
+                  onPointerDown={() => {
+                    pointerDownSeenRef.current = true;
+                    hadSelectionOnDownRef.current = Boolean(
+                      typeof window !== 'undefined' && window.getSelection()?.toString(),
+                    );
+                  }}
+                  onMouseDown={() => {
+                    if (!pointerDownSeenRef.current) {
+                      hadSelectionOnDownRef.current = Boolean(
+                        typeof window !== 'undefined' && window.getSelection()?.toString(),
+                      );
+                    }
+                  }}
+                  onPointerUp={() => {
+                    pointerDownSeenRef.current = false;
+                  }}
+                  onMouseUp={() => {
+                    pointerDownSeenRef.current = false;
+                  }}
+                >
+                  {seekTokens.map((tok, idx) => {
+                    if (tok.tokenIdx < 0) {
+                      return <React.Fragment key={idx}>{tok.text}</React.Fragment>;
+                    }
+                    const isCurrent = isHighlightActive && tok.tokenIdx === activeTokenIdx;
+                    const isSpoken = isHighlightActive && tok.tokenIdx < activeTokenIdx;
+                    return (
+                      <span
+                        key={idx}
+                        role="button"
+                        tabIndex={0}
+                        data-testid={`karaoke-word-${tok.tokenIdx}`}
+                        onClick={(e) => seekToTokenAndPlay(tok, e.detail)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            seekToTokenAndPlay(tok);
+                          }
+                        }}
+                        className={`cursor-pointer rounded-[4px] transition-colors ${
+                          !isHighlightActive
+                            ? 'text-[var(--rok-text-primary)] hover:bg-[var(--rok-text-primary)]/8'
+                            : isCurrent
+                              ? 'text-[var(--rok-text-primary)] font-semibold bg-[var(--rok-text-primary)]/10'
+                              : isSpoken
+                                ? 'text-[var(--rok-text-primary)] font-medium hover:bg-[var(--rok-text-primary)]/8'
+                                : 'text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] hover:bg-[var(--rok-text-primary)]/8'
+                        }`}
+                      >
+                        {tok.text}
+                      </span>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  data-testid="voice-memo-inline-copy"
+                  onClick={() => void handleCopyInlineTranscript()}
+                  aria-label={bi('复制转写文本', 'Copy transcript', lang)}
+                  title={transcriptCopied ? bi('已复制', 'Copied', lang) : bi('复制', 'Copy', lang)}
+                  className="w-7 h-7 rounded-full flex items-center justify-center shrink-0 cursor-pointer hover:bg-black/5 dark:hover:bg-white/10 transition text-[var(--rok-text-secondary)]"
+                >
+                  {transcriptCopied ? (
+                    <Check className="w-3.5 h-3.5 text-[var(--rok-text-primary)]" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              </div>
+            )}
+
+            {inlineTranscriptState === 'gone' && (
+              <div
+                data-testid="voice-memo-inline-gone"
+                className="px-3 py-[9px] text-[12.5px] text-[var(--rok-text-muted)]"
+              >
+                {bi('语音文件已不可用', 'Audio file unavailable', lang)}
+              </div>
+            )}
+
+            {inlineTranscriptState === 'failed' && (
+              <div
+                data-testid="voice-memo-inline-failed"
+                className="pl-3 pr-1.5 py-[7px] flex items-center gap-1.5"
+              >
+                <span className="flex-1 min-w-0 text-[12.5px] text-[var(--rok-text-muted)] truncate">
+                  {inlineTranscriptError || bi('语音转写失败，请重试', 'Transcription failed, please try again', lang)}
+                </span>
+                <button
+                  type="button"
+                  data-testid="voice-memo-inline-retry"
+                  onClick={() => {
+                    setInlineTranscriptError(undefined);
+                    setInlineTranscriptState('loading');
+                    setTranscriptReloadNonce((n) => n + 1);
+                  }}
+                  aria-label={bi('重试', 'Retry', lang)}
+                  className="w-7 h-7 rounded-full flex items-center justify-center shrink-0 cursor-pointer hover:bg-black/5 dark:hover:bg-white/10 transition text-[var(--rok-text-secondary)]"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Monochrome auto-play chip on active / playing / last-interacted voice memo */}
+        {showAutoAdvanceChip && (
+          <div className="flex items-center justify-end px-1">
+            <button
+              type="button"
+              data-testid="voice-memo-autoplay-toggle"
+              aria-pressed={coordSnap.autoAdvanceEnabled}
+              onClick={() => {
+                const enabledNow = audioPlaybackCoordinator.toggleAutoAdvance();
+                if (enabledNow && !effectivePlaying) {
+                  audioPlaybackCoordinator.activate(instanceId);
+                  startInstance();
+                }
+              }}
+              className={`h-6 px-[9px] rounded-full text-[11px] font-medium inline-flex items-center gap-[3px] cursor-pointer transition ${
+                coordSnap.autoAdvanceEnabled
+                  ? 'bg-[var(--rok-text-primary)] text-[var(--rok-bg-card)]'
+                  : 'bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)]'
+              }`}
+            >
+              <ListVideo className="w-[13px] h-[13px]" />
+              <span>
+                {coordSnap.autoAdvanceEnabled
+                  ? bi('自动连播 · 开', 'Auto-play · On', lang)
+                  : bi('自动连播', 'Auto-play', lang)}
+              </span>
+            </button>
+          </div>
+        )}
+
+        {audioError && (
+          <div
+            data-testid="voice-memo-error-row"
+            onClick={retryAudioLoad}
+            className="flex items-center gap-1.5 px-2.5 text-[11.5px] text-[var(--rok-danger)] cursor-pointer"
+          >
+            <AlertCircle className="w-[13px] h-[13px] shrink-0" />
+            <span className="truncate">{bi('音频加载失败', 'Audio playback failed', lang)}</span>
+            <button
+              type="button"
+              data-testid="voice-memo-retry-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                retryAudioLoad();
+              }}
+              className="inline-flex items-center gap-1 font-semibold cursor-pointer shrink-0"
+            >
+              <RefreshCw className="w-[13px] h-[13px]" />
+              <span>{bi('重试', 'Retry', lang)}</span>
+            </button>
+          </div>
+        )}
+      </div>
     );
   }
 

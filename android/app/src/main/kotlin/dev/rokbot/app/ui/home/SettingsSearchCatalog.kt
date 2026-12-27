@@ -371,6 +371,20 @@ object SettingsSearchCatalog {
             isSection = true
         ),
         SettingsSearchItem(
+            id = "diagnostics",
+            titleZh = "运行诊断",
+            titleEn = "Diagnostics",
+            subtitleZh = "检查连接路由、实时事件流、延迟测速与网络状态",
+            subtitleEn = "Inspect connection route, SSE stream, ping, and network health",
+            sectionZh = SEC_SYS_ZH,
+            sectionEn = SEC_SYS_EN,
+            keywords = listOf("diagnostics", "debug", "ping", "speedtest", "sse", "zhenduan", "zd", "cesu", "wangluo"),
+            iconKey = "diagnostics",
+            target = SettingsSearchTarget.Subpage(SettingsSubpageRoute.DIAGNOSTICS, "diagnostics"),
+            hideForMember = true,
+            isSection = true
+        ),
+        SettingsSearchItem(
             id = "updates",
             titleZh = "软件更新",
             titleEn = "Software Update",

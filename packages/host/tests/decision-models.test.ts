@@ -9,9 +9,14 @@ import { classifyModelModality, countModelsByModality } from '../src/kernel/mode
 import {
   createChatClassifierDecisionProvider,
   createGoogleDecisionProvider,
+  createOpenAiDecisionProvider,
   createOpenAiModerationProvider,
+  createSystemOneDecisionProvider,
+  detectDecisionProviderKind,
   matchDecisionLabel,
   resolveGoogleDecisionUrl,
+  resolveOpenAiDecisionUrl,
+  resolveSystemOneDecisionUrl,
 } from '../src/kernel/providers/decision.js';
 import type { FetchLike, LlmProvider, StreamEvent } from '../src/kernel/providers/types.js';
 import { ModelRouter } from '../src/kernel/router.js';
@@ -58,6 +63,13 @@ describe('Phase 0: decision modality classification and catalog isolation', () =
       }),
     ).toBe('decision');
     expect(classifyModelModality('google/gemini-decision-2')).toBe('decision');
+    expect(classifyModelModality('gpt-6-luna')).toBe('decision');
+    expect(classifyModelModality('openai/gpt-6-luna')).toBe('decision');
+    expect(classifyModelModality('microsoft/microsoft-decision-1')).toBe('decision');
+    expect(classifyModelModality('d1-ultra')).toBe('decision');
+    expect(classifyModelModality('liquid/d1-mini')).toBe('decision');
+    expect(classifyModelModality('perplexity/decider')).toBe('decision');
+    expect(classifyModelModality('cloudflare/clef')).toBe('decision');
     expect(classifyModelModality('omni-moderation-latest')).toBe('decision');
     expect(classifyModelModality('text-moderation-007')).toBe('decision');
     expect(classifyModelModality('jev-latest')).toBe('decision');
@@ -104,8 +116,10 @@ describe('Phase 0: decision modality classification and catalog isolation', () =
       null,
     );
 
-    const mockFetch: FetchLike = async () =>
-      new Response(
+    const syncHeaders: Record<string, string>[] = [];
+    const mockFetch: FetchLike = async (_url, init) => {
+      syncHeaders.push((init.headers ?? {}) as Record<string, string>);
+      return new Response(
         JSON.stringify({
           models: [
             {
@@ -124,10 +138,13 @@ describe('Phase 0: decision modality classification and catalog isolation', () =
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
+    };
 
     const router = new ModelRouter(db, { forceDemo: false, fetchImpl: mockFetch });
     const res = await router.syncCatalog({ providerId: 'prov-google', autoImportChatProfiles: true });
     expect(res.ok).toBe(true);
+    expect(syncHeaders[0]?.['x-goog-api-key']).toBe('gkey-test');
+    expect(syncHeaders[0]?.Authorization).toBeUndefined();
     // Live gemini-decision-1 + built-in gemini-decision-2 from gemini-free provider catalog
     expect(res.counts?.decision).toBe(2);
     expect(res.counts?.chat).toBe(1);
@@ -135,28 +152,85 @@ describe('Phase 0: decision modality classification and catalog isolation', () =
     expect(updatedCfg.profiles.some((p) => p.model === 'gemini-decision-1')).toBe(false);
     expect(updatedCfg.profiles.some((p) => p.model === 'gemini-decision-2')).toBe(false);
     expect(updatedCfg.profiles.some((p) => p.model === 'gemini-2.5-flash')).toBe(true);
+
+    // /v1beta/openai endpoints must retain Authorization: Bearer instead of x-goog-api-key
+    db.saveModelConfig(
+      {
+        version: 1,
+        providers: [
+          {
+            id: 'prov-google-oa',
+            name: 'Google OpenAI Compat',
+            apiFormat: 'openai',
+            baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+            apiKey: 'gkey-oa-test',
+          },
+        ],
+        profiles: [],
+        defaultRoute: null,
+        botRoutes: {},
+        scenarioRoutes: {},
+      },
+      'ok',
+      null,
+    );
+    const oaSyncHeaders: Record<string, string>[] = [];
+    const oaRouter = new ModelRouter(db, {
+      forceDemo: false,
+      fetchImpl: async (_url, init) => {
+        oaSyncHeaders.push((init.headers ?? {}) as Record<string, string>);
+        return new Response(
+          JSON.stringify({ data: [{ id: 'gemini-2.5-flash' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+    const oaRes = await oaRouter.syncCatalog({ providerId: 'prov-google-oa', autoImportChatProfiles: false });
+    expect(oaRes.ok).toBe(true);
+    expect(oaSyncHeaders[0]?.Authorization).toBe('Bearer gkey-oa-test');
+    expect(oaSyncHeaders[0]?.['x-goog-api-key']).toBeUndefined();
   });
 });
 
 describe('Phase 1A: DecisionProvider adapters', () => {
-  it('normalizes Google OpenAI-compat URLs and authenticates via x-goog-api-key or OAuth Bearer', async () => {
+  it('normalizes Google OpenAI-compat URLs to /v1beta/decisions, sends real Decisions payload, and authenticates via x-goog-api-key or OAuth Bearer', async () => {
     expect(
       resolveGoogleDecisionUrl('https://generativelanguage.googleapis.com/v1beta/openai', 'models/gemini-decision-1'),
-    ).toBe('https://generativelanguage.googleapis.com/v1beta/models/gemini-decision-1:createDecision');
+    ).toBe('https://generativelanguage.googleapis.com/v1beta/decisions');
+    expect(
+      resolveGoogleDecisionUrl('http://192.168.1.170:2048/v1', 'gemini-decision-2'),
+    ).toBe('http://192.168.1.170:2048/v1beta/decisions');
 
-    const captured: Array<{ url: string; headers: Record<string, string> }> = [];
+    const captured: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
     const mockFetch: FetchLike = async (url, init) => {
-      captured.push({ url, headers: (init.headers ?? {}) as Record<string, string> });
-      return new Response(JSON.stringify({ decision: 'ALLOW', score: 0.99 }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
+      captured.push({
+        url,
+        headers: (init.headers ?? {}) as Record<string, string>,
+        body: JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>,
       });
+      return new Response(
+        JSON.stringify({
+          answers: {
+            decision: {
+              type: 'choice',
+              choice: 'ALLOW',
+              probabilities: { ALLOW: 0.99, NEED_LLM_REVIEW: 0.008, BLOCK: 0.002 },
+              confidence: 0.99,
+            },
+          },
+          usage: { total_input_tokens: 42, total_output_tokens: 0, total_tokens: 42 },
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      );
     };
 
     const apiKeyProv = createGoogleDecisionProvider(
       {
         id: 'prov-g',
-        model: 'gemini-decision-1',
+        model: 'gemini-decision-2',
         baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
         apiKey: 'g-api-key',
         authMode: 'api-key',
@@ -170,8 +244,23 @@ describe('Phase 1A: DecisionProvider adapters', () => {
     });
     expect(res1.label).toBe('ALLOW');
     expect(res1.score).toBe(0.99);
-    expect(captured[0]!.url).toContain(':createDecision');
+    expect(captured[0]!.url).toBe('https://generativelanguage.googleapis.com/v1beta/decisions');
     expect(captured[0]!.headers['x-goog-api-key']).toBe('g-api-key');
+    expect(captured[0]!.body).toEqual({
+      model: 'gemini-decision-2',
+      input: 'ls',
+      questions: {
+        decision: {
+          type: 'choice',
+          instructions: 'Check safety',
+          criteria: {
+            ALLOW: 'ALLOW',
+            NEED_LLM_REVIEW: 'NEED_LLM_REVIEW',
+            BLOCK: 'BLOCK',
+          },
+        },
+      },
+    });
 
     const oauthProv = createGoogleDecisionProvider(
       {
@@ -186,6 +275,156 @@ describe('Phase 1A: DecisionProvider adapters', () => {
     await oauthProv.decide({ input: 'ls', candidates: ['ALLOW', 'BLOCK'] });
     expect(captured[1]!.headers.Authorization).toBe('Bearer oauth-tok');
     expect(captured[1]!.headers['x-goog-api-key']).toBeUndefined();
+  });
+
+  it('supports OpenAI /v1/decisions (gpt-6-luna) and System-One Decisions (microsoft-decision-1, d1-ultra, jev)', async () => {
+    expect(resolveOpenAiDecisionUrl('https://api.openai.com/v1')).toBe('https://api.openai.com/v1/decisions');
+    expect(resolveOpenAiDecisionUrl('https://api.openai.com')).toBe('https://api.openai.com/v1/decisions');
+    expect(resolveSystemOneDecisionUrl('https://openrouter.ai/api/v1')).toBe('https://openrouter.ai/api/v1/decisions');
+    expect(resolveSystemOneDecisionUrl('https://foundry.example.com/providers/microsoft/v1/systemone')).toBe(
+      'https://foundry.example.com/providers/microsoft/v1/systemone',
+    );
+
+    expect(detectDecisionProviderKind({ baseUrl: 'https://api.openai.com/v1' }, 'gpt-6-luna')).toBe('openai-decision');
+    expect(
+      detectDecisionProviderKind({ baseUrl: 'https://openrouter.ai/api/v1' }, 'microsoft/microsoft-decision-1'),
+    ).toBe('systemone-decision');
+    expect(detectDecisionProviderKind({ baseUrl: 'https://relay.example.com/v1' }, 'd1-ultra')).toBe(
+      'systemone-decision',
+    );
+    expect(detectDecisionProviderKind({ baseUrl: 'https://relay.example.com/v1' }, 'jev-latest')).toBe(
+      'systemone-decision',
+    );
+
+    const oaCaptured: Array<{ url: string; body: Record<string, unknown>; auth?: string }> = [];
+    const oaProv = createOpenAiDecisionProvider(
+      { id: 'prov-oa', model: 'gpt-6-luna', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-oa' },
+      async (url, init) => {
+        const hdrs = (init.headers ?? {}) as Record<string, string>;
+        oaCaptured.push({
+          url,
+          body: JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>,
+          auth: hdrs.Authorization,
+        });
+        return new Response(
+          JSON.stringify({
+            model: 'gpt-6-luna',
+            answers: [{ name: 'decision', type: 'choice', choice: 'complex', confidence: 0.94 }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    );
+    const oaRes = await oaProv.decide({
+      instruction: 'Classify prompt complexity',
+      input: 'Refactor the distributed consensus engine',
+      candidates: ['simple', 'medium', 'complex'],
+    });
+    expect(oaRes.label).toBe('complex');
+    expect(oaRes.score).toBe(0.94);
+    expect(oaRes.providerKind).toBe('openai-decision');
+    expect(oaCaptured[0]!.url).toBe('https://api.openai.com/v1/decisions');
+    expect(oaCaptured[0]!.auth).toBe('Bearer sk-oa');
+    expect(oaCaptured[0]!.body).toEqual({
+      model: 'gpt-6-luna',
+      input: 'Refactor the distributed consensus engine',
+      questions: [
+        {
+          name: 'decision',
+          type: 'choice',
+          instructions: 'Classify prompt complexity',
+          choices: ['simple', 'medium', 'complex'],
+        },
+      ],
+    });
+
+    // Predicate (< 2 candidates) boolean responses (`value` / `answer`) are also parsed cleanly
+    const oaPredTrue = createOpenAiDecisionProvider(
+      { id: 'prov-oa', model: 'gpt-6-luna', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-oa' },
+      async () =>
+        new Response(
+          JSON.stringify({
+            model: 'gpt-6-luna',
+            answers: [{ name: 'decision', type: 'predicate', value: true, confidence: 0.91 }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    );
+    const predTrueRes = await oaPredTrue.decide({
+      instruction: 'Is this safe?',
+      input: 'echo hi',
+      candidates: ['YES'],
+    });
+    expect(predTrueRes.label).toBe('YES');
+    expect(predTrueRes.score).toBe(0.91);
+
+    const oaPredFalse = createOpenAiDecisionProvider(
+      { id: 'prov-oa', model: 'gpt-6-luna', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-oa' },
+      async () =>
+        new Response(
+          JSON.stringify({
+            model: 'gpt-6-luna',
+            answers: [{ name: 'decision', type: 'predicate', answer: false }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    );
+    const predFalseRes = await oaPredFalse.decide({
+      instruction: 'Is this safe?',
+      input: 'rm -rf /',
+      candidates: [],
+    });
+    expect(predFalseRes.label).toBe('NO');
+    expect(predFalseRes.score).toBe(0);
+
+    const sysCaptured: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const sysProv = createSystemOneDecisionProvider(
+      {
+        id: 'prov-or',
+        model: 'microsoft/microsoft-decision-1',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        apiKey: 'sk-or',
+      },
+      async (url, init) => {
+        sysCaptured.push({
+          url,
+          body: JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>,
+        });
+        return new Response(
+          JSON.stringify({
+            answers: {
+              decision: {
+                type: 'choice',
+                choice: 'ALLOW',
+                probabilities: { ALLOW: 0.96, BLOCK: 0.04 },
+                confidence: 0.96,
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    );
+    const sysRes = await sysProv.decide({
+      instruction: 'Evaluate tool safety',
+      input: 'list files in workspace',
+      candidates: ['ALLOW', 'BLOCK'],
+    });
+    expect(sysRes.label).toBe('ALLOW');
+    expect(sysRes.score).toBe(0.96);
+    expect(sysRes.providerKind).toBe('systemone-decision');
+    expect(sysCaptured[0]!.url).toBe('https://openrouter.ai/api/v1/decisions');
+    expect(sysCaptured[0]!.body).toEqual({
+      model: 'microsoft/microsoft-decision-1',
+      state: 'list files in workspace',
+      questions: {
+        decision: {
+          type: 'choice',
+          instructions: 'Evaluate tool safety',
+          criteria: { ALLOW: 'ALLOW', BLOCK: 'BLOCK' },
+        },
+      },
+    });
   });
 
   it('aborts Google decision calls cleanly on timeout', async () => {
@@ -348,12 +587,15 @@ describe('Phase 1C: fail-safe autoReview Fast Gate', () => {
     let llmShouldFail = false;
 
     const mockFetch: FetchLike = async (url) => {
-      if (url.includes(':createDecision')) {
+      if (url.includes('/v1beta/decisions')) {
         if (gateReply === 'error') return new Response('err', { status: 503 });
-        return new Response(JSON.stringify({ decision: gateReply }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        return new Response(
+          JSON.stringify({ answers: { decision: { type: 'choice', choice: gateReply, confidence: 0.98 } } }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        );
       }
       if (url.includes('/moderations')) {
         return new Response(JSON.stringify({ results: [{ flagged: modFlagged }] }), {

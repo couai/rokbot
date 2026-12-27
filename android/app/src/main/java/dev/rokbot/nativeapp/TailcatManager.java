@@ -25,6 +25,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -118,6 +119,9 @@ public final class TailcatManager {
     private volatile boolean monitorRegistered = false;
     private volatile ConnectivityManager connectivityManager;
     private volatile TailcatReconnectStateMachine reconnectEngine;
+    private volatile boolean fallbackActive = false;
+    private volatile long nextRecoveryAttemptMs = 0L;
+    private final AtomicBoolean recoveryInFlight = new AtomicBoolean(false);
     private final ScheduledExecutorService reconnectExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "RokBotTailcatRecover");
         t.setDaemon(true);
@@ -866,8 +870,131 @@ public final class TailcatManager {
         }
     }
 
+    public boolean isFallbackActive() {
+        return fallbackActive;
+    }
+
+    public void markFallbackActive(long cooldownMs) {
+        fallbackActive = true;
+        nextRecoveryAttemptMs = System.currentTimeMillis() + Math.max(2_000L, cooldownMs);
+    }
+
+    public void clearFallback() {
+        fallbackActive = false;
+        nextRecoveryAttemptMs = 0L;
+    }
+
+    public void resetRecoveryBackoff() {
+        nextRecoveryAttemptMs = 0L;
+        resetResolverBackoff();
+    }
+
+    public boolean shouldAttemptBackgroundRecovery(Context context) {
+        if (context == null) return false;
+        if (!Storage.isTailcatEnabled(context) || !Storage.isPreferTailcat(context)) return false;
+        if (!TailcatBridge.isAvailable()) return false;
+        String link = Storage.getTailcatLink(context);
+        if (link == null || link.trim().isEmpty()) return false;
+        if (recoveryInFlight.get()) return false;
+        if (!fallbackActive && active != null) return false;
+        return System.currentTimeMillis() >= nextRecoveryAttemptMs;
+    }
+
+    public String getRouteDescriptor(Context context) {
+        if (context == null || !Storage.isTailcatEnabled(context) || !Storage.isPreferTailcat(context)) {
+            return "direct";
+        }
+        String link = Storage.getTailcatLink(context);
+        if (link == null || link.trim().isEmpty()) {
+            return "direct";
+        }
+        if (fallbackActive) {
+            return "fallback";
+        }
+        TunnelSession current;
+        synchronized (lock) {
+            current = active;
+        }
+        if (current == null) {
+            return "tailcat-connecting";
+        }
+        String path = getTransportPath(context);
+        if ("direct".equalsIgnoreCase(path)) {
+            return "tailcat-direct";
+        }
+        if ("relay".equalsIgnoreCase(path)) {
+            return "tailcat-relay";
+        }
+        return "tailcat-connecting";
+    }
+
+    public void warmUpAndVerify(Context context, String rawLink, String token, Runnable onReady) {
+        if (context == null || rawLink == null || rawLink.trim().isEmpty() || !TailcatBridge.isAvailable()) {
+            return;
+        }
+        if (!recoveryInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        reconnectExecutor.execute(() -> {
+            TunnelSession pending = null;
+            boolean committed = false;
+            try {
+                String normalized = normalizeLink(app, rawLink);
+                TunnelSession existing;
+                synchronized (lock) {
+                    existing = active;
+                }
+                if (existing != null && normalized.equals(existing.link)) {
+                    boolean healthy = probeHealth(existing.localUrl, 2_500);
+                    if (healthy) {
+                        clearFallback();
+                        if (onReady != null) onReady.run();
+                        return;
+                    }
+                }
+                String storedIdentity = Storage.getTailcatIdentity(app);
+                pending = startPending(app, normalized, storedIdentity);
+                boolean ready = false;
+                if (token != null && !token.isEmpty()) {
+                    try {
+                        HostApiClient.checkStatus(pending.localUrl, token, 4_000, 6_000);
+                        ready = true;
+                    } catch (Throwable ignored) {
+                        ready = waitForHealthReady(pending.localUrl, 3_500, 1_000);
+                    }
+                } else {
+                    ready = waitForHealthReady(pending.localUrl, 5_000, 1_000);
+                }
+                if (ready) {
+                    if (storedIdentity.isEmpty() && !pending.identityJson.isEmpty()) {
+                        Storage.saveTailcatIdentity(app, pending.identityJson);
+                    }
+                    commitPending(pending);
+                    committed = true;
+                    clearFallback();
+                    if (onReady != null) onReady.run();
+                } else {
+                    markFallbackActive(20_000L);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "Tailcat warmUpAndVerify failed: " + t.getMessage());
+                markFallbackActive(20_000L);
+            } finally {
+                if (pending != null && !committed) {
+                    dropPending(pending);
+                }
+                recoveryInFlight.set(false);
+            }
+        });
+    }
+
     public void onRequestFailure(Context context) {
         if (context == null || !Storage.isPaired(context) || !Storage.isTailcatEnabled(context)) return;
+        String directFallback = Storage.getDirectFallbackUrl(context);
+        if (directFallback != null && !directFallback.isEmpty()) {
+            markFallbackActive(20_000L);
+        }
         ensureReconnectEngine(context).onRequestFailure();
     }
 
@@ -973,6 +1100,16 @@ public final class TailcatManager {
         return current.path;
     }
 
+    public JSONObject getLiveStatusJson(Context context) {
+        if (context == null || !Storage.isTailcatEnabled(context)) return null;
+        TunnelSession current;
+        synchronized (lock) {
+            current = active;
+        }
+        if (current == null) return null;
+        return parseJson(TailcatBridge.safeStatus(current.handle));
+    }
+
     public void clear() {
         TunnelSession old;
         synchronized (lock) {
@@ -985,6 +1122,8 @@ public final class TailcatManager {
             wasReady = false;
             lastAttemptMs = 0L;
             failures = 0;
+            fallbackActive = false;
+            nextRecoveryAttemptMs = 0L;
         }
         TailcatReconnectStateMachine engine = reconnectEngine;
         if (engine != null) {

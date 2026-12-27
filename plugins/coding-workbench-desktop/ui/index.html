@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>编码工作台控制台</title>
+  <link rel="stylesheet" href="./app.css">
+</head>
+<body>
+  <main class="wb-shell">
+    <header class="wb-header">
+      <div class="wb-title-group">
+        <div class="wb-badge" id="status-dot"></div>
+        <div>
+          <h1>编码工作台</h1>
+          <p class="wb-sub" id="subtitle">检测本机 Codex / Claude Code 服务状态中…</p>
+        </div>
+      </div>
+      <div class="wb-header-actions">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh">刷新</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-open-console">打开工作台</button>
+      </div>
+    </header>
+
+    <div class="wb-banner" id="error-banner" hidden></div>
+
+    <section class="wb-grid">
+      <article class="card">
+        <div class="card-label">服务与通道状态</div>
+        <div class="card-value" id="val-status">检测中…</div>
+        <div class="card-meta" id="meta-status">—</div>
+      </article>
+      <article class="card">
+        <div class="card-label">Codex / Claude CLI</div>
+        <div class="card-value" id="val-engines">—</div>
+        <div class="card-meta" id="meta-engines">—</div>
+      </article>
+      <article class="card">
+        <div class="card-label">活动会话</div>
+        <div class="card-value" id="val-threads">—</div>
+        <div class="card-meta" id="meta-threads">—</div>
+      </article>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2>连接与操作</h2>
+        <span class="hint">桌面端启动后自动通过安全隧道注册到 RokBot 工作台</span>
+      </div>
+      <div class="actions-row">
+        <button type="button" class="btn btn-primary" id="btn-open-tunnel">经由 RokBot 通道打开</button>
+        <button type="button" class="btn btn-secondary" id="btn-open-lan" disabled>局域网 / 本机打开</button>
+        <button type="button" class="btn btn-secondary" id="btn-redetect">重新检测 CLI</button>
+        <button type="button" class="btn btn-secondary" id="btn-test-push">发送测试通知</button>
+      </div>
+      <div class="toast" id="action-toast" hidden></div>
+    </section>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

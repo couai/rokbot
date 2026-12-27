@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Changelog · RokBot</title>
-  <meta name="description" content="Release history for native RokBot covering the Dec 27 desktop UX alignment, Desktop/Web v0.1.31, Host v0.1.24, Android v0.1.67, iOS v0.1.54, and earlier releases." />
+  <meta name="description" content="Release history for native RokBot covering Desktop/Web/Host/Android v0.2.1, iOS v0.2.0 (Build 57), v0.2.0, v0.1.31, and earlier releases." />
   <link rel="canonical" href="https://rokbot.cosfoc.com/en/changelog/" />
   <link rel="alternate" hreflang="zh-CN" href="https://rokbot.cosfoc.com/changelog/" />
   <link rel="alternate" hreflang="en" href="https://rokbot.cosfoc.com/en/changelog/" />
@@ -21,6 +21,7 @@
         <a href="/en/">Home</a>
         <a href="/en/#downloads">Downloads</a>
         <a href="/en/#quickstart">Quick Start</a>
+        <a href="/en/blog/">Blog</a>
       </nav>
       <div class="nav-actions">
         <a class="icon-btn" href="/changelog/" data-lang-switch="zh">中文</a>
@@ -40,7 +41,19 @@
       <div class="cl-list">
         <article class="cl-card">
           <div class="cl-head">
-            <span class="cl-ver">Desktop UX Alignment, Live Screen-Vision Voice &amp; Productivity Overhaul (<code>main</code>)</span>
+            <span class="cl-ver">Desktop / Web / Host / Android v0.2.1 · iOS v0.2.0 (Build 57)</span>
+            <span class="cl-date">2026-12-27</span>
+          </div>
+          <ul>
+            <li><strong>Smart Home-Screen Widgets &amp; Live Activities</strong>: Added minimalist smart rotating home-screen widgets (#401), iOS Dynamic Island and Android Live Updates capsules, plus iOS chat scrolling, animation, and media streaming cache optimizations.</li>
+            <li><strong>4-Category Mobile Network Diagnostics &amp; Reconnect Feedback</strong>: Added API / SSE / Voice / Speedtest diagnostics with one-tap redacted report copy and humanized manual reconnect error feedback.</li>
+            <li><strong>Desktop CUA &amp; Cross-Mode Fixes</strong>: Gated CUA indicators to long-running Bot-scoped tasks with a standalone Native Computer Control settings panel; fixed VNC parent-origin bridge overlays and cross-mode shared browser sync (#400), Windows floating button taskbar windowing, and manual upgrade prompts for pre-v0.2.0 Linux desktop clients (#396).</li>
+            <li><strong>Host &amp; Mobile Reliability</strong>: Added Google / OpenAI / System-One Decisions model adapters (#393); fixed seamless Host restart deadlocks on open HTTP sockets (#395), Box manifest update loops when digests match (#397), and Android Markdown table alignment (#398).</li>
+          </ul>
+        </article>
+        <article class="cl-card">
+          <div class="cl-head">
+            <span class="cl-ver">Desktop / Web / Host / Android / iOS v0.2.0</span>
             <span class="cl-date">2026-12-27</span>
           </div>
           <ul>

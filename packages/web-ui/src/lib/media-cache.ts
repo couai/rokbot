@@ -7,11 +7,13 @@
 
 const MEDIA_CACHE_NAME = 'rokbot-media-v1';
 const DIMS_STORAGE_KEY_PREFIX = 'rokbot.media.dims.v2:';
-const MAX_MEMORY_ENTRIES = 160;
-const MAX_DIMS_ENTRIES = 400;
+const MAX_MEMORY_ENTRIES = 320;
+const MAX_DIMS_ENTRIES = 1500;
+const MAX_LOADED_SRC_ENTRIES = 500;
 
 let activeMediaScope = 'default';
 const memUrlCache = new Map<string, string>();
+const loadedSrcCache = new Set<string>();
 let dimsCacheLoaded = false;
 const dimsCache = new Map<string, { w: number; h: number }>();
 
@@ -32,6 +34,7 @@ export function setActiveMediaCacheScope(scope: string | null | undefined): void
   if (next === activeMediaScope) return;
   activeMediaScope = next;
   memUrlCache.clear();
+  loadedSrcCache.clear();
   dimsCache.clear();
   dimsCacheLoaded = false;
   if (persistDimsTimer !== null) {
@@ -92,7 +95,11 @@ export function getCachedMediaDims(key: string): { w: number; h: number } | null
 export function setCachedMediaDims(key: string, w: number, h: number): void {
   if (!key || !(w > 0) || !(h > 0)) return;
   loadDimsIfNeeded();
-  if (dimsCache.has(key)) dimsCache.delete(key);
+  const existing = dimsCache.get(key);
+  if (existing && existing.w === w && existing.h === h) {
+    return;
+  }
+  if (existing) dimsCache.delete(key);
   while (dimsCache.size >= MAX_DIMS_ENTRIES) {
     const oldest = dimsCache.keys().next().value;
     if (oldest === undefined) break;
@@ -100,6 +107,45 @@ export function setCachedMediaDims(key: string, w: number, h: number): void {
   }
   dimsCache.set(key, { w, h });
   schedulePersistDims();
+}
+
+export function markImageSrcLoaded(src: string): void {
+  if (!src) return;
+  if (loadedSrcCache.has(src)) {
+    loadedSrcCache.delete(src);
+  } else {
+    while (loadedSrcCache.size >= MAX_LOADED_SRC_ENTRIES) {
+      const oldest = loadedSrcCache.values().next().value;
+      if (oldest === undefined) break;
+      loadedSrcCache.delete(oldest);
+    }
+  }
+  loadedSrcCache.add(src);
+}
+
+export function isImageSrcLoaded(src: string): boolean {
+  if (!src) return false;
+  return loadedSrcCache.has(src);
+}
+
+export function computeConstrainedImageBox(
+  w?: number,
+  h?: number,
+  maxW = 360,
+  maxH = 380,
+): { width: number; height: number } | null {
+  if (!w || !h || w <= 0 || h <= 0) return null;
+  const scale = Math.min(1, maxW / w, maxH / h);
+  return {
+    width: Math.max(1, Math.floor(w * scale)),
+    height: Math.max(1, Math.floor(h * scale)),
+  };
+}
+
+export function appendThumbnailWidthParam(url: string, maxWidth = 720): string {
+  if (!url || !url.includes('/local/attachments/stream')) return url;
+  if (/[?&]w=/.test(url)) return url;
+  return `${url}${url.includes('?') ? '&' : '?'}w=${maxWidth}`;
 }
 
 export function getMemoryMediaUrl(key: string): string | null {
@@ -172,6 +218,7 @@ export async function clearMediaCacheForScope(scope = activeMediaScope): Promise
   const target = scope && scope.trim() ? scope.trim() : 'default';
   if (target === activeMediaScope) {
     memUrlCache.clear();
+    loadedSrcCache.clear();
     dimsCache.clear();
     dimsCacheLoaded = false;
   }
@@ -197,6 +244,7 @@ export async function clearMediaCacheForScope(scope = activeMediaScope): Promise
 
 export function clearMemoryMediaCacheForTest(): void {
   memUrlCache.clear();
+  loadedSrcCache.clear();
   dimsCache.clear();
   dimsCacheLoaded = false;
   activeMediaScope = 'default';

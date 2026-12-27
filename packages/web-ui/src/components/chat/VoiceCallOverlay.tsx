@@ -33,9 +33,13 @@ import {
 } from '@/lib/voice-diagnostics';
 import {
   ClientSilenceVad,
+  DEFAULT_VAD_SILENCE_MS,
   VOICE_PCM_SAMPLE_RATE,
+  VOICE_VAD_PACING_OPTIONS,
   VOICE_WORKLET_PROCESSOR_SOURCE,
   computePcmRms,
+  resolveVoiceVadPacing,
+  type VoiceVadPacing,
   float32ToPcm16Base64,
   isMicPermissionDeniedError,
   pcm16Base64ToFloat32,
@@ -139,6 +143,19 @@ interface StoredVoicePref {
   voiceId: string;
   speed: number;
   language?: string;
+  vadPacing?: VoiceVadPacing;
+}
+
+function turnDetectionForPacing(pacing: VoiceVadPacing): Record<string, unknown> | null {
+  const opt = VOICE_VAD_PACING_OPTIONS.find((o) => o.id === pacing) ?? VOICE_VAD_PACING_OPTIONS[1]!;
+  return opt.silenceMs === null
+    ? null
+    : { type: 'server_vad', silence_duration_ms: opt.silenceMs };
+}
+
+function silenceMsForPacing(pacing: VoiceVadPacing): number {
+  const opt = VOICE_VAD_PACING_OPTIONS.find((o) => o.id === pacing) ?? VOICE_VAD_PACING_OPTIONS[1]!;
+  return opt.silenceMs ?? DEFAULT_VAD_SILENCE_MS;
 }
 
 function clampVoiceSpeed(raw: unknown): number {
@@ -160,6 +177,7 @@ function readStoredVoicePref(hostId: string | null, agentId: string): StoredVoic
       voiceId: typeof parsed.voiceId === 'string' ? parsed.voiceId : '',
       speed: clampVoiceSpeed(parsed.speed ?? 1.0),
       language: typeof parsed.language === 'string' ? parsed.language : 'auto',
+      vadPacing: resolveVoiceVadPacing(parsed.vadPacing),
     };
   } catch {
     return null;
@@ -172,6 +190,16 @@ function writeStoredVoicePref(hostId: string | null, agentId: string, pref: Stor
   } catch {
     // ignore storage errors
   }
+}
+
+function base64ToArrayBuffer(b64: string): ArrayBuffer {
+  const clean = b64.replace(/^data:[^;]+;base64,/i, '');
+  const binary = atob(clean);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
 }
 
 function base64ToAudioUrl(b64: string, mimeType: string): { url: string; revoke: boolean } {
@@ -414,6 +442,8 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
   const pushToast = useUiStore((s) => s.pushToast);
   const lang = useSessionStore((s) => s.lang);
   const hostId = useSessionStore((s) => s.hostId);
+  const modelSummary = useSessionStore((s) => s.modelSummary);
+  const switchBotVoiceModelRoute = useSessionStore((s) => s.switchBotVoiceModelRoute);
   const agents = useRosterStore((s) => s.agents);
   const selectedAgentId = useRosterStore((s) => s.selectedAgentId);
   const upsertAgent = useRosterStore((s) => s.upsertAgent);
@@ -447,6 +477,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
   const [selectedVoice, setSelectedVoice] = useState('');
   const [selectedLanguage, setSelectedLanguage] = useState('auto');
   const [speed, setSpeed] = useState(1.0);
+  const [vadPacing, setVadPacing] = useState<VoiceVadPacing>('normal');
   const [prefFeedback, setPrefFeedback] = useState<'none' | 'applied' | 'saved'>('none');
   const [gearOpen, setGearOpen] = useState(false);
   const [captionsOpen, setCaptionsOpen] = useState(false);
@@ -486,6 +517,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
   const micScriptProcRef = useRef<ScriptProcessorNode | null>(null);
   const micSilentGainRef = useRef<GainNode | null>(null);
   const vadRef = useRef<ClientSilenceVad | null>(null);
+  const vadPacingRef = useRef<VoiceVadPacing>('normal');
   const rafRef = useRef<number | null>(null);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   const activeAudioUrlRef = useRef<string | null>(null);
@@ -495,6 +527,12 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
   const activeOutputItemIdRef = useRef<string | null>(null);
   const activeOutputStartMsRef = useRef<number>(0);
   const receivedMp3RespRef = useRef<string | null>(null);
+  const receivedAudioRespRef = useRef<string | null>(null);
+  const responseDoneForRespIdRef = useRef<string | null>(null);
+  const playbackDoneSentForRespRef = useRef<string | null>(null);
+  const playbackGenRef = useRef(0);
+  const mp3DecodeChainRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingMp3DecodesRef = useRef(0);
   const currentRespTextRef = useRef<string>('');
   const activeRespIdRef = useRef<string | null>(null);
   const lastCommittedRespRef = useRef<{ id: string; text: string } | null>(null);
@@ -526,6 +564,9 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
   }, [activity]);
 
   const stopActiveAudio = useCallback(() => {
+    playbackGenRef.current += 1;
+    pendingMp3DecodesRef.current = 0;
+    mp3DecodeChainRef.current = Promise.resolve();
     mp3QueueRef.current = [];
     if (activeAudioRef.current) {
       try {
@@ -643,6 +684,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
     const hasPlayingOutput =
       Boolean(activeAudioRef.current) ||
       activePcmSourcesRef.current.size > 0 ||
+      pendingMp3DecodesRef.current > 0 ||
       Boolean(activeOutputItemIdRef.current) ||
       activityRef.current === 'agent-speaking';
 
@@ -719,7 +761,68 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
     [],
   );
 
-  const playAudioPayload = useCallback(
+  const sendPlaybackDoneIfIdle = useCallback(() => {
+    if (
+      activePcmSourcesRef.current.size > 0 ||
+      activeAudioRef.current ||
+      pendingMp3DecodesRef.current > 0
+    ) {
+      return;
+    }
+    const doneRespId = responseDoneForRespIdRef.current;
+    if (
+      doneRespId &&
+      playbackDoneSentForRespRef.current !== doneRespId &&
+      (activeOutputItemIdRef.current || receivedAudioRespRef.current || receivedMp3RespRef.current)
+    ) {
+      playbackDoneSentForRespRef.current = doneRespId;
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: 'response.playback.done',
+              ...(activeOutputItemIdRef.current ? { item_id: activeOutputItemIdRef.current } : {}),
+            }),
+          );
+        } catch {
+          // ignore send errors
+        }
+      }
+    }
+    activeOutputItemIdRef.current = null;
+    activeOutputStartMsRef.current = 0;
+    setActivity((prev) => (prev === 'agent-speaking' ? 'quiet' : prev));
+  }, []);
+
+  const scheduleDecodedAudioBuffer = useCallback(
+    (ctx: AudioContext, buffer: AudioBuffer, itemId?: string) => {
+      if (itemId && !activeOutputItemIdRef.current) {
+        activeOutputItemIdRef.current = itemId;
+      }
+      if (activeOutputStartMsRef.current === 0) {
+        activeOutputStartMsRef.current = Date.now();
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      const analyser = ensureSpeakerAnalyser(ctx);
+      src.connect(analyser ?? ctx.destination);
+      const now = ctx.currentTime || 0;
+      const startAt =
+        nextPcmPlayTimeRef.current > now ? nextPcmPlayTimeRef.current : now + 0.03;
+      nextPcmPlayTimeRef.current = startAt + buffer.duration;
+      activePcmSourcesRef.current.add(src);
+      setActivity('agent-speaking');
+      src.onended = () => {
+        activePcmSourcesRef.current.delete(src);
+        sendPlaybackDoneIfIdle();
+      };
+      src.start(startAt);
+    },
+    [ensureSpeakerAnalyser, sendPlaybackDoneIfIdle],
+  );
+
+  const playAudioViaHtmlElement = useCallback(
     async (b64: string, mimeType: string, itemId?: string) => {
       if (!b64 || speakerMutedRef.current || userEndedRef.current) return;
       if (activeAudioRef.current) {
@@ -768,9 +871,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
           if (next && !speakerMutedRef.current && !userEndedRef.current) {
             void startNext(next);
           } else {
-            activeOutputItemIdRef.current = null;
-            activeOutputStartMsRef.current = 0;
-            setActivity((prev) => (prev === 'agent-speaking' ? 'quiet' : prev));
+            sendPlaybackDoneIfIdle();
           }
         };
 
@@ -786,7 +887,52 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
 
       await startNext({ b64, mimeType, itemId });
     },
-    [ensureAudioContext, ensureSpeakerAnalyser],
+    [ensureAudioContext, ensureSpeakerAnalyser, sendPlaybackDoneIfIdle],
+  );
+
+  const playAudioPayload = useCallback(
+    async (b64: string, mimeType: string, itemId?: string) => {
+      if (!b64 || speakerMutedRef.current || userEndedRef.current) return;
+      const ctx = ensureAudioContext();
+      const canDecodeToWebAudio = Boolean(
+        ctx &&
+          typeof ctx.decodeAudioData === 'function' &&
+          typeof ctx.createBufferSource === 'function',
+      );
+      if (canDecodeToWebAudio && ctx && !activeAudioRef.current) {
+        const gen = playbackGenRef.current;
+        pendingMp3DecodesRef.current += 1;
+        setActivity('agent-speaking');
+        const nextTask = mp3DecodeChainRef.current.then(async () => {
+          try {
+            if (playbackGenRef.current !== gen || speakerMutedRef.current || userEndedRef.current) {
+              return;
+            }
+            const ab = base64ToArrayBuffer(b64);
+            const audioBuf = await ctx.decodeAudioData(ab.slice(0));
+            if (playbackGenRef.current !== gen || speakerMutedRef.current || userEndedRef.current) {
+              return;
+            }
+            scheduleDecodedAudioBuffer(ctx, audioBuf, itemId);
+          } catch {
+            if (playbackGenRef.current === gen && !speakerMutedRef.current && !userEndedRef.current) {
+              await playAudioViaHtmlElement(b64, mimeType, itemId);
+            }
+          } finally {
+            if (playbackGenRef.current === gen) {
+              pendingMp3DecodesRef.current = Math.max(0, pendingMp3DecodesRef.current - 1);
+              sendPlaybackDoneIfIdle();
+            }
+          }
+        });
+        mp3DecodeChainRef.current = nextTask;
+        await nextTask;
+        return;
+      }
+
+      await playAudioViaHtmlElement(b64, mimeType, itemId);
+    },
+    [ensureAudioContext, playAudioViaHtmlElement, scheduleDecodedAudioBuffer, sendPlaybackDoneIfIdle],
   );
 
   const playPcm16DeltaChunk = useCallback(
@@ -799,37 +945,14 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
       try {
         const samples = pcm16Base64ToFloat32(b64Delta);
         if (samples.length === 0) return;
-        if (itemId && !activeOutputItemIdRef.current) {
-          activeOutputItemIdRef.current = itemId;
-        }
-        if (activeOutputStartMsRef.current === 0) {
-          activeOutputStartMsRef.current = Date.now();
-        }
         const buffer = ctx.createBuffer(1, samples.length, VOICE_PCM_SAMPLE_RATE);
         buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
-        const src = ctx.createBufferSource();
-        src.buffer = buffer;
-        const analyser = ensureSpeakerAnalyser(ctx);
-        src.connect(analyser ?? ctx.destination);
-        const now = ctx.currentTime || 0;
-        const startAt = Math.max(now, nextPcmPlayTimeRef.current);
-        nextPcmPlayTimeRef.current = startAt + buffer.duration;
-        activePcmSourcesRef.current.add(src);
-        setActivity('agent-speaking');
-        src.onended = () => {
-          activePcmSourcesRef.current.delete(src);
-          if (activePcmSourcesRef.current.size === 0 && !activeAudioRef.current) {
-            activeOutputItemIdRef.current = null;
-            activeOutputStartMsRef.current = 0;
-            setActivity((prev) => (prev === 'agent-speaking' ? 'quiet' : prev));
-          }
-        };
-        src.start(startAt);
+        scheduleDecodedAudioBuffer(ctx, buffer, itemId);
       } catch {
         // ignore malformed PCM delta
       }
     },
-    [ensureAudioContext, ensureSpeakerAnalyser],
+    [ensureAudioContext, scheduleDecodedAudioBuffer],
   );
 
   const agent = agents.find((a) => a.id === agentId);
@@ -885,7 +1008,18 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
   }, [agentId, phase, muted, activity]);
 
   useEffect(() => {
-    if (!agentId) return;
+    if (!agentId) {
+      setPhase('connecting');
+      setActivity('quiet');
+      setElapsedSec(0);
+      setTranscriptLines([]);
+      setStreamingBotLine('');
+      setLiveInput('');
+      setGearOpen(false);
+      setCaptionsOpen(false);
+      setTransferOpen(false);
+      return;
+    }
     let cancelled = false;
     userEndedRef.current = false;
     setPhase(reconnectAttempt > 0 ? 'reconnecting' : 'connecting');
@@ -897,6 +1031,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
       setLiveInput('');
       setGearOpen(false);
       setCaptionsOpen(false);
+      setTransferOpen(false);
       setMicStatus('idle');
       setPrefFeedback('none');
       setVoiceError(null);
@@ -913,9 +1048,12 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
     const initialVoice = agentVoice?.voiceId ?? agentVoice?.id ?? stored?.voiceId ?? '';
     const initialSpeed = clampVoiceSpeed(agentVoice?.speed ?? stored?.speed ?? 1.0);
     const initialLang = agentVoice?.language ?? stored?.language ?? 'auto';
+    const initialPacing = resolveVoiceVadPacing(stored?.vadPacing);
     setSelectedVoice(initialVoice);
     setSpeed(initialSpeed);
     setSelectedLanguage(initialLang);
+    setVadPacing(initialPacing);
+    vadPacingRef.current = initialPacing;
 
     void api
       .getVoiceOptions()
@@ -1024,7 +1162,10 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
         source.connect(micAnalyser);
         micAnalyserRef.current = micAnalyser;
 
+        const activePacing = vadPacingRef.current;
         const vad = new ClientSilenceVad({
+          enabled: activePacing !== 'manual',
+          silenceMs: silenceMsForPacing(activePacing),
           onSpeechStart: () => {
             triggerBargeIn();
             setActivity('caller-speaking');
@@ -1235,6 +1376,16 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
               callStartedAtMsRef.current = Date.now();
               playVoiceChime('connect');
             }
+            try {
+              ws.send(
+                JSON.stringify({
+                  type: 'session.update',
+                  session: { turn_detection: turnDetectionForPacing(vadPacingRef.current) },
+                }),
+              );
+            } catch {
+              // ignore
+            }
             startMeteringLoop();
             await setupMicCapture();
           };
@@ -1274,6 +1425,8 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
               } else if (msg.type === 'response.created') {
                 commitPendingBotLine();
                 receivedMp3RespRef.current = null;
+                receivedAudioRespRef.current = null;
+                responseDoneForRespIdRef.current = null;
                 activeRespIdRef.current = msg.response?.id ?? msg.response_id ?? `bot-${Date.now()}`;
                 activeOutputItemIdRef.current = null;
                 setActivity('agent-thinking');
@@ -1293,11 +1446,17 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
                 );
               } else if (msg.type === 'response.cancelled') {
                 commitPendingBotLine(msg.response?.id ?? msg.response_id);
-                if (!activeAudioRef.current && activePcmSourcesRef.current.size === 0) {
+                if (
+                  !activeAudioRef.current &&
+                  activePcmSourcesRef.current.size === 0 &&
+                  pendingMp3DecodesRef.current === 0
+                ) {
                   setActivity('quiet');
                 }
               } else if (msg.type === 'response.audio.mp3' && msg.audio) {
-                receivedMp3RespRef.current = msg.response_id ?? 'mp3';
+                const effRespId = msg.response_id ?? activeRespIdRef.current ?? 'mp3';
+                receivedMp3RespRef.current = effRespId;
+                receivedAudioRespRef.current = effRespId;
                 if (msg.item_id) activeOutputItemIdRef.current = msg.item_id;
                 void playAudioPayload(msg.audio, msg.mimeType || 'audio/mpeg', msg.item_id);
               } else if (msg.type === 'response.audio.delta' && msg.delta) {
@@ -1306,6 +1465,11 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
                 }
                 // Host emits a silent 480-byte delta alongside response.audio.mp3; skip if MP3 already active
                 if (receivedMp3RespRef.current !== msg.response_id && !activeAudioRef.current) {
+                  const effRespId = msg.response_id ?? activeRespIdRef.current ?? 'pcm';
+                  const samples = pcm16Base64ToFloat32(msg.delta);
+                  if (samples.some((s) => s !== 0)) {
+                    receivedAudioRespRef.current = effRespId;
+                  }
                   playPcm16DeltaChunk(msg.delta, msg.item_id);
                 }
               } else if (
@@ -1325,6 +1489,22 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
                   );
                 }
                 setActivity('agent-thinking');
+              } else if (msg.type === 'voice.main_thread_update') {
+                const upd = msg as { kind?: string; summary?: string };
+                const cleanSum = (upd.summary ?? '').trim();
+                const noticeText =
+                  upd.kind === 'approval-needed'
+                    ? bi(
+                        `后台任务需要审批：${cleanSum || '请查看聊天窗口'}`,
+                        `Background task needs approval: ${cleanSum || 'check chat'}`,
+                        lang,
+                      )
+                    : bi(
+                        `后台任务已完成${cleanSum ? `：${cleanSum}` : ''}`,
+                        `Background task completed${cleanSum ? `: ${cleanSum}` : ''}`,
+                        lang,
+                      );
+                pushToast(noticeText, upd.kind === 'approval-needed' ? 'warning' : 'success');
               } else if (msg.type === 'error') {
                 const errPayload = msg as {
                   error?: { code?: string; message?: string };
@@ -1346,40 +1526,59 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
                           'Text-to-speech (TTS) is unavailable or unconfigured. Check Admin voice settings.',
                           lang,
                         )
-                      : rawErrMsg || bi('语音服务异常，请重试', 'Voice service error, please retry', lang);
+                      : errCode === 'voice_llm_failed'
+                        ? bi(
+                            `语音模型调用失败：${rawErrMsg || '请检查模型配置'}`,
+                            `Voice model failed: ${rawErrMsg || 'check model configuration'}`,
+                            lang,
+                          )
+                        : errCode === 'voice_empty_reply'
+                          ? bi(
+                              `语音模型返回空内容：${rawErrMsg || '可尝试降低推理强度或切换更快的通话模型'}`,
+                              `Voice model returned an empty reply: ${rawErrMsg || 'try lowering effort or choosing a faster voice model'}`,
+                              lang,
+                            )
+                          : rawErrMsg || bi('语音服务异常，请重试', 'Voice service error, please retry', lang);
                 setActivity('quiet');
                 setVoiceError(friendlyMsg);
                 pushToast(friendlyMsg, 'danger');
               } else if (msg.type === 'response.done') {
-                const respId = msg.response?.id ?? msg.response_id;
+                const respId = msg.response?.id ?? msg.response_id ?? activeRespIdRef.current ?? 'done';
+                responseDoneForRespIdRef.current = respId;
                 const committed = commitPendingBotLine(respId);
                 const finalText =
                   committed ||
                   (respId && lastCommittedRespRef.current?.id === respId
                     ? lastCommittedRespRef.current.text
                     : '');
+                const alreadyPlayedOrPending =
+                  receivedAudioRespRef.current === respId ||
+                  receivedMp3RespRef.current === respId ||
+                  pendingMp3DecodesRef.current > 0 ||
+                  Boolean(activeAudioRef.current) ||
+                  activePcmSourcesRef.current.size > 0;
                 if (finalText) {
-                  if (
-                    receivedMp3RespRef.current !== respId &&
-                    !activeAudioRef.current &&
-                    activePcmSourcesRef.current.size === 0 &&
-                    !speakerMutedRef.current
-                  ) {
+                  if (!alreadyPlayedOrPending && !speakerMutedRef.current) {
                     void api
                       .synthesizeSpeech(finalText, agentId, selectedVoiceRef.current || undefined)
                       .then((res) => {
                         if (!cancelled && !userEndedRef.current && res?.audio) {
-                          void playAudioPayload(res.audio, res.mimeType || 'audio/mpeg', activeOutputItemIdRef.current ?? undefined);
+                          receivedAudioRespRef.current = respId;
+                          void playAudioPayload(
+                            res.audio,
+                            res.mimeType || 'audio/mpeg',
+                            activeOutputItemIdRef.current ?? undefined,
+                          );
                         }
                       })
                       .catch(() => {
                         setActivity('quiet');
                       });
-                  } else if (!activeAudioRef.current && activePcmSourcesRef.current.size === 0) {
-                    setActivity('quiet');
+                  } else {
+                    sendPlaybackDoneIfIdle();
                   }
-                } else if (!activeAudioRef.current && activePcmSourcesRef.current.size === 0) {
-                  setActivity('quiet');
+                } else {
+                  sendPlaybackDoneIfIdle();
                 }
               }
             } catch {
@@ -1586,10 +1785,20 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
 
   const sendVoiceTextRef = useRef<(text: string) => boolean>(() => false);
 
+  const activeCallAgentIdRef = useRef<string | null>(agentId);
+  activeCallAgentIdRef.current = agentId;
+  useEffect(() => {
+    return () => {
+      if (activeCallAgentIdRef.current) {
+        void getDesktopBridge()?.callBar?.hide().catch(() => undefined);
+      }
+    };
+  }, []);
+
   // Sync live call state to Desktop floating CallBar
   useEffect(() => {
     const callBar = getDesktopBridge()?.callBar;
-    if (!callBar || !agentId || !agent) return;
+    if (!callBar || !agentId || !agent || phase === 'ending' || userEndedRef.current) return;
     const mappedPhase =
       phase === 'live'
         ? 'live'
@@ -1756,6 +1965,36 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
     return null;
   }
 
+  const applyVadPacing = (nextPacing: VoiceVadPacing) => {
+    const resolved = resolveVoiceVadPacing(nextPacing);
+    setVadPacing(resolved);
+    vadPacingRef.current = resolved;
+    writeStoredVoicePref(hostId, agent.id, {
+      voiceId: selectedVoice,
+      speed,
+      language: selectedLanguage,
+      vadPacing: resolved,
+    });
+    vadRef.current?.updateConfig({
+      enabled: resolved !== 'manual',
+      silenceMs: silenceMsForPacing(resolved),
+    });
+    setPrefFeedback(phase === 'live' ? 'applied' : 'saved');
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(
+          JSON.stringify({
+            type: 'session.update',
+            session: { turn_detection: turnDetectionForPacing(resolved) },
+          }),
+        );
+      } catch {
+        // ignore
+      }
+    }
+  };
+
   const applyVoicePref = (nextVoice: string, rawSpeed: number, nextLanguage = selectedLanguage) => {
     const nextSpeed = clampVoiceSpeed(rawSpeed);
     setSelectedVoice(nextVoice);
@@ -1765,6 +2004,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
       voiceId: nextVoice,
       speed: nextSpeed,
       language: nextLanguage,
+      vadPacing: vadPacingRef.current,
     });
     upsertAgent({
       ...agent,
@@ -1786,6 +2026,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
               ...(nextVoice ? { voice: nextVoice } : {}),
               speed: nextSpeed,
               ...(nextLanguage !== 'auto' ? { language: nextLanguage } : {}),
+              turn_detection: turnDetectionForPacing(vadPacingRef.current),
             },
           }),
         );
@@ -1934,6 +2175,47 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
       </div>
 
       {/* Language selector */}
+      {agentId && modelSummary?.profiles && modelSummary.profiles.length > 0 && (() => {
+        const currentVoiceProfileId = modelSummary.botVoiceRoutes?.[agentId]?.profileId ?? '';
+        const globalVoiceProfileId = modelSummary.voiceCallRoute?.profileId ?? '';
+        return (
+          <div className="space-y-1.5">
+            <div className="text-[12px] font-medium text-[var(--rok-text-secondary)]">
+              {bi('通话模型', 'Voice Model', lang)}
+            </div>
+            <select
+              data-testid="voice-call-model-select"
+              value={currentVoiceProfileId}
+              onChange={(e) => {
+                const next = e.target.value;
+                void switchBotVoiceModelRoute(agentId, { profileId: next || null })
+                  .then(() => {
+                    pushToast(
+                      bi('已更新语音通话模型，下一句生效', 'Voice call model updated for next turn', lang),
+                      'success',
+                    );
+                  })
+                  .catch((err) => {
+                    pushToast(err instanceof Error ? err.message : bi('切换失败', 'Switch failed', lang), 'danger');
+                  });
+              }}
+              className="w-full h-8 px-2.5 rounded-lg border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[12px] text-[var(--rok-text-primary)] outline-none cursor-pointer"
+            >
+              <option value="">
+                {globalVoiceProfileId
+                  ? bi('跟随全局通话模型', 'Follow global voice model', lang)
+                  : bi('跟随 Bot 模型', 'Follow Bot model', lang)}
+              </option>
+              {modelSummary.profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name || p.model} · {p.model}
+                </option>
+              ))}
+            </select>
+          </div>
+        );
+      })()}
+
       <div className="space-y-1.5">
         <div className="text-[12px] font-medium text-[var(--rok-text-secondary)]">
           {bi('语言', 'Language', lang)}
@@ -2041,6 +2323,34 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
         </div>
       </div>
 
+      {/* Turn pacing: 4 presets (fast / normal / long / manual commit) */}
+      <div className="space-y-1.5">
+        <div className="text-[12px] font-medium text-[var(--rok-text-secondary)]">
+          {bi('断句节奏', 'Turn pacing', lang)}
+        </div>
+        <div data-testid="voice-vad-pacing-chips" className="flex flex-wrap gap-1.5">
+          {VOICE_VAD_PACING_OPTIONS.map((opt) => {
+            const active = vadPacing === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                data-testid={`voice-vad-pacing-${opt.id}`}
+                aria-pressed={active}
+                onClick={() => applyVadPacing(opt.id)}
+                className={`h-7 px-2.5 rounded-full text-[11.5px] transition cursor-pointer border ${
+                  active
+                    ? 'border-[var(--rok-text-primary)] bg-[var(--rok-bg-surface-2)] font-semibold text-[var(--rok-text-primary)]'
+                    : 'border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[var(--rok-text-secondary)] hover:bg-[var(--rok-bg-surface-2)]/60'
+                }`}
+              >
+                {bi(opt.zhLabel, opt.enLabel, lang)}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       <p data-testid="voice-pref-feedback" className="text-[11.5px] text-[var(--rok-text-muted)] m-0">
         {prefFeedback === 'applied'
           ? bi('已保存 · 将从下一句回复开始生效', 'Applied from next reply', lang)
@@ -2054,6 +2364,18 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
       </p>
     </div>
   );
+
+  const handleManualCommit = () => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }));
+      vadRef.current?.reset();
+      setActivity('agent-thinking');
+    } catch {
+      // ignore
+    }
+  };
 
   const renderReplyForm = () => (
     <form onSubmit={handleSendVoiceText} className="flex items-center gap-1.5">
@@ -2578,6 +2900,18 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
                   </span>
                 )}
               </div>
+            )}
+
+            {vadPacing === 'manual' && phase === 'live' && !muted && (
+              <button
+                type="button"
+                data-testid="voice-manual-commit-btn"
+                onClick={handleManualCommit}
+                className="w-full h-9 rounded-full bg-[var(--rok-blue-accent)] text-white text-[12.5px] font-semibold inline-flex items-center justify-center gap-1.5 shadow-sm hover:opacity-90 transition cursor-pointer active:scale-[0.98]"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>{bi('说完发送', 'Done speaking', lang)}</span>
+              </button>
             )}
 
             {renderReplyForm()}

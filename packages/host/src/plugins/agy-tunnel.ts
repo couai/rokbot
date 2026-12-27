@@ -24,6 +24,8 @@ export interface AgyTunnelMachineInfo {
   hubPid: number | null;
   hubPort: number | null;
   runningCount: number;
+  waitingCount?: number;
+  engines?: { codex?: boolean; claude?: boolean };
   tailcatLink: string | null;
   lanUrl: string | null;
   caffeinate: { enabled: boolean; pid: number | null; since: number | null };
@@ -69,7 +71,8 @@ function isLongLivedStreamRequest(
   reqPath: string,
   reqHeaders: Record<string, string | string[] | undefined>,
 ): boolean {
-  if (reqPath.split('?')[0] === '/__agy_events') return true;
+  const basePath = reqPath.split('?')[0];
+  if (basePath === '/__agy_events' || basePath === '/__wb_events' || basePath === '/api/events') return true;
   const accept = headerValueToString(reqHeaders['accept'] ?? reqHeaders['Accept']);
   if (accept.includes('text/event-stream')) return true;
   const ct = headerValueToString(reqHeaders['content-type'] ?? reqHeaders['Content-Type']);
@@ -139,17 +142,25 @@ export function isTailcatLink(raw: string | null | undefined): boolean {
 export interface AgyTunnelTaskDoneInfo {
   id?: string;
   conversationId?: string;
+  threadId?: string;
   title?: string;
   elapsedSec?: number;
   projectId?: string;
   projectName?: string;
   workspace?: string;
+  branch?: string;
+  engine?: string;
+  latestReply?: string;
+  approvalId?: string;
+  approvalTitle?: string;
+  approvalDetail?: string;
 }
 
 export class AgyTunnelHub {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
   private readonly sessions = new Map<string, AgyTunnelSession>();
   private onTaskDoneCallback?: (userId: string, machineId: string, info: AgyTunnelTaskDoneInfo) => void;
+  private onWaitingForUserCallback?: (userId: string, machineId: string, info: AgyTunnelTaskDoneInfo) => void;
   private onSessionConnectCallback?: (session: AgyTunnelSession) => void;
   private getRelayConfig?: () => AgyTailcatRelayConfig;
 
@@ -161,6 +172,12 @@ export class AgyTunnelHub {
     cb: (userId: string, machineId: string, info: AgyTunnelTaskDoneInfo) => void,
   ): void {
     this.onTaskDoneCallback = cb;
+  }
+
+  setWaitingForUserHandler(
+    cb: (userId: string, machineId: string, info: AgyTunnelTaskDoneInfo) => void,
+  ): void {
+    this.onWaitingForUserCallback = cb;
   }
 
   setSessionConnectHandler(cb: (session: AgyTunnelSession) => void): void {
@@ -307,6 +324,14 @@ export class AgyTunnelHub {
       if (typeof msg.hubPid === 'number' || msg.hubPid === null) session.info.hubPid = msg.hubPid as number | null;
       if (typeof msg.hubPort === 'number' || msg.hubPort === null) session.info.hubPort = msg.hubPort as number | null;
       if (typeof msg.runningCount === 'number') session.info.runningCount = msg.runningCount;
+      if (typeof msg.waitingCount === 'number') session.info.waitingCount = msg.waitingCount;
+      if (msg.engines && typeof msg.engines === 'object') {
+        const eng = msg.engines as Record<string, unknown>;
+        session.info.engines = {
+          codex: typeof eng.codex === 'boolean' ? eng.codex : undefined,
+          claude: typeof eng.claude === 'boolean' ? eng.claude : undefined,
+        };
+      }
       if (typeof msg.tailcatLink === 'string' && isTailcatLink(msg.tailcatLink)) {
         session.info.tailcatLink = msg.tailcatLink.trim();
       } else if (msg.tailcatLink === null) {
@@ -324,16 +349,33 @@ export class AgyTunnelHub {
       return;
     }
 
-    if (type === 'task_done') {
-      this.onTaskDoneCallback?.(session.info.userId, session.info.machineId, {
-        id: typeof msg.id === 'string' ? msg.id : undefined,
-        conversationId: typeof msg.conversationId === 'string' ? msg.conversationId : undefined,
+    if (type === 'task_done' || type === 'waiting_for_user') {
+      const payload: AgyTunnelTaskDoneInfo = {
+        id: typeof msg.id === 'string' ? msg.id : (typeof msg.threadId === 'string' ? msg.threadId : undefined),
+        conversationId:
+          typeof msg.conversationId === 'string'
+            ? msg.conversationId
+            : typeof msg.threadId === 'string'
+              ? msg.threadId
+              : undefined,
+        threadId: typeof msg.threadId === 'string' ? msg.threadId : undefined,
         title: typeof msg.title === 'string' ? msg.title : undefined,
         elapsedSec: typeof msg.elapsedSec === 'number' ? msg.elapsedSec : undefined,
         projectId: typeof msg.projectId === 'string' ? msg.projectId : undefined,
         projectName: typeof msg.projectName === 'string' ? msg.projectName : undefined,
         workspace: typeof msg.workspace === 'string' ? msg.workspace : undefined,
-      });
+        branch: typeof msg.branch === 'string' ? msg.branch : undefined,
+        engine: typeof msg.engine === 'string' ? msg.engine : undefined,
+        latestReply: typeof msg.latestReply === 'string' ? msg.latestReply : undefined,
+        approvalId: typeof msg.approvalId === 'string' ? msg.approvalId : undefined,
+        approvalTitle: typeof msg.approvalTitle === 'string' ? msg.approvalTitle : undefined,
+        approvalDetail: typeof msg.approvalDetail === 'string' ? msg.approvalDetail : undefined,
+      };
+      if (type === 'task_done') {
+        this.onTaskDoneCallback?.(session.info.userId, session.info.machineId, payload);
+      } else {
+        this.onWaitingForUserCallback?.(session.info.userId, session.info.machineId, payload);
+      }
       return;
     }
 

@@ -267,6 +267,108 @@ public class Storage {
         setReportedGatewayUrl(context, reportedGatewayUrl);
     }
 
+    public static synchronized void saveDualPathCredentials(
+            Context context,
+            String token,
+            String httpGatewayUrl,
+            String tailcatLink,
+            String deviceId,
+            String identityJson,
+            boolean preferTailcat) {
+        String cleanHttp = httpGatewayUrl != null ? httpGatewayUrl.trim() : "";
+        String cleanTc = tailcatLink != null ? tailcatLink.trim() : "";
+        boolean hasHttp = cleanHttp.startsWith("http://") || cleanHttp.startsWith("https://");
+        boolean hasTc = !cleanTc.isEmpty();
+        SharedPreferences.Editor ed = prefs(context).edit();
+        try {
+            ed.putString("token", seal(token));
+            if (identityJson != null && !identityJson.isEmpty()) {
+                ed.putString("tailcatIdentity", seal(identityJson));
+            }
+        } catch (Throwable t) {
+            sLastError = "credential-write";
+            throw new IllegalStateException("Android Keystore encryption failed", t);
+        }
+        ed.putString("deviceId", deviceId);
+        ed.putBoolean("preferTailcat", preferTailcat);
+        if (hasHttp) {
+            ed.putString("gatewayUrl", cleanHttp);
+            ed.putString("reportedGatewayUrl", cleanHttp);
+        } else if (hasTc) {
+            ed.putString("gatewayUrl", cleanTc);
+        }
+        if (hasTc) {
+            ed.putString("tailcatLink", cleanTc);
+            ed.putBoolean("tailcatEnabled", true);
+        } else {
+            ed.putBoolean("tailcatEnabled", false);
+            ed.remove("tailcatLink");
+        }
+        ed.remove("notificationCursor");
+        ed.remove("seenNotificationIds");
+        ed.remove("profileCache");
+        ed.remove("accountUserId");
+        ed.remove("accountUsername");
+        ed.remove("accountDisplayName");
+        ed.remove("accountRole");
+        ed.remove("activeClientDeviceId");
+        ed.commit();
+        sLastError = null;
+    }
+
+    public static boolean isPreferTailcat(Context context) {
+        return prefs(context).getBoolean("preferTailcat", true);
+    }
+
+    public static synchronized void setPreferTailcat(Context context, boolean prefer) {
+        prefs(context).edit().putBoolean("preferTailcat", prefer).commit();
+    }
+
+    public static String getDirectFallbackUrl(Context context) {
+        String reported = getReportedGatewayUrl(context);
+        if (reported != null) {
+            String r = reported.trim();
+            if (r.startsWith("http://") || r.startsWith("https://")) {
+                return r;
+            }
+        }
+        String gw = getGatewayUrl(context);
+        if (gw != null) {
+            String g = gw.trim();
+            if (g.startsWith("http://") || g.startsWith("https://")) {
+                return g;
+            }
+        }
+        return "";
+    }
+
+    public static synchronized void setTailcatLink(Context context, String tailcatLink, boolean enable) {
+        String clean = tailcatLink != null ? tailcatLink.trim() : "";
+        SharedPreferences.Editor ed = prefs(context).edit();
+        if (!clean.isEmpty()) {
+            ed.putString("tailcatLink", clean);
+            ed.putBoolean("tailcatEnabled", enable);
+        } else {
+            ed.remove("tailcatLink");
+            ed.putBoolean("tailcatEnabled", false);
+        }
+        ed.commit();
+    }
+
+    public static synchronized void clearTailcatLink(Context context) {
+        SharedPreferences.Editor ed = prefs(context).edit();
+        ed.putBoolean("tailcatEnabled", false);
+        ed.remove("tailcatLink");
+        String gw = getGatewayUrl(context);
+        String reported = getReportedGatewayUrl(context);
+        if (gw != null && gw.trim().toLowerCase(java.util.Locale.US).startsWith("tailcat://")
+                && reported != null
+                && (reported.trim().startsWith("http://") || reported.trim().startsWith("https://"))) {
+            ed.putString("gatewayUrl", reported.trim());
+        }
+        ed.commit();
+    }
+
     public static boolean isTailcatEnabled(Context context) {
         return prefs(context).getBoolean("tailcatEnabled", false);
     }

@@ -134,6 +134,7 @@ public class PushManager {
         payload.put("appVersion", "1.26.0");
         payload.put("pushCapable", true);
         payload.put("authorization", getAuthorizationState());
+        payload.put("locale", Localize.getEffectiveLocaleCode(mContext));
         if (foreground != null) payload.put("foreground", foreground);
 
         if (includePush) {

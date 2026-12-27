@@ -247,6 +247,29 @@ final class UsageModel {
     private static final double[] UNITS_EN = {1e12, 1e9, 1e6, 1e3};
     private static final String[] SUFFIX_EN = {"T", "B", "M", "K"};
 
+    /** Compact K/M/B abbreviation matching Web `formatTokenShort` (e.g. `850`, `3.9K`, `128K`, `1.2M`, `1.3B`). */
+    static String formatTokenShort(long value) {
+        long size = Math.max(0L, value);
+        if (size < 1_000L) return String.valueOf(size);
+        if (size >= 999_500_000L) {
+            double b = size / 1_000_000_000.0;
+            if (b >= 10.0) return Math.round(b) + "B";
+            return stripZeros(BigDecimal.valueOf(b).setScale(1, RoundingMode.HALF_UP).toPlainString()) + "B";
+        }
+        if (size >= 999_500L) {
+            double mib = size / 1_048_576.0;
+            if (mib >= 1.0 && Math.abs(mib - Math.rint(mib)) < 0.005) {
+                return Math.round(mib) + "M";
+            }
+            double m = size / 1_000_000.0;
+            if (m >= 10.0) return Math.round(m) + "M";
+            return stripZeros(BigDecimal.valueOf(m).setScale(1, RoundingMode.HALF_UP).toPlainString()) + "M";
+        }
+        double k = size / 1_000.0;
+        if (k >= 100.0) return Math.round(k) + "K";
+        return stripZeros(BigDecimal.valueOf(k).setScale(1, RoundingMode.HALF_UP).toPlainString()) + "K";
+    }
+
     /** The exact count with digit grouping: "12,345" (the same in zh-CN and en-US). */
     static String formatExact(double value) {
         if (Double.isNaN(value) || Double.isInfinite(value)) return "—";

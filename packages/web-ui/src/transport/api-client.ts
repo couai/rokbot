@@ -34,6 +34,9 @@ export interface PlatformManifestStatus {
   versionCode: number | null;
   downloadUrl: string | null;
   releaseNotes: string | null;
+  releaseNotesZh?: string | null;
+  releaseNotesEn?: string | null;
+  releaseNotesByLocale?: Record<string, string> | null;
   deltaCount: number;
   size: number | null;
   publishedAt: string | null;
@@ -108,8 +111,12 @@ import type {
   SendPromptResponse,
   SetBotModelRoute,
   SetBotModelRouteResponse,
+  SetBotVoiceModelRoute,
+  SetBotVoiceModelRouteResponse,
   SetDefaultModelRoute,
   SetDefaultModelRouteResponse,
+  SetVoiceCallModelRoute,
+  SetVoiceCallModelRouteResponse,
   SkillDiffResponse,
   SkillReviewsResponse,
   SkillsListResponse,
@@ -1845,6 +1852,8 @@ export class RokBotApi {
             revision: legacy.reload?.revision ?? '0',
             defaultRoute: legacy.config.defaultRoute ?? null,
             botRoutes: legacy.config.botRoutes ?? {},
+            voiceCallRoute: legacy.config.scenarioRoutes?.voiceCall ?? null,
+            botVoiceRoutes: legacy.config.botVoiceRoutes ?? {},
             profiles,
             canEditDefaultRoute: Boolean(legacy.canConfigureModel),
           };
@@ -1857,6 +1866,8 @@ export class RokBotApi {
         revision: '0',
         defaultRoute: null,
         botRoutes: {},
+        voiceCallRoute: null,
+        botVoiceRoutes: {},
         profiles: [],
         canEditDefaultRoute: false,
       };
@@ -1928,6 +1939,94 @@ export class RokBotApi {
         applied: 'next_turn',
         wasBusy: false,
         route: nextRoute,
+        revision: saved?.reload?.revision ?? legacy.reload?.revision ?? '0',
+      };
+    }
+  }
+
+  async setBotVoiceModelRoute(
+    agentId: string,
+    body: SetBotVoiceModelRoute,
+  ): Promise<SetBotVoiceModelRouteResponse> {
+    try {
+      const r = await this.transport.request<SetBotVoiceModelRouteResponse>({
+        method: 'POST',
+        path: `/local/agents/${encodeURIComponent(agentId)}/voice-model`,
+        body,
+      });
+      return r.data;
+    } catch (err) {
+      if (!isLegacyNotFoundError(err)) throw err;
+      const legacy = await this.getModelConfig();
+      if (!legacy?.ok || !legacy.config) throw err;
+      const nextBotVoiceRoutes = { ...(legacy.config.botVoiceRoutes ?? {}) };
+      let nextRoute: SetBotVoiceModelRouteResponse['route'] = null;
+      if (body.profileId === null) {
+        delete nextBotVoiceRoutes[agentId];
+      } else {
+        const existing = nextBotVoiceRoutes[agentId];
+        const effort = this.coerceRouteEffort(
+          body.profileId,
+          body.effort ?? existing?.effort ?? 'default',
+          legacy.config.profiles ?? [],
+        );
+        nextRoute = {
+          profileId: body.profileId,
+          effort: effort as NonNullable<SetBotVoiceModelRouteResponse['route']>['effort'],
+        };
+        nextBotVoiceRoutes[agentId] = nextRoute;
+      }
+      const saved = await this.updateModelConfig({
+        ...legacy.config,
+        botVoiceRoutes: nextBotVoiceRoutes,
+        ...(legacy.routingMigrated === true ? { migrateLegacyRouting: true } : {}),
+      });
+      return {
+        ok: Boolean(saved?.ok),
+        agentId,
+        route: nextRoute,
+        revision: saved?.reload?.revision ?? legacy.reload?.revision ?? '0',
+      };
+    }
+  }
+
+  async setVoiceCallModelRoute(body: SetVoiceCallModelRoute): Promise<SetVoiceCallModelRouteResponse> {
+    try {
+      const r = await this.transport.request<SetVoiceCallModelRouteResponse>({
+        method: 'POST',
+        path: '/local/model/voice-call-route',
+        body,
+      });
+      return r.data;
+    } catch (err) {
+      if (!isLegacyNotFoundError(err)) throw err;
+      const legacy = await this.getModelConfig();
+      if (!legacy?.ok || !legacy.config) throw err;
+      const nextScenarioRoutes = { ...(legacy.config.scenarioRoutes ?? {}) };
+      let nextRoute: SetVoiceCallModelRouteResponse['voiceCallRoute'] = null;
+      if (body.profileId === null) {
+        delete nextScenarioRoutes.voiceCall;
+      } else {
+        const existing = nextScenarioRoutes.voiceCall;
+        const effort = this.coerceRouteEffort(
+          body.profileId,
+          body.effort ?? existing?.effort ?? 'default',
+          legacy.config.profiles ?? [],
+        );
+        nextRoute = {
+          profileId: body.profileId,
+          effort: effort as NonNullable<SetVoiceCallModelRouteResponse['voiceCallRoute']>['effort'],
+        };
+        nextScenarioRoutes.voiceCall = nextRoute;
+      }
+      const saved = await this.updateModelConfig({
+        ...legacy.config,
+        scenarioRoutes: nextScenarioRoutes,
+        ...(legacy.routingMigrated === true ? { migrateLegacyRouting: true } : {}),
+      });
+      return {
+        ok: Boolean(saved?.ok),
+        voiceCallRoute: nextRoute,
         revision: saved?.reload?.revision ?? legacy.reload?.revision ?? '0',
       };
     }
@@ -2772,6 +2871,45 @@ export class RokBotApi {
       });
       const data = r.data as { ports?: AgyLanPortItem[] } | undefined;
       return Array.isArray(data?.ports) ? data.ports : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /* ---------------- Remote Coding Workbench ---------------- */
+
+  async listWorkbenchProxyMachines(): Promise<
+    Array<{
+      machineId: string;
+      label: string;
+      platform: string;
+      hubOnline: boolean;
+      runningCount: number;
+      waitingCount: number;
+      engines?: { codex?: boolean; claude?: boolean };
+      transport: 'tunnel' | 'direct' | 'local-hub';
+      isHostLocal?: boolean;
+    }>
+  > {
+    try {
+      const r = await this.transport.request<{
+        ok: boolean;
+        machines?: Array<{
+          machineId: string;
+          label: string;
+          platform: string;
+          hubOnline: boolean;
+          runningCount: number;
+          waitingCount: number;
+          engines?: { codex?: boolean; claude?: boolean };
+          transport: 'tunnel' | 'direct' | 'local-hub';
+          isHostLocal?: boolean;
+        }>;
+      }>({
+        method: 'GET',
+        path: '/local/plugins/coding-workbench/proxy-machines',
+      });
+      return Array.isArray(r.data?.machines) ? r.data.machines : [];
     } catch {
       return [];
     }
@@ -4167,7 +4305,7 @@ export class RokBotApi {
     return r.data;
   }
 
-  async notifyUpdates(opts: { platform?: string; force?: boolean } = {}): Promise<{
+  async notifyUpdates(opts: { platform?: string; force?: boolean; locale?: string } = {}): Promise<{
     ok: boolean;
     deliveredUsers: number;
     platforms: string[];
@@ -4195,6 +4333,9 @@ export class RokBotApi {
       latestVersion: string | null;
       updateAvailable: boolean;
       releaseNotes: string | null;
+      releaseNotesZh?: string | null;
+      releaseNotesEn?: string | null;
+      releaseNotesByLocale?: Record<string, string> | null;
       downloadUrl: string | null;
       publishedAt: string | null;
     };
@@ -4203,6 +4344,9 @@ export class RokBotApi {
       latestVersion: string | null;
       updateAvailable: boolean;
       releaseNotes: string | null;
+      releaseNotesZh?: string | null;
+      releaseNotesEn?: string | null;
+      releaseNotesByLocale?: Record<string, string> | null;
       downloadUrl: string | null;
       publishedAt: string | null;
     };

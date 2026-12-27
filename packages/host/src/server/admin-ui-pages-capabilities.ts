@@ -1,5 +1,10 @@
+import { getUiMediaProviderRegistry } from './media-provider-registry.js';
+
+const SERIALIZED_MEDIA_PROVIDER_REGISTRY = JSON.stringify(getUiMediaProviderRegistry());
+
 export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
   /* ========================== CAPABILITY PAGES: MODELS, MEDIA, EXTENSIONS, WEBHOOKS ========================== */
+  var MEDIA_PROVIDER_REGISTRY = ${SERIALIZED_MEDIA_PROVIDER_REGISTRY};
 
   var CHEV_DOWN_SVG = '<svg class="ui-chev-svg" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>';
   var CHEV_UP_SVG = '<svg class="ui-chev-svg is-up" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>';
@@ -44,8 +49,8 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       svg: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>'
     },
     voiceCall: {
-      descZh: '语音通话独立轻量支线模型（不卡主线程、低延迟口语回复）',
-      descEn: 'Dedicated low-latency voice sidecar (non-blocking spoken chat)',
+      descZh: '语音通话独立模型（未设时默认跟随各 Bot 自身模型；低延迟口语对话，复杂操作异步派单主线程）',
+      descEn: 'Dedicated voice call model (defaults to each Bot’s model; low-latency spoken frontdesk that dispatches tasks to main thread)',
       svg: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg>'
     }
   };
@@ -87,6 +92,12 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       Object.keys(cfg.scenarioRoutes).forEach(function (sk) {
         var sr = cfg.scenarioRoutes[sk];
         if (!sr || !valid[sr.profileId]) delete cfg.scenarioRoutes[sk];
+      });
+    }
+    if (cfg.botVoiceRoutes) {
+      Object.keys(cfg.botVoiceRoutes).forEach(function (bid) {
+        var vr = cfg.botVoiceRoutes[bid];
+        if (!vr || !valid[vr.profileId]) delete cfg.botVoiceRoutes[bid];
       });
     }
     if (cfg.adaptiveRouting && cfg.adaptiveRouting.tiers) {
@@ -192,6 +203,23 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           };
         } else {
           delete cfg.botRoutes[bid];
+        }
+      }
+    }
+    var botVoiceEls = document.querySelectorAll('[data-bot-voice-profile]');
+    if (botVoiceEls && botVoiceEls.length > 0) {
+      cfg.botVoiceRoutes = cfg.botVoiceRoutes || {};
+      for (var bvi = 0; bvi < botVoiceEls.length; bvi++) {
+        var bvid = botVoiceEls[bvi].getAttribute('data-bot-voice-profile');
+        var bvVal = botVoiceEls[bvi].value;
+        if (bvVal) {
+          var prevBvr = cfg.botVoiceRoutes[bvid] || {};
+          cfg.botVoiceRoutes[bvid] = {
+            profileId: bvVal,
+            effort: prevBvr.effort || 'default'
+          };
+        } else {
+          delete cfg.botVoiceRoutes[bvid];
         }
       }
     }
@@ -2452,6 +2480,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       var scenariosHtml = SCENARIOS.map(function (sc) {
         var cur = scRoutes[sc.key] || { profileId: '', effort: 'default' };
         var isCustomSc = Boolean(cur.profileId);
+        var isVoiceSc = sc.key === 'voiceCall';
         var meta = SCENARIO_META[sc.key] || { descZh: '', descEn: '', svg: '' };
         return (
           '<div class="scenario-card' + (isCustomSc ? ' is-custom' : '') + '" data-sc-card="' + esc(sc.key) + '">' +
@@ -2465,12 +2494,13 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           '</div>' +
           (isCustomSc
             ? '<span class="badge badge-info" data-sc-badge="' + esc(sc.key) + '">' + esc(t('已自定义', 'Custom')) + '</span>'
-            : '<span class="scenario-pill-inherit" data-sc-badge="' + esc(sc.key) + '">' + esc(t('沿用默认', 'Default')) + '</span>') +
+            : '<span class="scenario-pill-inherit" data-sc-badge="' + esc(sc.key) + '">' + esc(isVoiceSc ? t('跟随 Bot', 'Follow Bot') : t('沿用默认', 'Default')) + '</span>') +
           '</div>' +
           '<div class="row" style="gap:8px;flex-wrap:nowrap">' +
           renderModelPickerTriggerHtml({
             selectedProfileId: cur.profileId,
             allowInherit: true,
+            emptyLabel: isVoiceSc ? t('跟随 Bot 模型', 'Follow Bot Model') : undefined,
             dataAttr: 'data-sc-profile',
             dataVal: sc.key,
             triggerDataAttr: 'data-sc-picker',
@@ -2484,8 +2514,10 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       }).join('');
 
       var bots = state.bots || [];
+      var botVoiceRoutes = cfg.botVoiceRoutes || {};
       var botRoutesRowsHtml = bots.map(function (b) {
         var curBr = botRoutes[b.id] || { profileId: '', effort: 'default', fallbacks: [] };
+        var curBvr = botVoiceRoutes[b.id] || { profileId: '', effort: 'default' };
         var isCustomBot = Boolean(curBr.profileId);
         var botFbs = Array.isArray(curBr.fallbacks) ? curBr.fallbacks : [];
         var botFbRowsHtml = isCustomBot && botFbs.length > 0
@@ -2541,6 +2573,19 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           '<select class="select" data-select-compact="1"' + (!isCustomBot ? ' data-select-muted="1"' : '') + ' style="width:92px;flex-shrink:0" data-bot-override-effort="' + esc(b.id) + '">' + effortOpts(curBr.effort) + '</select>' +
           (botFbs.length < 12 ? '<button type="button" class="btn btn-secondary btn-xs" style="white-space:nowrap;flex-shrink:0" data-add-bot-fb="' + esc(b.id) + '" title="' + esc(t('为该 Bot 添加次选回退模型', 'Add fallback model for this Bot')) + '">+ ' + esc(t('次选', 'FB')) + '</button>' : '') +
           '</div>' +
+          '</div>' +
+          '<div class="row" style="gap:8px;justify-content:flex-end;margin-top:6px;padding-top:6px;border-top:1px dashed var(--border-subtle)">' +
+          '<span style="font-size:11.5px;color:var(--text-muted)">' + esc(t('语音通话模型', 'Voice call model')) + '</span>' +
+          renderModelPickerTriggerHtml({
+            selectedProfileId: curBvr.profileId,
+            allowInherit: true,
+            emptyLabel: t('跟随 Bot / 全局通话模型', 'Follow Bot / Global Voice'),
+            dataAttr: 'data-bot-voice-profile',
+            dataVal: b.id,
+            triggerDataAttr: 'data-bot-voice-picker',
+            triggerDataVal: b.id,
+            wrapStyle: 'width:240px;max-width:46vw'
+          }) +
           '</div>' +
           botFbRowsHtml +
           '</div>'
@@ -4120,7 +4165,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
             var scBadge = document.querySelector('[data-sc-badge="' + scKey + '"]');
             if (scBadge) {
               scBadge.className = nextProfileId ? 'badge badge-info' : 'scenario-pill-inherit';
-              scBadge.textContent = nextProfileId ? t('已自定义', 'Custom') : t('沿用默认', 'Default');
+              scBadge.textContent = nextProfileId ? t('已自定义', 'Custom') : (scKey === 'voiceCall' ? t('跟随 Bot', 'Follow Bot') : t('沿用默认', 'Default'));
             }
             var scEfEl = document.querySelector('[data-sc-effort="' + scKey + '"]');
             if (scEfEl && scEfEl.parentNode && scEfEl.parentNode.classList && scEfEl.parentNode.classList.contains('rok-select')) {
@@ -4151,6 +4196,32 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
               };
             } else {
               delete cfg.botRoutes[botId];
+            }
+            render();
+          }
+        });
+      };
+    }
+
+    var botVoicePickers = document.querySelectorAll('[data-bot-voice-picker]');
+    for (var bvp = 0; bvp < botVoicePickers.length; bvp++) {
+      botVoicePickers[bvp].onclick = function () {
+        var btnEl = this;
+        var botId = btnEl.getAttribute('data-bot-voice-picker');
+        openModelPickerPopover(btnEl, {
+          allowInherit: true,
+          onSelect: function (nextProfileId) {
+            var cfg = state.modelResp.config;
+            captureRoutingFormDraft(cfg);
+            cfg.botVoiceRoutes = cfg.botVoiceRoutes || {};
+            if (nextProfileId) {
+              var prevBvr = cfg.botVoiceRoutes[botId] || {};
+              cfg.botVoiceRoutes[botId] = {
+                profileId: nextProfileId,
+                effort: prevBvr.effort || 'default'
+              };
+            } else {
+              delete cfg.botVoiceRoutes[botId];
             }
             render();
           }
@@ -5560,8 +5631,9 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     return Object.keys(hdrs).map(function (k) { return k + ': ' + hdrs[k]; }).join('\\n');
   }
 
-  function openProviderModal(existing) {
-    var reopenDetailId = existing && state.activeProviderDetailId === existing.id ? existing.id : null;
+  function openProviderModal(existing, modalOpts) {
+    modalOpts = modalOpts || {};
+    var reopenDetailId = (!modalOpts.onSaved && existing && state.activeProviderDetailId === existing.id) ? existing.id : null;
     var closedBySave = false;
     var reopenTimer = null;
     var scheduleReopen = function () {
@@ -5709,8 +5781,11 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '<div class="field-group" style="margin:0"><label class="field-label">Anthropic URL</label><input class="input mono" id="pmEpAnthropic" placeholder="https://..." value="' + esc(curExtraEps.anthropic || '') + '" /></div>' +
       '<div class="field-group" style="margin:0"><label class="field-label">Decision / Rerank URL</label><input class="input mono" id="pmEpDecision" placeholder="https://.../rerank" value="' + esc(curExtraEps.decision || '') + '" /></div>' +
       '<div class="field-group" style="margin:0"><label class="field-label">Image URL</label><input class="input mono" id="pmEpImage" placeholder="https://.../v1/images/generations" value="' + esc(curExtraEps.image || '') + '" /></div>' +
+      '<div class="field-group" style="margin:0"><label class="field-label">Video URL</label><input class="input mono" id="pmEpVideo" placeholder="https://.../v1/videos" value="' + esc(curExtraEps.video || '') + '" /></div>' +
       '<div class="field-group" style="margin:0"><label class="field-label">STT URL</label><input class="input mono" id="pmEpStt" placeholder="https://.../v1/audio/transcriptions" value="' + esc(curExtraEps.stt || '') + '" /></div>' +
       '<div class="field-group" style="margin:0"><label class="field-label">TTS URL</label><input class="input mono" id="pmEpTts" placeholder="https://.../v1/audio/speech" value="' + esc(curExtraEps.tts || '') + '" /></div>' +
+      '<div class="field-group" style="margin:0"><label class="field-label">Realtime WS URL</label><input class="input mono" id="pmEpRealtime" placeholder="wss://.../v1/realtime" value="' + esc(curExtraEps.realtime || '') + '" /></div>' +
+      '<div class="field-group" style="margin:0"><label class="field-label">Web Search URL</label><input class="input mono" id="pmEpWebSearch" placeholder="https://.../search" value="' + esc(curExtraEps.webSearch || '') + '" /></div>' +
       '</div>' +
       '</div>' +
       '</div>' +
@@ -5966,7 +6041,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           if (slot) slot.innerHTML = '<span class="mq-probe-chip">' + esc(t('正在检测 ' + list.length + ' 个模型...', 'Testing ' + list.length + ' models...')) + '</span>';
           testModelsBtn.disabled = true;
           var inlineEps = {};
-          [['openai', 'pmEpOpenai'], ['openai-responses', 'pmEpResponses'], ['anthropic', 'pmEpAnthropic'], ['decision', 'pmEpDecision'], ['image', 'pmEpImage'], ['stt', 'pmEpStt'], ['tts', 'pmEpTts']].forEach(function (pair) {
+          [['openai', 'pmEpOpenai'], ['openai-responses', 'pmEpResponses'], ['anthropic', 'pmEpAnthropic'], ['decision', 'pmEpDecision'], ['image', 'pmEpImage'], ['video', 'pmEpVideo'], ['stt', 'pmEpStt'], ['tts', 'pmEpTts'], ['realtime', 'pmEpRealtime'], ['webSearch', 'pmEpWebSearch']].forEach(function (pair) {
             var ev = document.getElementById(pair[1]) ? document.getElementById(pair[1]).value.trim() : '';
             if (ev) inlineEps[pair[0]] = ev;
           });
@@ -6012,7 +6087,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         var hdrs = parseProviderHeadersText(document.getElementById('pmAdvHeaders').value);
         var tSec = Number(document.getElementById('pmAdvTimeoutSec').value || 0);
         var nextEps = {};
-        [['openai', 'pmEpOpenai'], ['openai-responses', 'pmEpResponses'], ['anthropic', 'pmEpAnthropic'], ['decision', 'pmEpDecision'], ['image', 'pmEpImage'], ['stt', 'pmEpStt'], ['tts', 'pmEpTts']].forEach(function (pair) {
+        [['openai', 'pmEpOpenai'], ['openai-responses', 'pmEpResponses'], ['anthropic', 'pmEpAnthropic'], ['decision', 'pmEpDecision'], ['image', 'pmEpImage'], ['video', 'pmEpVideo'], ['stt', 'pmEpStt'], ['tts', 'pmEpTts'], ['realtime', 'pmEpRealtime'], ['webSearch', 'pmEpWebSearch']].forEach(function (pair) {
           var v = document.getElementById(pair[1]) ? document.getElementById(pair[1]).value.trim() : '';
           if (v) nextEps[pair[0]] = v;
         });
@@ -6098,8 +6173,12 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           closedBySave = true;
           close();
           toast(existing ? t('供应商已保存', 'Provider saved') : t('已添加自定义供应商', 'Custom provider added'), 'success');
-          render();
-          if (reopenDetailId) openProviderDetailModal(reopenDetailId);
+          if (typeof modalOpts.onSaved === 'function') {
+            modalOpts.onSaved(nextProv, saveRes);
+          } else {
+            render();
+            if (reopenDetailId) openProviderDetailModal(reopenDetailId);
+          }
         } catch (err) { toast(err.message, 'danger'); }
       };
     }, { wide: true, titleHtml: titleHtml, onClose: function () { if (!closedBySave) scheduleReopen(); } });
@@ -6365,23 +6444,87 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     return cat.models.filter(function (m) { return m && m.modality === modality && !m.hidden; });
   }
 
-  function mediaProviderSupportsFish(prov, sec) {
-    var hay = (((prov && prov.id) || '') + ' ' + ((prov && prov.baseUrl) || '') + ' ' + ((sec && sec.provider) || '') + ' ' + ((sec && sec.baseUrl) || '')).toLowerCase();
-    return hay.indexOf('fish.audio') !== -1 || hay.indexOf('fish-audio') !== -1 || hay.indexOf('fishaudio') !== -1 || (sec && sec.provider === 'fish');
+  function getUiMediaProvDesc(providerKind) {
+    var key = String(providerKind || '').trim().toLowerCase();
+    var list = (MEDIA_PROVIDER_REGISTRY && MEDIA_PROVIDER_REGISTRY.providers) || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === key) return list[i];
+    }
+    return null;
+  }
+
+  function getUiMediaProtocolsForSection(secKey, currentVal) {
+    var list = (MEDIA_PROVIDER_REGISTRY && MEDIA_PROVIDER_REGISTRY.providers) || [];
+    var out = [];
+    var seen = {};
+    list.forEach(function (p) {
+      if (p.sections && p.sections.indexOf(secKey) !== -1) {
+        out.push({ id: p.id, label: p.labelZh ? t(p.labelZh, p.label) : p.label });
+        seen[p.id] = true;
+      }
+    });
+    var cur = String(currentVal || '').trim();
+    if (cur && !seen[cur]) out.push({ id: cur, label: cur });
+    return out;
+  }
+
+  function getUiWebSearchProtocols(currentVal) {
+    var list = (MEDIA_PROVIDER_REGISTRY && MEDIA_PROVIDER_REGISTRY.webSearch) || [];
+    var out = list.map(function (w) { return [w.id, w.label]; });
+    var cur = String(currentVal || '').trim();
+    if (cur && !out.some(function (entry) { return entry[0] === cur; })) {
+      out.push([cur, cur]);
+    }
+    return out;
+  }
+
+  function resolveUiTtsCacheKey(conn) {
+    if (!conn) return 'default';
+    return conn.providerId || conn.provider || 'default';
+  }
+
+  function getSavedTtsVoicesForConn(sec, conn) {
+    var voicesCache = state.mediaVoicesCache || {};
+    var ck = resolveUiTtsCacheKey(conn);
+    var entry = voicesCache[ck] || (conn && conn.provider ? voicesCache[conn.provider] : null) || null;
+    if (entry && Array.isArray(entry.voices) && entry.voices.length > 0) {
+      return entry.voices;
+    }
+    if (sec && Array.isArray(sec.voiceCandidates) && sec.voiceCandidates.length > 0) {
+      return sec.voiceCandidates.map(function (c) {
+        var refId = String((c && (c.referenceId || c.voice || c.id)) || '').trim();
+        var cid = String((c && c.id) || refId).trim();
+        return Object.assign({}, c, {
+          id: cid,
+          referenceId: refId || cid,
+          voice: String((c && c.voice) || refId || cid).trim(),
+          name: String((c && c.name) || refId || cid).trim()
+        });
+      }).filter(function (c) { return Boolean(c.id); });
+    }
+    if (conn && conn.provider === 'fish' && voicesCache.fish && Array.isArray(voicesCache.fish.voices)) {
+      return voicesCache.fish.voices;
+    }
+    return [];
   }
 
   function detectUiMediaProviderKind(prov) {
     var base = String((prov && prov.baseUrl) || '').toLowerCase();
     var oid = String((prov && prov.oauthProviderId) || '').toLowerCase();
     var pid = String((prov && prov.id) || '').toLowerCase();
-    if (oid === 'openai-codex' || base.indexOf('chatgpt.com/backend-api/codex') !== -1) return 'openai-codex';
-    if (base.indexOf('openrouter.ai') !== -1 || pid.indexOf('openrouter') !== -1) return 'openrouter';
-    if (base.indexOf('fish.audio') !== -1 || pid.indexOf('fish-audio') !== -1 || pid.indexOf('fishaudio') !== -1) return 'fish';
-    if (base.indexOf('elevenlabs.io') !== -1 || pid.indexOf('elevenlabs') !== -1) return 'elevenlabs';
-    if (base.indexOf('deepgram.com') !== -1 || pid.indexOf('deepgram') !== -1) return 'deepgram';
-    if (base.indexOf('fal.run') !== -1 || base.indexOf('fal.ai') !== -1 || pid.indexOf('fal-ai') !== -1) return 'fal';
-    if (base.indexOf('replicate.com') !== -1 || pid.indexOf('replicate') !== -1) return 'replicate';
-    if (base.indexOf('groq.com') !== -1 || pid.indexOf('groq') !== -1) return 'groq';
+    var list = (MEDIA_PROVIDER_REGISTRY && MEDIA_PROVIDER_REGISTRY.providers) || [];
+    if (oid) {
+      for (var i = 0; i < list.length; i++) {
+        var oids = list[i].matchOAuthIds || [];
+        if (oids.some(function (x) { return oid === String(x).toLowerCase(); })) return list[i].id;
+      }
+    }
+    for (var j = 0; j < list.length; j++) {
+      var hosts = list[j].matchHosts || [];
+      if (hosts.some(function (h) { return base.indexOf(String(h).toLowerCase()) !== -1; })) return list[j].id;
+      var mids = list[j].matchIds || [];
+      if (pid && mids.some(function (m) { return pid.indexOf(String(m).toLowerCase()) !== -1; })) return list[j].id;
+    }
     return 'openai';
   }
 
@@ -6389,36 +6532,29 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     var cleanBase = String(rawBase || '').replace(/\\/+$/, '');
     var origin = cleanBase.replace(/\\/v1$/i, '');
     try { origin = new URL(cleanBase).origin; } catch (e) {}
-    if (secKey === 'tts') {
-      if (/\\/(tts|audio\\/speech|text-to-speech)$/i.test(cleanBase)) return { baseUrl: cleanBase, endpoint: cleanBase };
-      if (providerKind === 'fish') return { baseUrl: cleanBase, endpoint: origin + '/v1/tts' };
-      if (providerKind === 'elevenlabs') return { baseUrl: cleanBase, endpoint: cleanBase + '/text-to-speech' };
-      return { baseUrl: cleanBase, endpoint: cleanBase + '/audio/speech' };
+    var desc = getUiMediaProvDesc(providerKind) || getUiMediaProvDesc('openai');
+    var fallbackDesc = getUiMediaProvDesc('openai');
+    var tpl = (desc && desc.endpointTemplates && desc.endpointTemplates[secKey]) || (fallbackDesc && fallbackDesc.endpointTemplates && fallbackDesc.endpointTemplates[secKey]);
+    if (!tpl) return { baseUrl: cleanBase, endpoint: cleanBase };
+    if (tpl.alreadyTerminalPattern && new RegExp(tpl.alreadyTerminalPattern, 'i').test(cleanBase)) {
+      return { baseUrl: cleanBase, endpoint: cleanBase };
     }
-    if (secKey === 'stt') {
-      if (/\\/(transcriptions|asr|listen|transcribe)$/i.test(cleanBase)) return { baseUrl: cleanBase, endpoint: cleanBase };
-      if (providerKind === 'fish') return { baseUrl: cleanBase, endpoint: origin + '/v1/asr' };
-      if (providerKind === 'openai-codex') return { baseUrl: cleanBase, endpoint: 'https://chatgpt.com/backend-api/transcribe' };
-      if (providerKind === 'deepgram') return { baseUrl: cleanBase, endpoint: cleanBase + '/listen' };
-      return { baseUrl: cleanBase, endpoint: cleanBase + '/audio/transcriptions' };
+    if (tpl.mode === 'fixed' && tpl.fixedUrl) {
+      return { baseUrl: cleanBase, endpoint: tpl.fixedUrl };
     }
-    if (secKey === 'imageGen') {
-      if (/\\/(images\\/generations|responses|chat\\/completions)$/i.test(cleanBase)) return { baseUrl: cleanBase, endpoint: cleanBase };
-      if (providerKind === 'openrouter') return { baseUrl: cleanBase, endpoint: cleanBase + '/chat/completions' };
-      if (providerKind === 'openai-codex') return { baseUrl: cleanBase, endpoint: cleanBase + '/responses' };
-      if (providerKind === 'fal') return { baseUrl: cleanBase, endpoint: cleanBase };
-      return { baseUrl: cleanBase, endpoint: cleanBase + '/images/generations' };
+    if (tpl.mode === 'origin-path') {
+      return { baseUrl: cleanBase, endpoint: origin + (tpl.path || '') };
     }
-    if (secKey === 'videoGen') {
-      if (/\\/videos$/i.test(cleanBase)) return { baseUrl: cleanBase, endpoint: cleanBase };
-      return { baseUrl: cleanBase, endpoint: cleanBase + '/videos' };
-    }
-    if (secKey === 'realtimeVoice') {
+    if (tpl.mode === 'websocket') {
       var wsBase = cleanBase.replace(/^https:\\/\\//i, 'wss://').replace(/^http:\\/\\//i, 'ws://');
-      var wsUrl = wsBase.slice(-9) === '/realtime' ? wsBase : (wsBase + '/realtime');
+      var suffix = tpl.path || '/realtime';
+      var wsUrl = wsBase.slice(-suffix.length) === suffix ? wsBase : (wsBase + suffix);
       return { baseUrl: wsUrl, endpoint: wsUrl, url: wsUrl };
     }
-    return { baseUrl: cleanBase, endpoint: cleanBase };
+    if (tpl.mode === 'base-as-is') {
+      return { baseUrl: cleanBase, endpoint: cleanBase };
+    }
+    return { baseUrl: cleanBase, endpoint: cleanBase + (tpl.path || '') };
   }
 
   async function loadMedia() {
@@ -6722,18 +6858,12 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
   function getConnDisplayTitle(secKey, conn, providers) {
     if (conn && conn.label && String(conn.label).trim()) return String(conn.label).trim();
     if (secKey === 'webSearch') {
-      var wsMap = {
-        'deepseek-tools': 'DeepSeek',
-        'responses-search': 'Responses',
-        tavily: 'Tavily',
-        brave: 'Brave',
-        serper: 'Serper',
-        exa: 'Exa',
-        duckduckgo: 'DuckDuckGo',
-        'http-json': 'Custom HTTP'
-      };
       var pk = String((conn && conn.provider) || 'duckduckgo').toLowerCase();
-      return wsMap[pk] || pk;
+      var wsList = (MEDIA_PROVIDER_REGISTRY && MEDIA_PROVIDER_REGISTRY.webSearch) || [];
+      for (var wi = 0; wi < wsList.length; wi++) {
+        if (wsList[wi].id === pk || wsList[wi].adapter === pk) return wsList[wi].label;
+      }
+      return pk;
     }
     var prov = conn && conn.providerId ? providers.find(function (p) { return p.id === conn.providerId; }) : null;
     if (prov) return prov.name || prov.id;
@@ -6752,8 +6882,8 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     }
     var prov = conn && conn.providerId ? providers.find(function (p) { return p.id === conn.providerId; }) : null;
     if (prov) return resolveModelBrandKey(prov.name, prov.baseUrl, prov.oauthProviderId || '');
-    if (conn && (conn.provider === 'fish' || String(conn.baseUrl || '').toLowerCase().indexOf('fish.audio') !== -1)) return 'fishaudio';
-    if (conn && (conn.provider === 'openrouter' || String(conn.baseUrl || '').toLowerCase().indexOf('openrouter.ai') !== -1)) return 'openrouter';
+    if (conn && conn.provider) return resolveModelBrandKey(conn.provider, conn.baseUrl || '', '');
+    if (conn && conn.baseUrl) return resolveModelBrandKey('', conn.baseUrl, '');
     return '';
   }
 
@@ -6782,56 +6912,50 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     var keyStoreId = secKey + ':' + conn.id;
 
     if (hasEl('mcActiveConnLabel')) conn.label = val('mcActiveConnLabel');
+    if (hasEl('mcUnifiedProvSelect')) {
+      var upVal = val('mcUnifiedProvSelect');
+      conn.providerId = upVal === '__custom__' ? '' : upVal;
+    }
 
     if (secKey === 'realtimeVoice') {
       if (hasEl('mcRvEnabled')) active.sec.enabled = chk('mcRvEnabled');
-      if (hasEl('mcRvProviderId')) conn.providerId = val('mcRvProviderId') === '__custom__' ? '' : val('mcRvProviderId');
+      if (hasEl('mcRvProviderId')) conn.providerId = val('mcRvProviderId') === '__custom__' ? '' : (val('mcRvProviderId') || conn.providerId || '');
       if (hasEl('mcRvUrl')) { conn.baseUrl = val('mcRvUrl'); conn.url = val('mcRvUrl'); conn.endpoint = val('mcRvUrl'); }
       if (hasEl('mcRvModel')) conn.model = val('mcRvModel');
       if (hasEl('mcRvVoice')) conn.voice = val('mcRvVoice');
-      if (hasEl('mcRvKey') && val('mcRvKey')) state.mediaPendingApiKeys[keyStoreId] = val('mcRvKey');
     } else if (secKey === 'stt') {
       if (hasEl('mcSttEnabled')) active.sec.enabled = chk('mcSttEnabled');
-      if (hasEl('mcSttProviderId')) conn.providerId = val('mcSttProviderId') === '__custom__' ? '' : val('mcSttProviderId');
-      if (hasEl('mcSttProvider')) conn.provider = val('mcSttProvider');
+      if (hasEl('mcSttProviderId')) conn.providerId = val('mcSttProviderId') === '__custom__' ? '' : (val('mcSttProviderId') || conn.providerId || '');
       if (hasEl('mcSttUrl')) { conn.baseUrl = val('mcSttUrl'); conn.endpoint = val('mcSttUrl'); }
       if (hasEl('mcSttModel')) conn.model = val('mcSttModel');
       if (hasEl('mcSttLang')) conn.language = val('mcSttLang');
-      if (hasEl('mcSttKey') && val('mcSttKey')) state.mediaPendingApiKeys[keyStoreId] = val('mcSttKey');
     } else if (secKey === 'tts') {
       if (hasEl('mcTtsEnabled')) active.sec.enabled = chk('mcTtsEnabled');
-      if (hasEl('mcTtsProviderId')) conn.providerId = val('mcTtsProviderId') === '__custom__' ? '' : val('mcTtsProviderId');
-      if (hasEl('mcTtsProvider')) conn.provider = val('mcTtsProvider');
+      if (hasEl('mcTtsProviderId')) conn.providerId = val('mcTtsProviderId') === '__custom__' ? '' : (val('mcTtsProviderId') || conn.providerId || '');
       if (hasEl('mcTtsUrl')) { conn.baseUrl = val('mcTtsUrl'); conn.endpoint = val('mcTtsUrl'); }
       if (hasEl('mcTtsModel')) conn.model = val('mcTtsModel');
       if (hasEl('mcTtsVoice')) { conn.voice = val('mcTtsVoice'); conn.referenceId = val('mcTtsVoice'); }
       if (hasEl('mcTtsSpeed')) conn.speed = Number(val('mcTtsSpeed') || 1.0);
-      if (hasEl('mcTtsKey') && val('mcTtsKey')) state.mediaPendingApiKeys[keyStoreId] = val('mcTtsKey');
     } else if (secKey === 'imageGen') {
       if (hasEl('mcImgEnabled')) active.sec.enabled = chk('mcImgEnabled');
-      if (hasEl('mcImgProviderId')) conn.providerId = val('mcImgProviderId') === '__custom__' ? '' : val('mcImgProviderId');
-      if (hasEl('mcImgProvider')) conn.provider = val('mcImgProvider');
+      if (hasEl('mcImgProviderId')) conn.providerId = val('mcImgProviderId') === '__custom__' ? '' : (val('mcImgProviderId') || conn.providerId || '');
       if (hasEl('mcImgUrl')) conn.baseUrl = val('mcImgUrl');
       if (hasEl('mcImgModel')) conn.model = val('mcImgModel');
       if (hasEl('mcImgSize')) conn.size = val('mcImgSize');
-      if (hasEl('mcImgKey') && val('mcImgKey')) state.mediaPendingApiKeys[keyStoreId] = val('mcImgKey');
     } else if (secKey === 'videoGen') {
       if (hasEl('mcVidEnabled')) active.sec.enabled = chk('mcVidEnabled');
-      if (hasEl('mcVidProviderId')) conn.providerId = val('mcVidProviderId') === '__custom__' ? '' : val('mcVidProviderId');
-      if (hasEl('mcVidProvider')) conn.provider = val('mcVidProvider') || 'openrouter';
+      if (hasEl('mcVidProviderId')) conn.providerId = val('mcVidProviderId') === '__custom__' ? '' : (val('mcVidProviderId') || conn.providerId || '');
       if (hasEl('mcVidUrl')) conn.baseUrl = val('mcVidUrl');
       if (hasEl('mcVidModel')) conn.model = val('mcVidModel');
       if (hasEl('mcVidResolution')) conn.resolution = val('mcVidResolution') || '720p';
       if (hasEl('mcVidAspect')) conn.aspectRatio = val('mcVidAspect') || '16:9';
       if (hasEl('mcVidDuration')) conn.duration = Number(val('mcVidDuration') || 5);
-      if (hasEl('mcVidKey') && val('mcVidKey')) state.mediaPendingApiKeys[keyStoreId] = val('mcVidKey');
     } else if (secKey === 'webSearch') {
       if (hasEl('mcWsEnabled')) active.sec.enabled = chk('mcWsEnabled');
       if (hasEl('mcWsProvider')) conn.provider = val('mcWsProvider');
       if (hasEl('mcWsUrl')) { conn.baseUrl = val('mcWsUrl'); conn.endpoint = val('mcWsUrl'); }
       if (hasEl('mcWsModel')) conn.model = val('mcWsModel');
       if (hasEl('mcWsMax')) conn.maxResults = Number(val('mcWsMax') || 5);
-      if (hasEl('mcWsKey') && val('mcWsKey')) state.mediaPendingApiKeys[keyStoreId] = val('mcWsKey');
     }
     mirrorUiPrimaryToSection(active.sec);
   }
@@ -6872,13 +6996,9 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     payload.enabled = sec.enabled !== false;
     payload.connections = builtConns;
     if (secKey === 'tts') {
-      var voicesCache = state.mediaVoicesCache || {};
-      var ttsCacheKey = primary.providerId || (mediaProviderSupportsFish(null, primary) ? 'fish' : (primary.provider || 'default'));
-      var cachedEntry = voicesCache[ttsCacheKey] || (primary.provider === 'fish' ? voicesCache.fish : null) || null;
-      if (cachedEntry && Array.isArray(cachedEntry.voices) && cachedEntry.voices.length > 0) {
-        payload.voiceCandidates = cachedEntry.voices.slice(0, 40);
-      } else if (Array.isArray(sec.voiceCandidates) && sec.voiceCandidates.length > 0) {
-        payload.voiceCandidates = sec.voiceCandidates.slice(0, 40);
+      var savedCands = getSavedTtsVoicesForConn(sec, primary);
+      if (savedCands.length > 0) {
+        payload.voiceCandidates = savedCands.slice(0, 40);
       }
     }
     return payload;
@@ -6893,26 +7013,63 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     return out;
   }
 
+  var MEDIA_SECTION_EP_KEY = {
+    realtimeVoice: 'realtime',
+    stt: 'stt',
+    tts: 'tts',
+    imageGen: 'image',
+    videoGen: 'video',
+    webSearch: 'webSearch'
+  };
+
+  function applyUnifiedProviderToConn(secKey, conn, pObj, nextModelId) {
+    if (!pObj) {
+      var builtinProv = (secKey === 'stt' || secKey === 'tts') ? 'host-native' : (secKey === 'imageGen' ? 'demo' : (secKey === 'videoGen' ? 'openrouter' : (secKey === 'webSearch' ? 'duckduckgo' : 'openai')));
+      conn.providerId = '';
+      conn.providerName = '';
+      conn.provider = builtinProv;
+      conn.baseUrl = '';
+      conn.endpoint = '';
+      conn.url = '';
+      conn.oauthAccountId = '';
+      conn.hasApiKey = false;
+      return;
+    }
+    var pKind = secKey === 'webSearch'
+      ? (String(pObj.baseUrl || '').toLowerCase().indexOf('deepseek') !== -1 ? 'deepseek-tools' : (conn.provider && conn.provider !== 'duckduckgo' ? conn.provider : 'responses-search'))
+      : detectUiMediaProviderKind(pObj);
+    var derived = secKey === 'webSearch'
+      ? { baseUrl: pObj.baseUrl || '', endpoint: pObj.baseUrl || '', url: pObj.baseUrl || '' }
+      : deriveUiMediaEndpoint(secKey, pKind, pObj.baseUrl || '');
+    var epOverride = pObj.extraEndpoints && pObj.extraEndpoints[MEDIA_SECTION_EP_KEY[secKey]];
+    conn.enabled = true;
+    conn.providerId = pObj.id;
+    conn.providerName = pObj.name || '';
+    conn.provider = pKind;
+    conn.baseUrl = derived.baseUrl || pObj.baseUrl || '';
+    conn.endpoint = epOverride || derived.endpoint || derived.baseUrl || pObj.baseUrl || '';
+    conn.url = (secKey === 'realtimeVoice' && epOverride) ? epOverride : (derived.url || '');
+    conn.oauthAccountId = (pObj.authType === 'oauth' && pObj.oauthAccountId) ? pObj.oauthAccountId : '';
+    conn.hasApiKey = Boolean(pObj.hasApiKey);
+    if (nextModelId) conn.model = nextModelId;
+  }
+
   function renderMediaCapEditorHtml(secKey, sec, conn, connIdx, providers) {
     var advMap = state.mediaAdvOpen || {};
     var findProv = function (pid) { return pid ? providers.find(function (p) { return p.id === pid; }) : null; };
-    var keyPh = function (c, fallback) {
-      var pend = state.mediaPendingApiKeys && state.mediaPendingApiKeys[secKey + ':' + c.id];
-      if (pend) return t('已输入新 Key（保存后生效）', 'New key entered (save to apply)');
-      if (c && c.oauthAccountId) return t('由 OAuth 账号自动托管', 'Managed by linked OAuth account');
-      return hasMediaKeyConfigured(c) ? t('已配置（留空保持不变）', 'Configured (leave blank to keep)') : fallback;
-    };
     var renderLinkedStrip = function (prov, c) {
       if (!prov) return '';
       var bKey = resolveModelBrandKey(prov.name, prov.baseUrl, prov.oauthProviderId || '');
       var badge = prov.authType === 'oauth'
         ? '<span class="badge badge-success">OAuth</span>'
         : (prov.hasApiKey ? '<span class="badge badge-success">API Key</span>' : '<span class="badge badge-warning">' + esc(t('未填 Key', 'No Key')) + '</span>');
+      var hdrCnt = prov.headers && typeof prov.headers === 'object' ? Object.keys(prov.headers).length : 0;
       return (
         '<div class="media-linked-strip">' +
         renderProviderIcon(bKey, 16) +
         '<span style="font-weight:600;color:var(--text-primary);white-space:nowrap">' + esc(prov.name) + '</span>' +
         '<span class="media-linked-strip-url">' + esc((c && (c.endpoint || c.baseUrl)) || prov.baseUrl || '') + '</span>' +
+        (hdrCnt > 0 ? '<span class="badge">' + esc(hdrCnt + ' Headers') + '</span>' : '') +
         badge +
         '</div>'
       );
@@ -6920,18 +7077,42 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     var renderAdvToggle = function (kind, isOpen) {
       return '<button type="button" class="media-adv-toggle" data-toggle-media-adv="' + esc(kind) + '">' +
         (isOpen ? CHEV_UP_SVG : CHEV_DOWN_SVG) +
-        '<span>' + esc(isOpen ? t('收起高级接口覆盖', 'Hide endpoint override') : t('高级 / 独立接口覆盖', 'Advanced / Endpoint override')) + '</span>' +
+        '<span>' + esc(isOpen ? t('收起端点覆盖', 'Hide endpoint override') : t('端点覆盖（可选）', 'Endpoint override (optional)')) + '</span>' +
         '</button>';
     };
 
     var prov = findProv(conn.providerId);
+    var isLegacyStandalone = Boolean(!prov && !conn.providerId && (conn.baseUrl || conn.endpoint || hasMediaKeyConfigured(conn)));
     var advKey = secKey + ':' + conn.id;
-    var isCustomOpen = (!conn.providerId && Boolean(conn.baseUrl || hasMediaKeyConfigured(conn))) || Boolean(advMap[advKey]) || Boolean(advMap[secKey]);
+    var isCustomOpen = isLegacyStandalone || Boolean(advMap[advKey]) || Boolean(advMap[secKey]);
+    var capDef = getMediaCapDef(secKey);
+
+    var unifiedProvRowHtml =
+      '<div class="field-group"><label class="field-label">' + esc(t('统一供应商（复用「模型接入」中的地址、密钥与 Headers）', 'Unified Provider (reuses Model Access URL, API Key & Headers)')) + '</label>' +
+      '<div class="row" style="gap:6px;flex-wrap:nowrap;align-items:center">' +
+      '<select class="select" id="mcUnifiedProvSelect" style="flex:1;min-width:0">' +
+      '<option value="">' + esc(isLegacyStandalone ? t('历史独立连接（兼容模式）', 'Legacy Standalone Connection') : t(capDef.builtinLabelZh, capDef.builtinLabelEn)) + '</option>' +
+      providers.map(function (p) {
+        var authLbl = p.authType === 'oauth' ? 'OAuth' : (p.hasApiKey ? 'Key' : t('无Key', 'No Key'));
+        return '<option value="' + esc(p.id) + '"' + (conn.providerId === p.id ? ' selected' : '') + '>' + esc((p.name || p.id) + ' (' + authLbl + ')') + '</option>';
+      }).join('') +
+      '</select>' +
+      (prov ? '<button type="button" class="btn btn-secondary btn-xs" id="mcEditUnifiedProvBtn" style="flex-shrink:0;height:34px">' + esc(t('编辑供应商', 'Edit Provider')) + '</button>' : '') +
+      '<button type="button" class="btn btn-secondary btn-xs" id="mcNewUnifiedProvBtn" style="flex-shrink:0;height:34px">+ ' + esc(t('自定义供应商', 'Custom Provider')) + '</button>' +
+      '</div>' +
+      (isLegacyStandalone
+        ? '<div class="media-info-strip row" style="margin-top:6px;justify-content:space-between;gap:8px;align-items:center">' +
+          '<span style="font-size:11.5px">' + esc(t('当前为历史独立媒体配置（仍可正常工作），可一键迁移为统一供应商。', 'Running in legacy standalone mode (fully compatible). Promote it to a unified provider anytime.')) + '</span>' +
+          '<button type="button" class="btn btn-xs" id="mcPromoteLegacyBtn" style="flex-shrink:0">' + esc(t('转为统一供应商', 'Promote to Provider')) + '</button>' +
+          '</div>'
+        : '') +
+      '</div>';
 
     var body = '';
     if (secKey === 'realtimeVoice') {
       body =
-        '<div class="field-group"><label class="field-label">' + esc(t('模型（支持搜索与跨服务商快选）', 'Model (searchable picker)')) + '</label>' +
+        unifiedProvRowHtml +
+        '<div class="field-group"><label class="field-label">' + esc(t('模型与音色', 'Model & Voice')) + '</label>' +
         '<div class="row" style="gap:8px;flex-wrap:nowrap">' +
         renderMediaModelPickerTriggerHtml({
           modality: 'realtime',
@@ -6953,11 +7134,11 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           : '') +
         renderAdvToggle(advKey, isCustomOpen) +
         '<div id="mediaAdv_realtimeVoice" class="' + (isCustomOpen ? '' : 'hidden') + '" style="margin-top:8px">' +
-        '<div class="field-group"><label class="field-label">' + esc(t('WebSocket / API 地址', 'Base / WS URL')) + '</label><input class="input mono" id="mcRvUrl" value="' + esc(conn.baseUrl || conn.url || conn.websocketUrl || '') + '" placeholder="wss://api.openai.com/v1/realtime" /></div>' +
-        '<div class="field-group"><label class="field-label">API Key</label><input class="input" id="mcRvKey" type="password" value="" autocomplete="new-password" placeholder="' + esc(keyPh(conn, 'sk-...')) + '" /></div>' +
+        '<div class="field-group"><label class="field-label">' + esc(t('WebSocket / API 端点覆盖', 'WS / API Endpoint Override')) + '</label><input class="input mono" id="mcRvUrl" value="' + esc(conn.baseUrl || conn.url || conn.websocketUrl || '') + '" placeholder="wss://api.openai.com/v1/realtime" /></div>' +
         '</div>';
     } else if (secKey === 'stt') {
       body =
+        unifiedProvRowHtml +
         '<div class="field-group"><label class="field-label">' + esc(t('模型与识别语言', 'Model & Language')) + '</label>' +
         '<div class="row" style="gap:8px;flex-wrap:nowrap">' +
         renderMediaModelPickerTriggerHtml({
@@ -6977,10 +7158,8 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         renderLinkedStrip(prov, conn) +
         renderAdvToggle(advKey, isCustomOpen) +
         '<div id="mediaAdv_stt" class="' + (isCustomOpen ? '' : 'hidden') + '" style="margin-top:8px">' +
-        '<div class="row"><div class="field-group" style="width:140px"><label class="field-label">' + esc(t('协议类型', 'Protocol')) + '</label><select class="select" id="mcSttProvider">' +
-        ['host-native', 'openrouter', 'openai', 'openai-codex', 'fish', 'groq', 'deepgram', 'custom'].map(function (p) { return '<option value="' + p + '"' + ((conn.provider || 'host-native') === p ? ' selected' : '') + '>' + p + '</option>'; }).join('') +
-        '</select></div><div class="field-group" style="flex:1"><label class="field-label">' + esc(t('接口地址', 'Base URL')) + '</label><input class="input mono" id="mcSttUrl" value="' + esc(conn.baseUrl || conn.endpoint || '') + '" placeholder="https://api.openai.com/v1" /></div></div>' +
-        '<div class="field-group"><label class="field-label">API Key</label><input class="input" id="mcSttKey" type="password" value="" autocomplete="new-password" placeholder="' + esc(keyPh(conn, 'sk-...')) + '" /></div>' +
+        '<div class="field-group"><label class="field-label">' + esc(t('STT 端点覆盖', 'STT Endpoint Override')) + '</label><input class="input mono" id="mcSttUrl" value="' + esc(conn.baseUrl || conn.endpoint || '') + '" placeholder="https://api.openai.com/v1/audio/transcriptions" /></div>' +
+        '</div>' +
         '</div>' +
         '<div class="media-test-box">' +
         '<div class="media-test-box-title"><span>' + esc(t('实测语音识别', 'Live Transcription Test')) + '</span></div>' +
@@ -6993,12 +7172,21 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         '<div id="sttResultSlot">' + renderSttResultHtml() + '</div>' +
         '</div>';
     } else if (secKey === 'tts') {
-      var voicesCache = state.mediaVoicesCache || {};
-      var ttsCacheKey = conn.providerId || (mediaProviderSupportsFish(prov, conn) ? 'fish' : (conn.provider || 'default'));
-      var cachedVoicesEntry = voicesCache[ttsCacheKey] || (mediaProviderSupportsFish(prov, conn) ? voicesCache.fish : null) || null;
-      var fetchedVoices = (cachedVoicesEntry && Array.isArray(cachedVoicesEntry.voices)) ? cachedVoicesEntry.voices : [];
-      var isFishTts = mediaProviderSupportsFish(prov, conn);
+      var ttsProvKind = String(conn.provider || (prov ? detectUiMediaProviderKind(prov) : 'host-native')).toLowerCase();
+      var ttsDesc = getUiMediaProvDesc(ttsProvKind);
+      var ttsMeta = (ttsDesc && ttsDesc.tts) || { supportsManualVoiceInput: true, supportsVoiceFetch: false };
+      var fetchedVoices = getSavedTtsVoicesForConn(sec, conn);
+      var hasSelfVoices = fetchedVoices.some(function (v) { return Boolean(v && v.isSelf); });
       var curVoiceVal = String(conn.voice || conn.referenceId || '');
+      var voiceDefaultFallback = ttsMeta.defaultVoice != null ? String(ttsMeta.defaultVoice) : '';
+      var voiceLabelText = ttsMeta.voiceInputLabelZh
+        ? t(ttsMeta.voiceInputLabelZh, ttsMeta.voiceInputLabel || ttsMeta.voiceInputLabelZh)
+        : t('当前默认音色 (Voice ID / Reference ID)', 'Default Voice (Voice ID / Reference ID)');
+      var voicePhText = ttsMeta.voiceInputPlaceholderZh
+        ? t(ttsMeta.voiceInputPlaceholderZh, ttsMeta.voiceInputPlaceholder || ttsMeta.voiceInputPlaceholderZh)
+        : t('输入任意 Voice ID / Reference ID，或从下方列表点选', 'Enter any Voice ID / Reference ID or pick from saved list below');
+      var defaultModelFallback = (ttsDesc && ttsDesc.defaultModels && ttsDesc.defaultModels.tts) || 'tts-1';
+      var baseUrlPlaceholder = (ttsDesc && ttsDesc.placeholderBaseUrl && ttsDesc.placeholderBaseUrl.tts) || 'https://api.openai.com/v1';
       var voiceQueryLow = String(state.ttsVoiceQuery || '').trim().toLowerCase();
       var visibleVoices = fetchedVoices.filter(function (v) {
         if (state.ttsVoiceScope === 'self' && !v.isSelf) return false;
@@ -7012,13 +7200,15 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       fetchedVoices.forEach(function (v) {
         if (v && v.id) savedIdSet[String(v.id)] = true;
         if (v && v.referenceId) savedIdSet[String(v.referenceId)] = true;
+        if (v && v.voice) savedIdSet[String(v.voice)] = true;
       });
       var previewCandidates = Array.isArray(state.ttsFetchedPreview) ? state.ttsFetchedPreview : null;
       var previewSelMap = state.ttsFetchSelectedIds || {};
       var selectedAddCount = 0;
       if (previewCandidates) {
         previewCandidates.forEach(function (v) {
-          if (v && v.id && !savedIdSet[String(v.id)] && previewSelMap[String(v.id)]) selectedAddCount++;
+          var vid = String((v && (v.id || v.referenceId || v.voice)) || '');
+          if (vid && !savedIdSet[vid] && previewSelMap[vid]) selectedAddCount++;
         });
       }
       var previewPanelHtml = previewCandidates
@@ -7031,7 +7221,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           '</div></div>' +
           (previewCandidates.length > 0
             ? '<div data-keep-scroll="tts-fetch-list" style="display:flex;flex-direction:column;gap:5px;max-height:200px;overflow-y:auto">' + previewCandidates.slice(0, 40).map(function (v) {
-                var vid = String(v.id || v.referenceId || '');
+                var vid = String(v.id || v.referenceId || v.voice || '');
                 var already = Boolean(savedIdSet[vid]);
                 var checked = !already && Boolean(previewSelMap[vid]);
                 var langStr = (v.languages && v.languages.length > 0) ? v.languages.join(',') : '';
@@ -7052,51 +7242,59 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           '<button type="button" class="btn btn-xs" id="ttsPreviewConfirmBtn"' + (selectedAddCount === 0 ? ' disabled' : '') + '>' + esc(t('确认添加到列表 (+' + selectedAddCount + ')', 'Add Selected (+' + selectedAddCount + ')')) + '</button>' +
           '</div></div>'
         : '';
-      var curVoiceObj = curVoiceVal ? fetchedVoices.find(function (v) { return v && (v.id === curVoiceVal || v.referenceId === curVoiceVal); }) : null;
-      var isManageMode = Boolean(state.ttsEditVoicesMode);
-      var voicePanelHtml = (fetchedVoices.length > 0 || isFishTts)
-        ? '<div class="media-voice-panel' + (isManageMode ? ' media-voice-manage-active' : '') + '">' +
-          '<div class="row" style="gap:6px;flex-wrap:wrap;justify-content:space-between">' +
-          '<div class="row" style="gap:5px;align-items:center">' +
-          '<span style="font-size:11.5px;color:var(--text-secondary);font-weight:600">' + esc(t('已保存音色 (' + fetchedVoices.length + ')', 'Saved Voices (' + fetchedVoices.length + ')')) + '</span>' +
-          (isFishTts
-            ? '<button type="button" class="mq-filter-tab' + (state.ttsVoiceScope === 'all' ? ' active' : '') + '" data-tts-voice-scope="all">' + esc(t('全部', 'All')) + '</button>' +
-              '<button type="button" class="mq-filter-tab' + (state.ttsVoiceScope === 'self' ? ' active' : '') + '" data-tts-voice-scope="self">' + esc(t('我的音色', 'Mine')) + '</button>'
-            : '') +
-          (fetchedVoices.length > 0
-            ? '<button type="button" class="btn btn-secondary btn-xs" id="ttsToggleManageVoicesBtn" style="height:22px;padding:0 8px;font-size:11px">' + esc(isManageMode ? t('完成', 'Done') : t('管理列表', 'Manage')) + '</button>'
-            : '') +
-          '</div>' +
-          (fetchedVoices.length > 4 ? '<input class="input" id="ttsVoiceSearchInput" style="width:140px;height:24px;font-size:11px;border-radius:7px;padding:0 8px" value="' + esc(state.ttsVoiceQuery || '') + '" placeholder="' + esc(t('筛选已保存...', 'Filter saved...')) + '" />' : '') +
-          '</div>' +
-          (visibleVoices.length > 0
-            ? '<div class="media-voice-grid" data-keep-scroll="tts-voice-grid">' + visibleVoices.slice(0, 60).map(function (v) {
-                var vid = String(v.referenceId || v.id || '');
-                var vname = String(v.name || vid);
-                var isSel = curVoiceVal && (curVoiceVal === v.id || curVoiceVal === v.referenceId);
-                var isPlay = state.ttsPlayingVoiceId === vid;
-                var isLoad = state.ttsLoadingVoiceId === vid;
-                return '<div class="media-voice-chip' + (isSel ? ' active' : '') + '" data-pick-tts-voice="' + esc(vid) + '" role="button" tabindex="0" title="' + esc(v.description || vid) + '">' +
-                  '<div class="media-voice-chip-head">' +
-                  '<span class="media-voice-chip-name">' + esc(vname) + '</span>' +
-                  '<span class="media-voice-chip-actions">' +
-                  '<button type="button" class="media-voice-play-btn' + (isPlay ? ' playing' : '') + (isLoad ? ' loading' : '') + '" data-play-tts-voice="' + esc(vid) + '" data-play-tts-name="' + esc(vname) + '" data-play-tts-url="' + esc(v.previewUrl || '') + '" title="' + esc(isPlay ? t('停止试听', 'Stop') : t('试听', 'Preview')) + '">' + (isLoad ? '&#8230;' : (isPlay ? '&#9632;' : '&#9654;')) + '</button>' +
-                  (isManageMode ? '<button type="button" class="media-voice-del-btn" data-remove-tts-voice="' + esc(vid) + '" data-remove-tts-name="' + esc(vname) + '" title="' + esc(t('从列表移除', 'Remove')) + '">&times;</button>' : '') +
-                  '</span></div>' +
-                  '<span class="media-voice-chip-meta">' + esc(vid.slice(0, 14) + (v.languages && v.languages[0] ? (' · ' + v.languages[0]) : '')) + '</span>' +
-                  '</div>';
-              }).join('') + '</div>'
-            : '<div style="font-size:11.5px;color:var(--text-muted);margin-top:6px">' + esc(fetchedVoices.length > 0 ? t('无匹配音色', 'No matching voices') : t('暂无已保存音色，请在上方选择语言后点击「一键获取音色」。', 'No saved voices yet — choose a language and click Fetch Voices.')) + '</div>') +
-          '</div>'
+      var fetchNoticeHtml = state.ttsFetchNotice
+        ? '<div class="media-info-strip" style="margin-top:8px">' + esc(state.ttsFetchNotice) + '</div>'
         : '';
+      var curVoiceObj = curVoiceVal ? fetchedVoices.find(function (v) { return v && (v.id === curVoiceVal || v.referenceId === curVoiceVal || v.voice === curVoiceVal); }) : null;
+      var isManageMode = Boolean(state.ttsEditVoicesMode);
+      var voicePanelHtml =
+        '<div class="media-voice-panel' + (isManageMode ? ' media-voice-manage-active' : '') + '">' +
+        '<div class="row" style="gap:6px;flex-wrap:wrap;justify-content:space-between">' +
+        '<div class="row" style="gap:5px;align-items:center">' +
+        '<span style="font-size:11.5px;color:var(--text-secondary);font-weight:600">' + esc(t('已保存音色 (' + fetchedVoices.length + ')', 'Saved Voices (' + fetchedVoices.length + ')')) + '</span>' +
+        (hasSelfVoices
+          ? '<button type="button" class="mq-filter-tab' + (state.ttsVoiceScope === 'all' ? ' active' : '') + '" data-tts-voice-scope="all">' + esc(t('全部', 'All')) + '</button>' +
+            '<button type="button" class="mq-filter-tab' + (state.ttsVoiceScope === 'self' ? ' active' : '') + '" data-tts-voice-scope="self">' + esc(t('我的音色', 'Mine')) + '</button>'
+          : '') +
+        (fetchedVoices.length > 0
+          ? '<button type="button" class="btn btn-secondary btn-xs" id="ttsToggleManageVoicesBtn" style="height:22px;padding:0 8px;font-size:11px">' + esc(isManageMode ? t('完成', 'Done') : t('管理列表', 'Manage')) + '</button>'
+          : '') +
+        '</div>' +
+        (fetchedVoices.length > 4 ? '<input class="input" id="ttsVoiceSearchInput" style="width:140px;height:24px;font-size:11px;border-radius:7px;padding:0 8px" value="' + esc(state.ttsVoiceQuery || '') + '" placeholder="' + esc(t('筛选已保存...', 'Filter saved...')) + '" />' : '') +
+        '</div>' +
+        '<div class="row" style="gap:6px;flex-wrap:nowrap;margin-top:6px">' +
+        '<input class="input mono" id="ttsManualVoiceId" style="flex:1;min-width:0;height:28px;font-size:11.5px" value="' + esc(state.ttsManualVoiceId || '') + '" placeholder="' + esc(t('手动输入任意 Voice ID / Reference ID...', 'Manual Voice ID / Reference ID...')) + '" />' +
+        '<input class="input" id="ttsManualVoiceName" style="width:120px;height:28px;font-size:11.5px;flex-shrink:0" value="' + esc(state.ttsManualVoiceName || '') + '" placeholder="' + esc(t('显示名称（可选）', 'Name (optional)')) + '" />' +
+        '<button type="button" class="btn btn-secondary btn-xs" id="ttsAddManualVoiceBtn" style="height:28px;flex-shrink:0">' + esc(t('添加音色', 'Add Voice')) + '</button>' +
+        '</div>' +
+        (visibleVoices.length > 0
+          ? '<div class="media-voice-grid" data-keep-scroll="tts-voice-grid">' + visibleVoices.slice(0, 60).map(function (v) {
+              var vid = String(v.voice || v.referenceId || v.id || '');
+              var vname = String(v.name || vid);
+              var isSel = curVoiceVal && (curVoiceVal === v.id || curVoiceVal === v.referenceId || curVoiceVal === v.voice);
+              var isPlay = state.ttsPlayingVoiceId === vid;
+              var isLoad = state.ttsLoadingVoiceId === vid;
+              return '<div class="media-voice-chip' + (isSel ? ' active' : '') + '" data-pick-tts-voice="' + esc(vid) + '" role="button" tabindex="0" title="' + esc(v.description || vid) + '">' +
+                '<div class="media-voice-chip-head">' +
+                '<span class="media-voice-chip-name">' + esc(vname) + '</span>' +
+                '<span class="media-voice-chip-actions">' +
+                '<button type="button" class="media-voice-play-btn' + (isPlay ? ' playing' : '') + (isLoad ? ' loading' : '') + '" data-play-tts-voice="' + esc(vid) + '" data-play-tts-name="' + esc(vname) + '" data-play-tts-url="' + esc(v.previewUrl || '') + '" title="' + esc(isPlay ? t('停止试听', 'Stop') : t('试听', 'Preview')) + '">' + (isLoad ? '&#8230;' : (isPlay ? '&#9632;' : '&#9654;')) + '</button>' +
+                (isManageMode ? '<button type="button" class="media-voice-del-btn" data-remove-tts-voice="' + esc(vid) + '" data-remove-tts-name="' + esc(vname) + '" title="' + esc(t('从列表移除', 'Remove')) + '">&times;</button>' : '') +
+                '</span></div>' +
+                '<span class="media-voice-chip-meta">' + esc(vid.slice(0, 14) + (v.languages && v.languages[0] ? (' · ' + v.languages[0]) : '')) + '</span>' +
+                '</div>';
+            }).join('') + '</div>'
+          : '<div style="font-size:11.5px;color:var(--text-muted);margin-top:6px">' + esc(fetchedVoices.length > 0 ? t('无匹配音色', 'No matching voices') : t('暂无已保存音色，可点击「一键获取音色」或在上方手动添加任意 Voice ID。', 'No saved voices yet — click Fetch Voices or add any Voice ID manually above.')) + '</div>') +
+        '</div>';
 
       body =
+        unifiedProvRowHtml +
         '<div class="field-group"><label class="field-label">' + esc(t('模型与语速', 'Model & Speed')) + '</label>' +
         '<div class="row" style="gap:8px;flex-wrap:nowrap">' +
         renderMediaModelPickerTriggerHtml({
           modality: 'tts',
           providerId: conn.providerId || '',
-          model: conn.model || (isFishTts ? 's3-pro-free' : 'tts-1'),
+          model: conn.model || defaultModelFallback,
           providerInputId: 'mcTtsProviderId',
           modelInputId: 'mcTtsModel',
           triggerId: 'mcTtsModelPickerBtn',
@@ -7108,17 +7306,20 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         '<input class="input" id="mcTtsSpeed" type="number" step="0.1" min="0.5" max="2.5" style="width:76px;height:34px;flex-shrink:0" value="' + esc(String(conn.speed != null ? conn.speed : 1.0)) + '" title="' + esc(t('语速', 'Speed')) + '" />' +
         '</div></div>' +
         renderLinkedStrip(prov, conn) +
-        '<div class="field-group"><label class="field-label">' + esc(isFishTts ? t('当前默认音色 (Fish Audio reference_id)', 'Default Voice (Fish Audio reference_id)') : t('当前默认音色 (Voice)', 'Default Voice')) + '<span id="ttsSelectedVoiceBadge" class="media-voice-active-pill' + (curVoiceObj ? '' : ' hidden') + '">' + esc(curVoiceObj ? curVoiceObj.name : '') + '</span></label>' +
-        '<input class="input mono" id="mcTtsVoice" style="width:100%;height:34px" value="' + esc(curVoiceVal || (isFishTts ? '' : 'alloy')) + '" placeholder="' + esc(isFishTts ? t('粘贴 reference_id 或从下方列表点选', 'Paste reference_id or pick from saved list below') : 'alloy') + '" />' +
-        '<div class="row" style="gap:6px;flex-wrap:nowrap;margin-top:8px">' +
-        '<select class="select" id="ttsFetchLangSelect" style="width:108px;height:32px;flex-shrink:0" title="' + esc(t('获取音色语言', 'Voice language')) + '">' +
-        [['zh', t('中文', 'Chinese')], ['en', t('英文', 'English')], ['ja', t('日语', 'Japanese')], ['ko', t('韩语', 'Korean')], ['', t('全部语言', 'All')]].map(function (opt) {
-          return '<option value="' + opt[0] + '"' + (String(state.ttsFetchLang) === opt[0] ? ' selected' : '') + '>' + esc(opt[1]) + '</option>';
-        }).join('') +
-        '</select>' +
-        '<input class="input" id="ttsFetchQueryInput" style="flex:1;min-width:0;height:32px;font-size:12px" value="' + esc(state.ttsFetchQuery || '') + '" placeholder="' + esc(t('关键词筛选（可选）', 'Keyword filter (optional)')) + '" />' +
-        '<button type="button" class="btn btn-secondary btn-sm" style="gap:5px;flex-shrink:0;height:32px" id="fetchTtsVoicesBtn">' + REFRESH_SVG + '<span>' + esc(t('一键获取音色', 'Fetch Voices')) + '</span></button>' +
-        '</div>' +
+        '<div class="field-group"><label class="field-label">' + esc(voiceLabelText) + '<span id="ttsSelectedVoiceBadge" class="media-voice-active-pill' + (curVoiceObj ? '' : ' hidden') + '">' + esc(curVoiceObj ? curVoiceObj.name : '') + '</span></label>' +
+        '<input class="input mono" id="mcTtsVoice" style="width:100%;height:34px" value="' + esc(curVoiceVal || voiceDefaultFallback) + '" placeholder="' + esc(voicePhText) + '" />' +
+        (ttsMeta.supportsVoiceFetch !== false
+          ? '<div class="row" style="gap:6px;flex-wrap:nowrap;margin-top:8px">' +
+            '<select class="select" id="ttsFetchLangSelect" style="width:108px;height:32px;flex-shrink:0" title="' + esc(t('获取音色语言', 'Voice language')) + '">' +
+            [['zh', t('中文', 'Chinese')], ['en', t('英文', 'English')], ['ja', t('日语', 'Japanese')], ['ko', t('韩语', 'Korean')], ['', t('全部语言', 'All')]].map(function (opt) {
+              return '<option value="' + opt[0] + '"' + (String(state.ttsFetchLang) === opt[0] ? ' selected' : '') + '>' + esc(opt[1]) + '</option>';
+            }).join('') +
+            '</select>' +
+            '<input class="input" id="ttsFetchQueryInput" style="flex:1;min-width:0;height:32px;font-size:12px" value="' + esc(state.ttsFetchQuery || '') + '" placeholder="' + esc(t('关键词筛选（可选）', 'Keyword filter (optional)')) + '" />' +
+            '<button type="button" class="btn btn-secondary btn-sm" style="gap:5px;flex-shrink:0;height:32px" id="fetchTtsVoicesBtn">' + REFRESH_SVG + '<span>' + esc(t('一键获取音色', 'Fetch Voices')) + '</span></button>' +
+            '</div>'
+          : '') +
+        fetchNoticeHtml +
         previewPanelHtml +
         voicePanelHtml +
         '</div>' +
@@ -7132,13 +7333,11 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         '</div>' +
         renderAdvToggle(advKey, isCustomOpen) +
         '<div id="mediaAdv_tts" class="' + (isCustomOpen ? '' : 'hidden') + '" style="margin-top:8px">' +
-        '<div class="row"><div class="field-group" style="width:140px"><label class="field-label">' + esc(t('协议类型', 'Protocol')) + '</label><select class="select" id="mcTtsProvider">' +
-        ['host-native', 'openrouter', 'openai', 'openai-codex', 'fish', 'elevenlabs', 'edge', 'custom'].map(function (p) { return '<option value="' + p + '"' + ((conn.provider || 'host-native') === p ? ' selected' : '') + '>' + p + '</option>'; }).join('') +
-        '</select></div><div class="field-group" style="flex:1"><label class="field-label">' + esc(t('接口地址', 'Base URL')) + '</label><input class="input mono" id="mcTtsUrl" value="' + esc(conn.baseUrl || conn.endpoint || '') + '" placeholder="https://api.fish.audio/v1" /></div></div>' +
-        '<div class="field-group"><label class="field-label">API Key</label><input class="input" id="mcTtsKey" type="password" value="" autocomplete="new-password" placeholder="' + esc(keyPh(conn, 'sk-...')) + '" /></div>' +
+        '<div class="field-group"><label class="field-label">' + esc(t('TTS 端点覆盖', 'TTS Endpoint Override')) + '</label><input class="input mono" id="mcTtsUrl" value="' + esc(conn.baseUrl || conn.endpoint || '') + '" placeholder="' + esc(baseUrlPlaceholder) + '" /></div>' +
         '</div>';
     } else if (secKey === 'imageGen') {
       body =
+        unifiedProvRowHtml +
         '<div class="field-group"><label class="field-label">' + esc(t('模型与尺寸', 'Model & Size')) + '</label>' +
         '<div class="row" style="gap:8px;flex-wrap:nowrap">' +
         renderMediaModelPickerTriggerHtml({
@@ -7160,10 +7359,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         renderLinkedStrip(prov, conn) +
         renderAdvToggle(advKey, isCustomOpen) +
         '<div id="mediaAdv_imageGen" class="' + (isCustomOpen ? '' : 'hidden') + '" style="margin-top:8px">' +
-        '<div class="row"><div class="field-group" style="width:140px"><label class="field-label">' + esc(t('协议类型', 'Protocol')) + '</label><select class="select" id="mcImgProvider">' +
-        ['openrouter', 'openai', 'openai-codex', 'demo', 'fal', 'replicate', 'custom'].map(function (p) { return '<option value="' + p + '"' + ((conn.provider || 'openai') === p ? ' selected' : '') + '>' + p + '</option>'; }).join('') +
-        '</select></div><div class="field-group" style="flex:1"><label class="field-label">' + esc(t('接口地址', 'Base URL')) + '</label><input class="input mono" id="mcImgUrl" value="' + esc(conn.baseUrl || '') + '" placeholder="https://api.openai.com/v1" /></div></div>' +
-        '<div class="field-group"><label class="field-label">API Key</label><input class="input" id="mcImgKey" type="password" value="" autocomplete="new-password" placeholder="' + esc(keyPh(conn, 'sk-...')) + '" /></div>' +
+        '<div class="field-group"><label class="field-label">' + esc(t('生图端点覆盖', 'Image Endpoint Override')) + '</label><input class="input mono" id="mcImgUrl" value="' + esc(conn.baseUrl || '') + '" placeholder="https://api.openai.com/v1/images/generations" /></div>' +
         '</div>' +
         '<div class="media-test-box">' +
         '<div class="media-test-box-title"><span>' + esc(t('实测生成图片', 'Live Image Generation Test')) + '</span></div>' +
@@ -7175,6 +7371,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         '</div>';
     } else if (secKey === 'videoGen') {
       body =
+        unifiedProvRowHtml +
         '<div class="field-group"><label class="field-label">' + esc(t('模型（支持 OpenRouter Veo / Seedance / Sora / Kling 等）', 'Model (OpenRouter Veo / Seedance / Sora / Kling)')) + '</label>' +
         renderMediaModelPickerTriggerHtml({
           modality: 'video',
@@ -7201,10 +7398,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         '</div>' +
         renderAdvToggle(advKey, isCustomOpen) +
         '<div id="mediaAdv_videoGen" class="' + (isCustomOpen ? '' : 'hidden') + '" style="margin-top:8px">' +
-        '<div class="row"><div class="field-group" style="width:140px"><label class="field-label">' + esc(t('协议类型', 'Protocol')) + '</label><select class="select" id="mcVidProvider">' +
-        ['openrouter', 'openai', 'custom'].map(function (p) { return '<option value="' + p + '"' + ((conn.provider || 'openrouter') === p ? ' selected' : '') + '>' + p + '</option>'; }).join('') +
-        '</select></div><div class="field-group" style="flex:1"><label class="field-label">' + esc(t('接口地址', 'Base URL')) + '</label><input class="input mono" id="mcVidUrl" value="' + esc(conn.baseUrl || '') + '" placeholder="https://openrouter.ai/api/v1" /></div></div>' +
-        '<div class="field-group"><label class="field-label">API Key</label><input class="input" id="mcVidKey" type="password" value="" autocomplete="new-password" placeholder="' + esc(keyPh(conn, 'sk-or-v1-...')) + '" /></div>' +
+        '<div class="field-group"><label class="field-label">' + esc(t('视频端点覆盖', 'Video Endpoint Override')) + '</label><input class="input mono" id="mcVidUrl" value="' + esc(conn.baseUrl || '') + '" placeholder="https://openrouter.ai/api/v1/videos" /></div>' +
         '</div>' +
         '<div class="media-test-box" style="margin-top:10px">' +
         '<div class="media-test-box-title"><span>' + esc(t('实测生成视频', 'Live Video Generation Test')) + '</span></div>' +
@@ -7217,32 +7411,22 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     } else if (secKey === 'webSearch') {
       var ws = conn;
       var curWsProv = String(ws.provider || 'duckduckgo').trim();
-      var opts = [
-        ['deepseek-tools', 'DeepSeek Tools'],
-        ['responses-search', 'Responses Search (OpenAI / Proxy)'],
-        ['tavily', 'Tavily'],
-        ['brave', 'Brave Search'],
-        ['serper', 'Serper'],
-        ['exa', 'Exa'],
-        ['duckduckgo', 'DuckDuckGo'],
-        ['http-json', 'Custom (HTTP JSON)']
-      ];
-      if (curWsProv && !opts.some(function (entry) { return entry[0] === curWsProv; })) {
-        opts.push([curWsProv, curWsProv]);
-      }
+      var opts = getUiWebSearchProtocols(curWsProv);
       body =
+        unifiedProvRowHtml +
+        renderLinkedStrip(prov, conn) +
         '<div class="row" style="gap:8px">' +
-        '<div class="field-group" style="flex:1"><label class="field-label">' + esc(t('搜索引擎', 'Provider')) + '</label>' +
+        '<div class="field-group" style="flex:1"><label class="field-label">' + esc(t('搜索适配器', 'Search Adapter')) + '</label>' +
         '<select class="select" id="mcWsProvider">' +
         opts.map(function (entry) { return '<option value="' + esc(entry[0]) + '"' + (curWsProv === entry[0] ? ' selected' : '') + '>' + esc(entry[1]) + '</option>'; }).join('') +
         '</select></div>' +
-        '<div class="field-group" style="width:110px"><label class="field-label">' + esc(t('最大条数', 'Max Results')) + '</label><input class="input" id="mcWsMax" type="number" min="1" max="20" value="' + esc(String(conn.maxResults || 5)) + '" /></div>' +
+        '<div class="field-group" style="width:150px"><label class="field-label">' + esc(t('模型（可选）', 'Model (optional)')) + '</label><input class="input mono" id="mcWsModel" value="' + esc(conn.model || '') + '" placeholder="grok/grok-4.7" /></div>' +
+        '<div class="field-group" style="width:96px"><label class="field-label">' + esc(t('最大条数', 'Max')) + '</label><input class="input" id="mcWsMax" type="number" min="1" max="20" value="' + esc(String(conn.maxResults || 5)) + '" /></div>' +
         '</div>' +
-        '<div class="row" style="gap:8px">' +
-        '<div class="field-group" style="flex:1"><label class="field-label">' + esc(t('接口地址', 'Base URL')) + '</label><input class="input mono" id="mcWsUrl" value="' + esc(conn.baseUrl || conn.endpoint || '') + '" placeholder="https://api.exa.ai" /></div>' +
-        '<div class="field-group" style="width:160px"><label class="field-label">' + esc(t('模型（可选）', 'Model (optional)')) + '</label><input class="input mono" id="mcWsModel" value="' + esc(conn.model || '') + '" placeholder="grok/grok-4.7" /></div>' +
+        renderAdvToggle(advKey, isCustomOpen) +
+        '<div id="mediaAdv_webSearch" class="' + (isCustomOpen ? '' : 'hidden') + '" style="margin-top:8px">' +
+        '<div class="field-group"><label class="field-label">' + esc(t('搜索端点覆盖', 'Search Endpoint Override')) + '</label><input class="input mono" id="mcWsUrl" value="' + esc(conn.baseUrl || conn.endpoint || '') + '" placeholder="https://api.exa.ai" /></div>' +
         '</div>' +
-        '<div class="field-group"><label class="field-label">API Key</label><input class="input" id="mcWsKey" type="password" value="" autocomplete="new-password" placeholder="' + esc(keyPh(conn, 'tvly-...')) + '" /></div>' +
         '<div class="media-test-box">' +
         '<div class="media-test-box-title"><span>' + esc(t('实测联网搜索', 'Live Web Search Test')) + '</span></div>' +
         '<div class="row" style="gap:6px;flex-wrap:nowrap">' +
@@ -7272,6 +7456,109 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '</div>' +
       '</div>'
     );
+  }
+
+  function getMediaShortcutPresetById(id) {
+    var list = (MEDIA_PROVIDER_REGISTRY && MEDIA_PROVIDER_REGISTRY.shortcuts) || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === id) return list[i];
+    }
+    return null;
+  }
+
+  function openMediaShortcutModal(shortcut) {
+    if (!shortcut) return;
+    var providers = (state.modelResp && state.modelResp.config && state.modelResp.config.providers) || [];
+    var existingProv = providers.find(function (p) {
+      return p.id === ('prov-' + shortcut.catalogPresetId) || p.id === shortcut.id;
+    }) || null;
+    var extraKeys = shortcut.extraEndpoints ? Object.keys(shortcut.extraEndpoints) : [];
+    var hasVoiceAction = (shortcut.quickActions || []).some(function (qa) { return qa.action === 'fetch-voices'; });
+    var voiceActionObj = hasVoiceAction ? shortcut.quickActions.find(function (qa) { return qa.action === 'fetch-voices'; }) : null;
+
+    var secChecksHtml = (shortcut.bindings || []).map(function (b) {
+      var cap = getMediaCapDef(b.section);
+      return '<label class="row" style="gap:6px;font-size:12.5px;padding:6px 10px;border:1px solid var(--border-subtle);border-radius:8px;cursor:pointer">' +
+        '<input type="checkbox" data-sc-section="' + esc(b.section) + '" checked />' +
+        '<span><strong>' + esc(t(cap.titleZh, cap.titleEn)) + '</strong> · <span class="mono" style="font-size:11.5px;color:var(--text-muted)">' + esc(b.model) + '</span></span>' +
+        '</label>';
+    }).join('');
+
+    var body =
+      '<form id="mediaShortcutForm" class="stack" style="gap:12px">' +
+      '<div class="row" style="gap:10px;align-items:center">' +
+      '<div class="provider-card-icon">' + renderProviderIcon(shortcut.iconKey || shortcut.providerKind, 22) + '</div>' +
+      '<div style="flex:1;min-width:0">' +
+      '<div style="font-weight:600;font-size:14px">' + esc(t(shortcut.nameZh, shortcut.name)) + '</div>' +
+      '<div style="font-size:12px;color:var(--text-muted)">' + esc(t(shortcut.descriptionZh, shortcut.description)) + '</div>' +
+      '</div></div>' +
+      '<div class="field-group"><label class="field-label">' + esc(t('API Key（将同步写入「模型接入」供应商）', 'API Key (saved to unified Model Access provider)')) + '</label>' +
+      '<input class="input" id="scApiKey" type="password" value="" autocomplete="new-password" placeholder="' + esc(existingProv && existingProv.hasApiKey ? t('已配置密钥（留空自动复用）', 'Key already configured — leave blank to reuse') : (shortcut.requiresKey ? 'sk-...' : t('可选', 'Optional'))) + '" /></div>' +
+      '<div class="field-group"><label class="field-label">Base URL</label><input class="input mono" id="scBaseUrl" value="' + esc((existingProv && existingProv.baseUrl) || shortcut.baseUrl || '') + '" /></div>' +
+      (extraKeys.length > 0
+        ? '<div class="field-group"><label class="field-label">' + esc(t('预置能力端点（将自动写入供应商 extraEndpoints）', 'Preset Capability Endpoints')) + '</label>' +
+          '<div class="stack" style="gap:4px;font-size:11.5px">' +
+          extraKeys.map(function (ek) {
+            return '<div class="row" style="gap:8px"><span class="badge">' + esc(ek) + '</span><span class="mono" style="color:var(--text-secondary)">' + esc(shortcut.extraEndpoints[ek]) + '</span></div>';
+          }).join('') +
+          '</div></div>'
+        : '') +
+      '<div class="field-group"><label class="field-label">' + esc(t('一键绑定到以下媒体能力', 'Capabilities to bind')) + '</label><div class="stack" style="gap:6px">' + secChecksHtml + '</div></div>' +
+      (voiceActionObj
+        ? '<label class="row" style="gap:6px;font-size:12.5px;cursor:pointer"><input type="checkbox" id="scAutoFetchVoices" checked /><span>' + esc(t('保存后自动' + voiceActionObj.labelZh, 'Auto ' + voiceActionObj.label + ' after setup')) + '</span></label>'
+        : '') +
+      '<div class="row" style="justify-content:flex-end;gap:8px;padding-top:8px;border-top:1px solid var(--border-subtle)">' +
+      '<button type="button" class="btn btn-secondary btn-sm" id="scCancelBtn">' + esc(t('取消', 'Cancel')) + '</button>' +
+      '<button type="submit" class="btn btn-sm" id="scApplyBtn">' + esc(t('一键配置并绑定', 'Apply Shortcut')) + '</button>' +
+      '</div></form>';
+
+    openModal(t('快捷接入：' + shortcut.nameZh, 'Quick Shortcut: ' + shortcut.name), body, function (close) {
+      var cancelBtn = document.getElementById('scCancelBtn');
+      if (cancelBtn) cancelBtn.onclick = close;
+      document.getElementById('mediaShortcutForm').onsubmit = async function (ev) {
+        ev.preventDefault();
+        var chks = document.querySelectorAll('[data-sc-section]');
+        var sections = [];
+        for (var ci = 0; ci < chks.length; ci++) {
+          if (chks[ci].checked) sections.push(chks[ci].getAttribute('data-sc-section'));
+        }
+        var btn = document.getElementById('scApplyBtn');
+        if (btn) btn.disabled = true;
+        try {
+          var res = await api('/media-config/apply-shortcut', {
+            method: 'POST',
+            body: JSON.stringify({
+              shortcutId: shortcut.id,
+              apiKey: document.getElementById('scApiKey').value.trim() || undefined,
+              baseUrl: document.getElementById('scBaseUrl').value.trim() || undefined,
+              sections: sections,
+              autoFetchVoices: Boolean(document.getElementById('scAutoFetchVoices') && document.getElementById('scAutoFetchVoices').checked)
+            })
+          });
+          if (res && res.config) state.mediaConfig = res.config;
+          if (res && res.modelConfig && state.modelResp) state.modelResp.config = res.modelConfig;
+          state.mediaSelectedConnId = state.mediaSelectedConnId || {};
+          if (sections.indexOf('tts') !== -1) state.mediaExpandedKey = 'tts';
+          else if (sections.length > 0) state.mediaExpandedKey = sections[0];
+          if (state.mediaExpandedKey && res && res.config && res.config[state.mediaExpandedKey]) {
+            var ac = res.config[state.mediaExpandedKey].activeConnectionId || (res.config[state.mediaExpandedKey].connections && res.config[state.mediaExpandedKey].connections[0] && res.config[state.mediaExpandedKey].connections[0].id);
+            if (ac) state.mediaSelectedConnId[state.mediaExpandedKey] = ac;
+          }
+          if (res && res.voicesFetch && Array.isArray(res.voicesFetch.voices) && res.voicesFetch.voices.length > 0) {
+            state.ttsFetchedPreview = res.voicesFetch.voices;
+            state.ttsFetchSelectedIds = {};
+            state.ttsFetchNotice = '';
+          }
+          close();
+          toast(t('已配置并绑定 ' + shortcut.nameZh, 'Configured & bound ' + shortcut.name), 'success');
+          render();
+        } catch (err) {
+          toast((err && err.message) || t('快捷配置失败', 'Shortcut setup failed'), 'danger');
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      };
+    });
   }
 
   function renderMediaPage() {
@@ -7312,11 +7599,9 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       if (pIconKey) summaryLine += renderProviderIcon(pIconKey, 13) + ' ';
       summaryLine += esc(pTitle) + (pModel ? (' <span class="media-cap-model">' + esc(pModel) + '</span>') : '');
       if (secKey === 'tts' && (primary.voice || primary.referenceId)) {
-        var voicesCache = state.mediaVoicesCache || {};
-        var tck = primary.providerId || (primary.provider === 'fish' ? 'fish' : (primary.provider || 'default'));
-        var entry = voicesCache[tck] || (primary.provider === 'fish' ? voicesCache.fish : null) || null;
+        var entryVoices = getSavedTtsVoicesForConn(sec, primary);
         var vId = String(primary.voice || primary.referenceId || '');
-        var vObj = entry && Array.isArray(entry.voices) ? entry.voices.find(function (v) { return v && (v.id === vId || v.referenceId === vId); }) : null;
+        var vObj = entryVoices.find(function (v) { return v && (v.id === vId || v.referenceId === vId || v.voice === vId); }) || null;
         if (vObj && vObj.name) {
           summaryLine += ' <span class="media-cap-voice-pill">' + esc(vObj.name) + '</span>';
         }
@@ -7408,10 +7693,24 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
 
       '<div class="media-unified-banner">' +
       '<div class="row" style="gap:10px;min-width:0">' +
-      renderProviderIcon('fishaudio', 18) +
-      '<div style="font-size:12.5px;font-weight:500;color:var(--text-secondary)">' + esc(t('已统一连接 ' + providers.length + ' 个服务商 · 选择后自动复用密钥（OpenRouter / Fish Audio / OpenAI / ElevenLabs / Deepgram / Groq）', providers.length + ' unified providers connected — credentials auto-reused across Chat, Voice & Media')) + '</div>' +
+      '<span style="display:inline-flex;color:var(--accent);flex-shrink:0"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg></span>' +
+      '<div style="font-size:12.5px;font-weight:500;color:var(--text-secondary)">' + esc(t('所有媒体能力统一复用「模型接入」中的 ' + providers.length + ' 个供应商（支持自定义地址、密钥与 Headers）', 'All media capabilities share the ' + providers.length + ' unified Model Access providers (including custom URLs, keys & headers)')) + '</div>' +
       '</div>' +
+      '<div class="row" style="gap:6px;flex-shrink:0">' +
+      '<button type="button" class="btn btn-secondary btn-xs" id="addCustomProvFromMediaBtn">+ ' + esc(t('自定义供应商', 'Custom Provider')) + '</button>' +
       '<button type="button" class="btn btn-secondary btn-xs" id="goModelsFromMediaBtn">' + esc(t('管理服务商', 'Manage Providers')) + '</button>' +
+      '</div>' +
+      '</div>' +
+
+      '<div class="media-shortcut-bar" style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:12px">' +
+      '<span style="font-size:11.5px;color:var(--text-muted);font-weight:600;margin-right:2px">' + esc(t('常用服务商快捷接入：', 'Quick Presets:')) + '</span>' +
+      (((MEDIA_PROVIDER_REGISTRY && MEDIA_PROVIDER_REGISTRY.shortcuts) || []).map(function (sc) {
+        return '<button type="button" class="btn btn-secondary btn-xs" data-media-shortcut="' + esc(sc.id) + '" style="gap:5px;height:28px">' +
+          renderProviderIcon(sc.iconKey || sc.providerKind, 14) +
+          '<span>' + esc(t(sc.nameZh, sc.name)) + '</span>' +
+          (sc.badge ? '<span class="badge" style="font-size:9.5px;padding:0 5px">' + esc(t(sc.badgeZh || sc.badge, sc.badge)) + '</span>' : '') +
+          '</button>';
+      }).join('')) +
       '</div>' +
 
       '<div class="media-cap-list">' + cardsHtml + '</div>' +
@@ -7448,6 +7747,32 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         state.modelsSubTab = 'providers';
         state.commonProvCat = 'media';
         navigate('models');
+      };
+    }
+
+    var addCustomMediaProvBtn = document.getElementById('addCustomProvFromMediaBtn');
+    if (addCustomMediaProvBtn) {
+      addCustomMediaProvBtn.onclick = function () {
+        openProviderModal(null, {
+          onSaved: function (savedProv) {
+            if (state.mediaExpandedKey) {
+              var act = getActiveMediaConn(state.mediaExpandedKey);
+              applyUnifiedProviderToConn(state.mediaExpandedKey, act.conn, savedProv);
+              mirrorUiPrimaryToSection(act.sec);
+              persistMediaSectionQuiet(state.mediaExpandedKey, t('已绑定自定义供应商 ', 'Bound custom provider ') + (savedProv.name || savedProv.id));
+            } else {
+              render();
+            }
+          }
+        });
+      };
+    }
+
+    var scBtns = document.querySelectorAll('[data-media-shortcut]');
+    for (var sci = 0; sci < scBtns.length; sci++) {
+      scBtns[sci].onclick = function () {
+        var scObj = getMediaShortcutPresetById(this.getAttribute('data-media-shortcut') || '');
+        if (scObj) openMediaShortcutModal(scObj);
       };
     }
 
@@ -7659,26 +7984,86 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     // Track edits in active editor inputs
     var activeKey = state.mediaExpandedKey;
     if (activeKey) {
+      var unifiedSel = document.getElementById('mcUnifiedProvSelect');
+      if (unifiedSel) {
+        unifiedSel.onchange = function () {
+          syncActiveMediaEditorToState();
+          var act = getActiveMediaConn(activeKey);
+          var conn = act.conn;
+          var nextPid = unifiedSel.value || '';
+          var provs = (state.modelResp && state.modelResp.config && state.modelResp.config.providers) || [];
+          var pObj = nextPid ? (provs.find(function (p) { return p.id === nextPid; }) || null) : null;
+          applyUnifiedProviderToConn(activeKey, conn, pObj);
+          mirrorUiPrimaryToSection(act.sec);
+          state.mediaAdvOpen = state.mediaAdvOpen || {};
+          state.mediaAdvOpen[activeKey + ':' + conn.id] = false;
+          persistMediaSectionQuiet(activeKey, pObj ? (t('已切换供应商为 ', 'Switched provider to ') + (pObj.name || pObj.id)) : t('已切换为默认', 'Switched to default'));
+        };
+      }
+      var editUnifiedBtn = document.getElementById('mcEditUnifiedProvBtn');
+      if (editUnifiedBtn) {
+        editUnifiedBtn.onclick = function () {
+          syncActiveMediaEditorToState();
+          var act = getActiveMediaConn(activeKey);
+          var provs = (state.modelResp && state.modelResp.config && state.modelResp.config.providers) || [];
+          var pObj = act.conn.providerId ? provs.find(function (p) { return p.id === act.conn.providerId; }) : null;
+          if (!pObj) return;
+          openProviderModal(pObj, {
+            onSaved: function (savedProv) {
+              var actNow = getActiveMediaConn(activeKey);
+              applyUnifiedProviderToConn(activeKey, actNow.conn, savedProv);
+              mirrorUiPrimaryToSection(actNow.sec);
+              persistMediaSectionQuiet(activeKey, t('已同步更新供应商配置', 'Synced updated provider settings'));
+            }
+          });
+        };
+      }
+      var newUnifiedBtn = document.getElementById('mcNewUnifiedProvBtn');
+      if (newUnifiedBtn) {
+        newUnifiedBtn.onclick = function () {
+          syncActiveMediaEditorToState();
+          openProviderModal(null, {
+            onSaved: function (savedProv) {
+              var actNow = getActiveMediaConn(activeKey);
+              applyUnifiedProviderToConn(activeKey, actNow.conn, savedProv);
+              mirrorUiPrimaryToSection(actNow.sec);
+              persistMediaSectionQuiet(activeKey, t('已添加并绑定供应商 ', 'Added & bound provider ') + (savedProv.name || savedProv.id));
+            }
+          });
+        };
+      }
+      var promoteLegacyBtn = document.getElementById('mcPromoteLegacyBtn');
+      if (promoteLegacyBtn) {
+        promoteLegacyBtn.onclick = async function () {
+          syncActiveMediaEditorToState();
+          var act = getActiveMediaConn(activeKey);
+          promoteLegacyBtn.disabled = true;
+          try {
+            var res = await api('/media-config/promote-provider', {
+              method: 'POST',
+              body: JSON.stringify({ kind: activeKey, connectionId: act.conn.id })
+            });
+            if (res && res.config) state.mediaConfig = res.config;
+            if (res && res.modelConfig && state.modelResp) state.modelResp.config = res.modelConfig;
+            toast(t('已转为统一供应商：', 'Promoted to unified provider: ') + (res.providerName || res.providerId || ''), 'success');
+            render();
+          } catch (err) {
+            toast((err && err.message) || t('迁移失败', 'Promotion failed'), 'danger');
+          } finally {
+            promoteLegacyBtn.disabled = false;
+          }
+        };
+      }
+
       var editorInputs = document.querySelectorAll('.media-conn-editor input, .media-conn-editor select');
       for (var ei = 0; ei < editorInputs.length; ei++) {
         var inpNode = editorInputs[ei];
         var idAttr = inpNode.id || '';
-        if (idAttr === 'ttsTestText' || idAttr === 'ttsFetchQueryInput' || idAttr === 'ttsVoiceSearchInput' || idAttr === 'imgTestPrompt' || idAttr === 'vidTestPrompt' || idAttr === 'wsTestQuery' || idAttr === 'sttTestFileInput' || idAttr === 'ttsFetchLangSelect') {
+        if (idAttr === 'mcUnifiedProvSelect' || idAttr === 'ttsTestText' || idAttr === 'ttsFetchQueryInput' || idAttr === 'ttsVoiceSearchInput' || idAttr === 'imgTestPrompt' || idAttr === 'vidTestPrompt' || idAttr === 'wsTestQuery' || idAttr === 'sttTestFileInput' || idAttr === 'ttsFetchLangSelect') {
           continue;
         }
         inpNode.addEventListener('change', markMediaDirty);
       }
-      ['mcRvKey', 'mcSttKey', 'mcTtsKey', 'mcImgKey', 'mcVidKey', 'mcWsKey'].forEach(function (kid) {
-        var kNode = document.getElementById(kid);
-        if (!kNode) return;
-        kNode.oninput = function () {
-          var act = getActiveMediaConn(activeKey);
-          state.mediaPendingApiKeys = state.mediaPendingApiKeys || {};
-          if (kNode.value.trim()) state.mediaPendingApiKeys[activeKey + ':' + act.conn.id] = kNode.value.trim();
-          else delete state.mediaPendingApiKeys[activeKey + ':' + act.conn.id];
-          markMediaDirty();
-        };
-      });
     }
 
     // Per-connection quick test button in connection list
@@ -7756,33 +8141,14 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
               return;
             }
             if (!nextProvId) {
-              var builtinProv = (secKey === 'stt' || secKey === 'tts') ? 'host-native' : (secKey === 'imageGen' ? 'demo' : 'openai');
-              conn.providerId = '';
-              conn.providerName = '';
-              conn.provider = builtinProv;
-              conn.baseUrl = '';
-              conn.endpoint = '';
-              conn.url = '';
-              conn.oauthAccountId = '';
-              conn.hasApiKey = false;
+              applyUnifiedProviderToConn(secKey, conn, null);
               state.mediaAdvOpen[advKey] = false;
               state.mediaAdvOpen[secKey] = false;
               if (state.mediaPendingApiKeys) delete state.mediaPendingApiKeys[advKey];
             } else {
               var provs = (state.modelResp && state.modelResp.config && state.modelResp.config.providers) || [];
               var pObj = provs.find(function (p) { return p.id === nextProvId; }) || null;
-              var pKind = pObj ? detectUiMediaProviderKind(pObj) : (conn.provider || 'openai');
-              var derived = pObj ? deriveUiMediaEndpoint(secKey, pKind, pObj.baseUrl || '') : { baseUrl: '', endpoint: '' };
-              conn.enabled = true;
-              conn.providerId = nextProvId;
-              conn.providerName = (pObj && pObj.name) || '';
-              conn.provider = pKind;
-              conn.baseUrl = derived.baseUrl;
-              conn.endpoint = derived.endpoint;
-              conn.url = derived.url || '';
-              conn.oauthAccountId = (pObj && pObj.authType === 'oauth' && pObj.oauthAccountId) ? pObj.oauthAccountId : '';
-              conn.hasApiKey = Boolean(pObj && pObj.hasApiKey);
-              if (nextModelId) conn.model = nextModelId;
+              applyUnifiedProviderToConn(secKey, conn, pObj, nextModelId);
               state.mediaAdvOpen[advKey] = false;
               state.mediaAdvOpen[secKey] = false;
               if (state.mediaPendingApiKeys) delete state.mediaPendingApiKeys[advKey];
@@ -7854,7 +8220,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       return { id: act.conn.id, payload: buildSingleConnPayload('tts', act.conn) };
     };
     var getTtsCacheKeyNow = function (ttsPayload) {
-      return ttsPayload.providerId || (mediaProviderSupportsFish(null, ttsPayload) ? 'fish' : (ttsPayload.provider || 'default'));
+      return resolveUiTtsCacheKey(ttsPayload);
     };
 
     var syncTtsPlayButtons = function () {
@@ -8083,11 +8449,9 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       ttsPlayCurBtn.onclick = function () {
         var vEl = document.getElementById('mcTtsVoice');
         var vid = vEl ? vEl.value.trim() : '';
-        var voicesCache = state.mediaVoicesCache || {};
-        var tc = getTtsConnNow();
-        var ck = getTtsCacheKeyNow(tc.payload);
-        var entry = voicesCache[ck] || voicesCache.fish || null;
-        var matched = entry && Array.isArray(entry.voices) ? entry.voices.find(function (v) { return v.id === vid || v.referenceId === vid; }) : null;
+        var act = getActiveMediaConn('tts');
+        var savedList = getSavedTtsVoicesForConn(act.sec, act.conn);
+        var matched = savedList.find(function (v) { return v.id === vid || v.referenceId === vid || v.voice === vid; });
         playVoicePreview(vid, matched ? matched.name : (vid || t('当前音色', 'Current voice')), '');
       };
     }
@@ -8098,6 +8462,58 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         syncActiveMediaEditorToState();
         state.ttsEditVoicesMode = !state.ttsEditVoicesMode;
         render();
+      };
+    }
+
+    var manualIdInp = document.getElementById('ttsManualVoiceId');
+    if (manualIdInp) {
+      manualIdInp.oninput = function () { state.ttsManualVoiceId = manualIdInp.value; };
+    }
+    var manualNameInp = document.getElementById('ttsManualVoiceName');
+    if (manualNameInp) {
+      manualNameInp.oninput = function () { state.ttsManualVoiceName = manualNameInp.value; };
+    }
+    var addManualVoiceBtn = document.getElementById('ttsAddManualVoiceBtn');
+    if (addManualVoiceBtn) {
+      addManualVoiceBtn.onclick = async function () {
+        var vid = (document.getElementById('ttsManualVoiceId') && document.getElementById('ttsManualVoiceId').value.trim()) || '';
+        var vname = (document.getElementById('ttsManualVoiceName') && document.getElementById('ttsManualVoiceName').value.trim()) || vid;
+        if (!vid) {
+          toast(t('请先输入 Voice ID / Reference ID', 'Enter a Voice ID / Reference ID first'), 'warning');
+          return;
+        }
+        addManualVoiceBtn.disabled = true;
+        var tc = getTtsConnNow();
+        var ck = getTtsCacheKeyNow(tc.payload);
+        var provName = tc.payload.provider || 'openai';
+        try {
+          var resp = await api('/media-config/voices/save', {
+            method: 'POST',
+            body: JSON.stringify({
+              cacheKey: ck,
+              providerId: tc.payload.providerId || undefined,
+              provider: provName,
+              mode: 'merge',
+              voices: [{ id: vid, referenceId: vid, voice: vid, name: vname, provider: provName, isSelf: true }]
+            })
+          });
+          state.mediaVoicesCache = state.mediaVoicesCache || {};
+          state.mediaVoicesCache[resp.cacheKey || ck] = { cacheKey: resp.cacheKey || ck, provider: provName, voices: resp.voices || [], fetchedAtMs: resp.fetchedAtMs || Date.now() };
+          var act = getActiveMediaConn('tts');
+          act.sec.voiceCandidates = resp.voices || [];
+          act.conn.voice = vid;
+          act.conn.referenceId = vid;
+          mirrorUiPrimaryToSection(act.sec);
+          state.ttsManualVoiceId = '';
+          state.ttsManualVoiceName = '';
+          state.ttsFetchNotice = '';
+          toast(t('已保存音色：' + vname, 'Saved voice: ' + vname), 'success');
+          render();
+        } catch (err) {
+          toast((err && err.message) || t('保存音色失败', 'Failed to save voice'), 'danger');
+        } finally {
+          addManualVoiceBtn.disabled = false;
+        }
       };
     }
 
@@ -8119,20 +8535,22 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         if (!window.confirm(t('确定从已保存列表中移除音色「' + vname + '」吗？', 'Remove voice "' + vname + '" from saved list?'))) return;
         var tc = getTtsConnNow();
         var ck = getTtsCacheKeyNow(tc.payload);
+        var provName = tc.payload.provider || 'openai';
         try {
           var resp = await api('/media-config/voices/save', {
             method: 'POST',
             body: JSON.stringify({
               cacheKey: ck,
               providerId: tc.payload.providerId || undefined,
-              provider: tc.payload.provider || 'fish',
+              provider: provName,
               mode: 'remove',
               voiceId: vid
             })
           });
           state.mediaVoicesCache = state.mediaVoicesCache || {};
-          state.mediaVoicesCache[resp.cacheKey || ck] = { cacheKey: resp.cacheKey || ck, provider: tc.payload.provider || 'fish', voices: resp.voices || [], fetchedAtMs: resp.fetchedAtMs || Date.now() };
-          if ((tc.payload.provider || '').toLowerCase() === 'fish') state.mediaVoicesCache.fish = state.mediaVoicesCache[resp.cacheKey || ck];
+          state.mediaVoicesCache[resp.cacheKey || ck] = { cacheKey: resp.cacheKey || ck, provider: provName, voices: resp.voices || [], fetchedAtMs: resp.fetchedAtMs || Date.now() };
+          var act = getActiveMediaConn('tts');
+          act.sec.voiceCandidates = resp.voices || [];
           toast(t('已移除音色：' + vname, 'Removed: ' + vname), 'info');
           render();
         } catch (err) {
@@ -8158,6 +8576,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
               provider: tc.payload.provider || undefined,
               baseUrl: tc.payload.baseUrl || undefined,
               apiKey: tc.payload.apiKey || undefined,
+              model: tc.payload.model || undefined,
               scope: 'popular',
               language: langVal || undefined,
               query: qVal || undefined,
@@ -8165,9 +8584,18 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
               commit: false
             })
           });
-          state.ttsFetchedPreview = Array.isArray(res.voices) ? res.voices : [];
-          state.ttsFetchSelectedIds = {};
-          toast(t('已获取 ' + state.ttsFetchedPreview.length + ' 个候选音色，请勾选后确认添加', 'Fetched ' + state.ttsFetchedPreview.length + ' candidates — select to append'), 'success');
+          var list = Array.isArray(res.voices) ? res.voices : [];
+          if (list.length === 0 && res.supportsManualInput) {
+            state.ttsFetchedPreview = null;
+            state.ttsFetchSelectedIds = {};
+            state.ttsFetchNotice = t('当前模型/接口使用自定义音色 ID（未提供预设列表），请在上方直接输入任意 Voice ID 或在下方手动添加保存。', 'This model/provider uses custom Voice IDs (no preset list). Enter any Voice ID above or add it manually below.');
+            toast(state.ttsFetchNotice, 'info');
+          } else {
+            state.ttsFetchNotice = '';
+            state.ttsFetchedPreview = list;
+            state.ttsFetchSelectedIds = {};
+            toast(t('已获取 ' + state.ttsFetchedPreview.length + ' 个候选音色，请勾选后确认添加', 'Fetched ' + state.ttsFetchedPreview.length + ' candidates — select to append'), 'success');
+          }
           render();
         } catch (err) {
           toast((err && err.message) || t('获取音色失败', 'Failed to fetch voices'), 'danger');
@@ -8231,25 +8659,27 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     if (confirmPrevBtn) {
       confirmPrevBtn.onclick = async function () {
         var selMap = state.ttsFetchSelectedIds || {};
-        var chosen = (state.ttsFetchedPreview || []).filter(function (v) { return Boolean(selMap[String(v.id || v.referenceId || '')]); });
+        var chosen = (state.ttsFetchedPreview || []).filter(function (v) { return Boolean(selMap[String(v.id || v.referenceId || v.voice || '')]); });
         if (chosen.length === 0) return;
         confirmPrevBtn.disabled = true;
         var tc = getTtsConnNow();
         var ck = getTtsCacheKeyNow(tc.payload);
+        var provName = tc.payload.provider || 'openai';
         try {
           var resp = await api('/media-config/voices/save', {
             method: 'POST',
             body: JSON.stringify({
               cacheKey: ck,
               providerId: tc.payload.providerId || undefined,
-              provider: tc.payload.provider || 'fish',
+              provider: provName,
               mode: 'merge',
               voices: chosen
             })
           });
           state.mediaVoicesCache = state.mediaVoicesCache || {};
-          state.mediaVoicesCache[resp.cacheKey || ck] = { cacheKey: resp.cacheKey || ck, provider: tc.payload.provider || 'fish', voices: resp.voices || [], fetchedAtMs: resp.fetchedAtMs || Date.now() };
-          if ((tc.payload.provider || '').toLowerCase() === 'fish') state.mediaVoicesCache.fish = state.mediaVoicesCache[resp.cacheKey || ck];
+          state.mediaVoicesCache[resp.cacheKey || ck] = { cacheKey: resp.cacheKey || ck, provider: provName, voices: resp.voices || [], fetchedAtMs: resp.fetchedAtMs || Date.now() };
+          var act = getActiveMediaConn('tts');
+          act.sec.voiceCandidates = resp.voices || [];
           state.ttsFetchedPreview = null;
           state.ttsFetchSelectedIds = {};
           toast(t('已新增 ' + (resp.addedCount || chosen.length) + ' 个音色（当前共 ' + (resp.totalCount || 0) + ' 个）', 'Added ' + (resp.addedCount || chosen.length) + ' voices (total ' + (resp.totalCount || 0) + ')'), 'success');

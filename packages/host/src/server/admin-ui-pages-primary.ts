@@ -423,22 +423,80 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
     var byModel = rep.byModel || rep.models || [];
     var csvUrl = '/admin/api/usage/export.csv?range=' + encodeURIComponent(state.usageRange);
 
+    var fmtTokenShort = function (n) {
+      var v = Number(n || 0);
+      if (!isFinite(v) || v <= 0) return '0';
+      var abs = Math.abs(v);
+      if (abs < 1000) return String(Math.round(v));
+      if (abs >= 999500000) {
+        var b = v / 1000000000;
+        return (b >= 10 ? String(Math.round(b)) : b.toFixed(1).replace(/\\.0$/, '')) + 'B';
+      }
+      if (abs >= 999500) {
+        var m = v / 1000000;
+        return (m >= 10 ? String(Math.round(m)) : m.toFixed(1).replace(/\\.0$/, '')) + 'M';
+      }
+      var k = v / 1000;
+      return (k >= 100 ? String(Math.round(k)) : k.toFixed(1).replace(/\\.0$/, '')) + 'K';
+    };
+    var fmtCacheHit = function (rate, cached, input) {
+      var r = (rate != null && isFinite(Number(rate)) && Number(rate) >= 0)
+        ? Math.min(1, Number(rate))
+        : (Number(input || 0) > 0 ? Math.min(1, Math.max(0, Number(cached || 0) / Number(input))) : null);
+      if (r == null) return '—';
+      var pct = r * 100;
+      if (pct <= 0) return '0%';
+      if (pct < 1) return pct.toFixed(1) + '%';
+      return Math.round(pct) + '%';
+    };
+    var fmtTtft = function (ms) {
+      if (ms == null || !isFinite(Number(ms)) || Number(ms) < 0) return '—';
+      var n = Number(ms);
+      if (n < 1000) return Math.round(n) + 'ms';
+      return (n / 1000).toFixed(n >= 10000 ? 1 : 2).replace(/\\.?0+$/, '') + 's';
+    };
+    var fmtSpeedTps = function (item) {
+      var tps = (item.outputTokensPerSec != null && isFinite(Number(item.outputTokensPerSec)) && Number(item.outputTokensPerSec) > 0)
+        ? Number(item.outputTokensPerSec)
+        : null;
+      if (tps == null) {
+        var outTok = Number(item.output || item.outputTokens || 0);
+        var genMs = (item.generationMs != null && isFinite(Number(item.generationMs)) && Number(item.generationMs) > 0)
+          ? Number(item.generationMs)
+          : null;
+        var durMs = (item.durationMs != null && isFinite(Number(item.durationMs)) && Number(item.durationMs) > 0)
+          ? Number(item.durationMs)
+          : null;
+        var effMs = (genMs != null && !(genMs <= 1 && durMs != null && durMs > 50)) ? genMs : durMs;
+        if (outTok > 0 && effMs != null && effMs > 0) {
+          tps = Math.round((outTok / (effMs / 1000)) * 10) / 10;
+        }
+      }
+      if (tps == null || !isFinite(tps) || tps <= 0) return '—';
+      return (tps >= 100 ? Math.round(tps) : tps.toFixed(1)) + ' tok/s';
+    };
     var rowsHtml = items.map(function (r) {
       var st = String(r.status || 'ok').toLowerCase();
       var okBadge = (st === 'ok' || st === 'success' || st === 'completed')
         ? '<span class="badge badge-success">OK</span>'
         : '<span class="badge badge-danger">' + esc(r.status || 'ERR') + '</span>';
+      var rIn = Number(r.input || r.inputTokens || 0);
+      var rOut = Number(r.output || r.outputTokens || 0);
+      var rCached = Number(r.cached || r.cachedTokens || 0);
+      var cacheTitle = rCached.toLocaleString() + ' / ' + rIn.toLocaleString() + ' tokens';
       return (
         '<tr>' +
         '<td style="white-space:nowrap;font-size:12px">' + esc(fmtTime(r.createdAtMs || r.atMs)) + '</td>' +
         '<td class="mono" style="font-size:12px">' + esc(r.agentId || '-') + '</td>' +
         '<td class="mono" style="font-size:12px">' + esc(r.model || '-') + '</td>' +
         '<td style="font-size:12px">' + esc(r.providerId || '-') + '</td>' +
-        '<td>' + esc(fmtTokens(r.input || r.inputTokens || 0)) + '</td>' +
-        '<td>' + esc(fmtTokens(r.output || r.outputTokens || 0)) + '</td>' +
-        '<td>' + esc(fmtTokens(r.cached || r.cachedTokens || 0)) + '</td>' +
+        '<td class="mono" title="' + esc(rIn.toLocaleString() + ' tokens') + '">' + esc(fmtTokenShort(rIn)) + '</td>' +
+        '<td class="mono" title="' + esc(rOut.toLocaleString() + ' tokens') + '">' + esc(fmtTokenShort(rOut)) + '</td>' +
+        '<td class="mono" title="' + esc(cacheTitle) + '">' + esc(fmtCacheHit(r.cacheHitRate, rCached, rIn)) + '</td>' +
         '<td class="mono" style="font-size:12px">' + esc(fmtCostUsd(r.cost)) + '</td>' +
-        '<td>' + esc(fmtDurationMs(r.durationMs)) + '</td>' +
+        '<td class="mono" style="white-space:nowrap">' + esc(fmtTtft(r.ttftMs)) + '</td>' +
+        '<td class="mono" style="white-space:nowrap">' + esc(fmtSpeedTps(r)) + '</td>' +
+        '<td class="mono" style="white-space:nowrap">' + esc(fmtDurationMs(r.durationMs)) + '</td>' +
         '<td>' + okBadge + '</td>' +
         '</tr>'
       );
@@ -506,9 +564,9 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
       '</div>' +
       '<div class="table-wrap"><table><thead><tr>' +
       '<th>' + esc(t('时间', 'Time')) + '</th><th>Bot</th><th>' + esc(t('模型', 'Model')) + '</th><th>' + esc(t('服务商', 'Provider')) + '</th>' +
-      '<th>Input</th><th>Output</th><th>Cached</th><th>' + esc(t('费用', 'Cost')) + '</th><th>' + esc(t('耗时', 'Latency')) + '</th><th>' + esc(t('状态', 'Status')) + '</th>' +
+      '<th>Input</th><th>Output</th><th>' + esc(t('缓存命中率', 'Cache Hit')) + '</th><th>' + esc(t('费用', 'Cost')) + '</th><th>' + esc(t('首字延迟', 'TTFT')) + '</th><th>' + esc(t('Token 速度', 'Speed')) + '</th><th>' + esc(t('耗时', 'Latency')) + '</th><th>' + esc(t('状态', 'Status')) + '</th>' +
       '</tr></thead><tbody>' +
-      (rowsHtml || '<tr><td colspan="10" style="color:var(--text-muted);text-align:center;padding:24px">' + esc(t('当前筛选条件下暂无用量记录', 'No usage records for the current filter')) + '</td></tr>') +
+      (rowsHtml || '<tr><td colspan="12" style="color:var(--text-muted);text-align:center;padding:24px">' + esc(t('当前筛选条件下暂无用量记录', 'No usage records for the current filter')) + '</td></tr>') +
       '</tbody></table></div>' +
       '</div>' +
       '</section>'

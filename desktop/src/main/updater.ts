@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 
 const execFileAsync = promisify(execFile);
+import { sanitizeReleaseNotesByLocale } from '@rokbot/protocol';
 import type {
   DesktopPlatform,
   DesktopUpdateInfo,
@@ -69,6 +70,9 @@ export interface UpdateManifest {
   versionName?: string;
   notes?: string;
   releaseNotes?: string;
+  releaseNotesZh?: string;
+  releaseNotesEn?: string;
+  releaseNotesByLocale?: Record<string, string>;
   url?: string;
   downloadUrl?: string;
   dmgUrl?: string;
@@ -2087,12 +2091,20 @@ async function fetchUpdateManifestResult(options: {
     options.platform === 'linux'
       ? linuxArtifact?.url
       : manifest.downloadUrl ?? manifest.url;
+  const notesByLocale = sanitizeReleaseNotesByLocale(manifest.releaseNotesByLocale);
   return {
     info: {
       available: newer,
       currentVersion: options.currentVersion,
       latestVersion: resolvedVersion,
       notes: manifest.notes ?? manifest.releaseNotes,
+      ...(typeof manifest.releaseNotesZh === 'string' && manifest.releaseNotesZh.trim()
+        ? { notesZh: manifest.releaseNotesZh.trim() }
+        : {}),
+      ...(typeof manifest.releaseNotesEn === 'string' && manifest.releaseNotesEn.trim()
+        ? { notesEn: manifest.releaseNotesEn.trim() }
+        : {}),
+      ...(notesByLocale ? { notesByLocale } : {}),
       downloadUrl: resolvedDownloadUrl,
       track,
       status: newer ? 'available' : 'idle',

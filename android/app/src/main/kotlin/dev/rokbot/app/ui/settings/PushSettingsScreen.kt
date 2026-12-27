@@ -32,6 +32,7 @@ import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.RokBotPalette
 import dev.rokbot.app.ui.theme.tr
 import dev.rokbot.design.tokens.RokBotRadius
+import dev.rokbot.app.live.LiveActivityManager
 import dev.rokbot.nativeapp.NotificationService
 import dev.rokbot.nativeapp.PushManager
 import dev.rokbot.nativeapp.Storage
@@ -61,6 +62,8 @@ fun PushSettingsScreen(
     val scope = rememberCoroutineScope()
 
     var bgEnabled by remember { mutableStateOf(Storage.isBackgroundNotificationsEnabled(context)) }
+    var liveUpdatesEnabled by remember { mutableStateOf(LiveActivityManager.isEnabled(context)) }
+    var promotedAllowed by remember { mutableStateOf(LiveActivityManager.canPostPromotedNotifications(context)) }
     var taskCapsuleEnabled by remember { mutableStateOf(Storage.isTaskCapsuleEnabled(context)) }
     var provider by remember {
         val raw = Storage.getPushProvider(context).orEmpty().lowercase()
@@ -162,6 +165,7 @@ fun PushSettingsScreen(
                             runCatching {
                                 Storage.setBackgroundNotificationsEnabled(context, bgEnabled)
                                 repository.syncLocalNotificationPreference(bgEnabled)
+                                LiveActivityManager.setEnabled(context, liveUpdatesEnabled)
                                 Storage.setTaskCapsuleEnabled(context, taskCapsuleEnabled)
                                 val hostFreq = if (frequency == "attention-only") "attention-only" else frequency
                                 runCatching { repository.api.updateNotificationSettings(frequency = hostFreq) }
@@ -302,6 +306,53 @@ fun PushSettingsScreen(
                                 bgEnabled = it
                             }
                         )
+                        InsetDivider()
+                        InsetToggleRow(
+                            title = tr("灵动胶囊 / 实时更新", "Live Updates capsules"),
+                            subtitle = tr("语音通话、长任务进度与待审批常驻状态栏胶囊", "Show calls, task progress & approvals in status-bar capsules"),
+                            checked = liveUpdatesEnabled,
+                            onCheckedChange = {
+                                haptics.tick()
+                                liveUpdatesEnabled = it
+                                LiveActivityManager.setEnabled(context, it)
+                            }
+                        )
+                        if (LiveActivityManager.isAndroid16OrAbove()) {
+                            InsetDivider()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        LiveActivityManager.openPromotionSettings(context)
+                                    }
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = tr("系统实时更新权限", "System Live Updates permission"),
+                                        color = colors.textPrimary,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = if (promotedAllowed) {
+                                            tr("已允许置顶为状态栏胶囊（点按管理）", "Allowed as promoted status-bar chips")
+                                        } else {
+                                            tr("未开启置顶胶囊权限，点按前往系统设置", "Tap to allow promoted live updates in Settings")
+                                        },
+                                        color = if (promotedAllowed) colors.success else colors.warning,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                                Icon(
+                                    Icons.Rounded.ChevronRight,
+                                    contentDescription = null,
+                                    tint = colors.textMuted,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                         InsetDivider()
                         InsetToggleRow(
                             title = tr("任务进度通知条", "Task progress capsule"),

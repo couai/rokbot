@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { sanitizeReleaseNotesByLocale } from '@rokbot/protocol';
 import type { EventBus } from '../events/bus.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { HostUpdatesService } from '../server/updates.js';
@@ -45,6 +46,9 @@ export interface BoxUpdateStatus {
   latestVersion: string | null;
   latestImage: string | null;
   releaseNotes: string | null;
+  releaseNotesZh?: string | null;
+  releaseNotesEn?: string | null;
+  releaseNotesByLocale?: Record<string, string> | null;
   publishedAt: string | null;
   updateAvailable: boolean;
   updateReason:
@@ -610,6 +614,17 @@ export class BoxUpdaterService {
       (typeof boxManifest?.notes === 'string' && boxManifest.notes) ||
       (typeof manifestLatestObj?.notes === 'string' && manifestLatestObj.notes) ||
       null;
+    const releaseNotesZh =
+      (typeof boxManifest?.releaseNotesZh === 'string' && boxManifest.releaseNotesZh) ||
+      (typeof manifestLatestObj?.releaseNotesZh === 'string' && manifestLatestObj.releaseNotesZh) ||
+      null;
+    const releaseNotesEn =
+      (typeof boxManifest?.releaseNotesEn === 'string' && boxManifest.releaseNotesEn) ||
+      (typeof manifestLatestObj?.releaseNotesEn === 'string' && manifestLatestObj.releaseNotesEn) ||
+      null;
+    const releaseNotesByLocale =
+      sanitizeReleaseNotesByLocale(boxManifest?.releaseNotesByLocale ?? manifestLatestObj?.releaseNotesByLocale) ??
+      null;
     const publishedAt =
       (typeof boxManifest?.publishedAt === 'string' && boxManifest.publishedAt) ||
       (typeof manifestLatestObj?.publishedAt === 'string' && manifestLatestObj.publishedAt) ||
@@ -745,6 +760,9 @@ export class BoxUpdaterService {
       latestVersion: latestVersionRaw,
       latestImage: cfg.upstreamImage ? configuredImage : (latestImageRaw ?? (remoteDigest ? configuredImage : null)),
       releaseNotes,
+      releaseNotesZh,
+      releaseNotesEn,
+      releaseNotesByLocale,
       publishedAt,
       updateAvailable,
       updateReason,

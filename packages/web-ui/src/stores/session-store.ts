@@ -5,8 +5,12 @@ import type {
   NotificationItem,
   SetBotModelRoute,
   SetBotModelRouteResponse,
+  SetBotVoiceModelRoute,
+  SetBotVoiceModelRouteResponse,
   SetDefaultModelRoute,
   SetDefaultModelRouteResponse,
+  SetVoiceCallModelRoute,
+  SetVoiceCallModelRouteResponse,
 } from '@rokbot/protocol';
 import {
   applyAppearance,
@@ -365,6 +369,8 @@ interface SessionState {
   loadModelSummary: () => Promise<ModelSummaryResponse | null>;
   setModelSummaryLocal: (summary: ModelSummaryResponse | null) => void;
   switchBotModelRoute: (agentId: string, body: SetBotModelRoute) => Promise<SetBotModelRouteResponse>;
+  switchBotVoiceModelRoute: (agentId: string, body: SetBotVoiceModelRoute) => Promise<SetBotVoiceModelRouteResponse>;
+  switchVoiceCallModelRoute: (body: SetVoiceCallModelRoute) => Promise<SetVoiceCallModelRouteResponse>;
   switchDefaultModelRoute: (body: SetDefaultModelRoute) => Promise<SetDefaultModelRouteResponse>;
   updateHostSettings: (patch: Partial<HostSettings>) => Promise<void>;
   setAppearance: (mode: AppearanceMode) => void;
@@ -475,6 +481,7 @@ export function resetWorkspaceForAccountSwitch(opts?: {
 }
 
 let inFlightModelSummary: Promise<ModelSummaryResponse | null> | null = null;
+let lastSyncedHostLocaleKey: string | null = null;
 
 export const useSessionStore = create<SessionState>((set, get) => {
   const initialAppearance = readStoredAppearance();
@@ -628,6 +635,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
     switchAccount: async (id) => {
       const wasSyncing = isRealtimeSyncActive();
       const account = await api.transport.switchAccount(id);
+      lastSyncedHostLocaleKey = null;
       const accounts = dedupeAccountsByHostAndUser(await api.transport.listAccounts(), account.id);
       const hostId = computeHostId(account.gatewayUrl, account.deviceId);
       const cache = new HostLocalCache(hostId);
@@ -845,6 +853,14 @@ export const useSessionStore = create<SessionState>((set, get) => {
         };
       });
       const latest = get();
+      if (settingsRes.status === 'fulfilled' && latest.authenticated) {
+        const currentLang = latest.lang;
+        const syncKey = `${latest.hostId ?? ''}:${currentLang}`;
+        if (settingsRes.value?.osLocale !== currentLang && lastSyncedHostLocaleKey !== syncKey) {
+          lastSyncedHostLocaleKey = syncKey;
+          void api.setHostSettings({ osLocale: currentLang }).catch(() => undefined);
+        }
+      }
       if (latest.cache) {
         const curAgents = useRosterStore.getState().agents;
         if (curAgents.length > 0) {
@@ -923,6 +939,49 @@ export const useSessionStore = create<SessionState>((set, get) => {
       return res;
     },
 
+    switchBotVoiceModelRoute: async (agentId, body) => {
+      const res = await api.setBotVoiceModelRoute(agentId, body);
+      set((s) => {
+        if (!s.modelSummary) return {};
+        const nextBotVoiceRoutes = { ...(s.modelSummary.botVoiceRoutes ?? {}) };
+        if (res.route) {
+          nextBotVoiceRoutes[agentId] = res.route;
+        } else if (body.profileId === null) {
+          delete nextBotVoiceRoutes[agentId];
+        } else if (body.profileId) {
+          nextBotVoiceRoutes[agentId] = {
+            profileId: body.profileId,
+            effort: body.effort ?? 'default',
+          };
+        }
+        return {
+          modelSummary: {
+            ...s.modelSummary,
+            revision: res.revision ?? s.modelSummary.revision,
+            botVoiceRoutes: nextBotVoiceRoutes,
+          },
+          modelSummaryRevision: s.modelSummaryRevision + 1,
+        };
+      });
+      return res;
+    },
+
+    switchVoiceCallModelRoute: async (body) => {
+      const res = await api.setVoiceCallModelRoute(body);
+      set((s) => {
+        if (!s.modelSummary) return {};
+        return {
+          modelSummary: {
+            ...s.modelSummary,
+            revision: res.revision ?? s.modelSummary.revision,
+            voiceCallRoute: res.voiceCallRoute ?? null,
+          },
+          modelSummaryRevision: s.modelSummaryRevision + 1,
+        };
+      });
+      return res;
+    },
+
     switchDefaultModelRoute: async (body) => {
       const res = await api.setDefaultModelRoute(body);
       set((s) => {
@@ -977,6 +1036,10 @@ export const useSessionStore = create<SessionState>((set, get) => {
       applyDocumentLocale(nextLang);
       set({ localeMode, lang: nextLang });
       void getDesktopBridge()?.app?.setLanguage?.(nextLang);
+      if (get().authenticated) {
+        lastSyncedHostLocaleKey = `${get().hostId ?? ''}:${nextLang}`;
+        void api.setHostSettings({ osLocale: nextLang }).catch(() => undefined);
+      }
       void loadLocalePack(nextLang).then((loaded) => {
         if (loaded) {
           set((s) => ({ localePackVersion: s.localePackVersion + 1 }));

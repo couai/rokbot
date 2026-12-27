@@ -159,4 +159,38 @@ describe('Round 33: Desktop updater update channel, CF fallback & RBDELTA1', () 
     expect(info.latestVersion).toBe('0.2.1');
     expect(calledUrls[0]).toBe(`${DEFAULT_CF_UPDATES_BASE}/win.json`);
   });
+
+  it('forwards bilingual notesZh, notesEn, and sanitized notesByLocale from manifest', async () => {
+    const dirtyMap = JSON.parse('{"__proto__":{"bad":1},"zh-CN":"中文更新","en":"English notes","ja":"日本語"}');
+    const fetchMock: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          platform: 'mac',
+          version: '0.2.2',
+          releaseNotes: 'English notes',
+          releaseNotesZh: '中文更新',
+          releaseNotesEn: 'English notes',
+          releaseNotesByLocale: dirtyMap,
+          downloadUrl: `${DEFAULT_CF_UPDATES_BASE}/latest/RokBot-mac-arm64-latest.dmg`,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    const host404 = { request: async () => ({ status: 404, headers: {}, body: {} }) } as unknown as HostBridge;
+
+    const info = await checkUpdateManifest({
+      currentVersion: '0.2.1',
+      platform: 'darwin',
+      hostBridge: host404,
+      fetchImpl: fetchMock,
+    });
+    expect(info.notes).toBe('English notes');
+    expect(info.notesZh).toBe('中文更新');
+    expect(info.notesEn).toBe('English notes');
+    expect(info.notesByLocale).toEqual({
+      'zh-CN': '中文更新',
+      en: 'English notes',
+      ja: '日本語',
+    });
+  });
 });

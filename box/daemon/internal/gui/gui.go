@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"rokbot.dev/boxd/internal/httpx"
 )
@@ -365,8 +366,8 @@ func (s *Service) HandleMouseScroll(w http.ResponseWriter, r *http.Request) erro
 			return err
 		}
 	}
-	if req.DX < -100 || req.DX > 100 || req.DY < -100 || req.DY > 100 {
-		return httpx.BadRequest("scroll delta out of range (-100..100)")
+	if req.DX < -5000 || req.DX > 5000 || req.DY < -5000 || req.DY > 5000 {
+		return httpx.BadRequest("scroll delta out of range (-5000..5000)")
 	}
 	if err := b.MouseScroll(r.Context(), req.X, req.Y, req.DX, req.DY); err != nil {
 		return err
@@ -437,8 +438,10 @@ func (s *Service) HandleType(w http.ResponseWriter, r *http.Request) error {
 		return httpx.Errorf(http.StatusRequestEntityTooLarge, httpx.CodeTooLarge, "text exceeds %d bytes", MaxTypeBytes)
 	}
 	delay := req.DelayMs
-	if delay <= 0 {
-		delay = 12
+	if delay < 0 {
+		delay = 0
+	} else if delay == 0 {
+		delay = 2
 	} else if delay > 500 {
 		delay = 500
 	}
@@ -520,6 +523,233 @@ func (s *Service) HandleClipboard(w http.ResponseWriter, r *http.Request) error 
 	default:
 		return httpx.Errorf(http.StatusMethodNotAllowed, httpx.CodeMethodNotAllowed, "GET or POST required")
 	}
+}
+
+// HandleBatch handles POST /v1/gui/batch (execute 1..20 GUI steps + optional settle & screenshot).
+func (s *Service) HandleBatch(w http.ResponseWriter, r *http.Request) error {
+	if r.Method != http.MethodPost {
+		return httpx.Errorf(http.StatusMethodNotAllowed, httpx.CodeMethodNotAllowed, "POST required")
+	}
+	b, err := s.requireBackend()
+	if err != nil {
+		return err
+	}
+	var req struct {
+		Actions []struct {
+			Action     string   `json:"action"`
+			X          *int     `json:"x"`
+			Y          *int     `json:"y"`
+			FromX      int      `json:"fromX"`
+			FromY      int      `json:"fromY"`
+			ToX        int      `json:"toX"`
+			ToY        int      `json:"toY"`
+			Button     string   `json:"button"`
+			Count      int      `json:"count"`
+			DX         int      `json:"dx"`
+			DY         int      `json:"dy"`
+			DeltaX     *int     `json:"deltaX"`
+			DeltaY     *int     `json:"deltaY"`
+			Text       string   `json:"text"`
+			DelayMs    int      `json:"delayMs"`
+			DurationMs int      `json:"durationMs"`
+			Keys       []string `json:"keys"`
+			WindowID   string   `json:"windowId"`
+		} `json:"actions"`
+		SettleMs     *int    `json:"settleMs"`
+		CaptureAfter *bool   `json:"captureAfter"`
+		Format       string  `json:"format"`
+		Quality      int     `json:"quality"`
+		Scale        float64 `json:"scale"`
+	}
+	if err := httpx.DecodeJSON(r, &req, 256*1024); err != nil {
+		return err
+	}
+	if len(req.Actions) == 0 {
+		return httpx.BadRequest("actions is required")
+	}
+	if len(req.Actions) > 20 {
+		return httpx.BadRequest("actions supports at most 20 steps")
+	}
+
+	stepResults := make([]map[string]any, 0, len(req.Actions))
+	allOK := true
+	lastAction := ""
+	for i, st := range req.Actions {
+		act := strings.ToLower(strings.TrimSpace(st.Action))
+		lastAction = act
+		var stepErr error
+		switch act {
+		case "move":
+			if st.X == nil || st.Y == nil {
+				stepErr = httpx.BadRequest("move requires x and y")
+			} else if err := s.validatePoint(r.Context(), b, *st.X, *st.Y); err != nil {
+				stepErr = err
+			} else {
+				stepErr = b.MouseMove(r.Context(), *st.X, *st.Y)
+			}
+		case "click", "double_click", "right_click":
+			if (st.X != nil) != (st.Y != nil) {
+				stepErr = httpx.BadRequest("x and y must be provided together")
+			} else if st.X != nil {
+				if err := s.validatePoint(r.Context(), b, *st.X, *st.Y); err != nil {
+					stepErr = err
+				}
+			}
+			if stepErr == nil {
+				btnName := st.Button
+				count := st.Count
+				if act == "double_click" {
+					count = 2
+				} else if act == "right_click" {
+					btnName = "right"
+				}
+				if count <= 0 {
+					count = 1
+				}
+				btn, verr := validButton(btnName)
+				if verr != nil {
+					stepErr = verr
+				} else {
+					stepErr = b.MouseClick(r.Context(), st.X, st.Y, btn, count)
+				}
+			}
+		case "drag":
+			if err := s.validatePoint(r.Context(), b, st.FromX, st.FromY); err != nil {
+				stepErr = err
+			} else if err := s.validatePoint(r.Context(), b, st.ToX, st.ToY); err != nil {
+				stepErr = err
+			} else {
+				btn, verr := validButton(st.Button)
+				if verr != nil {
+					stepErr = verr
+				} else {
+					dur := st.DurationMs
+					if dur <= 0 {
+						dur = 250
+					} else if dur > 10_000 {
+						dur = 10_000
+					}
+					stepErr = b.MouseDrag(r.Context(), st.FromX, st.FromY, st.ToX, st.ToY, btn, dur)
+				}
+			}
+		case "scroll":
+			if (st.X != nil) != (st.Y != nil) {
+				stepErr = httpx.BadRequest("x and y must be provided together")
+			} else if st.X != nil {
+				if err := s.validatePoint(r.Context(), b, *st.X, *st.Y); err != nil {
+					stepErr = err
+				}
+			}
+			if stepErr == nil {
+				dx, dy := st.DX, st.DY
+				if st.DeltaX != nil {
+					dx = *st.DeltaX
+				}
+				if st.DeltaY != nil {
+					dy = *st.DeltaY
+				}
+				stepErr = b.MouseScroll(r.Context(), st.X, st.Y, dx, dy)
+			}
+		case "type":
+			delay := st.DelayMs
+			if delay <= 0 {
+				delay = 2
+			} else if delay > 500 {
+				delay = 500
+			}
+			stepErr = b.TypeText(r.Context(), st.Text, delay)
+		case "key", "hotkey":
+			if len(st.Keys) == 0 {
+				stepErr = httpx.BadRequest("keys is required")
+			} else {
+				stepErr = b.Key(r.Context(), st.Keys)
+			}
+		case "wait":
+			dur := st.DurationMs
+			if dur < 0 {
+				dur = 0
+			} else if dur > 10_000 {
+				dur = 10_000
+			}
+			if dur > 0 {
+				select {
+				case <-r.Context().Done():
+					stepErr = r.Context().Err()
+				case <-time.After(time.Duration(dur) * time.Millisecond):
+				}
+			}
+		case "focus_window":
+			if strings.TrimSpace(st.WindowID) == "" {
+				stepErr = httpx.BadRequest("windowId is required")
+			} else {
+				stepErr = b.FocusWindow(r.Context(), st.WindowID)
+			}
+		default:
+			stepErr = httpx.BadRequest("unsupported batch action %q", act)
+		}
+		if stepErr != nil {
+			allOK = false
+			stepResults = append(stepResults, map[string]any{
+				"index":  i,
+				"action": act,
+				"ok":     false,
+				"error":  stepErr.Error(),
+			})
+			break
+		}
+		stepResults = append(stepResults, map[string]any{
+			"index":  i,
+			"action": act,
+			"ok":     true,
+		})
+	}
+
+	resp := map[string]any{
+		"ok":            allOK,
+		"executedSteps": len(stepResults),
+		"totalSteps":    len(req.Actions),
+		"stepResults":   stepResults,
+	}
+
+	captureAfter := req.CaptureAfter == nil || *req.CaptureAfter
+	if captureAfter {
+		settleMs := 120
+		if req.SettleMs != nil {
+			settleMs = *req.SettleMs
+		}
+		if settleMs < 0 {
+			settleMs = 0
+		} else if settleMs > 3000 {
+			settleMs = 3000
+		}
+		if allOK && settleMs > 0 && lastAction != "wait" {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(time.Duration(settleMs) * time.Millisecond):
+			}
+		}
+		format := strings.ToLower(strings.TrimSpace(req.Format))
+		if format == "" || format == "jpg" || (format != "png" && format != "jpeg") {
+			format = "jpeg"
+		}
+		quality := req.Quality
+		if quality <= 0 || quality > 100 {
+			quality = 80
+		}
+		scale := req.Scale
+		if scale <= 0 || scale > 1.0 {
+			scale = 1.0
+		}
+		if shot, serr := b.Screenshot(r.Context(), format, quality, scale); serr == nil {
+			resp["screenshotBase64"] = shot.Data
+			resp["mimeType"] = shot.ContentType
+			resp["width"] = shot.Width
+			resp["height"] = shot.Height
+		}
+	}
+
+	httpx.WriteJSON(w, http.StatusOK, resp)
+	return nil
 }
 
 // scaleSize returns scaled dimensions clamped to at least 1x1.

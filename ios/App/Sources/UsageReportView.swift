@@ -863,8 +863,27 @@ struct UsageReportView: View {
                             .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(p.textSecondary)
                             .lineLimit(1)
-                        Text("\(UsageFormatting.formatCount(item.total, isZh: isZh)) tok · \(UsageFormatting.formatDurationMs(item.durationMs.map(Double.init))) · \(UsageFormatting.formatCost(item.cost, currency: r.currency))")
-                            .font(.system(size: 11))
+                        let cacheRate = item.effectiveCacheHitRate
+                        let outputTps = item.effectiveOutputTokensPerSec
+                        HStack(spacing: 6) {
+                            Text("\(L10n.t("入", "In")) \(UsageFormatting.formatTokenShort(item.input)) · \(L10n.t("出", "Out")) \(UsageFormatting.formatTokenShort(item.output))")
+                                .font(.system(size: 11))
+                                .monospacedDigit()
+                                .foregroundStyle(p.textSecondary)
+                            Text("\(L10n.t("缓存", "Cache")) \(UsageFormatting.formatPercent(cacheRate))")
+                                .font(.system(size: 11))
+                                .monospacedDigit()
+                                .foregroundStyle((cacheRate ?? 0) > 0 ? p.success : p.textMuted)
+                            Spacer(minLength: 4)
+                            if r.priced {
+                                Text(UsageFormatting.formatCost(item.cost, currency: r.currency))
+                                    .font(.system(size: 11))
+                                    .monospacedDigit()
+                                    .foregroundStyle(p.textMuted)
+                            }
+                        }
+                        Text("\(L10n.t("耗时", "Dur")) \(UsageFormatting.formatDurationMs(item.durationMs.map(Double.init))) · \(L10n.t("首字", "TTFT")) \(UsageFormatting.formatDurationMs(item.ttftMs.map(Double.init))) · \(L10n.t("速度", "Speed")) \(UsageFormatting.formatRate(outputTps))")
+                            .font(.system(size: 10.5))
                             .monospacedDigit()
                             .foregroundStyle(p.textMuted)
                         if let err = item.error, !err.isEmpty {

@@ -66,6 +66,7 @@ export function mapDeepLinkAnchor(anchor: string): SettingsAnchor {
   ) {
     return 'desktop-quick-access';
   }
+  if (a.includes('cua') || a.includes('computer-control') || a.includes('native-cua')) return 'computer-control';
   if (a.includes('computer') || a.includes('desktop') || a.includes('execution')) return 'computers';
   if (a.includes('plugin') || a.includes('connector')) return 'connectors';
   if (a.includes('review')) return 'autoreview';
@@ -403,6 +404,9 @@ export const WorkspacePage: React.FC = () => {
       currentVersion?: string;
       latestVersion?: string;
       notes?: string;
+      notesZh?: string;
+      notesEn?: string;
+      notesByLocale?: Record<string, string>;
       downloadUrl?: string;
     }) => {
       const hasNewer =
@@ -414,6 +418,9 @@ export const WorkspacePage: React.FC = () => {
           platform: detectedPlatform,
           versionName: st.latestVersion,
           releaseNotes: st.notes,
+          ...(st.notesZh ? { releaseNotesZh: st.notesZh } : {}),
+          ...(st.notesEn ? { releaseNotesEn: st.notesEn } : {}),
+          ...(st.notesByLocale ? { releaseNotesByLocale: st.notesByLocale } : {}),
           downloadUrl: st.downloadUrl,
           source: 'auto-check',
         });
@@ -441,6 +448,11 @@ export const WorkspacePage: React.FC = () => {
                   ? manifest.versionName.trim()
                   : '';
             if (!ver || !isNewerSemver(ver, WEB_UI_VERSION)) return;
+            const rawByLocale = manifest?.releaseNotesByLocale;
+            const notesByLocale =
+              rawByLocale && typeof rawByLocale === 'object' && !Array.isArray(rawByLocale)
+                ? (rawByLocale as Record<string, string>)
+                : undefined;
             setAppUpdateNotice({
               platform: 'web',
               versionName: ver,
@@ -450,6 +462,13 @@ export const WorkspacePage: React.FC = () => {
                   : typeof manifest?.notes === 'string'
                     ? manifest.notes
                     : undefined,
+              ...(typeof manifest?.releaseNotesZh === 'string' && manifest.releaseNotesZh.trim()
+                ? { releaseNotesZh: manifest.releaseNotesZh.trim() }
+                : {}),
+              ...(typeof manifest?.releaseNotesEn === 'string' && manifest.releaseNotesEn.trim()
+                ? { releaseNotesEn: manifest.releaseNotesEn.trim() }
+                : {}),
+              ...(notesByLocale ? { releaseNotesByLocale: notesByLocale } : {}),
               downloadUrl:
                 typeof manifest?.downloadUrl === 'string'
                   ? manifest.downloadUrl

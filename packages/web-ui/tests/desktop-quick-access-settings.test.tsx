@@ -2,7 +2,8 @@ import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SettingsModal } from '@/components/settings/SettingsModal';
-import { AccountSettingsPanel } from '@/components/settings/SettingsPanelsA';
+import { AccountSettingsPanel, DesktopQuickAccessSettingsPanel } from '@/components/settings/SettingsPanelsA';
+import { ComputersSettingsPanel, NativeComputerControlSettingsPanel } from '@/components/settings/SettingsPanelsB';
 import { DesktopMountShell } from '@/components/workspace/DesktopMountShell';
 import { SpotlightShell } from '@/components/workspace/SpotlightShell';
 import { DESKTOP_BRIDGE_VERSION, type DesktopSpotlightPrefs } from '@/transport/desktop-bridge';
@@ -284,5 +285,93 @@ describe('Desktop Quick Access settings, hold-to-pick, and Voice Call in Spotlig
     expect(await screen.findByTestId('voice-call-overlay')).toBeTruthy();
     expect(setIgnoreMouse).toHaveBeenCalledWith(false);
     expect(resize).toHaveBeenCalledWith(500, 600);
+  });
+
+  it('exposes Native Computer Control as a standalone always-on Settings section and syncs cuaIndicatorEnabled', async () => {
+    const setCuaIndicatorEnabled = vi.fn().mockResolvedValue({
+      spellCheckEnabled: true,
+      hardwareAccelerationEnabled: true,
+      cuaIndicatorEnabled: false,
+    });
+    (window as unknown as { rokbotDesktop?: unknown }).rokbotDesktop = {
+      version: DESKTOP_BRIDGE_VERSION,
+      platform: 'darwin',
+      app: {
+        setCuaIndicatorEnabled,
+        getRuntimePreferences: vi.fn().mockResolvedValue({
+          spellCheckEnabled: true,
+          hardwareAccelerationEnabled: true,
+          cuaIndicatorEnabled: true,
+        }),
+        getOpenAtLogin: vi.fn().mockResolvedValue(false),
+      },
+      codex: {
+        status: vi.fn().mockResolvedValue({ available: false }),
+      },
+      cua: {
+        status: vi.fn().mockResolvedValue({
+          pluginId: 'cua-driver',
+          enabled: true,
+          available: true,
+          running: false,
+          emergencyStopped: false,
+          platform: 'darwin',
+          machineId: 'mac-1',
+          version: '2.0.0',
+          capabilities: [],
+          permissions: { accessibility: 'granted', screenRecording: 'granted', canPrompt: false },
+          displays: [],
+          actionLogCount: 0,
+          updatedAtMs: Date.now(),
+        }),
+        onStatusChanged: () => () => {},
+      },
+    };
+    useUiStore.setState({ settingsOpen: true, settingsSection: 'account', cuaIndicatorEnabled: true });
+
+    try {
+      const { unmount: unmountModal } = render(<SettingsModal />);
+      const extGroup = screen.getByTestId('settings-group-extensions');
+      const navItem = extGroup.querySelector('[data-testid="settings-nav-computer-control"]');
+      expect(navItem).toBeTruthy();
+      fireEvent.click(navItem!);
+
+      expect(await screen.findByTestId('settings-panel-computer-control')).toBeTruthy();
+      expect(screen.getByTestId('computer-control-always-on-badge')).toBeTruthy();
+      expect(screen.queryByTestId('computers-cua-global-switch')).toBeNull();
+      expect(screen.queryByTestId('cua-driver-switch')).toBeNull();
+
+      const indicatorSwitch = await screen.findByTestId('computer-control-cua-indicator-switch');
+      expect(indicatorSwitch.getAttribute('aria-checked')).toBe('true');
+
+      fireEvent.click(indicatorSwitch);
+      expect(useUiStore.getState().cuaIndicatorEnabled).toBe(false);
+      expect(setCuaIndicatorEnabled).toHaveBeenCalledWith(false);
+      unmountModal();
+
+      const { unmount: unmountQa } = render(<DesktopQuickAccessSettingsPanel />);
+      const qaSwitch = await screen.findByTestId('cua-indicator-toggle-switch');
+      expect(qaSwitch.getAttribute('aria-checked')).toBe('false');
+      fireEvent.click(qaSwitch);
+      expect(useUiStore.getState().cuaIndicatorEnabled).toBe(true);
+      expect(setCuaIndicatorEnabled).toHaveBeenCalledWith(true);
+      unmountQa();
+
+      const { unmount: unmountPanel } = render(<NativeComputerControlSettingsPanel />);
+      expect(await screen.findByTestId('computer-control-always-on-badge')).toBeTruthy();
+      unmountPanel();
+
+      render(<ComputersSettingsPanel />);
+      expect(await screen.findByTestId('settings-panel-computers')).toBeTruthy();
+      expect(screen.queryByTestId('computers-cua-control-card')).toBeNull();
+      expect(screen.queryByTestId('computers-cua-global-switch')).toBeNull();
+    } finally {
+      useUiStore.setState({ cuaIndicatorEnabled: true, settingsOpen: false });
+      try {
+        localStorage.removeItem('rokbot.cuaIndicatorEnabled');
+      } catch {
+        // ignore
+      }
+    }
   });
 });

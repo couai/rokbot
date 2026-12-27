@@ -5,11 +5,15 @@ import {
   LOCALE_BY_CODE,
   SUPPORTED_LOCALES,
   SUPPORTED_LOCALE_CODES,
+  isChineseLocale,
   isRtlLocale,
   isSimplifiedChinese,
   isSupportedLocale,
   normalizeLocaleCode,
+  parseAcceptLanguageHeader,
+  resolveLocalizedReleaseNotes,
   resolvePreferredLocale,
+  sanitizeReleaseNotesByLocale,
 } from '../src/index.js';
 
 const EXPECTED_38_CODES = [
@@ -89,5 +93,55 @@ describe('38-locale registry & BoxMode schemas', () => {
     expect(parsed.hostname).toBe('my-host');
     expect(parsed.guiAvailable).toBe(false);
     expect(parsed.vncAvailable).toBe(false);
+  });
+
+  it('resolves localized release notes, sanitizes locale maps, and parses Accept-Language', () => {
+    expect(isChineseLocale('zh')).toBe(true);
+    expect(isChineseLocale('zh-CN')).toBe(true);
+    expect(isChineseLocale('zh-TW')).toBe(true);
+    expect(isChineseLocale('zh-HK')).toBe(true);
+    expect(isChineseLocale('en')).toBe(false);
+    expect(isChineseLocale('ja')).toBe(false);
+    expect(isChineseLocale(null)).toBe(false);
+
+    const dirty = JSON.parse('{"__proto__":{"polluted":true},"zh-CN":"中文说明","en":"English notes","ja":"  日本語ノート  ","empty":"   ","bad":123}');
+    const cleaned = sanitizeReleaseNotesByLocale(dirty);
+    expect(cleaned).toEqual({
+      'zh-CN': '中文说明',
+      en: 'English notes',
+      ja: '日本語ノート',
+    });
+    expect(sanitizeReleaseNotesByLocale(null)).toBeUndefined();
+    expect(sanitizeReleaseNotesByLocale([])).toBeUndefined();
+
+    const source = {
+      releaseNotes: 'Fallback EN',
+      releaseNotesZh: '简体更新说明',
+      releaseNotesEn: 'English update notes',
+      releaseNotesByLocale: {
+        'zh-CN': '简体更新说明',
+        en: 'English update notes',
+        ja: '日本語の更新内容',
+        pt: 'Notas em PT',
+      },
+    };
+    expect(resolveLocalizedReleaseNotes(source, 'zh-CN')).toBe('简体更新说明');
+    expect(resolveLocalizedReleaseNotes(source, 'zh-TW')).toBe('简体更新说明');
+    expect(resolveLocalizedReleaseNotes(source, 'zh-HK')).toBe('简体更新说明');
+    expect(resolveLocalizedReleaseNotes(source, 'en')).toBe('English update notes');
+    expect(resolveLocalizedReleaseNotes(source, 'ja-JP')).toBe('日本語の更新内容');
+    expect(resolveLocalizedReleaseNotes(source, 'pt-PT')).toBe('Notas em PT');
+    expect(resolveLocalizedReleaseNotes(source, 'fr-FR')).toBe('English update notes');
+
+    // Legacy single-field fallback
+    expect(resolveLocalizedReleaseNotes({ notes: 'Legacy only' }, 'zh-CN')).toBe('Legacy only');
+    expect(resolveLocalizedReleaseNotes({ releaseNotesZh: '只有中文' }, 'en')).toBe('只有中文');
+    expect(resolveLocalizedReleaseNotes({}, 'zh-CN')).toBe('');
+
+    expect(parseAcceptLanguageHeader('en-US;q=0.7, zh-CN;q=0.9, ja;q=0.5')).toBe('zh-CN');
+    expect(parseAcceptLanguageHeader('zh-HK, en;q=0.8')).toBe('zh-TW');
+    expect(parseAcceptLanguageHeader('*, en;q=0')).toBeUndefined();
+    expect(parseAcceptLanguageHeader('')).toBeUndefined();
+    expect(parseAcceptLanguageHeader('xx-ZZ')).toBeUndefined();
   });
 });

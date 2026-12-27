@@ -19,7 +19,7 @@ class ModelBrandIconDrawableTest {
     @Test
     fun allOfficialVendorDrawablesInflateCleanly() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        assertEquals(49, ALL_OFFICIAL_BRAND_RES_IDS.size)
+        assertEquals(50, ALL_OFFICIAL_BRAND_RES_IDS.size)
         for ((key, resId) in ALL_OFFICIAL_BRAND_RES_IDS) {
             val drawable = ContextCompat.getDrawable(context, resId)
             assertNotNull("Expected drawable for brand '$key' to inflate cleanly", drawable)
@@ -35,5 +35,7 @@ class ModelBrandIconDrawableTest {
         assertNotNull(resolveOfficialBrandAsset("gemini-cli"))
         assertNotNull(resolveOfficialBrandAsset("github-copilot"))
         assertNotNull(resolveOfficialBrandAsset("qwen-portal"))
+        assertNotNull(resolveOfficialBrandAsset("agy-remote"))
+        assertNotNull(resolveOfficialBrandAsset("antigravity-remote"))
     }
 }

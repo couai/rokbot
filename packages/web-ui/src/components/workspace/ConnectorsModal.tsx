@@ -248,25 +248,7 @@ export const ConnectorsModal: React.FC = () => {
 
   if (!open) return null;
 
-  const cuaEnabled = cuaStatus ? cuaStatus.enabled : true;
   const cuaComputer = computers.find((c) => c.connected);
-
-  const handleToggleCua = async (next: boolean) => {
-    try {
-      if (bridge?.cua) {
-        const snap = await bridge.cua.setEnabled(next);
-        setCuaStatus(snap);
-      } else if (cuaComputer) {
-        await api.togglePlugin('cua-driver', next, cuaComputer.id);
-      }
-      pushToast(
-        next ? bi('CUA 图形驱动已开启', 'CUA driver enabled', lang) : bi('CUA 图形驱动已关闭', 'CUA driver disabled', lang),
-        'success',
-      );
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Toggle failed', 'danger');
-    }
-  };
 
   const handleTestScreenshot = async () => {
     setCuaBusy(true);
@@ -957,12 +939,19 @@ export const ConnectorsModal: React.FC = () => {
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
-                  <RokBotSwitch
-                    checked={cuaEnabled}
-                    onChange={(next) => void handleToggleCua(next)}
-                    ariaLabel="Toggle CUA Driver"
-                    testId="cua-driver-switch"
-                  />
+                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 font-semibold">
+                    {bi('默认已开启', 'Enabled by default', lang)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      closeConnectors();
+                      openSettings('computer-control');
+                    }}
+                    className="h-7 px-3 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-primary)] text-[11.5px] font-semibold cursor-pointer"
+                  >
+                    {bi('前往配置', 'Configure', lang)}
+                  </button>
                 </div>
               </div>
 

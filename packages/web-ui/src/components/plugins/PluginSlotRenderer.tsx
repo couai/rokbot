@@ -253,10 +253,11 @@ export function normalizePluginRuntimePayload(raw: unknown): PluginRuntimePayloa
       workbenchTabs.push({
         id: 'coding-workbench',
         pluginId: 'coding-workbench',
-        title: { zh: '编码工作台', en: 'Coding Workbench' },
+        title: { zh: 'Codex / Claude 工作台', en: 'Coding Workbench' },
         icon: 'terminal',
-        renderMode: 'native-component',
-        componentId: 'coding-workbench',
+        renderMode: 'iframe',
+        uiPath: '/plugins/coding-workbench/',
+        entryUrl: '/plugins/coding-workbench/',
         keepAlive: true,
         order: 20,
       });

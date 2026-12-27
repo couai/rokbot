@@ -364,9 +364,11 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
         let isPluginLink =
             lowerLink.hasPrefix("rokbot://plugins/") ||
             lowerLink.hasPrefix("rokbot-local://plugins/") ||
-            agentId?.lowercased() == "agy-remote"
+            agentId?.lowercased() == "agy-remote" ||
+            agentId?.lowercased() == "coding-workbench"
         if isPluginLink {
-            let targetLink = (deepLink?.isEmpty == false) ? deepLink! : "rokbot://plugins/agy-remote"
+            let fallbackPlugin = agentId?.lowercased() == "coding-workbench" ? "coding-workbench" : "agy-remote"
+            let targetLink = (deepLink?.isEmpty == false) ? deepLink! : "rokbot://plugins/\(fallbackPlugin)"
             Task { @MainActor in
                 NotificationCenter.default.post(
                     name: .rokBotOpenDeepLinkFromNotification,

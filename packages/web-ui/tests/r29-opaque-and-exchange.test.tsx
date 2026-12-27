@@ -205,4 +205,47 @@ describe('Round 29: 100% opaque context menus, bell right-click mark-all-read, u
       '显示更早消息',
     );
   });
+
+  it('constrains wide Markdown tables inside AgentExchangeDrawer bubbles so horizontal scroll stays inside .rok-table-wrap', async () => {
+    const mdTable = [
+      '| Col 1 | Col 2 | Col 3 | Col 4 | Col 5 |',
+      '| --- | --- | --- | --- | --- |',
+      '| Value 1 | Value 2 | Value 3 | Value 4 | Value 5 |',
+    ].join('\n');
+    const entries: TolerantTranscriptEntry[] = [
+      {
+        id: 'ex-tbl-1',
+        kind: 'agent-message',
+        role: 'assistant',
+        content: mdTable,
+        fromAgent: { id: 'bot-peer', name: 'Researcher' },
+        toAgent: { id: 'bot-self', name: 'RokBot' },
+        timestampMs: 1_700_000_000_000,
+      } as unknown as TolerantTranscriptEntry,
+    ];
+    vi.spyOn(api, 'getAgentExchange').mockResolvedValue({ entries });
+
+    render(
+      <AgentExchangeDrawer
+        target={{ agentId: 'bot-self', peerAgentId: 'bot-peer', peerName: 'Researcher' }}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const item = await screen.findByTestId('agent-exchange-item-ex-tbl-1');
+    expect(item.className).toContain('w-full');
+    expect(item.className).toContain('min-w-0');
+
+    const tableWrap = item.querySelector('.rok-table-wrap') as HTMLElement;
+    expect(tableWrap).toBeTruthy();
+
+    const row = tableWrap.closest('.flex.items-end.gap-2') as HTMLElement;
+    expect(row).toBeTruthy();
+    expect(row.className).toContain('w-full');
+    expect(row.className).toContain('min-w-0');
+
+    const bubble = tableWrap.closest('.rounded-\\[18px\\]') as HTMLElement;
+    expect(bubble).toBeTruthy();
+    expect(bubble.className).toContain('min-w-0');
+  });
 });

@@ -1,5 +1,5 @@
 import 'katex/dist/katex.min.css';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -23,6 +23,14 @@ import {
 } from 'lucide-react';
 import { parseRokBotInAppUri, type AgentSummary } from '@rokbot/protocol';
 import { bi } from '@/lib/i18n';
+import {
+  appendThumbnailWidthParam,
+  computeConstrainedImageBox,
+  getCachedMediaDims,
+  isImageSrcLoaded,
+  markImageSrcLoaded,
+  setCachedMediaDims,
+} from '@/lib/media-cache';
 import { dispatchRokBotOAuthCallbackUrl } from '@/lib/oauth-flow';
 import {
   buildActivePluginDeepLinkRules,
@@ -485,7 +493,44 @@ const WORD_SEGMENTER: WordSegmenterLike | null = (() => {
   return null;
 })();
 
-const REMARK_PLUGINS = [remarkGfm, remarkMath];
+interface MdastNodeLike {
+  type: string;
+  value?: unknown;
+  children?: MdastNodeLike[];
+}
+
+const BR_ONLY_HTML_RE = /^(?:<br\s*\/?>\s*)+$/i;
+const BR_TAG_GLOBAL_RE = /<br\s*\/?>/gi;
+
+/**
+ * Converts safe bare `<br>` / `<br/>` / `<br />` HTML nodes in mdast into standard
+ * `break` nodes without enabling `rehype-raw`, keeping arbitrary raw HTML escaped
+ * and leaving code spans, fenced code blocks, and `<br>` tags with attributes untouched.
+ */
+function remarkHtmlBr() {
+  return (tree: MdastNodeLike) => {
+    const visit = (node: MdastNodeLike) => {
+      if (!Array.isArray(node.children)) return;
+      for (let i = 0; i < node.children.length; i += 1) {
+        const child = node.children[i];
+        if (child && child.type === 'html' && typeof child.value === 'string') {
+          const trimmed = child.value.trim();
+          if (BR_ONLY_HTML_RE.test(trimmed)) {
+            const count = trimmed.match(BR_TAG_GLOBAL_RE)?.length ?? 1;
+            const breaks: MdastNodeLike[] = Array.from({ length: count }, () => ({ type: 'break' }));
+            node.children.splice(i, 1, ...breaks);
+            i += breaks.length - 1;
+            continue;
+          }
+        }
+        if (child) visit(child);
+      }
+    };
+    visit(tree);
+  };
+}
+
+const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkHtmlBr];
 const REHYPE_PLUGINS = [[rehypeKatex, { strict: false, throwOnError: false }]] as const;
 const EMPTY_AGENTS_MD: AgentSummary[] = [];
 
@@ -1064,6 +1109,7 @@ function mapAnchorToSettingsSection(anchor?: string): SettingsAnchor {
   ) {
     return 'desktop-quick-access';
   }
+  if (a.includes('cua') || a.includes('computer-control') || a.includes('native-cua')) return 'computer-control';
   if (a.includes('computer') || a.includes('remote-desktop') || a.includes('local-execution')) return 'computers';
   if (a.includes('connector') || a.includes('connected-apps') || a.includes('plugin')) return 'connectors';
   if (a.includes('review') || a.includes('permission')) return 'autoreview';
@@ -1980,6 +2026,386 @@ const WebLinkWithHoverCard: React.FC<{
   );
 };
 
+const EMPTY_PLUGIN_DEEP_LINK_RULES: ActivePluginDeepLinkRule[] = [];
+
+interface MarkdownRenderContextValue {
+  agents: AgentSummary[];
+  activePluginRules: ActivePluginDeepLinkRule[];
+  hq: string;
+  streaming: boolean;
+  onReplyCode?: (snippet: string, language: string) => void;
+  buildLinkMenuHandlers: (
+    href: string,
+    label: string,
+    kind: LinkContextMenuState['kind'],
+  ) => Record<string, unknown>;
+}
+
+const DEFAULT_MARKDOWN_RENDER_CONTEXT: MarkdownRenderContextValue = {
+  agents: EMPTY_AGENTS_MD,
+  activePluginRules: EMPTY_PLUGIN_DEEP_LINK_RULES,
+  hq: '',
+  streaming: false,
+  buildLinkMenuHandlers: () => ({}),
+};
+
+const MarkdownRenderContext = React.createContext<MarkdownRenderContextValue>(
+  DEFAULT_MARKDOWN_RENDER_CONTEXT,
+);
+
+const MdH1: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
+  const { agents, hq, streaming } = useContext(MarkdownRenderContext);
+  return <h1>{transformInlineNode(children, agents, hq, streaming)}</h1>;
+};
+const MdH2: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
+  const { agents, hq, streaming } = useContext(MarkdownRenderContext);
+  return <h2>{transformInlineNode(children, agents, hq, streaming)}</h2>;
+};
+const MdH3: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
+  const { agents, hq, streaming } = useContext(MarkdownRenderContext);
+  return <h3>{transformInlineNode(children, agents, hq, streaming)}</h3>;
+};
+const MdH4: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
+  const { agents, hq, streaming } = useContext(MarkdownRenderContext);
+  return <h4>{transformInlineNode(children, agents, hq, streaming)}</h4>;
+};
+const MdH5: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
+  const { agents, hq, streaming } = useContext(MarkdownRenderContext);
+  return <h5>{transformInlineNode(children, agents, hq, streaming)}</h5>;
+};
+const MdH6: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
+  const { agents, hq, streaming } = useContext(MarkdownRenderContext);
+  return <h6>{transformInlineNode(children, agents, hq, streaming)}</h6>;
+};
+const MdP: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
+  const { agents, hq, streaming } = useContext(MarkdownRenderContext);
+  return <p>{transformInlineNode(children, agents, hq, streaming)}</p>;
+};
+const MdLi: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
+  const { agents, hq, streaming } = useContext(MarkdownRenderContext);
+  return <li>{transformInlineNode(children, agents, hq, streaming)}</li>;
+};
+const MdBlockquote: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
+  const { agents, hq, streaming } = useContext(MarkdownRenderContext);
+  return <blockquote>{transformInlineNode(children, agents, hq, streaming)}</blockquote>;
+};
+const MdTd: React.FC<React.TdHTMLAttributes<HTMLTableCellElement>> = ({ children, ...props }) => {
+  const { agents, hq, streaming } = useContext(MarkdownRenderContext);
+  return <td {...props}>{transformInlineNode(children, agents, hq, streaming)}</td>;
+};
+const MdTh: React.FC<React.ThHTMLAttributes<HTMLTableCellElement>> = ({ children, ...props }) => {
+  const { agents, hq, streaming } = useContext(MarkdownRenderContext);
+  return <th {...props}>{transformInlineNode(children, agents, hq, streaming)}</th>;
+};
+const MdInput: React.FC<React.InputHTMLAttributes<HTMLInputElement>> = ({
+  type,
+  checked,
+  ...props
+}) => {
+  if (type === 'checkbox') {
+    const isChecked = Boolean(checked);
+    return (
+      <span
+        role="checkbox"
+        aria-checked={isChecked}
+        data-testid="markdown-task-checkbox"
+        className={`mt-[3px] inline-flex items-center justify-center w-4 h-4 rounded-[5px] border shrink-0 transition-colors ${
+          isChecked
+            ? 'bg-[var(--rok-blue-accent)] border-[var(--rok-blue-accent)] text-white'
+            : 'bg-[var(--rok-bg-card)] border-[var(--rok-border)] text-transparent'
+        }`}
+      >
+        <Check className="w-2.5 h-2.5 stroke-[3]" />
+      </span>
+    );
+  }
+  return <input type={type} checked={checked} {...props} />;
+};
+const MdTable: React.FC<{ children?: React.ReactNode }> = ({ children }) => (
+  <MarkdownTableCard>{children}</MarkdownTableCard>
+);
+const MdCode: React.FC<React.HTMLAttributes<HTMLElement>> = ({
+  className,
+  children,
+  ...props
+}) => {
+  const { streaming, onReplyCode } = useContext(MarkdownRenderContext);
+  const match = /language-([\w+#.:-]+)/.exec(className || '');
+  const text = String(children).replace(/\n$/, '');
+  const rawLang = match?.[1] ?? '';
+  const isBlock = Boolean(match) || text.includes('\n');
+  if (isBlock) {
+    if (!streaming && normalizeCodeLanguage(rawLang) === 'mermaid') {
+      return <MermaidDiagramBlock code={text} />;
+    }
+    return (
+      <CodeBlock
+        language={rawLang}
+        code={text}
+        streaming={streaming}
+        onReplyCode={onReplyCode}
+      />
+    );
+  }
+  return (
+    <code className={className} {...props}>
+      {children}
+    </code>
+  );
+};
+const MdPre: React.FC<{ children?: React.ReactNode }> = ({ children }) => <>{children}</>;
+const MdImgInner: React.FC<{ src: string; alt: string }> = ({ src, alt }) => {
+  const resolvedSrc = api.transport.assetUrl(src);
+  const displaySrc = appendThumbnailWidthParam(resolvedSrc, 720);
+  const [dims, setDims] = useState<{ w: number; h: number } | null>(() =>
+    getCachedMediaDims(resolvedSrc),
+  );
+  const [loaded, setLoaded] = useState<boolean>(() => isImageSrcLoaded(displaySrc));
+
+  useEffect(() => {
+    setDims(getCachedMediaDims(resolvedSrc));
+    setLoaded(isImageSrcLoaded(displaySrc));
+  }, [displaySrc, resolvedSrc]);
+
+  const box = computeConstrainedImageBox(dims?.w, dims?.h, 480, 380);
+  const handleReady = (el: HTMLImageElement) => {
+    if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+      setCachedMediaDims(resolvedSrc, el.naturalWidth, el.naturalHeight);
+      setDims((prev) =>
+        prev && prev.w === el.naturalWidth && prev.h === el.naturalHeight
+          ? prev
+          : { w: el.naturalWidth, h: el.naturalHeight },
+      );
+    }
+    if (displaySrc) markImageSrcLoaded(displaySrc);
+    setLoaded((prev) => (prev ? prev : true));
+  };
+  const open = () =>
+    useUiStore.getState().openLightbox(
+      [{ id: `md-${resolvedSrc}`, src: resolvedSrc, name: alt || 'image.png' }],
+      0,
+    );
+
+  if (box) {
+    return (
+      <span
+        className="my-2 block rounded-[12px] overflow-hidden border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-surface-2)]/40"
+        style={{ width: `min(100%, ${box.width}px)`, aspectRatio: `${box.width} / ${box.height}` }}
+      >
+        <img
+          ref={(el) => {
+            if (el && el.complete && el.naturalWidth > 0) {
+              if (!dims || dims.w !== el.naturalWidth || dims.h !== el.naturalHeight || !loaded) {
+                handleReady(el);
+              }
+            }
+          }}
+          src={displaySrc}
+          alt={alt || 'Image'}
+          width={dims?.w}
+          height={dims?.h}
+          decoding="async"
+          onLoad={(e) => handleReady(e.currentTarget)}
+          onClick={open}
+          className="w-full h-full object-contain block cursor-zoom-in"
+        />
+      </span>
+    );
+  }
+
+  return (
+    <img
+      ref={(el) => {
+        if (el && el.complete && el.naturalWidth > 0) {
+          if (!dims || dims.w !== el.naturalWidth || dims.h !== el.naturalHeight || !loaded) {
+            handleReady(el);
+          }
+        }
+      }}
+      src={displaySrc}
+      alt={alt || 'Image'}
+      decoding="async"
+      onLoad={(e) => handleReady(e.currentTarget)}
+      onClick={open}
+      className="my-2 max-w-full max-h-[380px] rounded-[12px] border border-[var(--rok-border-subtle)] object-contain cursor-zoom-in"
+    />
+  );
+};
+
+const MdImg: React.FC<React.ImgHTMLAttributes<HTMLImageElement>> = ({ src, alt }) => {
+  const rawSrc = typeof src === 'string' ? src : '';
+  if (!rawSrc) return null;
+  return <MdImgInner src={rawSrc} alt={alt || 'Image'} />;
+};
+const MdA: React.FC<React.AnchorHTMLAttributes<HTMLAnchorElement>> = ({ href, children }) => {
+  const { agents, activePluginRules, hq, buildLinkMenuHandlers } = useContext(MarkdownRenderContext);
+  const trimmed = typeof href === 'string' ? href.trim() : '';
+  if (!trimmed) {
+    return (
+      <span data-testid="markdown-unsafe-link" className="text-[var(--rok-text-secondary)]">
+        {hq ? transformInlineNode(children, [], hq) : children}
+      </span>
+    );
+  }
+  const linkLabel = extractNodeText(children).trim() || trimmed;
+  const skillRef = parseSkillLinkHref(trimmed);
+  if (skillRef) {
+    return (
+      <a
+        href={trimmed}
+        role="button"
+        data-testid="markdown-skill-chip"
+        data-type="skill-reference"
+        data-skill-id={skillRef.skillId}
+        onClick={(e) => {
+          e.preventDefault();
+          routeInAppDeepLink(trimmed, linkLabel);
+        }}
+        {...buildLinkMenuHandlers(trimmed, linkLabel, 'skill')}
+        className="sand-skill-chip inline-flex items-center gap-1 px-1.5 py-[1px] mx-0.5 rounded-[6px] bg-black/[0.06] dark:bg-white/[0.12] hover:bg-black/[0.10] dark:hover:bg-white/[0.18] text-[var(--rok-text-primary)] font-medium text-[0.92em] align-baseline no-underline cursor-pointer transition-colors"
+      >
+        <Sparkles className="w-3 h-3 shrink-0 opacity-75" />
+        <span>{hq ? transformInlineNode(children, [], hq) : children}</span>
+      </a>
+    );
+  }
+  const msgEntryId = parseSandMessageHref(trimmed);
+  if (msgEntryId) {
+    return (
+      <a
+        href={trimmed}
+        data-testid="inapp-deep-link"
+        onClick={(e) => {
+          e.preventDefault();
+          routeInAppDeepLink(trimmed, linkLabel);
+        }}
+        {...buildLinkMenuHandlers(trimmed, linkLabel, 'message')}
+        className="active:opacity-60"
+      >
+        {hq ? transformInlineNode(children, [], hq) : children}
+      </a>
+    );
+  }
+  if (isPluginScopedLink(trimmed)) {
+    const matchedPlugin = matchActivePluginDeepLink(trimmed, activePluginRules);
+    if (!matchedPlugin) {
+      return (
+        <span
+          data-testid="plugin-link-inactive"
+          className="text-[var(--rok-text-secondary)]"
+        >
+          {hq ? transformInlineNode(children, [], hq) : children}
+        </span>
+      );
+    }
+    return (
+      <a
+        href={trimmed}
+        data-testid="inapp-deep-link"
+        data-plugin-id={matchedPlugin.rule.pluginId}
+        onClick={(e) => {
+          e.preventDefault();
+          openPluginDeepLink(matchedPlugin.parsed, matchedPlugin.rule);
+        }}
+        {...buildLinkMenuHandlers(trimmed, linkLabel, 'inapp')}
+        className="underline decoration-current/45 underline-offset-[3px] hover:decoration-current active:opacity-60 cursor-pointer"
+      >
+        {hq ? transformInlineNode(children, [], hq) : children}
+      </a>
+    );
+  }
+  const isInApp =
+    /^(?:rokbot|rokbot-local|grokbot|sand|canvas):\/\//i.test(trimmed) ||
+    /^(?:mailto|tel):/i.test(trimmed) ||
+    /\/canvas\/app\/[A-Za-z0-9][A-Za-z0-9_-]{2,63}/i.test(trimmed) ||
+    /^#?cnv-[A-Za-z0-9_-]{2,64}$/i.exec(trimmed) !== null ||
+    /^\/(?!\/)/.test(trimmed);
+  if (isInApp) {
+    const parsedLink = parseRokBotInAppUri(trimmed);
+    const linkedBot =
+      parsedLink?.kind === 'agent'
+        ? agents.find((ag) => ag.id === parsedLink.agentId)
+        : undefined;
+    if (parsedLink?.kind === 'agent') {
+      return (
+        <a
+          href={trimmed}
+          data-testid="inapp-deep-link"
+          onClick={(e) => {
+            e.preventDefault();
+            routeInAppDeepLink(trimmed, linkLabel);
+          }}
+          {...buildLinkMenuHandlers(trimmed, linkLabel, 'bot')}
+          className="inline-flex items-center gap-1 align-baseline font-medium no-underline hover:opacity-85 active:opacity-60"
+        >
+          <RokBotLivingAvatar
+            id={linkedBot?.id ?? parsedLink.agentId}
+            name={linkedBot?.name ?? parsedLink.agentId}
+            avatarStyle={(linkedBot as { avatarStyle?: string } | undefined)?.avatarStyle}
+            avatarShape={(linkedBot as { avatarShape?: string } | undefined)?.avatarShape}
+            avatarColor={(linkedBot as { avatarColor?: string } | undefined)?.avatarColor}
+            avatarUrl={linkedBot?.avatarUrl}
+            avatarDataUrl={linkedBot?.avatarDataUrl}
+            size={15}
+            idleAnimated={false}
+          />
+          <span>{hq ? transformInlineNode(children, [], hq) : children}</span>
+        </a>
+      );
+    }
+    const isMailtoTel = /^(?:mailto|tel):/i.test(trimmed);
+    return (
+      <a
+        href={trimmed}
+        data-testid="inapp-deep-link"
+        onClick={
+          isMailtoTel
+            ? undefined
+            : (e) => {
+                e.preventDefault();
+                routeInAppDeepLink(trimmed, linkLabel, activePluginRules);
+              }
+        }
+        {...buildLinkMenuHandlers(trimmed, linkLabel, 'inapp')}
+        className="underline decoration-current/45 underline-offset-[3px] hover:decoration-current active:opacity-60 cursor-pointer"
+      >
+        {hq ? transformInlineNode(children, [], hq) : children}
+      </a>
+    );
+  }
+  const isHttpUrl = /^https?:\/\//i.test(trimmed);
+  return (
+    <WebLinkWithHoverCard
+      href={trimmed}
+      rawLabel={linkLabel}
+      isHttpUrl={isHttpUrl}
+      menuHandlers={buildLinkMenuHandlers(trimmed, linkLabel, 'web')}
+    >
+      {hq ? transformInlineNode(children, [], hq) : children}
+    </WebLinkWithHoverCard>
+  );
+};
+
+const MARKDOWN_COMPONENTS = {
+  h1: MdH1,
+  h2: MdH2,
+  h3: MdH3,
+  h4: MdH4,
+  h5: MdH5,
+  h6: MdH6,
+  p: MdP,
+  li: MdLi,
+  blockquote: MdBlockquote,
+  td: MdTd,
+  th: MdTh,
+  input: MdInput,
+  table: MdTable,
+  code: MdCode,
+  pre: MdPre,
+  img: MdImg,
+  a: MdA,
+} as Parameters<typeof ReactMarkdown>[0]['components'];
+
 const MarkdownBlockRenderer: React.FC<{
   markdown: string;
   agents: AgentSummary[];
@@ -1993,256 +2419,25 @@ const MarkdownBlockRenderer: React.FC<{
     kind: LinkContextMenuState['kind'],
   ) => Record<string, unknown>;
 }> = React.memo(({ markdown, agents, activePluginRules, hq, streaming, onReplyCode, buildLinkMenuHandlers }) => {
-  const components = useMemo(
-    () => ({
-      h1: ({ children }: { children?: React.ReactNode }) => <h1>{transformInlineNode(children, agents, hq, streaming)}</h1>,
-      h2: ({ children }: { children?: React.ReactNode }) => <h2>{transformInlineNode(children, agents, hq, streaming)}</h2>,
-      h3: ({ children }: { children?: React.ReactNode }) => <h3>{transformInlineNode(children, agents, hq, streaming)}</h3>,
-      h4: ({ children }: { children?: React.ReactNode }) => <h4>{transformInlineNode(children, agents, hq, streaming)}</h4>,
-      h5: ({ children }: { children?: React.ReactNode }) => <h5>{transformInlineNode(children, agents, hq, streaming)}</h5>,
-      h6: ({ children }: { children?: React.ReactNode }) => <h6>{transformInlineNode(children, agents, hq, streaming)}</h6>,
-      p: ({ children }: { children?: React.ReactNode }) => <p>{transformInlineNode(children, agents, hq, streaming)}</p>,
-      li: ({ children }: { children?: React.ReactNode }) => <li>{transformInlineNode(children, agents, hq, streaming)}</li>,
-      blockquote: ({ children }: { children?: React.ReactNode }) => (
-        <blockquote>{transformInlineNode(children, agents, hq, streaming)}</blockquote>
-      ),
-      td: ({ children, ...props }: React.TdHTMLAttributes<HTMLTableCellElement>) => (
-        <td {...props}>{transformInlineNode(children, agents, hq, streaming)}</td>
-      ),
-      th: ({ children, ...props }: React.ThHTMLAttributes<HTMLTableCellElement>) => (
-        <th {...props}>{transformInlineNode(children, agents, hq, streaming)}</th>
-      ),
-      input: ({ type, checked, ...props }: React.InputHTMLAttributes<HTMLInputElement>) => {
-        if (type === 'checkbox') {
-          const isChecked = Boolean(checked);
-          return (
-            <span
-              role="checkbox"
-              aria-checked={isChecked}
-              data-testid="markdown-task-checkbox"
-              className={`mt-[3px] inline-flex items-center justify-center w-4 h-4 rounded-[5px] border shrink-0 transition-colors ${
-                isChecked
-                  ? 'bg-[var(--rok-blue-accent)] border-[var(--rok-blue-accent)] text-white'
-                  : 'bg-[var(--rok-bg-card)] border-[var(--rok-border)] text-transparent'
-              }`}
-            >
-              <Check className="w-2.5 h-2.5 stroke-[3]" />
-            </span>
-          );
-        }
-        return <input type={type} checked={checked} {...props} />;
-      },
-      table: ({ children }: { children?: React.ReactNode }) => <MarkdownTableCard>{children}</MarkdownTableCard>,
-      code: ({ className, children, ...props }: React.HTMLAttributes<HTMLElement>) => {
-        const match = /language-([\w+#.:-]+)/.exec(className || '');
-        const text = String(children).replace(/\n$/, '');
-        const rawLang = match?.[1] ?? '';
-        const isBlock = Boolean(match) || text.includes('\n');
-        if (isBlock) {
-          if (!streaming && normalizeCodeLanguage(rawLang) === 'mermaid') {
-            return <MermaidDiagramBlock code={text} />;
-          }
-          return (
-            <CodeBlock
-              language={rawLang}
-              code={text}
-              streaming={streaming}
-              onReplyCode={onReplyCode}
-            />
-          );
-        }
-        return (
-          <code className={className} {...props}>
-            {children}
-          </code>
-        );
-      },
-      pre: ({ children }: { children?: React.ReactNode }) => <>{children}</>,
-      img: ({ src, alt }: React.ImgHTMLAttributes<HTMLImageElement>) => {
-        const rawSrc = typeof src === 'string' ? src : '';
-        if (!rawSrc) return null;
-        const resolvedSrc = api.transport.assetUrl(rawSrc);
-        return (
-          <img
-            src={resolvedSrc}
-            alt={alt || 'Image'}
-            loading="lazy"
-            decoding="async"
-            onClick={() =>
-              useUiStore.getState().openLightbox(
-                [{ id: `md-${resolvedSrc}`, src: resolvedSrc, name: alt || 'image.png' }],
-                0,
-              )
-            }
-            className="my-2 max-w-full max-h-[380px] rounded-[12px] border border-[var(--rok-border-subtle)] object-contain cursor-zoom-in"
-          />
-        );
-      },
-      a: ({ href, children }: React.AnchorHTMLAttributes<HTMLAnchorElement>) => {
-        const trimmed = typeof href === 'string' ? href.trim() : '';
-        if (!trimmed) {
-          return (
-            <span data-testid="markdown-unsafe-link" className="text-[var(--rok-text-secondary)]">
-              {hq ? transformInlineNode(children, [], hq) : children}
-            </span>
-          );
-        }
-        const linkLabel = extractNodeText(children).trim() || trimmed;
-        const skillRef = parseSkillLinkHref(trimmed);
-        if (skillRef) {
-          return (
-            <a
-              href={trimmed}
-              role="button"
-              data-testid="markdown-skill-chip"
-              data-type="skill-reference"
-              data-skill-id={skillRef.skillId}
-              onClick={(e) => {
-                e.preventDefault();
-                routeInAppDeepLink(trimmed, linkLabel);
-              }}
-              {...buildLinkMenuHandlers(trimmed, linkLabel, 'skill')}
-              className="sand-skill-chip inline-flex items-center gap-1 px-1.5 py-[1px] mx-0.5 rounded-[6px] bg-black/[0.06] dark:bg-white/[0.12] hover:bg-black/[0.10] dark:hover:bg-white/[0.18] text-[var(--rok-text-primary)] font-medium text-[0.92em] align-baseline no-underline cursor-pointer transition-colors"
-            >
-              <Sparkles className="w-3 h-3 shrink-0 opacity-75" />
-              <span>{hq ? transformInlineNode(children, [], hq) : children}</span>
-            </a>
-          );
-        }
-        const msgEntryId = parseSandMessageHref(trimmed);
-        if (msgEntryId) {
-          return (
-            <a
-              href={trimmed}
-              data-testid="inapp-deep-link"
-              onClick={(e) => {
-                e.preventDefault();
-                routeInAppDeepLink(trimmed, linkLabel);
-              }}
-              {...buildLinkMenuHandlers(trimmed, linkLabel, 'message')}
-              className="active:opacity-60"
-            >
-              {hq ? transformInlineNode(children, [], hq) : children}
-            </a>
-          );
-        }
-        if (isPluginScopedLink(trimmed)) {
-          const matchedPlugin = matchActivePluginDeepLink(trimmed, activePluginRules);
-          if (!matchedPlugin) {
-            return (
-              <span
-                data-testid="plugin-link-inactive"
-                className="text-[var(--rok-text-secondary)]"
-              >
-                {hq ? transformInlineNode(children, [], hq) : children}
-              </span>
-            );
-          }
-          return (
-            <a
-              href={trimmed}
-              data-testid="inapp-deep-link"
-              data-plugin-id={matchedPlugin.rule.pluginId}
-              onClick={(e) => {
-                e.preventDefault();
-                openPluginDeepLink(matchedPlugin.parsed, matchedPlugin.rule);
-              }}
-              {...buildLinkMenuHandlers(trimmed, linkLabel, 'inapp')}
-              className="underline decoration-current/45 underline-offset-[3px] hover:decoration-current active:opacity-60 cursor-pointer"
-            >
-              {hq ? transformInlineNode(children, [], hq) : children}
-            </a>
-          );
-        }
-        const isInApp =
-          /^(?:rokbot|rokbot-local|grokbot|sand|canvas):\/\//i.test(trimmed) ||
-          /^(?:mailto|tel):/i.test(trimmed) ||
-          /\/canvas\/app\/[A-Za-z0-9][A-Za-z0-9_-]{2,63}/i.test(trimmed) ||
-          /^#?cnv-[A-Za-z0-9_-]{2,64}$/i.exec(trimmed) !== null ||
-          /^\/(?!\/)/.test(trimmed);
-        if (isInApp) {
-          const parsedLink = parseRokBotInAppUri(trimmed);
-          const linkedBot =
-            parsedLink?.kind === 'agent'
-              ? agents.find((ag) => ag.id === parsedLink.agentId)
-              : undefined;
-          if (parsedLink?.kind === 'agent') {
-            return (
-              <a
-                href={trimmed}
-                data-testid="inapp-deep-link"
-                onClick={(e) => {
-                  e.preventDefault();
-                  routeInAppDeepLink(trimmed, linkLabel);
-                }}
-                {...buildLinkMenuHandlers(trimmed, linkLabel, 'bot')}
-                className="inline-flex items-center gap-1 align-baseline font-medium no-underline hover:opacity-85 active:opacity-60"
-              >
-                <RokBotLivingAvatar
-                  id={linkedBot?.id ?? parsedLink.agentId}
-                  name={linkedBot?.name ?? parsedLink.agentId}
-                  avatarStyle={(linkedBot as { avatarStyle?: string } | undefined)?.avatarStyle}
-                  avatarShape={(linkedBot as { avatarShape?: string } | undefined)?.avatarShape}
-                  avatarColor={(linkedBot as { avatarColor?: string } | undefined)?.avatarColor}
-                  avatarUrl={linkedBot?.avatarUrl}
-                  avatarDataUrl={linkedBot?.avatarDataUrl}
-                  size={15}
-                  idleAnimated={false}
-                />
-                <span>{hq ? transformInlineNode(children, [], hq) : children}</span>
-              </a>
-            );
-          }
-          const isMailtoTel = /^(?:mailto|tel):/i.test(trimmed);
-          return (
-            <a
-              href={trimmed}
-              data-testid="inapp-deep-link"
-              onClick={
-                isMailtoTel
-                  ? undefined
-                  : (e) => {
-                      e.preventDefault();
-                      routeInAppDeepLink(trimmed, linkLabel, activePluginRules);
-                    }
-              }
-              {...buildLinkMenuHandlers(trimmed, linkLabel, 'inapp')}
-              className="underline decoration-current/45 underline-offset-[3px] hover:decoration-current active:opacity-60 cursor-pointer"
-            >
-              {hq ? transformInlineNode(children, [], hq) : children}
-            </a>
-          );
-        }
-        const isHttpUrl = /^https?:\/\//i.test(trimmed);
-        return (
-          <WebLinkWithHoverCard
-            href={trimmed}
-            rawLabel={linkLabel}
-            isHttpUrl={isHttpUrl}
-            menuHandlers={buildLinkMenuHandlers(trimmed, linkLabel, 'web')}
-          >
-            {hq ? transformInlineNode(children, [], hq) : children}
-          </WebLinkWithHoverCard>
-        );
-      },
-    }),
+  const renderCtx = useMemo<MarkdownRenderContextValue>(
+    () => ({ agents, activePluginRules, hq, streaming, onReplyCode, buildLinkMenuHandlers }),
     [agents, activePluginRules, hq, streaming, onReplyCode, buildLinkMenuHandlers],
   );
 
   return (
-    <ReactMarkdown
-      remarkPlugins={REMARK_PLUGINS}
-      rehypePlugins={REHYPE_PLUGINS as unknown as Parameters<typeof ReactMarkdown>[0]['rehypePlugins']}
-      urlTransform={mdUrlTransform}
-      components={components as Parameters<typeof ReactMarkdown>[0]['components']}
-    >
-      {markdown}
-    </ReactMarkdown>
+    <MarkdownRenderContext.Provider value={renderCtx}>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS as unknown as Parameters<typeof ReactMarkdown>[0]['rehypePlugins']}
+        urlTransform={mdUrlTransform}
+        components={MARKDOWN_COMPONENTS}
+      >
+        {markdown}
+      </ReactMarkdown>
+    </MarkdownRenderContext.Provider>
   );
 });
 MarkdownBlockRenderer.displayName = 'MarkdownBlockRenderer';
-
-const EMPTY_PLUGIN_DEEP_LINK_RULES: ActivePluginDeepLinkRule[] = [];
 
 const MarkdownContentInner: React.FC<{
   content: string;

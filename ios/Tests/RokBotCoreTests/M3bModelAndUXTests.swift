@@ -148,6 +148,22 @@ struct M3bModelAndUXTests {
         let oauthFiltered = summary.groupedProfiles(matching: "oauth")
         #expect(oauthFiltered.count == 1)
         #expect(oauthFiltered[0].profiles.first?.id == "prof-sonnet")
+
+        let voiceJSON = """
+        {
+          "ok": true,
+          "revision": "rev-voice",
+          "voiceCallRoute": { "profileId": "prof-sonnet", "effort": "low" },
+          "botVoiceRoutes": { "bot-alpha": { "profileId": "prof-gpt5", "effort": "minimal" } },
+          "profiles": [],
+          "canEditDefaultRoute": true
+        }
+        """
+        let voiceSummary = ModelSummaryResponse(json: try JSONValue.decode(Data(voiceJSON.utf8)))
+        #expect(voiceSummary.voiceCallRoute?.profileId == "prof-sonnet")
+        #expect(voiceSummary.voiceCallRoute?.effort == "low")
+        #expect(voiceSummary.botVoiceRoutes["bot-alpha"]?.profileId == "prof-gpt5")
+        #expect(voiceSummary.botVoiceRoutes["bot-alpha"]?.effort == "minimal")
     }
 
     @Test("HTTP client encodes explicit null on Use Host Default and handles immediate vs next_turn switches")

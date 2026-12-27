@@ -513,40 +513,37 @@ struct MarkdownRenderer: View {
 }
 
 @MainActor
-@Observable
 private final class InlineLinkFaviconStore {
     static let shared = InlineLinkFaviconStore()
     private let cache = NSCache<NSString, UIImage>()
     private var failedOrigins = Set<String>()
     private var inflight = Set<String>()
-    var revision: Int = 0
 
     func cachedIcon(for url: URL) -> UIImage? {
         guard let origin = Self.originKey(for: url) else { return nil }
         return cache.object(forKey: origin as NSString)
     }
 
-    func prefetch(urls: [URL]) {
+    func prefetchAndNotify(urls: [URL]) async -> Bool {
+        var didFetchAny = false
         for url in urls {
             guard let origin = Self.originKey(for: url),
                   cache.object(forKey: origin as NSString) == nil,
                   !failedOrigins.contains(origin),
                   !inflight.contains(origin) else { continue }
             inflight.insert(origin)
-            Task.detached(priority: .utility) { [origin, pageUrl = url] in
-                let icon = await Self.fetchFaviconImage(origin: origin, pageUrl: pageUrl)
-                await MainActor.run {
-                    let store = InlineLinkFaviconStore.shared
-                    store.inflight.remove(origin)
-                    if let icon {
-                        store.cache.setObject(icon, forKey: origin as NSString)
-                        store.revision &+= 1
-                    } else {
-                        store.failedOrigins.insert(origin)
-                    }
-                }
+            let icon = await Task.detached(priority: .utility) { [origin, pageUrl = url] in
+                await Self.fetchFaviconImage(origin: origin, pageUrl: pageUrl)
+            }.value
+            inflight.remove(origin)
+            if let icon {
+                cache.setObject(icon, forKey: origin as NSString)
+                didFetchAny = true
+            } else {
+                failedOrigins.insert(origin)
             }
         }
+        return didFetchAny
     }
 
     nonisolated static func originKey(for url: URL) -> String? {
@@ -617,6 +614,8 @@ private struct InlineLinkRichText: View {
     let attributed: AttributedString
     let palette: RokBotPalette
 
+    @State private var faviconTick: Int = 0
+
     static func hasHttpLinks(in attr: AttributedString) -> Bool {
         for run in attr.runs {
             if let url = run.link, InlineLinkFaviconStore.originKey(for: url) != nil {
@@ -638,7 +637,7 @@ private struct InlineLinkRichText: View {
 
     var body: some View {
         let store = InlineLinkFaviconStore.shared
-        let _ = store.revision
+        let _ = faviconTick
         let combined: Text = {
             var acc = Text("")
             var lastLinkOrigin: String? = nil
@@ -664,7 +663,9 @@ private struct InlineLinkRichText: View {
 
         combined
             .task(id: httpUrls.map(\.absoluteString).joined(separator: "|")) {
-                store.prefetch(urls: httpUrls)
+                if await store.prefetchAndNotify(urls: httpUrls) {
+                    faviconTick &+= 1
+                }
             }
     }
 }

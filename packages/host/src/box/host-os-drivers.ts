@@ -5,6 +5,13 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { readImageDimensions } from '../kernel/engine/image-context.js';
 import { uuid } from '../util/ids.js';
+import { MacOsCuaDaemonClient } from './macos-cua-daemon.js';
+import {
+  findTryCuaDriverBinary,
+  TryCuaDriverClient,
+  type TryCuaCallResult,
+} from './trycua-driver-client.js';
+import { WindowsCuaWorkerClient } from './win-cua-worker.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -37,6 +44,8 @@ export interface HostGuiCapability {
   hasWlClipboard?: boolean;
   hasXdgOpen?: boolean;
   hasOpen?: boolean;
+  hasTryCuaDriver?: boolean;
+  tryCuaDriverPath?: string;
 }
 
 export interface HostDisplayInfo {
@@ -129,6 +138,7 @@ export interface HostOsDriverOptions {
   readFile?: (p: string) => Buffer;
   rmFile?: (p: string) => void;
   clipboardPasteRestoreDelayMs?: number;
+  tryCuaClient?: TryCuaDriverClient | null;
 }
 
 export const DEFAULT_HOST_OS_TIMEOUT_MS = 8000;
@@ -318,13 +328,14 @@ export function detectHostGuiCapabilities(
   }
 
   let result: HostGuiCapability;
+  const tryCuaPath = shouldCache || opts?.bypassCache === false ? findTryCuaDriverBinary() : null;
   if (platform === 'darwin') {
     const hasScreencapture = commandExists('screencapture');
     const hasOsascript = commandExists('osascript');
     const hasSips = commandExists('sips');
     const hasOpen = commandExists('open');
     const hasCliclick = commandExists('cliclick');
-    const available = hasScreencapture || hasOsascript;
+    const available = hasScreencapture || hasOsascript || Boolean(tryCuaPath);
     result = {
       available,
       backend: available ? 'macos' : 'headless',
@@ -335,6 +346,7 @@ export function detectHostGuiCapabilities(
       hasSips,
       hasOpen,
       hasCliclick,
+      ...(tryCuaPath ? { hasTryCuaDriver: true, tryCuaDriverPath: tryCuaPath } : {}),
     };
   } else if (platform === 'win32') {
     const hasPwsh = commandExists('pwsh');
@@ -342,12 +354,13 @@ export function detectHostGuiCapabilities(
     const hasPowerShell = hasPs || hasPwsh;
     const powershellBin = hasPs ? 'powershell' : hasPwsh ? 'pwsh' : undefined;
     result = {
-      available: hasPowerShell,
-      backend: hasPowerShell ? 'windows' : 'headless',
+      available: hasPowerShell || Boolean(tryCuaPath),
+      backend: hasPowerShell || tryCuaPath ? 'windows' : 'headless',
       display: 'DISPLAY1',
       inputEngine: hasPowerShell ? 'win32-sendinput' : 'none',
       hasPowerShell,
       powershellBin,
+      ...(tryCuaPath ? { hasTryCuaDriver: true, tryCuaDriverPath: tryCuaPath } : {}),
     };
   } else if (platform === 'linux') {
     if (!display && !waylandDisplay) {
@@ -407,6 +420,7 @@ export function detectHostGuiCapabilities(
         hasXsel,
         hasWlClipboard,
         hasXdgOpen,
+        ...(tryCuaPath ? { hasTryCuaDriver: true, tryCuaDriverPath: tryCuaPath } : {}),
       };
     }
   } else {
@@ -976,14 +990,15 @@ export function buildLinuxXdotoolCommand(action: HostOsAction): OsCommandSpec {
       const args: string[] = ['mousemove', String(x), String(y)];
       const dy = Number.isFinite(action.deltaY) ? action.deltaY : 0;
       const dx = Number.isFinite(action.deltaX) ? action.deltaX : 0;
+      // Unified convention: negative deltaY scrolls DOWN (X11 button 5), positive deltaY scrolls UP (button 4).
       if (dy !== 0) {
-        const steps = Math.max(1, Math.min(20, Math.round(Math.abs(dy) / 40) || 1));
-        const dir = dy < 0 ? '4' : '5';
+        const steps = Math.max(1, Math.min(20, Math.round(Math.abs(dy) / 60) || 1));
+        const dir = dy < 0 ? '5' : '4';
         args.push('click', '--repeat', String(steps), dir);
       }
       if (dx !== 0) {
-        const steps = Math.max(1, Math.min(20, Math.round(Math.abs(dx) / 40) || 1));
-        const dir = dx < 0 ? '6' : '7';
+        const steps = Math.max(1, Math.min(20, Math.round(Math.abs(dx) / 60) || 1));
+        const dir = dx < 0 ? '7' : '6';
         args.push('click', '--repeat', String(steps), dir);
       }
       if (dy === 0 && dx === 0) {
@@ -1131,7 +1146,14 @@ export function buildLinuxWaylandCommand(
 
 export interface HostOsDriver {
   readonly platform: NodeJS.Platform;
+  readonly hasTryCuaDriver?: boolean;
   getCapabilities(guiEnabled?: boolean): HostGuiCapability;
+  callTryCuaDriver?(
+    tool: string,
+    args: Record<string, unknown>,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<TryCuaCallResult>;
+  dispose?(): void;
   getDisplays(): Promise<HostDisplayInfo[]>;
   getPermissions(): Promise<HostPermissionStatus>;
   screenshot(opts?: {
@@ -1199,18 +1221,42 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
   const env = options.env ?? process.env;
   const runner = options.runner ?? defaultHostExecRunner;
   const commandExists = options.commandExists ?? defaultHostCommandExists;
-  const readFile = options.readFile ?? ((p: string) => fs.readFileSync(p));
+  const readFileAsync = async (p: string): Promise<Buffer> =>
+    options.readFile ? await Promise.resolve(options.readFile(p)) : await fs.promises.readFile(p);
   const rmFile = options.rmFile ?? ((p: string) => {
-    try {
-      if (fs.existsSync(p)) fs.unlinkSync(p);
-    } catch {
-      // ignore
-    }
+    void fs.promises.unlink(p).catch(() => {});
   });
   const isMocked =
     options.platform !== undefined ||
     options.env !== undefined ||
-    options.commandExists !== undefined;
+    options.commandExists !== undefined ||
+    options.runner !== undefined;
+
+  const macHelperPath = platform === 'darwin' && !isMocked ? findMacOsCuaHelper(env) : null;
+  const macDaemon = macHelperPath ? new MacOsCuaDaemonClient(macHelperPath) : null;
+  const winWorker = platform === 'win32' && !isMocked ? new WindowsCuaWorkerClient(undefined) : null;
+  const tryCuaClient: TryCuaDriverClient | null = (() => {
+    if (options.tryCuaClient !== undefined) return options.tryCuaClient;
+    if (isMocked) return null;
+    const bin = findTryCuaDriverBinary();
+    return bin ? new TryCuaDriverClient(bin) : null;
+  })();
+  let displaysCache: { value: HostDisplayInfo[]; expiresAtMs: number } | null = null;
+  const DISPLAYS_CACHE_TTL_MS = 5_000;
+
+  const callMacDaemon = async (
+    cmd: string,
+    flags: Record<string, string | number | boolean | undefined>,
+    timeoutMs = 10_000,
+  ): Promise<Record<string, unknown> | null> => {
+    if (!macDaemon) return null;
+    try {
+      const resp = await macDaemon.call(cmd, flags, timeoutMs);
+      return resp?.ok === true ? resp : null;
+    } catch {
+      return null;
+    }
+  };
 
   const getCapabilities = (guiEnabled = true): HostGuiCapability =>
     detectHostGuiCapabilities(guiEnabled, {
@@ -1308,8 +1354,21 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
   };
 
   const getDisplays = async (): Promise<HostDisplayInfo[]> => {
+    if (!isMocked && displaysCache && Date.now() < displaysCache.expiresAtMs) {
+      return displaysCache.value;
+    }
+    const cacheAndReturn = (list: HostDisplayInfo[]): HostDisplayInfo[] => {
+      if (!isMocked && list.length > 0) {
+        displaysCache = { value: list, expiresAtMs: Date.now() + DISPLAYS_CACHE_TTL_MS };
+      }
+      return list;
+    };
     const caps = getCapabilities(true);
     if (platform === 'darwin') {
+      const dResp = await callMacDaemon('displays', {}, 4000);
+      if (dResp && Array.isArray(dResp.displays) && dResp.displays.length > 0) {
+        return cacheAndReturn(dResp.displays as HostDisplayInfo[]);
+      }
       try {
         const script = [
           'ObjC.import("AppKit");',
@@ -1336,7 +1395,7 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
         ].join(' ');
         const { stdout } = await runner('osascript', ['-l', 'JavaScript', '-e', script], { timeoutMs: 4000, env });
         const parsed = JSON.parse(stdout.trim()) as HostDisplayInfo[];
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) return cacheAndReturn(parsed);
       } catch {
         // fallback to Finder bounds
       }
@@ -1368,6 +1427,16 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
     }
 
     if (platform === 'win32') {
+      if (winWorker) {
+        try {
+          const wResp = await winWorker.call({ cmd: 'displays' }, 6000);
+          if (wResp.ok === true && Array.isArray(wResp.displays) && wResp.displays.length > 0) {
+            return cacheAndReturn(wResp.displays as HostDisplayInfo[]);
+          }
+        } catch {
+          // fallback below
+        }
+      }
       try {
         const ps = [
           WIN_DPI_PREAMBLE,
@@ -1382,7 +1451,7 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
         const { stdout } = await runPs(ps, 5000, caps.powershellBin || 'powershell');
         const parsed = JSON.parse(stdout.trim());
         const arr = (Array.isArray(parsed) ? parsed : [parsed]).filter(Boolean) as HostDisplayInfo[];
-        if (arr.length > 0) return arr;
+        if (arr.length > 0) return cacheAndReturn(arr);
       } catch {
         // fallback default
       }
@@ -1509,6 +1578,7 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
   };
 
   const getPermissions = async (): Promise<HostPermissionStatus> => {
+    let base: HostPermissionStatus;
     if (platform === 'darwin') {
       try {
         const script = [
@@ -1524,27 +1594,48 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
           accessibility?: 'granted' | 'denied' | 'not-determined';
           screenRecording?: 'granted' | 'denied' | 'not-determined';
         };
-        return {
+        base = {
           accessibility: parsed.accessibility ?? 'not-determined',
           screenRecording: parsed.screenRecording ?? 'not-determined',
           platform: 'darwin',
           canPrompt: true,
         };
       } catch {
-        return {
+        base = {
           accessibility: 'not-determined',
           screenRecording: 'not-determined',
           platform: 'darwin',
           canPrompt: true,
         };
       }
+    } else {
+      base = {
+        accessibility: 'granted',
+        screenRecording: 'granted',
+        platform,
+        canPrompt: false,
+      };
     }
-    return {
-      accessibility: 'granted',
-      screenRecording: 'granted',
-      platform,
-      canPrompt: false,
-    };
+
+    if (tryCuaClient && platform === 'darwin') {
+      try {
+        const res = await tryCuaClient.callTool('check_permissions', {}, { timeoutMs: 4000 });
+        if (res.ok && res.structured) {
+          const ax =
+            base.accessibility === 'granted' || res.structured.accessibility === true
+              ? 'granted'
+              : base.accessibility;
+          const sr =
+            base.screenRecording === 'granted' || res.structured.screen_recording === true
+              ? 'granted'
+              : base.screenRecording;
+          return { ...base, accessibility: ax, screenRecording: sr };
+        }
+      } catch {
+        // ignore and return base status
+      }
+    }
+    return base;
   };
 
   const screenshot = async (opts: {
@@ -1576,58 +1667,43 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
       displays.find((d) => d.isPrimary) ??
       displays[0]!;
 
-    // Prefer native macOS ScreenCaptureKit helper when present and not running under mocked tests.
-    if (platform === 'darwin' && !isMocked) {
-      const helper = findMacOsCuaHelper(env);
-      if (helper) {
-        try {
-          const helperArgs = ['screenshot', '--format', format, '--quality', String(quality)];
-          if (opts.displayId) helperArgs.push('--display-id', opts.displayId);
-          if (opts.windowId) helperArgs.push('--window-id', opts.windowId);
-          if (opts.crop) {
-            helperArgs.push(
-              '--crop',
-              `${Math.round(opts.crop.x)},${Math.round(opts.crop.y)},${Math.round(opts.crop.width)},${Math.round(opts.crop.height)}`,
-            );
-          }
-          if (typeof opts.targetWidth === 'number' && opts.targetWidth > 0) {
-            helperArgs.push('--target-width', String(Math.round(opts.targetWidth)));
-          }
-          const { stdout } = await runner(helper, helperArgs, { timeoutMs: 12_000, env });
-          const parsed = JSON.parse(stdout) as {
-            ok?: boolean;
-            base64?: string;
-            mimeType?: string;
-            width?: number;
-            height?: number;
-            logicalWidth?: number;
-            logicalHeight?: number;
-            scaleFactor?: number;
-            displayId?: string;
-          };
-          if (parsed?.ok && typeof parsed.base64 === 'string' && parsed.base64.length > 0) {
-            const bytes = Buffer.from(parsed.base64, 'base64');
-            return {
-              bytes,
-              contentType: parsed.mimeType === 'image/jpeg' ? 'image/jpeg' : 'image/png',
-              width: Number(parsed.width ?? display.width),
-              height: Number(parsed.height ?? display.height),
-              logicalWidth: Number(parsed.logicalWidth ?? display.width),
-              logicalHeight: Number(parsed.logicalHeight ?? display.height),
-              scaleFactor: Number(parsed.scaleFactor ?? display.scaleFactor),
-              displayId: String(parsed.displayId ?? display.id),
-            };
-          }
-        } catch {
-          // Fall through cleanly to screencapture + sips fallback.
-        }
+    // Prefer persistent native macOS ScreenCaptureKit daemon when present and not mocked.
+    if (platform === 'darwin' && !isMocked && macDaemon) {
+      const daemonFlags: Record<string, string | number | boolean | undefined> = {
+        format,
+        quality,
+        'display-id': opts.displayId,
+        'window-id': opts.windowId,
+        crop: opts.crop
+          ? `${Math.round(opts.crop.x)},${Math.round(opts.crop.y)},${Math.round(opts.crop.width)},${Math.round(opts.crop.height)}`
+          : undefined,
+        'target-width': typeof opts.targetWidth === 'number' && opts.targetWidth > 0 ? Math.round(opts.targetWidth) : undefined,
+        'max-edge': !opts.crop && !opts.targetWidth && scale === 1 ? 1440 : undefined,
+      };
+      const parsed = await callMacDaemon('screenshot', daemonFlags, 12_000);
+      if (parsed && typeof parsed.base64 === 'string' && parsed.base64.length > 0) {
+        const bytes = Buffer.from(parsed.base64, 'base64');
+        return {
+          bytes,
+          contentType: parsed.mimeType === 'image/jpeg' ? 'image/jpeg' : 'image/png',
+          width: Number(parsed.width ?? display.width),
+          height: Number(parsed.height ?? display.height),
+          logicalWidth: Number(parsed.logicalWidth ?? display.width),
+          logicalHeight: Number(parsed.logicalHeight ?? display.height),
+          scaleFactor: Number(parsed.scaleFactor ?? display.scaleFactor),
+          displayId: String(parsed.displayId ?? display.id),
+        };
       }
     }
 
     const ext = format === 'jpeg' ? 'jpg' : 'png';
     const tmpFile = path.join(os.tmpdir(), `rokbot-host-shot-${uuid()}.${ext}`);
-    const targetW = Math.max(1, Math.round(display.width * scale));
-    const targetH = Math.max(1, Math.round(display.height * scale));
+    const baseW = Math.max(1, Math.round(display.width * scale));
+    const baseH = Math.max(1, Math.round(display.height * scale));
+    const longest = Math.max(baseW, baseH);
+    const capScale = !opts.crop && !opts.targetWidth && scale === 1 && longest > 1440 ? 1440 / longest : 1;
+    const targetW = Math.max(1, Math.round(baseW * capScale));
+    const targetH = Math.max(1, Math.round(baseH * capScale));
 
     try {
       if (platform === 'darwin') {
@@ -1640,7 +1716,7 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
           ['-x', ...rectArg, '-t', format === 'jpeg' ? 'jpg' : 'png', tmpFile],
           { timeoutMs: 10_000, env },
         );
-        let bytes = readFile(tmpFile);
+        let bytes = await readFileAsync(tmpFile);
         const rawDims = readImageDimensions(bytes);
         const needsResize =
           !rawDims || rawDims.width !== targetW || rawDims.height !== targetH || scale < 1;
@@ -1655,7 +1731,7 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
           sipsArgs.push(tmpFile);
           try {
             await runner('sips', sipsArgs, { timeoutMs: 8000, env });
-            bytes = readFile(tmpFile);
+            bytes = await readFileAsync(tmpFile);
           } catch {
             // keep raw capture bytes if sips fails
           }
@@ -1674,6 +1750,39 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
       }
 
       if (platform === 'win32') {
+        if (winWorker) {
+          try {
+            const wShot = await winWorker.call(
+              {
+                cmd: 'screenshot',
+                x: display.x,
+                y: display.y,
+                width: display.width,
+                height: display.height,
+                targetWidth: targetW,
+                targetHeight: targetH,
+                format,
+                quality,
+              },
+              12_000,
+            );
+            if (wShot.ok === true && typeof wShot.base64 === 'string' && wShot.base64.length > 0) {
+              const bytes = Buffer.from(wShot.base64, 'base64');
+              return {
+                bytes,
+                contentType: wShot.mimeType === 'image/jpeg' ? 'image/jpeg' : 'image/png',
+                width: Number(wShot.width ?? targetW),
+                height: Number(wShot.height ?? targetH),
+                logicalWidth: display.width,
+                logicalHeight: display.height,
+                scaleFactor: display.scaleFactor,
+                displayId: display.id,
+              };
+            }
+          } catch {
+            // fallback to one-shot powershell below
+          }
+        }
         const safePath = tmpFile.replace(/'/g, "''");
         const ps = [
           WIN_DPI_PREAMBLE,
@@ -1705,7 +1814,7 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
           .filter(Boolean)
           .join(' ');
         await runPs(ps, 12_000, caps.powershellBin || 'powershell');
-        const bytes = readFile(tmpFile);
+        const bytes = await readFileAsync(tmpFile);
         const dims = readImageDimensions(bytes);
         return {
           bytes,
@@ -1755,7 +1864,7 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
         } else {
           throw new Error('No X11 screenshot tool (import/scrot/gnome-screenshot) installed');
         }
-        const bytes = readFile(tmpFile);
+        const bytes = await readFileAsync(tmpFile);
         const dims = readImageDimensions(bytes);
         return {
           bytes,
@@ -1779,7 +1888,41 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
     const caps = getCapabilities(true);
     if (!caps.available) return [];
 
+    if (tryCuaClient) {
+      try {
+        const res = await tryCuaClient.callTool('list_windows', {}, { timeoutMs: 5000 });
+        const rawWins = res.ok && Array.isArray(res.structured?.windows)
+          ? (res.structured.windows as Array<Record<string, unknown>>)
+          : null;
+        if (rawWins) {
+          return rawWins.map((w, i) => {
+            const b = (w.bounds && typeof w.bounds === 'object'
+              ? (w.bounds as Record<string, unknown>)
+              : {}) as Record<string, unknown>;
+            const onScreen = w.is_on_screen !== false;
+            return {
+              id: String(w.window_id ?? w.id ?? `win-${i + 1}`),
+              title: String(w.title ?? ''),
+              appName: String(w.app_name ?? w.appName ?? ''),
+              ...(typeof w.pid === 'number' ? { pid: w.pid } : {}),
+              x: typeof b.x === 'number' ? b.x : 0,
+              y: typeof b.y === 'number' ? b.y : 0,
+              width: typeof b.width === 'number' ? b.width : 1200,
+              height: typeof b.height === 'number' ? b.height : 800,
+              focused: Boolean(onScreen && (w.z_index === 0 || w.focused === true)),
+            };
+          });
+        }
+      } catch {
+        // fallback below
+      }
+    }
+
     if (platform === 'darwin') {
+      const dResp = await callMacDaemon('list-windows', {}, 4000);
+      if (dResp && Array.isArray(dResp.windows)) {
+        return dResp.windows as HostWindowInfo[];
+      }
       try {
         const script = [
           'tell application "System Events"',
@@ -1826,6 +1969,16 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
     }
 
     if (platform === 'win32') {
+      if (winWorker) {
+        try {
+          const wResp = await winWorker.call({ cmd: 'listWindows' }, 5000);
+          if (wResp.ok === true && Array.isArray(wResp.windows)) {
+            return wResp.windows as HostWindowInfo[];
+          }
+        } catch {
+          // fallback below
+        }
+      }
       try {
         const ps = [
           WIN_DPI_PREAMBLE,
@@ -1924,6 +2077,10 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
     if (!caps.available) return null;
 
     if (platform === 'darwin') {
+      const dResp = await callMacDaemon('active-window', {}, 4000);
+      if (dResp && 'window' in dResp) {
+        return (dResp.window ?? null) as HostWindowInfo | null;
+      }
       try {
         const script = [
           'tell application "System Events"',
@@ -1961,6 +2118,16 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
     }
 
     if (platform === 'win32') {
+      if (winWorker) {
+        try {
+          const wResp = await winWorker.call({ cmd: 'activeWindow' }, 4000);
+          if (wResp.ok === true && 'window' in wResp) {
+            return (wResp.window ?? null) as HostWindowInfo | null;
+          }
+        } catch {
+          // fallback below
+        }
+      }
       try {
         const ps = [
           WIN_DPI_PREAMBLE,
@@ -2029,7 +2196,64 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
     const target = opts.appName?.trim() || opts.title?.trim() || opts.windowId?.trim() || '';
     if (!target) throw new Error('focusWindow requires windowId, appName, or title');
 
+    if (tryCuaClient) {
+      try {
+        let targetPid: number | undefined;
+        let targetWinId: number | undefined =
+          opts.windowId && /^\d+$/.test(opts.windowId) ? Number(opts.windowId) : undefined;
+        if (!targetWinId && (opts.appName || opts.title || opts.windowId)) {
+          const listRes = await tryCuaClient.callTool(
+            'list_windows',
+            opts.appName ? { app: opts.appName } : {},
+            { timeoutMs: 4000 },
+          );
+          const rawWins = listRes.ok && Array.isArray(listRes.structured?.windows)
+            ? (listRes.structured.windows as Array<Record<string, unknown>>)
+            : [];
+          const needleTitle = opts.title?.toLowerCase() ?? '';
+          const needleApp = opts.appName?.toLowerCase() ?? '';
+          const matched = rawWins.find((w) => {
+            if (opts.windowId && String(w.window_id ?? '') === opts.windowId) return true;
+            const wt = String(w.title ?? '').toLowerCase();
+            const wa = String(w.app_name ?? '').toLowerCase();
+            if (needleApp && !wa.includes(needleApp)) return false;
+            if (needleTitle && !wt.includes(needleTitle)) return false;
+            return Boolean(needleApp || needleTitle);
+          });
+          if (matched) {
+            if (typeof matched.pid === 'number') targetPid = matched.pid;
+            if (typeof matched.window_id === 'number') targetWinId = matched.window_id;
+          }
+        }
+        if (targetWinId !== undefined || targetPid !== undefined) {
+          const focusRes = await tryCuaClient.callTool(
+            'bring_to_front',
+            {
+              ...(targetPid !== undefined ? { pid: targetPid } : {}),
+              ...(targetWinId !== undefined ? { window_id: targetWinId } : {}),
+            },
+            { timeoutMs: 4000 },
+          );
+          if (focusRes.ok) return true;
+        }
+      } catch {
+        // fallback below
+      }
+    }
+
     if (platform === 'darwin') {
+      const dResp = await callMacDaemon(
+        'focus-window',
+        {
+          'window-id': opts.windowId,
+          'app-name': opts.appName,
+          title: opts.title,
+        },
+        4000,
+      );
+      if (dResp && typeof dResp.focused === 'boolean' && dResp.focused) {
+        return true;
+      }
       await runner(
         'osascript',
         ['-e', 'on run argv\n  tell application (item 1 of argv) to activate\nend run', '--', target],
@@ -2039,6 +2263,15 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
     }
 
     if (platform === 'win32') {
+      if (winWorker) {
+        try {
+          const numericHandle = opts.windowId && /^\d+$/.test(opts.windowId.trim()) ? Number(opts.windowId.trim()) : 0;
+          const wResp = await winWorker.call({ cmd: 'focusWindow', needle: target, hwnd: numericHandle }, 4000);
+          if (wResp.ok === true && typeof wResp.focused === 'boolean') return wResp.focused;
+        } catch {
+          // fallback below
+        }
+      }
       const targetB64 = encodeUtf8Base64(target);
       const numericHandle = opts.windowId && /^\d+$/.test(opts.windowId.trim()) ? opts.windowId.trim() : '0';
       const ps = [
@@ -2084,6 +2317,22 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
     if (!target) throw new Error('launchApp requires appName or path');
     const launchArgs = Array.isArray(opts.args) ? opts.args.map(String) : [];
 
+    if (tryCuaClient) {
+      try {
+        const res = await tryCuaClient.callTool(
+          'launch_app',
+          {
+            name: target,
+            ...(launchArgs.length > 0 ? { additional_arguments: launchArgs } : {}),
+          },
+          { timeoutMs: 8000 },
+        );
+        if (res.ok) return { launched: true, appName: target };
+      } catch {
+        // fallback below
+      }
+    }
+
     if (platform === 'darwin') {
       const openArgs = opts.path?.trim()
         ? [target, ...(launchArgs.length > 0 ? ['--args', ...launchArgs] : [])]
@@ -2128,31 +2377,22 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
     const caps = getCapabilities(true);
     if (!caps.available) return { appName: '', windowTitle: '', nodes: [] };
 
-    if (platform === 'darwin' && !isMocked) {
-      const helper = findMacOsCuaHelper(env);
-      if (helper) {
-        try {
-          const helperArgs = ['ui-tree', '--max-depth', String(maxDepth), '--max-nodes', String(maxNodes)];
-          if (typeof opts.pid === 'number' && Number.isFinite(opts.pid)) {
-            helperArgs.push('--pid', String(Math.round(opts.pid)));
-          }
-          const { stdout } = await runner(helper, helperArgs, { timeoutMs: 8_000, env });
-          const parsed = JSON.parse(stdout) as {
-            ok?: boolean;
-            appName?: string;
-            windowTitle?: string;
-            nodes?: HostUiNode[];
-          };
-          if (parsed?.ok && Array.isArray(parsed.nodes)) {
-            return {
-              appName: String(parsed.appName ?? ''),
-              windowTitle: String(parsed.windowTitle ?? ''),
-              nodes: parsed.nodes,
-            };
-          }
-        } catch {
-          // Fall back to osascript below.
-        }
+    if (platform === 'darwin' && !isMocked && macDaemon) {
+      const parsed = await callMacDaemon(
+        'ui-tree',
+        {
+          'max-depth': maxDepth,
+          'max-nodes': maxNodes,
+          pid: typeof opts.pid === 'number' && Number.isFinite(opts.pid) ? Math.round(opts.pid) : undefined,
+        },
+        8_000,
+      );
+      if (parsed && Array.isArray(parsed.nodes)) {
+        return {
+          appName: String(parsed.appName ?? ''),
+          windowTitle: String(parsed.windowTitle ?? ''),
+          nodes: parsed.nodes as HostUiNode[],
+        };
       }
     }
 
@@ -2222,6 +2462,20 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
     }
 
     if (platform === 'win32') {
+      if (winWorker) {
+        try {
+          const wResp = await winWorker.call({ cmd: 'uiTree', maxDepth, maxNodes }, 8000);
+          if (wResp.ok === true && Array.isArray(wResp.nodes)) {
+            return {
+              appName: String(wResp.appName ?? ''),
+              windowTitle: String(wResp.windowTitle ?? ''),
+              nodes: wResp.nodes as HostUiNode[],
+            };
+          }
+        } catch {
+          // fallback below
+        }
+      }
       try {
         const ps = [
           WIN_DPI_PREAMBLE,
@@ -2284,12 +2538,118 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
     }
 
     if (platform === 'darwin') {
+      if (macDaemon) {
+        let daemonCmd = '';
+        let daemonFlags: Record<string, string | number | boolean | undefined> = {};
+        if (action.type === 'mouseMove') {
+          daemonCmd = 'mouse-move';
+          daemonFlags = { x: Math.round(action.x), y: Math.round(action.y) };
+        } else if (action.type === 'mouseClick') {
+          daemonCmd = 'mouse-click';
+          daemonFlags = {
+            x: Math.round(action.x),
+            y: Math.round(action.y),
+            button: action.button,
+            count: action.clickCount,
+          };
+        } else if (action.type === 'mouseDrag') {
+          daemonCmd = 'mouse-drag';
+          daemonFlags = {
+            'from-x': Math.round(action.fromX),
+            'from-y': Math.round(action.fromY),
+            'to-x': Math.round(action.toX),
+            'to-y': Math.round(action.toY),
+            button: action.button,
+            'duration-ms': Math.min(5000, Math.max(0, Math.round(action.durationMs))),
+          };
+        } else if (action.type === 'mouseScroll') {
+          daemonCmd = 'mouse-scroll';
+          daemonFlags = {
+            x: Math.round(action.x),
+            y: Math.round(action.y),
+            'delta-x': Math.round(action.deltaX),
+            'delta-y': Math.round(action.deltaY),
+          };
+        } else if (action.type === 'typeText') {
+          daemonCmd = 'type-text';
+          daemonFlags = {
+            'text-b64': encodeUtf8Base64(action.text),
+            'delay-ms': Math.min(200, Math.max(0, Math.round(action.delayMs))),
+          };
+        } else if (action.type === 'hotkey') {
+          daemonCmd = 'hotkey';
+          daemonFlags = { keys: action.keys.join(',') };
+        }
+        if (daemonCmd) {
+          const timeoutMs =
+            action.type === 'mouseDrag'
+              ? clampTimeout(DEFAULT_HOST_OS_TIMEOUT_MS + action.durationMs)
+              : action.type === 'typeText'
+                ? clampTimeout(DEFAULT_HOST_OS_TIMEOUT_MS + action.text.length * Math.min(200, action.delayMs))
+                : DEFAULT_HOST_OS_TIMEOUT_MS;
+          const dResp = await callMacDaemon(daemonCmd, daemonFlags, timeoutMs);
+          if (dResp) {
+            return {
+              method: typeof dResp.method === 'string' ? dResp.method : 'macos-daemon',
+            };
+          }
+        }
+      }
       const spec = buildMacOsascriptCommand(action);
       await runner(spec.file, spec.args, { timeoutMs: spec.timeoutMs, env });
       return { method: 'macos-cgevent' };
     }
 
     if (platform === 'win32') {
+      if (winWorker) {
+        try {
+          let payload: Record<string, unknown> | null = null;
+          if (action.type === 'mouseMove') {
+            payload = { cmd: 'mouseMove', x: assertCoordinate(action.x, 'x'), y: assertCoordinate(action.y, 'y') };
+          } else if (action.type === 'mouseClick') {
+            payload = {
+              cmd: 'mouseClick',
+              x: assertCoordinate(action.x, 'x'),
+              y: assertCoordinate(action.y, 'y'),
+              button: assertButton(action.button),
+              count: action.clickCount >= 3 ? 3 : action.clickCount === 2 ? 2 : 1,
+            };
+          } else if (action.type === 'mouseDrag') {
+            payload = {
+              cmd: 'mouseDrag',
+              fromX: assertCoordinate(action.fromX, 'x'),
+              fromY: assertCoordinate(action.fromY, 'y'),
+              toX: assertCoordinate(action.toX, 'x'),
+              toY: assertCoordinate(action.toY, 'y'),
+              button: action.button === 'right' ? 'right' : 'left',
+              durationMs: Math.min(5000, Math.max(0, Math.round(action.durationMs))),
+            };
+          } else if (action.type === 'mouseScroll') {
+            payload = {
+              cmd: 'mouseScroll',
+              x: assertCoordinate(action.x, 'x'),
+              y: assertCoordinate(action.y, 'y'),
+              deltaX: Math.max(-5000, Math.min(5000, Math.round(action.deltaX))),
+              deltaY: Math.max(-5000, Math.min(5000, Math.round(action.deltaY))),
+            };
+          } else if (action.type === 'typeText') {
+            if (!action.text) throw new Error('typeText requires non-empty text');
+            payload = {
+              cmd: 'typeText',
+              textB64: encodeUtf8Base64(action.text),
+              delayMs: Math.min(200, Math.max(0, Math.round(action.delayMs))),
+            };
+          } else if (action.type === 'hotkey') {
+            payload = { cmd: 'hotkey', vks: action.keys.map((k) => resolveWindowsVkCode(k)) };
+          }
+          if (payload) {
+            const wResp = await winWorker.call(payload, DEFAULT_HOST_OS_TIMEOUT_MS);
+            if (wResp.ok === true) return { method: 'win32-worker' };
+          }
+        } catch {
+          // fallback to one-shot powershell below
+        }
+      }
       const spec = buildWindowsPowerShellCommand(action, caps.powershellBin || 'powershell');
       await runner(spec.file, spec.args, { timeoutMs: spec.timeoutMs, env });
       return { method: 'win32-sendinput' };
@@ -2411,52 +2771,38 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
     role?: string;
     title?: string;
   }> => {
-    if (platform === 'darwin' && !isMocked) {
-      const helper = findMacOsCuaHelper(env);
-      if (helper) {
-        try {
-          const helperArgs = ['ax-press'];
-          if (typeof opts.pid === 'number' && Number.isFinite(opts.pid)) {
-            helperArgs.push('--pid', String(Math.round(opts.pid)));
-          }
-          if (typeof opts.role === 'string' && opts.role.trim()) {
-            helperArgs.push('--role', opts.role.trim());
-          }
-          if (typeof opts.title === 'string' && opts.title.trim()) {
-            helperArgs.push('--title', opts.title.trim());
-          }
-          if (typeof opts.x === 'number' && Number.isFinite(opts.x) && typeof opts.y === 'number' && Number.isFinite(opts.y)) {
-            helperArgs.push('--x', String(Math.round(opts.x)), '--y', String(Math.round(opts.y)));
-          }
-          const { stdout } = await runner(helper, helperArgs, { timeoutMs: 6_000, env });
-          const parsed = JSON.parse(stdout) as {
-            ok?: boolean;
-            pressed?: boolean;
-            fallbackRequired?: boolean;
-            reason?: string;
-            role?: string;
-            title?: string;
-          };
-          if (parsed?.ok) {
-            return {
-              ok: true,
-              pressed: Boolean(parsed.pressed ?? true),
-              role: parsed.role,
-              title: parsed.title,
-            };
-          }
+    if (platform === 'darwin' && !isMocked && macDaemon) {
+      try {
+        const parsed = await macDaemon.call(
+          'ax-press',
+          {
+            pid: typeof opts.pid === 'number' && Number.isFinite(opts.pid) ? Math.round(opts.pid) : undefined,
+            role: typeof opts.role === 'string' && opts.role.trim() ? opts.role.trim() : undefined,
+            title: typeof opts.title === 'string' && opts.title.trim() ? opts.title.trim() : undefined,
+            x: typeof opts.x === 'number' && Number.isFinite(opts.x) ? Math.round(opts.x) : undefined,
+            y: typeof opts.y === 'number' && Number.isFinite(opts.y) ? Math.round(opts.y) : undefined,
+          },
+          6_000,
+        );
+        if (parsed?.ok) {
           return {
-            ok: false,
-            fallbackRequired: parsed?.fallbackRequired !== false,
-            detail: parsed?.reason ?? 'AXPress element not found',
-          };
-        } catch (err) {
-          return {
-            ok: false,
-            fallbackRequired: true,
-            detail: err instanceof Error ? err.message : String(err),
+            ok: true,
+            pressed: Boolean(parsed.pressed ?? true),
+            role: typeof parsed.role === 'string' ? parsed.role : undefined,
+            title: typeof parsed.title === 'string' ? parsed.title : undefined,
           };
         }
+        return {
+          ok: false,
+          fallbackRequired: parsed?.fallbackRequired !== false,
+          detail: typeof parsed?.reason === 'string' ? parsed.reason : 'AXPress element not found',
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          fallbackRequired: true,
+          detail: err instanceof Error ? err.message : String(err),
+        };
       }
     }
     return {
@@ -2496,7 +2842,7 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
 
     if (platform === 'darwin' && caps.hasSips) {
       try {
-        fs.writeFileSync(tmpIn, bytes);
+        await fs.promises.writeFile(tmpIn, bytes);
         const sipsArgs = [
           '--cropOffset',
           String(cy),
@@ -2515,7 +2861,7 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
           tmpOut,
         ];
         await runner('sips', sipsArgs, { timeoutMs: 8000, env });
-        const outBytes = readFile(tmpOut);
+        const outBytes = await readFileAsync(tmpOut);
         const outDims = readImageDimensions(outBytes);
         return {
           bytes: outBytes,
@@ -2534,7 +2880,7 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
 
     if (platform === 'win32' && caps.hasPowerShell) {
       try {
-        fs.writeFileSync(tmpIn, bytes);
+        await fs.promises.writeFile(tmpIn, bytes);
         const safeIn = tmpIn.replace(/'/g, "''");
         const safeOut = tmpOut.replace(/'/g, "''");
         const ps = [
@@ -2551,7 +2897,7 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
           '$dst.Dispose();',
         ].join(' ');
         await runPs(ps, 8000, caps.powershellBin || 'powershell');
-        const outBytes = readFile(tmpOut);
+        const outBytes = await readFileAsync(tmpOut);
         const outDims = readImageDimensions(outBytes);
         return {
           bytes: outBytes,
@@ -2579,7 +2925,25 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
 
   return {
     platform,
+    hasTryCuaDriver: Boolean(tryCuaClient),
     getCapabilities,
+    ...(tryCuaClient
+      ? {
+          callTryCuaDriver: (tool, args, opts) => tryCuaClient.callTool(tool, args, opts),
+          dispose: () => {
+            tryCuaClient.dispose();
+            macDaemon?.dispose();
+            winWorker?.dispose();
+          },
+        }
+      : macDaemon || winWorker
+        ? {
+            dispose: () => {
+              macDaemon?.dispose();
+              winWorker?.dispose();
+            },
+          }
+        : {}),
     getDisplays,
     getPermissions,
     screenshot,

@@ -525,10 +525,26 @@ export function buildLinuxXdotoolCommand(action: CuaOsAction): OsCommandSpec {
     case 'mouseScroll': {
       const x = assertCoordinate(action.x, 'x');
       const y = assertCoordinate(action.y, 'y');
-      const dir = action.deltaY < 0 ? '4' : '5';
+      const args: string[] = ['mousemove', String(x), String(y)];
+      const dy = Number.isFinite(action.deltaY) ? action.deltaY : 0;
+      const dx = Number.isFinite(action.deltaX) ? action.deltaX : 0;
+      // Unified convention: negative deltaY scrolls DOWN (X11 button 5), positive deltaY scrolls UP (button 4).
+      if (dy !== 0) {
+        const steps = Math.max(1, Math.min(20, Math.round(Math.abs(dy) / 60) || 1));
+        const dir = dy < 0 ? '5' : '4';
+        args.push('click', '--repeat', String(steps), dir);
+      }
+      if (dx !== 0) {
+        const steps = Math.max(1, Math.min(20, Math.round(Math.abs(dx) / 60) || 1));
+        const dir = dx < 0 ? '7' : '6';
+        args.push('click', '--repeat', String(steps), dir);
+      }
+      if (dy === 0 && dx === 0) {
+        args.push('click', '5');
+      }
       return {
         file: 'xdotool',
-        args: ['mousemove', String(x), String(y), 'click', dir],
+        args,
         timeoutMs: DEFAULT_CUA_OS_TIMEOUT_MS,
       };
     }

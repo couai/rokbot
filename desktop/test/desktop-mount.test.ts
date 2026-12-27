@@ -8,14 +8,21 @@ import {
   clampOrbPosition,
   computeAnchoredCallBarBounds,
   computeAnchoredMountBounds,
+  createHiddenCallBarState,
+  createShownCallBarState,
   DESKTOP_MOUNT_COMPACT_SIZE,
   DESKTOP_MOUNT_MARGIN_BOTTOM,
   DESKTOP_MOUNT_MARGIN_RIGHT,
+  type CallBarLifecycleState,
 } from '../src/main/desktop-mount-geometry.js';
 import {
+  buildDesktopMountWindowOptions,
   buildSpotlightWindowOptions,
   clampSpotlightDragPosition,
   computeSpotlightBounds,
+  enforceAuxiliaryWindowSkipTaskbar,
+  resolveFloatingOverlayWindowType,
+  setAuxiliaryWindowFocusable,
   SPOTLIGHT_CARD_TOP_OFFSET,
   SPOTLIGHT_WINDOW_HEIGHT,
   SPOTLIGHT_WINDOW_WIDTH,
@@ -215,5 +222,144 @@ describe('CallBar geometry helpers', () => {
     expect(collapsed.x).toBe(bottomAnchor.x);
     expect(collapsed.y).toBe(bottomAnchor.y);
     expect(collapsed.height).toBe(CALL_BAR_COMPACT_HEIGHT);
+  });
+
+  it('resets phase and transient call fields on hide and bumps showSeq only on hidden->visible transitions', () => {
+    const initial: CallBarLifecycleState & { agentId?: string } = { visible: false };
+    const firstShown = createShownCallBarState(
+      initial,
+      {
+        agentId: 'bot-1',
+        phase: 'live',
+        activity: 'agent-speaking',
+        elapsedSec: 42,
+        caption: 'hello',
+        transcript: [{ id: '1', role: 'assistant', text: 'hello' }],
+        streamingText: 'he...',
+      },
+      false,
+    );
+    expect(firstShown.visible).toBe(true);
+    expect(firstShown.showSeq).toBe(1);
+    expect(firstShown.phase).toBe('live');
+
+    // Updating while already visible must preserve showSeq and untouched fields
+    const updatedWhileVisible = createShownCallBarState(
+      firstShown,
+      { elapsedSec: 43 },
+      true,
+    );
+    expect(updatedWhileVisible.showSeq).toBe(1);
+    expect(updatedWhileVisible.elapsedSec).toBe(43);
+    expect(updatedWhileVisible.caption).toBe('hello');
+    expect(updatedWhileVisible.transcript).toHaveLength(1);
+
+    // Hiding must clear stale phase/activity/elapsed/transcript fields
+    const hidden = createHiddenCallBarState(updatedWhileVisible);
+    expect(hidden.visible).toBe(false);
+    expect(hidden.showSeq).toBe(1);
+    expect(hidden.phase).toBe('ended');
+    expect(hidden.activity).toBe('quiet');
+    expect(hidden.elapsedSec).toBe(0);
+    expect(hidden.caption).toBeUndefined();
+    expect(hidden.transcript).toBeUndefined();
+    expect(hidden.streamingText).toBeUndefined();
+
+    // Showing again after hide must bump showSeq and clear any residual stale state
+    const secondShown = createShownCallBarState(
+      { ...hidden, phase: 'live', elapsedSec: 99, caption: 'stale' },
+      { agentId: 'bot-2' },
+      false,
+    );
+    expect(secondShown.visible).toBe(true);
+    expect(secondShown.showSeq).toBe(2);
+    expect(secondShown.phase).toBe('connecting');
+    expect(secondShown.activity).toBe('quiet');
+    expect(secondShown.elapsedSec).toBe(0);
+    expect(secondShown.caption).toBeUndefined();
+    expect(secondShown.transcript).toBeUndefined();
+    expect(secondShown.streamingText).toBeUndefined();
+  });
+});
+
+describe('Auxiliary overlay taskbar suppression helpers', () => {
+  it('resolves platform-specific overlay window types without forcing toolbar on Linux', () => {
+    expect(resolveFloatingOverlayWindowType('win32')).toBe('toolbar');
+    expect(resolveFloatingOverlayWindowType('darwin')).toBe('panel');
+    expect(resolveFloatingOverlayWindowType('linux')).toBeUndefined();
+  });
+
+  it('builds DesktopMount window options with tool-window style on Windows and panel on macOS', () => {
+    const bounds = { x: 1200, y: 700, width: 84, height: 84 };
+
+    const winOpts = buildDesktopMountWindowOptions('win32', bounds);
+    expect(winOpts.type).toBe('toolbar');
+    expect(winOpts.skipTaskbar).toBe(true);
+    expect(winOpts.focusable).toBe(true);
+    expect(winOpts.minimizable).toBe(false);
+    expect(winOpts.maximizable).toBe(false);
+    expect(winOpts.fullscreenable).toBe(false);
+    expect(winOpts.frame).toBe(false);
+    expect(winOpts.transparent).toBe(true);
+    expect(winOpts.alwaysOnTop).toBe(true);
+    expect(winOpts.show).toBe(false);
+    expect(winOpts.backgroundColor).toBe('#00000000');
+    expect(winOpts.x).toBe(1200);
+    expect(winOpts.y).toBe(700);
+    expect(winOpts.width).toBe(84);
+    expect(winOpts.height).toBe(84);
+
+    const macOpts = buildDesktopMountWindowOptions('darwin', bounds);
+    expect(macOpts.type).toBe('panel');
+    expect(macOpts.skipTaskbar).toBe(true);
+
+    const linuxOpts = buildDesktopMountWindowOptions('linux', bounds);
+    expect('type' in linuxOpts).toBe(false);
+    expect(linuxOpts.skipTaskbar).toBe(true);
+  });
+
+  it('enforces skipTaskbar safely on null, destroyed, and live windows', () => {
+    enforceAuxiliaryWindowSkipTaskbar(null);
+    enforceAuxiliaryWindowSkipTaskbar(undefined);
+
+    const destroyedCalls: boolean[] = [];
+    enforceAuxiliaryWindowSkipTaskbar({
+      isDestroyed: () => true,
+      setSkipTaskbar: (skip) => destroyedCalls.push(skip),
+    });
+    expect(destroyedCalls).toEqual([]);
+
+    const liveCalls: boolean[] = [];
+    enforceAuxiliaryWindowSkipTaskbar({
+      isDestroyed: () => false,
+      setSkipTaskbar: (skip) => liveCalls.push(skip),
+    });
+    expect(liveCalls).toEqual([true]);
+  });
+
+  it('avoids redundant setFocusable calls and re-asserts skipTaskbar after focusable transitions', () => {
+    const redundantCalls: string[] = [];
+    setAuxiliaryWindowFocusable(
+      {
+        isDestroyed: () => false,
+        isFocusable: () => true,
+        setFocusable: (v) => redundantCalls.push(`focusable:${v}`),
+        setSkipTaskbar: (v) => redundantCalls.push(`skipTaskbar:${v}`),
+      },
+      true,
+    );
+    expect(redundantCalls).toEqual(['skipTaskbar:true']);
+
+    const transitionCalls: string[] = [];
+    setAuxiliaryWindowFocusable(
+      {
+        isDestroyed: () => false,
+        isFocusable: () => false,
+        setFocusable: (v) => transitionCalls.push(`focusable:${v}`),
+        setSkipTaskbar: (v) => transitionCalls.push(`skipTaskbar:${v}`),
+      },
+      true,
+    );
+    expect(transitionCalls).toEqual(['focusable:true', 'skipTaskbar:true']);
   });
 });

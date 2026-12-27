@@ -552,25 +552,53 @@ public struct PairUser: Sendable, Codable, Hashable {
     public var role: String?
 }
 
+public struct TailcatClientSummary: Sendable, Codable, Equatable, Hashable {
+    public var enabled: Bool
+    public var link: String?
+    public var state: String?
+    public var external: Bool?
+
+    public init(enabled: Bool = false, link: String? = nil, state: String? = nil, external: Bool? = nil) {
+        self.enabled = enabled
+        self.link = link
+        self.state = state
+        self.external = external
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = (try c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false
+        self.link = try c.decodeIfPresent(String.self, forKey: .link)
+        self.state = try c.decodeIfPresent(String.self, forKey: .state)
+        self.external = try c.decodeIfPresent(Bool.self, forKey: .external)
+    }
+}
+
 public struct PairResponse: Sendable, Codable, Hashable {
     public var deviceId: String
     public var token: String
     public var gatewayUrl: String
     public var notificationUrl: String?
     public var user: PairUser?
+    public var tailcatLink: String?
+    public var tailcat: TailcatClientSummary?
 
     public init(
         deviceId: String,
         token: String,
         gatewayUrl: String = "",
         notificationUrl: String? = nil,
-        user: PairUser? = nil
+        user: PairUser? = nil,
+        tailcatLink: String? = nil,
+        tailcat: TailcatClientSummary? = nil
     ) {
         self.deviceId = deviceId
         self.token = token
         self.gatewayUrl = gatewayUrl
         self.notificationUrl = notificationUrl
         self.user = user
+        self.tailcatLink = tailcatLink
+        self.tailcat = tailcat
     }
 
     public init(from decoder: Decoder) throws {
@@ -580,6 +608,8 @@ public struct PairResponse: Sendable, Codable, Hashable {
         self.gatewayUrl = (try container.decodeIfPresent(String.self, forKey: .gatewayUrl)) ?? ""
         self.notificationUrl = try container.decodeIfPresent(String.self, forKey: .notificationUrl)
         self.user = try container.decodeIfPresent(PairUser.self, forKey: .user)
+        self.tailcatLink = try container.decodeIfPresent(String.self, forKey: .tailcatLink)
+        self.tailcat = try container.decodeIfPresent(TailcatClientSummary.self, forKey: .tailcat)
     }
 }
 
@@ -589,12 +619,33 @@ public struct HostProfile: Sendable, Codable, Hashable {
     public var deviceId: String
     public var user: PairUser?
     public var pairedAt: Double
+    public var tailcatLink: String?
+    public var preferTailcat: Bool
 
-    public init(gatewayUrl: String, deviceId: String, user: PairUser?, pairedAt: Double = Date().timeIntervalSince1970 * 1000) {
+    public init(
+        gatewayUrl: String,
+        deviceId: String,
+        user: PairUser?,
+        pairedAt: Double = Date().timeIntervalSince1970 * 1000,
+        tailcatLink: String? = nil,
+        preferTailcat: Bool = true
+    ) {
         self.gatewayUrl = gatewayUrl
         self.deviceId = deviceId
         self.user = user
         self.pairedAt = pairedAt
+        self.tailcatLink = tailcatLink
+        self.preferTailcat = preferTailcat
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.gatewayUrl = try c.decode(String.self, forKey: .gatewayUrl)
+        self.deviceId = try c.decode(String.self, forKey: .deviceId)
+        self.user = try c.decodeIfPresent(PairUser.self, forKey: .user)
+        self.pairedAt = (try c.decodeIfPresent(Double.self, forKey: .pairedAt)) ?? (Date().timeIntervalSince1970 * 1000)
+        self.tailcatLink = try c.decodeIfPresent(String.self, forKey: .tailcatLink)
+        self.preferTailcat = (try c.decodeIfPresent(Bool.self, forKey: .preferTailcat)) ?? true
     }
 
     /// `sha256(gatewayUrl + deviceId + ":" + userKey)[:16]` when user identity is present so
@@ -3855,6 +3906,8 @@ public struct SavedAccount: Sendable, Codable, Identifiable, Equatable {
     public var deviceId: String
     public var avatarDataUrl: String?
     public var updatedAtMs: Double
+    public var tailcatLink: String?
+    public var preferTailcat: Bool
 
     public init(
         id: String? = nil,
@@ -3865,7 +3918,9 @@ public struct SavedAccount: Sendable, Codable, Identifiable, Equatable {
         role: String = "",
         deviceId: String = "",
         avatarDataUrl: String? = nil,
-        updatedAtMs: Double = Date().timeIntervalSince1970 * 1000
+        updatedAtMs: Double = Date().timeIntervalSince1970 * 1000,
+        tailcatLink: String? = nil,
+        preferTailcat: Bool = true
     ) {
         self.id = id ?? Self.makeId(hostUrl: hostUrl, username: username)
         self.hostUrl = hostUrl
@@ -3876,6 +3931,25 @@ public struct SavedAccount: Sendable, Codable, Identifiable, Equatable {
         self.deviceId = deviceId
         self.avatarDataUrl = avatarDataUrl
         self.updatedAtMs = updatedAtMs
+        self.tailcatLink = tailcatLink
+        self.preferTailcat = preferTailcat
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let hostUrl = try c.decode(String.self, forKey: .hostUrl)
+        let username = try c.decode(String.self, forKey: .username)
+        self.id = (try c.decodeIfPresent(String.self, forKey: .id)) ?? Self.makeId(hostUrl: hostUrl, username: username)
+        self.hostUrl = hostUrl
+        self.username = username
+        self.displayName = (try c.decodeIfPresent(String.self, forKey: .displayName)) ?? ""
+        self.customLabel = (try c.decodeIfPresent(String.self, forKey: .customLabel)) ?? ""
+        self.role = (try c.decodeIfPresent(String.self, forKey: .role)) ?? ""
+        self.deviceId = (try c.decodeIfPresent(String.self, forKey: .deviceId)) ?? ""
+        self.avatarDataUrl = try c.decodeIfPresent(String.self, forKey: .avatarDataUrl)
+        self.updatedAtMs = (try c.decodeIfPresent(Double.self, forKey: .updatedAtMs)) ?? 0
+        self.tailcatLink = try c.decodeIfPresent(String.self, forKey: .tailcatLink)
+        self.preferTailcat = (try c.decodeIfPresent(Bool.self, forKey: .preferTailcat)) ?? true
     }
 
     public static func makeId(hostUrl: String, username: String) -> String {
@@ -4342,20 +4416,138 @@ public struct InstalledPluginInfo: Sendable, Identifiable, Hashable {
     }
 }
 
+public struct PluginRuntimeWorkbenchTab: Sendable, Hashable, Identifiable {
+    public var id: String
+    public var pluginId: String
+    public var pluginName: PluginI18nText
+    public var title: PluginI18nText
+    public var icon: String?
+    public var renderMode: String
+    public var componentId: String?
+    public var entryUrl: String?
+    public var uiPath: String?
+    public var keepAlive: Bool
+    public var order: Int
+
+    public init(
+        id: String,
+        pluginId: String,
+        pluginName: PluginI18nText = PluginI18nText(zh: "", en: ""),
+        title: PluginI18nText,
+        icon: String? = nil,
+        renderMode: String = "iframe",
+        componentId: String? = nil,
+        entryUrl: String? = nil,
+        uiPath: String? = nil,
+        keepAlive: Bool = true,
+        order: Int = 100
+    ) {
+        self.id = id
+        self.pluginId = pluginId
+        self.pluginName = pluginName
+        self.title = title
+        self.icon = icon
+        self.renderMode = renderMode
+        self.componentId = componentId
+        self.entryUrl = entryUrl
+        self.uiPath = uiPath
+        self.keepAlive = keepAlive
+        self.order = order
+    }
+
+    public init?(json: JSONValue) {
+        guard let id = json["id"]?.text, !id.isEmpty,
+              let pluginId = json["pluginId"]?.text, !pluginId.isEmpty else { return nil }
+        let title = PluginI18nText(json: json["title"]) ?? PluginI18nText(zh: id, en: id)
+        let pluginName = PluginI18nText(json: json["pluginName"]) ?? title
+        let path = json["uiPath"]?.text ?? json["entryUrl"]?.text
+        self.init(
+            id: id,
+            pluginId: pluginId,
+            pluginName: pluginName,
+            title: title,
+            icon: json["icon"]?.text,
+            renderMode: json["renderMode"]?.text ?? "iframe",
+            componentId: json["componentId"]?.text,
+            entryUrl: json["entryUrl"]?.text ?? path,
+            uiPath: path,
+            keepAlive: json["keepAlive"]?.bool ?? true,
+            order: json["order"]?.int ?? 100
+        )
+    }
+
+    public var resolvedBasePath: String {
+        if let uiPath, !uiPath.isEmpty { return uiPath }
+        if let entryUrl, !entryUrl.isEmpty { return entryUrl }
+        return "/plugins/\(pluginId)/"
+    }
+}
+
+public struct PluginRuntimeDeepLink: Sendable, Hashable {
+    public var pluginId: String
+    public var pluginName: PluginI18nText
+    public var pathPrefix: String
+    public var openMode: String
+    public var workbenchTabId: String?
+    public var title: PluginI18nText?
+    public var icon: String?
+
+    public init(
+        pluginId: String,
+        pluginName: PluginI18nText = PluginI18nText(zh: "", en: ""),
+        pathPrefix: String,
+        openMode: String = "panel",
+        workbenchTabId: String? = nil,
+        title: PluginI18nText? = nil,
+        icon: String? = nil
+    ) {
+        self.pluginId = pluginId
+        self.pluginName = pluginName
+        self.pathPrefix = pathPrefix
+        self.openMode = openMode
+        self.workbenchTabId = workbenchTabId
+        self.title = title
+        self.icon = icon
+    }
+
+    public init?(json: JSONValue) {
+        guard let pluginId = json["pluginId"]?.text, !pluginId.isEmpty,
+              let pathPrefix = json["pathPrefix"]?.text, !pathPrefix.isEmpty else { return nil }
+        self.init(
+            pluginId: pluginId,
+            pluginName: PluginI18nText(json: json["pluginName"]) ?? PluginI18nText(zh: pluginId, en: pluginId),
+            pathPrefix: pathPrefix,
+            openMode: json["openMode"]?.text ?? "panel",
+            workbenchTabId: json["workbenchTabId"]?.text,
+            title: PluginI18nText(json: json["title"]),
+            icon: json["icon"]?.text
+        )
+    }
+}
+
 public struct PluginRuntimePayload: Sendable {
     public var themeTokens: [String: String]
     public var slots: [String: [PluginRuntimeSlotItem]]
+    public var workbenchTabs: [PluginRuntimeWorkbenchTab]
+    public var hasExplicitWorkbenchTabs: Bool
+    public var deepLinks: [PluginRuntimeDeepLink]
     public var slashCommands: [PluginSlashCommand]
     public var plugins: [InstalledPluginInfo]
 
     public init(
         themeTokens: [String: String] = [:],
         slots: [String: [PluginRuntimeSlotItem]] = [:],
+        workbenchTabs: [PluginRuntimeWorkbenchTab] = [],
+        hasExplicitWorkbenchTabs: Bool = false,
+        deepLinks: [PluginRuntimeDeepLink] = [],
         slashCommands: [PluginSlashCommand] = [],
         plugins: [InstalledPluginInfo] = []
     ) {
         self.themeTokens = themeTokens
         self.slots = slots
+        self.workbenchTabs = workbenchTabs
+        self.hasExplicitWorkbenchTabs = hasExplicitWorkbenchTabs
+        self.deepLinks = deepLinks
         self.slashCommands = slashCommands
         self.plugins = plugins
     }
@@ -4369,15 +4561,601 @@ public struct PluginRuntimePayload: Sendable {
         for (slotName, arrVal) in (json["slots"]?.object ?? [:]) {
             parsedSlots[slotName] = (arrVal.array ?? []).compactMap(PluginRuntimeSlotItem.init(json:))
         }
+        let hasTabsKey = json["workbenchTabs"]?.array != nil
+        let tabs = (json["workbenchTabs"]?.array ?? []).compactMap(PluginRuntimeWorkbenchTab.init(json:))
+        let links = (json["deepLinks"]?.array ?? []).compactMap(PluginRuntimeDeepLink.init(json:))
         let cmds = (json["slashCommands"]?.array ?? []).compactMap(PluginSlashCommand.init(json:))
         let plugins = (json["plugins"]?.array ?? []).compactMap(InstalledPluginInfo.init(json:))
-        self.init(themeTokens: tokens, slots: parsedSlots, slashCommands: cmds, plugins: plugins)
+        self.init(
+            themeTokens: tokens,
+            slots: parsedSlots,
+            workbenchTabs: tabs,
+            hasExplicitWorkbenchTabs: hasTabsKey,
+            deepLinks: links,
+            slashCommands: cmds,
+            plugins: plugins
+        )
+    }
+
+    private static func canonicalPluginId(_ pluginId: String) -> String {
+        pluginId == "coding-agents" ? "coding-workbench" : pluginId
+    }
+
+    public var normalizedWorkbenchTabs: [PluginRuntimeWorkbenchTab] {
+        var disabledSet = Set<String>()
+        var enabledSet = Set<String>()
+        for p in plugins {
+            let cid = Self.canonicalPluginId(p.id)
+            if p.enabled {
+                enabledSet.insert(p.id)
+                enabledSet.insert(cid)
+            } else {
+                disabledSet.insert(p.id)
+                disabledSet.insert(cid)
+            }
+        }
+
+        let rawTabs: [PluginRuntimeWorkbenchTab]
+        if hasExplicitWorkbenchTabs || !workbenchTabs.isEmpty {
+            rawTabs = workbenchTabs.filter { tab in
+                let cid = Self.canonicalPluginId(tab.pluginId)
+                return !disabledSet.contains(tab.pluginId) && !disabledSet.contains(cid)
+            }
+        } else {
+            var synth: [PluginRuntimeWorkbenchTab] = []
+            if enabledSet.contains("agy-remote") {
+                synth.append(
+                    PluginRuntimeWorkbenchTab(
+                        id: "agy-remote",
+                        pluginId: "agy-remote",
+                        pluginName: PluginI18nText(zh: "Antigravity 远程", en: "Antigravity Remote"),
+                        title: PluginI18nText(zh: "Antigravity 远程", en: "Antigravity Remote"),
+                        icon: "monitor",
+                        renderMode: "iframe",
+                        entryUrl: "/plugins/agy-remote/",
+                        uiPath: "/plugins/agy-remote/",
+                        keepAlive: true,
+                        order: 10
+                    )
+                )
+                synth.append(
+                    PluginRuntimeWorkbenchTab(
+                        id: "agy-lan-ports",
+                        pluginId: "agy-remote",
+                        pluginName: PluginI18nText(zh: "本地端口预览", en: "Local Port Preview"),
+                        title: PluginI18nText(zh: "本地端口预览", en: "Local Port Preview"),
+                        icon: "globe",
+                        renderMode: "ports-grid",
+                        keepAlive: true,
+                        order: 30
+                    )
+                )
+            }
+            if enabledSet.contains("coding-workbench") {
+                synth.append(
+                    PluginRuntimeWorkbenchTab(
+                        id: "coding-workbench",
+                        pluginId: "coding-workbench",
+                        pluginName: PluginI18nText(zh: "编码工作台", en: "Coding Workbench"),
+                        title: PluginI18nText(zh: "编码工作台", en: "Coding Workbench"),
+                        icon: "terminal",
+                        renderMode: "native-component",
+                        componentId: "coding-workbench",
+                        keepAlive: true,
+                        order: 20
+                    )
+                )
+            }
+            rawTabs = synth
+        }
+
+        return rawTabs.sorted { lhs, rhs in
+            if lhs.order != rhs.order { return lhs.order < rhs.order }
+            return lhs.id < rhs.id
+        }
     }
 
     public var resolvedAccentHex: String? {
         if let hex = themeTokens["accentHex"], !hex.isEmpty { return hex }
         if let hex = themeTokens["--rok-blue-accent"], !hex.isEmpty { return hex }
         return nil
+    }
+}
+
+// MARK: - AGY Remote & Coding Workbench DTOs
+
+public struct AgyCaffeinateStatus: Sendable, Hashable {
+    public var enabled: Bool
+    public var pid: Int?
+    public var since: Double?
+
+    public init(enabled: Bool = false, pid: Int? = nil, since: Double? = nil) {
+        self.enabled = enabled
+        self.pid = pid
+        self.since = since
+    }
+
+    public init(json: JSONValue?) {
+        self.enabled = json?["enabled"]?.bool ?? false
+        self.pid = json?["pid"]?.int
+        self.since = json?["since"]?.double
+    }
+}
+
+public struct AgyMachineInfo: Sendable, Hashable, Identifiable {
+    public var id: String { machineId }
+    public var machineId: String
+    public var label: String
+    public var platform: String
+    public var hubOnline: Bool
+    public var hubPort: Int?
+    public var caffeinate: AgyCaffeinateStatus
+
+    public init(
+        machineId: String,
+        label: String,
+        platform: String = "",
+        hubOnline: Bool = false,
+        hubPort: Int? = nil,
+        caffeinate: AgyCaffeinateStatus = AgyCaffeinateStatus()
+    ) {
+        self.machineId = machineId
+        self.label = label
+        self.platform = platform
+        self.hubOnline = hubOnline
+        self.hubPort = hubPort
+        self.caffeinate = caffeinate
+    }
+
+    public init?(json: JSONValue) {
+        guard let mid = json["machineId"]?.text, !mid.isEmpty else { return nil }
+        self.machineId = mid
+        self.label = json["label"]?.text ?? mid
+        self.platform = json["platform"]?.text ?? ""
+        self.hubOnline = json["hubOnline"]?.bool ?? false
+        self.hubPort = json["hubPort"]?.int
+        self.caffeinate = AgyCaffeinateStatus(json: json["caffeinate"])
+    }
+}
+
+public struct AgyLanPortItem: Sendable, Hashable, Identifiable {
+    public var id: Int { port }
+    public var port: Int
+    public var title: String?
+    public var process: String?
+    public var url: String?
+
+    public init(port: Int, title: String? = nil, process: String? = nil, url: String? = nil) {
+        self.port = port
+        self.title = title
+        self.process = process
+        self.url = url
+    }
+
+    public init?(json: JSONValue) {
+        guard let p = json["port"]?.int, p > 0 else { return nil }
+        self.port = p
+        self.title = json["title"]?.text ?? json["label"]?.text
+        self.process = json["process"]?.text ?? json["command"]?.text
+        self.url = json["url"]?.text
+    }
+}
+
+public struct WorkbenchLaunchParams: Sendable, Hashable {
+    public var tabId: String?
+    public var machineId: String?
+    public var conversationId: String?
+    public var projectId: String?
+    public var subPath: String?
+    public var prompt: String?
+
+    public init(
+        tabId: String? = nil,
+        machineId: String? = nil,
+        conversationId: String? = nil,
+        projectId: String? = nil,
+        subPath: String? = nil,
+        prompt: String? = nil
+    ) {
+        self.tabId = tabId
+        self.machineId = machineId
+        self.conversationId = conversationId
+        self.projectId = projectId
+        self.subPath = subPath
+        self.prompt = prompt
+    }
+}
+
+public struct WorkbenchProxyMachineInfo: Sendable, Hashable, Identifiable {
+    public var id: String { machineId }
+    public var machineId: String
+    public var label: String
+    public var platform: String
+    public var hubOnline: Bool
+    public var runningCount: Int
+    public var waitingCount: Int
+    public var transport: String
+
+    public init(
+        machineId: String,
+        label: String,
+        platform: String = "",
+        hubOnline: Bool = true,
+        runningCount: Int = 0,
+        waitingCount: Int = 0,
+        transport: String = "tunnel"
+    ) {
+        self.machineId = machineId
+        self.label = label
+        self.platform = platform
+        self.hubOnline = hubOnline
+        self.runningCount = runningCount
+        self.waitingCount = waitingCount
+        self.transport = transport
+    }
+
+    public init?(json: JSONValue) {
+        guard let mid = json["machineId"]?.text, !mid.isEmpty else { return nil }
+        self.machineId = mid
+        self.label = json["label"]?.text ?? mid
+        self.platform = json["platform"]?.text ?? ""
+        self.hubOnline = json["hubOnline"]?.bool ?? true
+        self.runningCount = json["runningCount"]?.int ?? 0
+        self.waitingCount = json["waitingCount"]?.int ?? 0
+        self.transport = json["transport"]?.text ?? "tunnel"
+    }
+}
+
+public struct WorkbenchMachineInfo: Sendable, Hashable, Identifiable {
+    public var id: String { machineId }
+    public var machineId: String
+    public var label: String
+    public var platform: String
+    public var source: String
+    public var online: Bool
+
+    public init(machineId: String, label: String, platform: String = "", source: String = "host", online: Bool = true) {
+        self.machineId = machineId
+        self.label = label
+        self.platform = platform
+        self.source = source
+        self.online = online
+    }
+
+    public init?(json: JSONValue) {
+        guard let mid = json["machineId"]?.text, !mid.isEmpty else { return nil }
+        self.machineId = mid
+        self.label = json["label"]?.text ?? mid
+        self.platform = json["platform"]?.text ?? ""
+        self.source = json["source"]?.text ?? "host"
+        self.online = json["online"]?.bool ?? true
+    }
+}
+
+public struct WorkbenchModelOption: Sendable, Hashable, Identifiable {
+    public var id: String
+    public var name: String
+    public var isDefault: Bool
+
+    public init(id: String, name: String, isDefault: Bool = false) {
+        self.id = id
+        self.name = name
+        self.isDefault = isDefault
+    }
+
+    public init?(json: JSONValue) {
+        guard let id = json["id"]?.text, !id.isEmpty else { return nil }
+        self.id = id
+        self.name = json["name"]?.text ?? id
+        self.isDefault = json["isDefault"]?.bool ?? false
+    }
+}
+
+public struct WorkbenchEngineInfo: Sendable, Hashable, Identifiable {
+    public var id: String
+    public var name: String
+    public var available: Bool
+    public var executable: String?
+    public var defaultModel: String?
+    public var defaultEffort: String?
+    public var models: [WorkbenchModelOption]
+
+    public init(
+        id: String,
+        name: String,
+        available: Bool,
+        executable: String? = nil,
+        defaultModel: String? = nil,
+        defaultEffort: String? = nil,
+        models: [WorkbenchModelOption] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.available = available
+        self.executable = executable
+        self.defaultModel = defaultModel
+        self.defaultEffort = defaultEffort
+        self.models = models
+    }
+
+    public init?(json: JSONValue) {
+        guard let id = json["id"]?.text, !id.isEmpty else { return nil }
+        self.id = id
+        self.name = json["name"]?.text ?? id
+        self.available = json["available"]?.bool ?? false
+        self.executable = json["executable"]?.text
+        self.defaultModel = json["defaultModel"]?.text
+        self.defaultEffort = json["defaultEffort"]?.text
+        self.models = (json["models"]?.array ?? []).compactMap(WorkbenchModelOption.init(json:))
+    }
+}
+
+public struct WorkbenchProject: Sendable, Hashable, Identifiable {
+    public var id: String
+    public var name: String
+    public var path: String
+    public var isGitRepo: Bool
+    public var branch: String?
+    public var addedAt: Double
+
+    public init(id: String, name: String, path: String, isGitRepo: Bool, branch: String? = nil, addedAt: Double = 0) {
+        self.id = id
+        self.name = name
+        self.path = path
+        self.isGitRepo = isGitRepo
+        self.branch = branch
+        self.addedAt = addedAt
+    }
+
+    public init?(json: JSONValue) {
+        guard let id = json["id"]?.text, !id.isEmpty,
+              let path = json["path"]?.text else { return nil }
+        self.id = id
+        self.name = json["name"]?.text ?? path
+        self.path = path
+        self.isGitRepo = json["isGitRepo"]?.bool ?? false
+        self.branch = json["branch"]?.text
+        self.addedAt = json["addedAt"]?.double ?? 0
+    }
+}
+
+public struct WorkbenchItem: Sendable, Hashable, Identifiable {
+    public var id: String
+    public var kind: String
+    public var text: String
+    public var title: String?
+    public var status: String?
+    public var command: String?
+    public var exitCode: Int?
+    public var approvalId: String?
+    public var approvalDecision: String?
+    public var createdAt: Double
+
+    public init(
+        id: String,
+        kind: String,
+        text: String,
+        title: String? = nil,
+        status: String? = nil,
+        command: String? = nil,
+        exitCode: Int? = nil,
+        approvalId: String? = nil,
+        approvalDecision: String? = nil,
+        createdAt: Double = 0
+    ) {
+        self.id = id
+        self.kind = kind
+        self.text = text
+        self.title = title
+        self.status = status
+        self.command = command
+        self.exitCode = exitCode
+        self.approvalId = approvalId
+        self.approvalDecision = approvalDecision
+        self.createdAt = createdAt
+    }
+
+    public init?(json: JSONValue) {
+        guard let id = json["id"]?.text, !id.isEmpty else { return nil }
+        self.id = id
+        self.kind = json["kind"]?.text ?? "system"
+        self.text = json["text"]?.text ?? ""
+        self.title = json["title"]?.text
+        self.status = json["status"]?.text
+        self.command = json["command"]?.text
+        self.exitCode = json["exitCode"]?.int
+        self.approvalId = json["approvalId"]?.text
+        self.approvalDecision = json["approvalDecision"]?.text
+        self.createdAt = json["createdAt"]?.double ?? 0
+    }
+}
+
+public struct WorkbenchApprovalRequest: Sendable, Hashable, Identifiable {
+    public var id: String
+    public var threadId: String
+    public var kind: String
+    public var title: String
+    public var detail: String
+    public var command: String?
+    public var filePath: String?
+    public var cwd: String?
+    public var createdAt: Double
+
+    public init?(json: JSONValue) {
+        guard let id = json["id"]?.text, !id.isEmpty,
+              let threadId = json["threadId"]?.text else { return nil }
+        self.id = id
+        self.threadId = threadId
+        self.kind = json["kind"]?.text ?? "command"
+        self.title = json["title"]?.text ?? ""
+        self.detail = json["detail"]?.text ?? ""
+        self.command = json["command"]?.text
+        self.filePath = json["filePath"]?.text
+        self.cwd = json["cwd"]?.text
+        self.createdAt = json["createdAt"]?.double ?? 0
+    }
+}
+
+public struct WorkbenchThread: Sendable, Hashable, Identifiable {
+    public var id: String
+    public var projectId: String
+    public var title: String
+    public var cwd: String
+    public var worktreePath: String?
+    public var branch: String?
+    public var engine: String
+    public var model: String?
+    public var effort: String?
+    public var permissionMode: String
+    public var externalSessionId: String?
+    public var status: String
+    public var items: [WorkbenchItem]
+    public var pendingApprovals: [WorkbenchApprovalRequest]
+    public var createdAt: Double
+    public var updatedAt: Double
+
+    public init?(json: JSONValue) {
+        guard let id = json["id"]?.text, !id.isEmpty,
+              let projectId = json["projectId"]?.text else { return nil }
+        self.id = id
+        self.projectId = projectId
+        self.title = json["title"]?.text ?? id
+        self.cwd = json["cwd"]?.text ?? ""
+        self.worktreePath = json["worktreePath"]?.text
+        self.branch = json["branch"]?.text
+        self.engine = json["engine"]?.text ?? "codex"
+        self.model = json["model"]?.text
+        self.effort = json["effort"]?.text
+        self.permissionMode = json["permissionMode"]?.text ?? "acceptEdits"
+        self.externalSessionId = json["externalSessionId"]?.text
+        self.status = json["status"]?.text ?? "idle"
+        self.items = (json["items"]?.array ?? []).compactMap(WorkbenchItem.init(json:))
+        self.pendingApprovals = (json["pendingApprovals"]?.array ?? []).compactMap(WorkbenchApprovalRequest.init(json:))
+        self.createdAt = json["createdAt"]?.double ?? 0
+        self.updatedAt = json["updatedAt"]?.double ?? 0
+    }
+
+    public mutating func applyPatch(json: JSONValue) {
+        if let v = json["title"]?.text { title = v }
+        if let v = json["status"]?.text { status = v }
+        if let v = json["engine"]?.text { engine = v }
+        if let v = json["model"]?.text { model = v.isEmpty ? nil : v }
+        if let v = json["effort"]?.text { effort = v.isEmpty ? nil : v }
+        if let v = json["permissionMode"]?.text { permissionMode = v }
+        if let v = json["externalSessionId"]?.text { externalSessionId = v }
+        if let arr = json["pendingApprovals"]?.array {
+            pendingApprovals = arr.compactMap(WorkbenchApprovalRequest.init(json:))
+        }
+        if let v = json["updatedAt"]?.double { updatedAt = v }
+    }
+}
+
+public struct WorkbenchDiffFile: Sendable, Hashable, Identifiable {
+    public var id: String { path }
+    public var path: String
+    public var status: String
+    public var additions: Int
+    public var deletions: Int
+    public var patch: String
+
+    public init(path: String, status: String, additions: Int, deletions: Int, patch: String) {
+        self.path = path
+        self.status = status
+        self.additions = additions
+        self.deletions = deletions
+        self.patch = patch
+    }
+
+    public init?(json: JSONValue) {
+        guard let path = json["path"]?.text, !path.isEmpty else { return nil }
+        self.path = path
+        self.status = json["status"]?.text ?? "M"
+        self.additions = json["additions"]?.int ?? 0
+        self.deletions = json["deletions"]?.int ?? 0
+        self.patch = json["patch"]?.text ?? ""
+    }
+}
+
+public struct WorkbenchSnapshot: Sendable {
+    public var machineId: String?
+    public var engines: [WorkbenchEngineInfo]
+    public var projects: [WorkbenchProject]
+    public var threads: [WorkbenchThread]
+
+    public init(
+        machineId: String? = nil,
+        engines: [WorkbenchEngineInfo] = [],
+        projects: [WorkbenchProject] = [],
+        threads: [WorkbenchThread] = []
+    ) {
+        self.machineId = machineId
+        self.engines = engines
+        self.projects = projects
+        self.threads = threads
+    }
+
+    public init(json: JSONValue) {
+        self.machineId = json["machineId"]?.text
+        self.engines = (json["engines"]?.array ?? []).compactMap(WorkbenchEngineInfo.init(json:))
+        self.projects = (json["projects"]?.array ?? []).compactMap(WorkbenchProject.init(json:))
+        self.threads = (json["threads"]?.array ?? []).compactMap(WorkbenchThread.init(json:))
+    }
+}
+
+public struct WorkbenchEvent: Sendable {
+    public var type: String
+    public var threadId: String
+    public var threadPatch: JSONValue?
+    public var item: WorkbenchItem?
+    public var itemId: String?
+    public var delta: String?
+    public var approval: WorkbenchApprovalRequest?
+    public var approvalId: String?
+    public var decision: String?
+    public var status: String?
+    public var error: String?
+
+    public init?(json: JSONValue) {
+        guard let type = json["type"]?.text,
+              let threadId = json["threadId"]?.text, !threadId.isEmpty else { return nil }
+        self.type = type
+        self.threadId = threadId
+        self.threadPatch = json["thread"]
+        self.item = json["item"].flatMap(WorkbenchItem.init(json:))
+        self.itemId = json["itemId"]?.text
+        self.delta = json["delta"]?.text
+        self.approval = json["approval"].flatMap(WorkbenchApprovalRequest.init(json:))
+        self.approvalId = json["approvalId"]?.text
+        self.decision = json["decision"]?.text
+        self.status = json["status"]?.text
+        self.error = json["error"]?.text
+    }
+}
+
+public struct WorkbenchBrowseEntry: Sendable, Hashable, Identifiable {
+    public var id: String { path }
+    public var name: String
+    public var path: String
+    public var isGitRepo: Bool
+
+    public init?(json: JSONValue) {
+        guard let name = json["name"]?.text,
+              let path = json["path"]?.text else { return nil }
+        self.name = name
+        self.path = path
+        self.isGitRepo = json["isGitRepo"]?.bool ?? false
+    }
+}
+
+public struct WorkbenchBrowseResult: Sendable {
+    public var path: String
+    public var parent: String
+    public var entries: [WorkbenchBrowseEntry]
+
+    public init(json: JSONValue) {
+        self.path = json["path"]?.text ?? ""
+        self.parent = json["parent"]?.text ?? ""
+        self.entries = (json["entries"]?.array ?? []).compactMap(WorkbenchBrowseEntry.init(json:))
     }
 }
 
@@ -5135,6 +5913,8 @@ public struct ModelSummaryResponse: Sendable, Hashable, Codable {
     public var revision: String
     public var defaultRoute: ModelRoute?
     public var botRoutes: [String: ModelRoute]
+    public var voiceCallRoute: ModelRoute?
+    public var botVoiceRoutes: [String: ModelRoute]
     public var profiles: [ModelSummaryProfile]
     public var canEditDefaultRoute: Bool
 
@@ -5143,6 +5923,8 @@ public struct ModelSummaryResponse: Sendable, Hashable, Codable {
         revision: String = "",
         defaultRoute: ModelRoute? = nil,
         botRoutes: [String: ModelRoute] = [:],
+        voiceCallRoute: ModelRoute? = nil,
+        botVoiceRoutes: [String: ModelRoute] = [:],
         profiles: [ModelSummaryProfile] = [],
         canEditDefaultRoute: Bool = false
     ) {
@@ -5150,6 +5932,8 @@ public struct ModelSummaryResponse: Sendable, Hashable, Codable {
         self.revision = revision
         self.defaultRoute = defaultRoute
         self.botRoutes = botRoutes
+        self.voiceCallRoute = voiceCallRoute
+        self.botVoiceRoutes = botVoiceRoutes
         self.profiles = profiles
         self.canEditDefaultRoute = canEditDefaultRoute
     }
@@ -5170,6 +5954,15 @@ public struct ModelSummaryResponse: Sendable, Hashable, Codable {
                 }
             }
         }
+        let voiceCallRoute = json["voiceCallRoute"].flatMap { $0 == .null ? nil : ModelRoute(json: $0) }
+        var botVoiceRoutes: [String: ModelRoute] = [:]
+        if let rawVoiceRoutes = json["botVoiceRoutes"]?.object {
+            for (agentId, val) in rawVoiceRoutes {
+                if let route = ModelRoute(json: val) {
+                    botVoiceRoutes[agentId] = route
+                }
+            }
+        }
         let profiles = (json["profiles"]?.array ?? []).compactMap(ModelSummaryProfile.init(json:))
         let canEdit = json["canEditDefaultRoute"]?.bool ?? false
         self.init(
@@ -5177,6 +5970,8 @@ public struct ModelSummaryResponse: Sendable, Hashable, Codable {
             revision: revision,
             defaultRoute: defaultRoute,
             botRoutes: botRoutes,
+            voiceCallRoute: voiceCallRoute,
+            botVoiceRoutes: botVoiceRoutes,
             profiles: profiles,
             canEditDefaultRoute: canEdit
         )
@@ -5255,6 +6050,34 @@ public struct SetBotModelRouteResult: Sendable, Hashable, Codable {
             applied: json["applied"]?.text ?? ((json["wasBusy"]?.bool ?? false) ? "next_turn" : "immediate"),
             wasBusy: json["wasBusy"]?.bool ?? false,
             route: json["route"].flatMap(ModelRoute.init(json:)),
+            revision: json["revision"]?.text ?? ""
+        )
+    }
+}
+
+public struct SetBotVoiceModelRouteResult: Sendable, Hashable, Codable {
+    public var ok: Bool
+    public var agentId: String
+    public var route: ModelRoute?
+    public var revision: String
+
+    public init(
+        ok: Bool = true,
+        agentId: String,
+        route: ModelRoute? = nil,
+        revision: String = ""
+    ) {
+        self.ok = ok
+        self.agentId = agentId
+        self.route = route
+        self.revision = revision
+    }
+
+    public init(json: JSONValue, fallbackAgentId: String = "") {
+        self.init(
+            ok: json["ok"]?.bool ?? true,
+            agentId: json["agentId"]?.text ?? fallbackAgentId,
+            route: json["route"].flatMap { $0 == .null ? nil : ModelRoute(json: $0) },
             revision: json["revision"]?.text ?? ""
         )
     }

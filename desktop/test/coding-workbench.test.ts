@@ -1,13 +1,27 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CodexAppServerClient,
+  discoverLocalCodexSessions,
   mapCodexPermissionConfig,
   normalizeEffort,
 } from '../src/main/coding-workbench/codex-app-server.js';
 import { CodingWorkbenchService, type WorkbenchEvent } from '../src/main/coding-workbench/index.js';
+import { EmbeddedWorkbenchHttpServer } from '../src/main/coding-workbench/remote-server.js';
+import {
+  createGitCheckpoint,
+  createGitWorktree,
+  getGitDiff,
+  removeGitWorktree,
+  revertToGitCheckpoint,
+} from '../src/main/coding-workbench/workspace.js';
+import { connectRawWebSocket } from '../src/main/raw-ws.js';
+
+const execFileAsync = promisify(execFile);
 
 const FAKE_SERVER_SCRIPT = `
 const readline = require('node:readline');
@@ -37,6 +51,34 @@ rl.on('line', (line) => {
     send({ id: msg.id, result: { turn: { id: activeTurn } } });
     send({ method: 'turn/started', params: { threadId: msg.params.threadId, turn: { id: activeTurn } } });
     const prompt = (msg.params.input && msg.params.input[0] && msg.params.input[0].text) || '';
+    const hasLocalImage = Array.isArray(msg.params.input) && msg.params.input.some((it) => it && it.type === 'localImage');
+    if (prompt.includes('IMAGE_TEST')) {
+      send({ method: 'item/completed', params: { item: { id: 'msg-img', type: 'agentMessage', text: 'hasImage=' + hasLocalImage } } });
+      send({ method: 'turn/completed', params: { threadId: msg.params.threadId, turn: { id: activeTurn, status: 'completed' } } });
+      return;
+    }
+    if (prompt.includes('PERM_TEST')) {
+      send({
+        id: 'srv-perm-1',
+        method: 'item/permissions/requestApproval',
+        params: { permissions: { network: { enabled: true } }, reason: 'Allow network' },
+      });
+      return;
+    }
+    if (prompt.includes('INPUT_TEST')) {
+      send({
+        id: 'srv-ui-1',
+        method: 'item/tool/requestUserInput',
+        params: {
+          threadId: msg.params.threadId,
+          turnId: activeTurn,
+          itemId: 'q-item-1',
+          isBlocking: true,
+          questions: [{ id: 'framework', header: 'Choice', question: 'Which framework?', isOther: true, isSecret: false, options: [{ label: 'React', description: 'UI lib' }] }],
+        },
+      });
+      return;
+    }
     if (prompt.includes('APPROVE_TEST')) {
       send({
         id: 'srv-req-1',
@@ -63,6 +105,18 @@ rl.on('line', (line) => {
   if (msg.id === 'srv-req-1') {
     const decision = msg.result && msg.result.decision;
     send({ method: 'item/completed', params: { item: { id: 'msg-app', type: 'agentMessage', text: 'decision=' + decision } } });
+    send({ method: 'turn/completed', params: { threadId: 'thr-fake-1', turn: { id: activeTurn, status: 'completed' } } });
+    return;
+  }
+  if (msg.id === 'srv-perm-1') {
+    const scope = msg.result && msg.result.scope;
+    send({ method: 'item/completed', params: { item: { id: 'msg-perm', type: 'agentMessage', text: 'permScope=' + scope } } });
+    send({ method: 'turn/completed', params: { threadId: 'thr-fake-1', turn: { id: activeTurn, status: 'completed' } } });
+    return;
+  }
+  if (msg.id === 'srv-ui-1') {
+    const ans = (msg.result && msg.result.answers && msg.result.answers.framework && msg.result.answers.framework.answers && msg.result.answers.framework.answers[0]) || '';
+    send({ method: 'item/completed', params: { item: { id: 'msg-ui', type: 'agentMessage', text: 'answer=' + ans } } });
     send({ method: 'turn/completed', params: { threadId: 'thr-fake-1', turn: { id: activeTurn, status: 'completed' } } });
   }
 });
@@ -173,7 +227,152 @@ describe('Coding Workbench', () => {
       await service.interruptThread(thread.id);
       snap = await service.getSnapshot();
       expect(snap.threads[0]?.status).toBe('interrupted');
+
+      // 4. localImage delivery
+      events.length = 0;
+      await service.sendTurn({
+        threadId: thread.id,
+        prompt: 'IMAGE_TEST',
+        images: [{ name: 'dot.png', mimeType: 'image/png', dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' }],
+      });
+      await waitFor(() => events.find((e) => e.type === 'turn_completed' && e.threadId === thread.id && e.status === 'completed'));
+      snap = await service.getSnapshot();
+      expect(snap.threads[0]?.items.some((i) => i.kind === 'assistant' && i.text === 'hasImage=true')).toBe(true);
+
+      // 5. permissions approval round-trip
+      events.length = 0;
+      await service.sendTurn({ threadId: thread.id, prompt: 'PERM_TEST' });
+      await waitFor(() => events.find((e) => e.type === 'approval_requested' && e.approval?.id === 'srv-perm-1'));
+      expect(service.resolveApproval('srv-perm-1', 'acceptForSession')).toBe(true);
+      await waitFor(() => events.find((e) => e.type === 'turn_completed' && e.threadId === thread.id && e.status === 'completed'));
+      snap = await service.getSnapshot();
+      expect(snap.threads[0]?.items.some((i) => i.kind === 'assistant' && i.text === 'permScope=session')).toBe(true);
+
+      // 6. requestUserInput round-trip
+      events.length = 0;
+      await service.sendTurn({ threadId: thread.id, prompt: 'INPUT_TEST' });
+      await waitFor(() => events.find((e) => e.type === 'approval_requested' && e.approval?.id === 'srv-ui-1'));
+      expect(service.resolveApproval('srv-ui-1', 'accept', { framework: 'React' })).toBe(true);
+      await waitFor(() => events.find((e) => e.type === 'turn_completed' && e.threadId === thread.id && e.status === 'completed'));
+      snap = await service.getSnapshot();
+      expect(snap.threads[0]?.items.some((i) => i.kind === 'assistant' && i.text === 'answer=React')).toBe(true);
     } finally {
+      service.dispose();
+    }
+  });
+
+  it('captures staged+unstaged+untracked diffs, creates .gitignore-safe checkpoints/reverts, and manages external worktrees', async () => {
+    const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'rokbot-wb-git-'));
+    const wtBase = await fs.mkdtemp(path.join(os.tmpdir(), 'rokbot-wb-wt-'));
+    tempDirs.push(repo, wtBase);
+
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repo });
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: repo });
+    await fs.writeFile(path.join(repo, '.gitignore'), 'ignored.txt\n', 'utf8');
+    await fs.writeFile(path.join(repo, 'app.txt'), 'v1\n', 'utf8');
+    await fs.writeFile(path.join(repo, 'ignored.txt'), 'keep-me\n', 'utf8');
+    await execFileAsync('git', ['add', '-A'], { cwd: repo });
+    await execFileAsync('git', ['commit', '-m', 'init'], { cwd: repo });
+
+    // Create checkpoint before changes
+    const cp = await createGitCheckpoint(repo, 'thr1', 'cp1');
+    expect(cp?.treeHash).toMatch(/^[0-9a-f]{40}$/);
+
+    // Make staged change + untracked change
+    await fs.writeFile(path.join(repo, 'app.txt'), 'v2-staged\n', 'utf8');
+    await execFileAsync('git', ['add', 'app.txt'], { cwd: repo });
+    await fs.writeFile(path.join(repo, 'extra.txt'), 'new-file\n', 'utf8');
+
+    const diffs = await getGitDiff(repo);
+    expect(diffs.some((d) => d.path === 'app.txt' && d.patch.includes('+v2-staged'))).toBe(true);
+    expect(diffs.some((d) => d.path === 'extra.txt' && d.status === '?')).toBe(true);
+
+    // Revert to checkpoint: app.txt reverts, extra.txt is removed, ignored.txt is preserved!
+    await revertToGitCheckpoint(repo, cp!.treeHash);
+    expect(await fs.readFile(path.join(repo, 'app.txt'), 'utf8')).toBe('v1\n');
+    await expect(fs.access(path.join(repo, 'extra.txt'))).rejects.toThrow();
+    expect(await fs.readFile(path.join(repo, 'ignored.txt'), 'utf8')).toBe('keep-me\n');
+
+    // External worktree lifecycle
+    const wt = await createGitWorktree(repo, 'task1', 'rokbot/task1', { worktreesBaseDir: wtBase });
+    expect(wt.worktreePath.startsWith(wtBase)).toBe(true);
+    expect(wt.worktreePath.startsWith(repo)).toBe(false);
+    await removeGitWorktree(repo, wt.worktreePath, { branch: wt.branch, deleteBranch: true });
+    await expect(fs.access(wt.worktreePath)).rejects.toThrow();
+  });
+
+  it('discovers local Codex sessions and serves embedded HTTP/SSE/WS terminal server', async () => {
+    const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), 'rokbot-codex-home-'));
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rokbot-wb-srv-'));
+    const projDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rokbot-wb-p-'));
+    tempDirs.push(fakeHome, dataDir, projDir);
+
+    const sessionsDir = path.join(fakeHome, '.codex', 'sessions', '2026', '12', '27');
+    await fs.mkdir(sessionsDir, { recursive: true });
+    await fs.writeFile(
+      path.join(fakeHome, '.codex', 'session_index.jsonl'),
+      `${JSON.stringify({ id: 'sess-123', thread_name: 'Refactor Router', updated_at: '2026-12-27T10:00:00Z' })}\n`,
+    );
+    await fs.writeFile(
+      path.join(sessionsDir, 'rollout-2026-12-27-sess-123.jsonl'),
+      `${JSON.stringify({ type: 'session_meta', timestamp: '2026-12-27T10:00:00Z', payload: { id: 'sess-123', cwd: projDir, git: { branch: 'main' } } })}\n` +
+        `${JSON.stringify({ type: 'response_item', timestamp: '2026-12-27T10:00:01Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] } })}\n`,
+    );
+
+    const found = await discoverLocalCodexSessions({ home: fakeHome, env: {} });
+    expect(found).toHaveLength(1);
+    expect(found[0]?.title).toBe('Refactor Router');
+
+    const service = new CodingWorkbenchService(dataDir, () => {});
+    const srv = new EmbeddedWorkbenchHttpServer({ service, port: 0 });
+    try {
+      const url = await srv.start();
+      const uiRes = await fetch(`${url}/`);
+      expect(uiRes.status).toBe(200);
+      expect(await uiRes.text()).toContain('RokBot Coding Workbench');
+
+      const healthRes = await fetch(`${url}/api/health`);
+      expect(healthRes.status).toBe(200);
+      const health = (await healthRes.json()) as { ok: boolean };
+      expect(health.ok).toBe(true);
+
+      const proj = await service.addProject(projDir);
+      const thread = await service.createThread({ projectId: proj.id, title: 'Term Test' });
+
+      // Connect WebSocket PTY terminal and run echo
+      let out = '';
+      let gotMarker!: () => void;
+      const markerPromise = new Promise<void>((resolve) => {
+        gotMarker = resolve;
+      });
+      const wsConn = connectRawWebSocket({
+        url: `${url.replace('http://', 'ws://')}/api/terminal?threadId=${encodeURIComponent(thread.id)}&cols=80&rows=24`,
+        onOpen: (client) => {
+          setTimeout(() => {
+            client.sendText(JSON.stringify({ type: 'input', data: 'echo ROKBOT_PTY_OK\r' }));
+          }, 150);
+        },
+        onMessage: (buf) => {
+          try {
+            const msg = JSON.parse(buf.toString('utf8')) as { type?: string; data?: string };
+            if (msg.type === 'data' && msg.data) {
+              out += msg.data;
+              if (out.includes('ROKBOT_PTY_OK')) gotMarker();
+            }
+          } catch {
+            // ignore
+          }
+        },
+      });
+      await Promise.race([
+        markerPromise,
+        new Promise<void>((_r, reject) => setTimeout(() => reject(new Error(`PTY timeout, output=${out}`)), 6000)),
+      ]);
+      wsConn.abort();
+      expect(out).toContain('ROKBOT_PTY_OK');
+    } finally {
+      await srv.stop();
       service.dispose();
     }
   });

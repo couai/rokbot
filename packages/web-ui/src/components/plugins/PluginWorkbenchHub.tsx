@@ -11,7 +11,6 @@ import {
   X,
 } from 'lucide-react';
 import { RokBotSelect } from '@/components/common/RokBotSelect';
-import { CodingWorkbenchView } from '@/components/coding-workbench';
 import { bi, type Lang } from '@/lib/i18n';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
@@ -121,7 +120,7 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
   lang,
   reloadNonce,
 }) => {
-  const openConnectors = useUiStore((s) => s.openConnectors);
+  const openSettings = useUiStore((s) => s.openSettings);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const lastLoadedTargetRef = useRef<string>('');
   const [resolvedUrl, setResolvedUrl] = useState<string>('');
@@ -227,7 +226,7 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
             <div className="flex items-center justify-center gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => openConnectors('catalog')}
+                onClick={() => openSettings('connectors')}
                 className="h-8 px-3.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[12px] font-semibold cursor-pointer transition hover:opacity-90"
               >
                 {bi('前往插件管理', 'Open Plugins', lang)}
@@ -391,7 +390,7 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
   const workbenchParams = useUiStore((s) => s.workbenchParams);
   const openWorkbenchTab = useUiStore((s) => s.openWorkbenchTab);
   const closeWorkbench = useUiStore((s) => s.closeWorkbench);
-  const openConnectors = useUiStore((s) => s.openConnectors);
+  const openSettings = useUiStore((s) => s.openSettings);
   const sidebarCollapsed = useUiStore((s) => s.sidebarCollapsed);
   const pushToast = useUiStore((s) => s.pushToast);
 
@@ -399,6 +398,10 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
   const [machines, setMachines] = useState<AgyMachineInfo[]>([]);
   const [machinesLoaded, setMachinesLoaded] = useState(false);
   const [selectedMachineId, setSelectedMachineId] = useState<string>('');
+  const [wbMachines, setWbMachines] = useState<
+    Array<{ machineId: string; label: string; hubOnline: boolean; engines?: { codex?: boolean; claude?: boolean } }>
+  >([]);
+  const [selectedWbMachineId, setSelectedWbMachineId] = useState<string>('');
   const lastParamMachineRef = useRef<string | undefined>(undefined);
   const [reloadCounter, setReloadCounter] = useState<Record<string, number>>({});
   const [caffeinateBusy, setCaffeinateBusy] = useState(false);
@@ -433,6 +436,33 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
     () => standaloneTabId === 'agy-remote' || tabs.some((t) => t.pluginId === 'agy-remote'),
     [standaloneTabId, tabs],
   );
+  const hasWbTab = useMemo(
+    () => standaloneTabId === 'coding-workbench' || tabs.some((t) => t.pluginId === 'coding-workbench'),
+    [standaloneTabId, tabs],
+  );
+
+  useEffect(() => {
+    if ((!isStandalone && workspaceMode !== 'workbench') || !hasWbTab) {
+      if (!hasWbTab) setWbMachines([]);
+      return;
+    }
+    let cancelled = false;
+    if (typeof api.listWorkbenchProxyMachines !== 'function') return;
+    void api
+      .listWorkbenchProxyMachines()
+      .then((list) => {
+        if (cancelled) return;
+        setWbMachines(list);
+        const paramMachine = initialMachineId || workbenchParams['coding-workbench']?.machineId;
+        setSelectedWbMachineId((prev) => prev || paramMachine || list[0]?.machineId || '');
+      })
+      .catch(() => {
+        if (!cancelled) setWbMachines([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isStandalone, initialMachineId, hasWbTab, workbenchParams, workspaceMode]);
 
   useEffect(() => {
     if ((!isStandalone && workspaceMode !== 'workbench') || !hasAgyTab) {
@@ -522,7 +552,12 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
     if (!activeTab || activeTab.renderMode !== 'iframe') return;
     const basePath = getTabBasePath(activeTab);
     const activeParams = workbenchParams[activeTab.id];
-    const effectiveMachineId = selectedMachineId || activeParams?.machineId;
+    const effectiveMachineId =
+      activeTab.pluginId === 'agy-remote'
+        ? selectedMachineId || activeParams?.machineId
+        : activeTab.pluginId === 'coding-workbench'
+          ? selectedWbMachineId || activeParams?.machineId
+          : activeParams?.machineId;
     const mergeOpts = {
       pluginId: activeTab.pluginId,
       conversationId: activeParams?.conversationId,
@@ -556,6 +591,7 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
   if (isVisible && effectiveActiveTabId) mountedSet.add(effectiveActiveTabId);
 
   const showAgyControls = activeTab?.pluginId === 'agy-remote' || standaloneTabId === 'agy-remote';
+  const showWbControls = activeTab?.pluginId === 'coding-workbench' || standaloneTabId === 'coding-workbench';
   const fallbackCodingStandalone =
     standaloneTabId === 'coding-workbench' && !tabs.some((t) => t.id === 'coding-workbench');
   const fallbackAgyStandalone =
@@ -612,6 +648,18 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
                 label: `${m.hubOnline ? '● ' : '○ '}${m.label}`,
               }))}
               onChange={(val) => setSelectedMachineId(val)}
+            />
+          )}
+          {showWbControls && wbMachines.length > 0 && (
+            <RokBotSelect
+              size="pill"
+              testId="workbench-codex-machine-select"
+              value={selectedWbMachineId || wbMachines[0]?.machineId || ''}
+              options={wbMachines.map((m) => ({
+                value: m.machineId,
+                label: `${m.hubOnline ? '● ' : '○ '}${m.label}`,
+              }))}
+              onChange={(val) => setSelectedWbMachineId(val)}
             />
           )}
           {showAgyControls && (
@@ -694,9 +742,23 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
       {/* Keep-alive tab content */}
       <div className="flex-1 min-h-0 relative overflow-hidden">
         {fallbackCodingStandalone && (
-          <div data-testid="workbench-pane-coding-standalone" className="w-full h-full overflow-hidden p-3 sm:p-4 bg-[var(--rok-bg-paper)]">
-            <CodingWorkbenchView />
-          </div>
+          <WorkbenchIframePane
+            tab={{
+              id: 'coding-workbench',
+              pluginId: 'coding-workbench',
+              title: { zh: 'Codex / Claude 工作台', en: 'Coding Workbench' },
+              icon: 'terminal',
+              renderMode: 'iframe',
+              uiPath: '/plugins/coding-workbench/',
+              entryUrl: '/plugins/coding-workbench/',
+              order: 20,
+            }}
+            active={true}
+            machineId={selectedWbMachineId || initialMachineId}
+            appearance={appearance}
+            lang={lang}
+            reloadNonce={reloadCounter['coding-workbench'] ?? 0}
+          />
         )}
         {fallbackAgyStandalone && (
           <WorkbenchIframePane
@@ -742,7 +804,7 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
                   <button
                     type="button"
                     data-testid="workbench-empty-open-marketplace-btn"
-                    onClick={() => openConnectors('catalog')}
+                    onClick={() => openSettings('connectors')}
                     className="h-8 px-3.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[12px] font-semibold cursor-pointer transition hover:opacity-90"
                   >
                     {bi('前往插件市场', 'Open Marketplace', lang)}
@@ -764,23 +826,6 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
           const active = isVisible && tab.id === effectiveActiveTabId;
           const params = workbenchParams[tab.id];
           const nonce = reloadCounter[tab.id] ?? 0;
-
-          if (tab.renderMode === 'native-component' && tab.componentId === 'coding-workbench') {
-            return (
-              <div
-                key={tab.id}
-                data-testid={`workbench-pane-${tab.id}`}
-                className={`w-full h-full overflow-hidden p-3 sm:p-4 bg-[var(--rok-bg-paper)] ${
-                  active ? 'block' : 'hidden'
-                }`}
-              >
-                <CodingWorkbenchView
-                  initialPrompt={params?.prompt}
-                  initialPromptNonce={params?.promptNonce}
-                />
-              </div>
-            );
-          }
 
           if (tab.renderMode === 'ports-grid') {
             return (
@@ -815,18 +860,27 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
             );
           }
 
-          const effectiveMachine = selectedMachineId || params?.machineId;
+          const isAgyPlugin = tab.pluginId === 'agy-remote';
+          const isWbPlugin = tab.pluginId === 'coding-workbench';
+          const effectiveMachine = isAgyPlugin
+            ? selectedMachineId || params?.machineId
+            : isWbPlugin
+              ? selectedWbMachineId || params?.machineId
+              : params?.machineId;
+          const mergedQuery = params?.prompt
+            ? { ...(params.query ?? {}), prompt: params.prompt }
+            : params?.query;
           return (
             <WorkbenchIframePane
               key={tab.id}
               tab={tab}
               active={active}
-              waitForReady={tab.pluginId === 'agy-remote' && !machinesLoaded && !effectiveMachine}
+              waitForReady={isAgyPlugin && !machinesLoaded && !effectiveMachine}
               machineId={effectiveMachine}
               conversationId={params?.conversationId}
               projectId={params?.projectId}
               subPath={params?.subPath}
-              query={params?.query}
+              query={mergedQuery}
               navNonce={params?.navNonce}
               appearance={appearance}
               lang={lang}

@@ -46,6 +46,7 @@ public final class ConnectionHistory {
         String name;
         String customName;
         String reportedGatewayUrl;
+        String tailcatLink;
         long lastUsedAt;
         String tokenHash;
         String sealedToken;
@@ -120,6 +121,7 @@ public final class ConnectionHistory {
                 if (name != null) o.put("name", name);
                 if (customName != null) o.put("customName", customName);
                 if (reportedGatewayUrl != null) o.put("reportedGatewayUrl", reportedGatewayUrl);
+                if (tailcatLink != null && !tailcatLink.isEmpty()) o.put("tailcatLink", tailcatLink);
                 o.put("lastUsedAt", lastUsedAt);
                 if (tokenHash != null) o.put("tokenHash", tokenHash);
                 if (sealedToken != null) o.put("sealedToken", sealedToken);
@@ -143,6 +145,7 @@ public final class ConnectionHistory {
             e.name = optNullable(o, "name");
             e.customName = optNullable(o, "customName");
             e.reportedGatewayUrl = optNullable(o, "reportedGatewayUrl");
+            e.tailcatLink = optNullable(o, "tailcatLink");
             e.lastUsedAt = o.optLong("lastUsedAt", 0L);
             e.tokenHash = optNullable(o, "tokenHash");
             e.sealedToken = optNullable(o, "sealedToken");
@@ -460,6 +463,8 @@ public final class ConnectionHistory {
         String cid = Storage.getActiveClientDeviceId(context);
         if (cid != null && !cid.isEmpty()) e.clientDeviceId = cid;
         e.reportedGatewayUrl = Storage.getReportedGatewayUrl(context);
+        String tcLink = Storage.getTailcatLink(context);
+        if (tcLink != null && !tcLink.isEmpty()) e.tailcatLink = tcLink;
         String host = HostProfile.hostName(context);
         if (host != null && !host.isEmpty()) e.name = host;
         e.lastUsedAt = System.currentTimeMillis();
@@ -656,8 +661,9 @@ public final class ConnectionHistory {
                     throw tailcatFailure;
                 }
                 status = verify(app, fallbackUrl, token, 10000, 20000);
-                Storage.saveCredentials(app, token, fallbackUrl, target.deviceId, fallbackUrl);
-                TailcatManager.get().clear();
+                // Preserve tailcatLink so background recovery upgrades seamlessly without wiping Tailcat.
+                Storage.saveDualPathCredentials(app, token, fallbackUrl, target.address, target.deviceId, identity, Storage.isPreferTailcat(app));
+                TailcatManager.get().markFallbackActive(20_000L);
                 switchedDirectFallback = true;
             }
             if (!switchedDirectFallback) {

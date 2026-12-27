@@ -46,8 +46,8 @@
       "waiting_for_user"
     ],
     "promptInstructions": {
-      "zh": "当用户询问本机 Antigravity 任务状态或项目进展时，优先调用 plugin_agy_remote_status / plugin_agy_remote_conversations；需要完成后提醒某个 Bot 时，传入 notifyOnDone: true。",
-      "en": "Prefer plugin_agy_remote_status / plugin_agy_remote_conversations to inspect live Antigravity tasks, and pass notifyOnDone: true to trigger Bot reminders on completion."
+      "zh": "当用户询问本机 Antigravity 任务状态或项目进展时，优先调用 plugin_agy_remote_status / plugin_agy_remote_conversations；需要把图片交给反重力看时，可在 plugin_agy_remote_start_task / plugin_agy_remote_send_message 中传入 images: string[]（如 /workspace/attachments/... 或 ListAttachments 附件路径）；需要完成后提醒某个 Bot 时，传入 notifyOnDone: true。",
+      "en": "Prefer plugin_agy_remote_status / plugin_agy_remote_conversations to inspect live Antigravity tasks, pass images: string[] (e.g. /workspace/attachments/... or attachment paths from ListAttachments) to plugin_agy_remote_start_task / plugin_agy_remote_send_message to send images, and pass notifyOnDone: true to trigger Bot reminders on completion."
     },
     "settingsSchema": [
       {
@@ -70,6 +70,18 @@
         "default": ""
       }
     ],
+    "deepLinks": [
+      {
+        "pathPrefix": "/plugins/agy-remote",
+        "openMode": "workbench",
+        "workbenchTabId": "agy-remote",
+        "title": {
+          "zh": "Antigravity 远程",
+          "en": "Antigravity Remote"
+        },
+        "icon": "monitor"
+      }
+    ],
     "ui": {
       "entry": "ui/index.html",
       "title": {
@@ -87,7 +99,7 @@
     {
       "path": "rokbot-plugin.json",
       "encoding": "utf8",
-      "content": "{\n  \"id\": \"agy-remote\",\n  \"apiVersion\": 2,\n  \"version\": \"1.2.0\",\n  \"name\": {\n    \"zh\": \"反重力远程 (AGY Remote)\",\n    \"en\": \"AGY Remote\"\n  },\n  \"description\": {\n    \"zh\": \"自动发现本机 Antigravity 桌面端端口并自动托管代理，优先通过 Tailcat P2P 或现有 RokBot 连接转发；支持对话内控制任务与完成触发 Bot 提醒。\",\n    \"en\": \"Automatically discovers Antigravity Desktop, hosts an embedded proxy via Tailcat P2P or RokBot tunnel, supports deep chat control, and triggers Bot reminders on completion.\"\n  },\n  \"author\": \"RokBot\",\n  \"license\": \"LicenseRef-AGPL-3.0-or-later-NoClaude\",\n  \"category\": \"development\",\n  \"tags\": [\"antigravity\", \"remote\", \"tailcat\", \"auto-discovery\", \"bot-trigger\", \"ports\"],\n  \"icon\": \"terminal\",\n  \"experimental\": false,\n  \"platforms\": [\"darwin\", \"win32\", \"linux\"],\n  \"entry\": \"index.mjs\",\n  \"permissions\": {\n    \"network\": [\"local\", \"lan\", \"tailcat\"],\n    \"filesystem\": \"read-daemon\",\n    \"shell\": false,\n    \"botWake\": true,\n    \"notifications\": true\n  },\n  \"events\": [\"task_done\", \"waiting_for_user\"],\n  \"promptInstructions\": {\n    \"zh\": \"当用户询问本机 Antigravity 任务状态或项目进展时，优先调用 plugin_agy_remote_status / plugin_agy_remote_conversations；需要完成后提醒某个 Bot 时，传入 notifyOnDone: true。\",\n    \"en\": \"Prefer plugin_agy_remote_status / plugin_agy_remote_conversations to inspect live Antigravity tasks, and pass notifyOnDone: true to trigger Bot reminders on completion.\"\n  },\n  \"settingsSchema\": [\n    {\n      \"key\": \"upstreamUrl\",\n      \"type\": \"url\",\n      \"label\": { \"zh\": \"上游地址\", \"en\": \"Upstream URL\" },\n      \"placeholder\": \"auto\",\n      \"default\": \"auto\"\n    },\n    {\n      \"key\": \"defaultProjectId\",\n      \"type\": \"string\",\n      \"label\": { \"zh\": \"默认项目 ID\", \"en\": \"Default Project ID\" },\n      \"default\": \"\"\n    }\n  ],\n  \"ui\": {\n    \"entry\": \"ui/index.html\",\n    \"title\": {\n      \"zh\": \"AGY Remote 控制台\",\n      \"en\": \"AGY Remote Console\"\n    }\n  }\n}\n"
+      "content": "{\n  \"id\": \"agy-remote\",\n  \"apiVersion\": 2,\n  \"version\": \"1.2.0\",\n  \"name\": {\n    \"zh\": \"反重力远程 (AGY Remote)\",\n    \"en\": \"AGY Remote\"\n  },\n  \"description\": {\n    \"zh\": \"自动发现本机 Antigravity 桌面端端口并自动托管代理，优先通过 Tailcat P2P 或现有 RokBot 连接转发；支持对话内控制任务与完成触发 Bot 提醒。\",\n    \"en\": \"Automatically discovers Antigravity Desktop, hosts an embedded proxy via Tailcat P2P or RokBot tunnel, supports deep chat control, and triggers Bot reminders on completion.\"\n  },\n  \"author\": \"RokBot\",\n  \"license\": \"LicenseRef-AGPL-3.0-or-later-NoClaude\",\n  \"category\": \"development\",\n  \"tags\": [\"antigravity\", \"remote\", \"tailcat\", \"auto-discovery\", \"bot-trigger\", \"ports\"],\n  \"icon\": \"terminal\",\n  \"experimental\": false,\n  \"platforms\": [\"darwin\", \"win32\", \"linux\"],\n  \"entry\": \"index.mjs\",\n  \"permissions\": {\n    \"network\": [\"local\", \"lan\", \"tailcat\"],\n    \"filesystem\": \"read-daemon\",\n    \"shell\": false,\n    \"botWake\": true,\n    \"notifications\": true\n  },\n  \"events\": [\"task_done\", \"waiting_for_user\"],\n  \"promptInstructions\": {\n    \"zh\": \"当用户询问本机 Antigravity 任务状态或项目进展时，优先调用 plugin_agy_remote_status / plugin_agy_remote_conversations；需要把图片交给反重力看时，可在 plugin_agy_remote_start_task / plugin_agy_remote_send_message 中传入 images: string[]（如 /workspace/attachments/... 或 ListAttachments 附件路径）；需要完成后提醒某个 Bot 时，传入 notifyOnDone: true。\",\n    \"en\": \"Prefer plugin_agy_remote_status / plugin_agy_remote_conversations to inspect live Antigravity tasks, pass images: string[] (e.g. /workspace/attachments/... or attachment paths from ListAttachments) to plugin_agy_remote_start_task / plugin_agy_remote_send_message to send images, and pass notifyOnDone: true to trigger Bot reminders on completion.\"\n  },\n  \"settingsSchema\": [\n    {\n      \"key\": \"upstreamUrl\",\n      \"type\": \"url\",\n      \"label\": { \"zh\": \"上游地址\", \"en\": \"Upstream URL\" },\n      \"placeholder\": \"auto\",\n      \"default\": \"auto\"\n    },\n    {\n      \"key\": \"defaultProjectId\",\n      \"type\": \"string\",\n      \"label\": { \"zh\": \"默认项目 ID\", \"en\": \"Default Project ID\" },\n      \"default\": \"\"\n    }\n  ],\n  \"deepLinks\": [\n    {\n      \"pathPrefix\": \"/plugins/agy-remote\",\n      \"openMode\": \"workbench\",\n      \"workbenchTabId\": \"agy-remote\",\n      \"title\": {\n        \"zh\": \"Antigravity 远程\",\n        \"en\": \"Antigravity Remote\"\n      },\n      \"icon\": \"monitor\"\n    }\n  ],\n  \"ui\": {\n    \"entry\": \"ui/index.html\",\n    \"title\": {\n      \"zh\": \"AGY Remote 控制台\",\n      \"en\": \"AGY Remote Console\"\n    }\n  }\n}\n"
     },
     {
       "path": "ui/app.css",

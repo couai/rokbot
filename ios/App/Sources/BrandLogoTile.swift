@@ -6,7 +6,7 @@ public func resolveModelBrandKey(name: String, baseUrl: String = "", extra: Stri
 }
 
 private let officialBrandKeys: Set<String> = [
-    "ai302", "aihubmix", "anthropic", "azure", "baiducloud", "bailian",
+    "ai302", "aihubmix", "anthropic", "antigravity", "azure", "baiducloud", "bailian",
     "bedrock", "cerebras", "claude", "cloudflare", "cohere", "cursor",
     "deepseek", "doubao", "fireworks", "gemini", "geminicli", "github",
     "githubcopilot", "google", "grok", "groq", "huggingface", "hunyuan",
@@ -31,6 +31,7 @@ internal func resolveOfficialBrandAsset(brandKey: String) -> (assetName: String,
         .replacingOccurrences(of: " ", with: "-")
     let canonical: String = {
         switch raw {
+        case "agy-remote", "antigravity-remote", "antigravity": return "antigravity"
         case "codex", "openai-codex": return "openai"
         case "anthropic-claude": return "claude"
         case "google-gemini": return "gemini"
@@ -282,8 +283,12 @@ public struct BrandLogoTile: View {
             return TileSpec(background: grad("#06B6D4", "#6366F1"), isDark: true)
         case "prompt-templates":
             return TileSpec(background: solid("#F59E0B"), isDark: true)
-        case "coding-agents":
-            return TileSpec(background: solid("#10B981"), isDark: true)
+        case "coding-workbench", "coding-agents":
+            return TileSpec(background: grad("#1E293B", "#0F172A"), isDark: true)
+        case "markdown-exporter", "markdown-export":
+            return TileSpec(background: grad("#0EA5E9", "#2563EB"), isDark: true)
+        case "webhook-automator", "webhook":
+            return TileSpec(background: grad("#F59E0B", "#EA580C"), isDark: true)
         case "google-docs", "gdocs":
             return TileSpec(background: solid("#3B82F6"), isDark: true)
         case "google-sheets", "gsheets":
@@ -438,6 +443,18 @@ public struct BrandLogoTile: View {
                 ctx.fill(Path(ellipseIn: CGRect(x: w * 0.54, y: h * 0.40, width: w * 0.36, height: h * 0.36)), with: .color(Color(rokHex: "#FAAE40")))
                 ctx.fill(Path(CGRect(x: w * 0.22, y: h * 0.52, width: w * 0.54, height: h * 0.22)), with: .color(Color(rokHex: "#F38020")))
 
+            case "coding-workbench", "coding-agents":
+                let sw = max(1.8, w * 0.13)
+                var chev = Path()
+                chev.move(to: CGPoint(x: w * 0.14, y: h * 0.24))
+                chev.addLine(to: CGPoint(x: w * 0.44, y: h * 0.52))
+                chev.addLine(to: CGPoint(x: w * 0.14, y: h * 0.80))
+                ctx.stroke(chev, with: .color(Color(rokHex: "#38BDF8")), style: StrokeStyle(lineWidth: sw, lineCap: .round, lineJoin: .round))
+                var under = Path()
+                under.move(to: CGPoint(x: w * 0.50, y: h * 0.80))
+                under.addLine(to: CGPoint(x: w * 0.86, y: h * 0.80))
+                ctx.stroke(under, with: .color(Color(rokHex: "#F8FAFC")), style: StrokeStyle(lineWidth: sw, lineCap: .round, lineJoin: .round))
+
             default:
                 break
             }
@@ -449,7 +466,7 @@ public struct BrandLogoTile: View {
 
     @ViewBuilder
     private func overlaySymbol(key: String) -> some View {
-        let handledCanvas = ["google", "gemini", "gemini-cli", "openai", "openai-codex", "gmail", "google-drive", "gdrive", "slack", "figma", "notion", "cloudflare"].contains(key)
+        let handledCanvas = ["google", "gemini", "gemini-cli", "openai", "openai-codex", "gmail", "google-drive", "gdrive", "slack", "figma", "notion", "cloudflare", "coding-workbench", "coding-agents"].contains(key)
         if !handledCanvas {
             let fg: Color = ["google-calendar", "calendar", "airtable"].contains(key) ? Color(rokHex: "#2563EB") : .white
             if let sym = resolvedSymbol(key: key) {
@@ -500,7 +517,9 @@ public struct BrandLogoTile: View {
         case "hubspot", "salesforce": return "cloud.fill"
         case "aurora-theme": return "sparkles"
         case "prompt-templates": return "doc.richtext"
-        case "coding-agents": return "terminal.fill"
+        case "coding-workbench", "coding-agents": return "terminal.fill"
+        case "markdown-exporter", "markdown-export": return "arrow.down.doc.fill"
+        case "webhook-automator", "webhook": return "bolt.fill"
         default: return nil
         }
     }

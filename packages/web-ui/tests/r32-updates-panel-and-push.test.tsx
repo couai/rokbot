@@ -373,7 +373,7 @@ describe('Round 32: Host Update Backend Config & App Update Notice', () => {
     await waitFor(() => expect(syncSpy).toHaveBeenCalledWith({ notify: false }));
 
     fireEvent.click(screen.getByTestId('host-updates-notify-btn'));
-    await waitFor(() => expect(notifySpy).toHaveBeenCalledWith({ platform: 'all', force: true }));
+    await waitFor(() => expect(notifySpy).toHaveBeenCalledWith({ platform: 'all', force: true, locale: expect.any(String) }));
 
     getCfg.mockRestore();
     putCfg.mockRestore();

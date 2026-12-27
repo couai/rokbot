@@ -1169,26 +1169,43 @@ private struct OrbFlowingParticlesOverlay: View {
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        let canAnimate = !reduceMotion && scenePhase == .active
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !canAnimate)) { timeline in
-            Canvas { ctx, canvasSize in
-                let s = min(canvasSize.width, canvasSize.height)
-                let sc = s / 100.0
-                let t = canAnimate ? timeline.date.timeIntervalSinceReferenceDate : 0.0
-                let speed = isActive ? 2.8 : 1.1
-                let satA = t * speed + seedPhase - 0.8
-                let satDist = 44.0 * sc
-                let satR = max(1.6, 4.6 * sc)
-                let px = canvasSize.width * 0.5 + CGFloat(cos(satA)) * satDist
-                let py = canvasSize.height * 0.5 + CGFloat(sin(satA)) * satDist * 0.88
-                let dotRect = CGRect(x: px - satR, y: py - satR, width: satR * 2, height: satR * 2)
-                let dotPath = Path(ellipseIn: dotRect)
-                ctx.fill(dotPath, with: .color(highlight))
-                ctx.stroke(dotPath, with: .color(Color(rokHex: "#0F172A").opacity(0.14)), lineWidth: max(0.5, 0.7 * sc))
+        let canAnimate = isActive && !reduceMotion && scenePhase == .active
+        if canAnimate {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: false)) { timeline in
+                Canvas { ctx, canvasSize in
+                    let s = min(canvasSize.width, canvasSize.height)
+                    let sc = s / 100.0
+                    let t = timeline.date.timeIntervalSinceReferenceDate
+                    let satA = t * 2.8 + seedPhase - 0.8
+                    let satDist = 44.0 * sc
+                    let satR = max(1.6, 4.6 * sc)
+                    let px = canvasSize.width * 0.5 + CGFloat(cos(satA)) * satDist
+                    let py = canvasSize.height * 0.5 + CGFloat(sin(satA)) * satDist * 0.88
+                    let dotRect = CGRect(x: px - satR, y: py - satR, width: satR * 2, height: satR * 2)
+                    let dotPath = Path(ellipseIn: dotRect)
+                    ctx.fill(dotPath, with: .color(highlight))
+                    ctx.stroke(dotPath, with: .color(Color(rokHex: "#0F172A").opacity(0.14)), lineWidth: max(0.5, 0.7 * sc))
+                }
             }
+            .frame(width: size, height: size)
+            .allowsHitTesting(false)
+        } else {
+            let sc = size / 100.0
+            let satA = seedPhase - 0.8
+            let satDist = 44.0 * sc
+            let satR = max(1.6, 4.6 * sc)
+            let px = size * 0.5 + CGFloat(cos(satA)) * satDist
+            let py = size * 0.5 + CGFloat(sin(satA)) * satDist * 0.88
+            Circle()
+                .fill(highlight)
+                .overlay(
+                    Circle().stroke(Color(rokHex: "#0F172A").opacity(0.14), lineWidth: max(0.5, 0.7 * sc))
+                )
+                .frame(width: satR * 2, height: satR * 2)
+                .position(x: px, y: py)
+                .frame(width: size, height: size)
+                .allowsHitTesting(false)
         }
-        .frame(width: size, height: size)
-        .allowsHitTesting(false)
     }
 }
 

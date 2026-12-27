@@ -48,8 +48,8 @@ import { Modal } from '@/components/common/Modal';
 import { PluginSlotRenderer } from '@/components/plugins/PluginSlotRenderer';
 import { AgentExchangeDrawer } from './AgentExchangeDrawer';
 import { ChatFindBar } from './ChatFindBar';
+import { selectBotCuaTask, useLongRunningCuaTask } from '@/lib/cua-visibility';
 import { Composer } from './Composer';
-import { CuaLiveStopCard } from './CuaLiveStopCard';
 import { downloadImagesAsZip, downloadImagesDirectly } from './LightboxModal';
 import { ToolDetailDrawer, RunInspectorDrawer, type RunInspectorStep } from './ToolDetailDrawer';
 import { TranscriptList } from './TranscriptList';
@@ -142,6 +142,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
   const agentExchangeTarget = useUiStore((s) => s.agentExchangeTarget);
   const closeAgentExchange = useUiStore((s) => s.closeAgentExchange);
   const cuaStatus = useUiStore((s) => s.cuaStatus);
+  const cuaIndicatorEnabled = useUiStore((s) => s.cuaIndicatorEnabled);
   const setCuaStatus = useUiStore((s) => s.setCuaStatus);
   const pushToast = useUiStore((s) => s.pushToast);
 
@@ -586,6 +587,11 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
   );
 
   const activeBackgroundTasks = agent ? computeActiveBackgroundTaskCount(agent) : 0;
+  const botCuaTask = useMemo(
+    () => selectBotCuaTask({ status: cuaStatus, agentId: agent?.id, entries }),
+    [cuaStatus, agent?.id, entries],
+  );
+  const visibleBotCuaTask = useLongRunningCuaTask(cuaIndicatorEnabled ? botCuaTask : null);
 
   useEffect(() => {
     if (activeBackgroundTasks === 0 && capsuleOpen) {
@@ -914,8 +920,8 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
               </div>
             )}
 
-            {/* Live CUA Emergency Stop badge when CUA is actively running */}
-            {cuaStatus?.running && !cuaStatus.emergencyStopped && (
+            {/* Live CUA Emergency Stop badge shown only for long-running CUA tasks owned by this bot */}
+            {visibleBotCuaTask && (
               <button
                 type="button"
                 data-testid="chat-cua-emergency-badge"
@@ -923,7 +929,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
                   const bridge = getDesktopBridge();
                   void bridge?.cua?.emergencyStop('chat-header').then(setCuaStatus);
                 }}
-                className="h-8 px-2.5 rounded-full bg-[var(--rok-danger)] text-white text-[11.5px] font-semibold flex items-center gap-1 shadow-xs animate-pulse cursor-pointer shrink-0"
+                className="h-8 px-2.5 rounded-full bg-[var(--rok-danger)] hover:brightness-110 text-white text-[11.5px] font-semibold flex items-center gap-1 shadow-xs transition cursor-pointer shrink-0"
               >
                 <AlertOctagon className="w-3.5 h-3.5" />
                 <span className="hidden md:inline">{bi('CUA 运行中 · 急停', 'CUA Running · Stop', lang)}</span>
@@ -1422,10 +1428,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
           </div>
         </div>
       ) : (
-        <>
-          <CuaLiveStopCard />
-          <Composer agent={agent} />
-        </>
+        <Composer agent={agent} />
       )}
 
       {/* Forward target picker modal */}

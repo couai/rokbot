@@ -66,6 +66,9 @@ public final class UpdateManager {
         public final long availableVersionCode;
         public final String versionLabel;
         public final String releaseNotes;
+        public final String releaseNotesZh;
+        public final String releaseNotesEn;
+        public final String releaseNotesByLocaleJson;
         public final String targetSha256;
         public final String fullUrl;
         public final long fullSize;
@@ -98,6 +101,55 @@ public final class UpdateManager {
                 File stagedFile,
                 String feedUrl,
                 String rawManifestJson) {
+            this(
+                    currentVersionLabel,
+                    currentVersionCode,
+                    installedSha256,
+                    installedCertSha256,
+                    availableVersionName,
+                    availableVersionCode,
+                    versionLabel,
+                    releaseNotes,
+                    "",
+                    "",
+                    "",
+                    targetSha256,
+                    fullUrl,
+                    fullSize,
+                    hasDelta,
+                    deltaUrl,
+                    deltaSha256,
+                    deltaSize,
+                    alreadyStaged,
+                    stagedFile,
+                    feedUrl,
+                    rawManifestJson
+            );
+        }
+
+        UpdateManifestInfo(
+                String currentVersionLabel,
+                long currentVersionCode,
+                String installedSha256,
+                String installedCertSha256,
+                String availableVersionName,
+                long availableVersionCode,
+                String versionLabel,
+                String releaseNotes,
+                String releaseNotesZh,
+                String releaseNotesEn,
+                String releaseNotesByLocaleJson,
+                String targetSha256,
+                String fullUrl,
+                long fullSize,
+                boolean hasDelta,
+                String deltaUrl,
+                String deltaSha256,
+                long deltaSize,
+                boolean alreadyStaged,
+                File stagedFile,
+                String feedUrl,
+                String rawManifestJson) {
             this.currentVersionLabel = currentVersionLabel;
             this.currentVersionCode = currentVersionCode;
             this.installedSha256 = installedSha256;
@@ -106,6 +158,9 @@ public final class UpdateManager {
             this.availableVersionCode = availableVersionCode;
             this.versionLabel = versionLabel;
             this.releaseNotes = releaseNotes;
+            this.releaseNotesZh = releaseNotesZh != null ? releaseNotesZh : "";
+            this.releaseNotesEn = releaseNotesEn != null ? releaseNotesEn : "";
+            this.releaseNotesByLocaleJson = releaseNotesByLocaleJson != null ? releaseNotesByLocaleJson : "";
             this.targetSha256 = targetSha256;
             this.fullUrl = fullUrl;
             this.fullSize = fullSize;
@@ -118,6 +173,92 @@ public final class UpdateManager {
             this.feedUrl = feedUrl;
             this.rawManifestJson = rawManifestJson;
         }
+
+        public String localizedReleaseNotes(Context ctx) {
+            return resolveLocalizedReleaseNotes(
+                    Localize.getEffectiveLocaleCode(ctx),
+                    releaseNotes,
+                    releaseNotesZh,
+                    releaseNotesEn,
+                    releaseNotesByLocaleJson
+            );
+        }
+    }
+
+    public static String resolveLocalizedReleaseNotes(
+            String localeCode,
+            String releaseNotes,
+            String releaseNotesZh,
+            String releaseNotesEn,
+            String releaseNotesByLocaleJson) {
+        java.util.Map<String, String> parsedMap = null;
+        if (releaseNotesByLocaleJson != null && !releaseNotesByLocaleJson.trim().isEmpty()) {
+            try {
+                JSONObject map = new JSONObject(releaseNotesByLocaleJson);
+                java.util.Iterator<String> keys = map.keys();
+                if (keys != null) {
+                    parsedMap = new java.util.HashMap<>();
+                    while (keys.hasNext()) {
+                        String k = keys.next();
+                        if (k == null) continue;
+                        String val = map.optString(k, "").trim();
+                        if (!val.isEmpty()) parsedMap.put(k, val);
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return resolveLocalizedReleaseNotes(localeCode, releaseNotes, releaseNotesZh, releaseNotesEn, parsedMap);
+    }
+
+    public static String resolveLocalizedReleaseNotes(
+            String localeCode,
+            String releaseNotes,
+            String releaseNotesZh,
+            String releaseNotesEn,
+            java.util.Map<String, String> releaseNotesByLocale) {
+        String norm = Localize.normalizeLocaleCode(localeCode);
+        String lowerNorm = norm.toLowerCase(Locale.US);
+        String primary = lowerNorm.contains("-") ? lowerNorm.substring(0, lowerNorm.indexOf('-')) : lowerNorm;
+        boolean isZh = primary.equals("zh");
+
+        String mapZh = "";
+        String mapEn = "";
+        if (releaseNotesByLocale != null && !releaseNotesByLocale.isEmpty()) {
+            String exactHit = "";
+            String primaryHit = "";
+            for (java.util.Map.Entry<String, String> entry : releaseNotesByLocale.entrySet()) {
+                String k = entry.getKey();
+                String rawVal = entry.getValue();
+                if (k == null || rawVal == null) continue;
+                String val = rawVal.trim();
+                if (val.isEmpty()) continue;
+                String nk = k.trim().replace('_', '-').toLowerCase(Locale.US);
+                if (nk.equals(lowerNorm)) exactHit = val;
+                if (nk.equals(primary)) primaryHit = val;
+                if (nk.equals("zh-cn") || nk.equals("zh")) {
+                    if (mapZh.isEmpty() || nk.equals("zh-cn")) mapZh = val;
+                }
+                if (nk.equals("en") && mapEn.isEmpty()) mapEn = val;
+            }
+            if (!exactHit.isEmpty()) return exactHit;
+            if (!primaryHit.isEmpty()) return primaryHit;
+            if (isZh && !mapZh.isEmpty() && (releaseNotesZh == null || releaseNotesZh.trim().isEmpty())) {
+                return mapZh;
+            }
+        }
+
+        String zh = (releaseNotesZh != null && !releaseNotesZh.trim().isEmpty()) ? releaseNotesZh.trim() : mapZh;
+        String en = (releaseNotesEn != null && !releaseNotesEn.trim().isEmpty()) ? releaseNotesEn.trim() : mapEn;
+        String base = releaseNotes != null ? releaseNotes.trim() : "";
+
+        if (isZh) {
+            if (!zh.isEmpty()) return zh;
+            if (!base.isEmpty()) return base;
+            return en;
+        }
+        if (!en.isEmpty()) return en;
+        if (!base.isEmpty()) return base;
+        return zh;
     }
 
     /** Non-2xx answer from the update feed or download endpoint (404 = nothing published yet). */
@@ -435,7 +576,19 @@ public final class UpdateManager {
         long targetSize = optLongAny(meta, manifest, "apkSize", "size", -1L);
         String certSha = normalizeCertSha(optStringAny(meta, manifest, "certificateSha256"));
         String fullUrl = optStringAny(meta, manifest, "apkUrl", "fullUrl", "url").trim();
-        String notes = optStringAny(meta, manifest, "releaseNotes", "notes").trim();
+        String notesRaw = optStringAny(meta, manifest, "releaseNotes", "notes").trim();
+        String notesZh = optStringAny(meta, manifest, "releaseNotesZh").trim();
+        String notesEn = optStringAny(meta, manifest, "releaseNotesEn").trim();
+        JSONObject byLocaleObj = meta.optJSONObject("releaseNotesByLocale");
+        if (byLocaleObj == null) byLocaleObj = manifest.optJSONObject("releaseNotesByLocale");
+        String notesByLocaleJson = byLocaleObj != null ? byLocaleObj.toString() : "";
+        String notes = resolveLocalizedReleaseNotes(
+                Localize.getEffectiveLocaleCode(ctx),
+                notesRaw,
+                notesZh,
+                notesEn,
+                notesByLocaleJson
+        );
 
         if ((!EXPECTED_SCHEMA.equals(schema) && !LEGACY_SCHEMA.equals(schema))
                 || targetSha.length() != 64 || targetSize <= 0 || targetSize > MAX_APK_BYTES) {
@@ -500,6 +653,9 @@ public final class UpdateManager {
                 versionCode,
                 versionLabel,
                 notes,
+                notesZh,
+                notesEn,
+                notesByLocaleJson,
                 targetSha,
                 resolvedFull,
                 targetSize,

@@ -75,6 +75,7 @@ fun SettingsHomeScreen(
     onClose: () -> Unit,
     onOpenSubpage: (SettingsSubpageRoute) -> Unit,
     onOpenConnectors: () -> Unit,
+    onOpenWorkbench: ((String?) -> Unit)? = null,
     onOpenAvatarStyle: () -> Unit,
     onOpenPairing: () -> Unit,
     onOpenUsage: () -> Unit = {},
@@ -429,12 +430,6 @@ fun SettingsHomeScreen(
                         onClick = onOpenConnectors
                     )
                     InsetDivider()
-                    InsetNavRow(
-                        title = tr("编码工作台", "Coding Workbench"),
-                        leadingIcon = Icons.Rounded.Terminal,
-                        onClick = { NativeActivityLauncher.launchPluginWorkbench(context) }
-                    )
-                    InsetDivider()
                 }
                 InsetNavRow(
                     title = tr("Bot 的电脑", "Bot computer"),
@@ -477,7 +472,7 @@ fun SettingsHomeScreen(
             }
             InsetGroup(
                 highlighted = highlightedSection in setOf(
-                    "migrate", "timezone", "connection", "updates", "about"
+                    "migrate", "timezone", "connection", "diagnostics", "updates", "about"
                 )
             ) {
                 if (!isMember) {
@@ -497,6 +492,13 @@ fun SettingsHomeScreen(
                     },
                     leadingIcon = Icons.Rounded.Public,
                     onClick = { onOpenSubpage(SettingsSubpageRoute.TIMEZONE) }
+                )
+                InsetDivider()
+                InsetNavRow(
+                    title = tr("运行诊断", "Run Diagnostics"),
+                    subtitle = tr("网络连通性、SSE、语音与测速诊断", "API, SSE, Voice, Tailcat & speed diagnostics"),
+                    leadingIcon = Icons.Rounded.Troubleshoot,
+                    onClick = { onOpenSubpage(SettingsSubpageRoute.DIAGNOSTICS) }
                 )
                 InsetDivider()
                 InsetNavRow(

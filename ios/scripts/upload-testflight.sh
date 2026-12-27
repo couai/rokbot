@@ -17,6 +17,10 @@ BUNDLE_ID="${ROKBOT_IOS_BUNDLE_ID:-dev.rokbot.app}"
 EXPORT_ONLY="${ROKBOT_EXPORT_ONLY:-0}"
 PROFILE_PATH="${ROKBOT_IOS_PROFILE_PATH:-}"
 PROFILE_UUID="${ROKBOT_IOS_PROFILE_UUID:-}"
+WIDGET_PROFILE_PATH="${ROKBOT_IOS_WIDGET_PROFILE_PATH:-}"
+WIDGET_PROFILE_UUID="${ROKBOT_IOS_WIDGET_PROFILE_UUID:-}"
+WIDGET_BUNDLE_ID="${ROKBOT_IOS_WIDGET_BUNDLE_ID:-dev.rokbot.app.widgets}"
+APP_GROUP="${ROKBOT_IOS_APP_GROUP:-group.dev.rokbot.app}"
 SIGNING_IDENTITY="${ROKBOT_IOS_SIGNING_IDENTITY:-}"
 KEYCHAIN_PATH="${ROKBOT_IOS_KEYCHAIN:-}"
 
@@ -27,10 +31,14 @@ while [ $# -gt 0 ]; do
     --export-only) EXPORT_ONLY=1; shift ;;
     --profile-path) PROFILE_PATH="$2"; shift 2 ;;
     --profile-uuid) PROFILE_UUID="$2"; shift 2 ;;
+    --widget-profile-path) WIDGET_PROFILE_PATH="$2"; shift 2 ;;
+    --widget-profile-uuid) WIDGET_PROFILE_UUID="$2"; shift 2 ;;
+    --widget-bundle-id) WIDGET_BUNDLE_ID="$2"; shift 2 ;;
+    --app-group) APP_GROUP="$2"; shift 2 ;;
     --signing-identity) SIGNING_IDENTITY="$2"; shift 2 ;;
     --keychain) KEYCHAIN_PATH="$2"; shift 2 ;;
     *)
-      echo "Usage: $0 [--signing-zip PATH] [--bundle-id ID] [--export-only] [--profile-path PATH] [--profile-uuid UUID] [--signing-identity ID] [--keychain PATH]" >&2
+      echo "Usage: $0 [--signing-zip PATH] [--bundle-id ID] [--export-only] [--profile-path PATH] [--profile-uuid UUID] [--widget-profile-path PATH] [--widget-profile-uuid UUID] [--widget-bundle-id ID] [--app-group ID] [--signing-identity ID] [--keychain PATH]" >&2
       exit 2
       ;;
   esac
@@ -82,6 +90,10 @@ fi
 
 if [ "$MANUAL_SIGN" -eq 1 ]; then
   echo "==> Archiving RokBot ($BUNDLE_ID, Team $TEAM_ID, manual App Store signing)..."
+  ARCHIVE_EXTRA=()
+  if [ "$BUNDLE_ID" != "dev.rokbot.app" ]; then
+    ARCHIVE_EXTRA+=(PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID")
+  fi
   if ! xcodebuild archive \
     -project "$IOS_DIR/RokBot.xcodeproj" \
     -scheme RokBot \
@@ -91,7 +103,7 @@ if [ "$MANUAL_SIGN" -eq 1 ]; then
     -derivedDataPath "$DERIVED_DIR" \
     -archivePath "$ARCHIVE_PATH" \
     DEVELOPMENT_TEAM="$TEAM_ID" \
-    PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+    ${ARCHIVE_EXTRA[@]+"${ARCHIVE_EXTRA[@]}"} \
     CODE_SIGN_ALLOWED=NO \
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGN_IDENTITY="" >"$ARCHIVE_LOG" 2>&1; then
@@ -100,6 +112,10 @@ if [ "$MANUAL_SIGN" -eq 1 ]; then
   fi
 else
   echo "==> Archiving RokBot ($BUNDLE_ID, Team $TEAM_ID, automatic cloud signing)..."
+  ARCHIVE_EXTRA=()
+  if [ "$BUNDLE_ID" != "dev.rokbot.app" ]; then
+    ARCHIVE_EXTRA+=(PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID")
+  fi
   if ! xcodebuild archive \
     -project "$IOS_DIR/RokBot.xcodeproj" \
     -scheme RokBot \
@@ -113,7 +129,7 @@ else
     -authenticationKeyID "$API_KEY_ID" \
     -authenticationKeyIssuerID "$API_ISSUER" \
     DEVELOPMENT_TEAM="$TEAM_ID" \
-    PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" >"$ARCHIVE_LOG" 2>&1; then
+    ${ARCHIVE_EXTRA[@]+"${ARCHIVE_EXTRA[@]}"} >"$ARCHIVE_LOG" 2>&1; then
     tail -n 60 "$ARCHIVE_LOG" >&2
     exit 1
   fi
@@ -129,6 +145,18 @@ fi
 echo "==> Verifying App Store / TestFlight compliance inside archived app..."
 test -f "$ARCHIVE_APP/PrivacyInfo.xcprivacy" || { echo "ERROR: Missing PrivacyInfo.xcprivacy in archived app" >&2; exit 1; }
 INFO_PLIST="$ARCHIVE_APP/Info.plist"
+APP_ACTUAL_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$INFO_PLIST" 2>/dev/null || echo "")"
+if [ "$APP_ACTUAL_BUNDLE_ID" != "$BUNDLE_ID" ]; then
+  echo "ERROR: Main app CFBundleIdentifier mismatch (expected '$BUNDLE_ID', got '$APP_ACTUAL_BUNDLE_ID')" >&2
+  exit 1
+fi
+APP_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO_PLIST" 2>/dev/null || echo "")"
+APP_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$INFO_PLIST" 2>/dev/null || echo "")"
+LIVE_ACT_VAL="$(/usr/libexec/PlistBuddy -c 'Print :NSSupportsLiveActivities' "$INFO_PLIST" 2>/dev/null || echo "")"
+if [ "$LIVE_ACT_VAL" != "true" ]; then
+  echo "ERROR: NSSupportsLiveActivities must be true (got: '$LIVE_ACT_VAL')" >&2
+  exit 1
+fi
 ENC_VAL="$(/usr/libexec/PlistBuddy -c 'Print :ITSAppUsesNonExemptEncryption' "$INFO_PLIST" 2>/dev/null || echo "")"
 if [ "$ENC_VAL" != "false" ]; then
   echo "ERROR: ITSAppUsesNonExemptEncryption must be false (got: '$ENC_VAL')" >&2
@@ -139,7 +167,24 @@ if [ "$IPAD_ORIENT_COUNT" -lt 4 ]; then
   echo "ERROR: UISupportedInterfaceOrientations~ipad must have 4 orientations (got: $IPAD_ORIENT_COUNT)" >&2
   exit 1
 fi
-echo "Compliance checks OK: PrivacyInfo.xcprivacy=present, ITSAppUsesNonExemptEncryption=false, iPadOrientations=$IPAD_ORIENT_COUNT"
+WIDGET_APPEX="$ARCHIVE_APP/PlugIns/RokBotWidgetExtension.appex"
+HAS_WIDGET_APPEX=0
+if [ -d "$WIDGET_APPEX" ]; then
+  HAS_WIDGET_APPEX=1
+  WIDGET_PLIST="$WIDGET_APPEX/Info.plist"
+  WIDGET_ACTUAL_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$WIDGET_PLIST" 2>/dev/null || echo "")"
+  WIDGET_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$WIDGET_PLIST" 2>/dev/null || echo "")"
+  WIDGET_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$WIDGET_PLIST" 2>/dev/null || echo "")"
+  if [ "$WIDGET_ACTUAL_BUNDLE_ID" != "$WIDGET_BUNDLE_ID" ]; then
+    echo "ERROR: Widget CFBundleIdentifier mismatch (expected '$WIDGET_BUNDLE_ID', got '$WIDGET_ACTUAL_BUNDLE_ID')" >&2
+    exit 1
+  fi
+  if [ "$WIDGET_VER" != "$APP_VER" ] || [ "$WIDGET_BUILD" != "$APP_BUILD" ]; then
+    echo "ERROR: Widget version/build ($WIDGET_VER / $WIDGET_BUILD) must match main app ($APP_VER / $APP_BUILD)" >&2
+    exit 1
+  fi
+fi
+echo "Compliance checks OK: bundle=$APP_ACTUAL_BUNDLE_ID ver=$APP_VER($APP_BUILD), NSSupportsLiveActivities=true, PrivacyInfo.xcprivacy=present, ITSAppUsesNonExemptEncryption=false, iPadOrientations=$IPAD_ORIENT_COUNT, widget_appex=$HAS_WIDGET_APPEX"
 
 mkdir -p "$EXPORT_DIR"
 if [ "$MANUAL_SIGN" -eq 1 ]; then
@@ -147,6 +192,21 @@ if [ "$MANUAL_SIGN" -eq 1 ]; then
     ORIG_KCS=$(security list-keychains -d user | tr -d '"' | awk '{$1=$1;print}')
     # shellcheck disable=SC2086
     security list-keychains -d user -s "$KEYCHAIN_PATH" $ORIG_KCS
+  fi
+
+  PROFILE_HAS_APP_GROUP=0
+  if [ -n "$APP_GROUP" ]; then
+    if security cms -D -i "$PROFILE_PATH" 2>/dev/null | grep -q "<string>${APP_GROUP}</string>"; then
+      PROFILE_HAS_APP_GROUP=1
+    fi
+  fi
+
+  MAIN_GROUP_BLOCK=""
+  if [ "$PROFILE_HAS_APP_GROUP" -eq 1 ]; then
+    MAIN_GROUP_BLOCK="  <key>com.apple.security.application-groups</key>
+  <array>
+    <string>${APP_GROUP}</string>
+  </array>"
   fi
 
   cat > "$TMPD/entitlements.plist" <<EOF
@@ -158,6 +218,7 @@ if [ "$MANUAL_SIGN" -eq 1 ]; then
   <string>${TEAM_ID}.${BUNDLE_ID}</string>
   <key>aps-environment</key>
   <string>production</string>
+${MAIN_GROUP_BLOCK}
   <key>com.apple.developer.team-identifier</key>
   <string>${TEAM_ID}</string>
   <key>get-task-allow</key>
@@ -166,12 +227,52 @@ if [ "$MANUAL_SIGN" -eq 1 ]; then
 </plist>
 EOF
 
-  cp -f "$PROFILE_PATH" "$ARCHIVE_APP/embedded.mobileprovision"
-  CODESIGN_ARGS=(--force --sign "$SIGNING_IDENTITY" --entitlements "$TMPD/entitlements.plist" --timestamp)
+  BASE_CODESIGN_ARGS=(--force --sign "$SIGNING_IDENTITY" --timestamp)
   if [ -n "$KEYCHAIN_PATH" ]; then
-    CODESIGN_ARGS+=(--keychain "$KEYCHAIN_PATH")
+    BASE_CODESIGN_ARGS+=(--keychain "$KEYCHAIN_PATH")
   fi
-  codesign "${CODESIGN_ARGS[@]}" "$ARCHIVE_APP"
+
+  WIDGET_PROFILE_ENTRY=""
+  if [ "$HAS_WIDGET_APPEX" -eq 1 ]; then
+    if [ -z "$WIDGET_PROFILE_PATH" ] || [ -z "$WIDGET_PROFILE_UUID" ]; then
+      echo "ERROR: Archived app contains RokBotWidgetExtension.appex; manual signing requires --widget-profile-path and --widget-profile-uuid." >&2
+      exit 2
+    fi
+    if [ ! -f "$WIDGET_PROFILE_PATH" ]; then
+      echo "ERROR: Widget provisioning profile not found at $WIDGET_PROFILE_PATH" >&2
+      exit 1
+    fi
+    WIDGET_GROUP_BLOCK=""
+    if [ -n "$APP_GROUP" ] && security cms -D -i "$WIDGET_PROFILE_PATH" 2>/dev/null | grep -q "<string>${APP_GROUP}</string>"; then
+      WIDGET_GROUP_BLOCK="  <key>com.apple.security.application-groups</key>
+  <array>
+    <string>${APP_GROUP}</string>
+  </array>"
+    fi
+    cat > "$TMPD/widget-entitlements.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>application-identifier</key>
+  <string>${TEAM_ID}.${WIDGET_BUNDLE_ID}</string>
+${WIDGET_GROUP_BLOCK}
+  <key>com.apple.developer.team-identifier</key>
+  <string>${TEAM_ID}</string>
+  <key>get-task-allow</key>
+  <false/>
+</dict>
+</plist>
+EOF
+    echo "==> Signing embedded RokBotWidgetExtension.appex ($WIDGET_BUNDLE_ID)..."
+    cp -f "$WIDGET_PROFILE_PATH" "$WIDGET_APPEX/embedded.mobileprovision"
+    codesign "${BASE_CODESIGN_ARGS[@]}" --entitlements "$TMPD/widget-entitlements.plist" "$WIDGET_APPEX"
+    WIDGET_PROFILE_ENTRY="    <key>${WIDGET_BUNDLE_ID}</key>
+    <string>${WIDGET_PROFILE_UUID}</string>"
+  fi
+
+  cp -f "$PROFILE_PATH" "$ARCHIVE_APP/embedded.mobileprovision"
+  codesign "${BASE_CODESIGN_ARGS[@]}" --entitlements "$TMPD/entitlements.plist" "$ARCHIVE_APP"
   codesign --verify --deep --strict "$ARCHIVE_APP"
 
   cat > "$PLIST_PATH" <<EOF
@@ -193,6 +294,7 @@ EOF
   <dict>
     <key>${BUNDLE_ID}</key>
     <string>${PROFILE_UUID}</string>
+${WIDGET_PROFILE_ENTRY}
   </dict>
   <key>stripSwiftSymbols</key>
   <true/>

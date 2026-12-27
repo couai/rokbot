@@ -481,6 +481,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out-artifacts
+          python3 ios/scripts/gen_xcodeproj.py
           if [ -n "${APPLE_API_PRIVATE_KEY:-}" ]; then
             ROKBOT_IOS_OUT_IPA="$PWD/out-artifacts/RokBot-ios-v${IOS_VER}-signed.ipa" \
             ROKBOT_IOS_OUT_DEVSIGNED_IPA="$PWD/out-artifacts/RokBot-ios-v${IOS_VER}-devsigned.ipa" \
@@ -541,6 +542,7 @@ jobs:
       - name: Generate SHA256SUMS.txt & bilingual release notes
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
+          DESKTOP_VER: ${{ needs.prepare.outputs.desktop_version }}
           NOTES: ${{ github.event.inputs.release_notes || '' }}
           NOTES_EN: ${{ github.event.inputs.release_notes_en || '' }}
           NOTES_ZH: ${{ github.event.inputs.release_notes_zh || '' }}
@@ -549,13 +551,63 @@ jobs:
           set -euo pipefail
           mkdir -p release-bundle release-meta
           ls -lh release-bundle/
+          EXTRA_NOTES_ARGS=()
+          NOTES_EN_FILE=""
+          NOTES_ZH_FILE=""
+          if [ -z "${NOTES_EN}" ] && [ -s "docs/releases/${TAG}.en.md" ]; then
+            NOTES_EN_FILE="docs/releases/${TAG}.en.md"
+          fi
+          if [ -z "${NOTES_ZH}" ] && [ -s "docs/releases/${TAG}.zh.md" ]; then
+            NOTES_ZH_FILE="docs/releases/${TAG}.zh.md"
+          fi
+          if [ -z "${NOTES_EN}" ] && [ -z "${NOTES_EN_FILE}" ] && [ -z "${NOTES}" ]; then
+            DESKTOP_VER="$DESKTOP_VER" node -e '
+              const fs = require("fs");
+              const src = fs.readFileSync("packages/web-ui/src/lib/changelog.ts", "utf8");
+              const ver = process.env.DESKTOP_VER;
+              const re = new RegExp(`version:\\s*[\x27"]${ver.replace(/\./g, "\\.")}[\x27"][\\s\\S]*?highlightsEn:\\s*\\[([\\s\\S]*?)\\]`);
+              const m = re.exec(src);
+              if (m) {
+                const lines = [...m[1].matchAll(/[\x27"]((?:\\.|[^\x27"\\])*)[\x27"]/g)].map((x) => "- " + x[1].replace(/\\\x27/g, "\x27").replace(/\\"/g, "\""));
+                if (lines.length) fs.writeFileSync("release-meta/auto-notes-en.md", lines.join("\n") + "\n");
+              }
+            ' || true
+            if [ -s "release-meta/auto-notes-en.md" ]; then
+              NOTES_EN_FILE="release-meta/auto-notes-en.md"
+            fi
+          fi
+          if [ -z "${NOTES_ZH}" ] && [ -z "${NOTES_ZH_FILE}" ] && [ -z "${NOTES}" ]; then
+            DESKTOP_VER="$DESKTOP_VER" node -e '
+              const fs = require("fs");
+              const src = fs.readFileSync("packages/web-ui/src/lib/changelog.ts", "utf8");
+              const ver = process.env.DESKTOP_VER;
+              const re = new RegExp(`version:\\s*[\x27"]${ver.replace(/\./g, "\\.")}[\x27"][\\s\\S]*?highlightsZh:\\s*\\[([\\s\\S]*?)\\]`);
+              const m = re.exec(src);
+              if (m) {
+                const lines = [...m[1].matchAll(/[\x27"]((?:\\.|[^\x27"\\])*)[\x27"]/g)].map((x) => "- " + x[1].replace(/\\\x27/g, "\x27").replace(/\\"/g, "\""));
+                if (lines.length) fs.writeFileSync("release-meta/auto-notes-zh.md", lines.join("\n") + "\n");
+              }
+            ' || true
+            if [ -s "release-meta/auto-notes-zh.md" ]; then
+              NOTES_ZH_FILE="release-meta/auto-notes-zh.md"
+            fi
+          fi
+          if [ -n "${NOTES_EN_FILE}" ]; then
+            EXTRA_NOTES_ARGS+=(--notes-en-file "${NOTES_EN_FILE}")
+          else
+            EXTRA_NOTES_ARGS+=(--notes-en "${NOTES_EN}")
+          fi
+          if [ -n "${NOTES_ZH_FILE}" ]; then
+            EXTRA_NOTES_ARGS+=(--notes-zh-file "${NOTES_ZH_FILE}")
+          else
+            EXTRA_NOTES_ARGS+=(--notes-zh "${NOTES_ZH}")
+          fi
           node scripts/generate-gh-release-notes.mjs \
             --dir release-bundle \
             --out-dir release-meta \
             --tag "$TAG" \
             --notes "$NOTES" \
-            --notes-en "$NOTES_EN" \
-            --notes-zh "$NOTES_ZH" \
+            "${EXTRA_NOTES_ARGS[@]}" \
             --repo "$REPO"
           test -s release-meta/SHA256SUMS.txt
           cat release-meta/RELEASE_NOTES.md
@@ -696,22 +748,30 @@ jobs:
 
           if [ -n "$NOTES" ]; then
             printf '%s\n' "$NOTES" > cf-release-notes.md
+            ARGS+=(--notes-file cf-release-notes.md)
           else
             DESKTOP_VER="$DESKTOP_VER" TAG="$TAG" node -e '
               const fs = require("fs");
               const src = fs.readFileSync("packages/web-ui/src/lib/changelog.ts", "utf8");
               const ver = process.env.DESKTOP_VER;
-              const re = new RegExp(`version:\\s*[\x27"]${ver.replace(/\./g, "\\.")}[\x27"][\\s\\S]*?highlightsEn:\\s*\\[([\\s\\S]*?)\\]`);
-              const m = re.exec(src);
-              let text = "";
-              if (m) {
+              const verRe = ver.replace(/\./g, "\\.");
+              const extract = (field) => {
+                const re = new RegExp(`version:\\s*[\x27"]${verRe}[\x27"][\\s\\S]*?${field}:\\s*\\[([\\s\\S]*?)\\]`);
+                const m = re.exec(src);
+                if (!m) return "";
                 const lines = [...m[1].matchAll(/[\x27"]((?:\\.|[^\x27"\\])*)[\x27"]/g)].map((x) => x[1].replace(/\\\x27/g, "\x27").replace(/\\"/g, "\""));
-                text = lines.join(" ").trim();
-              }
-              fs.writeFileSync("cf-release-notes.md", text || `RokBot ${process.env.TAG}`);
-            ' || printf 'RokBot %s\n' "$TAG" > cf-release-notes.md
+                return lines.join(" ").trim();
+              };
+              const enText = extract("highlightsEn") || `RokBot ${process.env.TAG}`;
+              const zhText = extract("highlightsZh");
+              fs.writeFileSync("cf-release-notes.en.md", enText);
+              if (zhText) fs.writeFileSync("cf-release-notes.zh.md", zhText);
+            ' || printf 'RokBot %s\n' "$TAG" > cf-release-notes.en.md
+            ARGS+=(--notes-file cf-release-notes.en.md --notes-en-file cf-release-notes.en.md)
+            if [ -s cf-release-notes.zh.md ]; then
+              ARGS+=(--notes-zh-file cf-release-notes.zh.md)
+            fi
           fi
-          ARGS+=(--notes-file cf-release-notes.md)
 
           if [ "${#ARGS[@]}" -le 2 ]; then
             echo "No R2-eligible binaries found; skipping."

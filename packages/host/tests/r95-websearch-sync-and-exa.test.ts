@@ -44,10 +44,13 @@ async function setupServer(fetchImpl?: FetchLike) {
 
 describe('r95 web search sync & Exa/custom HTTP JSON adapters (#315)', () => {
   it('exposes exa and http-json options in Admin UI and preserves unknown provider values', () => {
-    expect(ADMIN_HTML).toContain("['exa', 'Exa']");
-    expect(ADMIN_HTML).toContain("['http-json', 'Custom (HTTP JSON)']");
+    expect(ADMIN_HTML).toContain('"id":"exa"');
+    expect(ADMIN_HTML).toContain('"label":"Exa"');
+    expect(ADMIN_HTML).toContain('"id":"http-json"');
+    expect(ADMIN_HTML).toContain('"label":"Custom (HTTP JSON)"');
     expect(ADMIN_HTML).toContain("var curWsProv = String(ws.provider || 'duckduckgo').trim();");
-    expect(ADMIN_HTML).toContain('opts.push([curWsProv, curWsProv]);');
+    expect(ADMIN_HTML).toContain('var opts = getUiWebSearchProtocols(curWsProv);');
+    expect(ADMIN_HTML).toContain('out.push([cur, cur]);');
   });
 
   it('syncs tavily, exa, and custom http-json into web-services.json while preserving existing custom providers', async () => {

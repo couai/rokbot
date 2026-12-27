@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import type { BotAvatarStyleId } from '@rokbot/design-tokens';
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { CuaDriverSnapshot } from '@/transport/desktop-bridge';
+import { getDesktopBridge } from '@/transport/desktop-bridge';
 
 export type AppRoute = 'login' | 'workspace';
 export type MobileView = 'list' | 'chat' | 'detail';
@@ -63,6 +64,7 @@ export type SettingsAnchor =
   | 'autoreview'
   | 'vault'
   | 'connectors'
+  | 'computer-control'
   | 'coding-workbench'
   | 'suggestions'
   | 'proactive'
@@ -123,6 +125,9 @@ export interface AppUpdateNotice {
   versionName: string;
   versionCode?: number;
   releaseNotes?: string;
+  releaseNotesZh?: string;
+  releaseNotesEn?: string;
+  releaseNotesByLocale?: Record<string, string>;
   downloadUrl?: string;
   deltaCount?: number;
   dismissed?: boolean;
@@ -171,6 +176,7 @@ interface UiState {
   connectorsOpen: boolean;
   connectorsTab: ConnectorsTab;
   cuaStatus: CuaDriverSnapshot | null;
+  cuaIndicatorEnabled: boolean;
   pendingConnectLink: {
     url: string;
     username?: string;
@@ -242,6 +248,7 @@ interface UiState {
   openConnectors: (tab?: ConnectorsTab) => void;
   closeConnectors: () => void;
   setCuaStatus: (status: CuaDriverSnapshot | null) => void;
+  setCuaIndicatorEnabled: (enabled: boolean) => void;
   setPendingConnectLink: (link: UiState['pendingConnectLink']) => void;
   setNewBotOpen: (open: boolean) => void;
   setNewGroupOpen: (open: boolean) => void;
@@ -325,6 +332,19 @@ function readStoredBotColorInChat(): boolean {
 
 const DEFAULT_VNC_EXIT_SHORTCUT = 'Ctrl+Shift+Escape';
 
+function readStoredCuaIndicatorEnabled(): boolean {
+  const fromBoot = getDesktopBridge()?.bootSnapshot?.preferences?.runtime?.cuaIndicatorEnabled;
+  if (typeof fromBoot === 'boolean') {
+    return fromBoot;
+  }
+  try {
+    const v = localStorage.getItem('rokbot.cuaIndicatorEnabled');
+    return v !== '0';
+  } catch {
+    return true;
+  }
+}
+
 function readStoredVncExitShortcut(): string {
   try {
     const v = localStorage.getItem('rokbot.vncExitShortcut')?.trim();
@@ -373,6 +393,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   connectorsOpen: false,
   connectorsTab: 'catalog',
   cuaStatus: null,
+  cuaIndicatorEnabled: readStoredCuaIndicatorEnabled(),
   pendingConnectLink: null,
   newBotOpen: false,
   newGroupOpen: false,
@@ -521,12 +542,20 @@ export const useUiStore = create<UiState>((set, get) => ({
     tab === 'cua'
       ? set({
           connectorsOpen: false,
-          settingsSection: 'computers',
+          settingsSection: 'computer-control',
           settingsOpen: true,
         })
       : set({ connectorsOpen: true, connectorsTab: tab }),
   closeConnectors: () => set({ connectorsOpen: false }),
   setCuaStatus: (cuaStatus) => set({ cuaStatus }),
+  setCuaIndicatorEnabled: (enabled) => {
+    try {
+      localStorage.setItem('rokbot.cuaIndicatorEnabled', enabled ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+    set({ cuaIndicatorEnabled: enabled });
+  },
   setPendingConnectLink: (pendingConnectLink) => set({ pendingConnectLink }),
   setNewBotOpen: (newBotOpen) => set({ newBotOpen }),
   setNewGroupOpen: (newGroupOpen) => set({ newGroupOpen }),

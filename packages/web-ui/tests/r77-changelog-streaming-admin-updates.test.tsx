@@ -1,7 +1,8 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { BUILTIN_CHANGELOG, filterChangelogForPlatform, filterBulletsForPlatform } from '@/lib/changelog';
+import { BUILTIN_CHANGELOG, fetchRemoteChangelogRelease, filterChangelogForPlatform, filterBulletsForPlatform } from '@/lib/changelog';
+import { ChangelogList } from '@/components/settings/ChangelogModal';
 import { evaluateBotActivity } from '@/components/chat/BotActivityRow';
 import { UpdatesAboutSettingsPanel } from '@/components/settings/SettingsPanelsB';
 import { UsageSettingsPanel } from '@/components/settings/SettingsPanelsA';
@@ -489,5 +490,73 @@ describe('R77: platform-scoped changelog, streamingReplies default OFF, and admi
         autoRestart: true,
       }),
     );
+  });
+
+  it('fetches bilingual remote changelog and renders matching language in ChangelogList', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          updatedAt: '2026-12-27T12:00:00.000Z',
+          web: {
+            versionName: '9.9.9',
+            releaseNotes: 'English remote highlight',
+            releaseNotesZh: '中文远端更新亮点',
+            releaseNotesEn: 'English remote highlight',
+            releaseNotesByLocale: {
+              'zh-CN': '中文远端更新亮点',
+              en: 'English remote highlight',
+              ja: '日本語のリモート更新',
+            },
+            publishedAt: '2026-12-27T12:00:00.000Z',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    const remote = await fetchRemoteChangelogRelease('https://updates.example.com', 'web');
+    expect(remote?.version).toBe('9.9.9');
+    expect(remote?.highlightsZh).toEqual(['中文远端更新亮点']);
+    expect(remote?.highlightsEn).toEqual(['English remote highlight']);
+    expect(remote?.highlightsByLocale?.ja).toEqual(['日本語のリモート更新']);
+
+    useSessionStore.setState({ lang: 'zh-CN' });
+    const { unmount } = render(
+      React.createElement(ChangelogList, {
+        platform: 'web',
+        latestRemoteVersion: '9.9.9',
+        latestRemoteNotes: 'English remote highlight',
+        latestRemoteNotesZh: '中文远端更新亮点',
+        latestRemoteNotesEn: 'English remote highlight',
+        latestRemoteNotesByLocale: { 'zh-CN': '中文远端更新亮点', en: 'English remote highlight', ja: '日本語のリモート更新' },
+      }),
+    );
+    expect(screen.getByTestId('changelog-entry-9.9.9').textContent).toContain('中文远端更新亮点');
+    unmount();
+
+    useSessionStore.setState({ lang: 'zh-TW' });
+    const { unmount: unmountTw } = render(
+      React.createElement(ChangelogList, {
+        platform: 'web',
+        latestRemoteVersion: '9.9.9',
+        latestRemoteNotes: 'English remote highlight',
+        latestRemoteNotesZh: '中文远端更新亮点',
+        latestRemoteNotesEn: 'English remote highlight',
+      }),
+    );
+    expect(screen.getByTestId('changelog-entry-9.9.9').textContent).toContain('中文远端更新亮点');
+    unmountTw();
+
+    useSessionStore.setState({ lang: 'en' });
+    render(
+      React.createElement(ChangelogList, {
+        platform: 'web',
+        latestRemoteVersion: '9.9.9',
+        latestRemoteNotes: 'English remote highlight',
+        latestRemoteNotesZh: '中文远端更新亮点',
+        latestRemoteNotesEn: 'English remote highlight',
+      }),
+    );
+    expect(screen.getByTestId('changelog-entry-9.9.9').textContent).toContain('English remote highlight');
   });
 });

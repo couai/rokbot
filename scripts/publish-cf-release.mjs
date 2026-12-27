@@ -971,6 +971,13 @@ function parseArgs(argv) {
     channel: 'update',
     notes: '',
     notesFile: '',
+    notesZh: '',
+    notesZhFile: '',
+    notesEn: '',
+    notesEnFile: '',
+    notesLocalesFile: '',
+    platforms: [],
+    updateNotesOnly: false,
     stageDir: '',
     dryRun: false,
     deployCdn: false,
@@ -1134,6 +1141,27 @@ function parseArgs(argv) {
         break;
       case '--notes-file':
         args.notesFile = next();
+        break;
+      case '--notes-zh':
+        args.notesZh = next();
+        break;
+      case '--notes-zh-file':
+        args.notesZhFile = next();
+        break;
+      case '--notes-en':
+        args.notesEn = next();
+        break;
+      case '--notes-en-file':
+        args.notesEnFile = next();
+        break;
+      case '--notes-locales-file':
+        args.notesLocalesFile = next();
+        break;
+      case '--platforms':
+        args.platforms = next().split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+        break;
+      case '--update-notes-only':
+        args.updateNotesOnly = true;
         break;
       case '--stage-dir':
         args.stageDir = next();
@@ -2455,12 +2483,110 @@ function packageStandaloneHostTar({ hostDir, hostVersion, hostWebDist, stageDir,
   return { hostVersion: resolvedVersion, tarName, tarPath, hasWebDist };
 }
 
+const FORBIDDEN_NOTES_LOCALE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function sanitizeNotesLocaleMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k).trim();
+    if (!key || key.length > 32 || FORBIDDEN_NOTES_LOCALE_KEYS.has(key)) continue;
+    if (typeof v !== 'string') continue;
+    const val = v.trim();
+    if (!val) continue;
+    out[key] = val;
+    count += 1;
+    if (count >= 40) break;
+  }
+  return count > 0 ? out : undefined;
+}
+
+export function buildLocalizedNotesFields({
+  notes = '',
+  notesZh = '',
+  notesEn = '',
+  notesByLocale = undefined,
+} = {}) {
+  const cleanNotes = typeof notes === 'string' ? notes.trim() : '';
+  const cleanZh = typeof notesZh === 'string' ? notesZh.trim() : '';
+  const cleanEn = typeof notesEn === 'string' ? notesEn.trim() : '';
+  const map = sanitizeNotesLocaleMap(notesByLocale) ? { ...sanitizeNotesLocaleMap(notesByLocale) } : {};
+
+  if (cleanZh && !map['zh-CN'] && !map.zh) {
+    map['zh-CN'] = cleanZh;
+  }
+  if (cleanEn && !map.en) {
+    map.en = cleanEn;
+  }
+
+  const effectiveZh = cleanZh || map['zh-CN'] || map.zh || '';
+  const effectiveEn = cleanEn || map.en || '';
+  const defaultNotes = effectiveEn || cleanNotes || effectiveZh || '';
+  const landingNotes = effectiveZh || defaultNotes;
+
+  const fields = {
+    releaseNotes: defaultNotes,
+  };
+  if (effectiveZh) fields.releaseNotesZh = effectiveZh;
+  if (effectiveEn) fields.releaseNotesEn = effectiveEn;
+  if (Object.keys(map).length > 0) fields.releaseNotesByLocale = map;
+
+  return { defaultNotes, landingNotes, fields };
+}
+
+export function patchManifestNotes(existingManifest, localizedNotes, { includeLegacyNotesField = true } = {}) {
+  if (!existingManifest || typeof existingManifest !== 'object' || Array.isArray(existingManifest)) {
+    return null;
+  }
+  if (existingManifest.disabled === true) {
+    return null;
+  }
+  const next = { ...existingManifest };
+  next.releaseNotes = localizedNotes.defaultNotes;
+  if (includeLegacyNotesField || Object.prototype.hasOwnProperty.call(existingManifest, 'notes')) {
+    next.notes = localizedNotes.defaultNotes;
+  }
+  if (localizedNotes.fields.releaseNotesZh) {
+    next.releaseNotesZh = localizedNotes.fields.releaseNotesZh;
+  } else {
+    delete next.releaseNotesZh;
+  }
+  if (localizedNotes.fields.releaseNotesEn) {
+    next.releaseNotesEn = localizedNotes.fields.releaseNotesEn;
+  } else {
+    delete next.releaseNotesEn;
+  }
+  if (localizedNotes.fields.releaseNotesByLocale) {
+    next.releaseNotesByLocale = { ...localizedNotes.fields.releaseNotesByLocale };
+  } else {
+    delete next.releaseNotesByLocale;
+  }
+  return next;
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const publishedAt = new Date().toISOString();
-  const releaseNotes = args.notesFile
+  const rawNotes = args.notesFile
     ? fs.readFileSync(args.notesFile, 'utf8').trim()
     : args.notes.trim();
+  const rawNotesZh = args.notesZhFile
+    ? fs.readFileSync(args.notesZhFile, 'utf8').trim()
+    : args.notesZh.trim();
+  const rawNotesEn = args.notesEnFile
+    ? fs.readFileSync(args.notesEnFile, 'utf8').trim()
+    : args.notesEn.trim();
+  const rawNotesByLocale = args.notesLocalesFile
+    ? JSON.parse(fs.readFileSync(args.notesLocalesFile, 'utf8'))
+    : undefined;
+  const localizedNotes = buildLocalizedNotesFields({
+    notes: rawNotes,
+    notesZh: rawNotesZh,
+    notesEn: rawNotesEn,
+    notesByLocale: rawNotesByLocale,
+  });
+  const releaseNotes = localizedNotes.defaultNotes;
 
   const stageDir = args.stageDir
     ? path.resolve(args.stageDir)
@@ -2587,7 +2713,7 @@ async function main() {
       url: apkUrl,
       apkUrl,
       latestUrl: `${args.domain}/${latestApkKey}`,
-      releaseNotes,
+      ...localizedNotes.fields,
       publishedAt,
       deltas,
     };
@@ -2762,7 +2888,7 @@ async function main() {
       latestDmgUrl: args.macDmg ? `${args.domain}/latest/RokBot-mac-arm64-latest.dmg` : undefined,
       latestZipUrl: args.macZip ? `${args.domain}/latest/RokBot-mac-arm64-latest.zip` : undefined,
       notes: releaseNotes,
-      releaseNotes,
+      ...localizedNotes.fields,
       pubDate: publishedAt,
       publishedAt,
       track: args.channel,
@@ -2868,7 +2994,7 @@ async function main() {
       itmsServicesUrl,
       url: ipaUrl,
       downloadUrl: ipaUrl,
-      releaseNotes,
+      ...localizedNotes.fields,
       notes: releaseNotes,
       pubDate: publishedAt,
       publishedAt,
@@ -2907,7 +3033,7 @@ async function main() {
       downloadUrl: tarUrl,
       latestUrl: `${args.domain}/${latestTarKey}`,
       notes: releaseNotes,
-      releaseNotes,
+      ...localizedNotes.fields,
       pubDate: publishedAt,
       publishedAt,
       track: args.channel,
@@ -3123,7 +3249,7 @@ async function main() {
       latestExeUrl: exeUrl ? `${args.domain}/latest/RokBot-win-x64-latest-setup.exe` : undefined,
       latestZipUrl: zipUrl ? `${args.domain}/latest/RokBot-win-x64-latest.zip` : undefined,
       notes: releaseNotes,
-      releaseNotes,
+      ...localizedNotes.fields,
       pubDate: publishedAt,
       publishedAt,
       track: args.channel,
@@ -3297,7 +3423,7 @@ async function main() {
       url: appImageUrl || debUrl || arm64AppImageUrl || arm64DebUrl || `${args.domain}/`,
       downloadUrl: appImageUrl || debUrl || arm64AppImageUrl || arm64DebUrl || `${args.domain}/`,
       notes: releaseNotes,
-      releaseNotes,
+      ...localizedNotes.fields,
       pubDate: publishedAt,
       publishedAt,
       track: args.channel,
@@ -3361,7 +3487,7 @@ async function main() {
       installScriptUrl: `${args.domain}/${installScriptKey}`,
       includesWebUi: true,
       notes: releaseNotes,
-      releaseNotes,
+      ...localizedNotes.fields,
       pubDate: publishedAt,
       publishedAt,
       track: args.channel,
@@ -3408,7 +3534,7 @@ async function main() {
       installScriptUrl: `${args.domain}/${installScriptKey}`,
       includesWebUi: hasWebDist,
       notes: releaseNotes,
-      releaseNotes,
+      ...localizedNotes.fields,
       pubDate: publishedAt,
       publishedAt,
       track: args.channel,
@@ -3445,7 +3571,7 @@ async function main() {
       ...(boxTarSha ? { sha256: boxTarSha } : {}),
       ...(boxTarSize !== null ? { size: boxTarSize } : {}),
       notes: releaseNotes,
-      releaseNotes,
+      ...localizedNotes.fields,
       pubDate: publishedAt,
       publishedAt,
       track: args.channel,
@@ -3540,7 +3666,12 @@ async function main() {
       'public, max-age=60, must-revalidate',
     );
     const effectiveReleaseNotes =
-      releaseNotes ||
+      localizedNotes.landingNotes ||
+      manifests.linux?.releaseNotesZh ||
+      manifests.android?.releaseNotesZh ||
+      (!manifests.host?.disabled ? manifests.host?.releaseNotesZh : '') ||
+      manifests.mac?.releaseNotesZh ||
+      manifests.ios?.releaseNotesZh ||
       manifests.linux?.releaseNotes ||
       manifests.android?.releaseNotes ||
       (!manifests.host?.disabled ? manifests.host?.releaseNotes : '') ||
@@ -3576,13 +3707,92 @@ async function main() {
     version: desktopVer,
     versionName: desktopVer,
     notes: releaseNotes,
-    releaseNotes,
+    ...localizedNotes.fields,
     url: `${args.domain}/`,
     downloadUrl: `${args.domain}/`,
     pubDate: publishedAt,
     publishedAt,
     track: args.channel,
   });
+
+  if (args.updateNotesOnly) {
+    if (!localizedNotes.defaultNotes && !localizedNotes.fields.releaseNotesZh && !localizedNotes.fields.releaseNotesEn) {
+      throw new Error('--update-notes-only requires at least one of --notes/--notes-file/--notes-zh/--notes-zh-file/--notes-en/--notes-en-file/--notes-locales-file');
+    }
+    const allPlats = ['android', 'mac', 'ios', 'web', 'win', 'linux', 'host', 'box'];
+    const targetPlats =
+      args.platforms.length > 0
+        ? new Set(allPlats.filter((p) => args.platforms.includes(p)))
+        : new Set(allPlats);
+    const lockDir = path.join(os.tmpdir(), `rokbot-cf-publish-${args.bucket}.lock`);
+    const statePath = path.join(os.tmpdir(), `rokbot-cf-publish-state-${args.bucket}-${args.channel}.json`);
+    const applyPatch = async () => {
+      const localState = args.dryRun ? {} : readLocalPublishState(statePath);
+      const patched = {};
+      const patchedPlatforms = [];
+      await Promise.all(
+        allPlats.map(async (plat) => {
+          const remote = await fetchExistingManifest(`${args.domain}/${plat}.json`);
+          const base = mergeNewerManifest(remote, localState[plat]);
+          if (!base) {
+            patched[plat] = null;
+            return;
+          }
+          if (!targetPlats.has(plat)) {
+            patched[plat] = base;
+            return;
+          }
+          const updated = patchManifestNotes(base, localizedNotes, {
+            includeLegacyNotesField: plat !== 'android',
+          });
+          if (updated) {
+            patched[plat] = updated;
+            patchedPlatforms.push(plat);
+          } else {
+            patched[plat] = base;
+          }
+        }),
+      );
+      if (patchedPlatforms.length === 0) {
+        throw new Error('No live platform manifests found to update.');
+      }
+      const manifestUploads = buildPlatformManifestUploads(patched, patchedPlatforms);
+      if (args.dryRun) {
+        console.log(`[update-notes-only dry-run] Patched [${patchedPlatforms.join(', ')}], staged ${manifestUploads.length} manifest/index object(s) in ${stageDir}.`);
+        return;
+      }
+      console.log(
+        `[update-notes-only] Committing ${manifestUploads.length} manifest/index object(s) for [${patchedPlatforms.join(', ')}] with concurrency=${args.concurrency}...`,
+      );
+      await runWithConcurrency(manifestUploads, args.concurrency, (u) =>
+        r2PutAsync(args.bucket, u.key, u.filePath, u.contentType, u.cacheControl, u.contentDisposition),
+      );
+      writeLocalPublishStateAtomic(statePath, patched);
+    };
+    if (args.dryRun) {
+      await applyPatch();
+      return;
+    }
+    await withManifestLock(lockDir, applyPatch);
+    if (args.notifyHost) {
+      const headers = { 'Content-Type': 'application/json' };
+      if (args.hostToken) headers.Authorization = `Bearer ${args.hostToken}`;
+      const resp = await fetch(`${args.notifyHost}/local/updates/sync`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          notify: false,
+          platforms: ['android', 'ios', 'mac', 'win', 'linux', 'host', 'web'],
+        }),
+      });
+      console.log(`[notify host] HTTP ${resp.status} ${await resp.text()}`);
+    }
+    console.log(`\nRelease notes refreshed on ${args.domain}/`);
+    if (!args.stageDir) {
+      fs.rmSync(stageDir, { recursive: true, force: true });
+    }
+    return;
+  }
 
   if (args.dryRun) {
     const allPlats = ['android', 'mac', 'ios', 'web', 'win', 'linux', 'host', 'box'];

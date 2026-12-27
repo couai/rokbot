@@ -75,6 +75,27 @@ public struct ConnectStatus: Sendable, Equatable {
     public var needsModel: Bool
     public var brand: String
     public var lastSeenAt: Double
+    public var tailcat: TailcatClientSummary?
+
+    public init(
+        deviceId: String,
+        deviceName: String,
+        platform: String,
+        connected: Bool,
+        needsModel: Bool,
+        brand: String,
+        lastSeenAt: Double,
+        tailcat: TailcatClientSummary? = nil
+    ) {
+        self.deviceId = deviceId
+        self.deviceName = deviceName
+        self.platform = platform
+        self.connected = connected
+        self.needsModel = needsModel
+        self.brand = brand
+        self.lastSeenAt = lastSeenAt
+        self.tailcat = tailcat
+    }
 }
 
 public struct TranscriptPage: Sendable {
@@ -104,21 +125,43 @@ public actor RokBotHTTPClient {
 
     private let transport: any HTTPTransport
     private var baseURL: URL?
+    private var directBaseURL: URL?
+    private var tailcatBaseURL: URL?
     private var token: String?
     private var adminPassword: String?
     private var attachmentStreamSupportByOrigin: [String: Bool] = [:]
     public private(set) var lastRouteHeader: String?
     private var onUnauthorized: (@Sendable () async -> Void)?
+    private var onTailcatFallback: (@Sendable () async -> Void)?
 
     public init(baseURL: URL? = nil, token: String? = nil, transport: any HTTPTransport = URLSessionTransport()) {
         self.baseURL = baseURL
+        self.directBaseURL = baseURL
         self.token = token
         self.transport = transport
     }
 
     public func configure(baseURL: URL?, token: String?) {
+        self.directBaseURL = baseURL
+        self.tailcatBaseURL = nil
         self.baseURL = baseURL
         self.token = token
+    }
+
+    public func configureDualPath(directBaseURL: URL?, tailcatBaseURL: URL?, token: String?) {
+        self.directBaseURL = directBaseURL
+        self.tailcatBaseURL = tailcatBaseURL
+        self.baseURL = tailcatBaseURL ?? directBaseURL
+        self.token = token
+    }
+
+    public func setTailcatBaseURL(_ url: URL?) {
+        self.tailcatBaseURL = url
+        self.baseURL = url ?? directBaseURL
+    }
+
+    public func setTailcatFailureHandler(_ handler: (@Sendable () async -> Void)?) {
+        self.onTailcatFallback = handler
     }
 
     public func setAdminPassword(_ password: String?) {
@@ -130,7 +173,24 @@ public actor RokBotHTTPClient {
     }
 
     public func currentBaseURL() -> URL? { baseURL }
+    public func currentDirectBaseURL() -> URL? { directBaseURL }
+    public func isUsingTailcat() -> Bool { tailcatBaseURL != nil && baseURL == tailcatBaseURL }
     public func currentToken() -> String? { token }
+
+    public func probeHealth(baseURL: URL, timeout: TimeInterval = 4) async -> Bool {
+        guard let req = try? buildRequest(base: baseURL, method: "GET", path: "/healthz", requiresAuth: false, timeout: timeout) else {
+            return false
+        }
+        if let (_, resp) = try? await transport.data(for: req) {
+            if (200...299).contains(resp.statusCode) { return true }
+            if resp.statusCode == 404,
+               let fallbackReq = try? buildRequest(base: baseURL, method: "GET", path: "/health", requiresAuth: false, timeout: timeout),
+               let (_, fbResp) = try? await transport.data(for: fallbackReq) {
+                return (200...299).contains(fbResp.statusCode)
+            }
+        }
+        return false
+    }
 
     /// Port-independent host cache key so Tailcat dynamic loopback ports never invalidate cached media.
     public func currentHostCacheKey() -> String {
@@ -149,6 +209,28 @@ public actor RokBotHTTPClient {
 
     public func resetConnectionsForForegroundResume() {
         transport.resetConnections()
+    }
+
+    /// Low-level request helper for network diagnostics. Never triggers unauthorized auto-signout hooks.
+    public func diagnosticRawRequest(
+        method: String,
+        path: String,
+        body: Data? = nil,
+        contentType: String? = nil,
+        timeout: TimeInterval = 5,
+        requiresAuth: Bool = true
+    ) async throws -> (Data, HTTPURLResponse) {
+        var req = try buildRequest(
+            method: method,
+            path: path,
+            body: body,
+            requiresAuth: requiresAuth && (token?.isEmpty == false),
+            timeout: timeout
+        )
+        if let contentType {
+            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        }
+        return try await transport.data(for: req)
     }
 
     // MARK: - Connection & Pairing (§1)
@@ -185,6 +267,15 @@ public actor RokBotHTTPClient {
 
     public func getConnectStatus() async throws -> ConnectStatus {
         let json = try await getJSON("/connect/status", timeout: 8, retryOnceOnTransportReset: true)
+        var tailcatSummary: TailcatClientSummary?
+        if let tc = json["tailcat"], case .object = tc {
+            tailcatSummary = TailcatClientSummary(
+                enabled: tc["enabled"]?.bool ?? false,
+                link: tc["link"]?.text,
+                state: tc["state"]?.text,
+                external: tc["external"]?.bool
+            )
+        }
         return ConnectStatus(
             deviceId: json["deviceId"]?.string ?? "",
             deviceName: json["deviceName"]?.string ?? "",
@@ -192,7 +283,8 @@ public actor RokBotHTTPClient {
             connected: json["connected"]?.bool ?? true,
             needsModel: json["needsModel"]?.bool ?? false,
             brand: json["brand"]?.string ?? "RokBot",
-            lastSeenAt: json["lastSeenAt"]?.double ?? 0
+            lastSeenAt: json["lastSeenAt"]?.double ?? 0,
+            tailcat: tailcatSummary
         )
     }
 
@@ -1431,6 +1523,18 @@ public actor RokBotHTTPClient {
 
     public func getLocalStatus() async throws -> JSONValue { try await getJSON("/local/status") }
 
+    public func fetchWidgetDeck(
+        timeZone: String = TimeZone.current.identifier,
+        context: String = "default",
+        limit: Int = 6
+    ) async throws -> WidgetDeckSnapshot? {
+        let qTz = urlEscaped(timeZone)
+        let qCtx = urlEscaped(context)
+        let clampedLimit = max(1, min(12, limit))
+        let json = try await getJSON("/local/widget/deck?tz=\(qTz)&ctx=\(qCtx)&limit=\(clampedLimit)")
+        return WidgetDeckSnapshot(json: json)
+    }
+
     public func getModelSummary() async throws -> ModelSummaryResponse {
         do {
             let json = try await getJSON("/local/model/summary")
@@ -1492,6 +1596,15 @@ public actor RokBotHTTPClient {
                 }
             }
         }
+        let voiceCallRoute = cfg["scenarioRoutes"]?["voiceCall"].flatMap { $0 == .null ? nil : ModelRoute(json: $0) }
+        var botVoiceRoutes: [String: ModelRoute] = [:]
+        if let bvr = cfg["botVoiceRoutes"]?.object {
+            for (aid, rv) in bvr {
+                if rv != .null {
+                    botVoiceRoutes[aid] = ModelRoute(json: rv)
+                }
+            }
+        }
         let rev = raw["reload"]?["revision"]?.string ?? "0"
         let canEdit = raw["canConfigureModel"]?.bool ?? false
         return ModelSummaryResponse(
@@ -1499,6 +1612,8 @@ public actor RokBotHTTPClient {
             revision: rev,
             defaultRoute: defaultRoute,
             botRoutes: botRoutes,
+            voiceCallRoute: voiceCallRoute,
+            botVoiceRoutes: botVoiceRoutes,
             profiles: summaryProfiles,
             canEditDefaultRoute: canEdit
         )
@@ -1572,6 +1687,57 @@ public actor RokBotHTTPClient {
                 agentId: agentId,
                 applied: "next_turn",
                 wasBusy: false,
+                route: nextRoute,
+                revision: rev
+            )
+        }
+    }
+
+    public func setBotVoiceModelRoute(
+        agentId: String,
+        profileId: String?,
+        effort: String? = nil
+    ) async throws -> SetBotVoiceModelRouteResult {
+        var body: [String: JSONValue] = [:]
+        if let profileId, !profileId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            body["profileId"] = .string(profileId)
+        } else {
+            body["profileId"] = .null
+        }
+        if let effort, !effort.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            body["effort"] = .string(effort)
+        }
+        do {
+            let json = try await sendJSON(
+                "POST",
+                path: "/local/agents/\(urlEscaped(agentId))/voice-model",
+                body: .object(body)
+            )
+            return SetBotVoiceModelRouteResult(json: json, fallbackAgentId: agentId)
+        } catch let err as RokBotError where err.statusCode == 404 || err.statusCode == 405 || err.statusCode == 501 {
+            let raw = try await getJSON("/local/model")
+            var cfg = raw["config"]?.object ?? raw.object ?? [:]
+            let profiles = cfg["profiles"]?.array ?? []
+            var botVoiceRoutes = cfg["botVoiceRoutes"]?.object ?? [:]
+            var nextRoute: ModelRoute? = nil
+            if let pid = profileId?.trimmingCharacters(in: .whitespacesAndNewlines), !pid.isEmpty {
+                let existing = botVoiceRoutes[agentId]?.object
+                let eff = Self.coerceLegacyEffort(profileId: pid, requested: effort ?? existing?["effort"]?.string, profiles: profiles)
+                let routeVal: JSONValue = .object(["profileId": .string(pid), "effort": .string(eff)])
+                botVoiceRoutes[agentId] = routeVal
+                nextRoute = ModelRoute(json: routeVal)
+            } else {
+                botVoiceRoutes.removeValue(forKey: agentId)
+            }
+            cfg["botVoiceRoutes"] = .object(botVoiceRoutes)
+            if raw["routingMigrated"]?.bool == true {
+                cfg["migrateLegacyRouting"] = .bool(true)
+            }
+            let saved = try await sendJSON("PUT", path: "/local/model", body: .object(cfg), includeAdmin: true)
+            let rev = saved["reload"]?["revision"]?.string ?? raw["reload"]?["revision"]?.string ?? "0"
+            return SetBotVoiceModelRouteResult(
+                ok: true,
+                agentId: agentId,
                 route: nextRoute,
                 revision: rev
             )
@@ -2153,6 +2319,247 @@ public actor RokBotHTTPClient {
         return (json["ticket"]?.text ?? "", json["url"]?.text ?? "/plugin-ui/\(urlEscaped(pluginId))/")
     }
 
+    // MARK: - AGY Remote & Coding Workbench
+
+    public func listAgyMachines() async throws -> [AgyMachineInfo] {
+        let json = try await getJSON("/local/plugins/agy-remote/machines")
+        return (json["machines"]?.array ?? []).compactMap(AgyMachineInfo.init(json:))
+    }
+
+    public func getAgyLanPorts(machineId: String? = nil) async throws -> [AgyLanPortItem] {
+        var payload: [String: JSONValue] = [:]
+        if let machineId, !machineId.isEmpty { payload["machineId"] = .string(machineId) }
+        let res = try await executePluginAction(
+            pluginId: "agy-remote",
+            actionId: "lan.ports",
+            payload: payload.isEmpty ? nil : payload
+        )
+        return (res.data?["ports"]?.array ?? []).compactMap(AgyLanPortItem.init(json:))
+    }
+
+    public func toggleAgyCaffeinate(enabled: Bool, machineId: String? = nil) async throws -> Bool {
+        var payload: [String: JSONValue] = ["enabled": .bool(enabled)]
+        if let machineId, !machineId.isEmpty { payload["machineId"] = .string(machineId) }
+        let res = try await executePluginAction(
+            pluginId: "agy-remote",
+            actionId: "caffeinate",
+            payload: payload
+        )
+        return res.data?["enabled"]?.bool ?? enabled
+    }
+
+    public func listWorkbenchProxyMachines() async throws -> [WorkbenchProxyMachineInfo] {
+        let json = try await getJSON("/local/plugins/coding-workbench/proxy-machines")
+        return (json["machines"]?.array ?? []).compactMap(WorkbenchProxyMachineInfo.init(json:))
+    }
+
+    public func listWorkbenchMachines() async throws -> [WorkbenchMachineInfo] {
+        let json = try await getJSON("/local/plugins/coding-workbench/machines")
+        return (json["machines"]?.array ?? []).compactMap(WorkbenchMachineInfo.init(json:))
+    }
+
+    public func getWorkbenchSnapshot(machineId: String? = nil) async throws -> WorkbenchSnapshot {
+        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlEscaped(machineId!))" : ""
+        let json = try await getJSON("/local/plugins/coding-workbench/snapshot\(qs)")
+        return WorkbenchSnapshot(json: json)
+    }
+
+    public func detectWorkbenchEngines(machineId: String? = nil, force: Bool = true) async throws -> [WorkbenchEngineInfo] {
+        var body: [String: JSONValue] = ["force": .bool(force)]
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        let json = try await sendJSON("POST", path: "/local/plugins/coding-workbench/detect-engines", body: .object(body))
+        return (json["engines"]?.array ?? []).compactMap(WorkbenchEngineInfo.init(json:))
+    }
+
+    public func browseWorkbenchDirectory(path: String? = nil, machineId: String? = nil) async throws -> WorkbenchBrowseResult {
+        var queryItems: [String] = []
+        if let machineId, !machineId.isEmpty { queryItems.append("machineId=\(urlEscaped(machineId))") }
+        if let path, !path.isEmpty { queryItems.append("path=\(urlEscaped(path))") }
+        let qs = queryItems.isEmpty ? "" : "?\(queryItems.joined(separator: "&"))"
+        let json = try await getJSON("/local/plugins/coding-workbench/browse\(qs)")
+        return WorkbenchBrowseResult(json: json)
+    }
+
+    public func addWorkbenchProject(dirPath: String, machineId: String? = nil) async throws -> WorkbenchProject? {
+        var body: [String: JSONValue] = ["dirPath": .string(dirPath)]
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        let json = try await sendJSON("POST", path: "/local/plugins/coding-workbench/projects", body: .object(body))
+        return json["project"].flatMap(WorkbenchProject.init(json:))
+    }
+
+    public func removeWorkbenchProject(projectId: String, machineId: String? = nil) async throws {
+        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlEscaped(machineId!))" : ""
+        _ = try await sendJSON("DELETE", path: "/local/plugins/coding-workbench/projects/\(urlEscaped(projectId))\(qs)", body: nil)
+    }
+
+    public func createWorkbenchThread(
+        projectId: String,
+        title: String? = nil,
+        engine: String = "codex",
+        model: String? = nil,
+        effort: String? = nil,
+        permissionMode: String = "acceptEdits",
+        useWorktree: Bool = false,
+        machineId: String? = nil
+    ) async throws -> WorkbenchThread? {
+        var body: [String: JSONValue] = [
+            "projectId": .string(projectId),
+            "engine": .string(engine),
+            "permissionMode": .string(permissionMode),
+            "useWorktree": .bool(useWorktree),
+        ]
+        if let title, !title.isEmpty { body["title"] = .string(title) }
+        if let model, !model.isEmpty { body["model"] = .string(model) }
+        if let effort, !effort.isEmpty { body["effort"] = .string(effort) }
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        let json = try await sendJSON("POST", path: "/local/plugins/coding-workbench/threads", body: .object(body))
+        return json["thread"].flatMap(WorkbenchThread.init(json:))
+    }
+
+    public func deleteWorkbenchThread(threadId: String, machineId: String? = nil) async throws {
+        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlEscaped(machineId!))" : ""
+        _ = try await sendJSON("DELETE", path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))\(qs)", body: nil)
+    }
+
+    public func sendWorkbenchTurn(
+        threadId: String,
+        prompt: String,
+        engine: String,
+        model: String? = nil,
+        effort: String? = nil,
+        permissionMode: String,
+        machineId: String? = nil
+    ) async throws {
+        var body: [String: JSONValue] = [
+            "prompt": .string(prompt),
+            "engine": .string(engine),
+            "permissionMode": .string(permissionMode),
+        ]
+        if let model, !model.isEmpty { body["model"] = .string(model) }
+        if let effort, !effort.isEmpty { body["effort"] = .string(effort) }
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        _ = try await sendJSON(
+            "POST",
+            path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/turn",
+            body: .object(body)
+        )
+    }
+
+    public func interruptWorkbenchThread(threadId: String, machineId: String? = nil) async throws {
+        var body: [String: JSONValue] = [:]
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        _ = try await sendJSON(
+            "POST",
+            path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/interrupt",
+            body: .object(body)
+        )
+    }
+
+    public func resolveWorkbenchApproval(
+        approvalId: String,
+        decision: String,
+        machineId: String? = nil
+    ) async throws -> Bool {
+        var body: [String: JSONValue] = ["decision": .string(decision)]
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        let json = try await sendJSON(
+            "POST",
+            path: "/local/plugins/coding-workbench/approvals/\(urlEscaped(approvalId))",
+            body: .object(body)
+        )
+        return json["resolved"]?.bool ?? false
+    }
+
+    public func getWorkbenchDiff(threadId: String, machineId: String? = nil) async throws -> [WorkbenchDiffFile] {
+        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlEscaped(machineId!))" : ""
+        let json = try await getJSON("/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/diff\(qs)")
+        return (json["diffs"]?.array ?? []).compactMap(WorkbenchDiffFile.init(json:))
+    }
+
+    public func discardWorkbenchFile(threadId: String, filePath: String, machineId: String? = nil) async throws -> [WorkbenchDiffFile] {
+        var body: [String: JSONValue] = ["filePath": .string(filePath)]
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        let json = try await sendJSON(
+            "POST",
+            path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/discard",
+            body: .object(body)
+        )
+        return (json["diffs"]?.array ?? []).compactMap(WorkbenchDiffFile.init(json:))
+    }
+
+    public func commitWorkbench(threadId: String, message: String, machineId: String? = nil) async throws -> String {
+        var body: [String: JSONValue] = ["message": .string(message)]
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        let json = try await sendJSON(
+            "POST",
+            path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/commit",
+            body: .object(body)
+        )
+        return json["commit"]?.text ?? ""
+    }
+
+    public func runWorkbenchCommand(threadId: String, command: String, machineId: String? = nil) async throws -> WorkbenchItem? {
+        var body: [String: JSONValue] = ["command": .string(command)]
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        let json = try await sendJSON(
+            "POST",
+            path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/command",
+            body: .object(body)
+        )
+        return json["item"].flatMap(WorkbenchItem.init(json:))
+    }
+
+    public func streamWorkbenchEvents(machineId: String? = nil) -> AsyncStream<WorkbenchEvent> {
+        let base = self.baseURL
+        let tok = self.token
+        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlEscaped(machineId!))" : ""
+        let pathWithQuery = "/local/plugins/coding-workbench/events\(qs)"
+        return AsyncStream { continuation in
+            let task = Task {
+                guard let base else {
+                    continuation.finish()
+                    return
+                }
+                guard let url = URL(string: "\(base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")))\(pathWithQuery)") else {
+                    continuation.finish()
+                    return
+                }
+                var req = URLRequest(url: url)
+                req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                if let tok, !tok.isEmpty {
+                    req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+                }
+                req.timeoutInterval = 3600
+                do {
+                    let (bytes, response) = try await URLSession.shared.bytes(for: req)
+                    guard let httpRes = response as? HTTPURLResponse, (200..<300).contains(httpRes.statusCode) else {
+                        continuation.finish()
+                        return
+                    }
+                    var parser = SSELineParser()
+                    for try await line in bytes.lines {
+                        if Task.isCancelled { break }
+                        if let frame = parser.feed(line: line) {
+                            if (frame.event == nil || frame.event == "workbench"),
+                               let data = frame.data.data(using: .utf8),
+                               let json = try? JSONValue.decode(data),
+                               let evJson = json["event"],
+                               let ev = WorkbenchEvent(json: evJson) {
+                                continuation.yield(ev)
+                            }
+                        }
+                    }
+                } catch {
+                    // stream ended or cancelled
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
     // MARK: - Webhooks (Round 16)
 
     public func listWebhooks(agentId: String? = nil) async throws -> [WebhookRecord] {
@@ -2530,6 +2937,7 @@ public actor RokBotHTTPClient {
     public func registerPushDevice(deviceToken: String, topic: String, sandbox: Bool) async throws -> JSONValue {
         let body: JSONValue = .object([
             "pushCapable": .bool(true),
+            "locale": .string(L10n.effectiveLocaleCode),
             "push": .object([
                 "provider": .string("apns"),
                 "deviceToken": .string(deviceToken),
@@ -2900,11 +3308,26 @@ public actor RokBotHTTPClient {
         return req
     }
 
+    private func rewrittenRequest(_ request: URLRequest, from oldBase: URL, to newBase: URL) -> URLRequest? {
+        guard let url = request.url else { return nil }
+        let oldPrefix = oldBase.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let full = url.absoluteString
+        guard full.hasPrefix(oldPrefix) else { return nil }
+        let suffix = String(full.dropFirst(oldPrefix.count))
+        let newPrefix = newBase.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let nextURL = URL(string: newPrefix + suffix) else { return nil }
+        var copy = request
+        copy.url = nextURL
+        return copy
+    }
+
     private func execute(
         _ request: URLRequest,
         suppressUnauthorizedHook: Bool = false,
         retryOnceOnTransportReset: Bool = false
     ) async throws -> (Data, HTTPURLResponse) {
+        let activeTailcat = tailcatBaseURL
+        let fallbackDirect = directBaseURL
         let data: Data
         let http: HTTPURLResponse
         do {
@@ -2912,6 +3335,28 @@ public actor RokBotHTTPClient {
         } catch is CancellationError {
             throw RokBotError.cancelled
         } catch {
+            if let tc = activeTailcat,
+               let direct = fallbackDirect,
+               direct != tc,
+               let fallbackReq = rewrittenRequest(request, from: tc, to: direct) {
+                self.tailcatBaseURL = nil
+                self.baseURL = direct
+                let handler = self.onTailcatFallback
+                Task { await handler?() }
+                let method = (request.httpMethod ?? "GET").uppercased()
+                let isIdempotent = method == "GET" || method == "HEAD"
+                let isConnectRefused = (error as? URLError)?.code == .cannotConnectToHost
+                if isIdempotent || isConnectRefused {
+                    do {
+                        let (fbData, fbHttp) = try await transport.data(for: fallbackReq)
+                        return try handleHTTPResponse(data: fbData, http: fbHttp, suppressUnauthorizedHook: suppressUnauthorizedHook)
+                    } catch is CancellationError {
+                        throw RokBotError.cancelled
+                    } catch let fbErr {
+                        throw RokBotError.network(fbErr.localizedDescription)
+                    }
+                }
+            }
             if retryOnceOnTransportReset {
                 transport.resetConnections()
                 do {
@@ -3010,11 +3455,15 @@ public actor RokBotHTTPClient {
         return try await sendJSON("POST", path: "/local/updates/sync", body: .object(body), timeout: 30)
     }
 
-    public func notifyUpdates(platform: String = "all", force: Bool = true) async throws -> JSONValue {
+    public func notifyUpdates(platform: String = "all", force: Bool = true, locale: String? = nil) async throws -> JSONValue {
+        var payload: [String: JSONValue] = ["platform": .string(platform), "force": .bool(force)]
+        if let locale, !locale.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["locale"] = .string(locale.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
         return try await sendJSON(
             "POST",
             path: "/local/updates/notify",
-            body: .object(["platform": .string(platform), "force": .bool(force)]),
+            body: .object(payload),
             timeout: 20
         )
     }
@@ -3052,12 +3501,28 @@ public struct RemoteComponentUpdateInfo: Sendable, Equatable {
     public var latestVersion: String?
     public var updateAvailable: Bool
     public var releaseNotes: String?
+    public var releaseNotesZh: String?
+    public var releaseNotesEn: String?
+    public var releaseNotesByLocale: [String: String]?
 
     public init(json: JSONValue) {
         self.currentVersion = json["currentVersion"]?.text ?? "-"
         self.latestVersion = json["latestVersion"]?.text
         self.updateAvailable = json["updateAvailable"]?.bool ?? false
         self.releaseNotes = json["releaseNotes"]?.text
+        self.releaseNotesZh = json["releaseNotesZh"]?.text
+        self.releaseNotesEn = json["releaseNotesEn"]?.text
+        self.releaseNotesByLocale = AppUpdateManifest.parseNotesByLocale(json["releaseNotesByLocale"])
+    }
+
+    public func localizedReleaseNotes(localeCode: String = L10n.effectiveLocaleCode) -> String? {
+        AppUpdateManifest.resolveLocalizedReleaseNotes(
+            localeCode: localeCode,
+            releaseNotes: releaseNotes,
+            releaseNotesZh: releaseNotesZh,
+            releaseNotesEn: releaseNotesEn,
+            releaseNotesByLocale: releaseNotesByLocale
+        )
     }
 }
 
@@ -3138,6 +3603,9 @@ public struct AppUpdateManifest: Sendable, Equatable {
     public var otaManifestUrl: String?
     public var itmsServicesUrl: String?
     public var releaseNotes: String?
+    public var releaseNotesZh: String?
+    public var releaseNotesEn: String?
+    public var releaseNotesByLocale: [String: String]?
     public var publishedAt: String?
     public var deltas: [AppUpdateDelta]
 
@@ -3155,6 +3623,9 @@ public struct AppUpdateManifest: Sendable, Equatable {
         otaManifestUrl: String? = nil,
         itmsServicesUrl: String? = nil,
         releaseNotes: String? = nil,
+        releaseNotesZh: String? = nil,
+        releaseNotesEn: String? = nil,
+        releaseNotesByLocale: [String: String]? = nil,
         publishedAt: String? = nil,
         deltas: [AppUpdateDelta] = []
     ) {
@@ -3171,6 +3642,9 @@ public struct AppUpdateManifest: Sendable, Equatable {
         self.otaManifestUrl = otaManifestUrl
         self.itmsServicesUrl = itmsServicesUrl
         self.releaseNotes = releaseNotes
+        self.releaseNotesZh = releaseNotesZh
+        self.releaseNotesEn = releaseNotesEn
+        self.releaseNotesByLocale = releaseNotesByLocale
         self.publishedAt = publishedAt
         self.deltas = deltas
     }
@@ -3192,8 +3666,82 @@ public struct AppUpdateManifest: Sendable, Equatable {
         self.otaManifestUrl = json["otaManifestUrl"]?.text
         self.itmsServicesUrl = json["itmsServicesUrl"]?.text
         self.releaseNotes = json["releaseNotes"]?.text ?? json["notes"]?.text
+        self.releaseNotesZh = json["releaseNotesZh"]?.text
+        self.releaseNotesEn = json["releaseNotesEn"]?.text
+        self.releaseNotesByLocale = Self.parseNotesByLocale(json["releaseNotesByLocale"])
         self.publishedAt = json["publishedAt"]?.text ?? json["pubDate"]?.text
         self.deltas = (json["deltas"]?.array ?? []).compactMap(AppUpdateDelta.init(json:))
+    }
+
+    public func localizedReleaseNotes(localeCode: String = L10n.effectiveLocaleCode) -> String? {
+        Self.resolveLocalizedReleaseNotes(
+            localeCode: localeCode,
+            releaseNotes: releaseNotes,
+            releaseNotesZh: releaseNotesZh,
+            releaseNotesEn: releaseNotesEn,
+            releaseNotesByLocale: releaseNotesByLocale
+        )
+    }
+
+    static func parseNotesByLocale(_ value: JSONValue?) -> [String: String]? {
+        guard let obj = value?.object else { return nil }
+        var out: [String: String] = [:]
+        for (k, v) in obj {
+            let key = k.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty, key.count <= 32,
+                  let text = v.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else { continue }
+            out[key] = text
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    public static func resolveLocalizedReleaseNotes(
+        localeCode: String,
+        releaseNotes: String?,
+        releaseNotesZh: String?,
+        releaseNotesEn: String?,
+        releaseNotesByLocale: [String: String]?
+    ) -> String? {
+        let norm = AppLanguage.fromCode(localeCode)
+        let normCode = (norm == .system ? "en" : norm.rawValue).lowercased()
+        let primary = String(normCode.split(separator: "-", maxSplits: 1).first ?? "")
+        let isZh = primary == "zh"
+
+        var mapZh: String?
+        var mapEn: String?
+        if let map = releaseNotesByLocale, !map.isEmpty {
+            var exactHit: String?
+            var primaryHit: String?
+            for (k, v) in map {
+                let val = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !val.isEmpty else { continue }
+                let nk = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "_", with: "-")
+                    .lowercased()
+                if nk == normCode { exactHit = val }
+                if nk == primary { primaryHit = val }
+                if nk == "zh-cn" || (nk == "zh" && mapZh == nil) { mapZh = val }
+                if nk == "en" && mapEn == nil { mapEn = val }
+            }
+            if let exactHit { return exactHit }
+            if let primaryHit { return primaryHit }
+        }
+
+        func cleanNonEmpty(_ value: String?) -> String? {
+            guard let t = value?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else {
+                return nil
+            }
+            return t
+        }
+        let zh = cleanNonEmpty(releaseNotesZh) ?? mapZh
+        let en = cleanNonEmpty(releaseNotesEn) ?? mapEn
+        let base = cleanNonEmpty(releaseNotes)
+
+        if isZh {
+            return zh ?? base ?? en
+        }
+        return en ?? base ?? zh
     }
 
     public static func compareSemver(_ a: String, _ b: String) -> Int {

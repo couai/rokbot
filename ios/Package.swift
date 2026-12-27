@@ -8,8 +8,13 @@ let package = Package(
     platforms: [.iOS(.v17), .macOS(.v14)],
     products: [
         .library(name: "RokBotCore", targets: ["RokBotCore"]),
+        .library(name: "RokBotLiveActivityKit", targets: ["RokBotLiveActivityKit"]),
     ],
     targets: [
+        .target(
+            name: "RokBotLiveActivityKit",
+            path: "Sources/RokBotLiveActivityKit"
+        ),
         .target(
             name: "RokBotCore",
             path: "Sources/RokBotCore",
@@ -19,7 +24,7 @@ let package = Package(
         ),
         .testTarget(
             name: "RokBotCoreTests",
-            dependencies: ["RokBotCore"],
+            dependencies: ["RokBotCore", "RokBotLiveActivityKit"],
             path: "Tests/RokBotCoreTests"
         ),
     ],

@@ -202,3 +202,128 @@ export function resolvePreferredLocale(
   }
   return 'en';
 }
+
+export interface LocalizedReleaseNotesSource {
+  releaseNotes?: string | null;
+  notes?: string | null;
+  releaseNotesZh?: string | null;
+  releaseNotesEn?: string | null;
+  releaseNotesByLocale?: Record<string, string> | null;
+}
+
+const FORBIDDEN_LOCALE_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function isChineseLocale(code: string | null | undefined): boolean {
+  if (!code || typeof code !== 'string') return false;
+  return normalizeLocaleCode(code).startsWith('zh');
+}
+
+export function sanitizeReleaseNotesByLocale(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim();
+    if (!key || key.length > 32 || FORBIDDEN_LOCALE_MAP_KEYS.has(key)) continue;
+    if (typeof v !== 'string') continue;
+    const val = v.trim();
+    if (!val) continue;
+    out[key] = val;
+    count += 1;
+    if (count >= 40) break;
+  }
+  return count > 0 ? out : undefined;
+}
+
+function findLocaleMapEntry(
+  map: Record<string, string> | undefined,
+  normalized: SupportedLocale,
+): string | undefined {
+  if (!map) return undefined;
+  const lowerTarget = normalized.toLowerCase();
+  const entries = Object.entries(map);
+  for (const [k, v] of entries) {
+    if (k.trim().replace(/_/g, '-').toLowerCase() === lowerTarget && v.trim()) {
+      return v.trim();
+    }
+  }
+  const primary = lowerTarget.split('-')[0] || '';
+  if (primary) {
+    for (const [k, v] of entries) {
+      const normKey = k.trim().replace(/_/g, '-').toLowerCase();
+      if (normKey === primary && v.trim()) {
+        return v.trim();
+      }
+    }
+    if (primary === 'zh') {
+      for (const [k, v] of entries) {
+        if (k.trim().replace(/_/g, '-').toLowerCase() === 'zh-cn' && v.trim()) {
+          return v.trim();
+        }
+      }
+    }
+    if (primary === 'pt') {
+      for (const [k, v] of entries) {
+        if (k.trim().replace(/_/g, '-').toLowerCase() === 'pt' && v.trim()) {
+          return v.trim();
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+export function resolveLocalizedReleaseNotes(
+  source: LocalizedReleaseNotesSource | null | undefined,
+  locale?: string | null,
+): string {
+  if (!source) return '';
+  const pick = (v: string | null | undefined): string | undefined =>
+    typeof v === 'string' && v.trim() ? v.trim() : undefined;
+
+  const normalized = normalizeLocaleCode(locale);
+  const byLocale = sanitizeReleaseNotesByLocale(source.releaseNotesByLocale);
+  const fromMap = findLocaleMapEntry(byLocale, normalized);
+  if (fromMap) return fromMap;
+
+  const zh = pick(source.releaseNotesZh) ?? findLocaleMapEntry(byLocale, 'zh-CN');
+  const en = pick(source.releaseNotesEn) ?? findLocaleMapEntry(byLocale, 'en');
+  const fallback = pick(source.releaseNotes) ?? pick(source.notes);
+
+  if (isChineseLocale(normalized)) {
+    return zh ?? fallback ?? en ?? '';
+  }
+  return en ?? fallback ?? zh ?? '';
+}
+
+export function parseAcceptLanguageHeader(header: string | null | undefined): SupportedLocale | undefined {
+  if (!header || typeof header !== 'string') return undefined;
+  const parts = header.split(',');
+  const candidates: Array<{ tag: string; q: number; index: number }> = [];
+  for (let i = 0; i < parts.length; i++) {
+    const raw = parts[i]!.trim();
+    if (!raw) continue;
+    const segments = raw.split(';');
+    const tag = (segments[0] ?? '').trim().replace(/_/g, '-');
+    if (!tag || tag === '*') continue;
+    let q = 1;
+    for (let j = 1; j < segments.length; j++) {
+      const m = /^q\s*=\s*([0-9.]+)$/i.exec(segments[j]!.trim());
+      if (m) {
+        const parsed = Number.parseFloat(m[1]!);
+        if (Number.isFinite(parsed)) q = Math.max(0, Math.min(1, parsed));
+      }
+    }
+    if (q <= 0) continue;
+    candidates.push({ tag, q, index: i });
+  }
+  candidates.sort((a, b) => b.q - a.q || a.index - b.index);
+  for (const cand of candidates) {
+    const normalized = normalizeLocaleCode(cand.tag);
+    const primary = cand.tag.toLowerCase().split('-')[0] || '';
+    if (normalized !== 'en' || primary === 'en') {
+      return normalized;
+    }
+  }
+  return undefined;
+}

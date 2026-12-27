@@ -1,0 +1,75 @@
+{
+  "id": "coding-workbench",
+  "apiVersion": 2,
+  "version": "2.0.0",
+  "name": {
+    "zh": "编码工作台",
+    "en": "Coding Workbench"
+  },
+  "description": {
+    "zh": "深入融合到对话与全端工作台：并行驱动本机 Codex / Claude Code 会话，支持 Git Worktree 隔离、交互审批与问答、行级 Diff 批注、每轮检查点回滚、内置 PTY 终端与本地历史会话导入，并在任务完成或待审批时提醒指定 Bot。",
+    "en": "Full-featured T3 Code-style coding workbench across Desktop, Web, iOS, and Android: parallel Codex / Claude Code sessions, Git worktrees, approvals & user-input prompts, inline diff review comments, turn checkpoints/revert, interactive PTY terminal, local session import, and Bot reminders."
+  },
+  "author": "RokBot",
+  "license": "LicenseRef-AGPL-3.0-or-later-NoClaude",
+  "category": "development",
+  "tags": ["codex", "claude", "coding-workbench", "git-worktree", "diff", "terminal", "bot-trigger"],
+  "icon": "terminal",
+  "experimental": false,
+  "platforms": ["darwin", "win32", "linux"],
+  "entry": "index.mjs",
+  "permissions": {
+    "network": ["local", "lan", "tailcat"],
+    "filesystem": "read-daemon",
+    "shell": false,
+    "botWake": true,
+    "notifications": true
+  },
+  "events": ["task_done", "waiting_for_user"],
+  "promptInstructions": {
+    "zh": "当用户询问本机 Codex / Claude Code 编码工作台状态、项目或线程进展时，优先调用 `plugin_coding_workbench_status` / `plugin_coding_workbench_projects` / `plugin_coding_workbench_threads`。需要把聊天或工作区图片交给 Codex/Claude 处理时，可在 `plugin_coding_workbench_start_task` 或 `plugin_coding_workbench_send_message` 中传入 `images: string[]`。发起或跟进任务并需要完成后提醒某个 Bot 时，传入 `notifyOnDone: true` 或调用 `plugin_coding_workbench_watch`。回复中尽量附上工具返回的可点击 `/plugins/coding-workbench/c/<threadId>` 链接。",
+    "en": "When asked about local Codex / Claude Code Coding Workbench tasks or threads, prefer `plugin_coding_workbench_status` / `plugin_coding_workbench_projects` / `plugin_coding_workbench_threads`. Pass `images: string[]` to attach chat or workspace images to `plugin_coding_workbench_start_task` or `plugin_coding_workbench_send_message`. Pass `notifyOnDone: true` or call `plugin_coding_workbench_watch` to wake a Bot when a turn completes or awaits approval. Include clickable `/plugins/coding-workbench/c/<threadId>` links."
+  },
+  "settingsSchema": [
+    {
+      "key": "upstreamUrl",
+      "type": "url",
+      "label": { "zh": "工作台直连地址 (auto 自动经桌面隧道)", "en": "Upstream URL (auto via Desktop tunnel)" },
+      "placeholder": "auto",
+      "default": "auto"
+    },
+    {
+      "key": "defaultEngine",
+      "type": "select",
+      "options": ["codex", "claude"],
+      "label": { "zh": "默认编码引擎", "en": "Default Engine" },
+      "default": "codex"
+    },
+    {
+      "key": "defaultPermissionMode",
+      "type": "select",
+      "options": ["default", "acceptEdits", "plan", "fullAccess"],
+      "label": { "zh": "默认权限模式", "en": "Default Permission Mode" },
+      "default": "acceptEdits"
+    }
+  ],
+  "deepLinks": [
+    {
+      "pathPrefix": "/plugins/coding-workbench",
+      "openMode": "workbench",
+      "workbenchTabId": "coding-workbench",
+      "title": {
+        "zh": "编码工作台",
+        "en": "Coding Workbench"
+      },
+      "icon": "terminal"
+    }
+  ],
+  "ui": {
+    "entry": "ui/index.html",
+    "title": {
+      "zh": "编码工作台控制台",
+      "en": "Coding Workbench Console"
+    }
+  }
+}

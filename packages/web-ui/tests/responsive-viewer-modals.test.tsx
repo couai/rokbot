@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import React from 'react';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -130,5 +132,32 @@ describe('Responsive elastic sizing for content viewer modals', () => {
     const dialog = modalRoot.querySelector('[role="dialog"]') as HTMLElement;
     expect(dialog.className).toContain('sm:max-w-[min(92vw,1160px)]');
     expect(dialog.className).not.toContain('max-w-3xl');
+  });
+
+  it('Table fullscreen modal fits window width without nested horizontal scrollers and keeps table scrollbars visible at rest', () => {
+    const md = [
+      '| Principle | Plain Meaning | Consequence |',
+      '| --- | --- | --- |',
+      '| Single Source of Truth | Keep one authoritative config | Drift between files |',
+    ].join('\n');
+
+    render(<MarkdownContent content={md} />);
+    fireEvent.click(screen.getByTestId('table-fullscreen-btn'));
+
+    const modalRoot = screen.getByTestId('table-fullscreen-modal');
+    const dialog = modalRoot.querySelector('[role="dialog"]') as HTMLElement;
+    const modalBody = dialog.lastElementChild as HTMLElement;
+    expect(modalBody.className).toContain('min-w-0');
+
+    const css = fs.readFileSync(path.resolve(__dirname, '../src/styles/app.css'), 'utf8');
+    expect(css).toMatch(/\.rok-table-wrap\s*\{[^}]*overscroll-behavior-x:\s*contain/s);
+    expect(css).toMatch(/\.rok-table-fullscreen\s*\{[^}]*overscroll-behavior-x:\s*contain/s);
+    expect(css).toMatch(/\.rok-table-fullscreen\s*>\s*\.rok-table-wrap\s*\{[^}]*overflow:\s*visible/s);
+    expect(css).toMatch(/\.rok-table-fullscreen\s+\.rok-table-wrap\s+table\s*\{[^}]*width:\s*100%/s);
+    expect(css).toMatch(/\.rok-table-fullscreen\s+\.rok-table-wrap\s+th,\s*\.rok-table-fullscreen\s+\.rok-table-wrap\s+td\s*\{[^}]*max-width:\s*none/s);
+    expect(css).toMatch(/\.rok-table-wrap,\s*\.rok-table-fullscreen,\s*\.rok-table-wrap\.rok-scrolling[^{]*\{[^}]*scrollbar-width:\s*auto;\s*scrollbar-color:\s*auto;/s);
+    expect(css).toMatch(/\.rok-table-wrap::-webkit-scrollbar-thumb[^{]*\{[^}]*background-color:\s*rgba\(/s);
+    expect(css).toMatch(/:is\(\[data-theme="dark"\],\s*\.dark\)\s+\.rok-table-wrap::-webkit-scrollbar-thumb[^{]*\{[^}]*background-color:\s*rgba\(/s);
+    expect(css).toMatch(/@supports\s+not\s+selector\(::-webkit-scrollbar\)\s*\{[\s\S]*?scrollbar-width:\s*thin;\s*scrollbar-color:\s*rgba\(/s);
   });
 });

@@ -4,6 +4,7 @@ export interface ConnectorIconTileProps {
   id: string;
   name?: string;
   category?: string;
+  icon?: string;
   size?: 'sm' | 'md' | 'lg';
   className?: string;
 }
@@ -65,11 +66,13 @@ function hashColorPair(seed: string): [string, string] {
 export const ConnectorIconTile: React.FC<ConnectorIconTileProps> = ({
   id,
   name = '',
+  icon: iconName,
   size = 'md',
   className = '',
 }) => {
   const key = normId(id);
   const { box, icon, text } = SIZE_CLASSES[size];
+  const uid = React.useId().replace(/:/g, '');
 
   let bg = '#FFFFFF';
   let isDarkTile = false;
@@ -730,17 +733,6 @@ export const ConnectorIconTile: React.FC<ConnectorIconTileProps> = ({
       break;
     }
 
-    case 'coding-agents': {
-      bg = '#10B981';
-      isDarkTile = true;
-      glyph = (
-        <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
-          <path d="M8.5 8.5L4.5 12l4 3.5M15.5 8.5l4 3.5-4 3.5M13.5 6.5l-3 11" stroke="#FFFFFF" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-      );
-      break;
-    }
-
     case 'asana': {
       bg = 'linear-gradient(145deg, #FF6D7B 0%, #F06A6A 100%)';
       isDarkTile = true;
@@ -829,16 +821,173 @@ export const ConnectorIconTile: React.FC<ConnectorIconTileProps> = ({
       break;
     }
 
+    case 'coding-workbench':
+    case 'coding-agents': {
+      bg = 'linear-gradient(145deg, #1E293B 0%, #0F172A 100%)';
+      isDarkTile = true;
+      glyph = (
+        <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+          <path d="M4.5 16.5L10 11L4.5 5.5" stroke="#FFFFFF" strokeWidth="2.15" strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M12 18.5H19.5" stroke="#38BDF8" strokeWidth="2.15" strokeLinecap="round" />
+        </svg>
+      );
+      break;
+    }
+
+    case 'markdown-exporter':
+    case 'markdown-export': {
+      bg = 'linear-gradient(145deg, #0EA5E9 0%, #2563EB 100%)';
+      isDarkTile = true;
+      glyph = (
+        <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+          <path d="M6.5 3.5h7.2L18.5 8.3v11a1.7 1.7 0 0 1-1.7 1.7H6.5a1.7 1.7 0 0 1-1.7-1.7V5.2a1.7 1.7 0 0 1 1.7-1.7z" fill="rgba(255,255,255,0.2)" stroke="#FFFFFF" strokeWidth="1.6" strokeLinejoin="round" />
+          <path d="M13.5 3.5v4.3a1 1 0 0 0 1 1h4" stroke="#FFFFFF" strokeWidth="1.5" strokeLinejoin="round" />
+          <path d="M12 11.2v5.4m0 0l-2.3-2.3M12 16.6l2.3-2.3" stroke="#FFFFFF" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+      break;
+    }
+
+    case 'webhook-automator':
+    case 'webhook': {
+      bg = 'linear-gradient(145deg, #F59E0B 0%, #EA580C 100%)';
+      isDarkTile = true;
+      glyph = (
+        <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+          <path d="M13.2 4.3L6.6 12.6h5l-1 7.1 6.8-8.3h-5l.8-7.1z" fill="#FFFFFF" stroke="#FFFFFF" strokeWidth="1.2" strokeLinejoin="round" />
+          <circle cx="5.2" cy="6.4" r="1.7" fill="rgba(255,255,255,0.85)" />
+          <circle cx="18.8" cy="17.6" r="1.7" fill="rgba(255,255,255,0.85)" />
+        </svg>
+      );
+      break;
+    }
+
+    case 'agy-remote':
+    case 'antigravity-remote':
+    case 'antigravity': {
+      bg = '#FFFFFF';
+      isDarkTile = false;
+      const gId = `agy-g-${uid}`;
+      const yId = `agy-y-${uid}`;
+      const rId = `agy-r-${uid}`;
+      const archPath =
+        'M175.277 181.636c9.913 7.435 24.783 2.479 11.152-11.152-40.893-39.654-32.218-148.702-83.025-148.702-50.806 0-42.132 109.048-83.025 148.702-14.87 14.87 1.24 18.587 11.153 11.152 38.415-26.022 35.936-71.872 71.872-71.872s33.458 45.85 71.873 71.872Z';
+      glyph = (
+        <svg width={icon} height={icon} viewBox="0 0 207 207" fill="none">
+          <path d={archPath} fill="#3186FF" />
+          <path d={archPath} fill={`url(#${gId})`} />
+          <path d={archPath} fill={`url(#${yId})`} />
+          <path d={archPath} fill={`url(#${rId})`} />
+          <defs>
+            <radialGradient id={gId} cx="58" cy="76" r="56" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stopColor="#00B95C" stopOpacity="1" />
+              <stop offset="0.5" stopColor="#00B95C" stopOpacity="0.62" />
+              <stop offset="1" stopColor="#00B95C" stopOpacity="0" />
+            </radialGradient>
+            <radialGradient id={yId} cx="94" cy="24" r="52" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stopColor="#FFE432" stopOpacity="1" />
+              <stop offset="0.52" stopColor="#FBBC04" stopOpacity="0.62" />
+              <stop offset="1" stopColor="#FBBC04" stopOpacity="0" />
+            </radialGradient>
+            <radialGradient id={rId} cx="144" cy="52" r="56" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stopColor="#FC413D" stopOpacity="1" />
+              <stop offset="0.52" stopColor="#FC413D" stopOpacity="0.62" />
+              <stop offset="1" stopColor="#FC413D" stopOpacity="0" />
+            </radialGradient>
+          </defs>
+        </svg>
+      );
+      break;
+    }
+
     default: {
       const [c1, c2] = hashColorPair(key || name || 'app');
       bg = `linear-gradient(145deg, ${c1} 0%, ${c2} 100%)`;
       isDarkTile = true;
-      const initial = (name || id || 'M').trim().charAt(0).toUpperCase() || 'M';
-      glyph = (
-        <span className={`${text} font-bold text-white leading-none select-none`}>
-          {initial}
-        </span>
-      );
+      const ic = (iconName || '').trim().toLowerCase();
+      if (ic === 'terminal' || ic === 'code') {
+        glyph = (
+          <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+            <path d="M4.5 16.5L10 11L4.5 5.5" stroke="#FFFFFF" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M12 18.5H19.5" stroke="#FFFFFF" strokeWidth="2.1" strokeLinecap="round" />
+          </svg>
+        );
+      } else if (ic === 'monitor' || ic === 'desktop') {
+        glyph = (
+          <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+            <rect x="3" y="4.5" width="18" height="12" rx="2.2" stroke="#FFFFFF" strokeWidth="1.8" />
+            <path d="M8.5 19.5h7M12 16.5v3" stroke="#FFFFFF" strokeWidth="1.8" strokeLinecap="round" />
+          </svg>
+        );
+      } else if (ic === 'download' || ic === 'file-text') {
+        glyph = (
+          <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+            <path d="M12 4.5v10.5m0 0l-4-4m4 4l4-4M5 18.5h14" stroke="#FFFFFF" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        );
+      } else if (ic === 'webhook' || ic === 'zap') {
+        glyph = (
+          <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+            <path d="M13 3.5L5.8 13h5.4l-.8 7.5L18.2 11h-5.4L13 3.5z" fill="#FFFFFF" />
+          </svg>
+        );
+      } else if (ic === 'sparkles' || ic === 'wand') {
+        glyph = (
+          <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+            <path d="M12 3.5l1.9 5.6L19.5 11l-5.6 1.9L12 18.5l-1.9-5.6L4.5 11l5.6-1.9L12 3.5z" fill="#FFFFFF" />
+          </svg>
+        );
+      } else if (ic === 'palette') {
+        glyph = (
+          <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+            <path d="M12 3.8a8.2 8.2 0 1 0 0 16.4c1.3 0 2-.7 2-1.6 0-.5-.2-.9-.5-1.3-.3-.4-.4-.7-.4-1.1 0-.9.7-1.5 1.6-1.5h1.9a3.6 3.6 0 0 0 3.6-3.6C20.2 7.2 16.5 3.8 12 3.8z" stroke="#FFFFFF" strokeWidth="1.7" />
+            <circle cx="8.2" cy="10.2" r="1.2" fill="#FFFFFF" />
+            <circle cx="11.6" cy="7.9" r="1.2" fill="#FFFFFF" />
+            <circle cx="15.5" cy="9.7" r="1.2" fill="#FFFFFF" />
+          </svg>
+        );
+      } else if (ic === 'globe') {
+        glyph = (
+          <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+            <circle cx="12" cy="12" r="8" stroke="#FFFFFF" strokeWidth="1.8" />
+            <ellipse cx="12" cy="12" rx="3.4" ry="8" stroke="#FFFFFF" strokeWidth="1.5" />
+            <path d="M4.5 12h15" stroke="#FFFFFF" strokeWidth="1.5" />
+          </svg>
+        );
+      } else if (ic === 'bot' || ic === 'cpu') {
+        glyph = (
+          <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+            <rect x="5" y="7" width="14" height="11" rx="3" stroke="#FFFFFF" strokeWidth="1.8" />
+            <path d="M12 4v3M9.5 12.5h.01M14.5 12.5h.01" stroke="#FFFFFF" strokeWidth="2.1" strokeLinecap="round" />
+          </svg>
+        );
+      } else if (ic === 'database') {
+        glyph = (
+          <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+            <ellipse cx="12" cy="6.5" rx="6.5" ry="2.6" stroke="#FFFFFF" strokeWidth="1.7" />
+            <path d="M5.5 6.5v11c0 1.4 2.9 2.6 6.5 2.6s6.5-1.2 6.5-2.6v-11M5.5 12c0 1.4 2.9 2.6 6.5 2.6s6.5-1.2 6.5-2.6" stroke="#FFFFFF" strokeWidth="1.7" />
+          </svg>
+        );
+      } else if (ic === 'shield') {
+        glyph = (
+          <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+            <path d="M12 3.8l7 2.8v5.2c0 4.4-2.9 7.4-7 8.8-4.1-1.4-7-4.4-7-8.8V6.6l7-2.8z" stroke="#FFFFFF" strokeWidth="1.8" strokeLinejoin="round" />
+          </svg>
+        );
+      } else if (ic === 'puzzle') {
+        glyph = (
+          <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+            <path d="M10 4.5a2 2 0 1 1 4 0V6h4v4h-1.5a2 2 0 1 0 0 4H18v4h-4v-1.5a2 2 0 1 0-4 0V18H6v-4h1.5a2 2 0 1 0 0-4H6V6h4V4.5z" stroke="#FFFFFF" strokeWidth="1.6" strokeLinejoin="round" />
+          </svg>
+        );
+      } else {
+        const initial = (name || id || 'M').trim().charAt(0).toUpperCase() || 'M';
+        glyph = (
+          <span className={`${text} font-bold text-white leading-none select-none`}>
+            {initial}
+          </span>
+        );
+      }
       break;
     }
   }

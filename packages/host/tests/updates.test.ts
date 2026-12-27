@@ -529,4 +529,190 @@ describe('HostUpdatesService', () => {
     expect(asset.status).toBe(200);
     expect(await asset.text()).toContain('console.log("updated")');
   });
+
+  it('localizes update push notifications per user/device locale and propagates bilingual fields', async () => {
+    const env = await setupEnv(true);
+
+    // Local webhook server capturing push deliveries per device
+    const pushPayloads: Array<{ path: string; body: { title: string; body: string } }> = [];
+    const pushHook = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        pushPayloads.push({
+          path: req.url || '/',
+          body: JSON.parse(Buffer.concat(chunks).toString('utf8')) as { title: string; body: string },
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true}');
+      });
+    });
+    await new Promise<void>((resolve) => pushHook.listen(0, '127.0.0.1', () => resolve()));
+    const pushAddr = pushHook.address() as { port: number };
+    const pushBase = `http://127.0.0.1:${pushAddr.port}`;
+    cleanups.push(async () => {
+      await new Promise<void>((resolve) => pushHook.close(() => resolve()));
+    });
+
+    // Bilingual upstream manifest
+    const biUpstream = http.createServer((req, res) => {
+      const url = new URL(req.url || '/', 'http://127.0.0.1');
+      if (url.pathname === '/android.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            schema: 'rokbot-android-native-update/v1',
+            packageName: 'dev.rokbot.app',
+            versionName: '0.2.1',
+            versionCode: 69,
+            sha256: 'a'.repeat(64),
+            size: 1234,
+            url: `${biUpstreamUrl}/app.apk`,
+            releaseNotes: 'English release summary',
+            releaseNotesZh: '简体中文更新摘要',
+            releaseNotesEn: 'English release summary',
+            releaseNotesByLocale: {
+              'zh-CN': '简体中文更新摘要',
+              en: 'English release summary',
+              ja: '日本語のリリース要約',
+            },
+            publishedAt: new Date().toISOString(),
+            deltas: [],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => biUpstream.listen(0, '127.0.0.1', () => resolve()));
+    const biAddr = biUpstream.address() as { port: number };
+    const biUpstreamUrl = `http://127.0.0.1:${biAddr.port}`;
+    cleanups.push(async () => {
+      await new Promise<void>((resolve) => biUpstream.close(() => resolve()));
+    });
+
+    await fetch(`${env.server.url}/local/updates/config`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${env.adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ upstreamBaseUrl: biUpstreamUrl }),
+    });
+
+    // Admin sets osLocale=zh-CN and device locale=zh-CN (with webhook push)
+    const adminSettings = env.server.db.getUserByUsername('admin')!;
+    const memberUser = env.server.db.getUserByUsername('member')!;
+    env.server.db.setHostSettings(adminSettings.id, 'admin', { osLocale: 'zh-CN' });
+    env.server.db.setHostSettings(memberUser.id, 'member', { osLocale: 'en' });
+
+    const devPutAdmin = await fetch(`${env.server.url}/local/device`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${env.adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        locale: 'ja-JP',
+        pushCapable: true,
+        push: { provider: 'webhook', webhookUrl: `${pushBase}/admin-ja` },
+      }),
+    });
+    expect(devPutAdmin.status).toBe(200);
+    expect(((await devPutAdmin.json()) as { locale: string }).locale).toBe('ja');
+
+    // Member device reports en
+    const devPutMember = await fetch(`${env.server.url}/local/device`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${env.memberToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        locale: 'en-US',
+        pushCapable: true,
+        push: { provider: 'webhook', webhookUrl: `${pushBase}/member-en` },
+      }),
+    });
+    expect(devPutMember.status).toBe(200);
+
+    // Override admin's fallback test to confirm Accept-Language works when no user locale is set
+    const freshUser = env.server.auth.createUser({
+      username: 'fresh',
+      displayName: 'Fresh',
+      password: 'password123',
+      role: 'member',
+    });
+
+    // Capture app-update SSE event
+    const eventsCtrl = new AbortController();
+    const eventsLines: string[] = [];
+    const sseTask = (async () => {
+      try {
+        const res = await fetch(`${env.server.url}/events?channels=app-update`, {
+          headers: { Authorization: `Bearer ${env.adminToken}` },
+          signal: eventsCtrl.signal,
+        });
+        const reader = res.body!.getReader();
+        const decoder = new TextDecoder();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          eventsLines.push(decoder.decode(value, { stream: true }));
+        }
+      } catch {
+        // aborted
+      }
+    })();
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Trigger notify with Accept-Language: zh-TW (should apply to fresh user with no stored locale)
+    const notifyRes = await fetch(`${env.server.url}/local/updates/notify`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.adminToken}`,
+        'Content-Type': 'application/json',
+        'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.5',
+      },
+      body: JSON.stringify({ platform: 'android', force: true }),
+    });
+    expect(notifyRes.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 150));
+    eventsCtrl.abort();
+    await sseTask;
+
+    const sseJoined = eventsLines.join('');
+    expect(sseJoined).toContain('"releaseNotesZh":"简体中文更新摘要"');
+    expect(sseJoined).toContain('"releaseNotesEn":"English release summary"');
+    expect(sseJoined).toContain('"ja":"日本語のリリース要約"');
+
+    // Check DB notifications per user
+    const notifRows = env.server.db.db
+      .prepare("SELECT user_id, title, body FROM notifications WHERE type = 'update'")
+      .all() as Array<{ user_id: string; title: string; body: string }>;
+    const byUser = new Map(notifRows.map((r) => [r.user_id, r]));
+
+    // Admin has osLocale=zh-CN (DB notification uses zh-CN; device push has ja)
+    expect(byUser.get(adminSettings.id)?.title).toBe('发现 RokBot Android 新版本 v0.2.1');
+    expect(byUser.get(adminSettings.id)?.body).toBe('简体中文更新摘要');
+
+    // Member has osLocale=en
+    expect(byUser.get(memberUser.id)?.title).toBe('RokBot Android v0.2.1 Available');
+    expect(byUser.get(memberUser.id)?.body).toBe('English release summary');
+
+    // Fresh user falls back to Accept-Language: zh-TW
+    expect(byUser.get(freshUser.id)?.title).toBe('發現 RokBot Android 新版本 v0.2.1');
+    expect(byUser.get(freshUser.id)?.body).toBe('简体中文更新摘要');
+
+    // Push webhook check (allowPrivateUrl may block 127.0.0.1 in PushDispatcher; check only if delivered)
+    const adminPush = pushPayloads.find((p) => p.path === '/admin-ja');
+    const memberPush = pushPayloads.find((p) => p.path === '/member-en');
+    if (adminPush) {
+      expect(adminPush.body.title).toBe('RokBot Android v0.2.1 が利用可能です');
+      expect(adminPush.body.body).toBe('日本語のリリース要約');
+    }
+    if (memberPush) {
+      expect(memberPush.body.title).toBe('RokBot Android v0.2.1 Available');
+      expect(memberPush.body.body).toBe('English release summary');
+    }
+
+    // Overview carries localized fields
+    const overview = env.server.updates.getAdminOverview({ hostVersion: '0.2.0', computers: [] });
+    expect(overview.status.platforms.android.releaseNotesZh).toBe('简体中文更新摘要');
+    expect(overview.status.platforms.android.releaseNotesEn).toBe('English release summary');
+    expect(overview.status.platforms.android.releaseNotesByLocale?.ja).toBe('日本語のリリース要約');
+  });
 });

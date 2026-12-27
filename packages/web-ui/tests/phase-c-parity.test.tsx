@@ -9,10 +9,13 @@ import { BoxScreensaver, CloudComputerModal } from '@/components/computer/CloudC
 import { readLocalPointerMode } from '@/components/computer/vnc-helpers';
 import {
   ClientSilenceVad,
+  DEFAULT_VAD_SILENCE_MS,
+  VOICE_VAD_PACING_OPTIONS,
   computePcmRms,
   float32ToPcm16Base64,
   pcm16Base64ToFloat32,
   resampleFloat32To24kHz,
+  resolveVoiceVadPacing,
 } from '@/lib/voice-audio';
 import { useChatStore } from '@/stores/chat-store';
 import { useRosterStore } from '@/stores/roster-store';
@@ -145,6 +148,68 @@ describe('Phase C Parity (Domain 6: Voice Call & Cloud Computer Box)', () => {
       vad.processFrame(0.002, 2500);
       expect(onSilenceCommit).toHaveBeenCalledTimes(1);
     });
+
+  it('defaults ClientSilenceVad silence to 1500ms, supports pacing presets, hot updateConfig, hysteresis tail, and manual no-auto-commit', () => {
+    expect(DEFAULT_VAD_SILENCE_MS).toBe(1500);
+    expect(VOICE_VAD_PACING_OPTIONS.map((o) => [o.id, o.silenceMs])).toEqual([
+      ['fast', 900],
+      ['normal', 1500],
+      ['long', 2400],
+      ['manual', null],
+    ]);
+    expect(resolveVoiceVadPacing(undefined)).toBe('normal');
+    expect(resolveVoiceVadPacing('bogus')).toBe('normal');
+    expect(resolveVoiceVadPacing('manual')).toBe('manual');
+
+    const onSpeechStart = vi.fn();
+    const onSilenceCommit = vi.fn();
+    const vad = new ClientSilenceVad({ onsetMs: 80, onSpeechStart, onSilenceCommit });
+    expect(vad.silenceMs).toBe(1500);
+    expect(vad.enabled).toBe(true);
+
+    // Onset at t=200
+    vad.processFrame(0.08, 100);
+    vad.processFrame(0.08, 200);
+    expect(onSpeechStart).toHaveBeenCalledTimes(1);
+
+    // Hysteresis band (0.018 between silence 0.014 and speech 0.022) keeps turn alive
+    vad.processFrame(0.018, 1400);
+    // Real silence starts at t=1400; 1490ms later still pending, 1510ms later commits
+    vad.processFrame(0.001, 2890);
+    expect(onSilenceCommit).not.toHaveBeenCalled();
+    vad.processFrame(0.001, 2910);
+    expect(onSilenceCommit).toHaveBeenCalledTimes(1);
+
+    // Manual mode (enabled: false) detects onset but never auto-commits
+    onSilenceCommit.mockClear();
+    vad.updateConfig({ enabled: false });
+    vad.processFrame(0.08, 4000);
+    vad.processFrame(0.08, 4100);
+    expect(onSpeechStart).toHaveBeenCalledTimes(2);
+    vad.processFrame(0.001, 4200);
+    vad.processFrame(0.001, 12000);
+    expect(onSilenceCommit).not.toHaveBeenCalled();
+
+    // Re-enable with fast 900ms pacing: pending silence timer restarts from next frame
+    vad.updateConfig({ enabled: true, silenceMs: 900 });
+    expect(vad.silenceMs).toBe(900);
+    vad.processFrame(0.001, 12100);
+    vad.processFrame(0.001, 12900);
+    expect(onSilenceCommit).not.toHaveBeenCalled();
+    vad.processFrame(0.001, 13050);
+    expect(onSilenceCommit).toHaveBeenCalledTimes(1);
+
+    // Long 2400ms pacing hot update
+    onSilenceCommit.mockClear();
+    vad.updateConfig({ silenceMs: 2400 });
+    vad.processFrame(0.08, 14000);
+    vad.processFrame(0.08, 14100);
+    vad.processFrame(0.001, 15000);
+    vad.processFrame(0.001, 16400);
+    expect(onSilenceCommit).not.toHaveBeenCalled();
+    vad.processFrame(0.001, 16550);
+    expect(onSilenceCommit).toHaveBeenCalledTimes(1);
+  });
 
   it('captures PCM16@24kHz via AudioWorkletNode inline Blob URL when available and deduplicates optimistic receipt against server receipt', async () => {
     const bot = makeAgent('bot-aw', 'WorkletBot');
@@ -405,9 +470,9 @@ describe('Phase C Parity (Domain 6: Voice Call & Cloud Computer Box)', () => {
 
       expect(sentFrames.some((f) => f.type === 'input_audio_buffer.append' && typeof f.audio === 'string')).toBe(true);
 
-      // Feed silence past 900ms -> client VAD auto-sends input_audio_buffer.commit
+      // Feed silence past 1500ms -> client VAD auto-sends input_audio_buffer.commit
       const quiet = new Float32Array(1024);
-      nowSpy.mockReturnValue(11_150);
+      nowSpy.mockReturnValue(11_750);
       act(() => {
         capturedProcessor!.onaudioprocess!({ inputBuffer: { getChannelData: () => quiet } });
       });
@@ -617,6 +682,91 @@ describe('Phase C Parity (Domain 6: Voice Call & Cloud Computer Box)', () => {
       (globalThis as unknown as { WebSocket: unknown }).WebSocket = origWs;
       (globalThis as unknown as { Audio: unknown }).Audio = origAudio;
       (window as unknown as { AudioContext: unknown }).AudioContext = origAudioCtx;
+    }
+  });
+
+  it('renders 4 turn pacing presets, persists selection, syncs session.update, and shows a manual Done-speaking commit button', async () => {
+    const bot = makeAgent('bot-vad', 'VadBot');
+    useRosterStore.setState({ agents: [bot], selectedAgentId: 'bot-vad' });
+    useUiStore.setState({ voiceCallAgentId: 'bot-vad' });
+    localStorage.setItem(
+      'rb:host-phase-c:voicePref:bot-vad',
+      JSON.stringify({ voiceId: '', speed: 1, language: 'auto', vadPacing: 'fast' }),
+    );
+
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const origWs = globalThis.WebSocket;
+    class FakeWs {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor() {
+        setTimeout(() => this.onopen?.(), 0);
+      }
+      send(raw: string) {
+        sentFrames.push(JSON.parse(raw) as Record<string, unknown>);
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    (globalThis as unknown as { WebSocket: unknown }).WebSocket = FakeWs;
+    const origMediaDevices = navigator.mediaDevices;
+    Object.defineProperty(navigator, 'mediaDevices', { value: undefined, configurable: true });
+
+    vi.spyOn(api, 'getVoiceOptions').mockResolvedValue({ voices: [], defaults: { voiceId: '', speed: 1 } });
+    vi.spyOn(api, 'createVoiceSession').mockResolvedValue({
+      websocketUrl: 'ws://127.0.0.1/voice',
+      clientSecret: 'sec-vad',
+      model: 'realtime',
+      expiresAtUnixSeconds: Math.floor(Date.now() / 1000) + 60,
+    });
+
+    try {
+      render(<VoiceCallOverlay />);
+      await waitFor(() => expect(screen.getByText('通话中')).toBeInTheDocument());
+
+      // Stored fast pacing is applied on connect
+      const sessionUpdates = () =>
+        sentFrames.filter((f) => f.type === 'session.update') as Array<{
+          session?: { turn_detection?: Record<string, unknown> | null };
+        }>;
+      expect(sessionUpdates()[0]?.session?.turn_detection).toEqual({
+        type: 'server_vad',
+        silence_duration_ms: 900,
+      });
+
+      await userEvent.click(screen.getByTestId('voice-call-settings-btn'));
+      for (const label of ['快 0.9s', '标准 1.5s', '长句 2.4s', '手动发送']) {
+        expect(screen.getByText(label)).toBeInTheDocument();
+      }
+      expect(screen.getByTestId('voice-vad-pacing-fast')).toHaveAttribute('aria-pressed', 'true');
+      expect(screen.queryByTestId('voice-manual-commit-btn')).not.toBeInTheDocument();
+
+      // Switch to long 2.4s
+      await userEvent.click(screen.getByTestId('voice-vad-pacing-long'));
+      const afterLong = sessionUpdates();
+      expect(afterLong[afterLong.length - 1]?.session?.turn_detection).toEqual({
+        type: 'server_vad',
+        silence_duration_ms: 2400,
+      });
+      expect(JSON.parse(localStorage.getItem('rb:host-phase-c:voicePref:bot-vad') ?? '{}').vadPacing).toBe('long');
+
+      // Switch to manual: turn_detection null and manual commit button visible
+      await userEvent.click(screen.getByTestId('voice-vad-pacing-manual'));
+      const afterManual = sessionUpdates();
+      expect(afterManual[afterManual.length - 1]?.session?.turn_detection).toBeNull();
+      expect(JSON.parse(localStorage.getItem('rb:host-phase-c:voicePref:bot-vad') ?? '{}').vadPacing).toBe('manual');
+
+      const commitBtn = await screen.findByTestId('voice-manual-commit-btn');
+      await userEvent.click(commitBtn);
+      expect(sentFrames.some((f) => f.type === 'input_audio_buffer.commit')).toBe(true);
+    } finally {
+      (globalThis as unknown as { WebSocket: unknown }).WebSocket = origWs;
+      Object.defineProperty(navigator, 'mediaDevices', { value: origMediaDevices, configurable: true });
     }
   });
 

@@ -30,5 +30,12 @@
     location.replace('/en/changelog/' + (location.hash || ''));
   } else if (q === 'zh' && page === 'en-changelog') {
     location.replace('/changelog/' + (location.hash || ''));
+  } else if (q === 'en' && page === 'zh-blog') {
+    location.replace('/en/blog/' + (location.hash || ''));
+  } else if (q === 'zh' && page === 'en-blog') {
+    location.replace('/blog/' + (location.hash || ''));
+  } else if ((q === 'en' && page === 'zh-blog-article') || (q === 'zh' && page === 'en-blog-article')) {
+    var alt = document.documentElement.dataset.altHref;
+    if (alt) location.replace(alt + (location.hash || ''));
   }
 })();

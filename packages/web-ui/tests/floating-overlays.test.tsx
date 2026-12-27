@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CallBarShell } from '@/components/workspace/CallBarShell';
 import { SpotlightShell } from '@/components/workspace/SpotlightShell';
@@ -296,5 +296,174 @@ describe('CallBarShell floating drag & expandable in-place chat popover', () => 
       const shell = screen.getByTestId('call-bar-shell');
       expect(shell.className).toContain('flex-col-reverse');
     });
+  });
+
+  it('collapses expanded chat and resets window height when hidden (even with stale phase live) and re-shown for Call #2', async () => {
+    let emitState: ((s: Record<string, unknown>) => void) | null = null;
+    (window as unknown as { rokbotDesktop: { callBar: Record<string, unknown> } }).rokbotDesktop.callBar = {
+      getState: vi.fn().mockResolvedValue({
+        visible: true,
+        showSeq: 1,
+        agentId: 'bot-1',
+        agentName: 'Jarvis',
+        phase: 'live',
+        activity: 'agent-speaking',
+        elapsedSec: 42,
+      }),
+      show: vi.fn(),
+      hide: vi.fn(),
+      updateState: vi.fn(),
+      setInteractive: vi.fn(),
+      resize: resizeMock,
+      dragStart: dragStartMock,
+      dragMove: dragMoveMock,
+      dragEnd: dragEndMock,
+      sendText: sendTextMock,
+      sendAction: sendActionMock,
+      onStateChanged: (cb: (s: Record<string, unknown>) => void) => {
+        emitState = cb;
+        return () => {
+          emitState = null;
+        };
+      },
+      onAction: () => () => {},
+    };
+
+    render(<CallBarShell />);
+    const chatBtn = await screen.findByTestId('call-bar-chat-btn');
+    fireEvent.click(chatBtn);
+    expect(await screen.findByTestId('call-bar-chat-popover')).toBeTruthy();
+    expect(resizeMock).toHaveBeenLastCalledWith(416, 428, { focusable: true });
+
+    // Hide Call #1 with stale phase: 'live' (old bug scenario)
+    resizeMock.mockClear();
+    await act(async () => {
+      emitState?.({
+        visible: false,
+        showSeq: 1,
+        agentId: 'bot-1',
+        agentName: 'Jarvis',
+        phase: 'live',
+      });
+    });
+    expect(screen.queryByTestId('call-bar-shell')).toBeNull();
+    expect(screen.queryByTestId('call-bar-chat-popover')).toBeNull();
+
+    // Hide with phase: 'ended'
+    await act(async () => {
+      emitState?.({
+        visible: false,
+        showSeq: 1,
+        agentId: 'bot-1',
+        agentName: 'Jarvis',
+        phase: 'ended',
+      });
+    });
+    expect(screen.queryByTestId('call-bar-shell')).toBeNull();
+
+    // Start Call #2
+    await act(async () => {
+      emitState?.({
+        visible: true,
+        showSeq: 2,
+        agentId: 'bot-1',
+        agentName: 'Jarvis',
+        phase: 'connecting',
+        activity: 'quiet',
+        elapsedSec: 0,
+      });
+    });
+
+    const shell = await screen.findByTestId('call-bar-shell');
+    expect(shell.className).toContain('overflow-clip');
+    expect(screen.getByTestId('call-bar-pill')).toBeTruthy();
+    expect(screen.queryByTestId('call-bar-chat-popover')).toBeNull();
+    await waitFor(() => {
+      expect(resizeMock).toHaveBeenCalledWith(416, 72, { focusable: false });
+    });
+  });
+
+  it('collapses expanded chat and scrolls only the inner transcript list on rapid showSeq transition', async () => {
+    let emitState: ((s: Record<string, unknown>) => void) | null = null;
+    (window as unknown as { rokbotDesktop: { callBar: Record<string, unknown> } }).rokbotDesktop.callBar = {
+      getState: vi.fn().mockResolvedValue({
+        visible: true,
+        showSeq: 1,
+        agentId: 'bot-1',
+        agentName: 'Jarvis',
+        phase: 'live',
+        activity: 'agent-speaking',
+        elapsedSec: 12,
+      }),
+      show: vi.fn(),
+      hide: vi.fn(),
+      updateState: vi.fn(),
+      setInteractive: vi.fn(),
+      resize: resizeMock,
+      dragStart: dragStartMock,
+      dragMove: dragMoveMock,
+      dragEnd: dragEndMock,
+      sendText: sendTextMock,
+      sendAction: sendActionMock,
+      onStateChanged: (cb: (s: Record<string, unknown>) => void) => {
+        emitState = cb;
+        return () => {
+          emitState = null;
+        };
+      },
+      onAction: () => () => {},
+    };
+
+    render(<CallBarShell />);
+    fireEvent.click(await screen.findByTestId('call-bar-chat-btn'));
+    expect(await screen.findByTestId('call-bar-chat-popover')).toBeTruthy();
+
+    // Jump directly from showSeq: 1 -> showSeq: 2 without an intermediate hidden render
+    resizeMock.mockClear();
+    await act(async () => {
+      emitState?.({
+        visible: true,
+        showSeq: 2,
+        agentId: 'bot-1',
+        agentName: 'Jarvis',
+        phase: 'connecting',
+        activity: 'quiet',
+        elapsedSec: 0,
+      });
+    });
+
+    expect(screen.queryByTestId('call-bar-chat-popover')).toBeNull();
+    expect(screen.getByTestId('call-bar-pill')).toBeTruthy();
+    await waitFor(() => {
+      expect(resizeMock).toHaveBeenCalledWith(416, 72, { focusable: false });
+    });
+
+    // Expanding in Call #2 and receiving new transcript lines must only scroll the inner list
+    fireEvent.click(screen.getByTestId('call-bar-chat-btn'));
+    const popover = await screen.findByTestId('call-bar-chat-popover');
+    const shell = screen.getByTestId('call-bar-shell');
+    const listEl = popover.querySelector('.overflow-y-auto') as HTMLDivElement;
+    expect(listEl).toBeTruthy();
+    Object.defineProperty(listEl, 'scrollHeight', { value: 640, configurable: true });
+    listEl.scrollTop = 0;
+    shell.scrollTop = 0;
+
+    await act(async () => {
+      emitState?.({
+        visible: true,
+        showSeq: 2,
+        agentId: 'bot-1',
+        agentName: 'Jarvis',
+        phase: 'live',
+        activity: 'agent-speaking',
+        transcript: [
+          { id: 'n1', role: 'user', text: '第一句' },
+          { id: 'n2', role: 'assistant', text: '第二句回复很长' },
+        ],
+      });
+    });
+
+    expect(listEl.scrollTop).toBe(640);
+    expect(shell.scrollTop).toBe(0);
   });
 });

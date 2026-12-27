@@ -2,15 +2,91 @@ import RokBotCore
 import SwiftUI
 import UIKit
 import UserNotifications
+#if canImport(BackgroundTasks)
+import BackgroundTasks
+#endif
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
+
+private enum WidgetDeckBackgroundRefresher {
+    static func performStandaloneRefresh() async -> Bool {
+        guard let store = try? PersistenceStore(databaseURL: PersistenceStore.defaultDatabaseURL()),
+              let savedHost = await store.loadHostProfile(),
+              let token = try? KeychainStore().loadSecret(forAccount: savedHost.hostId),
+              !token.isEmpty,
+              let baseURL = URL(string: savedHost.gatewayUrl) else {
+            return false
+        }
+        let client = RokBotHTTPClient()
+        await client.configure(baseURL: baseURL, token: token)
+        let ctx = WidgetDeckContextDetector.currentContext()
+        guard let remoteDeck = try? await client.fetchWidgetDeck(
+            timeZone: TimeZone.current.identifier,
+            context: ctx
+        ) else {
+            return false
+        }
+        WidgetDeckSharedStore.save(remoteDeck)
+        #if canImport(WidgetKit)
+        WidgetCenter.shared.reloadTimelines(ofKind: WidgetDeckSharedStore.widgetKind)
+        #endif
+        return true
+    }
+}
 
 final class RokBotAppDelegate: NSObject, UIApplicationDelegate {
+    static let widgetRefreshTaskId = "dev.rokbot.app.widget-refresh"
+    static weak var shared: RokBotAppDelegate?
+    weak var boundSession: AppSessionViewModel?
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        Self.shared = self
+        NativeTailcatBootstrap.register()
         UNUserNotificationCenter.current().delegate = LocalNotificationManager.shared
+        #if canImport(BackgroundTasks)
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.widgetRefreshTaskId, using: nil) { task in
+            guard let refreshTask = task as? BGAppRefreshTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            self.handleWidgetAppRefresh(refreshTask)
+        }
+        #endif
         return true
     }
+
+    func scheduleNextWidgetBackgroundRefresh() {
+        #if canImport(BackgroundTasks)
+        let request = BGAppRefreshTaskRequest(identifier: Self.widgetRefreshTaskId)
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 20 * 60)
+        try? BGTaskScheduler.shared.submit(request)
+        #endif
+    }
+
+    #if canImport(BackgroundTasks)
+    private func handleWidgetAppRefresh(_ task: BGAppRefreshTask) {
+        scheduleNextWidgetBackgroundRefresh()
+        let work = Task { @MainActor in
+            let updated: Bool
+            if let session = self.boundSession {
+                updated = await session.refreshWidgetDeckInBackground()
+            } else {
+                updated = await WidgetDeckBackgroundRefresher.performStandaloneRefresh()
+            }
+            #if canImport(WidgetKit)
+            WidgetCenter.shared.reloadTimelines(ofKind: WidgetDeckSharedStore.widgetKind)
+            #endif
+            task.setTaskCompleted(success: updated)
+        }
+        task.expirationHandler = {
+            work.cancel()
+        }
+    }
+    #endif
 
     func application(
         _ application: UIApplication,
@@ -18,6 +94,26 @@ final class RokBotAppDelegate: NSObject, UIApplicationDelegate {
     ) {
         Task { @MainActor in
             LocalNotificationManager.shared.handleDeviceToken(deviceToken)
+        }
+    }
+
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        let session = boundSession
+        Task { @MainActor in
+            let updated: Bool
+            if let session {
+                updated = await session.refreshWidgetDeckInBackground()
+            } else {
+                updated = await WidgetDeckBackgroundRefresher.performStandaloneRefresh()
+            }
+            #if canImport(WidgetKit)
+            WidgetCenter.shared.reloadTimelines(ofKind: WidgetDeckSharedStore.widgetKind)
+            #endif
+            completionHandler(updated ? .newData : .noData)
         }
     }
 }
@@ -29,6 +125,10 @@ struct RokBotApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
+        // Register the lightweight Swift runtime wrapper before AppSessionViewModel.bootstrap()
+        // runs so cold-launch Tailcat restoration never races with didFinishLaunching.
+        // No Go/CGo functions are invoked here.
+        NativeTailcatBootstrap.register()
         // Do NOT set UIWindow.appearance().backgroundColor globally — it paints
         // higher-windowLevel system windows (UITextEffectsWindow, UIRemoteKeyboardWindow)
         // opaque white after background/foreground snapshot transitions.
@@ -46,10 +146,31 @@ struct RokBotApp: App {
                 .environment(\.locale, effectiveLocale)
                 .environment(\.layoutDirection, layoutDirection)
                 .onOpenURL { url in
+                    #if DEBUG && canImport(ActivityKit)
+                    if url.scheme == "rokbot-local",
+                       url.host == "debug",
+                       url.path == "/live-activity" {
+                        let mode = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                            .queryItems?
+                            .first(where: { $0.name == "mode" })?
+                            .value ?? "all"
+                        LiveActivityController.shared.triggerDebugPreview(mode: mode)
+                        return
+                    }
+                    #endif
                     session.handleDeepLink(url)
                 }
                 .onChange(of: scenePhase) { _, phase in
                     session.handleScenePhase(phase)
+                    #if canImport(ActivityKit)
+                    LiveActivityController.shared.refreshState()
+                    LiveActivityController.shared.handlePendingIntentActionIfAny()
+                    LiveActivityController.shared.syncAgents(session: session, isBackgroundTransition: phase == .background)
+                    LiveActivityController.shared.syncVoiceCall(session: session)
+                    #endif
+                    if phase == .background && session.isPaired {
+                        appDelegate.scheduleNextWidgetBackgroundRefresh()
+                    }
                 }
         }
     }
@@ -58,6 +179,7 @@ struct RokBotApp: App {
 private struct RootContentView: View {
     @Bindable var session: AppSessionViewModel
     @State private var path: [AppRoute] = []
+    @State private var didHandleLaunchDebugArg: Bool = false
     @Environment(\.colorScheme) private var scheme
 
     enum AppRoute: Hashable {
@@ -119,6 +241,9 @@ private struct RootContentView: View {
                 }
                 .background(p.bgPaper.ignoresSafeArea())
                 .onChange(of: session.activeChatAgentId) { _, target in
+                    #if canImport(ActivityKit)
+                    LiveActivityController.shared.clearApprovalIfViewing(agentId: target)
+                    #endif
                     if let target, path.last != .chat(target) {
                         path = [.chat(target)]
                     } else if target == nil && !path.isEmpty {
@@ -149,11 +274,18 @@ private struct RootContentView: View {
                         .presentationDetents([.fraction(0.95)])
                         .presentationCornerRadius(RokBotRadius.sheet)
                 }
+                .fullScreenCover(isPresented: $session.isWorkbenchPresented) {
+                    PluginWorkbenchHubView(session: session)
+                        .environment(\.locale, effectiveLocale)
+                        .environment(\.layoutDirection, layoutDirection)
+                }
                 .fullScreenCover(isPresented: $session.isAvatarStylePresented) {
                     AvatarStyleView(session: session, targetAgentId: session.avatarStyleTargetAgentId)
                         .environment(\.locale, effectiveLocale)
                         .environment(\.layoutDirection, layoutDirection)
                 }
+            } else if session.isBootstrapping {
+                p.bgPaper.ignoresSafeArea()
             } else {
                 PairingView(session: session)
             }
@@ -199,7 +331,25 @@ private struct RootContentView: View {
         }
         .onAppear {
             syncWindowAppearance(scheme: scheme, appearance: session.appearance)
+            RokBotAppDelegate.shared?.boundSession = session
             LocalNotificationManager.shared.bindSession(session)
+            #if canImport(ActivityKit)
+            LiveActivityController.shared.bind(session: session)
+            LiveActivityController.shared.refreshState()
+            LiveActivityController.shared.syncAgents(session: session)
+            LiveActivityController.shared.syncVoiceCall(session: session)
+            #if DEBUG
+            if !didHandleLaunchDebugArg {
+                didHandleLaunchDebugArg = true
+                if let arg = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--debug-live-activity=") }) {
+                    let mode = String(arg.dropFirst("--debug-live-activity=".count))
+                    if !mode.isEmpty {
+                        LiveActivityController.shared.triggerDebugPreview(mode: mode)
+                    }
+                }
+            }
+            #endif
+            #endif
             session.backgroundTaskRunner = { work in
                 @MainActor final class BgTaskToken {
                     var id: UIBackgroundTaskIdentifier = .invalid
@@ -221,6 +371,11 @@ private struct RootContentView: View {
             session.onHostNotificationSettingsLoaded = { settings in
                 LocalNotificationManager.shared.syncFromHost(settings)
             }
+            session.onWidgetDeckUpdated = {
+                #if canImport(WidgetKit)
+                WidgetCenter.shared.reloadTimelines(ofKind: WidgetDeckSharedStore.widgetKind)
+                #endif
+            }
             session.onIncomingNotification = { notif in
                 LocalNotificationManager.shared.deliverLocal(
                     id: notif.id,
@@ -230,6 +385,9 @@ private struct RootContentView: View {
                     type: notif.type,
                     deepLink: notif.deepLink
                 )
+                #if canImport(ActivityKit)
+                LiveActivityController.shared.handleIncomingNotification(notif, session: session)
+                #endif
             }
             if session.isPaired {
                 Task { await LocalNotificationManager.shared.requestAuthorizationIfNeeded() }
@@ -255,6 +413,26 @@ private struct RootContentView: View {
                 LocalNotificationManager.shared.bindSession(session)
                 Task { await LocalNotificationManager.shared.requestAuthorizationIfNeeded() }
             }
+        }
+        .onChange(of: session.voiceCall.state) { _, _ in
+            #if canImport(ActivityKit)
+            LiveActivityController.shared.syncVoiceCall(session: session)
+            #endif
+        }
+        .onChange(of: session.voiceCall.isMuted) { _, _ in
+            #if canImport(ActivityKit)
+            LiveActivityController.shared.syncVoiceCall(session: session)
+            #endif
+        }
+        .onChange(of: session.voiceCall.botTranscript) { _, _ in
+            #if canImport(ActivityKit)
+            LiveActivityController.shared.syncVoiceCall(session: session)
+            #endif
+        }
+        .onChange(of: session.home.agents) { _, _ in
+            #if canImport(ActivityKit)
+            LiveActivityController.shared.syncAgents(session: session)
+            #endif
         }
         .onReceive(NotificationCenter.default.publisher(for: .rokBotOpenAgentFromNotification)) { note in
             if let agentId = note.userInfo?["agentId"] as? String, !agentId.isEmpty {

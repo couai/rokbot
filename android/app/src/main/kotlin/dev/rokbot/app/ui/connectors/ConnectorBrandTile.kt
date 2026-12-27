@@ -241,7 +241,9 @@ fun ConnectorBrandTile(
                 "lmstudio", "demo", "custom-oauth" -> DrawKeyOAuthGlyph(Modifier.size(size * 0.54f))
                 "aurora-theme" -> DrawSparkleGlyph(Modifier.size(size * 0.56f))
                 "prompt-templates" -> DrawDocsGlyph(Modifier.size(size * 0.54f))
-                "coding-agents" -> DrawCodeGlyph(Modifier.size(size * 0.56f))
+                "coding-workbench", "coding-agents" -> DrawTerminalGlyph(Modifier.size(size * 0.56f))
+                "markdown-exporter", "markdown-export" -> DrawMarkdownExportGlyph(Modifier.size(size * 0.56f))
+                "webhook-automator", "webhook" -> DrawWebhookGlyph(Modifier.size(size * 0.56f))
                 else -> {
                     if (fallbackIcon != null) {
                         Icon(
@@ -342,7 +344,18 @@ private fun resolveBrandTileSpec(key: String, name: String, fallbackTint: Color?
             true
         )
         "prompt-templates" -> BrandTileSpec(solidBrush(Color(0xFFF59E0B)), true)
-        "coding-agents" -> BrandTileSpec(solidBrush(Color(0xFF10B981)), true)
+        "coding-workbench", "coding-agents" -> BrandTileSpec(
+            Brush.linearGradient(listOf(Color(0xFF1E293B), Color(0xFF0F172A))),
+            true
+        )
+        "markdown-exporter", "markdown-export" -> BrandTileSpec(
+            Brush.linearGradient(listOf(Color(0xFF0EA5E9), Color(0xFF2563EB))),
+            true
+        )
+        "webhook-automator", "webhook" -> BrandTileSpec(
+            Brush.linearGradient(listOf(Color(0xFFF59E0B), Color(0xFFEA580C))),
+            true
+        )
         else -> {
             if (fallbackTint != null) {
                 BrandTileSpec(
@@ -1068,5 +1081,47 @@ private fun DrawCodeGlyph(modifier: Modifier) {
         drawPath(left, Color.White, style = Stroke(width = s, cap = StrokeCap.Round, join = StrokeJoin.Round))
         drawPath(right, Color.White, style = Stroke(width = s, cap = StrokeCap.Round, join = StrokeJoin.Round))
         drawLine(Color.White, Offset(w * 0.56f, h * 0.24f), Offset(w * 0.44f, h * 0.76f), s, StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun DrawMarkdownExportGlyph(modifier: Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val s = w * 0.09f
+        drawRoundRect(
+            color = Color.White,
+            topLeft = Offset(w * 0.18f, h * 0.12f),
+            size = Size(w * 0.64f, h * 0.76f),
+            cornerRadius = CornerRadius(w * 0.10f, w * 0.10f),
+            style = Stroke(width = s)
+        )
+        drawLine(Color.White, Offset(w * 0.50f, h * 0.30f), Offset(w * 0.50f, h * 0.68f), s, StrokeCap.Round)
+        val arrow = Path().apply {
+            moveTo(w * 0.34f, h * 0.54f)
+            lineTo(w * 0.50f, h * 0.70f)
+            lineTo(w * 0.66f, h * 0.54f)
+        }
+        drawPath(arrow, Color.White, style = Stroke(width = s, cap = StrokeCap.Round, join = StrokeJoin.Round))
+    }
+}
+
+@Composable
+private fun DrawWebhookGlyph(modifier: Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val bolt = Path().apply {
+            moveTo(w * 0.56f, h * 0.12f)
+            lineTo(w * 0.22f, h * 0.54f)
+            lineTo(w * 0.48f, h * 0.54f)
+            lineTo(w * 0.40f, h * 0.88f)
+            lineTo(w * 0.78f, h * 0.44f)
+            lineTo(w * 0.52f, h * 0.44f)
+            close()
+        }
+        drawPath(bolt, Color.White)
+        drawCircle(Color(0xFFFEF3C7), radius = w * 0.09f, center = Offset(w * 0.78f, h * 0.76f))
     }
 }

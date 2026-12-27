@@ -1,15 +1,28 @@
 /**
  * Unified DecisionProvider abstraction for dedicated decision, guardrail,
- * moderation, rerank, and fast classifier models (Google `:createDecision`,
- * OpenAI `/v1/moderations`, Cohere/Jina/SiliconFlow `/rerank`, and generic
- * single-label chat classifier fallback).
+ * moderation, rerank, and fast classifier models:
+ * - Google Gemini Decisions API (`POST /v1beta/decisions`, `gemini-decision-1` / `gemini-decision-2`)
+ * - OpenAI Decisions API (`POST /v1/decisions`, `gpt-6-luna`)
+ * - System-One Decisions API (`POST /v1/decisions` or `/systemone`, Microsoft `microsoft-decision-1`,
+ *   Liquid `d1-ultra`, TypeSafe `jev`, OpenRouter)
+ * - OpenAI Moderation (`POST /v1/moderations`)
+ * - Cohere / Jina / SiliconFlow / vLLM Rerank (`POST /rerank`)
+ * - Generic single-label chat classifier fallback
  */
 
 import { classifyModelModality } from '../model-catalog.js';
 import { joinUrl } from './sse-lines.js';
 import { ProviderError, type FetchLike, type LlmProvider } from './types.js';
 
-export type DecisionProviderKind = 'google-decision' | 'openai-moderation' | 'rerank' | 'chat-classifier';
+export type DecisionProviderKind =
+  | 'google-decision'
+  | 'openai-decision'
+  | 'systemone-decision'
+  | 'openai-moderation'
+  | 'rerank'
+  | 'chat-classifier';
+
+export type DedicatedDecisionProviderKind = Exclude<DecisionProviderKind, 'chat-classifier'>;
 
 export interface DecisionRequest {
   instruction?: string;
@@ -97,26 +110,73 @@ export function matchDecisionLabel(rawText: string, candidates?: readonly string
   return null;
 }
 
+function stripChatEndpointSuffix(url: string): string {
+  return url
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/chat\/completions$/i, '')
+    .replace(/\/responses$/i, '');
+}
+
+function hasVersionSegment(url: string): boolean {
+  try {
+    return /\/v\d+(?:beta)?(?:\/|$)/i.test(new URL(url).pathname);
+  } catch {
+    return /\/v\d+(?:beta)?(?:\/|$)/i.test(url);
+  }
+}
+
 /**
- * Normalizes a Google Gemini API base URL (including OpenAI-compat `/v1beta/openai`)
- * to the native `:createDecision` endpoint.
+ * Normalizes a Google Gemini API base URL (including OpenAI-compat `/v1beta/openai`
+ * or proxy `/v1`) to the native Google Decisions endpoint (`POST /v1beta/decisions`).
+ * Preserves explicit `:createDecision` or `/decisions` overrides verbatim.
  */
-export function resolveGoogleDecisionUrl(baseUrl: string, model: string, endpointUrl?: string): string {
+export function resolveGoogleDecisionUrl(baseUrl: string, _model: string, endpointUrl?: string): string {
   const override = endpointUrl?.trim();
-  if (override && !/\/(?:rerank|moderations)(?:$|\?)/i.test(override)) {
-    if (override.toLowerCase().includes(':createdecision')) {
+  if (override && !/\/(?:rerank|moderations|systemone)(?:$|\?)/i.test(override)) {
+    if (override.toLowerCase().includes(':createdecision') || /\/decisions(?:$|\?)/i.test(override)) {
       return override;
     }
     baseUrl = override;
   }
-  let norm = baseUrl.trim().replace(/\/+$/, '');
-  norm = norm.replace(/\/chat\/completions$/i, '').replace(/\/responses$/i, '');
-  norm = norm.replace(/\/openai$/i, '').replace(/\/+$/, '');
-  if (!/\/v1(?:beta)?$/i.test(norm)) {
-    norm = `${norm}/v1beta`;
+  let norm = stripChatEndpointSuffix(baseUrl);
+  if (/\/decisions$/i.test(norm)) return norm;
+  norm = norm
+    .replace(/\/openai$/i, '')
+    .replace(/\/v1beta$/i, '')
+    .replace(/\/v1$/i, '')
+    .replace(/\/+$/, '');
+  return `${norm}/v1beta/decisions`;
+}
+
+/**
+ * Normalizes a base URL or explicit endpoint override to an OpenAI Decisions API
+ * endpoint (`POST /v1/decisions`, e.g. `gpt-6-luna`).
+ */
+export function resolveOpenAiDecisionUrl(baseUrl: string, endpointUrl?: string): string {
+  const override = endpointUrl?.trim();
+  if (override && !/\/(?:rerank|moderations|systemone)(?:$|\?)|:createdecision|\/v1beta\/decisions/i.test(override)) {
+    if (/\/decisions(?:$|\?)/i.test(override)) return override;
+    baseUrl = override;
   }
-  const cleanModel = model.trim().replace(/^models\//i, '');
-  return `${norm}/models/${encodeURIComponent(cleanModel)}:createDecision`;
+  const normBase = stripChatEndpointSuffix(baseUrl);
+  if (/\/decisions$/i.test(normBase)) return normBase;
+  return hasVersionSegment(normBase) ? `${normBase}/decisions` : `${normBase}/v1/decisions`;
+}
+
+/**
+ * Normalizes a base URL or explicit endpoint override to a System-One Decisions API
+ * endpoint (`POST /v1/decisions` or `/systemone`, e.g. Microsoft Foundry, OpenRouter, Liquid AI).
+ */
+export function resolveSystemOneDecisionUrl(baseUrl: string, endpointUrl?: string): string {
+  const override = endpointUrl?.trim();
+  if (override && !/\/(?:rerank|moderations)(?:$|\?)|:createdecision|\/v1beta\/decisions/i.test(override)) {
+    if (/\/(?:decisions|systemone)(?:$|\?)/i.test(override)) return override;
+    baseUrl = override;
+  }
+  const normBase = stripChatEndpointSuffix(baseUrl);
+  if (/\/(?:decisions|systemone)$/i.test(normBase)) return normBase;
+  return hasVersionSegment(normBase) ? `${normBase}/decisions` : `${normBase}/v1/decisions`;
 }
 
 /**
@@ -125,12 +185,8 @@ export function resolveGoogleDecisionUrl(baseUrl: string, model: string, endpoin
  */
 export function resolveRerankUrl(baseUrl: string, endpointUrl?: string): string {
   const override = endpointUrl?.trim();
-  if (override && !/\/moderations(?:$|\?)|:createdecision/i.test(override)) return override;
-  const normBase = baseUrl
-    .trim()
-    .replace(/\/+$/, '')
-    .replace(/\/chat\/completions$/i, '')
-    .replace(/\/responses$/i, '');
+  if (override && !/\/(?:moderations|decisions|systemone)(?:$|\?)|:createdecision/i.test(override)) return override;
+  const normBase = stripChatEndpointSuffix(baseUrl);
   if (/\/rerank$/i.test(normBase)) return normBase;
   return joinUrl(normBase, '/rerank');
 }
@@ -145,6 +201,9 @@ export function detectDecisionProviderKind(
   modelId: string,
   hints?: { supportedGenerationMethods?: string[] },
 ): DecisionProviderKind {
+  const lowId = modelId.trim().toLowerCase();
+  const bare = lowId.includes('/') ? lowId.slice(lowId.lastIndexOf('/') + 1) : lowId;
+
   // 1) Explicit model-ID / capability matches win over provider-level URL hints.
   if (/(?:^|\/)(?:omni-moderation|text-moderation)/i.test(modelId)) {
     return 'openai-moderation';
@@ -155,12 +214,31 @@ export function detectDecisionProviderKind(
   if (/(?:^|\/)gemini-decision/i.test(modelId) || hasCreateDecision) {
     return 'google-decision';
   }
+  if (/^gpt-[a-z0-9._-]+-luna(?:$|-)/.test(bare)) {
+    return 'openai-decision';
+  }
+  if (
+    bare === 'microsoft-decision' ||
+    bare.startsWith('microsoft-decision-') ||
+    bare === 'd1-ultra' ||
+    bare === 'd1-mini' ||
+    bare.startsWith('d1-ultra-') ||
+    bare.startsWith('d1-mini-') ||
+    lowId.startsWith('liquid/d1-') ||
+    bare === 'jev' ||
+    bare.startsWith('jev-') ||
+    bare === 'decider' ||
+    lowId.endsWith('/clef')
+  ) {
+    return 'systemone-decision';
+  }
   if (/(?:^|\/|-)rerank/i.test(modelId)) {
     return 'rerank';
   }
 
   // 2) Provider-level extraEndpoints.decision / baseUrl heuristics for generic model IDs.
   const customDecisionEp = (cfg.extraEndpoints?.decision ?? '').toLowerCase();
+  const lowBase = (cfg.baseUrl ?? '').toLowerCase();
   if (
     customDecisionEp.includes('/rerank') ||
     (classifyModelModality(modelId) === 'decision' &&
@@ -170,10 +248,21 @@ export function detectDecisionProviderKind(
   }
   if (
     customDecisionEp.includes(':createdecision') ||
-    ((cfg.baseUrl ?? '').toLowerCase().includes('generativelanguage.googleapis.com') &&
+    customDecisionEp.includes('/v1beta/decisions') ||
+    (lowBase.includes('generativelanguage.googleapis.com') &&
       classifyModelModality(modelId) === 'decision')
   ) {
     return 'google-decision';
+  }
+  if (
+    customDecisionEp.includes('/systemone') ||
+    (customDecisionEp.includes('/decisions') &&
+      (lowBase.includes('openrouter.ai') || lowBase.includes('foundry') || lowBase.includes('azure')))
+  ) {
+    return 'systemone-decision';
+  }
+  if (customDecisionEp.includes('/decisions')) {
+    return 'openai-decision';
   }
   if (customDecisionEp.includes('/moderations')) {
     return 'openai-moderation';
@@ -223,9 +312,113 @@ function buildClassifierSystemInstruction(instruction?: string, candidates?: rea
   return parts.join('\n');
 }
 
-function extractGoogleDecisionTextAndScore(json: unknown): { text: string; score?: number } {
+function extractAnswerRecordTextAndScore(
+  rec: Record<string, unknown>,
+  candidates?: readonly string[],
+): { text: string; score?: number } {
+  const confidence =
+    typeof rec.confidence === 'number' && Number.isFinite(rec.confidence) ? rec.confidence : undefined;
+  const probs =
+    rec.probabilities && typeof rec.probabilities === 'object' && !Array.isArray(rec.probabilities)
+      ? (rec.probabilities as Record<string, unknown>)
+      : undefined;
+
+  if (typeof rec.choice === 'string' && rec.choice.trim()) {
+    const choice = rec.choice.trim();
+    const choiceProb =
+      probs && typeof probs[choice] === 'number' && Number.isFinite(probs[choice] as number)
+        ? (probs[choice] as number)
+        : undefined;
+    const score = confidence ?? choiceProb;
+    return { text: choice, ...(score !== undefined ? { score } : {}) };
+  }
+
+  const boolProb =
+    typeof rec.noul === 'number' && Number.isFinite(rec.noul)
+      ? rec.noul
+      : typeof rec.probability === 'number' && Number.isFinite(rec.probability)
+        ? rec.probability
+        : undefined;
+  if (boolProb !== undefined) {
+    const pos = candidates && candidates.length >= 1 ? candidates[0]! : 'YES';
+    const neg = candidates && candidates.length >= 2 ? candidates[1]! : 'NO';
+    const text = boolProb >= 0.5 ? pos : neg;
+    const score = confidence ?? boolProb;
+    return { text, score };
+  }
+
+  const boolAnswer =
+    typeof rec.value === 'boolean'
+      ? rec.value
+      : typeof rec.answer === 'boolean'
+        ? rec.answer
+        : undefined;
+  if (boolAnswer !== undefined) {
+    const pos = candidates && candidates.length >= 1 ? candidates[0]! : 'YES';
+    const neg = candidates && candidates.length >= 2 ? candidates[1]! : 'NO';
+    const text = boolAnswer ? pos : neg;
+    const score = confidence ?? (boolAnswer ? 1 : 0);
+    return { text, score };
+  }
+
+  if (typeof rec.score === 'number' && Number.isFinite(rec.score)) {
+    const legendObj =
+      rec.legend && typeof rec.legend === 'object' && !Array.isArray(rec.legend)
+        ? (rec.legend as Record<string, unknown>)
+        : undefined;
+    const roundedKey = String(Math.round(rec.score));
+    const legendText =
+      typeof rec.legend === 'string' && rec.legend.trim()
+        ? rec.legend.trim()
+        : legendObj && typeof legendObj[roundedKey] === 'string'
+          ? String(legendObj[roundedKey]).trim()
+          : String(rec.score);
+    return { text: legendText, score: confidence ?? rec.score };
+  }
+
+  const fallbackText =
+    (typeof rec.label === 'string' && rec.label) ||
+    (typeof rec.decision === 'string' && rec.decision) ||
+    (typeof rec.text === 'string' && rec.text) ||
+    '';
+  if (fallbackText.trim()) {
+    const score =
+      confidence ?? (typeof rec.score === 'number' && Number.isFinite(rec.score) ? rec.score : undefined);
+    return { text: fallbackText.trim(), ...(score !== undefined ? { score } : {}) };
+  }
+  return { text: '' };
+}
+
+function extractDecisionsApiTextAndScore(
+  json: unknown,
+  candidates?: readonly string[],
+): { text: string; score?: number } {
   if (!json || typeof json !== 'object') return { text: '' };
   const obj = json as Record<string, unknown>;
+
+  if (obj.answers && typeof obj.answers === 'object' && !Array.isArray(obj.answers)) {
+    const answersMap = obj.answers as Record<string, unknown>;
+    const rawAns = answersMap.decision ?? Object.values(answersMap)[0];
+    if (rawAns && typeof rawAns === 'object' && !Array.isArray(rawAns)) {
+      const extracted = extractAnswerRecordTextAndScore(rawAns as Record<string, unknown>, candidates);
+      if (extracted.text) return extracted;
+    }
+  }
+
+  if (Array.isArray(obj.answers) && obj.answers.length > 0) {
+    const matched =
+      obj.answers.find(
+        (item) =>
+          item &&
+          typeof item === 'object' &&
+          !Array.isArray(item) &&
+          (item as Record<string, unknown>).name === 'decision',
+      ) ?? obj.answers[0];
+    if (matched && typeof matched === 'object' && !Array.isArray(matched)) {
+      const extracted = extractAnswerRecordTextAndScore(matched as Record<string, unknown>, candidates);
+      if (extracted.text) return extracted;
+    }
+  }
 
   const directCandidates = [obj.decision, obj.label, obj.result];
   for (const val of directCandidates) {
@@ -258,19 +451,8 @@ function extractGoogleDecisionTextAndScore(json: unknown): { text: string; score
     const first = obj.decisions[0];
     if (typeof first === 'string' && first.trim()) return { text: first.trim() };
     if (first && typeof first === 'object') {
-      const rec = first as Record<string, unknown>;
-      const txt =
-        (typeof rec.label === 'string' && rec.label) ||
-        (typeof rec.decision === 'string' && rec.decision) ||
-        (typeof rec.text === 'string' && rec.text) ||
-        '';
-      const score =
-        typeof rec.score === 'number' && Number.isFinite(rec.score)
-          ? rec.score
-          : typeof rec.confidence === 'number' && Number.isFinite(rec.confidence)
-            ? rec.confidence
-            : undefined;
-      if (txt.trim()) return { text: txt.trim(), ...(score !== undefined ? { score } : {}) };
+      const extracted = extractAnswerRecordTextAndScore(first as Record<string, unknown>, candidates);
+      if (extracted.text) return extracted;
     }
   }
 
@@ -287,6 +469,26 @@ function extractGoogleDecisionTextAndScore(json: unknown): { text: string; score
   return { text: '' };
 }
 
+function buildNoulOrChoiceQuestion(req: DecisionRequest): Record<string, unknown> {
+  const instructions = req.instruction?.trim() || 'Select the best matching option for the input.';
+  const cands = (req.candidates ?? []).map((c) => c.trim()).filter(Boolean);
+  if (cands.length >= 2) {
+    const criteria: Record<string, string> = {};
+    for (const c of cands) {
+      criteria[c] = c;
+    }
+    return {
+      type: 'choice',
+      instructions,
+      criteria,
+    };
+  }
+  return {
+    type: 'noul',
+    instructions,
+  };
+}
+
 export function createGoogleDecisionProvider(
   cfg: {
     id: string;
@@ -301,6 +503,8 @@ export function createGoogleDecisionProvider(
 ): DecisionProvider {
   const fetchFn = fetchImpl ?? (globalThis.fetch as FetchLike);
   const url = resolveGoogleDecisionUrl(cfg.baseUrl, cfg.model, cfg.endpointUrl);
+  const cleanModel = cfg.model.trim().replace(/^models\//i, '');
+  const useLegacyCreateDecision = url.toLowerCase().includes(':createdecision');
 
   return {
     id: cfg.id,
@@ -322,12 +526,22 @@ export function createGoogleDecisionProvider(
             headers['x-goog-api-key'] = cfg.apiKey;
           }
         }
-        const sysText = buildClassifierSystemInstruction(req.instruction, req.candidates);
-        const body: Record<string, unknown> = {
-          contents: [{ role: 'user', parts: [{ text: req.input }] }],
-          ...(sysText ? { systemInstruction: { parts: [{ text: sysText }] } } : {}),
-          ...(req.candidates && req.candidates.length > 0 ? { candidates: [...req.candidates] } : {}),
-        };
+        const body: Record<string, unknown> = useLegacyCreateDecision
+          ? (() => {
+              const sysText = buildClassifierSystemInstruction(req.instruction, req.candidates);
+              return {
+                contents: [{ role: 'user', parts: [{ text: req.input }] }],
+                ...(sysText ? { systemInstruction: { parts: [{ text: sysText }] } } : {}),
+                ...(req.candidates && req.candidates.length > 0 ? { candidates: [...req.candidates] } : {}),
+              };
+            })()
+          : {
+              model: cleanModel,
+              input: req.input,
+              questions: {
+                decision: buildNoulOrChoiceQuestion(req),
+              },
+            };
 
         const resp = await fetchFn(url, {
           method: 'POST',
@@ -338,20 +552,164 @@ export function createGoogleDecisionProvider(
         if (!resp.ok) {
           const errText = await resp.text().catch(() => '');
           throw new ProviderError(
-            `Google createDecision failed (HTTP ${resp.status}): ${errText.slice(0, 300)}`,
+            `Google Decisions failed (HTTP ${resp.status}): ${errText.slice(0, 300)}`,
             resp.status,
             resp.status >= 500 || resp.status === 429,
             cfg.id,
           );
         }
         const json = (await resp.json()) as unknown;
-        const extracted = extractGoogleDecisionTextAndScore(json);
+        const extracted = extractDecisionsApiTextAndScore(json, req.candidates);
         const label = matchDecisionLabel(extracted.text, req.candidates);
         return {
           label,
           ...(extracted.text ? { rawLabel: extracted.text } : {}),
           ...(extracted.score !== undefined ? { score: extracted.score } : {}),
           providerKind: 'google-decision',
+          model: cfg.model,
+          latencyMs: Date.now() - startMs,
+          raw: json,
+        };
+      } finally {
+        cleanup();
+      }
+    },
+  };
+}
+
+export function createOpenAiDecisionProvider(
+  cfg: {
+    id: string;
+    model: string;
+    baseUrl: string;
+    apiKey?: string;
+    headers?: Record<string, string>;
+    endpointUrl?: string;
+  },
+  fetchImpl?: FetchLike,
+): DecisionProvider {
+  const fetchFn = fetchImpl ?? (globalThis.fetch as FetchLike);
+  const url = resolveOpenAiDecisionUrl(cfg.baseUrl, cfg.endpointUrl);
+
+  return {
+    id: cfg.id,
+    kind: 'openai-decision',
+    model: cfg.model,
+    async decide(req: DecisionRequest): Promise<DecisionResult> {
+      const startMs = Date.now();
+      const { signal, cleanup } = createTimedSignal(req.timeoutMs, req.signal);
+      try {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          ...(cfg.headers ?? {}),
+        };
+        if (cfg.apiKey) {
+          headers.Authorization = `Bearer ${cfg.apiKey}`;
+        }
+        const cands = (req.candidates ?? []).map((c) => c.trim()).filter(Boolean);
+        const instructions = req.instruction?.trim() || 'Select the best matching option for the input.';
+        const question =
+          cands.length >= 2
+            ? { name: 'decision', type: 'choice', instructions, choices: cands }
+            : { name: 'decision', type: 'predicate', instructions };
+        const resp = await fetchFn(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model: cfg.model,
+            input: req.input,
+            questions: [question],
+          }),
+          signal,
+        });
+        if (!resp.ok) {
+          const errText = await resp.text().catch(() => '');
+          throw new ProviderError(
+            `OpenAI Decisions failed (HTTP ${resp.status}): ${errText.slice(0, 300)}`,
+            resp.status,
+            resp.status >= 500 || resp.status === 429,
+            cfg.id,
+          );
+        }
+        const json = (await resp.json()) as unknown;
+        const extracted = extractDecisionsApiTextAndScore(json, req.candidates);
+        const label = matchDecisionLabel(extracted.text, req.candidates);
+        return {
+          label,
+          ...(extracted.text ? { rawLabel: extracted.text } : {}),
+          ...(extracted.score !== undefined ? { score: extracted.score } : {}),
+          providerKind: 'openai-decision',
+          model: cfg.model,
+          latencyMs: Date.now() - startMs,
+          raw: json,
+        };
+      } finally {
+        cleanup();
+      }
+    },
+  };
+}
+
+export function createSystemOneDecisionProvider(
+  cfg: {
+    id: string;
+    model: string;
+    baseUrl: string;
+    apiKey?: string;
+    headers?: Record<string, string>;
+    endpointUrl?: string;
+  },
+  fetchImpl?: FetchLike,
+): DecisionProvider {
+  const fetchFn = fetchImpl ?? (globalThis.fetch as FetchLike);
+  const url = resolveSystemOneDecisionUrl(cfg.baseUrl, cfg.endpointUrl);
+
+  return {
+    id: cfg.id,
+    kind: 'systemone-decision',
+    model: cfg.model,
+    async decide(req: DecisionRequest): Promise<DecisionResult> {
+      const startMs = Date.now();
+      const { signal, cleanup } = createTimedSignal(req.timeoutMs, req.signal);
+      try {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          ...(cfg.headers ?? {}),
+        };
+        if (cfg.apiKey) {
+          headers.Authorization = `Bearer ${cfg.apiKey}`;
+        }
+        const resp = await fetchFn(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model: cfg.model,
+            state: req.input,
+            questions: {
+              decision: buildNoulOrChoiceQuestion(req),
+            },
+          }),
+          signal,
+        });
+        if (!resp.ok) {
+          const errText = await resp.text().catch(() => '');
+          throw new ProviderError(
+            `System-One Decisions failed (HTTP ${resp.status}): ${errText.slice(0, 300)}`,
+            resp.status,
+            resp.status >= 500 || resp.status === 429,
+            cfg.id,
+          );
+        }
+        const json = (await resp.json()) as unknown;
+        const extracted = extractDecisionsApiTextAndScore(json, req.candidates);
+        const label = matchDecisionLabel(extracted.text, req.candidates);
+        return {
+          label,
+          ...(extracted.text ? { rawLabel: extracted.text } : {}),
+          ...(extracted.score !== undefined ? { score: extracted.score } : {}),
+          providerKind: 'systemone-decision',
           model: cfg.model,
           latencyMs: Date.now() - startMs,
           raw: json,
@@ -382,7 +740,7 @@ export function createOpenAiModerationProvider(
     .replace(/\/responses$/i, '');
   const modOverride = cfg.endpointUrl?.trim();
   const url =
-    modOverride && !/\/rerank(?:$|\?)|:createdecision/i.test(modOverride)
+    modOverride && !/\/(?:rerank|decisions|systemone)(?:$|\?)|:createdecision/i.test(modOverride)
       ? modOverride
       : joinUrl(normBase, '/moderations');
 
@@ -597,4 +955,36 @@ export function createChatClassifierDecisionProvider(cfg: {
       }
     },
   };
+}
+
+export function createDedicatedDecisionProvider(
+  kind: DedicatedDecisionProviderKind,
+  cfg: {
+    id: string;
+    model: string;
+    baseUrl: string;
+    apiKey?: string;
+    authMode?: 'api-key' | 'oauth';
+    headers?: Record<string, string>;
+    endpointUrl?: string;
+    minScore?: number;
+  },
+  fetchImpl?: FetchLike,
+): DecisionProvider {
+  switch (kind) {
+    case 'google-decision':
+      return createGoogleDecisionProvider(cfg, fetchImpl);
+    case 'openai-decision':
+      return createOpenAiDecisionProvider(cfg, fetchImpl);
+    case 'systemone-decision':
+      return createSystemOneDecisionProvider(cfg, fetchImpl);
+    case 'openai-moderation':
+      return createOpenAiModerationProvider(cfg, fetchImpl);
+    case 'rerank':
+      return createRerankDecisionProvider(cfg, fetchImpl);
+    default: {
+      const _exhaustive: never = kind;
+      throw new Error(`Unsupported dedicated decision provider kind: ${String(_exhaustive)}`);
+    }
+  }
 }

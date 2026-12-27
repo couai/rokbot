@@ -52,9 +52,11 @@ import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -67,6 +69,13 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventTimeoutCancellationException
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.IntrinsicMeasurable
+import androidx.compose.ui.layout.IntrinsicMeasureScope
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasurePolicy
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -88,6 +97,10 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
@@ -3334,6 +3347,372 @@ internal fun resolveTableColumnAlignment(table: MarkdownBlock.Table, colIdx: Int
     return declared
 }
 
+internal fun computeTableColumnWidths(
+    intrinsicCellWidths: List<List<Int>>,
+    colCount: Int,
+    minColWidthPx: Int,
+    maxColWidthPx: Int,
+    dividerPx: Int,
+    minTotalWidthPx: Int = 0
+): IntArray {
+    if (colCount <= 0) return IntArray(0)
+    val safeMin = minColWidthPx.coerceAtLeast(0)
+    val safeMax = maxColWidthPx.coerceAtLeast(safeMin)
+    val safeDivider = dividerPx.coerceAtLeast(0)
+    val widths = IntArray(colCount) { c ->
+        var rawMax = 0
+        for (row in intrinsicCellWidths) {
+            val candidate = row.getOrElse(c) { 0 }.coerceAtLeast(0)
+            if (candidate > rawMax) rawMax = candidate
+        }
+        rawMax.coerceIn(safeMin, safeMax)
+    }
+    if (minTotalWidthPx > 0) {
+        val dividersTotal = safeDivider * (colCount - 1)
+        val naturalTotal = widths.sum() + dividersTotal
+        if (naturalTotal < minTotalWidthPx) {
+            val extra = minTotalWidthPx - naturalTotal
+            val currentSum = widths.sum()
+            if (currentSum == 0) {
+                val base = extra / colCount
+                val remainder = extra % colCount
+                for (c in 0 until colCount) {
+                    widths[c] = base
+                }
+                widths[colCount - 1] += remainder
+            } else {
+                var allocated = 0
+                for (c in 0 until colCount) {
+                    val share = ((extra.toLong() * widths[c].toLong()) / currentSum.toLong()).toInt()
+                    widths[c] += share
+                    allocated += share
+                }
+                widths[colCount - 1] += extra - allocated
+            }
+        }
+    }
+    return widths
+}
+
+internal fun resolveTableMinTotalWidthPx(
+    explicitMinTotalWidthPx: Int,
+    fallbackWidthPx: Int
+): Int = if (explicitMinTotalWidthPx > 0) {
+    explicitMinTotalWidthPx
+} else {
+    fallbackWidthPx.takeIf { it != Constraints.Infinity && it > 0 } ?: 0
+}
+
+internal class MarkdownTableGridGeometry {
+    var colOffsets: IntArray = IntArray(0)
+    var colWidths: IntArray = IntArray(0)
+    var rowOffsets: IntArray = IntArray(0)
+    var rowHeights: IntArray = IntArray(0)
+    var contentWidth: Int = 0
+    var contentHeight: Int = 0
+    private var rawVersion: Int = 0
+    var version: Int by mutableIntStateOf(0)
+        private set
+
+    fun update(
+        newColOffsets: IntArray,
+        newColWidths: IntArray,
+        newRowOffsets: IntArray,
+        newRowHeights: IntArray,
+        newContentWidth: Int,
+        newContentHeight: Int
+    ) {
+        val changed = rawVersion == 0 ||
+            contentWidth != newContentWidth ||
+            contentHeight != newContentHeight ||
+            !colOffsets.contentEquals(newColOffsets) ||
+            !colWidths.contentEquals(newColWidths) ||
+            !rowOffsets.contentEquals(newRowOffsets) ||
+            !rowHeights.contentEquals(newRowHeights)
+        colOffsets = newColOffsets
+        colWidths = newColWidths
+        rowOffsets = newRowOffsets
+        rowHeights = newRowHeights
+        contentWidth = newContentWidth
+        contentHeight = newContentHeight
+        if (changed) {
+            rawVersion++
+            version = rawVersion
+        }
+    }
+}
+
+internal class MarkdownTableGridMeasurePolicy(
+    private val rowCount: Int,
+    private val colCount: Int,
+    private val minColWidthPx: Int,
+    private val maxColWidthPx: Int,
+    private val dividerPx: Int,
+    private val minTotalWidthPx: Int,
+    private val geometry: MarkdownTableGridGeometry
+) : MeasurePolicy {
+
+    override fun MeasureScope.measure(
+        measurables: List<Measurable>,
+        constraints: Constraints
+    ): MeasureResult {
+        val cellCount = rowCount * colCount
+        if (cellCount == 0 || measurables.size < cellCount) {
+            geometry.update(IntArray(0), IntArray(0), IntArray(0), IntArray(0), 0, 0)
+            return layout(0, 0) {}
+        }
+        val effectiveMinTotalWidthPx = resolveTableMinTotalWidthPx(
+            explicitMinTotalWidthPx = minTotalWidthPx,
+            fallbackWidthPx = constraints.minWidth
+        )
+        val intrinsicWidths = List(rowCount) { r ->
+            List(colCount) { c ->
+                measurables[r * colCount + c].maxIntrinsicWidth(Constraints.Infinity)
+            }
+        }
+        val colWidths = computeTableColumnWidths(
+            intrinsicCellWidths = intrinsicWidths,
+            colCount = colCount,
+            minColWidthPx = minColWidthPx,
+            maxColWidthPx = maxColWidthPx,
+            dividerPx = dividerPx,
+            minTotalWidthPx = effectiveMinTotalWidthPx
+        )
+        val placeables = Array(rowCount) { r ->
+            Array(colCount) { c ->
+                val colWidth = colWidths[c]
+                measurables[r * colCount + c].measure(
+                    Constraints(
+                        minWidth = colWidth,
+                        maxWidth = colWidth,
+                        minHeight = 0,
+                        maxHeight = Constraints.Infinity
+                    )
+                )
+            }
+        }
+        val rowHeights = IntArray(rowCount) { r ->
+            var maxHeight = 0
+            for (c in 0 until colCount) {
+                val h = placeables[r][c].height
+                if (h > maxHeight) maxHeight = h
+            }
+            maxHeight
+        }
+        val colOffsets = IntArray(colCount)
+        var x = 0
+        for (c in 0 until colCount) {
+            colOffsets[c] = x
+            x += colWidths[c] + dividerPx
+        }
+        val totalWidth = x - dividerPx
+        val rowOffsets = IntArray(rowCount)
+        var y = 0
+        for (r in 0 until rowCount) {
+            rowOffsets[r] = y
+            y += rowHeights[r] + dividerPx
+        }
+        val totalHeight = y - dividerPx
+        geometry.update(colOffsets, colWidths, rowOffsets, rowHeights, totalWidth, totalHeight)
+        val width = constraints.constrainWidth(totalWidth)
+        val height = constraints.constrainHeight(totalHeight)
+        return layout(width, height) {
+            for (r in 0 until rowCount) {
+                val rowTop = rowOffsets[r]
+                val rowHeight = rowHeights[r]
+                for (c in 0 until colCount) {
+                    val placeable = placeables[r][c]
+                    placeable.place(
+                        x = colOffsets[c],
+                        y = rowTop + (rowHeight - placeable.height) / 2
+                    )
+                }
+            }
+        }
+    }
+
+    override fun IntrinsicMeasureScope.minIntrinsicWidth(
+        measurables: List<IntrinsicMeasurable>,
+        height: Int
+    ): Int = computeIntrinsicWidth(measurables, height)
+
+    override fun IntrinsicMeasureScope.maxIntrinsicWidth(
+        measurables: List<IntrinsicMeasurable>,
+        height: Int
+    ): Int = computeIntrinsicWidth(measurables, height)
+
+    override fun IntrinsicMeasureScope.minIntrinsicHeight(
+        measurables: List<IntrinsicMeasurable>,
+        width: Int
+    ): Int = computeIntrinsicHeight(measurables, width)
+
+    override fun IntrinsicMeasureScope.maxIntrinsicHeight(
+        measurables: List<IntrinsicMeasurable>,
+        width: Int
+    ): Int = computeIntrinsicHeight(measurables, width)
+
+    private fun computeIntrinsicWidth(
+        measurables: List<IntrinsicMeasurable>,
+        height: Int
+    ): Int {
+        if (rowCount <= 0 || colCount <= 0 || measurables.size < rowCount * colCount) return 0
+        val intrinsicWidths = List(rowCount) { r ->
+            List(colCount) { c ->
+                measurables[r * colCount + c].maxIntrinsicWidth(height).coerceAtLeast(0)
+            }
+        }
+        val colWidths = computeTableColumnWidths(
+            intrinsicCellWidths = intrinsicWidths,
+            colCount = colCount,
+            minColWidthPx = minColWidthPx,
+            maxColWidthPx = maxColWidthPx,
+            dividerPx = dividerPx,
+            minTotalWidthPx = minTotalWidthPx
+        )
+        return colWidths.sum() + dividerPx * (colCount - 1)
+    }
+
+    private fun computeIntrinsicHeight(
+        measurables: List<IntrinsicMeasurable>,
+        width: Int
+    ): Int {
+        if (rowCount <= 0 || colCount <= 0 || measurables.size < rowCount * colCount) return 0
+        val intrinsicWidths = List(rowCount) { r ->
+            List(colCount) { c ->
+                measurables[r * colCount + c].maxIntrinsicWidth(Constraints.Infinity).coerceAtLeast(0)
+            }
+        }
+        val effectiveMinTotalWidthPx = resolveTableMinTotalWidthPx(
+            explicitMinTotalWidthPx = minTotalWidthPx,
+            fallbackWidthPx = width
+        )
+        val colWidths = computeTableColumnWidths(
+            intrinsicCellWidths = intrinsicWidths,
+            colCount = colCount,
+            minColWidthPx = minColWidthPx,
+            maxColWidthPx = maxColWidthPx,
+            dividerPx = dividerPx,
+            minTotalWidthPx = effectiveMinTotalWidthPx
+        )
+        var totalHeight = 0
+        for (r in 0 until rowCount) {
+            var maxHeight = 0
+            for (c in 0 until colCount) {
+                val h = measurables[r * colCount + c].maxIntrinsicHeight(colWidths[c])
+                if (h > maxHeight) maxHeight = h
+            }
+            totalHeight += maxHeight
+        }
+        return totalHeight + dividerPx * (rowCount - 1)
+    }
+}
+
+@Composable
+private fun MarkdownTableGrid(
+    table: MarkdownBlock.Table,
+    resolvedAlignments: List<TableAlign>,
+    textColor: Color,
+    dividerColor: Color,
+    minColWidth: Dp = 72.dp,
+    maxColWidth: Dp = 240.dp,
+    minTotalWidthPx: Int = 0,
+    allAgents: List<AgentSummary> = emptyList(),
+    gatewayUrl: String? = null,
+    onClickBotChip: ((AgentSummary) -> Unit)? = null,
+    findQuery: String = "",
+    isActiveFindEntry: Boolean = false,
+    activeOccurrenceIndex: Int = 0,
+    modifier: Modifier = Modifier
+) {
+    val hasHeaders = table.headers.isNotEmpty()
+    val colCount = maxOf(table.headers.size, table.rows.maxOfOrNull { it.size } ?: 0)
+    val rowCount = (if (hasHeaders) 1 else 0) + table.rows.size
+    if (rowCount == 0 || colCount == 0) return
+
+    val density = LocalDensity.current
+    val dividerThickness = 0.6.dp
+    val dividerPx = with(density) { dividerThickness.roundToPx().coerceAtLeast(1) }
+    val minColWidthPx = with(density) { minColWidth.roundToPx() }
+    val maxColWidthPx = with(density) { maxColWidth.roundToPx() }.coerceAtLeast(minColWidthPx)
+    val geometry = remember { MarkdownTableGridGeometry() }
+    val measurePolicy = remember(
+        geometry,
+        rowCount,
+        colCount,
+        minColWidthPx,
+        maxColWidthPx,
+        dividerPx,
+        minTotalWidthPx
+    ) {
+        MarkdownTableGridMeasurePolicy(
+            rowCount = rowCount,
+            colCount = colCount,
+            minColWidthPx = minColWidthPx,
+            maxColWidthPx = maxColWidthPx,
+            dividerPx = dividerPx,
+            minTotalWidthPx = minTotalWidthPx,
+            geometry = geometry
+        )
+    }
+
+    Layout(
+        content = {
+            for (r in 0 until rowCount) {
+                val isHeader = hasHeaders && r == 0
+                val rowCells = if (isHeader) {
+                    table.headers
+                } else {
+                    val bodyIndex = r - if (hasHeaders) 1 else 0
+                    table.rows.getOrElse(bodyIndex) { emptyList() }
+                }
+                for (c in 0 until colCount) {
+                    TableCellBox(
+                        rawText = rowCells.getOrElse(c) { "" },
+                        textColor = textColor,
+                        isHeader = isHeader,
+                        align = resolvedAlignments.getOrElse(c) { TableAlign.LEFT },
+                        allAgents = allAgents,
+                        gatewayUrl = gatewayUrl,
+                        onClickBotChip = onClickBotChip,
+                        findQuery = findQuery,
+                        isActiveFindEntry = isActiveFindEntry,
+                        activeOccurrenceIndex = activeOccurrenceIndex
+                    )
+                }
+            }
+        },
+        measurePolicy = measurePolicy,
+        modifier = modifier.drawWithContent {
+            drawContent()
+            if (geometry.version == 0) return@drawWithContent
+            val contentWidth = geometry.contentWidth.toFloat()
+            val contentHeight = geometry.contentHeight.toFloat()
+            if (contentWidth <= 0f || contentHeight <= 0f) return@drawWithContent
+            val strokeWidth = dividerThickness.toPx()
+            val colOffsets = geometry.colOffsets
+            val rowOffsets = geometry.rowOffsets
+            for (c in 1 until colOffsets.size) {
+                val lineX = colOffsets[c] - dividerPx / 2f
+                drawLine(
+                    color = dividerColor,
+                    start = Offset(lineX, 0f),
+                    end = Offset(lineX, contentHeight),
+                    strokeWidth = strokeWidth
+                )
+            }
+            for (r in 1 until rowOffsets.size) {
+                val lineY = rowOffsets[r] - dividerPx / 2f
+                drawLine(
+                    color = dividerColor,
+                    start = Offset(0f, lineY),
+                    end = Offset(contentWidth, lineY),
+                    strokeWidth = strokeWidth
+                )
+            }
+        }
+    )
+}
+
 /**
  * Standalone TableCard rendered outside the assistant text bubble:
  * - 20.dp continuous corner radius
@@ -3359,6 +3738,7 @@ fun StandaloneTableCard(
     val haptics = rememberRokBotHaptics()
     val scrollState = rememberScrollState()
     var showFullscreenReader by remember { mutableStateOf(false) }
+    var tableViewportWidthPx by remember { mutableIntStateOf(0) }
     val horizontalLock = LocalTableHorizontalDragLock.current
     val colCount = maxOf(table.headers.size, table.rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
     val resolvedAlignments = remember(table) {
@@ -3489,68 +3869,26 @@ fun StandaloneTableCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(scrollState)
+                    .onSizeChanged { tableViewportWidthPx = it.width }
             ) {
-                Column(modifier = Modifier.width(IntrinsicSize.Max)) {
-                    // Header Row
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(IntrinsicSize.Min)
-                    ) {
-                        for (c in 0 until colCount) {
-                            if (c > 0) {
-                                VerticalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
-                            }
-                            val align = resolvedAlignments[c]
-                            val cellText = table.headers.getOrElse(c) { "" }
-                            TableCellBox(
-                                rawText = cellText,
-                                textColor = textColor,
-                                isHeader = true,
-                                align = align,
-                                allAgents = allAgents,
-                                gatewayUrl = gatewayUrl,
-                                onClickBotChip = onClickBotChip,
-                                findQuery = findQuery,
-                                isActiveFindEntry = isActiveFindEntry,
-                                activeOccurrenceIndex = activeOccurrenceIndex
-                            )
-                        }
-                    }
-                    HorizontalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
-
-                    // Body Rows (NO zebra striping!)
-                    table.rows.forEachIndexed { rIdx, row ->
-                        if (rIdx > 0) {
-                            HorizontalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(IntrinsicSize.Min)
-                        ) {
-                            for (c in 0 until colCount) {
-                                if (c > 0) {
-                                    VerticalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
-                                }
-                                val align = resolvedAlignments[c]
-                                val cellText = row.getOrElse(c) { "" }
-                                TableCellBox(
-                                    rawText = cellText,
-                                    textColor = textColor,
-                                    isHeader = false,
-                                    align = align,
-                                    allAgents = allAgents,
-                                    gatewayUrl = gatewayUrl,
-                                    onClickBotChip = onClickBotChip,
-                                    findQuery = findQuery,
-                                    isActiveFindEntry = isActiveFindEntry,
-                                    activeOccurrenceIndex = activeOccurrenceIndex
-                                )
-                            }
-                        }
-                    }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(scrollState)
+                ) {
+                    MarkdownTableGrid(
+                        table = table,
+                        resolvedAlignments = resolvedAlignments,
+                        textColor = textColor,
+                        dividerColor = sand.strokeSoft,
+                        minTotalWidthPx = tableViewportWidthPx,
+                        allAgents = allAgents,
+                        gatewayUrl = gatewayUrl,
+                        onClickBotChip = onClickBotChip,
+                        findQuery = findQuery,
+                        isActiveFindEntry = isActiveFindEntry,
+                        activeOccurrenceIndex = activeOccurrenceIndex
+                    )
                 }
             }
 
@@ -3620,6 +3958,7 @@ private fun FullscreenTableReaderDialog(
     val haptics = rememberRokBotHaptics()
     val hScroll = rememberScrollState()
     val vScroll = rememberScrollState()
+    var readerViewportWidthPx by remember { mutableIntStateOf(0) }
     val colCount = maxOf(table.headers.size, table.rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
     val resolvedAlignments = remember(table) {
         List(colCount) { c -> resolveTableColumnAlignment(table, c) }
@@ -3667,52 +4006,40 @@ private fun FullscreenTableReaderDialog(
                     }
                 }
                 HorizontalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
+                val contentPadding = 14.dp
+                val horizontalPaddingPx = with(LocalDensity.current) { contentPadding.roundToPx() * 2 }
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .verticalScroll(vScroll)
-                        .horizontalScroll(hScroll)
-                        .padding(14.dp)
+                        .onSizeChanged { readerViewportWidthPx = it.width }
                 ) {
-                    SelectionContainer {
-                        Column(
-                            modifier = Modifier
-                                .width(IntrinsicSize.Max)
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(sand.bgCard)
-                        ) {
-                            Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
-                                for (c in 0 until colCount) {
-                                    if (c > 0) VerticalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
-                                    TableCellBox(
-                                        rawText = table.headers.getOrElse(c) { "" },
-                                        textColor = textColor,
-                                        isHeader = true,
-                                        align = resolvedAlignments[c],
-                                        allAgents = allAgents,
-                                        gatewayUrl = gatewayUrl,
-                                        onClickBotChip = onClickBotChip
-                                    )
-                                }
-                            }
-                            HorizontalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
-                            table.rows.forEachIndexed { rIdx, row ->
-                                if (rIdx > 0) HorizontalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
-                                Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
-                                    for (c in 0 until colCount) {
-                                        if (c > 0) VerticalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
-                                        TableCellBox(
-                                            rawText = row.getOrElse(c) { "" },
-                                            textColor = textColor,
-                                            isHeader = false,
-                                            align = resolvedAlignments[c],
-                                            allAgents = allAgents,
-                                            gatewayUrl = gatewayUrl,
-                                            onClickBotChip = onClickBotChip
-                                        )
-                                    }
-                                }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(vScroll)
+                            .horizontalScroll(hScroll)
+                            .padding(contentPadding)
+                            .wrapContentHeight(Alignment.Top)
+                    ) {
+                        SelectionContainer {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(sand.bgCard),
+                                propagateMinConstraints = true
+                            ) {
+                                MarkdownTableGrid(
+                                    table = table,
+                                    resolvedAlignments = resolvedAlignments,
+                                    textColor = textColor,
+                                    dividerColor = sand.strokeSoft,
+                                    maxColWidth = 280.dp,
+                                    minTotalWidthPx = (readerViewportWidthPx - horizontalPaddingPx).coerceAtLeast(0),
+                                    allAgents = allAgents,
+                                    gatewayUrl = gatewayUrl,
+                                    onClickBotChip = onClickBotChip
+                                )
                             }
                         }
                     }
@@ -3747,7 +4074,6 @@ private fun TableCellBox(
     }
     Box(
         modifier = Modifier
-            .widthIn(min = 72.dp, max = if (isHeader) 248.dp else 240.dp)
             .padding(horizontal = 12.dp, vertical = 9.dp),
         contentAlignment = boxAlign
     ) {

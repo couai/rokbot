@@ -45,6 +45,9 @@ public class UnifiedPushReceiver extends BroadcastReceiver {
                     if (deviceId != null) {
                         NotificationService.deliverIncoming(context, deviceId, parsed, null, false);
                     }
+                    try {
+                        dev.rokbot.app.widget.WidgetDeckRefreshScheduler.enqueueImmediateRefresh(context, "push");
+                    } catch (Throwable ignored) {}
                 } catch (Throwable ignored) {
                     NotificationService.poke(context);
                 } finally {

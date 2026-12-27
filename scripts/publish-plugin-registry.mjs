@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const pluginsDir = path.join(repoRoot, 'plugins');
-const agyDir = path.join(pluginsDir, 'agy-remote-desktop');
+const pluginDirs = ['agy-remote-desktop', 'coding-workbench-desktop'];
 const registryOutPath = path.join(pluginsDir, 'registry.json');
 const bundleOutDir = path.join(pluginsDir, 'bundles');
 
@@ -31,67 +31,73 @@ function collectFiles(rootDir, curDir = rootDir, acc = []) {
   return acc.sort((a, b) => a.path.localeCompare(b.path));
 }
 
-const manifest = JSON.parse(readFileSync(path.join(agyDir, 'rokbot-plugin.json'), 'utf8'));
-const bundleOutPath = path.join(bundleOutDir, `agy-remote-${manifest.version}.json`);
-const files = collectFiles(agyDir);
-
-// Safety guard: never publish any real AGY fixed-domain key.
-for (const f of files) {
-  if (f.content.includes('fixed-domain-key') && !f.content.includes("path.join('workspace', 'agy-remote', 'fixed-domain-key.txt')")) {
-    throw new Error(`Refusing to publish suspicious reference to fixed-domain-key in ${f.path}`);
-  }
-  if (/[?&]k=[A-Za-z0-9_-]{8,}/.test(f.content)) {
-    throw new Error(`Refusing to publish hardcoded query key in ${f.path}`);
-  }
-}
-
 mkdirSync(bundleOutDir, { recursive: true });
-const bundleJson = JSON.stringify({ manifest, files }, null, 2);
-const sha256 = createHash('sha256').update(bundleJson).digest('hex');
-writeFileSync(bundleOutPath, bundleJson);
+const registryPlugins = [];
+const uploads = [];
+
+for (const dirName of pluginDirs) {
+  const pluginDir = path.join(pluginsDir, dirName);
+  const manifest = JSON.parse(readFileSync(path.join(pluginDir, 'rokbot-plugin.json'), 'utf8'));
+  const bundleFileName = `${manifest.id}-${manifest.version}.json`;
+  const bundleOutPath = path.join(bundleOutDir, bundleFileName);
+  const files = collectFiles(pluginDir);
+
+  // Safety guard: never publish any real AGY fixed-domain key.
+  for (const f of files) {
+    if (f.content.includes('fixed-domain-key') && !f.content.includes("path.join('workspace', 'agy-remote', 'fixed-domain-key.txt')")) {
+      throw new Error(`Refusing to publish suspicious reference to fixed-domain-key in ${dirName}/${f.path}`);
+    }
+    if (/[?&]k=[A-Za-z0-9_-]{8,}/.test(f.content)) {
+      throw new Error(`Refusing to publish hardcoded query key in ${dirName}/${f.path}`);
+    }
+  }
+
+  const bundleJson = JSON.stringify({ manifest, files }, null, 2);
+  const sha256 = createHash('sha256').update(bundleJson).digest('hex');
+  writeFileSync(bundleOutPath, bundleJson);
+  console.log(`Generated ${bundleOutPath} (sha256=${sha256})`);
+
+  registryPlugins.push({
+    id: manifest.id,
+    name: manifest.name,
+    description: manifest.description,
+    version: manifest.version,
+    author: manifest.author,
+    category: manifest.category,
+    tags: manifest.tags,
+    icon: manifest.icon,
+    experimental: Boolean(manifest.experimental),
+    builtin: false,
+    hasUi: Boolean(manifest.ui?.entry),
+    platforms: manifest.platforms,
+    bundleUrl: `${PUBLIC_BASE}/plugins/bundles/${bundleFileName}`,
+    sha256,
+    bundle: {
+      manifest,
+      files,
+    },
+  });
+  uploads.push({
+    local: bundleOutPath,
+    remote: `plugins/bundles/${bundleFileName}`,
+  });
+}
 
 const registry = {
   schemaVersion: 1,
   registryName: 'RokBot Extensions Registry',
   updatedAt: new Date().toISOString(),
-  plugins: [
-    {
-      id: manifest.id,
-      name: manifest.name,
-      description: manifest.description,
-      version: manifest.version,
-      author: manifest.author,
-      category: manifest.category,
-      tags: manifest.tags,
-      icon: manifest.icon,
-      experimental: Boolean(manifest.experimental),
-      builtin: false,
-      hasUi: Boolean(manifest.ui?.entry),
-      platforms: manifest.platforms,
-      bundleUrl: `${PUBLIC_BASE}/plugins/bundles/agy-remote-${manifest.version}.json`,
-      sha256,
-      bundle: {
-        manifest,
-        files,
-      },
-    },
-  ],
+  plugins: registryPlugins,
 };
 
 writeFileSync(registryOutPath, JSON.stringify(registry, null, 2));
-console.log(`Generated ${registryOutPath} and ${bundleOutPath} (sha256=${sha256})`);
+console.log(`Generated ${registryOutPath} (${registryPlugins.length} plugins)`);
 
 if (process.argv.includes('--upload')) {
-  const uploads = [
-    {
-      local: bundleOutPath,
-      remote: `plugins/bundles/agy-remote-${manifest.version}.json`,
-    },
-    {
-      local: registryOutPath,
-      remote: 'plugins/registry.json',
-    },
-  ];
+  uploads.push({
+    local: registryOutPath,
+    remote: 'plugins/registry.json',
+  });
   for (const item of uploads) {
     console.log(`Uploading ${item.remote} to R2 bucket ${BUCKET}...`);
     execFileSync(

@@ -483,7 +483,7 @@ export const AgentExchangeDrawer: React.FC<{
                       <div
                         data-testid={`agent-exchange-item-${rec.id ?? idx}`}
                         data-exchange-side={isFromPeer ? 'peer' : 'self'}
-                        className={`flex flex-col items-start ${
+                        className={`flex flex-col items-start w-full min-w-0 ${
                           showSpeakerHeader ? (showDivider ? 'mt-0.5' : 'mt-3.5') : 'mt-1.5'
                         }`}
                       >
@@ -500,7 +500,7 @@ export const AgentExchangeDrawer: React.FC<{
                           </div>
                         )}
 
-                        <div className="flex items-end gap-2">
+                        <div className="flex items-end gap-2 w-full min-w-0">
                           <RokBotLivingAvatar
                             id={speakerAgent?.id ?? speakerId}
                             name={speakerName}
@@ -521,10 +521,10 @@ export const AgentExchangeDrawer: React.FC<{
                             size={20}
                           />
                           <div
-                            className="max-w-[min(82%,560px)] px-4 py-2.5 text-[14.5px] leading-[1.48] select-text cursor-text break-words bg-[var(--sand-transcript-bubble-agent-fill)] text-[var(--rok-text-primary)] rounded-[18px]"
+                            className="min-w-0 max-w-[min(82%,560px)] px-4 py-2.5 text-[14.5px] leading-[1.48] select-text cursor-text break-words bg-[var(--sand-transcript-bubble-agent-fill)] text-[var(--rok-text-primary)] rounded-[18px]"
                           >
                             {body && (
-                              <div className="[&_.rok-prose]:text-[14.5px] [&_.rok-prose]:leading-[1.48] [&_.rok-prose]:text-inherit">
+                              <div className="min-w-0 max-w-full [&_.rok-prose]:text-[14.5px] [&_.rok-prose]:leading-[1.48] [&_.rok-prose]:text-inherit">
                                 <MarkdownContent content={body} />
                               </div>
                             )}

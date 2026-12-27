@@ -120,7 +120,8 @@ enum class SettingsSubpageRoute(val route: String) {
     CONNECTORS("connectors"),
     INPUT_SUGGESTIONS("input_suggestions"),
     ACCOUNT_PROFILE("account_profile"),
-    MODELS("models")
+    MODELS("models"),
+    DIAGNOSTICS("diagnostics")
 }
 
 internal fun friendlySoundLabel(soundKey: String, isZh: Boolean): String {
@@ -2936,6 +2937,7 @@ fun ModelSettingsSubpage(
     var activeScenarioPicker by remember { mutableStateOf<ScenarioMeta?>(null) }
     var botModelsExpanded by remember { mutableStateOf(false) }
     var activeBotModelPicker by remember { mutableStateOf<dev.rokbot.app.data.model.AgentSummary?>(null) }
+    var activeBotVoiceModelPicker by remember { mutableStateOf<dev.rokbot.app.data.model.AgentSummary?>(null) }
     var showDefaultModelPicker by remember { mutableStateOf(false) }
     var modelSearchQuery by remember { mutableStateOf("") }
     var modelScopeFilter by remember { mutableStateOf("all") }
@@ -4167,7 +4169,8 @@ fun ModelSettingsSubpage(
                                 val curProf = summaryProfiles.firstOrNull { it.id == curPid }
                                 InsetNavRow(
                                     title = tr(sc.zh, sc.en),
-                                    subtitle = curProf?.name?.ifBlank { curProf.model } ?: tr("沿用默认主模型", "Follow primary model"),
+                                    subtitle = curProf?.name?.ifBlank { curProf.model }
+                                        ?: if (sc.key == "voiceCall") tr("跟随 Bot 模型", "Follow Bot model") else tr("沿用默认主模型", "Follow primary model"),
                                     leadingIcon = Icons.Rounded.Route,
                                     trailingText = if (curProf != null) tr("更换", "Change") else null,
                                     enabled = canEditDefault,
@@ -4186,7 +4189,12 @@ fun ModelSettingsSubpage(
             val configurableBots = remember(state.agents) { state.agents.filter { !it.isGroup } }
             if (configurableBots.isNotEmpty()) {
                 val botRoutesMap = effectiveSummary?.botRoutes.orEmpty()
-                val overrideCount = configurableBots.count { !botRoutesMap[it.id]?.profileId.isNullOrBlank() }
+                val botVoiceRoutesMap = effectiveSummary?.botVoiceRoutes ?: modelResp?.config?.botVoiceRoutes.orEmpty()
+                val globalVoicePid = effectiveSummary?.voiceCallRoute?.profileId ?: scenarioRoutes["voiceCall"]?.profileId.orEmpty()
+                val overrideCount = configurableBots.count {
+                    !botRoutesMap[it.id]?.profileId.isNullOrBlank() ||
+                        !botVoiceRoutesMap[it.id]?.profileId.isNullOrBlank()
+                }
                 InsetGroup {
                     Row(
                         modifier = Modifier
@@ -4301,6 +4309,48 @@ fun ModelSettingsSubpage(
                                         contentDescription = null,
                                         tint = colors.textMuted,
                                         modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                val voiceRoute = botVoiceRoutesMap[bot.id]
+                                val voicePid = voiceRoute?.profileId.orEmpty()
+                                val voiceProf = if (voicePid.isNotBlank()) summaryProfiles.firstOrNull { it.id == voicePid } else null
+                                val voiceSubLabel = voiceProf?.name?.ifBlank { voiceProf.model }
+                                    ?: if (globalVoicePid.isNotBlank()) tr("跟随全局通话模型", "Follow global voice model") else tr("跟随 Bot 模型", "Follow Bot model")
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            haptics.tick()
+                                            activeBotVoiceModelPicker = bot
+                                        }
+                                        .padding(start = 58.dp, end = 14.dp, top = 2.dp, bottom = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Phone,
+                                        contentDescription = null,
+                                        tint = colors.textMuted,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = tr("语音通话模型", "Voice call model"),
+                                        color = colors.textSecondary,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = voiceSubLabel,
+                                        color = if (voiceProf != null) colors.textPrimary else colors.textMuted,
+                                        fontSize = 11.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Rounded.ChevronRight,
+                                        contentDescription = null,
+                                        tint = colors.textMuted,
+                                        modifier = Modifier.size(15.dp)
                                     )
                                 }
                             }
@@ -4458,6 +4508,53 @@ fun ModelSettingsSubpage(
         )
     }
 
+    activeBotVoiceModelPicker?.let { bot ->
+        val botVoiceRoutesMap = effectiveSummary?.botVoiceRoutes ?: modelResp?.config?.botVoiceRoutes.orEmpty()
+        val globalVoicePid = effectiveSummary?.voiceCallRoute?.profileId ?: scenarioRoutes["voiceCall"]?.profileId.orEmpty()
+        val botCustomPid = effectiveSummary?.botRoutes?.get(bot.id)?.profileId.orEmpty()
+        val currentVoicePid = botVoiceRoutesMap[bot.id]?.profileId.orEmpty()
+        dev.rokbot.app.ui.chat.HostModelPickerSheet(
+            title = tr("语音通话模型", "Voice Call Model"),
+            subtitleTag = bot.name.ifBlank { bot.id },
+            profiles = summaryProfiles,
+            providers = providers,
+            catalogByProvider = catalogByProvider,
+            selectedProfileId = currentVoicePid.ifBlank { null },
+            defaultProfileId = botCustomPid.ifBlank { globalVoicePid }.ifBlank { defaultProfileId }.ifBlank { null },
+            allowInherit = true,
+            inheritTitle = if (globalVoicePid.isNotBlank()) tr("跟随全局通话模型", "Follow global voice model") else tr("跟随 Bot 模型", "Follow Bot model"),
+            showEffort = false,
+            onSelectProfile = { profileId, _ ->
+                activeBotVoiceModelPicker = null
+                scope.launch {
+                    val res = repository.switchBotVoiceModelRoute(bot.id, profileId)
+                    res.onSuccess {
+                        summaryResp = repository.homeState.value.modelSummary
+                        haptics.confirm()
+                        Toast.makeText(
+                            context,
+                            if (profileId.isNullOrBlank()) {
+                                if (isZh) "已恢复跟随 Bot/全局通话模型" else "Voice call model reset to inherit"
+                            } else {
+                                if (isZh) "已更新语音通话模型，下一句生效" else "Voice call model updated for next turn"
+                            },
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }.onFailure { err ->
+                        haptics.reject()
+                        Toast.makeText(
+                            context,
+                            err.message ?: if (isZh) "切换失败" else "Switch failed",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            },
+            onRefresh = { reload() },
+            onDismiss = { activeBotVoiceModelPicker = null }
+        )
+    }
+
     activeScenarioPicker?.let { scenario ->
         val currentPid = scenarioRoutes[scenario.key]?.profileId.orEmpty()
         dev.rokbot.app.ui.chat.HostModelPickerSheet(
@@ -4468,7 +4565,7 @@ fun ModelSettingsSubpage(
             selectedProfileId = currentPid.ifBlank { null },
             defaultProfileId = defaultProfileId.ifBlank { null },
             allowInherit = true,
-            inheritTitle = tr("沿用默认路由", "Follow default route"),
+            inheritTitle = if (scenario.key == "voiceCall") tr("跟随 Bot 模型", "Follow Bot model") else tr("沿用默认路由", "Follow default route"),
             showEffort = false,
             onSelectProfile = { profileId, _ ->
                 val targetKey = scenario.key

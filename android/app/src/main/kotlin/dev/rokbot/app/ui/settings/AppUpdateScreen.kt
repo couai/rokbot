@@ -280,7 +280,7 @@ fun AppUpdateScreen(
     } else 0L
     val isDelta = currentInfo != null && currentInfo.hasDelta && currentInfo.deltaSize > 0
     val sizeLabel = if (downloadSizeBytes > 0L) UpdateManager.formatBytes(downloadSizeBytes) else null
-    val releaseNotes = currentInfo?.releaseNotes?.trim().orEmpty()
+    val releaseNotes = currentInfo?.localizedReleaseNotes(context)?.trim().orEmpty()
     val animatedProgress by animateFloatAsState(
         targetValue = when {
             state == AppUpdater.STATE_READY -> 1f

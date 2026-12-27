@@ -14,6 +14,13 @@ import {
   type AgyRuntimeContext,
 } from './agy-remote.js';
 import { listAgyProjects } from './agy-remote-client.js';
+import {
+  CODING_WORKBENCH_MOUNT_PREFIX,
+  CODING_WORKBENCH_PLUGIN_ID,
+  fetchWorkbenchHealth,
+  listWorkbenchProxyMachines,
+  type CodingWorkbenchRuntimeContext,
+} from './coding-workbench-remote.js';
 import { readInstalledPluginStaticAsset, validateRegistryUrl, type RemotePluginBundle } from './hot-plug.js';
 
 export interface PluginRouteDeps {
@@ -22,6 +29,7 @@ export interface PluginRouteDeps {
   cuaRelay: CuaRelay;
   auth?: AuthService;
   agyRuntime?: AgyRuntimeContext;
+  workbenchRuntime?: CodingWorkbenchRuntimeContext;
 }
 
 function assertAdmin(auth: AuthContext): void {
@@ -64,6 +72,14 @@ export async function handlePluginRoutes(
       const target = ticket
         ? `${AGY_REMOTE_MOUNT_PREFIX}/?ticket=${encodeURIComponent(ticket)}`
         : `${AGY_REMOTE_MOUNT_PREFIX}/`;
+      res.writeHead(302, { Location: target, 'Cache-Control': 'no-store' });
+      res.end();
+      return true;
+    }
+    if (pluginId === CODING_WORKBENCH_PLUGIN_ID) {
+      const target = ticket
+        ? `${CODING_WORKBENCH_MOUNT_PREFIX}/?ticket=${encodeURIComponent(ticket)}`
+        : `${CODING_WORKBENCH_MOUNT_PREFIX}/`;
       res.writeHead(302, { Location: target, 'Cache-Control': 'no-store' });
       res.end();
       return true;
@@ -157,6 +173,37 @@ export async function handlePluginRoutes(
     return true;
   }
 
+  /* ---------------------- /local/plugins/coding-workbench/* ---------------------- */
+  if (pathname === '/local/plugins/coding-workbench/machines' && method === 'GET') {
+    const machines = await listWorkbenchProxyMachines(deps.workbenchRuntime, auth.user.id, auth.user.role);
+    sendJson(res, 200, { ok: true, machines });
+    return true;
+  }
+
+  if (pathname === '/local/plugins/coding-workbench/proxy-machines' && method === 'GET') {
+    const machines = await listWorkbenchProxyMachines(deps.workbenchRuntime, auth.user.id, auth.user.role);
+    sendJson(res, 200, { ok: true, machines });
+    return true;
+  }
+
+  if (pathname === '/local/plugins/coding-workbench/overview' && method === 'GET') {
+    const isAdmin = auth.user.role === 'admin';
+    const plugin = engine.getInstalled(CODING_WORKBENCH_PLUGIN_ID);
+    const config = plugin?.config ?? {};
+    const health = await fetchWorkbenchHealth(config, deps.workbenchRuntime, auth.user.id, undefined, auth.user.role);
+    const trig = engine.getTriggerEngine();
+    sendJson(res, 200, {
+      ok: true,
+      enabled: plugin?.enabled ?? false,
+      config: isAdmin ? config : redactPluginConfig(config),
+      health,
+      triggers: trig ? trig.listTriggers({ pluginId: CODING_WORKBENCH_PLUGIN_ID, userId: auth.user.id, role: auth.user.role }) : [],
+      history: trig ? trig.getHistory({ pluginId: CODING_WORKBENCH_PLUGIN_ID, userId: auth.user.id, role: auth.user.role, limit: 20 }) : [],
+      bots: trig ? trig.listAvailableBots(auth.user.id, auth.user.role) : [],
+    });
+    return true;
+  }
+
   if (pathname === '/local/plugins/agy-remote/machines' && method === 'GET') {
     const machines = await listAgyMachines(deps.agyRuntime, auth.user.id, auth.user.role);
     sendJson(res, 200, { ok: true, machines });
@@ -193,10 +240,18 @@ export async function handlePluginRoutes(
   }
 
   /* ---------------------- Generic /local/plugins/triggers ---------------------- */
-  if (pathname === '/local/plugins/triggers' || pathname === '/local/plugins/agy-remote/triggers') {
+  if (
+    pathname === '/local/plugins/triggers' ||
+    pathname === '/local/plugins/agy-remote/triggers' ||
+    pathname === '/local/plugins/coding-workbench/triggers'
+  ) {
     const trig = engine.getTriggerEngine();
     if (!trig) throw badRequest('plugin trigger engine unavailable');
-    const scopedPlugin = pathname.includes('/agy-remote/') ? AGY_REMOTE_PLUGIN_ID : (url.searchParams.get('pluginId') || undefined);
+    const scopedPlugin = pathname.includes('/agy-remote/')
+      ? AGY_REMOTE_PLUGIN_ID
+      : pathname.includes('/coding-workbench/')
+        ? CODING_WORKBENCH_PLUGIN_ID
+        : (url.searchParams.get('pluginId') || undefined);
     if (method === 'GET') {
       sendJson(res, 200, {
         ok: true,
@@ -211,7 +266,7 @@ export async function handlePluginRoutes(
       const trigger = trig.createTrigger(
         {
           ...body,
-          ...(pathname.includes('/agy-remote/') ? { pluginId: AGY_REMOTE_PLUGIN_ID } : {}),
+          ...(scopedPlugin ? { pluginId: scopedPlugin } : {}),
         },
         { userId: auth.user.id, role: auth.user.role },
       );
@@ -220,7 +275,7 @@ export async function handlePluginRoutes(
     }
   }
 
-  const trgTestMatch = /^\/local\/plugins\/(?:agy-remote\/)?triggers\/([A-Za-z0-9_-]{1,128})\/test$/.exec(pathname);
+  const trgTestMatch = /^\/local\/plugins\/(?:(?:agy-remote|coding-workbench)\/)?triggers\/([A-Za-z0-9_-]{1,128})\/test$/.exec(pathname);
   if (trgTestMatch && method === 'POST') {
     const trig = engine.getTriggerEngine();
     if (!trig) throw badRequest('plugin trigger engine unavailable');
@@ -229,7 +284,7 @@ export async function handlePluginRoutes(
     return true;
   }
 
-  const trgItemMatch = /^\/local\/plugins\/(?:agy-remote\/)?triggers\/([A-Za-z0-9_-]{1,128})$/.exec(pathname);
+  const trgItemMatch = /^\/local\/plugins\/(?:(?:agy-remote|coding-workbench)\/)?triggers\/([A-Za-z0-9_-]{1,128})$/.exec(pathname);
   if (trgItemMatch) {
     const trig = engine.getTriggerEngine();
     if (!trig) throw badRequest('plugin trigger engine unavailable');

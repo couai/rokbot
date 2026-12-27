@@ -125,6 +125,88 @@ internal fun resolveActiveKaraokeIndex(
     return if (idx >= 0) idx else segments.lastIndex
 }
 
+internal data class TranscriptSeekSpan(
+    val startCharIndex: Int,
+    val endCharIndex: Int, // exclusive
+    val startFraction: Float,
+    val endFraction: Float
+)
+
+internal fun buildTranscriptSeekSpans(text: String): List<TranscriptSeekSpan> {
+    if (text.isBlank()) return emptyList()
+    data class RawSpan(val start: Int, val end: Int, val weight: Float)
+    val raw = mutableListOf<RawSpan>()
+    var i = 0
+    val len = text.length
+    while (i < len) {
+        val ch = text[i]
+        when {
+            ch.isWhitespace() -> i++
+            isCjkChar(ch) -> {
+                raw.add(RawSpan(start = i, end = i + 1, weight = 3f))
+                i++
+            }
+            ch.isLetterOrDigit() -> {
+                val start = i
+                i++
+                while (i < len) {
+                    val cur = text[i]
+                    if (isCjkChar(cur)) break
+                    if (cur.isLetterOrDigit()) {
+                        i++
+                    } else if ((cur == '\'' || cur == '-') && i + 1 < len && text[i + 1].isLetterOrDigit() && !isCjkChar(text[i + 1])) {
+                        i++
+                    } else {
+                        break
+                    }
+                }
+                raw.add(RawSpan(start = start, end = i, weight = (i - start).toFloat()))
+            }
+            else -> {
+                raw.add(RawSpan(start = i, end = i + 1, weight = 0.8f))
+                i++
+            }
+        }
+    }
+    if (raw.isEmpty()) return emptyList()
+    val totalWeight = raw.sumOf { it.weight.toDouble() }.toFloat()
+    if (totalWeight <= 0f) return emptyList()
+    var cursor = 0f
+    return raw.mapIndexed { idx, item ->
+        val startFrac = cursor
+        val endFrac = if (idx == raw.lastIndex) 1f else (cursor + item.weight / totalWeight).coerceAtMost(1f)
+        cursor = endFrac
+        TranscriptSeekSpan(
+            startCharIndex = item.start,
+            endCharIndex = item.end,
+            startFraction = startFrac,
+            endFraction = endFrac
+        )
+    }
+}
+
+internal fun resolveSeekSpanIndexForCharOffset(
+    spans: List<TranscriptSeekSpan>,
+    charOffset: Int
+): Int {
+    if (spans.isEmpty()) return -1
+    val exact = spans.indexOfFirst { charOffset in it.startCharIndex until it.endCharIndex }
+    if (exact >= 0) return exact
+    val next = spans.indexOfFirst { it.startCharIndex >= charOffset }
+    return if (next >= 0) next else spans.lastIndex
+}
+
+internal fun resolveActiveSeekSpanIndex(
+    spans: List<TranscriptSeekSpan>,
+    progressFraction: Float
+): Int {
+    if (spans.isEmpty()) return -1
+    if (!progressFraction.isFinite()) return 0
+    val p = progressFraction.coerceIn(0f, 1f)
+    val idx = spans.indexOfFirst { p <= it.endFraction }
+    return if (idx >= 0) idx else spans.lastIndex
+}
+
 private fun formatKaraokeTime(ms: Long): String {
     val totalSec = (ms.coerceAtLeast(0L) / 1000L).toInt()
     val m = totalSec / 60

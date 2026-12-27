@@ -1,3 +1,4 @@
+import { resolveLocalizedReleaseNotes, sanitizeReleaseNotesByLocale } from '@rokbot/protocol';
 import { openPluginDeepLink, parsePluginDeepLink } from '@/lib/plugin-deeplink';
 import { playNotificationSound } from '@/lib/sounds';
 import { api } from '@/transport';
@@ -182,9 +183,7 @@ export function startRealtimeSync(): Unsub {
         return;
       }
 
-      session.pushNotification(notif);
-      syncUnreadBadge();
-
+      let notifForStore = notif;
       if (notif.type === 'update') {
         const extra = notif as unknown as {
           targetPlatform?: string;
@@ -192,7 +191,24 @@ export function startRealtimeSync(): Unsub {
           versionCode?: number;
           downloadUrl?: string;
           releaseNotes?: string;
+          releaseNotesZh?: string;
+          releaseNotesEn?: string;
+          releaseNotesByLocale?: Record<string, string>;
         };
+        const notesByLocale = sanitizeReleaseNotesByLocale(extra.releaseNotesByLocale);
+        const uiLang = useSessionStore.getState().lang;
+        const localizedNotes = resolveLocalizedReleaseNotes(
+          {
+            releaseNotes: extra.releaseNotes,
+            releaseNotesZh: extra.releaseNotesZh,
+            releaseNotesEn: extra.releaseNotesEn,
+            releaseNotesByLocale: notesByLocale,
+          },
+          uiLang,
+        );
+        if (localizedNotes && (extra.releaseNotesZh || extra.releaseNotesEn || notesByLocale)) {
+          notifForStore = { ...notif, body: localizedNotes.slice(0, 160) };
+        }
         const b = getDesktopBridge();
         const myPlatform =
           b?.platform === 'win32'
@@ -218,6 +234,13 @@ export function startRealtimeSync(): Unsub {
             versionCode: extra.versionCode,
             downloadUrl: extra.downloadUrl,
             releaseNotes: extra.releaseNotes || notif.body,
+            ...(typeof extra.releaseNotesZh === 'string' && extra.releaseNotesZh.trim()
+              ? { releaseNotesZh: extra.releaseNotesZh.trim() }
+              : {}),
+            ...(typeof extra.releaseNotesEn === 'string' && extra.releaseNotesEn.trim()
+              ? { releaseNotesEn: extra.releaseNotesEn.trim() }
+              : {}),
+            ...(notesByLocale ? { releaseNotesByLocale: notesByLocale } : {}),
             source: 'push',
           });
         }
@@ -226,6 +249,9 @@ export function startRealtimeSync(): Unsub {
           void b.updater.check().catch(() => undefined);
         }
       }
+
+      session.pushNotification(notifForStore);
+      syncUnreadBadge();
 
       const bridge = getDesktopBridge();
       const rawNotifTs = (notif as { createdAtMs?: number; timestampMs?: number; createdAt?: number | string }).createdAtMs
@@ -514,8 +540,12 @@ export function startRealtimeSync(): Unsub {
               versionCode?: unknown;
               downloadUrl?: unknown;
               releaseNotes?: unknown;
+              releaseNotesZh?: unknown;
+              releaseNotesEn?: unknown;
+              releaseNotesByLocale?: unknown;
               deltaCount?: unknown;
             };
+            const notesByLocale = sanitizeReleaseNotesByLocale(p.releaseNotesByLocale);
             const versionName = typeof p.versionName === 'string' ? p.versionName.trim() : '';
             const platform = typeof p.platform === 'string' ? p.platform.trim().toLowerCase() : 'all';
             const b = getDesktopBridge();
@@ -540,6 +570,13 @@ export function startRealtimeSync(): Unsub {
                 ...(typeof p.versionCode === 'number' ? { versionCode: p.versionCode } : {}),
                 ...(typeof p.downloadUrl === 'string' ? { downloadUrl: p.downloadUrl } : {}),
                 ...(typeof p.releaseNotes === 'string' ? { releaseNotes: p.releaseNotes } : {}),
+                ...(typeof p.releaseNotesZh === 'string' && p.releaseNotesZh.trim()
+                  ? { releaseNotesZh: p.releaseNotesZh.trim() }
+                  : {}),
+                ...(typeof p.releaseNotesEn === 'string' && p.releaseNotesEn.trim()
+                  ? { releaseNotesEn: p.releaseNotesEn.trim() }
+                  : {}),
+                ...(notesByLocale ? { releaseNotesByLocale: notesByLocale } : {}),
                 ...(typeof p.deltaCount === 'number' ? { deltaCount: p.deltaCount } : {}),
                 source: 'push',
               });

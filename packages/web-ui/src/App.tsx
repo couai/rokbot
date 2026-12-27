@@ -253,6 +253,23 @@ export const App: React.FC = () => {
       unsubCua = bridge.cua.onStatusChanged((snap) => setCuaStatus(snap));
     }
 
+    let unsubRuntimePrefs: (() => void) | undefined;
+    if (bridge.app?.getRuntimePreferences) {
+      void bridge.app
+        .getRuntimePreferences()
+        .then((prefs) => {
+          if (typeof prefs?.cuaIndicatorEnabled === 'boolean') {
+            useUiStore.getState().setCuaIndicatorEnabled(prefs.cuaIndicatorEnabled);
+          }
+        })
+        .catch(() => undefined);
+    }
+    unsubRuntimePrefs = bridge.app?.onRuntimePreferencesChanged?.((prefs) => {
+      if (typeof prefs?.cuaIndicatorEnabled === 'boolean') {
+        useUiStore.getState().setCuaIndicatorEnabled(prefs.cuaIndicatorEnabled);
+      }
+    });
+
     const unsubAccounts = bridge.accounts?.onChanged?.((active) => {
       const cur = useSessionStore.getState().activeAccount;
       if (!active) {
@@ -316,6 +333,7 @@ export const App: React.FC = () => {
     return () => {
       unsubDeep();
       unsubCua?.();
+      unsubRuntimePrefs?.();
       unsubAccounts?.();
       unsubDownload?.();
     };

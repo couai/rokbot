@@ -6,6 +6,12 @@ import android.provider.OpenableColumns
 import androidx.compose.runtime.Immutable
 import dev.rokbot.app.RokBotApp
 import dev.rokbot.app.RokBotStatusWidgetProvider
+import dev.rokbot.app.widget.RokBotSmartWidgetUpdater
+import dev.rokbot.app.widget.WidgetDeckContextDetector
+import dev.rokbot.app.widget.WidgetDeckLocalBuilder
+import dev.rokbot.app.widget.WidgetDeckRefreshScheduler
+import dev.rokbot.app.widget.WidgetDeckSnapshot
+import dev.rokbot.app.widget.WidgetDeckStore
 import dev.rokbot.app.data.local.*
 import dev.rokbot.app.data.model.*
 import dev.rokbot.app.data.remote.*
@@ -32,10 +38,14 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import java.io.InputStream
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLException
 import kotlin.math.min
 
 internal const val FOREGROUND_OFFLINE_GRACE_MS = 8_000L
@@ -135,11 +145,63 @@ data class OutboxLanesState(
 )
 
 @Immutable
+data class ReconnectFeedback(
+    val connected: Boolean,
+    val detail: String? = null
+)
+
+internal fun humanizeReconnectFailure(
+    err: Throwable?,
+    tailcatEnabled: Boolean,
+    tailcatReachable: Boolean?,
+    isZh: Boolean
+): String {
+    if (err is HostHttpException) {
+        if (err.isUnauthorized) {
+            return if (isZh) "登录凭证已失效，请重新登录" else "Session expired, please sign in again"
+        }
+        return if (isZh) "服务器返回 HTTP ${err.statusCode}" else "Host returned HTTP ${err.statusCode}"
+    }
+    if (tailcatEnabled && tailcatReachable == false) {
+        return if (isZh) {
+            "Tailcat 隧道连接超时（请检查中继或切换公网地址）"
+        } else {
+            "Tailcat tunnel timed out (check relay or switch to direct URL)"
+        }
+    }
+    return when (err) {
+        is UnknownHostException -> if (isZh) "域名解析失败" else "DNS lookup failed"
+        is SocketTimeoutException -> if (isZh) "连接超时" else "Connection timed out"
+        is ConnectException -> if (isZh) "服务器拒绝连接" else "Connection refused"
+        is SSLException -> if (isZh) "TLS/证书校验失败" else "TLS handshake failed"
+        else -> {
+            val raw = err?.message?.trim().orEmpty()
+            if (raw.isNotEmpty()) {
+                val lower = raw.lowercase()
+                when {
+                    lower.contains("timeout") || lower.contains("timed out") ->
+                        if (isZh) "连接超时" else "Connection timed out"
+                    lower.contains("unable to resolve host") || lower.contains("unknownhost") ->
+                        if (isZh) "域名解析失败" else "DNS lookup failed"
+                    lower.contains("failed to connect") || lower.contains("connection refused") ->
+                        if (isZh) "无法建立连接" else "Connection refused"
+                    else -> raw.take(120)
+                }
+            } else {
+                if (isZh) "无法连接到服务器" else "Unable to reach Host"
+            }
+        }
+    }
+}
+
+@Immutable
 data class HomeUiState(
     val isPaired: Boolean = false,
     val isLoading: Boolean = false,
     val isOffline: Boolean = false,
     val isStaleSnapshot: Boolean = false,
+    val isManualReconnecting: Boolean = false,
+    val reconnectErrorMessage: String? = null,
     val needsModel: Boolean = false,
     val agents: List<AgentSummary> = emptyList(),
     val hostSettings: HostSettings = HostSettings(),
@@ -311,12 +373,18 @@ class ChatRepository(
     private var lastKnownGatewayUrl: String? = null
     private var offlineGraceCheckJob: Job? = null
     private var foregroundRetryRefreshJob: Job? = null
+    private var manualReconnectJob: Job? = null
+    private val _reconnectFeedbackEvents = MutableSharedFlow<ReconnectFeedback>(extraBufferCapacity = 4)
+    val reconnectFeedbackEvents: SharedFlow<ReconnectFeedback> = _reconnectFeedbackEvents.asSharedFlow()
+    private var widgetAudioRefreshJob: Job? = null
 
     @Volatile
     private var activeAgentId: String? = null
     @Volatile
     private var currentHostId: String = "default"
     private val sessionEpoch = AtomicLong(0L)
+    @Volatile
+    private var lastSyncedHostLocaleKey: String? = null
     private data class CachedSuggestions(
         val key: String,
         val agentId: String,
@@ -521,6 +589,7 @@ class ChatRepository(
             refreshHostId()
             _pendingCallCrashRecovery.value = VoiceCallCrashJournal.readPending(context, currentHostId)
             eventStream.resetSession()
+            WidgetDeckRefreshScheduler.ensurePeriodicScheduled(context)
             scope.launch {
                 loadSnapshotThenRefresh(epoch)
                 scheduleOutboxRetrySweep()
@@ -529,7 +598,11 @@ class ChatRepository(
             ColdStartRosterCache.clear(context, currentHostId)
             VoiceCallCrashJournal.clear(context)
             _pendingCallCrashRecovery.value = null
+            WidgetDeckRefreshScheduler.cancelAll(context)
+            WidgetDeckStore.resetRotation(context)
+            WidgetDeckStore.save(context, WidgetDeckSnapshot.unpaired())
             RokBotStatusWidgetProvider.requestRefresh(context)
+            RokBotSmartWidgetUpdater.requestRefresh(context)
             PluginThemeTokenBridge.clear()
             agentTranscriptCache.clear()
             agentNormalizedCache.clear()
@@ -703,6 +776,16 @@ class ChatRepository(
             Localize.clearObservedLanguage()
         }
         _homeState.update { it.copy(language = normalized) }
+        if (Storage.isPaired(context)) {
+            val effective = Localize.getEffectiveLocaleCode(context)
+            lastSyncedHostLocaleKey = "$currentHostId:$effective"
+            PushManager.getInstance(context).syncDeviceAsync(AppContextHolder.isForeground(), false)
+            scope.launch {
+                runCatching {
+                    api.setHostSettings(buildJsonObject { put("osLocale", effective) })
+                }
+            }
+        }
     }
 
     fun setAvatarStyle(styleId: String) {
@@ -822,11 +905,13 @@ class ChatRepository(
         username: String = "",
         password: String = "",
         useTailcat: Boolean = false,
-        addConnection: Boolean = false
+        addConnection: Boolean = false,
+        explicitTailcatLink: String? = null
     ): Result<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanHost = rawHost.trim()
-            val tc = useTailcat || TailcatManager.looksLikeTailcatInput(cleanHost)
+            val cleanExplicitTc = explicitTailcatLink?.trim()?.takeIf { it.isNotEmpty() }
+            val tc = useTailcat || TailcatManager.looksLikeTailcatInput(cleanHost) || cleanExplicitTc != null
             if (Storage.isPaired(context)) {
                 ConnectionHistory.recordCurrent(context)
             }
@@ -843,16 +928,27 @@ class ChatRepository(
                 username.trim(),
                 password,
                 tc,
-                pairCid
+                pairCid,
+                cleanExplicitTc
             )
-            if (res.tailcat) {
-                Storage.saveTailcatCredentials(
+            val discoveredTc = res.discoveredTailcatLink.trim()
+            val httpFallback = res.reportedGatewayUrl.trim().takeIf {
+                it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+            } ?: res.gatewayUrl.trim().takeIf {
+                it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+            }.orEmpty()
+            if (res.tailcat || discoveredTc.isNotEmpty()) {
+                if (tc && !res.tailcat && discoveredTc.isNotEmpty() && httpFallback.isNotEmpty()) {
+                    TailcatManager.get().markFallbackActive(5_000L)
+                }
+                Storage.saveDualPathCredentials(
                     context,
                     res.token,
-                    res.canonicalAddress,
+                    httpFallback,
+                    if (discoveredTc.isNotEmpty()) discoveredTc else res.canonicalAddress,
                     res.deviceId,
                     res.networkIdentity,
-                    res.reportedGatewayUrl
+                    tc
                 )
             } else {
                 Storage.saveCredentials(
@@ -874,13 +970,16 @@ class ChatRepository(
             ConnectionHistory.recordCurrent(context)
             SavedAccountStore.upsertCurrent(
                 context = context,
-                hostUrl = if (res.tailcat) res.canonicalAddress else res.gatewayUrl,
+                hostUrl = httpFallback.ifEmpty { if (res.tailcat) res.canonicalAddress else res.gatewayUrl },
                 username = res.username,
                 displayName = res.userDisplayName,
                 role = res.userRole,
                 deviceId = res.deviceId,
                 clientDeviceId = res.clientDeviceId
             )
+            if (tc && !res.tailcat && discoveredTc.isNotEmpty()) {
+                upgradeTailcatAsync(discoveredTc, res.token)
+            }
             NotificationService.sync(context, true)
             PushManager.getInstance(context).syncDeviceAsync(AppContextHolder.isForeground(), true)
             HostProfile.clear()
@@ -1042,6 +1141,17 @@ class ChatRepository(
 
                 if (expectedEpoch != sessionEpoch.get()) return@coroutineScope
 
+                val effectiveLocale = Localize.getEffectiveLocaleCode(context)
+                val localeSyncKey = "$currentHostId:$effectiveLocale"
+                if (settings.osLocale != effectiveLocale && lastSyncedHostLocaleKey != localeSyncKey) {
+                    lastSyncedHostLocaleKey = localeSyncKey
+                    scope.launch {
+                        runCatching {
+                            api.setHostSettings(buildJsonObject { put("osLocale", effectiveLocale) })
+                        }
+                    }
+                }
+
                 val localMainRaw = localMainAgentRaw(currentHostId)
                 val settingsMainId = settings.mainAgentId?.takeIf { it.isNotBlank() }
                 val phase1MainId = when {
@@ -1072,6 +1182,13 @@ class ChatRepository(
                     s
                 }
 
+                if (status != null) {
+                    syncTailcatFromConnectStatus(status)
+                }
+                val resolvedRouteLabel = runCatching {
+                    val desc = TailcatManager.get().getRouteDescriptor(context)
+                    if (desc != "direct") desc else (route ?: _homeState.value.routeLabel)
+                }.getOrElse { route ?: _homeState.value.routeLabel }
                 _homeState.update {
                     it.copy(
                         isLoading = false,
@@ -1081,7 +1198,7 @@ class ChatRepository(
                         agents = cleanedAgents,
                         hostSettings = reconcileHostSettingsNotifications(settings, localNotificationOverride(currentHostId)),
                         streamingReplies = settings.streamingReplies,
-                        routeLabel = route ?: it.routeLabel,
+                        routeLabel = resolvedRouteLabel,
                         mainAgentId = phase1MainId
                     )
                 }
@@ -1218,7 +1335,9 @@ class ChatRepository(
                 _authExpiredEvents.tryEmit(Unit)
                 _homeState.update { it.copy(isLoading = false, isOffline = true) }
             } else {
-                val inResumeGrace = (System.currentTimeMillis() - lastForegroundResumeAtMs) in 0L until FOREGROUND_OFFLINE_GRACE_MS
+                val inResumeGrace = !_homeState.value.isManualReconnecting &&
+                    _homeState.value.reconnectErrorMessage.isNullOrBlank() &&
+                    (System.currentTimeMillis() - lastForegroundResumeAtMs) in 0L until FOREGROUND_OFFLINE_GRACE_MS
                 if (inResumeGrace && AppContextHolder.isForeground()) {
                     _homeState.update { it.copy(isLoading = false) }
                     scheduleForegroundRetryRefresh()
@@ -1227,7 +1346,9 @@ class ChatRepository(
                 }
             }
         } catch (_: Throwable) {
-            val inResumeGrace = (System.currentTimeMillis() - lastForegroundResumeAtMs) in 0L until FOREGROUND_OFFLINE_GRACE_MS
+            val inResumeGrace = !_homeState.value.isManualReconnecting &&
+                _homeState.value.reconnectErrorMessage.isNullOrBlank() &&
+                (System.currentTimeMillis() - lastForegroundResumeAtMs) in 0L until FOREGROUND_OFFLINE_GRACE_MS
             if (inResumeGrace && AppContextHolder.isForeground()) {
                 _homeState.update { it.copy(isLoading = false) }
                 scheduleForegroundRetryRefresh()
@@ -1306,6 +1427,46 @@ class ChatRepository(
         scheduleOutboxRetrySweep(100L, ignoreBackoff = true)
     }
 
+    internal fun syncTailcatFromConnectStatus(status: dev.rokbot.app.data.model.ConnectStatusResponse) {
+        val tc = status.tailcat ?: return
+        val rawLink = tc.link?.trim().orEmpty()
+        val storedLink = Storage.getTailcatLink(context).trim()
+        val directFallback = Storage.getDirectFallbackUrl(context)
+        if (tc.enabled && rawLink.isNotEmpty()) {
+            val normalized = runCatching { TailcatManager.normalizeLink(context, rawLink) }.getOrNull() ?: return
+            val linkChanged = normalized != storedLink || !Storage.isTailcatEnabled(context)
+            val tm = TailcatManager.get()
+            if (linkChanged) {
+                if (directFallback.isNotBlank()) {
+                    tm.markFallbackActive(5_000L)
+                }
+                Storage.setTailcatLink(context, normalized, true)
+                runCatching { ConnectionHistory.recordCurrent(context) }
+            }
+            val token = Storage.getToken(context).orEmpty()
+            if (Storage.isPreferTailcat(context) && dev.grokbot.local.TailcatBridge.isAvailable()) {
+                if (linkChanged || tm.shouldAttemptBackgroundRecovery(context)) {
+                    upgradeTailcatAsync(normalized, token)
+                }
+            }
+        } else if (!tc.enabled && rawLink.isEmpty() && directFallback.isNotBlank() && Storage.isTailcatEnabled(context)) {
+            TailcatManager.get().clear()
+            Storage.clearTailcatLink(context)
+            api.invalidateGatewayCache()
+            eventStream.triggerReconnect(forceRefresh = true)
+            _homeState.update { it.copy(routeLabel = "direct") }
+        }
+    }
+
+    private fun upgradeTailcatAsync(link: String, token: String) {
+        TailcatManager.get().warmUpAndVerify(context, link, token) {
+            api.invalidateGatewayCache()
+            val routeDesc = runCatching { TailcatManager.get().getRouteDescriptor(context) }.getOrDefault("tailcat-connecting")
+            _homeState.update { it.copy(routeLabel = routeDesc) }
+            eventStream.triggerReconnect(forceRefresh = true)
+        }
+    }
+
     fun onAppForeground() {
         val now = System.currentTimeMillis()
         lastResumeWasLongBackground = isLongBackgroundResume(backgroundedAtMs, now)
@@ -1315,6 +1476,14 @@ class ChatRepository(
         offlineGraceCheckJob?.cancel()
         foregroundRetryRefreshJob?.cancel()
         api.cancelInFlightInteractiveCalls()
+        TailcatManager.get().resetRecoveryBackoff()
+        if (Storage.isPaired(context) && TailcatManager.get().shouldAttemptBackgroundRecovery(context)) {
+            val link = Storage.getTailcatLink(context)
+            val token = Storage.getToken(context).orEmpty()
+            if (!link.isNullOrBlank()) {
+                upgradeTailcatAsync(link, token)
+            }
+        }
         scope.launch(Dispatchers.IO) { api.onAppForeground() }
         eventStream.setForeground(true)
         lastEventStreamWakeAtMs = now
@@ -1404,7 +1573,30 @@ class ChatRepository(
                     savedAt = now
                 )
             )
+            val localDeck = WidgetDeckLocalBuilder.build(
+                agents = st.agents,
+                pinnedIds = st.hostSettings.pinnedAgentIds,
+                isPaired = st.isPaired,
+                nowMs = now
+            )
+            WidgetDeckStore.save(context, localDeck)
             RokBotStatusWidgetProvider.requestRefresh(context)
+            RokBotSmartWidgetUpdater.requestRefresh(context)
+            if (st.isPaired) {
+                launch {
+                    val detectedCtx = WidgetDeckContextDetector.detectContext(context, now)
+                    val remoteDeck = api.getWidgetDeck(context = detectedCtx)
+                    if (remoteDeck != null && remoteDeck.items.isNotEmpty()) {
+                        WidgetDeckStore.applyAndSaveFreshDeck(
+                            context = context,
+                            fresh = remoteDeck.copy(isPaired = true),
+                            nowMs = now,
+                            allowAdvanceRotation = false
+                        )
+                        RokBotSmartWidgetUpdater.requestRefresh(context)
+                    }
+                }
+            }
             val entity = HomeSnapshotEntity(
                 hostId = hostId,
                 agentsJson = json.encodeToString(st.agents),
@@ -1414,6 +1606,26 @@ class ChatRepository(
                 savedAt = now
             )
             db.homeSnapshotDao().upsertSnapshot(entity)
+        }
+    }
+
+    fun refreshWidgetDeckNow(reason: String = "audio_route") {
+        widgetAudioRefreshJob?.cancel()
+        widgetAudioRefreshJob = scope.launch {
+            delay(400L)
+            if (!Storage.isPaired(context)) return@launch
+            val now = System.currentTimeMillis()
+            val detectedCtx = WidgetDeckContextDetector.detectContext(context, now)
+            val remoteDeck = api.getWidgetDeck(context = detectedCtx)
+            if (remoteDeck != null && remoteDeck.items.isNotEmpty()) {
+                WidgetDeckStore.applyAndSaveFreshDeck(
+                    context = context,
+                    fresh = remoteDeck.copy(isPaired = true),
+                    nowMs = now,
+                    allowAdvanceRotation = false
+                )
+                RokBotSmartWidgetUpdater.requestRefresh(context)
+            }
         }
     }
 
@@ -1511,6 +1723,31 @@ class ChatRepository(
                 modelSummary = current.copy(
                     revision = res.revision.ifBlank { current.revision },
                     botRoutes = nextBotRoutes
+                )
+            )
+        }
+        res
+    }
+
+    suspend fun switchBotVoiceModelRoute(
+        agentId: String,
+        profileId: String?,
+        effort: String? = null
+    ): Result<SetBotVoiceModelRouteResponse> = runCatching {
+        val res = api.switchBotVoiceModelRoute(agentId, profileId, effort)
+        _homeState.update { st ->
+            val current = st.modelSummary ?: return@update st
+            val nextBotVoiceRoutes = current.botVoiceRoutes.toMutableMap()
+            val updatedRoute = res.route
+            if (updatedRoute == null || profileId.isNullOrBlank()) {
+                nextBotVoiceRoutes.remove(agentId)
+            } else {
+                nextBotVoiceRoutes[agentId] = updatedRoute
+            }
+            st.copy(
+                modelSummary = current.copy(
+                    revision = res.revision.ifBlank { current.revision },
+                    botVoiceRoutes = nextBotVoiceRoutes
                 )
             )
         }
@@ -4027,20 +4264,63 @@ class ChatRepository(
     }
 
     fun reconnectNow() {
+        if (_homeState.value.isManualReconnecting) return
         offlineGraceCheckJob?.cancel()
         foregroundRetryRefreshJob?.cancel()
-        lastForegroundResumeAtMs = System.currentTimeMillis()
-        _homeState.update { it.copy(isLoading = true, isOffline = false) }
-        scope.launch(Dispatchers.IO) {
+        manualReconnectJob?.cancel()
+        _homeState.update {
+            it.copy(
+                isLoading = it.agents.isEmpty(),
+                isOffline = true,
+                isManualReconnecting = true,
+                reconnectErrorMessage = null
+            )
+        }
+        manualReconnectJob = scope.launch(Dispatchers.IO) {
             api.invalidateGatewayCache()
             runCatching { api.okHttpClient.connectionPool.evictAll() }
-            if (Storage.isTailcatEnabled(context)) {
-                runCatching { TailcatManager.get().probeAndRecover(context, 4000, false) }
+            val tailcatEnabled = Storage.isTailcatEnabled(context)
+            val tcProbe = if (tailcatEnabled) {
+                runCatching { TailcatManager.get().probeAndRecover(context, 4000, false) }.getOrNull()
+            } else {
+                null
             }
             eventStream.triggerReconnect(forceRefresh = true)
+            val healthResult = runCatching { api.getHealthWithRoute() }
+            if (healthResult.isFailure) {
+                val isZh = runCatching { Localize.isChinese(context) }.getOrDefault(false)
+                val reason = humanizeReconnectFailure(
+                    err = healthResult.exceptionOrNull(),
+                    tailcatEnabled = tailcatEnabled,
+                    tailcatReachable = tcProbe?.reachable,
+                    isZh = isZh
+                )
+                _homeState.update {
+                    it.copy(
+                        isLoading = false,
+                        isOffline = true,
+                        isManualReconnecting = false,
+                        reconnectErrorMessage = reason
+                    )
+                }
+                _reconnectFeedbackEvents.tryEmit(ReconnectFeedback(connected = false, detail = reason))
+                return@launch
+            }
+            val routeHdr = healthResult.getOrNull()?.second?.takeIf { it.isNotBlank() }
+            _homeState.update {
+                it.copy(
+                    isLoading = false,
+                    isOffline = false,
+                    isStaleSnapshot = false,
+                    isManualReconnecting = false,
+                    reconnectErrorMessage = null,
+                    routeLabel = routeHdr ?: it.routeLabel
+                )
+            }
             launch { runCatching { refreshHomeFromHost() } }
             launch { runCatching { refreshActiveChat(force = true) } }
-            scheduleOutboxRetrySweep(100L)
+            scheduleOutboxRetrySweep(100L, ignoreBackoff = true)
+            _reconnectFeedbackEvents.tryEmit(ReconnectFeedback(connected = true, detail = null))
         }
     }
 
@@ -4303,10 +4583,20 @@ class ChatRepository(
                     lastForegroundResumeAtMs = lastForegroundResumeAtMs
                 )
                 _homeState.update {
-                    it.copy(
-                        connectionState = st,
-                        isOffline = offlineNow
-                    )
+                    val keepOffline = it.isManualReconnecting || !it.reconnectErrorMessage.isNullOrBlank()
+                    if (st == StreamConnectionState.CONNECTED) {
+                        it.copy(
+                            connectionState = st,
+                            isOffline = false,
+                            isManualReconnecting = false,
+                            reconnectErrorMessage = null
+                        )
+                    } else {
+                        it.copy(
+                            connectionState = st,
+                            isOffline = offlineNow || keepOffline
+                        )
+                    }
                 }
                 if (st == StreamConnectionState.CONNECTED) {
                     offlineGraceCheckJob?.cancel()
@@ -4409,6 +4699,8 @@ class ChatRepository(
                                 ev.versionCode?.let { put("versionCode", it) }
                                 ev.downloadUrl?.let { put("downloadUrl", it) }
                                 ev.releaseNotes?.let { put("releaseNotes", it) }
+                                ev.releaseNotesZh?.let { put("releaseNotesZh", it) }
+                                ev.releaseNotesEn?.let { put("releaseNotesEn", it) }
                                 put("deepLink", "rokbot://settings/updates")
                             }
                             runCatching { AppUpdater.onUpdatePushReceived(context, pushObj) }
@@ -4431,6 +4723,7 @@ class ChatRepository(
                         }
                         _homeState.update { it.copy(agents = cleaned, isOffline = false, isStaleSnapshot = false) }
                         scheduleHomeSnapshotSave()
+                        runCatching { dev.rokbot.app.live.LiveActivityManager.onAgentsSnapshot(context, cleaned) }
                         val curActiveId = activeAgentId
                         if (!curActiveId.isNullOrBlank()) {
                             val activeAg = cleaned.find { it.id == curActiveId }
@@ -4482,11 +4775,13 @@ class ChatRepository(
                             prefetchAgentTailReadOnlyIfStale(sanitized)
                         }
                         scheduleHomeSnapshotSave()
+                        runCatching { dev.rokbot.app.live.LiveActivityManager.onAgentUpserted(context, sanitized) }
                     }
                     is HostEvent.AgentDeleted -> {
                         explicitlyUnreadAgents.remove(ev.id)
                         localReadWatermarks.remove(ev.id)
                         purgeAgentLocalState(ev.id)
+                        runCatching { dev.rokbot.app.live.LiveActivityManager.onAgentDeleted(context, ev.id) }
                         _deletedAgentEvents.tryEmit(ev.id)
                     }
                     is HostEvent.TranscriptAppended -> {
@@ -4628,6 +4923,7 @@ class ChatRepository(
                                 }
                             )
                         }
+                        runCatching { dev.rokbot.app.live.LiveActivityManager.onTaskProgress(context, ev.agentId, ev.progress) }
                     }
                     is HostEvent.ModelConfigChanged -> {
                         scope.launch { refreshModelSummary() }

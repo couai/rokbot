@@ -541,4 +541,70 @@ describe('usage performance and parity', () => {
       .join('\n');
     expect(ledgerPlan).toContain('idx_usage_user_created');
   });
+
+  it('computes per-request cacheHitRate, ttftMs, generationMs, and token speeds with 1ms clamp guard', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-15T12:00:00Z'));
+    const db = makeDb();
+    const base = Date.parse('2026-01-15T10:00:00Z');
+
+    insertEvent(db, {
+      id: 'streamed',
+      model: 'claude-sonnet-4',
+      input: 1000,
+      cached: 750,
+      output: 200,
+      latencyMs: 2500,
+      ttftMs: 500,
+      generationMs: 2000,
+      createdAtMs: base + 3000,
+    });
+    insertEvent(db, {
+      id: 'clamped-1ms',
+      model: 'gpt-5',
+      input: 500,
+      cached: 0,
+      output: 120,
+      latencyMs: 1200,
+      ttftMs: 1199,
+      generationMs: 1,
+      createdAtMs: base + 2000,
+    });
+    insertEvent(db, {
+      id: 'zero-input',
+      model: 'gpt-5',
+      input: 0,
+      cached: 0,
+      output: 0,
+      latencyMs: null,
+      ttftMs: null,
+      generationMs: null,
+      createdAtMs: base + 1000,
+    });
+
+    const res = report(db, { range: '7d' });
+    const streamed = res.requests.items.find((i) => i.id === 'streamed')!;
+    expect(streamed.ttftMs).toBe(500);
+    expect(streamed.generationMs).toBe(2000);
+    expect(streamed.cacheHitRate).toBe(0.75);
+    expect(streamed.outputTokensPerSec).toBe(100);
+    expect(streamed.totalTokensPerSec).toBe(600);
+
+    const clamped = res.requests.items.find((i) => i.id === 'clamped-1ms')!;
+    expect(clamped.cacheHitRate).toBe(0);
+    expect(clamped.ttftMs).toBe(1199);
+    // Uses latencyMs (1200ms) instead of clamped 1ms generationMs
+    expect(clamped.outputTokensPerSec).toBe(100);
+    expect(clamped.totalTokensPerSec).toBe(516.7);
+
+    const zero = res.requests.items.find((i) => i.id === 'zero-input')!;
+    expect(zero.cacheHitRate).toBeNull();
+    expect(zero.ttftMs).toBeNull();
+    expect(zero.outputTokensPerSec).toBeNull();
+    expect(zero.totalTokensPerSec).toBeNull();
+
+    // Ensure totals agree with per-request effectiveGenerationMs guard
+    const single = report(db, { range: '7d', filters: { model: 'gpt-5' } });
+    expect(single.totals.outputTokensPerSec).toBe(100);
+  });
 });

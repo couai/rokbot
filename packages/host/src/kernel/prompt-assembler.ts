@@ -19,6 +19,21 @@ export const PROMPT_ROLES: readonly PromptRole[] = [
   'browserUse',
 ];
 
+export const DESKTOP_CUA_PLAYBOOK = [
+  '### Fast & accurate desktop control (CUA playbook)',
+  '- **Batch actions**: Always combine predictable sequential steps (e.g. click input → type → press Enter) in ONE `computer_act(actions=[...])` (or `box_gui_action(actions=[...], captureAfter=true)`) call instead of one action per turn.',
+  '- **No redundant observes**: `computer_act` already waits briefly for UI settle and returns a fresh screenshot — do NOT call `computer_observe` immediately after `computer_act` unless you need `includeUiTree: true`.',
+  '- **Prefer semantic / non-pixel actions**: Prefer `computer_window(operation="launch_app" | "focus" | "local_exec")`, hotkeys, and `ax_press` / `includeUiTree: true` (using element `cx, cy` centers) over blind pixel clicks.',
+  '- **Precision & speed**: Use `computer_zoom` for tiny icons or dense tables (subsequent clicks still use FULL-SCREEN coordinates), keep default JPEG format unless lossless PNG is required, and pass `direction` (`"down"|"up"|"left"|"right"`) for scrolling.',
+].join('\n');
+
+export const CUA_DRIVER_BACKGROUND_PLAYBOOK = [
+  '### Background desktop control (`computer_driver` / trycua `cua-driver`)',
+  '- **Prefer background-first automation**: When driving native desktop apps, use `computer_driver` so you do NOT steal the user mouse pointer or window focus.',
+  '- **Loop**: (1) `list_windows` or `launch_app` to get `pid` and `window_id`; (2) `get_window_state({ pid, window_id, query })` (use `since: "latest"` on re-reads) to read AX element tokens `<snapshot_id>:N`; (3) batch known actions in `run_steps({ steps: [{ tool, args }], observe: {} })` using `element_token`, `invoke_menu`, `set_value`, or `type_text` (`delivery_mode: "background"` default); (4) `verify_state` at checkpoints.',
+  '- **When to fall back**: Use `computer_observe` / `computer_act` / `computer_zoom` for full-screen pixel vision or custom canvas/WebGL/game surfaces missing from the AX tree. Use `computer_driver({ tool: "list_tools" })` or `describe_tool` if unsure about exact parameters.',
+].join('\n');
+
 export const MODEL_SETTINGS_LOCATION =
   'RokBot Host 管理后台 → 模型服务 → 对话模型 (RokBot Host admin → Model services → Chat model)';
 
@@ -32,7 +47,9 @@ export const LOCAL_MODEL_IDENTITY_PROMPT_LINE = [
 ].join(' ');
 
 export const VOICE_CALL_DIRECTIVE = [
-  'Voice calls are enabled. During an active voice call turn, reply directly in concise spoken plain text (NO markdown formatting, NO raw URLs) so the Host reads it aloud.',
+  'Voice calls are enabled. During an active voice call turn, you act as a low-latency spoken frontdesk.',
+  'Reply directly in concise plain spoken text (NO markdown formatting, NO code fences, NO raw URLs) so the Host reads it aloud.',
+  'For any action/execution request (computer/desktop control, browser automation, file edits, shell/code execution, web research, or multi-step work), call DispatchToMainThread immediately instead of pretending to run it yourself; use CheckMainThreadStatus to inspect running work, CancelMainThreadTask to stop running work, and TransferVoiceCall when another specialist bot should take over.',
   'Do not duplicate your spoken answer in SendToUser; only call SendToUser during a voice call if something must appear visually on screen (such as a link or file).',
 ].join(' ');
 
@@ -98,6 +115,7 @@ export interface ExecutionPromptEnv {
   hostFullFs?: boolean;
   hostAllowedRoots?: string[];
   oasisAvailable?: boolean;
+  tryCuaDriverAvailable?: boolean;
 }
 
 export function buildRokBotAppUiDirective(publicUrl?: string, opts?: { boxMode?: BoxMode }): string {
@@ -197,10 +215,18 @@ export function modelIdentityDirective(
   const fallbacks = [...new Set((config.defaultRoute?.fallbacks ?? []).map((f) => labelForRoute(f.profileId)).filter(Boolean))];
   const botRoutes = [...new Set(Object.values(config.botRoutes ?? {}).map((r) => labelForRoute(r.profileId)).filter((l) => l && l !== primary))];
   const botOverride = botId && config.botRoutes?.[botId] ? labelForRoute(config.botRoutes[botId]!.profileId) : '';
-  const scenarioOverride =
-    scenario && config.scenarioRoutes?.[scenario]
-      ? labelForRoute(config.scenarioRoutes[scenario]!.profileId)
-      : '';
+  const validProfileIds = new Set((config.profiles ?? []).map((p) => p.id));
+  const resolvedScenarioRoute =
+    scenario === 'voiceCall'
+      ? (botId && config.botVoiceRoutes?.[botId]?.profileId && validProfileIds.has(config.botVoiceRoutes[botId]!.profileId)
+          ? config.botVoiceRoutes[botId]
+          : config.scenarioRoutes?.voiceCall?.profileId && validProfileIds.has(config.scenarioRoutes.voiceCall.profileId)
+            ? config.scenarioRoutes.voiceCall
+            : undefined)
+      : scenario && config.scenarioRoutes?.[scenario]?.profileId && validProfileIds.has(config.scenarioRoutes[scenario]!.profileId)
+        ? config.scenarioRoutes[scenario]
+        : undefined;
+  const scenarioOverride = resolvedScenarioRoute ? labelForRoute(resolvedScenarioRoute.profileId) : '';
 
   const lines = [`Model configuration for this RokBot deployment: the default chat model is ${primary}.`];
   if (botOverride && botOverride !== primary) {
@@ -313,6 +339,7 @@ export function adaptBasePromptForExecutionEnv(
       `You are a RokBot subagent (${role}). You operate directly on the deployment Host machine (**${platformLabel}**, workspace \`${wsRoot}\`, virtual alias \`/workspace\`) — there is NO separate Docker/Linux Box container.`,
       guiBullet,
       vncBullet,
+      ...(env?.boxGuiAvailable ? ['', DESKTOP_CUA_PLAYBOOK] : []),
       '- **Safety**: Avoid destructive system-wide commands and never touch Host auth, SQLite, or vault files.',
       '',
       '## Subagent execution rules',
@@ -486,6 +513,8 @@ export function buildBasePromptForRole(role: PromptRole, env?: ExecutionPromptEn
             'You specialize in operating the cloud computer GUI, desktop windows, clipboard, and shell workflows.',
             '- Check `screenSeat` before GUI input: never fight user cursor control if handoff is active; request handback or wait when blocked.',
             '- Inspect `box_screenshot` / desktop viewport before clicking coordinates and verify UI state changes after key/mouse actions.',
+            '',
+            DESKTOP_CUA_PLAYBOOK,
           ].join('\n')
         : role === 'browserUse'
           ? [
@@ -911,6 +940,7 @@ export interface AssemblePromptParams {
   hostFullFs?: boolean;
   hostAllowedRoots?: string[];
   oasisAvailable?: boolean;
+  tryCuaDriverAvailable?: boolean;
   publicUrl?: string;
   scenario?: ScenarioKey;
   modelSupportsVision?: boolean;
@@ -959,6 +989,7 @@ export class PromptAssembler {
       hostFullFs: params.hostFullFs,
       hostAllowedRoots: params.hostAllowedRoots,
       oasisAvailable: params.oasisAvailable,
+      tryCuaDriverAvailable: params.tryCuaDriverAvailable,
     };
     let baseContent = basePrompt.content;
     if (role === 'parent') {
@@ -972,6 +1003,19 @@ export class PromptAssembler {
     }
     // Always adapt base prompt to live execution environment so both default and legacy/customized prompts stay accurate.
     baseContent = adaptBasePromptForExecutionEnv(baseContent, role, execEnv);
+    if (
+      (role === 'parent' || role === 'computerUse') &&
+      !baseContent.includes('### Fast & accurate desktop control (CUA playbook)')
+    ) {
+      baseContent = `${baseContent}\n\n${DESKTOP_CUA_PLAYBOOK}`;
+    }
+    if (
+      (role === 'parent' || role === 'computerUse') &&
+      params.tryCuaDriverAvailable === true &&
+      !baseContent.includes('### Background desktop control (`computer_driver`')
+    ) {
+      baseContent = `${baseContent}\n\n${CUA_DRIVER_BACKGROUND_PLAYBOOK}`;
+    }
     sections.push({ tier: 'cohort', key: 'base_prompt', content: baseContent });
 
     const modelCfg = this.db.getModelConfigRow().config;
@@ -979,8 +1023,23 @@ export class PromptAssembler {
     const modelNote = modelIdentityDirective(modelCfg, speaker.id, params.scenario);
     if (modelNote) identityParts.push(modelNote);
     const inferFromActiveRouteProfile = (): boolean => {
+      const validProfileIds = new Set((modelCfg?.profiles ?? []).map((p) => p.id));
+      const voiceRoute =
+        params.scenario === 'voiceCall'
+          ? (modelCfg?.botVoiceRoutes?.[speaker.id]?.profileId &&
+            validProfileIds.has(modelCfg.botVoiceRoutes[speaker.id]!.profileId)
+              ? modelCfg.botVoiceRoutes[speaker.id]
+              : modelCfg?.scenarioRoutes?.voiceCall?.profileId &&
+                  validProfileIds.has(modelCfg.scenarioRoutes.voiceCall.profileId)
+                ? modelCfg.scenarioRoutes.voiceCall
+                : undefined)
+          : params.scenario &&
+              modelCfg?.scenarioRoutes?.[params.scenario]?.profileId &&
+              validProfileIds.has(modelCfg.scenarioRoutes[params.scenario]!.profileId)
+            ? modelCfg.scenarioRoutes[params.scenario]
+            : undefined;
       const route =
-        (params.scenario ? modelCfg?.scenarioRoutes?.[params.scenario] : undefined) ??
+        voiceRoute ??
         modelCfg?.botRoutes?.[speaker.id] ??
         modelCfg?.defaultRoute;
       if (!route?.profileId) return false;
@@ -1287,7 +1346,7 @@ export class PromptAssembler {
       `- When returning structured data (weather, calendar events, quotes/portfolios, X posts, receipts/shipments/tickets/reservations, places/flights/hotels, drafted messages, or interactive widgets), invoke \`render_card\` instead of printing raw JSON blocks into your text reply.`,
       `- When suggesting improvements or new procedural skills for this bot, call \`ProposeSkillUpdate\` so the user can inspect the diff and approve it.`,
       params.voiceCallMode
-        ? `- Mode: Live Voice Call (reply in concise spoken plain text, NO markdown or URLs; if another specialist bot should take over, call \`TransferVoiceCall\`).`
+        ? `- Mode: Live Voice Call frontdesk (reply in concise spoken plain text, NO markdown or URLs; use \`DispatchToMainThread\` for computer/browser/file/code/multi-step tasks, \`CheckMainThreadStatus\` for background status, \`CancelMainThreadTask\` to stop running tasks, and \`TransferVoiceCall\` to transfer to another specialist bot).`
         : params.isGroup
           ? `- Mode: Group Chat ("${conversation.name}", id: \`${conversation.id}\`). You are speaking as ${speaker.name} (\`${speaker.id}\`).`
           : `- Mode: Direct Message with ${speaker.name} (\`${speaker.id}\`)`,

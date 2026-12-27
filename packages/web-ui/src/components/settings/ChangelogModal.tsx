@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Sparkles, X } from 'lucide-react';
-import { isSimplifiedChinese } from '@rokbot/protocol';
+import { isChineseLocale, normalizeLocaleCode } from '@rokbot/protocol';
 import { bi } from '@/lib/i18n';
 import {
   BUILTIN_CHANGELOG,
@@ -17,6 +17,9 @@ import { useUiStore } from '@/stores/ui-store';
 export interface ChangelogListProps {
   maxInitial?: number;
   latestRemoteNotes?: string | null;
+  latestRemoteNotesZh?: string | null;
+  latestRemoteNotesEn?: string | null;
+  latestRemoteNotesByLocale?: Record<string, string> | null;
   latestRemoteVersion?: string | null;
   compact?: boolean;
   platform?: ChangelogPlatform;
@@ -33,6 +36,9 @@ export function detectChangelogPlatform(): ChangelogPlatform {
 export const ChangelogList: React.FC<ChangelogListProps> = ({
   maxInitial,
   latestRemoteNotes,
+  latestRemoteNotesZh,
+  latestRemoteNotesEn,
+  latestRemoteNotesByLocale,
   latestRemoteVersion,
   compact = false,
   platform,
@@ -55,34 +61,65 @@ export const ChangelogList: React.FC<ChangelogListProps> = ({
   }, [resolvedPlatform]);
 
   const releases = useMemo(() => {
-    const manualLines = latestRemoteNotes
-      ? filterBulletsForPlatform(
-          latestRemoteNotes
-            .split(/\r?\n|;\s+|；/)
-            .map((l) => l.replace(/^\s*(?:[-*•]|\d+[.)、])\s*/, '').trim())
-            .filter(Boolean),
-          resolvedPlatform,
-        )
-      : [];
+    const splitLines = (raw: string | null | undefined) =>
+      raw
+        ? filterBulletsForPlatform(
+            raw
+              .split(/\r?\n|;\s+|；/)
+              .map((l) => l.replace(/^\s*(?:[-*•]|\d+[.)、])\s*/, '').trim())
+              .filter(Boolean),
+            resolvedPlatform,
+          )
+        : [];
+    const fallbackLines = splitLines(latestRemoteNotes);
+    const zhLines = splitLines(
+      latestRemoteNotesZh || latestRemoteNotesByLocale?.['zh-CN'] || latestRemoteNotesByLocale?.zh,
+    );
+    const enLines = splitLines(latestRemoteNotesEn || latestRemoteNotesByLocale?.en);
+    const effectiveZh = zhLines.length > 0 ? zhLines : fallbackLines.length > 0 ? fallbackLines : enLines;
+    const effectiveEn = enLines.length > 0 ? enLines : fallbackLines.length > 0 ? fallbackLines : zhLines;
+    const highlightsByLocale: Record<string, string[]> = {};
+    if (latestRemoteNotesByLocale && typeof latestRemoteNotesByLocale === 'object') {
+      for (const [loc, text] of Object.entries(latestRemoteNotesByLocale)) {
+        const b = splitLines(text);
+        if (b.length > 0) highlightsByLocale[loc] = b;
+      }
+    }
     const manualRemote: ChangelogRelease | null =
-      latestRemoteVersion && manualLines.length > 0
+      latestRemoteVersion && (effectiveZh.length > 0 || effectiveEn.length > 0)
         ? {
             version: latestRemoteVersion.trim().replace(/^v/i, ''),
             date: '',
-            highlightsZh: manualLines,
-            highlightsEn: manualLines,
+            highlightsZh: effectiveZh,
+            highlightsEn: effectiveEn,
+            ...(Object.keys(highlightsByLocale).length > 0 ? { highlightsByLocale } : {}),
           }
         : remoteRelease;
     return mergeChangelog(manualRemote, BUILTIN_CHANGELOG, resolvedPlatform);
-  }, [latestRemoteNotes, latestRemoteVersion, remoteRelease, resolvedPlatform]);
+  }, [
+    latestRemoteNotes,
+    latestRemoteNotesZh,
+    latestRemoteNotesEn,
+    latestRemoteNotesByLocale,
+    latestRemoteVersion,
+    remoteRelease,
+    resolvedPlatform,
+  ]);
 
   const canToggle = Boolean(maxInitial && releases.length > maxInitial);
   const visible = canToggle && !expanded ? releases.slice(0, maxInitial) : releases;
+  const normalizedLang = normalizeLocaleCode(lang);
 
   return (
     <div data-testid="changelog-list" className={compact ? 'space-y-2.5' : 'space-y-3'}>
       {visible.map((rel, idx) => {
-        const bullets = isSimplifiedChinese(lang) ? rel.highlightsZh : rel.highlightsEn;
+        const byLocaleHit = rel.highlightsByLocale?.[normalizedLang];
+        const bullets =
+          byLocaleHit && byLocaleHit.length > 0
+            ? byLocaleHit
+            : isChineseLocale(lang)
+              ? rel.highlightsZh
+              : rel.highlightsEn;
         return (
           <div
             key={rel.version}

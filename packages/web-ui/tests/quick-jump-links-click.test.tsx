@@ -105,7 +105,7 @@ describe('in-chat quick-jump links real DOM clicks', () => {
     resetUi();
     fireEvent.click(screen.getByRole('link', { name: '桌面控制 (CUA)' }));
     expect(useUiStore.getState().settingsOpen).toBe(true);
-    expect(useUiStore.getState().settingsSection).toBe('computers');
+    expect(useUiStore.getState().settingsSection).toBe('computer-control');
 
     resetUi();
     fireEvent.click(screen.getByRole('link', { name: '打开电脑' }));

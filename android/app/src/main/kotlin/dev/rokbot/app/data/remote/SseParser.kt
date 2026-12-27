@@ -119,7 +119,9 @@ sealed interface HostEvent {
         val versionName: String?,
         val versionCode: Long?,
         val downloadUrl: String?,
-        val releaseNotes: String?
+        val releaseNotes: String?,
+        val releaseNotesZh: String? = null,
+        val releaseNotesEn: String? = null
     ) : HostEvent
     data class ActivityInboxChanged(val action: String?, val itemId: String?, val agentId: String?) : HostEvent
     data class VoiceCallNudge(
@@ -291,7 +293,9 @@ object HostEventDecoder {
                     ?: obj?.get("url")?.jsonPrimitive?.contentOrNull
                 val releaseNotes = obj?.get("releaseNotes")?.jsonPrimitive?.contentOrNull
                     ?: obj?.get("notes")?.jsonPrimitive?.contentOrNull
-                HostEvent.AppUpdateAvailable(platform, versionName, versionCode, downloadUrl, releaseNotes)
+                val releaseNotesZh = obj?.get("releaseNotesZh")?.jsonPrimitive?.contentOrNull
+                val releaseNotesEn = obj?.get("releaseNotesEn")?.jsonPrimitive?.contentOrNull
+                HostEvent.AppUpdateAvailable(platform, versionName, versionCode, downloadUrl, releaseNotes, releaseNotesZh, releaseNotesEn)
             }
             "activity-inbox" -> {
                 val obj = payload as? JsonObject

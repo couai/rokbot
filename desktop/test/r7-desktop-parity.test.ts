@@ -324,6 +324,7 @@ describe('R7 Desktop Native Parity — Runtime Prefs, Updater, IPC Abort & 4-Cat
     expect(store.get()).toEqual({
       spellCheckEnabled: true,
       hardwareAccelerationEnabled: true,
+      cuaIndicatorEnabled: true,
       restartRequired: false,
     });
 
@@ -336,7 +337,11 @@ describe('R7 Desktop Native Parity — Runtime Prefs, Updater, IPC Abort & 4-Cat
     expect(p2.restartRequired).toBe(true);
 
     const syncRead = readRuntimePreferencesSync(file);
-    expect(syncRead).toEqual({ spellCheckEnabled: false, hardwareAccelerationEnabled: false });
+    expect(syncRead).toEqual({
+      spellCheckEnabled: false,
+      hardwareAccelerationEnabled: false,
+      cuaIndicatorEnabled: true,
+    });
   });
 
   it('supports updater tracks (stable | beta), autoUpdateWhenIdle, and staged lifecycle', async () => {

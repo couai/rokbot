@@ -194,7 +194,7 @@ final class UsageReport {
         r.multiUser = json.optBoolean("multiUser", false);
         r.currentUserId = str(json, "currentUserId");
         String currency = json.optString("currency", "");
-        sCurrency = currency.matches("[A-Z]{3}") ? currency : null;
+        sCurrency = currency != null && currency.matches("[A-Z]{3}") ? currency : null;
         r.totals.read(json.optJSONObject("totals"));
         JSONObject prev = json.optJSONObject("previousTotals");
         if (prev != null) {
@@ -466,6 +466,39 @@ final class UsageReport {
             return Math.round((t.output / ((t.avgDurationMs * t.durationRecorded) / 1000.0)) * 10.0) / 10.0;
         }
         return null;
+    }
+
+    /** Effective per-request cache hit rate (0..1): server value when valid, else cached / input. */
+    static Double effectiveCacheHitRate(Request q) {
+        if (q == null) return null;
+        if (q.cacheHitRate != null && !Double.isNaN(q.cacheHitRate) && !Double.isInfinite(q.cacheHitRate) && q.cacheHitRate >= 0) {
+            return Math.min(1.0, q.cacheHitRate);
+        }
+        if (q.input > 0 && q.cached >= 0) {
+            return Math.min(1.0, Math.max(0.0, q.cached / (double) q.input));
+        }
+        return null;
+    }
+
+    /** Effective per-request output throughput (tok/s): server value when valid, else derived from output / genMs (or durationMs). */
+    static Double effectiveRequestOutputTps(Request q) {
+        if (q == null) return null;
+        if (q.outputTokensPerSec != null && !Double.isNaN(q.outputTokensPerSec) && !Double.isInfinite(q.outputTokensPerSec) && q.outputTokensPerSec > 0) {
+            return q.outputTokensPerSec;
+        }
+        if (q.output <= 0) return null;
+        Long effMs = null;
+        if (q.generationMs != null && q.generationMs > 0) {
+            if (q.generationMs <= 1 && q.durationMs != null && q.durationMs > 50) {
+                effMs = q.durationMs;
+            } else {
+                effMs = q.generationMs;
+            }
+        } else if (q.durationMs != null && q.durationMs > 0) {
+            effMs = q.durationMs;
+        }
+        if (effMs == null || effMs <= 0) return null;
+        return Math.round((q.output / (effMs / 1000.0)) * 10.0) / 10.0;
     }
 
     /** Effective total throughput (tok/s): server-reported, else derived from total / duration. */

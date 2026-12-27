@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en" data-page="en-blog-article" data-alt-href="/blog/7-agent-runtime-patterns/">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>7 Kernel-Level Patterns for Smart, Socially Aware AI Agents · RokBot Engineering</title>
+  <meta name="description" content="How RokBot moves beyond prompt engineering with 7 runtime patterns: unbacked-promise guards, silence-first proactive backoff, fast/slow mid-turn steering, group etiquette, learning risk reviews, crash-safe continuity, and zero-friction input suggestions." />
+  <meta name="keywords" content="AI agent architecture, self-hosted AI agent, multi-agent orchestration, proactive AI, mid-turn steering, computer use safety, RokBot" />
+  <meta name="color-scheme" content="light dark" />
+  <link rel="canonical" href="https://rokbot.cosfoc.com/en/blog/7-agent-runtime-patterns/" />
+  <link rel="alternate" hreflang="en" href="https://rokbot.cosfoc.com/en/blog/7-agent-runtime-patterns/" />
+  <link rel="alternate" hreflang="zh-CN" href="https://rokbot.cosfoc.com/blog/7-agent-runtime-patterns/" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="icon" type="image/png" href="/favicon.png" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="RokBot" />
+  <meta property="og:title" content="7 Kernel-Level Patterns for Smart, Socially Aware AI Agents" />
+  <meta property="og:description" content="Making an agent feel reliable and human-aware isn't a prompting trick — you have to encode social judgment into the runtime architecture." />
+  <meta property="og:image" content="https://rokbot.cosfoc.com/og.png?v=0.1.62" />
+  <meta property="og:url" content="https://rokbot.cosfoc.com/en/blog/7-agent-runtime-patterns/" />
+  <meta property="og:locale" content="en_US" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="7 Kernel-Level Patterns for Smart, Socially Aware AI Agents" />
+  <meta name="twitter:image" content="https://rokbot.cosfoc.com/og.png?v=0.1.62" />
+  <script type="application/ld+json">{
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "How We Architected AI Agents to Feel Smart, Socially Aware, and Pleasant to Live With (7 Kernel-Level Patterns)",
+    "datePublished": "2026-12-27",
+    "dateModified": "2026-12-27",
+    "inLanguage": "en",
+    "author": { "@type": "Person", "name": "hongfaqiu" },
+    "publisher": { "@type": "Organization", "name": "RokBot", "url": "https://rokbot.cosfoc.com/en/" },
+    "url": "https://rokbot.cosfoc.com/en/blog/7-agent-runtime-patterns/",
+    "image": "https://rokbot.cosfoc.com/og.png?v=0.1.62"
+  }</script>
+  <script src="/theme.js"></script>
+  <script src="/lang.js"></script>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="/en/"><img src="/img/icon.png" alt="RokBot Logo" /><span>RokBot</span></a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="/en/">Home</a>
+        <a href="/en/#showcase">Experience</a>
+        <a href="/en/#downloads">Downloads</a>
+        <a href="/en/changelog/">Changelog</a>
+        <a href="/en/blog/" style="color:var(--ink);font-weight:650;">Blog</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="icon-btn" href="/blog/7-agent-runtime-patterns/" data-lang-switch="zh" aria-label="切换到简体中文">中文</a>
+        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="section">
+    <div class="container">
+      <article class="article-shell">
+        <a class="article-back" href="/en/blog/">← Back to Blog</a>
+
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="blog-tag">Agent Kernel</span>
+            <span class="blog-tag">Runtime Architecture</span>
+            <span>2026-12-27</span>
+            <span>·</span>
+            <span>8 min read</span>
+          </div>
+          <h1>How We Architected AI Agents to Feel Smart, Socially Aware, and Pleasant to Live With</h1>
+          <p class="article-lead">
+            Most open-source AI agents are still a basic ReAct loop bolted onto 40 tools. Use one daily and it feels robotic fast. Here are seven kernel-level runtime patterns — state machines, fast/slow dual systems, and silence as a protocol primitive — that changed how RokBot behaves far more than any prompt tweak.
+          </p>
+        </header>
+
+        <figure class="article-diagram">
+          <svg viewBox="0 0 780 280" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="RokBot agent kernel runtime flow diagram">
+            <defs>
+              <marker id="arrEn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M0 1L10 5L0 9z" fill="var(--accent)" />
+              </marker>
+            </defs>
+            <!-- Row 1: Ingress -> Triage -> Core Loop -> Post-Turn Guards -->
+            <rect x="14" y="28" width="136" height="68" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" />
+            <text x="82" y="55" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">User Input / Busy</text>
+            <text x="82" y="75" text-anchor="middle" font-size="10.5" fill="var(--ink-3)">Chips · Ghost Text · Msg</text>
+
+            <rect x="190" y="28" width="160" height="68" rx="14" fill="var(--accent-soft)" stroke="var(--accent-border)" />
+            <text x="270" y="55" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--accent-2)">System-1 Classifier</text>
+            <text x="270" y="75" text-anchor="middle" font-size="10.5" fill="var(--ink-2)">&lt;1.5s Steer vs Queue</text>
+
+            <rect x="390" y="28" width="176" height="68" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" />
+            <text x="478" y="55" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">Turn &amp; Group Waves</text>
+            <text x="478" y="75" text-anchor="middle" font-size="10.5" fill="var(--ink-3)">3-Wide · (pass) · Preempt</text>
+
+            <rect x="606" y="28" width="160" height="68" rx="14" fill="var(--accent-soft)" stroke="var(--accent-border)" />
+            <text x="686" y="55" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--accent-2)">Post-Turn Guard</text>
+            <text x="686" y="75" text-anchor="middle" font-size="10.5" fill="var(--ink-2)">Promise · Risk · Stop</text>
+
+            <!-- Connectors row 1 -->
+            <line x1="150" y1="62" x2="188" y2="62" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrEn)" />
+            <line x1="350" y1="62" x2="388" y2="62" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrEn)" />
+            <line x1="566" y1="62" x2="604" y2="62" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrEn)" />
+
+            <!-- Row 2: Persistent Ledger + Proactive Backoff + Suggestions -->
+            <rect x="44" y="164" width="210" height="76" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" />
+            <text x="149" y="191" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">Suggestions Prefetch</text>
+            <text x="149" y="211" text-anchor="middle" font-size="10.5" fill="var(--ink-3)">User-Voiced · 5m TTL · Habits</text>
+            <text x="149" y="227" text-anchor="middle" font-size="10" fill="var(--ink-3)">busy =&gt; 1-tap progress nudges</text>
+
+            <rect x="286" y="164" width="210" height="76" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" />
+            <text x="391" y="191" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">Pending Work Ledger</text>
+            <text x="391" y="211" text-anchor="middle" font-size="10.5" fill="var(--ink-3)">Crash-Safe Resume · Watchdog</text>
+            <text x="391" y="227" text-anchor="middle" font-size="10" fill="var(--ink-3)">Reads resume; writes verify state</text>
+
+            <rect x="528" y="164" width="210" height="76" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" />
+            <text x="633" y="191" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">Silence-First Proactive</text>
+            <text x="633" y="211" text-anchor="middle" font-size="10.5" fill="var(--ink-3)">5 Archetypes · Quiet Hours</text>
+            <text x="633" y="227" text-anchor="middle" font-size="10" fill="var(--ink-3)">active → backed_off → dormant</text>
+
+            <!-- Vertical feedback connectors -->
+            <path d="M686 96 L686 130 L391 130 L391 162" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arrEn)" />
+            <path d="M686 130 L633 130 L633 162" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arrEn)" />
+            <path d="M149 164 L149 130 L82 130 L82 98" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arrEn)" />
+            <path d="M633 240 L633 262 L270 262 L270 98" fill="none" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="4 4" />
+            <text x="451" y="257" text-anchor="middle" font-size="10" fill="var(--ink-3)">feedback loop &amp; state updates</text>
+          </svg>
+          <figcaption>RokBot Kernel Runtime — encoding follow-through, silence, steering, risk boundaries, and recovery outside the prompt.</figcaption>
+        </figure>
+
+        <div class="article-body">
+          <p>
+            Give a raw ReAct loop 40 tools and use it for two days, and the failure modes feel painfully human: it promises <em>"I'll check that and get back to you"</em> and vanishes, spams permission popups until you blindly click approve, forces a hard abort whenever you add a constraint mid-task, talks over its teammates in group chats, and pings you like a needy alarm clock.
+          </p>
+          <blockquote>
+            Making a bot feel smart and considerate isn't a prompt-engineering trick — you have to encode social judgment directly into the runtime architecture.
+          </blockquote>
+          <p>
+            Below are the seven kernel-level patterns we run in production inside <strong>RokBot</strong>, an open-source self-hosted multi-bot workspace across macOS, Windows, Linux, iOS, Android, and Web. Every mechanism links straight to the module implementing it.
+          </p>
+
+          <hr />
+
+          <h2><span class="pattern-badge">01</span> Unbacked-Promise Guard (Killing Flaky Follow-Ups)</h2>
+          <p>
+            Nothing erodes trust faster than an assistant replying <em>"Let me look into that and report back shortly"</em> and then terminating its turn with nothing running in the background. Because no job will ever wake it up, the user waits forever.
+          </p>
+          <p>
+            After each visible assistant turn, our kernel checks two signals together: bilingual promise regexes (e.g., <code>get back to you</code>, <code>report back</code>, <code>稍后告诉你</code>, <code>我先查一下</code>) and our live pending-work ledger (subagents, background commands, and scheduled routines). If the bot made a future promise with <strong>zero</strong> active wakeup mechanisms, the kernel injects a hidden follow-up check forcing it to either finish the work right now, spin up the real background job/routine, or plainly state what is not pending.
+          </p>
+          <div class="source-links">
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/engine/follow-up-promise.ts" target="_blank" rel="noopener">engine/follow-up-promise.ts ↗</a>
+          </div>
+
+          <h2><span class="pattern-badge">02</span> "Reading the Room" Proactive Outreach</h2>
+          <p>
+            A proactive agent sits on a razor-thin line between thoughtful and obnoxious. Rather than nudging on a dumb cron timer, we built three layers of restraint:
+          </p>
+          <ul>
+            <li><strong>Silence-First default:</strong> Background check-in wakes explicitly instruct the bot to end its turn with <strong>zero text</strong> unless there is a concrete blocker, deliverable milestone, or genuinely relevant memory-grounded touchpoint.</li>
+            <li><strong>Persona-adaptive archetypes:</strong> Each bot's profile and Markdown memory map automatically to one of five archetypes, each with its own cooldown multiplier and format:</li>
+          </ul>
+<pre><code>executive   cadence: 1.00x  format: card_or_brief   // decisions &amp; deliverables
+companion   cadence: 0.85x  format: warm_chat       // memory-grounded check-ins
+coach       cadence: 0.90x  format: short_nudge     // habits &amp; milestones
+researcher  cadence: 1.20x  format: insight_brief   // concrete signals only
+concise     cadence: 1.35x  format: one_liner       // max 1 short sentence</code></pre>
+          <ul>
+            <li><strong>3-tier anti-spam backoff (<code>active → backed_off → dormant</code>):</strong> Tracking consecutive unanswered check-ins stretches cooldowns exponentially. Even a single ignored ping tightens the wake prompt to urgent blockers only; repeated silence puts proactive outreach to sleep automatically.</li>
+          </ul>
+          <div class="source-links">
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/proactive.ts" target="_blank" rel="noopener">proactive.ts ↗</a>
+          </div>
+
+          <h2><span class="pattern-badge">03</span> Mid-Turn Steering via Fast/Slow Intent Triage</h2>
+          <p>
+            If you tell a human colleague <em>"oh, also make the chart colors brighter"</em> halfway through a task, they neither throw away their work nor make you wait until tomorrow. Most agents either lock the composer while busy or trigger a destructive abort.
+          </p>
+          <p>
+            We attach a per-turn <code>TurnSteerController</code> queue backed by a lightweight <code>&lt;1.5s</code> System-1 decision classifier. Incoming messages sent while a bot is actively running are classified into <code>INTERRUPT_STEER</code> (correction, new constraint, stop) or <code>QUEUE_NEXT_TURN</code> (unrelated request). On <code>INTERRUPT_STEER</code>, if the current model step hasn't emitted visible output yet, we trigger <strong>idle sample preemption</strong> and hot-inject the updated instruction directly into the active turn.
+          </p>
+          <div class="source-links">
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/engine/turn-steer.ts" target="_blank" rel="noopener">engine/turn-steer.ts ↗</a>
+          </div>
+
+          <h2><span class="pattern-badge">04</span> Social Etiquette for Multi-Bot Group Chats</h2>
+          <p>
+            Dropping five specialist bots into a shared room without turn-taking rules produces chaos: five bots parroting the same answer, or two bots stuck in a polite <em>"Thanks! / You're welcome!"</em> loop burning tokens.
+          </p>
+          <ul>
+            <li><strong>Fast speaker arbitration:</strong> When a user posts without an <code>@mention</code>, a fast decision model picks only the relevant member(s) — or <code>SILENT</code>.</li>
+            <li><strong>Silence as a protocol primitive:</strong> Any woken bot may emit <code>(pass)</code> / <code>(no reply needed)</code>, which the orchestrator silently swallows before delivery.</li>
+            <li><strong>Non-blocking parallel waves + bounded handoffs:</strong> Members execute in bounded concurrent waves (<code>MAX_GROUP_WAVE_PARALLEL = 3</code>) delivered in deterministic member order — so one bot waiting on a 1:1 approval never blocks siblings. Lead bots can iteratively review and hand steps back and forth under explicit hop/post caps (<code>27</code> hops / <code>90</code> posts per user turn).</li>
+          </ul>
+          <div class="source-links">
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/group-orchestrator.ts" target="_blank" rel="noopener">group-orchestrator.ts ↗</a>
+          </div>
+
+          <h2><span class="pattern-badge">05</span> Calibrated Autonomy &amp; Learning Approval Contracts</h2>
+          <p>
+            Under-trusted agents drown users in confirmation modals (training them to blindly click approve); over-trusted agents run destructive commands silently.
+          </p>
+          <ul>
+            <li><strong>Reversibility boundary:</strong> Act directly on reversible, in-scope work. For tasks taking &gt;2s, emit one concrete kickoff sentence <em>in the same message as the first tool call</em> so users aren't staring at silence. Treat a dismissed decision widget as a clear "no" — never re-ask.</li>
+            <li><strong>10-field structured risk review + rule learning:</strong> Risky actions pass through a strict contract separating <code>outbound_or_binding_external_effect</code>, <code>data_or_credential_exfiltration</code>, <code>destructive_data_loss</code>, and <code>host_compromise_or_persistence</code>. When proposing a reusable allow-rule to replace an existing one, a strict ordered word-preservation check (<code>keepsEveryWord</code>) stops the model from silently widening scope.</li>
+            <li><strong>Multi-machine CUA targeting &amp; single-use tokens:</strong> When more than one desktop/sandbox computer is online, implicit default targets are hard-rejected so the model must explicitly pass <code>computerId</code>. Approvals issue single-use tokens to the native CUA driver alongside a live-thumbnail <strong>Emergency Stop</strong> card above the composer.</li>
+          </ul>
+          <div class="source-links">
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/auto-review.ts" target="_blank" rel="noopener">auto-review.ts ↗</a>
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/cua-relay.ts" target="_blank" rel="noopener">cua-relay.ts ↗</a>
+          </div>
+
+          <h2><span class="pattern-badge">06</span> Restart-Safe Continuity &amp; "Warm Friend" Delivery</h2>
+          <p>
+            Dependable teammates recover gracefully from interruptions and don't sound like a corporate help desk:
+          </p>
+          <ul>
+            <li><strong>Persistent pending-work ledger:</strong> Active turns, subagents, and shells persist tool counts, last actions, and stall watchdogs (<code>15 min</code> default). After an unexpected Host restart, the recovery prompt instructs the bot to resume safe read/check work immediately — <strong>but verify real-world state before repeating any side-effecting write, deploy, or message</strong>.</li>
+            <li><strong>Dual-channel loop detection:</strong> Both visible output and internal reasoning channels are scanned for repeating single-line/multi-line patterns and no-progress tool cycles so spinning runs get caught early.</li>
+            <li><strong>On-demand skills &amp; anti-corporate tone:</strong> Only skill titles/summaries load up front (<code>load_skill</code> on demand) so long system prompts don't contradict themselves. Output leads with the answer, hides internal IDs/tool names, and obeys one guideline: <em>"Warm means attentive to the user, not emotional about yourself."</em></li>
+          </ul>
+          <div class="source-links">
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/turn-continuity.ts" target="_blank" rel="noopener">turn-continuity.ts ↗</a>
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/engine/loop-detector.ts" target="_blank" rel="noopener">engine/loop-detector.ts ↗</a>
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/prompt-assembler.ts" target="_blank" rel="noopener">prompt-assembler.ts ↗</a>
+          </div>
+
+          <h2><span class="pattern-badge">07</span> Zero-Friction Input Suggestions (Designing for Impatience)</h2>
+          <p>
+            Working with an agent should carry near-zero cognitive load. Half the time users just want to lazily nudge the next step — or, when a long task is running and they get impatient, tap once to check progress instead of typing a sentence.
+          </p>
+          <ul>
+            <li><strong>Busy vs. idle mode switching:</strong> While a bot is actively executing (<code>isRunning || isComposingMessage</code>), the Host skips LLM suggestion generation (<code>source: 'busy'</code>) and surfaces instant one-tap progress/steering chips so impatient users can check status effortlessly.</li>
+            <li><strong>Strictly user-voiced speculative prefetch:</strong> On idle, a background call prefetches 3 concise follow-ups keyed by <code>(userId, agentId, lastEntryId, quoteHash, lang)</code> with a 5-minute TTL and a 4s timeout — explicitly prompted and sanitized to sound like what the <em>user</em> would type next, never assistant offers.</li>
+            <li><strong>Silent habit learning:</strong> Tracking per-bot <code>sendCount + tapCount &gt; dismissCount</code> quietly promotes your favorite phrases into both quick-tap chips and inline ghost-text autocomplete while dropping anything you dismiss.</li>
+          </ul>
+          <div class="source-links">
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/server/local-routes.ts" target="_blank" rel="noopener">server/local-routes.ts ↗</a>
+          </div>
+        </div>
+
+        <aside class="article-cta">
+          <h3>Explore the Code &amp; Try RokBot 2.0 Live</h3>
+          <p>
+            All seven patterns ship inside <strong>RokBot</strong> — open-source, self-hosted via <code>npx rokbot</code> or Docker + sandboxed Linux <code>boxd</code>, native across macOS, Windows, Linux, iOS (TestFlight), Android, and Web.
+          </p>
+          <div class="article-cta-actions">
+            <a class="is-primary" href="/en/#showcase">Try Live 2.0 Web Demo →</a>
+            <a href="https://github.com/hongfaqiu/rokbot" target="_blank" rel="noopener">GitHub Repository ↗</a>
+            <a href="https://youtu.be/zxXy1iUm2mw" target="_blank" rel="noopener">Watch 1080p Walkthrough ↗</a>
+          </div>
+        </aside>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer-mini">
+    <div class="container">
+      <a href="/en/">RokBot Home</a> · <a href="/en/blog/">All Posts</a> · <a href="https://github.com/hongfaqiu/rokbot" target="_blank" rel="noopener">GitHub</a> · <a href="/blog/7-agent-runtime-patterns/">阅读中文版</a>
+    </div>
+  </footer>
+</body>
+</html>

@@ -107,6 +107,69 @@ struct ParityModelsTests {
         #expect(parsedLegacy.totals.requests == 4)
     }
 
+    @Test("UsageRequestItemV2 parses perf fields with fallbacks and UsageFormatting.formatTokenShort matches Web")
+    func usageRequestPerfAndTokenShort() throws {
+        let json = try JSONValue.decode(Data("""
+        {
+          "version": 2,
+          "range": { "id": "today", "from": "2026-12-27", "to": "2026-12-27", "unit": "hour", "days": 1 },
+          "totals": { "requests": 3, "input": 138400, "output": 4060, "total": 142460 },
+          "requests": {
+            "total": 3,
+            "offset": 0,
+            "limit": 20,
+            "items": [
+              {
+                "id": "r1",
+                "model": "claude-sonnet-4",
+                "input": 128400,
+                "cached": 100152,
+                "output": 3860,
+                "durationMs": 73600,
+                "ttftMs": 250,
+                "generationMs": 73350,
+                "cacheHitRate": 0.78,
+                "outputTokensPerSec": 52.6
+              },
+              {
+                "id": "r2",
+                "model": "gpt-5",
+                "input": 10000,
+                "cached": 5000,
+                "output": 200,
+                "durationMs": 2000,
+                "ttftMs": 1999,
+                "generationMs": 1
+              },
+              {
+                "id": "r3",
+                "model": "gpt-5",
+                "input": 0,
+                "cached": 0,
+                "output": 0
+              }
+            ]
+          }
+        }
+        """.utf8))
+        let report = UsageReportV2Parser.parse(json)
+        #expect(report.items.count == 3)
+        #expect(report.items[0].ttftMs == 250)
+        #expect(report.items[0].effectiveCacheHitRate == 0.78)
+        #expect(report.items[0].effectiveOutputTokensPerSec == 52.6)
+        #expect(report.items[1].effectiveCacheHitRate == 0.5)
+        #expect(report.items[1].effectiveOutputTokensPerSec == 100.0)
+        #expect(report.items[2].effectiveCacheHitRate == nil)
+        #expect(report.items[2].effectiveOutputTokensPerSec == nil)
+        #expect(UsageFormatting.formatTokenShort(0) == "0")
+        #expect(UsageFormatting.formatTokenShort(850) == "850")
+        #expect(UsageFormatting.formatTokenShort(3_860) == "3.9K")
+        #expect(UsageFormatting.formatTokenShort(128_400) == "128K")
+        #expect(UsageFormatting.formatTokenShort(999_950) == "1M")
+        #expect(UsageFormatting.formatTokenShort(1_048_576) == "1M")
+        #expect(UsageFormatting.formatTokenShort(1_250_000_000) == "1.3B")
+    }
+
     @Test("ContextWindowParser guards 0 window and formats tokens cleanly")
     func contextWindowZeroSafetyAndFormatting() throws {
         let zeroWin = try JSONValue.decode(Data("""

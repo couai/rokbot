@@ -11,7 +11,7 @@ RokBot is a private, self-hosted multi-bot AI workspace licensed under AGPL-3.0-
 6. Interactive Canvas Annotations, VMPrint PDF & Oasis: Pin/region/text-selection Canvas feedback cards sent back to Bots, in-process VMPrint vector PDF (works in No-Box mode), and optional Oasis L1 zero-screenshot browser.
 7. 7-Mode Visual Routines, Unlimited Uploads & Strict Multi-Tenant Privacy: Visual routine scheduler across all 6 platforms (no raw Cron), visual Webhook header/secret editor, unlimited streaming file uploads (removed 25MB limit), and strict data-plane / control-plane multi-tenant isolation.
 8. Unified Plugin Platform v2 & Detached Workbenches: Third-party HTTPS registries, live reload, built-in override with one-click revert, Bot-wake triggers, and detached always-on-top Coding Workbench (Codex / Claude Code) & `agy-remote` windows.
-9. Native Cross-Platform Clients, Tailcat & Delta OTA: Web, Electron Desktop, Android (Kotlin + Jetpack Compose), and iOS (SwiftUI, TestFlight in review) with 38 locales, fast reconnect, mobile video pinch-to-zoom, Tailcat QR-paired remote access, and Cloudflare R2 `RBDELTA1` delta OTA (including Linux AppImage/deb auto-update).
+9. Native Cross-Platform Clients, Tailcat & Delta OTA: Web, Electron Desktop, Android (Kotlin + Jetpack Compose), and iOS (SwiftUI, TestFlight public beta open) with 38 locales, fast reconnect, mobile video pinch-to-zoom, Tailcat QR-paired remote access, and Cloudflare R2 `RBDELTA1` delta OTA (including Linux AppImage/deb auto-update).
 
 ## Quick Start (4 Deployment Modes)
 Modes (`ROKBOT_BOX_MODE`): `local` (2C/4G+, Docker Box), `host` (1C/512M+, no Docker), `remote` (Host 1C/512M + remote/Instabox with 30m idle suspend), `none` (1C/512M pure chat/voice/Canvas/VMPrint PDF). Bot prompts and toolsets adapt dynamically when switching modes.
@@ -32,6 +32,6 @@ Default ports:
 
 ## Distribution Channels
 - GitHub Releases (full installers + SHA256SUMS.txt): https://github.com/hongfaqiu/rokbot/releases/latest
-- iOS TestFlight Public Beta (In Review): https://testflight.apple.com/join/fkxkCeAz
+- iOS TestFlight Public Beta (Open): https://testflight.apple.com/join/fkxkCeAz
 - Cloudflare R2 CDN (latest builds + RBDELTA1 incremental patches): https://updates.rokbot.cosfoc.com/
-- Current live versions: Desktop/Web `v0.1.31`, Host `v0.1.24`, Android `v0.1.67`, iOS `v0.1.54`.
+- Current live versions: Desktop/Web `v0.2.1`, Host `v0.2.1`, Android `v0.2.1`, iOS `v0.2.0`.

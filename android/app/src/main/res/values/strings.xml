@@ -2,4 +2,6 @@
 <resources>
     <string name="app_name">RokBot</string>
     <string name="widget_status_description">Live Main Bot &amp; active Bots status with quick chat and voice call launch</string>
+    <string name="widget_smart_label">RokBot 智能焦点</string>
+    <string name="widget_smart_description">自动浮现待处理、进行中与此时常用的 Bot，一步直达对话或语音。</string>
 </resources>

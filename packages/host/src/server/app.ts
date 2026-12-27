@@ -65,6 +65,15 @@ import { renderCanvasShellHtml, renderSandboxedCanvasFrame } from './canvas-comp
 import { handleExtRoutes } from './ext-routes.js';
 import { clearExternalServiceConfigCache } from './external-services.js';
 import { handlePluginRoutes } from '../plugins/routes.js';
+import {
+  CODING_WORKBENCH_MOUNT_PREFIX,
+  CODING_WORKBENCH_PLUGIN_ID,
+  CodingWorkbenchEventBridge,
+  createCodingWorkbenchRuntimeContext,
+  handleCodingWorkbenchHttp,
+  handleCodingWorkbenchUpgrade,
+  type CodingWorkbenchRuntimeContext,
+} from '../plugins/coding-workbench-remote.js';
 import { getPluginEngine } from '../plugins/engine.js';
 import { PluginProxyRegistry } from '../plugins/proxy-registry.js';
 import { PluginTriggerEngine } from '../plugins/triggers.js';
@@ -219,16 +228,19 @@ export class HostServer {
   readonly boxUpdater: BoxUpdaterService;
   readonly tailcat: TailcatNetworkService;
   readonly agyRuntime: AgyRuntimeContext;
+  readonly workbenchRuntime: CodingWorkbenchRuntimeContext;
   readonly pluginTriggers: PluginTriggerEngine;
   readonly pluginProxyRegistry: PluginProxyRegistry<{
     db: HostDatabase;
     engine: ReturnType<typeof getPluginEngine>;
     bus: EventBus;
     runtime: AgyRuntimeContext;
+    workbenchRuntime: CodingWorkbenchRuntimeContext;
     optionalAuth?: AuthContext | null;
     authenticate?: (r: http.IncomingMessage) => AuthContext | null;
   }>;
   readonly agyBridge: AgyRemoteEventBridge;
+  readonly workbenchBridge: CodingWorkbenchEventBridge;
   readonly rpc: RpcRouter;
   readonly httpServer: http.Server;
 
@@ -356,7 +368,17 @@ export class HostServer {
           online: true,
           cuaEnabled: true,
           cuaReady: !hostCuaExecutor.isEmergencyStopped(),
-          capabilities: ['cua', 'cua-v2', 'screen', 'input', 'accessibility', 'host-local'],
+          capabilities: [
+            'cua',
+            'cua-v2',
+            'screen',
+            'input',
+            'accessibility',
+            'host-local',
+            ...(hostCuaExecutor.hasTryCuaDriver() || cap.hasTryCuaDriver
+              ? ['trycua-driver', 'background-cua']
+              : []),
+          ],
           displays: [],
           permissions: {
             accessibility: 'granted',
@@ -417,6 +439,7 @@ export class HostServer {
       return turnReply?.preview ? turnReply.preview.replace(/\s+/g, ' ').slice(0, 240) : undefined;
     });
     this.voice = new VoiceGateway(this.db, this.bus, this.kernel, opts.fetchImpl);
+    this.kernel.setVoiceMainThreadNoticeHandler((notice) => this.voice.notifyMainThreadEvent(notice));
     this.kernel.tools.setHooks({
       transferVoiceCallFn: (p) => this.voice.transferCallForAgent(p),
     });
@@ -502,8 +525,38 @@ export class HostServer {
       };
     });
     const pluginEngine = getPluginEngine(this.db, { bus: this.bus });
+    this.workbenchRuntime = createCodingWorkbenchRuntimeContext(opts.dataDir);
     pluginEngine.attachAgyRuntime(this.agyRuntime);
+    pluginEngine.attachWorkbenchRuntime(this.workbenchRuntime);
     pluginEngine.attachTriggerEngine(this.pluginTriggers);
+    this.pluginTriggers.registerPluginMeta(CODING_WORKBENCH_PLUGIN_ID, {
+      builtin: true,
+      name: 'Coding Workbench',
+      events: ['task_done', 'waiting_for_user'],
+      permissions: { botWake: true, notifications: true },
+    });
+    this.pluginTriggers.registerEnricher(CODING_WORKBENCH_PLUGIN_ID, ({ event, data }) => {
+      const threadId = String(data.threadId ?? data.conversationId ?? data.id ?? '').trim();
+      const title = String(data.title ?? '').trim() || (threadId ? `线程 ${threadId.slice(0, 8)}` : '编码任务');
+      const link = threadId ? `${CODING_WORKBENCH_MOUNT_PREFIX}/c/${encodeURIComponent(threadId)}` : `${CODING_WORKBENCH_MOUNT_PREFIX}/`;
+      const label = event === 'waiting_for_user' ? '等待审批' : '已完成';
+      const projectId = typeof data.projectId === 'string' && data.projectId.trim() ? data.projectId.trim() : undefined;
+      const projectName = typeof data.projectName === 'string' && data.projectName.trim() ? data.projectName.trim() : undefined;
+      const branch = typeof data.branch === 'string' && data.branch.trim() ? data.branch.trim() : undefined;
+      const projLabel = [projectName, branch].filter(Boolean).join(' · ');
+      return {
+        title: `[编码工作台 · ${label}] ${title}`,
+        summary:
+          event === 'waiting_for_user'
+            ? String(data.approvalDetail ?? data.approvalTitle ?? `${title} 等待审批`).slice(0, 300)
+            : typeof data.latestReply === 'string' && data.latestReply
+              ? data.latestReply.slice(0, 300)
+              : `${title} (${label})`,
+        promptContext: `任务: ${title}${projLabel ? `\n项目/分支: ${projLabel}` : ''}\n线程 ID: ${threadId || 'N/A'}\n链接: ${link}`,
+        projectId,
+        conversationId: threadId,
+      };
+    });
     this.pluginProxyRegistry = new PluginProxyRegistry();
     this.pluginProxyRegistry.register(AGY_REMOTE_PLUGIN_ID, {
       handleHttp: (req, res, url, ctx) =>
@@ -522,7 +575,25 @@ export class HostServer {
           authenticate: ctx.authenticate ?? (() => null),
         }),
     });
+    this.pluginProxyRegistry.register(CODING_WORKBENCH_PLUGIN_ID, {
+      handleHttp: (req, res, url, ctx) =>
+        handleCodingWorkbenchHttp(req, res, url, ctx.optionalAuth ?? null, {
+          db: ctx.db,
+          engine: ctx.engine,
+          bus: ctx.bus,
+          runtime: ctx.workbenchRuntime,
+        }),
+      handleUpgrade: (req, socket, head, url, ctx) =>
+        handleCodingWorkbenchUpgrade(req, socket, head, url, {
+          db: ctx.db,
+          engine: ctx.engine,
+          bus: ctx.bus,
+          runtime: ctx.workbenchRuntime,
+          authenticate: ctx.authenticate ?? (() => null),
+        }),
+    });
     this.agyBridge = new AgyRemoteEventBridge(this.db, this.bus, pluginEngine, this.agyRuntime, this.pluginTriggers);
+    this.workbenchBridge = new CodingWorkbenchEventBridge(this.db, this.bus, pluginEngine, this.workbenchRuntime, this.pluginTriggers);
     pluginEngine.attachConnectorsReloader(() => {
       this.connectors.reloadPlugins();
     });
@@ -560,6 +631,8 @@ export class HostServer {
         }
       });
     });
+    this.httpServer.keepAliveTimeout = 65_000;
+    this.httpServer.headersTimeout = 70_000;
 
     this.httpServer.on('upgrade', (req, socket, head) => {
       let url: URL;
@@ -594,6 +667,21 @@ export class HostServer {
         this.agyRuntime.tunnelHub.handleDesktopUpgrade(req, socket, head, url, authCtx);
         return;
       }
+      if (normPath === '/local/plugins/coding-workbench/tunnel' || normPath === '/local/plugins/coding-workbench/proxy-tunnel') {
+        let authCtx = null;
+        try {
+          authCtx = this.auth.authenticateDeviceRequest(req);
+        } catch {
+          authCtx = null;
+        }
+        if (!authCtx) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        this.workbenchRuntime.tunnelHub.handleDesktopUpgrade(req, socket, head, url, authCtx);
+        return;
+      }
       if (normPath.startsWith('/plugins/')) {
         void this.pluginProxyRegistry
           .handleUpgrade(req, socket, head, url, {
@@ -601,6 +689,7 @@ export class HostServer {
             engine: getPluginEngine(this.db, { bus: this.bus }),
             bus: this.bus,
             runtime: this.agyRuntime,
+            workbenchRuntime: this.workbenchRuntime,
             authenticate: (r) => {
               try {
                 return this.auth.authenticateDeviceRequest(r);
@@ -779,12 +868,14 @@ export class HostServer {
     this.connectors.stopWatching();
     this.updates.stop();
     this.agyBridge.stop();
+    this.workbenchBridge.stop();
     await this.tailcat.close().catch(() => {});
     this.modelOAuth.close();
     unregisterExternalOAuthResolver(this.db.dataDir);
     unregisterExternalAdminMediaResolver(this.db.dataDir);
     this.agyRuntime.tunnelHub.closeAll();
     this.agyRuntime.tailcatForwarder.closeAll();
+    await this.workbenchRuntime.localProxy?.stop();
     await this.agyRuntime.localProxy.stop();
     await this.kernel.stopAll();
     this.bus.closeAll();
@@ -1097,6 +1188,7 @@ export class HostServer {
             secure: isHttpsRequest(req),
           });
         }
+        const tailcatSummary = this.tailcat.getClientSummary();
         sendJson(
           res,
           201,
@@ -1106,6 +1198,8 @@ export class HostServer {
             gatewayUrl: result.gatewayUrl,
             notificationUrl: result.notificationUrl,
             user: result.user,
+            ...(tailcatSummary.link ? { tailcatLink: tailcatSummary.link } : {}),
+            tailcat: tailcatSummary,
           },
           headers,
         );
@@ -1781,6 +1875,7 @@ export class HostServer {
           engine: getPluginEngine(this.db, { bus: this.bus }),
           bus: this.bus,
           runtime: this.agyRuntime,
+          workbenchRuntime: this.workbenchRuntime,
           optionalAuth,
         });
         if (handledProxy) return;
@@ -1800,6 +1895,7 @@ export class HostServer {
           cuaRelay: this.cuaRelay,
           auth: this.auth,
           agyRuntime: this.agyRuntime,
+          workbenchRuntime: this.workbenchRuntime,
         });
         if (handledPluginUi) return;
       }
@@ -2061,6 +2157,7 @@ export class HostServer {
             voice: this.voice,
             localExec: this.localExec,
             agyRuntime: this.agyRuntime,
+            workbenchRuntime: this.workbenchRuntime,
             oauth: this.oauth,
             composio: this.composio,
             modelOAuth: this.modelOAuth,

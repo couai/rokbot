@@ -1084,7 +1084,8 @@ fun ChatScreen(
     initialJumpEntryId: String? = null,
     initialJumpToken: String? = null,
     onConsumeJump: (String) -> Unit = {},
-    initialOpenSearch: Boolean = false
+    initialOpenSearch: Boolean = false,
+    onOpenDiagnostics: () -> Unit = {}
 ) {
     val homeState by repository.homeState.collectAsState()
     val chatState by repository.chatState.collectAsState()
@@ -1103,6 +1104,25 @@ fun ChatScreen(
         runCatching { focusManager.clearFocus(force = true) }
         keyboardController?.hide()
         onBack()
+    }
+
+    LaunchedEffect(repository, isBackSwipePreview) {
+        if (isBackSwipePreview) return@LaunchedEffect
+        repository.reconnectFeedbackEvents.collect { fb ->
+            if (!fb.connected) {
+                RokBotHaptics.reject(hostView)
+                val detail = fb.detail?.takeIf { it.isNotBlank() }
+                val msg = if (detail != null) {
+                    trZh(isZh, "未连接到服务器：$detail", "Could not connect: $detail")
+                } else {
+                    trZh(isZh, "仍未连接到服务器", "Still unable to connect to server")
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            } else {
+                RokBotHaptics.confirm(hostView)
+                Toast.makeText(context, trZh(isZh, "已重新连接到服务器", "Reconnected to server"), Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     remember(agentId, isBackSwipePreview) {
@@ -3304,6 +3324,9 @@ fun ChatScreen(
                                             },
                                             connectionState = homeState.connectionState,
                                             onReconnect = { repository.reconnectNow() },
+                                            isManualReconnecting = homeState.isManualReconnecting,
+                                            reconnectError = homeState.reconnectErrorMessage,
+                                            onOpenDiagnostics = onOpenDiagnostics,
                                             floatingOverlayState = composerFloatingOverlayState,
                                             editingState = editingState,
                                             onCancelEdit = {

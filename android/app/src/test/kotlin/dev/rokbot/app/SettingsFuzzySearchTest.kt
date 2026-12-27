@@ -63,6 +63,7 @@ class SettingsFuzzySearchTest {
         assertFalse(memberAll.contains("connectors"))
         assertFalse(memberAll.contains("coding-workbench"))
         assertFalse(memberAll.contains("migrate"))
+        assertFalse(memberAll.contains("diagnostics"))
         assertTrue(memberAll.contains("vault"))
         assertTrue(memberAll.contains("appearance"))
 

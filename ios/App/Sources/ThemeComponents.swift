@@ -1573,7 +1573,7 @@ final class StreamingMediaResourceLoader: NSObject, AVAssetResourceLoaderDelegat
                 return
             }
             var cursor = max(reqStart, dataReq.currentOffset)
-            let chunkSize: Int64 = 512 * 1024
+            let chunkSize: Int64 = 256 * 1024
             while cursor <= reqEnd {
                 if Task.isCancelled || loadingRequest.isCancelled { return }
                 let want = Int(min(chunkSize, reqEnd - cursor + 1))
@@ -1588,6 +1588,7 @@ final class StreamingMediaResourceLoader: NSObject, AVAssetResourceLoaderDelegat
                     continue
                 }
                 let fetched = try await fetchRange(offset: cursor, length: want, meta: meta)
+                if Task.isCancelled || loadingRequest.isCancelled { return }
                 if fetched.isEmpty { break }
                 MediaDiskCache.shared.writeVideoRange(
                     fetched,
@@ -1794,18 +1795,19 @@ final class StreamingMediaResourceLoader: NSObject, AVAssetResourceLoaderDelegat
     }
 }
 
-func makeCachedStreamingAVPlayer(
+func makeCachedStreamingAVAsset(
     att: AttachmentRef,
     agentId: String,
     http: RokBotHTTPClient,
     streamSpec: (url: URL, headers: [String: String])?
-) async -> AVPlayer? {
+) async -> AVURLAsset? {
     if let spec = streamSpec, spec.url.isFileURL {
-        return AVPlayer(url: spec.url)
+        return AVURLAsset(url: spec.url)
     }
     guard let rawPath = att.path, !rawPath.isEmpty else {
         if let spec = streamSpec {
-            return makeStreamingAVPlayer(url: spec.url, headers: spec.headers)
+            let options: [String: Any] = spec.headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": spec.headers]
+            return AVURLAsset(url: spec.url, options: options)
         }
         return nil
     }
@@ -1814,11 +1816,12 @@ func makeCachedStreamingAVPlayer(
     let rawExt = (att.name as NSString).pathExtension.lowercased()
     let ext = ["mp4", "m4v", "mov", "webm", "mkv", "avi"].contains(rawExt) ? rawExt : "mp4"
     if let completedURL = MediaDiskCache.shared.completedVideoFileURL(forKey: cacheKey, fileExtension: ext) {
-        return AVPlayer(url: completedURL)
+        return AVURLAsset(url: completedURL)
     }
     guard let customURL = URL(string: "rokbot-stream://media/\(cacheKey).\(ext)") else {
         if let spec = streamSpec {
-            return makeStreamingAVPlayer(url: spec.url, headers: spec.headers)
+            let options: [String: Any] = spec.headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": spec.headers]
+            return AVURLAsset(url: spec.url, options: options)
         }
         return nil
     }
@@ -1834,7 +1837,24 @@ func makeCachedStreamingAVPlayer(
     )
     asset.resourceLoader.setDelegate(loader, queue: loader.queue)
     objc_setAssociatedObject(asset, &associatedResourceLoaderKey, loader, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-    return AVPlayer(playerItem: AVPlayerItem(asset: asset))
+    return asset
+}
+
+func makeCachedStreamingAVPlayer(
+    att: AttachmentRef,
+    agentId: String,
+    http: RokBotHTTPClient,
+    streamSpec: (url: URL, headers: [String: String])?
+) async -> AVPlayer? {
+    guard let asset = await makeCachedStreamingAVAsset(
+        att: att,
+        agentId: agentId,
+        http: http,
+        streamSpec: streamSpec
+    ) else { return nil }
+    let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+    player.automaticallyWaitsToMinimizeStalling = true
+    return player
 }
 
 // MARK: - Option A Voice Memo Pellet & Audio Now Playing & FileKindIcon

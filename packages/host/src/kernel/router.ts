@@ -45,10 +45,8 @@ import { createCursorChatFetch, fetchCursorModels } from './providers/cursor-ada
 import { DemoLlmProvider } from './providers/demo.js';
 import {
   createChatClassifierDecisionProvider,
-  createGoogleDecisionProvider,
-  createOpenAiModerationProvider,
+  createDedicatedDecisionProvider,
   createProvider,
-  createRerankDecisionProvider,
   detectDecisionProviderKind,
   type DecisionProvider,
 } from './providers/index.js';
@@ -312,6 +310,24 @@ export class ModelRouter {
     return p.oauthStatus !== 'expired' && p.oauthStatus !== 'error';
   }
 
+  private isLocalProviderBaseUrl(baseUrl?: string): boolean {
+    if (!baseUrl) return false;
+    try {
+      const host = new URL(baseUrl).hostname.toLowerCase();
+      return (
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host === '::1' ||
+        host === '[::1]' ||
+        host === '0.0.0.0' ||
+        host === 'host.docker.internal' ||
+        host.endsWith('.local')
+      );
+    } catch {
+      return false;
+    }
+  }
+
   hasRealConfiguredKey(): boolean {
     const { config } = this.db.getModelConfigRow();
     const defProfile = config.defaultRoute
@@ -320,7 +336,7 @@ export class ModelRouter {
     const defProvider = defProfile
       ? config.providers.find((p) => p.id === defProfile.providerId)
       : undefined;
-    if (defProvider && defProvider.baseUrl !== 'demo://local') {
+    if (defProvider && defProvider.enabled !== false && defProvider.baseUrl !== 'demo://local') {
       if (defProvider.authType === 'oauth') {
         if (this.isOAuthProviderConnected(defProvider)) return true;
       } else {
@@ -328,10 +344,43 @@ export class ModelRouter {
       }
     }
     return config.providers.some((p) => {
-      if (p.baseUrl === 'demo://local') return false;
+      if (p.enabled === false || p.baseUrl === 'demo://local') return false;
       if (p.authType === 'oauth') return this.isOAuthProviderConnected(p);
-      return Boolean(resolveActiveProviderCredentials(p).apiKey);
+      return (
+        Boolean(resolveActiveProviderCredentials(p).apiKey) ||
+        p.authType === 'none' ||
+        this.isLocalProviderBaseUrl(p.baseUrl)
+      );
     });
+  }
+
+  resolveVoiceCallRoute(agentId: string): {
+    mode: 'bot-voice' | 'global-voice' | 'bot-default';
+    route: ScenarioRoute | null;
+    hasDedicatedRoute: boolean;
+  } {
+    const { config } = this.db.getModelConfigRow();
+    const validProfileIds = new Set(config.profiles.map((p) => p.id));
+    const botVoice = config.botVoiceRoutes?.[agentId];
+    if (botVoice?.profileId && validProfileIds.has(botVoice.profileId)) {
+      return { mode: 'bot-voice', route: botVoice, hasDedicatedRoute: true };
+    }
+    const globalVoice = config.scenarioRoutes?.voiceCall;
+    if (globalVoice?.profileId && validProfileIds.has(globalVoice.profileId)) {
+      return { mode: 'global-voice', route: globalVoice, hasDedicatedRoute: true };
+    }
+    return { mode: 'bot-default', route: null, hasDedicatedRoute: false };
+  }
+
+  isDemoForAgent(agentId: string, scenario?: ScenarioKey): boolean {
+    if (this.isDemoForced()) return true;
+    const cands = this.resolveCandidates(agentId, scenario);
+    return (
+      cands.length === 0 ||
+      cands.every(
+        (c) => c.providerId === 'prov-demo' || c.providerConfig?.baseUrl === 'demo://local',
+      )
+    );
   }
 
   needsModel(): boolean {
@@ -437,6 +486,7 @@ export class ModelRouter {
       }),
       defaultRoute: row.config.defaultRoute,
       botRoutes: row.config.botRoutes,
+      botVoiceRoutes: row.config.botVoiceRoutes ?? {},
       scenarioRoutes: row.config.scenarioRoutes,
     };
     return {
@@ -900,6 +950,18 @@ export class ModelRouter {
       }
     }
 
+    const botVoiceRoutes: Record<string, ScenarioRoute> = {};
+    if (raw.botVoiceRoutes && typeof raw.botVoiceRoutes === 'object') {
+      for (const [k, v] of Object.entries(raw.botVoiceRoutes as Record<string, ScenarioRoute>)) {
+        if (v && typeof v.profileId === 'string' && profileIds.has(v.profileId)) {
+          botVoiceRoutes[k] = {
+            profileId: v.profileId,
+            effort: (v.effort || 'default') as EffortLevel,
+          };
+        }
+      }
+    }
+
     const scenarioRoutes: Partial<Record<ScenarioKey, ScenarioRoute>> = {};
     if (raw.scenarioRoutes && typeof raw.scenarioRoutes === 'object') {
       for (const [k, v] of Object.entries(raw.scenarioRoutes as Record<string, ScenarioRoute>)) {
@@ -958,6 +1020,7 @@ export class ModelRouter {
       profiles,
       defaultRoute: validateRoute(defaultRoute),
       botRoutes,
+      botVoiceRoutes,
       scenarioRoutes,
       ...(nextAdaptiveRouting !== undefined ? { adaptiveRouting: nextAdaptiveRouting } : {}),
     };
@@ -1213,7 +1276,16 @@ export class ModelRouter {
 
   snapshotRoute(agentId: string, scenario?: ScenarioKey): TurnRouteSnapshot {
     const { config, revision } = this.db.getModelConfigRow();
-    const scRoute = scenario ? config.scenarioRoutes?.[scenario] : undefined;
+    const validProfileIds = new Set(config.profiles.map((p) => p.id));
+    let scRoute: ScenarioRoute | undefined;
+    if (scenario === 'voiceCall') {
+      scRoute = this.resolveVoiceCallRoute(agentId).route ?? undefined;
+    } else if (scenario) {
+      const candidateSc = config.scenarioRoutes?.[scenario];
+      if (candidateSc?.profileId && validProfileIds.has(candidateSc.profileId)) {
+        scRoute = candidateSc;
+      }
+    }
     const baseRoute = config.botRoutes?.[agentId] ?? config.defaultRoute;
     const route = scRoute
       ? {
@@ -1384,51 +1456,18 @@ export class ModelRouter {
       modelId,
       { supportedGenerationMethods },
     );
-    if (kind === 'google-decision') {
+    if (kind !== 'chat-classifier') {
       return {
         providerId: provCfg.id,
         model: modelId,
-        provider: createGoogleDecisionProvider(
+        provider: createDedicatedDecisionProvider(
+          kind,
           {
             id: provCfg.id,
             model: modelId,
             baseUrl,
             apiKey,
             authMode,
-            ...(headers ? { headers } : {}),
-            ...(endpointUrl ? { endpointUrl } : {}),
-          },
-          this.opts.fetchImpl,
-        ),
-      };
-    }
-    if (kind === 'openai-moderation') {
-      return {
-        providerId: provCfg.id,
-        model: modelId,
-        provider: createOpenAiModerationProvider(
-          {
-            id: provCfg.id,
-            model: modelId,
-            baseUrl,
-            apiKey,
-            ...(headers ? { headers } : {}),
-            ...(endpointUrl ? { endpointUrl } : {}),
-          },
-          this.opts.fetchImpl,
-        ),
-      };
-    }
-    if (kind === 'rerank') {
-      return {
-        providerId: provCfg.id,
-        model: modelId,
-        provider: createRerankDecisionProvider(
-          {
-            id: provCfg.id,
-            model: modelId,
-            baseUrl,
-            apiKey,
             ...(headers ? { headers } : {}),
             ...(endpointUrl ? { endpointUrl } : {}),
           },
@@ -1771,7 +1810,7 @@ export class ModelRouter {
 
   async *streamWithFallback(
     agentId: string,
-    req: Omit<StreamRequest, 'model' | 'effort'>,
+    req: Omit<StreamRequest, 'model' | 'effort'> & { effort?: string },
     scenario?: ScenarioKey,
     snapshot?: TurnRouteSnapshot,
   ): AsyncGenerator<{ event: StreamEvent; candidate: ResolvedCandidate }, void, void> {
@@ -1897,11 +1936,12 @@ export class ModelRouter {
           // Buffer hidden pre-visible events (reasoning, signature, usage) until first text/tool-call/done
           // so retries/fallbacks never leak duplicate reasoning or double-counted usage downstream.
           const bufferedEvents: StreamEvent[] = [];
+          const targetEffort = strippedParams ? 'default' : (req.effort ?? cand.effort);
           for await (const event of activeProvider.stream({
             ...req,
             messages: effectiveMessages,
             model: cand.model,
-            effort: strippedParams ? 'default' : cand.effort,
+            effort: targetEffort,
             ...(strippedParams ? { temperature: undefined } : {}),
             ...(cand.efforts ? { efforts: cand.efforts } : {}),
             ...(adaptation ? { providerAdaptation: adaptation } : {}),
@@ -2327,40 +2367,15 @@ export class ModelRouter {
         const buildDecisionTestProvider = (tok?: string, customFetch?: FetchLike): DecisionProvider => {
           const effBase = magpieRuntime?.baseUrl || baseUrl;
           const effKey = magpieRuntime?.apiKey || tok;
-          if (decisionKind === 'google-decision') {
-            return createGoogleDecisionProvider(
+          if (decisionKind !== 'chat-classifier') {
+            return createDedicatedDecisionProvider(
+              decisionKind,
               {
                 id: providerId,
                 model,
                 baseUrl: effBase,
                 ...(effKey ? { apiKey: effKey } : {}),
                 ...(isOAuth ? { authMode: 'oauth' as const } : {}),
-                ...(mergedHeaders ? { headers: mergedHeaders } : {}),
-                ...(epOverride ? { endpointUrl: epOverride } : {}),
-              },
-              customFetch ?? this.opts.fetchImpl,
-            );
-          }
-          if (decisionKind === 'openai-moderation') {
-            return createOpenAiModerationProvider(
-              {
-                id: providerId,
-                model,
-                baseUrl: effBase,
-                ...(effKey ? { apiKey: effKey } : {}),
-                ...(mergedHeaders ? { headers: mergedHeaders } : {}),
-                ...(epOverride ? { endpointUrl: epOverride } : {}),
-              },
-              customFetch ?? this.opts.fetchImpl,
-            );
-          }
-          if (decisionKind === 'rerank') {
-            return createRerankDecisionProvider(
-              {
-                id: providerId,
-                model,
-                baseUrl: effBase,
-                ...(effKey ? { apiKey: effKey } : {}),
                 ...(mergedHeaders ? { headers: mergedHeaders } : {}),
                 ...(epOverride ? { endpointUrl: epOverride } : {}),
               },
@@ -3000,7 +3015,11 @@ export class ModelRouter {
             headers['x-api-key'] = tok;
           }
         } else if (tok) {
-          headers.Authorization = `Bearer ${tok}`;
+          if (!isOAuth && (isGeminiNative || (/\/v1beta(?:\/|$)/i.test(baseUrl) && !/\/openai(?:\/|$)/i.test(baseUrl)))) {
+            headers['x-goog-api-key'] = tok;
+          } else {
+            headers.Authorization = `Bearer ${tok}`;
+          }
         }
         const oauthHeaders = isOAuth ? this.buildOAuthHeaders(oauthProviderId, tok, chatgptAccountId) : undefined;
         if (oauthHeaders) {

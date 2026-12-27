@@ -114,6 +114,8 @@ import dev.rokbot.app.data.local.LocalCacheDb
 import dev.rokbot.app.data.local.OutboxItemEntity
 import dev.rokbot.app.data.model.AgentSummary
 import dev.rokbot.app.data.model.SidebarSection
+import dev.rokbot.app.ui.plugins.LucideTerminalIcon
+import dev.rokbot.app.data.model.normalizedWorkbenchTabs
 import dev.rokbot.app.data.remote.StreamConnectionState
 import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.data.repo.GroupedAgents
@@ -355,12 +357,14 @@ fun HomeScreen(
     onOpenSettings: () -> Unit,
     onOpenSettingsTarget: (SettingsSearchTarget) -> Unit = { onOpenSettings() },
     onOpenConnectors: () -> Unit,
+    onOpenWorkbench: (String?) -> Unit = {},
     onOpenPairing: () -> Unit,
     onOpenNotificationSettings: () -> Unit = onOpenSettings,
     onOpenChatEntry: (agentId: String, entryId: String?) -> Unit = { id, _ -> onOpenChat(id) },
     onOpenBotDetail: (String) -> Unit = { onOpenChat(it) },
     onOpenThreads: () -> Unit = {},
     onOpenUpdates: ((autoInstall: Boolean) -> Unit)? = null,
+    onOpenDiagnostics: () -> Unit = {},
     scrollPositionHolder: HomeScrollPositionHolder? = null
 ) {
     val state by repository.homeState.collectAsState()
@@ -471,6 +475,14 @@ fun HomeScreen(
     val hiddenAgents = remember(state.agents) {
         state.agents.filter { it.isHiddenFromSidebar }
     }
+    val workbenchTabs = remember(state.pluginRuntime) {
+        state.pluginRuntime?.normalizedWorkbenchTabs().orEmpty()
+    }
+    LaunchedEffect(state.isPaired) {
+        if (state.isPaired && state.pluginRuntime == null) {
+            repository.refreshPluginRuntime()
+        }
+    }
     LaunchedEffect(state.unreadFilter) {
         if (state.unreadFilter != "all") {
             repository.setUnreadFilter("all")
@@ -484,7 +496,29 @@ fun HomeScreen(
             openSwipeAgentId = null
         }
     }
-    val showOfflineFloatingBar = state.isOffline || state.isStaleSnapshot
+    LaunchedEffect(repository, isBackSwipePreview) {
+        if (isBackSwipePreview) return@LaunchedEffect
+        repository.reconnectFeedbackEvents.collect { fb ->
+            if (!fb.connected) {
+                rbHaptics.reject()
+                val detail = fb.detail?.takeIf { it.isNotBlank() }
+                val msg = if (detail != null) {
+                    zhEn(isZh, "未连接到服务器：$detail", "Could not connect: $detail")
+                } else {
+                    zhEn(isZh, "仍未连接到服务器", "Still unable to connect to server")
+                }
+                activeToast?.cancel()
+                activeToast = Toast.makeText(context, msg, Toast.LENGTH_LONG).also { it.show() }
+            } else {
+                rbHaptics.confirm()
+                val msg = zhEn(isZh, "已重新连接到服务器", "Reconnected to server")
+                activeToast?.cancel()
+                activeToast = Toast.makeText(context, msg, Toast.LENGTH_SHORT).also { it.show() }
+            }
+        }
+    }
+    val showOfflineFloatingBar = state.isOffline || state.isStaleSnapshot ||
+        state.isManualReconnecting || !state.reconnectErrorMessage.isNullOrBlank()
     val hasBanners = state.needsModel || (state.diskPressure?.isActiveWarning == true)
 
     val isStatusGroupedMode = state.listArrangement == "lastMessage"
@@ -792,10 +826,13 @@ fun HomeScreen(
                                 }
                                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                                     OfflineErrorEmptyState(
+                                        isReconnecting = state.isManualReconnecting,
+                                        errorMessage = state.reconnectErrorMessage,
                                         onRetry = {
-                                            repository.eventStream.triggerReconnect()
-                                            scope.launch { repository.refreshHomeFromHost() }
-                                        }
+                                            rbHaptics.tick()
+                                            repository.reconnectNow()
+                                        },
+                                        onOpenDiagnostics = onOpenDiagnostics
                                     )
                                 }
                             }
@@ -1315,8 +1352,15 @@ fun HomeScreen(
                         .zIndex(24f)
                 ) {
                     HomeOfflineCard(
+                        isReconnecting = state.isManualReconnecting,
+                        errorMessage = state.reconnectErrorMessage,
                         onRetryConnect = {
+                            rbHaptics.tick()
                             repository.reconnectNow()
+                        },
+                        onOpenDiagnostics = {
+                            rbHaptics.tick()
+                            onOpenDiagnostics()
                         },
                         onSwitchAccount = { showAccountSwitcherSheet = true }
                     )
@@ -1334,7 +1378,12 @@ fun HomeScreen(
                         )
                         .zIndex(25f),
                     showConnectors = isAdminRole,
+                    showWorkbench = workbenchTabs.isNotEmpty(),
                     onConnectorsClick = onOpenConnectors,
+                    onWorkbenchClick = {
+                        rbHaptics.tick()
+                        onOpenWorkbench(null)
+                    },
                     onSearchClick = {
                         rbHaptics.tick()
                         isSearchActive = true
@@ -2432,12 +2481,27 @@ private fun HomeUpdateCard(
 
 @Composable
 private fun HomeOfflineCard(
+    isReconnecting: Boolean = false,
+    errorMessage: String? = null,
     onRetryConnect: () -> Unit,
+    onOpenDiagnostics: () -> Unit = {},
     onSwitchAccount: () -> Unit
 ) {
     val colors = RokBotPalette
-    val bgColor = if (colors.isDark) Color(0xFF262017) else Color(0xFFFFFBF2)
-    val borderColor = if (colors.isDark) Color(0xFF5A4522) else Color(0xFFEBD2A0)
+    val hasError = !isReconnecting && !errorMessage.isNullOrBlank()
+    val bgColor = when {
+        hasError && colors.isDark -> Color(0xFF2A1919)
+        hasError -> Color(0xFFFFF5F5)
+        colors.isDark -> Color(0xFF262017)
+        else -> Color(0xFFFFFBF2)
+    }
+    val borderColor = when {
+        hasError && colors.isDark -> Color(0xFF6B2D2D)
+        hasError -> Color(0xFFF0B4B4)
+        colors.isDark -> Color(0xFF5A4522)
+        else -> Color(0xFFEBD2A0)
+    }
+    val accentTone = if (hasError) colors.danger else colors.warning
     Surface(
         color = bgColor,
         shadowElevation = 0.dp,
@@ -2448,57 +2512,132 @@ private fun HomeOfflineCard(
             .fillMaxWidth()
             .rokBotSoftShadow(shapeRadiusDp = 14.dp, offsetY = 3.dp, blurRadius = 14.dp, alpha = 0.12f)
     ) {
-        Row(
+        Column(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Icon(
-                imageVector = Icons.Rounded.WifiOff,
-                contentDescription = null,
-                tint = colors.warning,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = tr("未连接到服务器", "Not connected to server"),
-                color = colors.textPrimary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Spacer(Modifier.width(8.dp))
-            Surface(
-                onClick = onRetryConnect,
-                shape = RoundedCornerShape(RokBotRadius.pill),
-                color = colors.warning,
-                modifier = Modifier.heightIn(min = 30.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Box(
-                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
-                    contentAlignment = Alignment.Center
-                ) {
+                when {
+                    isReconnecting -> CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = colors.warning
+                    )
+                    hasError -> Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = null,
+                        tint = colors.danger,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    else -> Icon(
+                        imageVector = Icons.Rounded.WifiOff,
+                        contentDescription = null,
+                        tint = colors.warning,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = tr("重试", "Retry"),
-                        color = Color.White,
+                        text = when {
+                            isReconnecting -> tr("正在重连服务器…", "Reconnecting…")
+                            hasError -> tr("仍未连接到服务器", "Still not connected")
+                            else -> tr("未连接到服务器", "Not connected to server")
+                        },
+                        color = colors.textPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (hasError) {
+                        Text(
+                            text = errorMessage.orEmpty(),
+                            color = colors.danger,
+                            fontSize = 11.5.sp,
+                            lineHeight = 15.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    onClick = onRetryConnect,
+                    enabled = !isReconnecting,
+                    shape = RoundedCornerShape(RokBotRadius.pill),
+                    color = if (isReconnecting) accentTone.copy(alpha = 0.55f) else accentTone,
+                    modifier = Modifier.heightIn(min = 30.dp)
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (isReconnecting) tr("重连中…", "Retrying…") else tr("重试", "Retry"),
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                }
+                if (!hasError) {
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = tr("诊断", "Diag"),
+                        color = colors.blueAccent,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
-                        maxLines = 1
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onOpenDiagnostics)
+                            .padding(horizontal = 5.dp, vertical = 4.dp)
+                    )
+                    Text(
+                        text = tr("切换", "Switch"),
+                        color = colors.textSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onSwitchAccount)
+                            .padding(horizontal = 5.dp, vertical = 4.dp)
                     )
                 }
             }
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = tr("切换", "Switch"),
-                color = colors.textSecondary,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(onClick = onSwitchAccount)
-                    .padding(horizontal = 6.dp, vertical = 4.dp)
-            )
+            if (hasError) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = tr("运行诊断", "Run Diagnostics"),
+                        color = colors.blueAccent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onOpenDiagnostics)
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = tr("切换账号", "Switch Account"),
+                        color = colors.textSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onSwitchAccount)
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
         }
     }
 }
@@ -3811,8 +3950,14 @@ private fun FilteredEmptyState(
 }
 
 @Composable
-private fun OfflineErrorEmptyState(onRetry: () -> Unit) {
+private fun OfflineErrorEmptyState(
+    isReconnecting: Boolean = false,
+    errorMessage: String? = null,
+    onRetry: () -> Unit,
+    onOpenDiagnostics: () -> Unit = {}
+) {
     val colors = RokBotPalette
+    val hasError = !isReconnecting && !errorMessage.isNullOrBlank()
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -3820,26 +3965,59 @@ private fun OfflineErrorEmptyState(onRetry: () -> Unit) {
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Icon(
-            imageVector = Icons.Rounded.WarningAmber,
-            contentDescription = null,
-            tint = colors.warning,
-            modifier = Modifier.size(44.dp)
-        )
+        if (isReconnecting) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(36.dp),
+                strokeWidth = 3.dp,
+                color = colors.warning
+            )
+        } else {
+            Icon(
+                imageVector = if (hasError) Icons.Rounded.ErrorOutline else Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = if (hasError) colors.danger else colors.warning,
+                modifier = Modifier.size(44.dp)
+            )
+        }
         Spacer(Modifier.height(12.dp))
         Text(
-            text = tr("无法加载 Bot 列表", "Couldn't load Bots"),
+            text = when {
+                isReconnecting -> tr("正在重连服务器…", "Reconnecting to Host…")
+                hasError -> tr("仍无法连接到 Host", "Still unable to reach Host")
+                else -> tr("无法加载 Bot 列表", "Couldn't load Bots")
+            },
             color = colors.textPrimary,
             fontSize = 17.sp,
             fontWeight = FontWeight.SemiBold
         )
+        if (hasError) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = errorMessage.orEmpty(),
+                color = colors.danger,
+                fontSize = 13.sp,
+                textAlign = TextAlign.Center
+            )
+        }
         Spacer(Modifier.height(14.dp))
         Button(
             onClick = onRetry,
+            enabled = !isReconnecting,
             shape = RoundedCornerShape(RokBotRadius.pill),
             colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.accentText)
         ) {
-            Text(tr("重试", "Try again"), fontWeight = FontWeight.SemiBold)
+            Text(
+                if (isReconnecting) tr("重连中…", "Retrying…") else tr("重试", "Try again"),
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = onOpenDiagnostics,
+            shape = RoundedCornerShape(RokBotRadius.pill),
+            border = BorderStroke(RokBotSize.border, colors.border)
+        ) {
+            Text(tr("运行诊断", "Run Diagnostics"), color = colors.textPrimary)
         }
     }
 }
@@ -3848,11 +4026,14 @@ private fun OfflineErrorEmptyState(onRetry: () -> Unit) {
 private fun HomeFloatingBottomBar(
     modifier: Modifier = Modifier,
     showConnectors: Boolean = true,
+    showWorkbench: Boolean = false,
     onConnectorsClick: () -> Unit,
+    onWorkbenchClick: () -> Unit = {},
     onSearchClick: () -> Unit
 ) {
     val colors = RokBotPalette
     val connectInteraction = remember { MutableInteractionSource() }
+    val workbenchInteraction = remember { MutableInteractionSource() }
     val searchInteraction = remember { MutableInteractionSource() }
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -3921,7 +4102,34 @@ private fun HomeFloatingBottomBar(
                 }
             }
         }
-        Spacer(Modifier.width(12.dp))
+        Spacer(Modifier.width(10.dp))
+        }
+        if (showWorkbench) {
+            val workbenchDesc = tr("工作台", "Workbench")
+            Surface(
+                onClick = onWorkbenchClick,
+                interactionSource = workbenchInteraction,
+                shape = CircleShape,
+                color = colors.glassSurface,
+                border = BorderStroke(1.dp, colors.glassStroke),
+                shadowElevation = 0.dp,
+                tonalElevation = 0.dp,
+                modifier = Modifier
+                    .size(44.dp)
+                    .rokBotPressScale(pressedScale = 0.95f, interactionSource = workbenchInteraction)
+                    .rokBotSoftShadow(isCircle = true)
+                    .semantics { contentDescription = workbenchDesc }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = LucideTerminalIcon,
+                        contentDescription = null,
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.width(10.dp))
         }
         Surface(
             onClick = onSearchClick,

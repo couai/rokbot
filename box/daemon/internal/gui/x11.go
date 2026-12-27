@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"image/jpeg"
 	"image/png"
@@ -216,9 +217,6 @@ func (x *X11Backend) MouseUp(ctx context.Context, button string) error {
 
 func (x *X11Backend) MouseDrag(ctx context.Context, fromX, fromY, toX, toY int, button string, durationMs int) error {
 	btn := buttonNum(button)
-	if _, _, err := x.run(ctx, "xdotool", "mousemove", "--sync", strconv.Itoa(fromX), strconv.Itoa(fromY), "mousedown", btn); err != nil {
-		return err
-	}
 	steps := durationMs / 25
 	if steps < 4 {
 		steps = 4
@@ -226,25 +224,22 @@ func (x *X11Backend) MouseDrag(ctx context.Context, fromX, fromY, toX, toY int, 
 	if steps > 30 {
 		steps = 30
 	}
-	stepDelay := time.Duration(durationMs/steps) * time.Millisecond
+	stepSec := float64(durationMs) / float64(steps) / 1000.0
+	args := []string{
+		"mousemove", "--sync", strconv.Itoa(fromX), strconv.Itoa(fromY),
+		"mousedown", btn,
+	}
 	for i := 1; i <= steps; i++ {
 		t := float64(i) / float64(steps)
 		nx := fromX + int(math.Round(float64(toX-fromX)*t))
 		ny := fromY + int(math.Round(float64(toY-fromY)*t))
-		if _, _, err := x.run(ctx, "xdotool", "mousemove", "--sync", strconv.Itoa(nx), strconv.Itoa(ny)); err != nil {
-			_, _, _ = x.run(ctx, "xdotool", "mouseup", btn)
-			return err
+		if stepSec > 0 {
+			args = append(args, "sleep", fmt.Sprintf("%.3f", stepSec))
 		}
-		if i < steps && stepDelay > 0 {
-			select {
-			case <-ctx.Done():
-				_, _, _ = x.run(context.Background(), "xdotool", "mouseup", btn)
-				return ctx.Err()
-			case <-time.After(stepDelay):
-			}
-		}
+		args = append(args, "mousemove", strconv.Itoa(nx), strconv.Itoa(ny))
 	}
-	_, _, err := x.run(ctx, "xdotool", "mouseup", btn)
+	args = append(args, "mouseup", btn)
+	_, _, err := x.run(ctx, "xdotool", args...)
 	return err
 }
 
@@ -263,6 +258,15 @@ func (x *X11Backend) MouseScroll(ctx context.Context, px, py *int, dx, dy int) e
 		if delta < 0 {
 			btn = negBtn
 			n = -delta
+		}
+		if n > 20 {
+			n = int(math.Round(float64(n) / 60.0))
+			if n < 1 {
+				n = 1
+			}
+			if n > 20 {
+				n = 20
+			}
 		}
 		_, _, err := x.run(ctx, "xdotool", "click", "--repeat", strconv.Itoa(n), "--delay", "15", btn)
 		return err

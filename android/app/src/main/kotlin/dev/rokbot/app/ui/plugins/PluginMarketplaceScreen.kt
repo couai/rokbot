@@ -1584,10 +1584,16 @@ private fun resolveRowIconAndTint(
         iconForConnector(row.connector.id, row.connector.transport) to colors.textPrimary
     }
     is UnifiedCatalogRow.PluginRowItem -> {
-        resolvePluginIcon(row.plugin.icon) to
-            (parseHexColorOrNull(
-                row.plugin.themeTokens["--rok-blue-accent"] ?: row.plugin.themeTokens["accentHex"]
-            ) ?: colors.textPrimary)
+        when (row.plugin.id.lowercase()) {
+            "coding-workbench", "coding-agents" -> LucideTerminalIcon to Color(0xFF0F172A)
+            "markdown-exporter", "markdown-export" -> Icons.Rounded.Download to Color(0xFF0284C7)
+            "webhook-automator", "webhook" -> Icons.Rounded.Bolt to Color(0xFFEA580C)
+            "agy-remote", "antigravity-remote" -> Icons.Rounded.RocketLaunch to Color(0xFF0D9488)
+            else -> resolvePluginIcon(row.plugin.icon) to
+                (parseHexColorOrNull(
+                    row.plugin.themeTokens["--rok-blue-accent"] ?: row.plugin.themeTokens["accentHex"]
+                ) ?: colors.textPrimary)
+        }
     }
 }
 

@@ -617,7 +617,8 @@ describe('Chat Redesign Cleanroom Parity', () => {
     );
     expect(screen.getByTestId('audio-waveform-bubble')).toHaveAttribute('data-pellet', 'true');
     expect(screen.getByTestId('audio-waveform-bubble')).toHaveAttribute('data-tts-fallback', 'true');
-    await userEvent.click(screen.getByTestId('voice-memo-karaoke-toggle'));
+    expect(screen.queryByTestId('voice-memo-karaoke-toggle')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByTestId('waveform-scrub-track'));
     expect(screen.getByTestId('voice-memo-karaoke-view')).toHaveTextContent(
       'Spoken summary without file',
     );

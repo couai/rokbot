@@ -52,7 +52,8 @@ export const ADMIN_UI_CORE_JS = `
     { key: 'decisionGate', zh: '快速决策门控', en: 'Decision gate' },
     { key: 'subagent', zh: '子 Agent 执行', en: 'Subagent execution' },
     { key: 'automation', zh: '定时任务', en: 'Automations' },
-    { key: 'voiceCall', zh: '语音通话', en: 'Voice call' }
+    { key: 'voiceCall', zh: '语音通话', en: 'Voice call' },
+    { key: 'computerUse', zh: '桌面操控 (CUA)', en: 'Computer use (CUA)' }
   ];
 
   var BOT_STYLES = [
@@ -2176,6 +2177,33 @@ export const ADMIN_UI_CORE_JS = `
     return (n / 1048576).toFixed(2) + ' MB';
   }
 
+  function pickLocalizedNotes(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    var code = normalizeLang(state.lang || 'en').toLowerCase();
+    var primary = code.split('-')[0] || '';
+    var byLocale = obj.releaseNotesByLocale;
+    if (byLocale && typeof byLocale === 'object' && !Array.isArray(byLocale)) {
+      var keys = Object.keys(byLocale);
+      for (var i = 0; i < keys.length; i++) {
+        var norm = String(keys[i]).trim().replace(/_/g, '-').toLowerCase();
+        if (norm === code && typeof byLocale[keys[i]] === 'string' && byLocale[keys[i]].trim()) {
+          return byLocale[keys[i]].trim();
+        }
+      }
+      for (var j = 0; j < keys.length; j++) {
+        var normP = String(keys[j]).trim().replace(/_/g, '-').toLowerCase();
+        if ((normP === primary || (primary === 'zh' && normP === 'zh-cn')) && typeof byLocale[keys[j]] === 'string' && byLocale[keys[j]].trim()) {
+          return byLocale[keys[j]].trim();
+        }
+      }
+    }
+    var zh = typeof obj.releaseNotesZh === 'string' ? obj.releaseNotesZh.trim() : '';
+    var en = typeof obj.releaseNotesEn === 'string' ? obj.releaseNotesEn.trim() : '';
+    var base = typeof obj.releaseNotes === 'string' ? obj.releaseNotes.trim() : '';
+    if (primary === 'zh') return zh || base || en || '';
+    return en || base || zh || '';
+  }
+
   function formatChangelogHtml(notes) {
     var raw = String(notes || '').trim();
     if (!raw) {
@@ -2415,7 +2443,7 @@ export const ADMIN_UI_CORE_JS = `
       (hUp ? '<button type="button" class="btn btn-sm" id="updModalApplyHostBtn">' + esc(t('立即更新并无感重启', 'Update & Restart')) + '</button>' : '') +
       '</div>' +
       '</div>' +
-      '<div class="upd-changelog-box">' + formatChangelogHtml(host.releaseNotes) + '</div>' +
+      '<div class="upd-changelog-box">' + formatChangelogHtml(pickLocalizedNotes(host)) + '</div>' +
       (host.sha256 ? '<div class="mono" style="margin-top:6px;font-size:11px;color:var(--text-muted)">SHA-256: ' + esc(String(host.sha256).slice(0, 24)) + '…</div>' : '') +
       '</div>';
 
@@ -2491,7 +2519,7 @@ export const ADMIN_UI_CORE_JS = `
         '<input class="input mono" id="updModalBoxImageInput" style="font-size:11.5px;padding:6px 10px;flex:1" value="' + esc(box.configuredImage || '') + '" placeholder="ghcr.io/owner/rokbot-box:latest" />' +
         '<button type="button" class="btn btn-secondary btn-xs" id="updModalSaveBoxImgBtn">' + esc(t('保存镜像源', 'Save Ref')) + '</button>' +
         '</div>' +
-        (box.releaseNotes ? '<div class="upd-changelog-box">' + formatChangelogHtml(box.releaseNotes) + '</div>' : '') +
+        (pickLocalizedNotes(box) ? '<div class="upd-changelog-box">' + formatChangelogHtml(pickLocalizedNotes(box)) + '</div>' : '') +
         (!box.canAutoApply && box.unavailableReason
           ? '<div style="margin-top:8px;padding:9px 11px;border-radius:10px;background:var(--warning-bg);color:var(--warning);font-size:12px">' +
             esc(box.unavailableReason) +
@@ -2507,7 +2535,7 @@ export const ADMIN_UI_CORE_JS = `
         '<div><strong>' + esc(t('Web 工作区 (/web/)', 'Web Workspace (/web/)')) + '</strong><div class="mono" style="font-size:12px;color:var(--text-secondary)">v' + esc(web.currentVersion || '-') + ' → v' + esc(web.latestVersion || '-') + '</div></div>' +
         '<button type="button" class="btn btn-secondary btn-sm" id="updModalApplyWebBtn">' + esc(t('更新 Web', 'Update Web')) + '</button>' +
         '</div>' +
-        (web.releaseNotes ? '<div class="upd-changelog-box">' + formatChangelogHtml(web.releaseNotes) + '</div>' : '') +
+        (pickLocalizedNotes(web) ? '<div class="upd-changelog-box">' + formatChangelogHtml(pickLocalizedNotes(web)) + '</div>' : '') +
         '</div>'
       : '';
 

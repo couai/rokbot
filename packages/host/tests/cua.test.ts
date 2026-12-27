@@ -456,4 +456,39 @@ describe('Desktop CUA Relay, Pre-seeded cua-driver Plugin & Agent Kernel CUA Flo
     expect(after.updateError).toBeNull();
     expect(after.updateState).toBe('idle');
   });
+
+  it('propagates agentId and conversationAgentId onto pending CUA commands', async () => {
+    const admin = server.db.listUsers().find((u) => u.role === 'admin')!;
+    await fetch(`${server.url}/local/computers/register`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'desk-attr', label: 'Attributed Mac', platform: 'darwin', cuaEnabled: true }),
+    });
+
+    const cmdPromise = server.cuaRelay.dispatchCommand('desk-attr', 'displays', {}, 5000, {
+      userId: admin.id,
+      role: 'admin',
+      agentId: 'bot-worker',
+      conversationAgentId: 'group-room-1',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const pendRes = await fetch(`${server.url}/local/computers/desk-attr/cua/pending`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const pendJson = (await pendRes.json()) as {
+      commands: { requestId: string; agentId?: string; conversationAgentId?: string }[];
+    };
+    expect(pendJson.commands).toHaveLength(1);
+    expect(pendJson.commands[0]!.agentId).toBe('bot-worker');
+    expect(pendJson.commands[0]!.conversationAgentId).toBe('group-room-1');
+
+    await fetch(`${server.url}/local/computers/desk-attr/cua/result`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestId: pendJson.commands[0]!.requestId, result: { ok: true, action: 'displays' } }),
+    });
+    const res = await cmdPromise;
+    expect(res.ok).toBe(true);
+  });
 });

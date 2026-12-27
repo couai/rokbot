@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="zh-CN" data-page="zh-blog-article" data-alt-href="/en/blog/7-agent-runtime-patterns/">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>超越提示词工程：让 AI Agent 聪明、好用、懂人性的 7 套内核架构设计 · RokBot 工程博客</title>
+  <meta name="description" content="拆解自托管多 Bot 工作空间 RokBot 内核里的 7 套运行时架构设计：空头支票拦截、沉默优先退避关怀、快慢双系统插话纠偏、多 Bot 群聊礼仪、10 字段可学习审批契约、重启安全在途账本与零心智负担智能输入建议。" />
+  <meta name="keywords" content="AI Agent 架构, 多 Agent 编排, 自托管 AI, 主动关怀, 中途打断, CUA 安全, RokBot, 工程复盘" />
+  <meta name="color-scheme" content="light dark" />
+  <link rel="canonical" href="https://rokbot.cosfoc.com/blog/7-agent-runtime-patterns/" />
+  <link rel="alternate" hreflang="zh-CN" href="https://rokbot.cosfoc.com/blog/7-agent-runtime-patterns/" />
+  <link rel="alternate" hreflang="en" href="https://rokbot.cosfoc.com/en/blog/7-agent-runtime-patterns/" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="icon" type="image/png" href="/favicon.png" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="RokBot" />
+  <meta property="og:title" content="超越提示词工程：让 AI Agent 聪明、好用、懂人性的 7 套内核架构设计" />
+  <meta property="og:description" content="让 Bot 懂人性靠堆长篇提示词根本没用，必须靠状态机、快慢双系统与沉默原语把分寸感写死在内核里。" />
+  <meta property="og:image" content="https://rokbot.cosfoc.com/og.png?v=0.1.62" />
+  <meta property="og:url" content="https://rokbot.cosfoc.com/blog/7-agent-runtime-patterns/" />
+  <meta property="og:locale" content="zh_CN" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="超越提示词工程：让 AI Agent 聪明、好用、懂人性的 7 套内核架构设计" />
+  <meta name="twitter:image" content="https://rokbot.cosfoc.com/og.png?v=0.1.62" />
+  <script type="application/ld+json">{
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "如何从内核架构把 AI Agent 调教得聪明、好用、懂人性？7 套超越提示词工程的运行时设计",
+    "datePublished": "2026-12-27",
+    "dateModified": "2026-12-27",
+    "inLanguage": "zh-CN",
+    "author": { "@type": "Person", "name": "hongfaqiu" },
+    "publisher": { "@type": "Organization", "name": "RokBot", "url": "https://rokbot.cosfoc.com/" },
+    "url": "https://rokbot.cosfoc.com/blog/7-agent-runtime-patterns/",
+    "image": "https://rokbot.cosfoc.com/og.png?v=0.1.62"
+  }</script>
+  <script src="/theme.js"></script>
+  <script src="/lang.js"></script>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="/"><img src="/img/icon.png" alt="RokBot Logo" /><span>RokBot</span></a>
+      <nav class="nav-links" aria-label="主导航">
+        <a href="/">首页</a>
+        <a href="/#showcase">界面体验</a>
+        <a href="/#downloads">下载安装</a>
+        <a href="/changelog/">更新日志</a>
+        <a href="/blog/" style="color:var(--ink);font-weight:650;">工程博客</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="icon-btn" href="/en/blog/7-agent-runtime-patterns/" data-lang-switch="en" aria-label="Switch to English">EN</a>
+        <button class="icon-btn" type="button" data-theme-toggle aria-label="切换主题">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="section">
+    <div class="container">
+      <article class="article-shell">
+        <a class="article-back" href="/blog/">← 返回工程博客</a>
+
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="blog-tag">Agent 内核架构</span>
+            <span class="blog-tag">状态机与双系统</span>
+            <span>2026-12-27</span>
+            <span>·</span>
+            <span>约 8 分钟阅读</span>
+          </div>
+          <h1>如何从内核架构把 AI Agent 调教得聪明、好用、懂人性？</h1>
+          <p class="article-lead">
+            大多数开源 AI Agent 停留在「一个 ReAct 循环 + 40 个工具」的阶段，用两天就会觉得它既蠢又烦。本文拆解 RokBot 内核里 7 套超越提示词工程的运行时设计——用状态机、快慢双系统和沉默原语，把分寸感与可靠性写进底层。
+          </p>
+        </header>
+
+        <figure class="article-diagram">
+          <svg viewBox="0 0 780 280" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="RokBot Agent 内核运行时架构图">
+            <defs>
+              <marker id="arrZh" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M0 1L10 5L0 9z" fill="var(--accent)" />
+              </marker>
+            </defs>
+            <rect x="14" y="28" width="136" height="68" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" />
+            <text x="82" y="55" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">用户输入 / 忙闲状态</text>
+            <text x="82" y="75" text-anchor="middle" font-size="10.5" fill="var(--ink-3)">快捷胶囊 · 幽灵补全</text>
+
+            <rect x="190" y="28" width="160" height="68" rx="14" fill="var(--accent-soft)" stroke="var(--accent-border)" />
+            <text x="270" y="55" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--accent-2)">System-1 意图分流</text>
+            <text x="270" y="75" text-anchor="middle" font-size="10.5" fill="var(--ink-2)">&lt;1.5s 插话纠偏 / 排队</text>
+
+            <rect x="390" y="28" width="176" height="68" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" />
+            <text x="478" y="55" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">主回合 &amp; 群聊波次</text>
+            <text x="478" y="75" text-anchor="middle" font-size="10.5" fill="var(--ink-3)">3路并发 · (pass) · 抢占</text>
+
+            <rect x="606" y="28" width="160" height="68" rx="14" fill="var(--accent-soft)" stroke="var(--accent-border)" />
+            <text x="686" y="55" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--accent-2)">回合后置护栏</text>
+            <text x="686" y="75" text-anchor="middle" font-size="10.5" fill="var(--ink-2)">空头承诺 · 风险 · 急停</text>
+
+            <line x1="150" y1="62" x2="188" y2="62" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrZh)" />
+            <line x1="350" y1="62" x2="388" y2="62" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrZh)" />
+            <line x1="566" y1="62" x2="604" y2="62" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrZh)" />
+
+            <rect x="44" y="164" width="210" height="76" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" />
+            <text x="149" y="191" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">智能建议预取与学习</text>
+            <text x="149" y="211" text-anchor="middle" font-size="10.5" fill="var(--ink-3)">用户口吻 · 5m 缓存 · 习惯加权</text>
+            <text x="149" y="227" text-anchor="middle" font-size="10" fill="var(--ink-3)">忙时切至一键问进度胶囊</text>
+
+            <rect x="286" y="164" width="210" height="76" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" />
+            <text x="391" y="191" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">在途任务持久化账本</text>
+            <text x="391" y="211" text-anchor="middle" font-size="10.5" fill="var(--ink-3)">崩溃续跑 · 卡死看门狗</text>
+            <text x="391" y="227" text-anchor="middle" font-size="10" fill="var(--ink-3)">读操作续跑；写操作先查状态</text>
+
+            <rect x="528" y="164" width="210" height="76" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" />
+            <text x="633" y="191" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">沉默优先主动引擎</text>
+            <text x="633" y="211" text-anchor="middle" font-size="10.5" fill="var(--ink-3)">5 档人设原型 · 免打扰时段</text>
+            <text x="633" y="227" text-anchor="middle" font-size="10" fill="var(--ink-3)">active → backed_off → dormant</text>
+
+            <path d="M686 96 L686 130 L391 130 L391 162" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arrZh)" />
+            <path d="M686 130 L633 130 L633 162" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arrZh)" />
+            <path d="M149 164 L149 130 L82 130 L82 98" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arrZh)" />
+            <path d="M633 240 L633 262 L270 262 L270 98" fill="none" stroke="var(--line-strong)" stroke-width="1.4" stroke-dasharray="4 4" />
+            <text x="451" y="257" text-anchor="middle" font-size="10" fill="var(--ink-3)">状态回写与反馈闭环</text>
+          </svg>
+          <figcaption>RokBot 内核运行时架构——把守信、沉默、插话、信任边界与容灾恢复都沉淀在提示词之外。</figcaption>
+        </figure>
+
+        <div class="article-body">
+          <p>
+            给一个基础 ReAct 循环挂上 40 个工具，日常用两天就会觉得它既蠢又烦：嘴上说“好的，我稍后查完告诉你”然后直接躺平、没完没了弹审批逼你盲点、你刚想插句话改需求它只能粗暴中断重来、拉进群里一堆 Bot 疯狂抢话、主动关怀像催命闹钟。
+          </p>
+          <blockquote>
+            让 Bot 真正“聪明、好用、懂人性”，靠堆长篇提示词根本没用——必须靠运行时架构（状态机、快慢双系统、沉默原语）把分寸感写死在内核里。
+          </blockquote>
+          <p>
+            下面拆解的 7 套设计全部落地在开源自托管多 Bot 工作空间 <strong>RokBot</strong> 的内核源码中（覆盖 macOS、Windows、Linux、iOS、Android 与 Web 六端原生），文末均附带对应的 GitHub 源码直链，可以直接查阅或借走改造自己的 Agent。
+          </p>
+
+          <hr />
+
+          <h2><span class="pattern-badge">01</span> 空头支票拦截器：根治 Bot 嘴炮放鸽子</h2>
+          <p>
+            人类最讨厌合作方说一句“好的，我先去查一下，弄好告诉你”然后人间蒸发。LLM 极其擅长干这种事——顺嘴承诺“稍后汇报”，接着直接结束本轮，后台根本没有任何进程会再唤醒它。
+          </p>
+          <p>
+            我们在回合结束钩子里加了一层<strong>未兑现承诺检测</strong>：同时检查两件事——可见回复是否命中“稍后同步 / 我先查一下 / get back to you”模式（中英文双规则），以及当前会话是否真的挂载了后台子任务、长命令或定时任务。如果嘴上承诺了但后台空无一物，内核立刻注入隐藏校验回合，逼它要么当场干完给结果，要么真正起一个后台任务，要么老实说明状态。<strong>靠谱感首先来自“说了就真有下文”。</strong>
+          </p>
+          <div class="source-links">
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/engine/follow-up-promise.ts" target="_blank" rel="noopener">engine/follow-up-promise.ts ↗</a>
+          </div>
+
+          <h2><span class="pattern-badge">02</span> 主动关怀的“读空气”架构：沉默优先 + 人设节奏 + 指数退避</h2>
+          <p>
+            主动发消息的 Bot 一不小心就会变成骚扰软件。懂分寸的真人知道什么时候该敲你、什么时候该闭嘴。我们把它拆成三层硬约束：
+          </p>
+          <ul>
+            <li><strong>Silence-First（沉默优先）</strong>：背景定时唤醒时，默认规则不是“随便找句话聊”，而是“除非有真实进展、阻塞或契合记忆的高价值触点，否则本轮<strong>零字输出直接静默结束</strong>”。</li>
+            <li><strong>人设原型映射节奏</strong>：根据 Bot 人设与 Markdown 记忆自动归类 5 种原型，绑定不同冷却系数与输出形态：</li>
+          </ul>
+<pre><code>executive   冷却系数: 1.00x  格式: card_or_brief   // 务实高效，聚焦交付与拍板
+companion   冷却系数: 0.85x  格式: warm_chat       // 自然温暖，带共同记忆细节
+coach       冷却系数: 0.90x  格式: short_nudge     // 积极鼓舞，紧盯习惯与里程碑
+researcher  冷却系数: 1.20x  格式: insight_brief   // 理性敏锐，只给高价值信号
+concise     冷却系数: 1.35x  格式: one_liner       // 极简直说，最多一句短话</code></pre>
+          <ul>
+            <li><strong>三段式退避状态机（<code>active → backed_off → dormant</code>）</strong>：追踪连续未获回复的次数。只要上次主动敲你没回，下一次直接指数拉长冷却并进入强静默约束，仅紧急阻塞可破冰；连续不理则自动休眠。<strong>真正懂人性，是懂得在你没空时闭嘴。</strong></li>
+          </ul>
+          <div class="source-links">
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/proactive.ts" target="_blank" rel="noopener">proactive.ts ↗</a>
+          </div>
+
+          <h2><span class="pattern-badge">03</span> 干活中途支持“插话纠偏”：快慢双系统意图分流</h2>
+          <p>
+            同事正在帮你改方案时，你顺嘴插一句“对了顺便把配色调亮一点”，他不会停下来从头重做，也不会等你讲完把这句话当成明天的新任务。但大多数 Agent 要么干活时锁死输入框，要么强制 Abort 扔掉前面所有进度。
+          </p>
+          <p>
+            我们在运行时为每轮任务维护 <code>TurnSteerController</code> 队列，并在主模型之外挂一个 <code>&lt;1.5s</code> 的轻量决策分类器（System 1）：用户中途发来消息时先判定意图是 <code>INTERRUPT_STEER</code>（纠偏 / 补充约束 / 叫停当前任务）还是 <code>QUEUE_NEXT_TURN</code>（无关的新需求，先排队别打断手头活）。命中插话纠偏且当前步骤还没吐出可见输出时，直接触发<strong>空闲采样抢占</strong>，把新指令无缝热注入当前思考轮次。
+          </p>
+          <div class="source-links">
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/engine/turn-steer.ts" target="_blank" rel="noopener">engine/turn-steer.ts ↗</a>
+          </div>
+
+          <h2><span class="pattern-badge">04</span> 多 Bot 群聊的“社交礼仪协议”：让沉默成为一等公民</h2>
+          <p>
+            把多个专长 Bot 拉进同一个群，如果缺少社交编排，很快会演变成全员复读机抢答，或者互相客套“谢谢 / 不客气”死循环烧光 Token。
+          </p>
+          <ul>
+            <li><strong>未 @ 点名时先做发言仲裁</strong>：由轻量决策模型先判断该由哪几个相关成员回复，或者全员 <code>SILENT</code>。</li>
+            <li><strong>显式沉默原语</strong>：允许被唤醒的 Bot 输出 <code>(pass)</code> / <code>(no reply needed)</code>，编排层静默吞掉绝不发到群里——让 Bot 学会“没补充价值就不硬凑字数”。</li>
+            <li><strong>无阻塞并发波次 + 有界接力</strong>：同一波最多 3 个成员并发处理、按确定顺序投递（某个成员卡在私聊审批绝不阻塞其他成员），同时允许主理 Bot 反复验收并把下一步交给不同成员，用硬上限（单轮最多 <code>27</code> 跳 / <code>90</code> 条消息）防止死循环。</li>
+          </ul>
+          <div class="source-links">
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/group-orchestrator.ts" target="_blank" rel="noopener">group-orchestrator.ts ↗</a>
+          </div>
+
+          <h2><span class="pattern-badge">05</span> 懂边界的自主权：可逆先干、不可逆再问、会学习的审批契约</h2>
+          <p>
+            Bot 要么太怂（什么都问“可以吗”让人产生审批疲劳），要么太莽（直接删文件发外链）。
+          </p>
+          <ul>
+            <li><strong>可逆性分界线</strong>：在授权范围内且可逆的活直接干；耗时超过 2 秒的任务必须在<strong>发起首个工具调用的同一条消息里</strong>给一句自然具体的开工反馈，告别死寂干等；只有不可逆后果或答案只存在于用户脑子里时才发问；用户关掉选择卡片视为明确拒绝，严禁追问。</li>
+            <li><strong>10 字段结构化风险审查 + 渐进白名单学习</strong>：高风险动作先经结构化审查契约（区分外部外发、凭据泄漏、破坏性删改等）；每次拦截时同时提议一条更精准的复用白名单规则，并用逐词有序子序列校验（<code>keepsEveryWord</code>）防止模型悄悄放宽范围——你点一次“以后同类放行”，它就真的学会了你的信任边界。</li>
+            <li><strong>多机 CUA 目标防呆与一次性令牌</strong>：当在线电脑 &gt; 1 台时，后端硬拒绝隐式默认目标，强制模型显式传 <code>computerId</code>；审批通过后下发一次性令牌给原生 CUA 驱动，并在输入框上方常驻实时缩略图与一键<strong>急停</strong>按钮。</li>
+          </ul>
+          <div class="source-links">
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/auto-review.ts" target="_blank" rel="noopener">auto-review.ts ↗</a>
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/cua-relay.ts" target="_blank" rel="noopener">cua-relay.ts ↗</a>
+          </div>
+
+          <h2><span class="pattern-badge">06</span> 长任务“断点续传不瞎重做” + 像朋友而非客服的表达纪律</h2>
+          <p>
+            真正好用的助手得有两层底气：一是干重活靠得住，二是聊天不油腻。
+          </p>
+          <ul>
+            <li><strong>持久化在途任务账本</strong>：记录每轮已执行的工具次数、最后动作与卡死看门狗（默认 <code>15 分钟</code>）。万一服务重启，恢复提示强制区分<strong>安全读操作（直接续跑）</strong>与<strong>带副作用的写 / 部署 / 发送动作（必须先查真实状态再决定，严禁盲目重跑）</strong>。</li>
+            <li><strong>双通道鬼打墙检测</strong>：同时监控可见回复与内部推理通道的重复行/多行循环以及无进展工具调用循环，早发现早刹车。</li>
+            <li><strong>按需技能加载 + 去客服化纪律</strong>：默认只注入技能目录摘要、命中再 <code>load_skill</code>，防止长提示词规则互殴；表达上结论先行、匹配用户篇幅、绝不暴露内部工具名 / ID / 推理标签，能点个 Emoji 反应解决的绝不啰嗦废话——核心原则只有一句：<em>“温暖体现在体贴用户，而不是假装自己是人类抒情。”</em></li>
+          </ul>
+          <div class="source-links">
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/turn-continuity.ts" target="_blank" rel="noopener">turn-continuity.ts ↗</a>
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/engine/loop-detector.ts" target="_blank" rel="noopener">engine/loop-detector.ts ↗</a>
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/kernel/prompt-assembler.ts" target="_blank" rel="noopener">prompt-assembler.ts ↗</a>
+          </div>
+
+          <h2><span class="pattern-badge">07</span> 零心智负担智能输入建议：顺应人的“着急”和“偷懒”</h2>
+          <p>
+            和 Bot 交互本身就应该心智负担极低。很多时候用户不是想写小作文，而是想点一下就偷懒推进下一步；尤其当任务跑得久、用户开始着急时，更希望能一键点出“进展如何”或顺手纠偏。
+          </p>
+          <ul>
+            <li><strong>忙闲态自动切换</strong>：Bot 正在执行任务（<code>isRunning || isComposingMessage</code>）时，直接跳过 LLM 建议请求（<code>source: 'busy'</code>），切换成零延迟的快捷进度 / 纠偏胶囊，急着问进度时一点即发。</li>
+            <li><strong>严格用户口吻 + 后台预取缓存</strong>：回合刚结束时后台预取 3 条下一步建议，按 <code>(userId, agentId, lastEntryId, quoteHash, lang)</code> 缓存（5 分钟 TTL、4 秒超时）；提示词与清洗层严格保证生成的是“<strong>用户接下来最可能说的话</strong>”，而不是助手反问句。</li>
+            <li><strong>无感习惯自学习</strong>：按 Bot 记录每条短语的 <code>sendCount + tapCount &gt; dismissCount</code>，自动把你常点常用的高频表达晋升到快捷胶囊与输入框幽灵补全里，被你划掉的则自动沉降不再打扰。</li>
+          </ul>
+          <div class="source-links">
+            <a href="https://github.com/hongfaqiu/rokbot/blob/main/packages/host/src/server/local-routes.ts" target="_blank" rel="noopener">server/local-routes.ts ↗</a>
+          </div>
+        </div>
+
+        <aside class="article-cta">
+          <h3>查看源码 &amp; 在线体验 RokBot 2.0</h3>
+          <p>
+            上面 7 套机制全部内置于开源自托管多 Bot 工作空间 <strong>RokBot</strong>，支持 <code>npx rokbot</code> 一行启动或 Docker + <code>boxd</code> 沙箱云电脑，覆盖 macOS / Windows / Linux / iOS（TestFlight 已开放）/ Android / Web。
+          </p>
+          <div class="article-cta-actions">
+            <a class="is-primary" href="/#showcase">在线体验 2.0 Web Demo →</a>
+            <a href="https://github.com/hongfaqiu/rokbot" target="_blank" rel="noopener">GitHub 开源仓库 ↗</a>
+            <a href="https://youtu.be/zxXy1iUm2mw" target="_blank" rel="noopener">观看 1080p 演示 ↗</a>
+          </div>
+        </aside>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer-mini">
+    <div class="container">
+      <a href="/">RokBot 首页</a> · <a href="/blog/">全部文章</a> · <a href="https://github.com/hongfaqiu/rokbot" target="_blank" rel="noopener">GitHub</a> · <a href="/en/blog/7-agent-runtime-patterns/">Read in English</a>
+    </div>
+  </footer>
+</body>
+</html>

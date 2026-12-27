@@ -55,6 +55,10 @@ PROVISIONED=0
 
 try_auto_archive() {
   local bid="$1"
+  local extra_args=()
+  if [ "$bid" != "dev.rokbot.app" ]; then
+    extra_args+=(PRODUCT_BUNDLE_IDENTIFIER="$bid")
+  fi
   rm -rf "$ARCHIVE_PATH" "$DERIVED_DIR"
   xcodebuild archive \
     -project "$IOS_DIR/RokBot.xcodeproj" \
@@ -69,7 +73,7 @@ try_auto_archive() {
     -authenticationKeyID "$API_KEY_ID" \
     -authenticationKeyIssuerID "$API_ISSUER" \
     DEVELOPMENT_TEAM="$TEAM_ID" \
-    PRODUCT_BUNDLE_IDENTIFIER="$bid" >"$ARCHIVE_LOG" 2>&1
+    ${extra_args[@]+"${extra_args[@]}"} >"$ARCHIVE_LOG" 2>&1
 }
 
 if try_auto_archive "$USED_BUNDLE_ID"; then
@@ -120,6 +124,10 @@ else
   cat "$ARCHIVE_LOG" | tail -n 20
   echo "NOTE: Team $TEAM_ID has 0 registered iOS devices; producing Release iphoneos archive signed with Team $TEAM_ID Apple Development identity."
   rm -rf "$ARCHIVE_PATH" "$DERIVED_DIR"
+  FALLBACK_EXTRA=()
+  if [ "$USED_BUNDLE_ID" != "dev.rokbot.app" ]; then
+    FALLBACK_EXTRA+=(PRODUCT_BUNDLE_IDENTIFIER="$USED_BUNDLE_ID")
+  fi
   xcodebuild archive \
     -project "$IOS_DIR/RokBot.xcodeproj" \
     -scheme RokBot \
@@ -128,7 +136,7 @@ else
     -destination 'generic/platform=iOS' \
     -derivedDataPath "$DERIVED_DIR" \
     -archivePath "$ARCHIVE_PATH" \
-    PRODUCT_BUNDLE_IDENTIFIER="$USED_BUNDLE_ID" \
+    ${FALLBACK_EXTRA[@]+"${FALLBACK_EXTRA[@]}"} \
     CODE_SIGNING_ALLOWED=NO \
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGN_IDENTITY="" >"$ARCHIVE_LOG" 2>&1 || {

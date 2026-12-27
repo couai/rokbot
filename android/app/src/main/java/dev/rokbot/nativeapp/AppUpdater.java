@@ -217,6 +217,9 @@ public final class AppUpdater {
             String versionName = obj.optString("versionName", "");
             String versionLabel = obj.optString("versionLabel", formatVersion(versionName, verCode));
             String notes = obj.optString("releaseNotes", "");
+            String notesZh = obj.optString("releaseNotesZh", "");
+            String notesEn = obj.optString("releaseNotesEn", "");
+            String notesByLocaleJson = obj.optString("releaseNotesByLocaleJson", "");
             String certSha = UpdateManager.getInstalledCertSha256(app);
             if (sInfo == null || !targetSha.equalsIgnoreCase(sInfo.targetSha256)) {
                 sInfo = new UpdateManager.UpdateManifestInfo(
@@ -228,6 +231,9 @@ public final class AppUpdater {
                         verCode,
                         versionLabel,
                         notes,
+                        notesZh,
+                        notesEn,
+                        notesByLocaleJson,
                         targetSha,
                         "",
                         fullSize,
@@ -260,7 +266,10 @@ public final class AppUpdater {
                     .put("versionLabel", info.versionLabel)
                     .put("targetSha256", info.targetSha256)
                     .put("fullSize", info.fullSize)
-                    .put("releaseNotes", info.releaseNotes != null ? info.releaseNotes : "");
+                    .put("releaseNotes", info.releaseNotes != null ? info.releaseNotes : "")
+                    .put("releaseNotesZh", info.releaseNotesZh != null ? info.releaseNotesZh : "")
+                    .put("releaseNotesEn", info.releaseNotesEn != null ? info.releaseNotesEn : "")
+                    .put("releaseNotesByLocaleJson", info.releaseNotesByLocaleJson != null ? info.releaseNotesByLocaleJson : "");
             Storage.saveStagedUpdateMeta(app, obj.toString());
         } catch (Throwable ignored) {}
     }
@@ -497,8 +506,9 @@ public final class AppUpdater {
         if (size > 0) {
             msg.append(Localize.t(activity, "下载大小：", "Download size: ")).append(UpdateManager.formatBytes(size)).append('\n');
         }
-        if (info.releaseNotes != null && !info.releaseNotes.trim().isEmpty()) {
-            msg.append('\n').append(Localize.t(activity, "更新说明：\n", "What's new:\n")).append(info.releaseNotes.trim());
+        String localizedNotes = info.localizedReleaseNotes(activity);
+        if (localizedNotes != null && !localizedNotes.trim().isEmpty()) {
+            msg.append('\n').append(Localize.t(activity, "更新说明：\n", "What's new:\n")).append(localizedNotes.trim());
         }
         try {
             AlertDialog dlg = new AlertDialog.Builder(activity, dialogTheme(activity))

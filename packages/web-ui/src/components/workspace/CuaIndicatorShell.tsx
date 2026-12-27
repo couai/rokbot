@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Monitor, Square } from 'lucide-react';
+import { selectGlobalCuaTask, useLongRunningCuaTask } from '@/lib/cua-visibility';
 import { bi } from '@/lib/i18n';
 import { useSessionStore } from '@/stores/session-store';
+import { useUiStore } from '@/stores/ui-store';
 import { getDesktopBridge, type CuaDriverSnapshot } from '@/transport/desktop-bridge';
 
 /**
@@ -10,6 +12,7 @@ import { getDesktopBridge, type CuaDriverSnapshot } from '@/transport/desktop-br
  */
 export const CuaIndicatorShell: React.FC = () => {
   const lang = useSessionStore((s) => s.lang);
+  const cuaIndicatorEnabled = useUiStore((s) => s.cuaIndicatorEnabled);
   const [status, setStatus] = useState<CuaDriverSnapshot | null>(null);
 
   useEffect(() => {
@@ -23,16 +26,19 @@ export const CuaIndicatorShell: React.FC = () => {
     return () => unsub();
   }, []);
 
-  if (!status || (!status.running && !status.activeTask)) {
+  const globalTask = useMemo(() => selectGlobalCuaTask(status), [status]);
+  const visibleTask = useLongRunningCuaTask(cuaIndicatorEnabled ? globalTask : null);
+
+  if (!visibleTask) {
     return null;
   }
 
   const summary =
-    status.activeTask?.summary ||
+    visibleTask.summary ||
     bi('正在操控本机桌面…', 'Controlling local desktop…', lang);
   const stepText =
-    status.activeTask?.stepIndex && status.activeTask?.totalSteps
-      ? `${status.activeTask.stepIndex}/${status.activeTask.totalSteps}`
+    visibleTask.stepIndex && visibleTask.totalSteps
+      ? `${visibleTask.stepIndex}/${visibleTask.totalSteps}`
       : null;
 
   const handleStop = () => {

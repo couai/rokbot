@@ -367,7 +367,7 @@ struct MessageActionOverlay<Preview: View>: View {
 
                 // Lifted rich row preview
                 liftedPreviewView(palette: p, layout: layout)
-                    .position(x: layout.bubbleCenterX, y: layout.bubbleTop + layout.scaledHeight / 2.0)
+                    .position(x: layout.bubbleCenterX, y: layout.bubbleTop + layout.displayHeight / 2.0)
 
                 // 6-emoji reaction bar
                 if actions.canReact {
@@ -387,17 +387,11 @@ struct MessageActionOverlay<Preview: View>: View {
 
                 // Grouped action card
                 if !groupedRows.isEmpty {
-                    actionCard(palette: p)
-                        .background(
-                            GeometryReader { geo in
-                                Color.clear
-                                    .onAppear { actionCardSize = geo.size }
-                                    .onChange(of: geo.size) { _, s in actionCardSize = s }
-                            }
-                        )
+                    let effectiveCardH = min(actionCardSize.height, layout.maxActionCardHeight)
+                    actionCard(palette: p, maxHeight: layout.maxActionCardHeight)
                         .position(
                             x: layout.sideAlignedCenterX(width: actionCardSize.width),
-                            y: layout.bubbleTop + layout.scaledHeight + layout.gap + actionCardSize.height / 2.0
+                            y: layout.bubbleTop + layout.displayHeight + layout.gap + effectiveCardH / 2.0
                         )
                 }
             }
@@ -458,21 +452,19 @@ struct MessageActionOverlay<Preview: View>: View {
         let screenHeight: CGFloat
         let margin: CGFloat
         let gap: CGFloat
+        let isUser: Bool
+        let previewWidth: CGFloat
+        let displayHeight: CGFloat
+        let isScrollable: Bool
         let bubbleTop: CGFloat
         let bubbleCenterX: CGFloat
-        let targetScale: CGFloat
-        let scaledHeight: CGFloat
+        let maxActionCardHeight: CGFloat
 
         func sideAlignedCenterX(width: CGFloat) -> CGFloat {
             let half = width / 2.0
             let minX = margin + half
             let maxX = max(minX, screenWidth - margin - half)
-            let desired: CGFloat = {
-                if bubbleCenterX > screenWidth / 2.0 {
-                    return maxX
-                }
-                return minX
-            }()
+            let desired = isUser ? maxX : minX
             return min(maxX, max(minX, desired))
         }
     }
@@ -482,43 +474,38 @@ struct MessageActionOverlay<Preview: View>: View {
         let screenH = max(1, screenGeo.size.height)
         let safeTop = screenGeo.safeAreaInsets.top + 10
         let safeBottom = screenGeo.safeAreaInsets.bottom + 14
-        let margin: CGFloat = 18
+        let margin: CGFloat = 16
         let gap: CGFloat = 12
 
         let reactionBlock = actions.canReact ? (reactionBarSize.height + gap) : 0
-        let cardBlock = groupedRows.isEmpty ? 0 : (actionCardSize.height + gap)
-        let availableBubbleH = max(48, screenH - safeTop - safeBottom - reactionBlock - cardBlock)
+        let maxActionCardH = max(180, screenH * 0.44)
+        let effectiveCardH = groupedRows.isEmpty ? 0 : min(actionCardSize.height, maxActionCardH)
+        let cardBlock = groupedRows.isEmpty ? 0 : (effectiveCardH + gap)
+        let availableBubbleH = max(110, screenH - safeTop - safeBottom - reactionBlock - cardBlock)
 
-        let natH = max(32, previewNaturalSize.height)
-        let fitScale: CGFloat = natH * 1.10 <= availableBubbleH
-            ? 1.10
-            : max(0.1, availableBubbleH / natH)
-        let scaledH = natH * fitScale
+        let previewW = max(120, screenW - margin * 2)
+        let natH = max(36, previewNaturalSize.height)
+        let displayH = min(natH, availableBubbleH)
+        let isScrollable = natH > availableBubbleH + 1
 
         let minTop = safeTop + reactionBlock
-        let maxTop = max(minTop, screenH - safeBottom - cardBlock - scaledH)
+        let maxTop = max(minTop, screenH - safeBottom - cardBlock - displayH)
         let startTop = sourceFrame?.minY ?? minTop
         let fittedTop = min(maxTop, max(minTop, startTop))
         let animatedTop = appeared ? fittedTop : min(maxTop, max(safeTop, startTop))
-
-        let centerX: CGFloat = {
-            if let src = sourceFrame {
-                let rawCenter = src.midX
-                let halfW = min(screenW / 2 - margin, (previewNaturalSize.width * fitScale) / 2)
-                return min(screenW - margin - halfW, max(margin + halfW, rawCenter))
-            }
-            return isUser ? (screenW - margin - (previewNaturalSize.width * fitScale) / 2) : (margin + (previewNaturalSize.width * fitScale) / 2)
-        }()
 
         return OverlayLayoutGeometry(
             screenWidth: screenW,
             screenHeight: screenH,
             margin: margin,
             gap: gap,
+            isUser: isUser,
+            previewWidth: previewW,
+            displayHeight: displayH,
+            isScrollable: isScrollable,
             bubbleTop: animatedTop,
-            bubbleCenterX: centerX,
-            targetScale: fitScale,
-            scaledHeight: scaledH
+            bubbleCenterX: screenW / 2.0,
+            maxActionCardHeight: maxActionCardH
         )
     }
 
@@ -710,10 +697,12 @@ struct MessageActionOverlay<Preview: View>: View {
         .opacity(appeared ? 1 : 0)
     }
 
-    // MARK: Lifted rich row preview (supports 320ms hold-on-preview -> Select Text)
+    // MARK: Lifted rich row preview (supports 320ms hold-on-preview -> Select Text, scrollable if taller than available space)
 
     private func liftedPreviewView(palette p: RokBotPalette, layout: OverlayLayoutGeometry) -> some View {
-        previewContent()
+        let inner = previewContent()
+            .frame(width: layout.previewWidth, alignment: isUser ? .trailing : .leading)
+            .fixedSize(horizontal: false, vertical: true)
             .background(
                 GeometryReader { geo in
                     Color.clear
@@ -721,25 +710,46 @@ struct MessageActionOverlay<Preview: View>: View {
                         .onChange(of: geo.size) { _, s in previewNaturalSize = s }
                 }
             )
-            .allowsHitTesting(true)
-            .onLongPressGesture(minimumDuration: 0.32, maximumDistance: 12) {
-                guard actions.canSelectText else { return }
-                RokBotHaptics.longPressTrigger()
-                dismiss {
-                    actions.onSelectText()
+
+        return Group {
+            if layout.isScrollable {
+                ZStack(alignment: .bottom) {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        inner
+                    }
+                    LinearGradient(
+                        colors: [Color.clear, (scheme == .dark ? Color.black : Color(rokHex: "#F3F4F6")).opacity(0.65)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 22)
+                    .allowsHitTesting(false)
                 }
+                .frame(width: layout.previewWidth, height: layout.displayHeight)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            } else {
+                inner
             }
-            .shadow(color: Color.black.opacity(scheme == .dark ? 0.14 : 0.09), radius: 18, y: 8)
-            .scaleEffect(appeared ? layout.targetScale : 1.0)
-            .opacity(appeared ? 1 : 0)
-            .animation(.spring(response: 0.34, dampingFraction: 0.80), value: appeared)
+        }
+        .allowsHitTesting(true)
+        .onLongPressGesture(minimumDuration: 0.32, maximumDistance: 12) {
+            guard actions.canSelectText else { return }
+            RokBotHaptics.longPressTrigger()
+            dismiss {
+                actions.onSelectText()
+            }
+        }
+        .shadow(color: Color.black.opacity(scheme == .dark ? 0.14 : 0.09), radius: 18, y: 8)
+        .scaleEffect(appeared ? 1.0 : 0.96)
+        .opacity(appeared ? 1 : 0)
+        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: appeared)
     }
 
     // MARK: Grouped Action Card (leading icon + label, hairline dividers between logical groups)
 
-    private func actionCard(palette p: RokBotPalette) -> some View {
+    private func actionCard(palette p: RokBotPalette, maxHeight: CGFloat) -> some View {
         let sections = groupedRows
-        return VStack(spacing: 0) {
+        let rowsContent = VStack(spacing: 0) {
             ForEach(Array(sections.enumerated()), id: \.offset) { secIdx, section in
                 if secIdx > 0 {
                     Rectangle()
@@ -783,7 +793,25 @@ struct MessageActionOverlay<Preview: View>: View {
             }
         }
         .padding(.vertical, 6)
-        .frame(width: 244)
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { actionCardSize = geo.size }
+                    .onChange(of: geo.size) { _, s in actionCardSize = s }
+            }
+        )
+
+        return Group {
+            if actionCardSize.height > maxHeight + 1 {
+                ScrollView(.vertical, showsIndicators: false) {
+                    rowsContent
+                }
+                .frame(width: 244, height: maxHeight)
+            } else {
+                rowsContent
+                    .frame(width: 244)
+            }
+        }
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 32, style: .continuous))
         .clipShape(RoundedRectangle(cornerRadius: 32, style: .continuous))
         .overlay(

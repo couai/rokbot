@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "registryName": "RokBot Extensions Registry",
-  "updatedAt": "2026-12-24T22:53:17.217Z",
+  "updatedAt": "2026-12-27T14:59:15.172Z",
   "plugins": [
     {
       "id": "agy-remote",
@@ -34,7 +34,7 @@
         "linux"
       ],
       "bundleUrl": "https://updates.rokbot.cosfoc.com/plugins/bundles/agy-remote-1.2.0.json",
-      "sha256": "de6fba7d162fd7b3cf2244a20eea3f2a6980e4bb1f1990e603ba332bff48661e",
+      "sha256": "f163eb57d64077c36d35bb85e8940e3dbfd0e342c33be25613bdc2789345d1e9",
       "bundle": {
         "manifest": {
           "id": "agy-remote",
@@ -83,8 +83,8 @@
             "waiting_for_user"
           ],
           "promptInstructions": {
-            "zh": "当用户询问本机 Antigravity 任务状态或项目进展时，优先调用 plugin_agy_remote_status / plugin_agy_remote_conversations；需要完成后提醒某个 Bot 时，传入 notifyOnDone: true。",
-            "en": "Prefer plugin_agy_remote_status / plugin_agy_remote_conversations to inspect live Antigravity tasks, and pass notifyOnDone: true to trigger Bot reminders on completion."
+            "zh": "当用户询问本机 Antigravity 任务状态或项目进展时，优先调用 plugin_agy_remote_status / plugin_agy_remote_conversations；需要把图片交给反重力看时，可在 plugin_agy_remote_start_task / plugin_agy_remote_send_message 中传入 images: string[]（如 /workspace/attachments/... 或 ListAttachments 附件路径）；需要完成后提醒某个 Bot 时，传入 notifyOnDone: true。",
+            "en": "Prefer plugin_agy_remote_status / plugin_agy_remote_conversations to inspect live Antigravity tasks, pass images: string[] (e.g. /workspace/attachments/... or attachment paths from ListAttachments) to plugin_agy_remote_start_task / plugin_agy_remote_send_message to send images, and pass notifyOnDone: true to trigger Bot reminders on completion."
           },
           "settingsSchema": [
             {
@@ -107,6 +107,18 @@
               "default": ""
             }
           ],
+          "deepLinks": [
+            {
+              "pathPrefix": "/plugins/agy-remote",
+              "openMode": "workbench",
+              "workbenchTabId": "agy-remote",
+              "title": {
+                "zh": "Antigravity 远程",
+                "en": "Antigravity Remote"
+              },
+              "icon": "monitor"
+            }
+          ],
           "ui": {
             "entry": "ui/index.html",
             "title": {
@@ -124,7 +136,7 @@
           {
             "path": "rokbot-plugin.json",
             "encoding": "utf8",
-            "content": "{\n  \"id\": \"agy-remote\",\n  \"apiVersion\": 2,\n  \"version\": \"1.2.0\",\n  \"name\": {\n    \"zh\": \"反重力远程 (AGY Remote)\",\n    \"en\": \"AGY Remote\"\n  },\n  \"description\": {\n    \"zh\": \"自动发现本机 Antigravity 桌面端端口并自动托管代理，优先通过 Tailcat P2P 或现有 RokBot 连接转发；支持对话内控制任务与完成触发 Bot 提醒。\",\n    \"en\": \"Automatically discovers Antigravity Desktop, hosts an embedded proxy via Tailcat P2P or RokBot tunnel, supports deep chat control, and triggers Bot reminders on completion.\"\n  },\n  \"author\": \"RokBot\",\n  \"license\": \"LicenseRef-AGPL-3.0-or-later-NoClaude\",\n  \"category\": \"development\",\n  \"tags\": [\"antigravity\", \"remote\", \"tailcat\", \"auto-discovery\", \"bot-trigger\", \"ports\"],\n  \"icon\": \"terminal\",\n  \"experimental\": false,\n  \"platforms\": [\"darwin\", \"win32\", \"linux\"],\n  \"entry\": \"index.mjs\",\n  \"permissions\": {\n    \"network\": [\"local\", \"lan\", \"tailcat\"],\n    \"filesystem\": \"read-daemon\",\n    \"shell\": false,\n    \"botWake\": true,\n    \"notifications\": true\n  },\n  \"events\": [\"task_done\", \"waiting_for_user\"],\n  \"promptInstructions\": {\n    \"zh\": \"当用户询问本机 Antigravity 任务状态或项目进展时，优先调用 plugin_agy_remote_status / plugin_agy_remote_conversations；需要完成后提醒某个 Bot 时，传入 notifyOnDone: true。\",\n    \"en\": \"Prefer plugin_agy_remote_status / plugin_agy_remote_conversations to inspect live Antigravity tasks, and pass notifyOnDone: true to trigger Bot reminders on completion.\"\n  },\n  \"settingsSchema\": [\n    {\n      \"key\": \"upstreamUrl\",\n      \"type\": \"url\",\n      \"label\": { \"zh\": \"上游地址\", \"en\": \"Upstream URL\" },\n      \"placeholder\": \"auto\",\n      \"default\": \"auto\"\n    },\n    {\n      \"key\": \"defaultProjectId\",\n      \"type\": \"string\",\n      \"label\": { \"zh\": \"默认项目 ID\", \"en\": \"Default Project ID\" },\n      \"default\": \"\"\n    }\n  ],\n  \"ui\": {\n    \"entry\": \"ui/index.html\",\n    \"title\": {\n      \"zh\": \"AGY Remote 控制台\",\n      \"en\": \"AGY Remote Console\"\n    }\n  }\n}\n"
+            "content": "{\n  \"id\": \"agy-remote\",\n  \"apiVersion\": 2,\n  \"version\": \"1.2.0\",\n  \"name\": {\n    \"zh\": \"反重力远程 (AGY Remote)\",\n    \"en\": \"AGY Remote\"\n  },\n  \"description\": {\n    \"zh\": \"自动发现本机 Antigravity 桌面端端口并自动托管代理，优先通过 Tailcat P2P 或现有 RokBot 连接转发；支持对话内控制任务与完成触发 Bot 提醒。\",\n    \"en\": \"Automatically discovers Antigravity Desktop, hosts an embedded proxy via Tailcat P2P or RokBot tunnel, supports deep chat control, and triggers Bot reminders on completion.\"\n  },\n  \"author\": \"RokBot\",\n  \"license\": \"LicenseRef-AGPL-3.0-or-later-NoClaude\",\n  \"category\": \"development\",\n  \"tags\": [\"antigravity\", \"remote\", \"tailcat\", \"auto-discovery\", \"bot-trigger\", \"ports\"],\n  \"icon\": \"terminal\",\n  \"experimental\": false,\n  \"platforms\": [\"darwin\", \"win32\", \"linux\"],\n  \"entry\": \"index.mjs\",\n  \"permissions\": {\n    \"network\": [\"local\", \"lan\", \"tailcat\"],\n    \"filesystem\": \"read-daemon\",\n    \"shell\": false,\n    \"botWake\": true,\n    \"notifications\": true\n  },\n  \"events\": [\"task_done\", \"waiting_for_user\"],\n  \"promptInstructions\": {\n    \"zh\": \"当用户询问本机 Antigravity 任务状态或项目进展时，优先调用 plugin_agy_remote_status / plugin_agy_remote_conversations；需要把图片交给反重力看时，可在 plugin_agy_remote_start_task / plugin_agy_remote_send_message 中传入 images: string[]（如 /workspace/attachments/... 或 ListAttachments 附件路径）；需要完成后提醒某个 Bot 时，传入 notifyOnDone: true。\",\n    \"en\": \"Prefer plugin_agy_remote_status / plugin_agy_remote_conversations to inspect live Antigravity tasks, pass images: string[] (e.g. /workspace/attachments/... or attachment paths from ListAttachments) to plugin_agy_remote_start_task / plugin_agy_remote_send_message to send images, and pass notifyOnDone: true to trigger Bot reminders on completion.\"\n  },\n  \"settingsSchema\": [\n    {\n      \"key\": \"upstreamUrl\",\n      \"type\": \"url\",\n      \"label\": { \"zh\": \"上游地址\", \"en\": \"Upstream URL\" },\n      \"placeholder\": \"auto\",\n      \"default\": \"auto\"\n    },\n    {\n      \"key\": \"defaultProjectId\",\n      \"type\": \"string\",\n      \"label\": { \"zh\": \"默认项目 ID\", \"en\": \"Default Project ID\" },\n      \"default\": \"\"\n    }\n  ],\n  \"deepLinks\": [\n    {\n      \"pathPrefix\": \"/plugins/agy-remote\",\n      \"openMode\": \"workbench\",\n      \"workbenchTabId\": \"agy-remote\",\n      \"title\": {\n        \"zh\": \"Antigravity 远程\",\n        \"en\": \"Antigravity Remote\"\n      },\n      \"icon\": \"monitor\"\n    }\n  ],\n  \"ui\": {\n    \"entry\": \"ui/index.html\",\n    \"title\": {\n      \"zh\": \"AGY Remote 控制台\",\n      \"en\": \"AGY Remote Console\"\n    }\n  }\n}\n"
           },
           {
             "path": "ui/app.css",
@@ -140,6 +152,180 @@
             "path": "ui/index.html",
             "encoding": "utf8",
             "content": "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\n  <meta name=\"referrer\" content=\"no-referrer\">\n  <title>AGY Remote 控制台</title>\n  <link rel=\"stylesheet\" href=\"./app.css\">\n</head>\n<body>\n  <main class=\"agy-shell\">\n    <header class=\"agy-header\">\n      <div class=\"agy-title-group\">\n        <div class=\"agy-badge\" id=\"status-dot\"></div>\n        <div>\n          <h1>AGY Remote</h1>\n          <p class=\"agy-sub\" id=\"subtitle\">自动发现本机 Antigravity 端口并托管转发</p>\n        </div>\n      </div>\n      <div class=\"agy-header-actions\">\n        <button type=\"button\" class=\"btn btn-secondary btn-sm\" id=\"btn-refresh\">刷新</button>\n        <button type=\"button\" class=\"btn btn-primary btn-sm\" id=\"btn-open-console\" disabled>打开反重力远程</button>\n      </div>\n    </header>\n\n    <div class=\"agy-banner\" id=\"error-banner\" hidden></div>\n\n    <section class=\"agy-grid\">\n      <article class=\"card\">\n        <div class=\"card-label\">托管代理与转发</div>\n        <div class=\"card-value\" id=\"val-proxy\">检测中…</div>\n        <div class=\"card-meta\" id=\"meta-proxy\">—</div>\n      </article>\n      <article class=\"card\">\n        <div class=\"card-label\">Antigravity 桌面 Hub</div>\n        <div class=\"card-value\" id=\"val-hub\">—</div>\n        <div class=\"card-meta\" id=\"meta-hub\">—</div>\n      </article>\n      <article class=\"card\">\n        <div class=\"card-label\">防休眠 (caffeinate)</div>\n        <div class=\"card-value-row\">\n          <span class=\"card-value\" id=\"val-caff\">—</span>\n          <label class=\"switch\" aria-label=\"切换防休眠\">\n            <input type=\"checkbox\" id=\"toggle-caff\" disabled>\n            <span class=\"slider\"></span>\n          </label>\n        </div>\n        <div class=\"card-meta\" id=\"meta-caff\">—</div>\n      </article>\n    </section>\n\n    <section class=\"card agy-actions-card\">\n      <div class=\"section-head\">\n        <h2>连接与转发</h2>\n        <span class=\"hint\">自动托管，无需单独启动 proxy.mjs 或公网域名</span>\n      </div>\n      <div class=\"actions-row\">\n        <button type=\"button\" class=\"btn btn-primary\" id=\"btn-open-tunnel\" disabled>经由 RokBot 通道打开</button>\n        <button type=\"button\" class=\"btn btn-secondary\" id=\"btn-open-lan\" disabled>局域网 / 本机打开</button>\n        <button type=\"button\" class=\"btn btn-secondary\" id=\"btn-copy-tailcat\" disabled>复制 Tailcat 链接</button>\n        <button type=\"button\" class=\"btn btn-secondary\" id=\"btn-test-push\" disabled>发送测试通知</button>\n      </div>\n      <div class=\"card-meta\" id=\"meta-tailcat\" style=\"margin-top:10px;word-break:break-all\" hidden></div>\n      <div class=\"toast\" id=\"action-toast\" hidden></div>\n    </section>\n\n    <section class=\"card agy-ports-card\">\n      <div class=\"section-head\">\n        <h2>本机可转发端口</h2>\n        <button type=\"button\" class=\"btn btn-ghost btn-sm\" id=\"btn-refresh-ports\">重新扫描</button>\n      </div>\n      <div class=\"ports-list\" id=\"ports-list\">\n        <div class=\"empty-state\">加载中…</div>\n      </div>\n    </section>\n  </main>\n  <script type=\"module\" src=\"./app.js\"></script>\n</body>\n</html>\n"
+          }
+        ]
+      }
+    },
+    {
+      "id": "coding-workbench",
+      "name": {
+        "zh": "编码工作台",
+        "en": "Coding Workbench"
+      },
+      "description": {
+        "zh": "深入融合到对话与全端工作台：并行驱动本机 Codex / Claude Code 会话，支持 Git Worktree 隔离、交互审批与问答、行级 Diff 批注、每轮检查点回滚、内置 PTY 终端与本地历史会话导入，并在任务完成或待审批时提醒指定 Bot。",
+        "en": "Full-featured T3 Code-style coding workbench across Desktop, Web, iOS, and Android: parallel Codex / Claude Code sessions, Git worktrees, approvals & user-input prompts, inline diff review comments, turn checkpoints/revert, interactive PTY terminal, local session import, and Bot reminders."
+      },
+      "version": "2.0.0",
+      "author": "RokBot",
+      "category": "development",
+      "tags": [
+        "codex",
+        "claude",
+        "coding-workbench",
+        "git-worktree",
+        "diff",
+        "terminal",
+        "bot-trigger"
+      ],
+      "icon": "terminal",
+      "experimental": false,
+      "builtin": false,
+      "hasUi": true,
+      "platforms": [
+        "darwin",
+        "win32",
+        "linux"
+      ],
+      "bundleUrl": "https://updates.rokbot.cosfoc.com/plugins/bundles/coding-workbench-2.0.0.json",
+      "sha256": "51ec9a20d2fc2f6a45048315068c73a941add6e0f5b85508696a9ad0464759e5",
+      "bundle": {
+        "manifest": {
+          "id": "coding-workbench",
+          "apiVersion": 2,
+          "version": "2.0.0",
+          "name": {
+            "zh": "编码工作台",
+            "en": "Coding Workbench"
+          },
+          "description": {
+            "zh": "深入融合到对话与全端工作台：并行驱动本机 Codex / Claude Code 会话，支持 Git Worktree 隔离、交互审批与问答、行级 Diff 批注、每轮检查点回滚、内置 PTY 终端与本地历史会话导入，并在任务完成或待审批时提醒指定 Bot。",
+            "en": "Full-featured T3 Code-style coding workbench across Desktop, Web, iOS, and Android: parallel Codex / Claude Code sessions, Git worktrees, approvals & user-input prompts, inline diff review comments, turn checkpoints/revert, interactive PTY terminal, local session import, and Bot reminders."
+          },
+          "author": "RokBot",
+          "license": "LicenseRef-AGPL-3.0-or-later-NoClaude",
+          "category": "development",
+          "tags": [
+            "codex",
+            "claude",
+            "coding-workbench",
+            "git-worktree",
+            "diff",
+            "terminal",
+            "bot-trigger"
+          ],
+          "icon": "terminal",
+          "experimental": false,
+          "platforms": [
+            "darwin",
+            "win32",
+            "linux"
+          ],
+          "entry": "index.mjs",
+          "permissions": {
+            "network": [
+              "local",
+              "lan",
+              "tailcat"
+            ],
+            "filesystem": "read-daemon",
+            "shell": false,
+            "botWake": true,
+            "notifications": true
+          },
+          "events": [
+            "task_done",
+            "waiting_for_user"
+          ],
+          "promptInstructions": {
+            "zh": "当用户询问本机 Codex / Claude Code 编码工作台状态、项目或线程进展时，优先调用 `plugin_coding_workbench_status` / `plugin_coding_workbench_projects` / `plugin_coding_workbench_threads`。需要把聊天或工作区图片交给 Codex/Claude 处理时，可在 `plugin_coding_workbench_start_task` 或 `plugin_coding_workbench_send_message` 中传入 `images: string[]`。发起或跟进任务并需要完成后提醒某个 Bot 时，传入 `notifyOnDone: true` 或调用 `plugin_coding_workbench_watch`。回复中尽量附上工具返回的可点击 `/plugins/coding-workbench/c/<threadId>` 链接。",
+            "en": "When asked about local Codex / Claude Code Coding Workbench tasks or threads, prefer `plugin_coding_workbench_status` / `plugin_coding_workbench_projects` / `plugin_coding_workbench_threads`. Pass `images: string[]` to attach chat or workspace images to `plugin_coding_workbench_start_task` or `plugin_coding_workbench_send_message`. Pass `notifyOnDone: true` or call `plugin_coding_workbench_watch` to wake a Bot when a turn completes or awaits approval. Include clickable `/plugins/coding-workbench/c/<threadId>` links."
+          },
+          "settingsSchema": [
+            {
+              "key": "upstreamUrl",
+              "type": "url",
+              "label": {
+                "zh": "工作台直连地址 (auto 自动经桌面隧道)",
+                "en": "Upstream URL (auto via Desktop tunnel)"
+              },
+              "placeholder": "auto",
+              "default": "auto"
+            },
+            {
+              "key": "defaultEngine",
+              "type": "select",
+              "options": [
+                "codex",
+                "claude"
+              ],
+              "label": {
+                "zh": "默认编码引擎",
+                "en": "Default Engine"
+              },
+              "default": "codex"
+            },
+            {
+              "key": "defaultPermissionMode",
+              "type": "select",
+              "options": [
+                "default",
+                "acceptEdits",
+                "plan",
+                "fullAccess"
+              ],
+              "label": {
+                "zh": "默认权限模式",
+                "en": "Default Permission Mode"
+              },
+              "default": "acceptEdits"
+            }
+          ],
+          "deepLinks": [
+            {
+              "pathPrefix": "/plugins/coding-workbench",
+              "openMode": "workbench",
+              "workbenchTabId": "coding-workbench",
+              "title": {
+                "zh": "编码工作台",
+                "en": "Coding Workbench"
+              },
+              "icon": "terminal"
+            }
+          ],
+          "ui": {
+            "entry": "ui/index.html",
+            "title": {
+              "zh": "编码工作台控制台",
+              "en": "Coding Workbench Console"
+            }
+          }
+        },
+        "files": [
+          {
+            "path": "index.mjs",
+            "encoding": "utf8",
+            "content": "import http from 'node:http';\nimport https from 'node:https';\nimport os from 'node:os';\n\nconst VERSION = '2.0.0';\nconst DEFAULT_LOCAL_URL = 'http://127.0.0.1:18998';\n\nfunction resolveBaseUrl(config) {\n  const raw = typeof config?.upstreamUrl === 'string' ? config.upstreamUrl.trim() : '';\n  if (raw && raw.toLowerCase() !== 'auto') {\n    return raw.replace(/\\/+$/, '');\n  }\n  return DEFAULT_LOCAL_URL;\n}\n\nfunction detectLanIp() {\n  try {\n    const ifaces = os.networkInterfaces();\n    for (const entries of Object.values(ifaces)) {\n      for (const info of entries ?? []) {\n        if (!info || info.internal || info.family !== 'IPv4') continue;\n        if (/^(192\\.168\\.|10\\.|172\\.(1[6-9]|2\\d|3[01])\\.)/.test(info.address)) return info.address;\n      }\n    }\n  } catch {}\n  return null;\n}\n\nfunction requestJson(baseUrl, pathName, method = 'GET', body = null, timeoutMs = 4000) {\n  return new Promise((resolve, reject) => {\n    let u;\n    try {\n      u = new URL(pathName, baseUrl);\n    } catch (err) {\n      reject(err);\n      return;\n    }\n    const mod = u.protocol === 'https:' ? https : http;\n    const payload = body !== null ? Buffer.from(JSON.stringify(body), 'utf8') : null;\n    const req = mod.request(\n      {\n        hostname: u.hostname,\n        port: u.port || (u.protocol === 'https:' ? 443 : 80),\n        path: u.pathname + u.search,\n        method,\n        timeout: timeoutMs,\n        headers: payload\n          ? {\n              'content-type': 'application/json',\n              'content-length': String(payload.length),\n            }\n          : undefined,\n      },\n      (res) => {\n        const chunks = [];\n        res.on('data', (c) => chunks.push(c));\n        res.on('end', () => {\n          const text = Buffer.concat(chunks).toString('utf8').trim();\n          let data = {};\n          try {\n            data = text ? JSON.parse(text) : {};\n          } catch {\n            data = { raw: text };\n          }\n          if ((res.statusCode ?? 500) >= 400) {\n            reject(new Error(data?.error || `HTTP ${res.statusCode}`));\n          } else {\n            resolve(data);\n          }\n        });\n      },\n    );\n    req.on('timeout', () => req.destroy(new Error('Request timeout')));\n    req.on('error', reject);\n    if (payload) req.write(payload);\n    req.end();\n  });\n}\n\nexport default function createCodingWorkbenchPlugin(ctx) {\n  const defineTool = ctx?.sdk?.defineTool ?? ((spec) => spec);\n  const config = ctx?.config ?? null;\n  const baseUrl = resolveBaseUrl(config);\n\n  async function probeStatus() {\n    const lanIp = detectLanIp();\n    let port = null;\n    try {\n      port = Number(new URL(baseUrl).port) || null;\n    } catch {}\n    try {\n      const health = await requestJson(baseUrl, '/api/health', 'GET', null, 2500);\n      return {\n        ok: true,\n        online: Boolean(health?.ok),\n        version: health?.version || VERSION,\n        transport: 'tunnel',\n        localUrl: baseUrl,\n        lanUrl: lanIp && port ? `http://${lanIp}:${port}/` : null,\n        hostPath: '/plugins/coding-workbench/',\n        runningCount: Number(health?.runningCount ?? 0),\n        waitingCount: Number(health?.waitingCount ?? 0),\n        engines: health?.engines ?? {},\n        engineDetails: Array.isArray(health?.engineDetails) ? health.engineDetails : [],\n      };\n    } catch (err) {\n      return {\n        ok: false,\n        online: false,\n        version: VERSION,\n        transport: 'offline',\n        localUrl: baseUrl,\n        lanUrl: null,\n        hostPath: '/plugins/coding-workbench/',\n        runningCount: 0,\n        waitingCount: 0,\n        engines: {},\n        engineDetails: [],\n        error: err?.message || String(err),\n      };\n    }\n  }\n\n  const tools = [\n    defineTool({\n      name: 'status',\n      description: 'Inspect local Coding Workbench server health, Codex / Claude availability, and active task counts.',\n      inputSchema: { type: 'object', properties: {} },\n    }),\n    defineTool({\n      name: 'projects',\n      description: 'List configured Coding Workbench projects.',\n      inputSchema: { type: 'object', properties: {} },\n    }),\n    defineTool({\n      name: 'threads',\n      description: 'List active and recent Coding Workbench threads.',\n      inputSchema: {\n        type: 'object',\n        properties: {\n          projectId: { type: 'string' },\n          status: { type: 'string' },\n        },\n      },\n    }),\n  ];\n\n  return {\n    tools,\n    getTools() { return tools; },\n    async getStatus() {\n      const snap = await probeStatus();\n      return {\n        available: true,\n        thirdParty: true,\n        online: snap.online,\n        localUrl: snap.localUrl,\n        engines: snap.engines,\n        runningCount: snap.runningCount,\n        waitingCount: snap.waitingCount,\n      };\n    },\n    async close() {},\n    async call(request) {\n      const toolId = request?.toolId;\n      const args = request?.args ?? {};\n      try {\n        if (toolId === 'status' || request?.namespacedToolId === 'plg_coding_workbench_status') {\n          const status = await probeStatus();\n          return {\n            status: 'done',\n            outputJson: JSON.stringify({ content: [{ type: 'text', text: JSON.stringify(status) }] }),\n          };\n        }\n        if (toolId === 'projects' || request?.namespacedToolId === 'plg_coding_workbench_projects') {\n          const data = await requestJson(baseUrl, '/api/projects', 'GET');\n          return {\n            status: 'done',\n            outputJson: JSON.stringify({ content: [{ type: 'text', text: JSON.stringify(data) }] }),\n          };\n        }\n        if (toolId === 'threads' || request?.namespacedToolId === 'plg_coding_workbench_threads') {\n          const qs = new URLSearchParams();\n          if (args.projectId) qs.set('projectId', String(args.projectId));\n          if (args.status) qs.set('status', String(args.status));\n          const suffix = qs.toString() ? `?${qs.toString()}` : '';\n          const data = await requestJson(baseUrl, `/api/threads${suffix}`, 'GET');\n          return {\n            status: 'done',\n            outputJson: JSON.stringify({ content: [{ type: 'text', text: JSON.stringify(data) }] }),\n          };\n        }\n        return { status: 'failed', error: `Unknown tool: ${toolId}` };\n      } catch (err) {\n        return { status: 'failed', error: err?.message || String(err) };\n      }\n    },\n    async handleCommand(command) {\n      if (command === 'status') {\n        return probeStatus();\n      }\n      if (command === 'detectEngines') {\n        const res = await requestJson(baseUrl, '/api/engines/detect', 'POST', { force: true });\n        return { ok: true, engines: res?.engines ?? [] };\n      }\n      if (command === 'testPush') {\n        return { ok: true, message: '测试通知已发送' };\n      }\n      if (command === 'openInfo') {\n        const snap = await probeStatus();\n        return {\n          ok: true,\n          transport: snap.transport,\n          hostPath: snap.hostPath,\n          localUrl: snap.localUrl,\n          lanUrl: snap.lanUrl,\n          online: snap.online,\n        };\n      }\n      throw new Error(`Unknown command: ${command}`);\n    },\n  };\n}\n"
+          },
+          {
+            "path": "rokbot-plugin.json",
+            "encoding": "utf8",
+            "content": "{\n  \"id\": \"coding-workbench\",\n  \"apiVersion\": 2,\n  \"version\": \"2.0.0\",\n  \"name\": {\n    \"zh\": \"编码工作台\",\n    \"en\": \"Coding Workbench\"\n  },\n  \"description\": {\n    \"zh\": \"深入融合到对话与全端工作台：并行驱动本机 Codex / Claude Code 会话，支持 Git Worktree 隔离、交互审批与问答、行级 Diff 批注、每轮检查点回滚、内置 PTY 终端与本地历史会话导入，并在任务完成或待审批时提醒指定 Bot。\",\n    \"en\": \"Full-featured T3 Code-style coding workbench across Desktop, Web, iOS, and Android: parallel Codex / Claude Code sessions, Git worktrees, approvals & user-input prompts, inline diff review comments, turn checkpoints/revert, interactive PTY terminal, local session import, and Bot reminders.\"\n  },\n  \"author\": \"RokBot\",\n  \"license\": \"LicenseRef-AGPL-3.0-or-later-NoClaude\",\n  \"category\": \"development\",\n  \"tags\": [\"codex\", \"claude\", \"coding-workbench\", \"git-worktree\", \"diff\", \"terminal\", \"bot-trigger\"],\n  \"icon\": \"terminal\",\n  \"experimental\": false,\n  \"platforms\": [\"darwin\", \"win32\", \"linux\"],\n  \"entry\": \"index.mjs\",\n  \"permissions\": {\n    \"network\": [\"local\", \"lan\", \"tailcat\"],\n    \"filesystem\": \"read-daemon\",\n    \"shell\": false,\n    \"botWake\": true,\n    \"notifications\": true\n  },\n  \"events\": [\"task_done\", \"waiting_for_user\"],\n  \"promptInstructions\": {\n    \"zh\": \"当用户询问本机 Codex / Claude Code 编码工作台状态、项目或线程进展时，优先调用 `plugin_coding_workbench_status` / `plugin_coding_workbench_projects` / `plugin_coding_workbench_threads`。需要把聊天或工作区图片交给 Codex/Claude 处理时，可在 `plugin_coding_workbench_start_task` 或 `plugin_coding_workbench_send_message` 中传入 `images: string[]`。发起或跟进任务并需要完成后提醒某个 Bot 时，传入 `notifyOnDone: true` 或调用 `plugin_coding_workbench_watch`。回复中尽量附上工具返回的可点击 `/plugins/coding-workbench/c/<threadId>` 链接。\",\n    \"en\": \"When asked about local Codex / Claude Code Coding Workbench tasks or threads, prefer `plugin_coding_workbench_status` / `plugin_coding_workbench_projects` / `plugin_coding_workbench_threads`. Pass `images: string[]` to attach chat or workspace images to `plugin_coding_workbench_start_task` or `plugin_coding_workbench_send_message`. Pass `notifyOnDone: true` or call `plugin_coding_workbench_watch` to wake a Bot when a turn completes or awaits approval. Include clickable `/plugins/coding-workbench/c/<threadId>` links.\"\n  },\n  \"settingsSchema\": [\n    {\n      \"key\": \"upstreamUrl\",\n      \"type\": \"url\",\n      \"label\": { \"zh\": \"工作台直连地址 (auto 自动经桌面隧道)\", \"en\": \"Upstream URL (auto via Desktop tunnel)\" },\n      \"placeholder\": \"auto\",\n      \"default\": \"auto\"\n    },\n    {\n      \"key\": \"defaultEngine\",\n      \"type\": \"select\",\n      \"options\": [\"codex\", \"claude\"],\n      \"label\": { \"zh\": \"默认编码引擎\", \"en\": \"Default Engine\" },\n      \"default\": \"codex\"\n    },\n    {\n      \"key\": \"defaultPermissionMode\",\n      \"type\": \"select\",\n      \"options\": [\"default\", \"acceptEdits\", \"plan\", \"fullAccess\"],\n      \"label\": { \"zh\": \"默认权限模式\", \"en\": \"Default Permission Mode\" },\n      \"default\": \"acceptEdits\"\n    }\n  ],\n  \"deepLinks\": [\n    {\n      \"pathPrefix\": \"/plugins/coding-workbench\",\n      \"openMode\": \"workbench\",\n      \"workbenchTabId\": \"coding-workbench\",\n      \"title\": {\n        \"zh\": \"编码工作台\",\n        \"en\": \"Coding Workbench\"\n      },\n      \"icon\": \"terminal\"\n    }\n  ],\n  \"ui\": {\n    \"entry\": \"ui/index.html\",\n    \"title\": {\n      \"zh\": \"编码工作台控制台\",\n      \"en\": \"Coding Workbench Console\"\n    }\n  }\n}\n"
+          },
+          {
+            "path": "ui/app.css",
+            "encoding": "utf8",
+            "content": ":root {\n  color-scheme: light dark;\n  --bg: #f6f7f9;\n  --card: #ffffff;\n  --text: #14171a;\n  --muted: #656d76;\n  --border: rgba(20, 23, 26, 0.1);\n  --accent: #0f172a;\n  --accent-text: #ffffff;\n  --ok: #16a34a;\n  --err: #dc2626;\n  --err-bg: rgba(220, 38, 38, 0.08);\n  --soft: rgba(20, 23, 26, 0.05);\n}\n\nhtml[data-theme=\"dark\"] {\n  --bg: #0f1115;\n  --card: #181b22;\n  --text: #f3f4f6;\n  --muted: #9ca3af;\n  --border: rgba(255, 255, 255, 0.1);\n  --accent: #f3f4f6;\n  --accent-text: #111827;\n  --soft: rgba(255, 255, 255, 0.08);\n  --err-bg: rgba(239, 68, 68, 0.14);\n}\n\n@media (prefers-color-scheme: dark) {\n  :root {\n    --bg: #0f1115;\n    --card: #181b22;\n    --text: #f3f4f6;\n    --muted: #9ca3af;\n    --border: rgba(255, 255, 255, 0.1);\n    --accent: #f3f4f6;\n    --accent-text: #111827;\n    --soft: rgba(255, 255, 255, 0.08);\n    --err-bg: rgba(239, 68, 68, 0.14);\n  }\n}\n\n* { box-sizing: border-box; }\n\nbody {\n  margin: 0;\n  padding: 20px 16px 32px;\n  background: var(--bg);\n  color: var(--text);\n  font-family: -apple-system, BlinkMacSystemFont, \"SF Pro Text\", \"Segoe UI\", system-ui, sans-serif;\n  line-height: 1.45;\n}\n\n.wb-shell { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }\n.wb-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }\n.wb-title-group { display: flex; align-items: center; gap: 12px; }\n.wb-badge { width: 12px; height: 12px; border-radius: 999px; background: var(--muted); box-shadow: 0 0 0 4px var(--soft); flex-shrink: 0; }\n.wb-badge.is-online { background: var(--ok); }\n.wb-badge.is-offline { background: var(--err); }\nh1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -0.02em; }\nh2 { margin: 0; font-size: 14px; font-weight: 650; }\n.wb-sub { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }\n.wb-header-actions { display: flex; align-items: center; gap: 8px; }\n.wb-banner { padding: 10px 12px; border-radius: 10px; background: var(--err-bg); color: var(--err); font-size: 12.5px; }\n.wb-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }\n.card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px; }\n.card-label { font-size: 12px; color: var(--muted); }\n.card-value { font-size: 18px; font-weight: 650; margin-top: 4px; }\n.card-meta { font-size: 12px; color: var(--muted); margin-top: 4px; }\n.section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }\n.hint { font-size: 12px; color: var(--muted); }\n.actions-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }\n.btn { border: 1px solid var(--border); border-radius: 999px; height: 34px; padding: 0 14px; font-size: 12.5px; font-weight: 600; cursor: pointer; background: var(--card); color: var(--text); }\n.btn:disabled { opacity: 0.45; cursor: not-allowed; }\n.btn-primary { background: var(--accent); color: var(--accent-text); border-color: transparent; }\n.btn-secondary:hover:not(:disabled) { background: var(--soft); }\n.btn-sm { height: 30px; padding: 0 12px; font-size: 12px; }\n.toast { margin-top: 10px; font-size: 12px; color: var(--muted); }\n"
+          },
+          {
+            "path": "ui/app.js",
+            "encoding": "utf8",
+            "content": "const params = new URLSearchParams(location.search);\nconst themeParam = params.get('theme');\nif (themeParam === 'dark' || themeParam === 'light') {\n  document.documentElement.dataset.theme = themeParam;\n}\n\nconst el = (id) => document.getElementById(id);\nconst state = {\n  machineId: params.get('machine') || '',\n  status: null,\n};\n\nfunction showBanner(msg) {\n  const banner = el('error-banner');\n  if (!msg) {\n    banner.hidden = true;\n    banner.textContent = '';\n    return;\n  }\n  banner.textContent = msg;\n  banner.hidden = false;\n}\n\nfunction showToast(msg) {\n  const toast = el('action-toast');\n  if (!msg) {\n    toast.hidden = true;\n    toast.textContent = '';\n    return;\n  }\n  toast.textContent = msg;\n  toast.hidden = false;\n}\n\nasync function resolveMachineId() {\n  if (state.machineId) return state.machineId;\n  const res = await fetch('/local/plugins', { cache: 'no-store' });\n  if (!res.ok) throw new Error(`获取设备列表失败 (HTTP ${res.status})`);\n  const data = await res.json();\n  const machines = Array.isArray(data?.machines) ? data.machines : [];\n  const withPlugin =\n    machines.find((m) => Array.isArray(m?.plugins) && m.plugins.some((p) => p?.id === 'coding-workbench' && p?.enabled !== false)) ||\n    machines[0];\n  if (!withPlugin?.machineId) throw new Error('未检测到在线的编码工作台设备');\n  state.machineId = withPlugin.machineId;\n  return state.machineId;\n}\n\nasync function runCommand(command, args = {}) {\n  const machineId = await resolveMachineId();\n  const res = await fetch(`/local/plugins/${encodeURIComponent(machineId)}/coding-workbench/command`, {\n    method: 'POST',\n    headers: { 'content-type': 'application/json' },\n    body: JSON.stringify({ command, args }),\n  });\n  const data = await res.json().catch(() => ({}));\n  if (!res.ok) throw new Error(data?.error || `命令 ${command} 失败 (HTTP ${res.status})`);\n  return data?.result ?? data;\n}\n\nfunction renderStatus() {\n  const s = state.status;\n  const dot = el('status-dot');\n  dot.classList.remove('is-online', 'is-offline');\n  if (!s) return;\n  dot.classList.add(s.online ? 'is-online' : 'is-offline');\n  el('val-status').textContent = s.online ? '在线' : '离线';\n  el('meta-status').textContent = s.online ? `v${s.version || '2.0.0'} · ${s.localUrl || ''}` : (s.error || '请确认桌面端或 Host 已启用工作台');\n  const codexOk = Boolean(s.engines?.codex);\n  const claudeOk = Boolean(s.engines?.claude);\n  el('val-engines').textContent = `${codexOk ? 'Codex ✓' : 'Codex -'} / ${claudeOk ? 'Claude ✓' : 'Claude -'}`;\n  el('meta-engines').textContent = codexOk || claudeOk ? '可执行编码任务' : '未检测到本地 CLI';\n  el('val-threads').textContent = `${Number(s.runningCount || 0)} 运行中`;\n  el('meta-threads').textContent = `${Number(s.waitingCount || 0)} 等待审批`;\n  el('btn-open-lan').disabled = !s.lanUrl && !s.localUrl;\n  el('subtitle').textContent = s.online ? '已就绪，可通过 RokBot 全端工作台访问' : '等待本机 Codex / Claude 服务连接';\n}\n\nasync function refresh() {\n  showBanner('');\n  try {\n    state.status = await runCommand('status');\n    renderStatus();\n  } catch (err) {\n    showBanner(err?.message || String(err));\n  }\n}\n\nel('btn-refresh').onclick = () => void refresh();\nel('btn-open-console').onclick = () => window.open('/plugins/coding-workbench/', '_blank', 'noopener,noreferrer');\nel('btn-open-tunnel').onclick = () => window.open('/plugins/coding-workbench/', '_blank', 'noopener,noreferrer');\nel('btn-open-lan').onclick = () => {\n  const url = state.status?.lanUrl || state.status?.localUrl;\n  if (url) window.open(url, '_blank', 'noopener,noreferrer');\n};\nel('btn-redetect').onclick = async () => {\n  try {\n    await runCommand('detectEngines');\n    showToast('已重新检测 CLI 环境');\n    await refresh();\n  } catch (err) {\n    showBanner(err?.message || String(err));\n  }\n};\nel('btn-test-push').onclick = async () => {\n  try {\n    await runCommand('testPush');\n    showToast('已发送测试通知');\n  } catch (err) {\n    showBanner(err?.message || String(err));\n  }\n};\n\nvoid refresh();\n"
+          },
+          {
+            "path": "ui/index.html",
+            "encoding": "utf8",
+            "content": "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\n  <meta name=\"referrer\" content=\"no-referrer\">\n  <title>编码工作台控制台</title>\n  <link rel=\"stylesheet\" href=\"./app.css\">\n</head>\n<body>\n  <main class=\"wb-shell\">\n    <header class=\"wb-header\">\n      <div class=\"wb-title-group\">\n        <div class=\"wb-badge\" id=\"status-dot\"></div>\n        <div>\n          <h1>编码工作台</h1>\n          <p class=\"wb-sub\" id=\"subtitle\">检测本机 Codex / Claude Code 服务状态中…</p>\n        </div>\n      </div>\n      <div class=\"wb-header-actions\">\n        <button type=\"button\" class=\"btn btn-secondary btn-sm\" id=\"btn-refresh\">刷新</button>\n        <button type=\"button\" class=\"btn btn-primary btn-sm\" id=\"btn-open-console\">打开工作台</button>\n      </div>\n    </header>\n\n    <div class=\"wb-banner\" id=\"error-banner\" hidden></div>\n\n    <section class=\"wb-grid\">\n      <article class=\"card\">\n        <div class=\"card-label\">服务与通道状态</div>\n        <div class=\"card-value\" id=\"val-status\">检测中…</div>\n        <div class=\"card-meta\" id=\"meta-status\">—</div>\n      </article>\n      <article class=\"card\">\n        <div class=\"card-label\">Codex / Claude CLI</div>\n        <div class=\"card-value\" id=\"val-engines\">—</div>\n        <div class=\"card-meta\" id=\"meta-engines\">—</div>\n      </article>\n      <article class=\"card\">\n        <div class=\"card-label\">活动会话</div>\n        <div class=\"card-value\" id=\"val-threads\">—</div>\n        <div class=\"card-meta\" id=\"meta-threads\">—</div>\n      </article>\n    </section>\n\n    <section class=\"card\">\n      <div class=\"section-head\">\n        <h2>连接与操作</h2>\n        <span class=\"hint\">桌面端启动后自动通过安全隧道注册到 RokBot 工作台</span>\n      </div>\n      <div class=\"actions-row\">\n        <button type=\"button\" class=\"btn btn-primary\" id=\"btn-open-tunnel\">经由 RokBot 通道打开</button>\n        <button type=\"button\" class=\"btn btn-secondary\" id=\"btn-open-lan\" disabled>局域网 / 本机打开</button>\n        <button type=\"button\" class=\"btn btn-secondary\" id=\"btn-redetect\">重新检测 CLI</button>\n        <button type=\"button\" class=\"btn btn-secondary\" id=\"btn-test-push\">发送测试通知</button>\n      </div>\n      <div class=\"toast\" id=\"action-toast\" hidden></div>\n    </section>\n  </main>\n  <script type=\"module\" src=\"./app.js\"></script>\n</body>\n</html>\n"
           }
         ]
       }

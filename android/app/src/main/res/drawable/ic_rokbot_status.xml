@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
+    <!-- RokBot Pebble Spark monochrome status-bar icon (24dp, zero adaptive padding) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M512,172 C740,172 862,294 862,522 C862,750 740,872 512,872 C284,872 162,750 162,522 C162,294 284,172 512,172 Z M357.2,435.0 C375.9,398.9 420.5,384.8 456.6,403.5 C492.7,422.2 506.8,466.8 488.1,502.9 L426.8,609.0 C408.1,645.1 363.5,659.2 327.4,640.5 C291.3,621.8 277.2,577.2 295.9,541.1 Z M597.2,435.0 C615.9,398.9 660.5,384.8 696.6,403.5 C732.7,422.2 746.8,466.8 728.1,502.9 L666.8,609.0 C648.1,645.1 603.5,659.2 567.4,640.5 C531.3,621.8 517.2,577.2 535.9,541.1 Z M852,136 A46,46 0 1,1 852,228 A46,46 0 1,1 852,136 Z" />
+</vector>

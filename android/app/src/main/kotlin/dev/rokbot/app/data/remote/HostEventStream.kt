@@ -151,6 +151,8 @@ class HostEventStream(
         }
     }
 
+    fun currentLastEventId(): String? = lastEventId
+
     fun start() {
         if (started) return
         started = true

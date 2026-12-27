@@ -83,6 +83,14 @@ data class AccountUserInfo(
 )
 
 @Serializable
+data class TailcatClientSummary(
+    val enabled: Boolean = false,
+    val link: String? = null,
+    val state: String? = null,
+    val external: Boolean = false
+)
+
+@Serializable
 data class ConnectStatusResponse(
     val deviceId: String = "",
     val deviceName: String = "",
@@ -92,7 +100,8 @@ data class ConnectStatusResponse(
     val brand: String = "RokBot",
     val lastSeenAt: Long = 0L,
     val hostName: String? = null,
-    val user: AccountUserInfo? = null
+    val user: AccountUserInfo? = null,
+    val tailcat: TailcatClientSummary? = null
 )
 
 @Serializable
@@ -618,6 +627,7 @@ data class HostSettings(
     val playNotificationSound: Boolean = true,
     @Serializable(with = LenientBooleanSerializer::class)
     val streamingReplies: Boolean = false,
+    val osLocale: String? = null,
     val mainAgentId: String? = null
 )
 
@@ -1296,6 +1306,7 @@ data class ModelConfigPublic(
     val profiles: List<ModelProfileInfo> = emptyList(),
     val defaultRoute: RouteInfo? = null,
     val botRoutes: Map<String, RouteInfo> = emptyMap(),
+    val botVoiceRoutes: Map<String, RouteInfo> = emptyMap(),
     val scenarioRoutes: Map<String, RouteInfo> = emptyMap()
 )
 
@@ -1387,6 +1398,8 @@ data class ModelSummaryResponse(
     val revision: String = "0",
     val defaultRoute: RouteInfo? = null,
     val botRoutes: Map<String, RouteInfo> = emptyMap(),
+    val voiceCallRoute: RouteInfo? = null,
+    val botVoiceRoutes: Map<String, RouteInfo> = emptyMap(),
     val profiles: List<ModelSummaryProfile> = emptyList(),
     val canEditDefaultRoute: Boolean = false
 )
@@ -1397,6 +1410,14 @@ data class SetBotModelRouteResponse(
     val agentId: String = "",
     val applied: String = "immediate",
     val wasBusy: Boolean = false,
+    val route: RouteInfo? = null,
+    val revision: String = ""
+)
+
+@Serializable
+data class SetBotVoiceModelRouteResponse(
+    val ok: Boolean = true,
+    val agentId: String = "",
     val route: RouteInfo? = null,
     val revision: String = ""
 )
@@ -1654,6 +1675,7 @@ data class SavedAccountRecord(
     val deviceId: String = "",
     val clientDeviceId: String = "",
     val isTailcat: Boolean = false,
+    val tailcatLink: String = "",
     val updatedAtMs: Long = 0L,
     val avatarDataUrl: String? = null
 )
@@ -1771,10 +1793,17 @@ data class PluginRuntimeWorkbenchTab(
     val title: PluginI18nText = PluginI18nText(),
     val icon: String? = null,
     val renderMode: String = "iframe",
+    val componentId: String? = null,
     val entryUrl: String? = null,
     val uiPath: String? = null,
+    val keepAlive: Boolean = true,
     val order: Int = 100
-)
+) {
+    fun resolvedBasePath(): String =
+        uiPath?.takeIf { it.isNotBlank() }
+            ?: entryUrl?.takeIf { it.isNotBlank() }
+            ?: "/plugins/$pluginId/"
+}
 
 @Serializable
 data class PluginRuntimeDeepLink(
@@ -1797,6 +1826,253 @@ data class PluginRuntimeResponse(
     val slashCommands: List<PluginRuntimeSlashCommand> = emptyList(),
     val tools: List<PluginRuntimeTool> = emptyList(),
     val plugins: List<InstalledPluginRecord> = emptyList()
+)
+
+fun PluginRuntimeResponse.normalizedWorkbenchTabs(): List<PluginRuntimeWorkbenchTab> {
+    fun canonical(id: String): String = if (id == "coding-agents") "coding-workbench" else id
+    val disabledSet = HashSet<String>()
+    val enabledSet = HashSet<String>()
+    for (p in plugins) {
+        val cid = canonical(p.id)
+        if (p.enabled) {
+            enabledSet.add(p.id)
+            enabledSet.add(cid)
+        } else {
+            disabledSet.add(p.id)
+            disabledSet.add(cid)
+        }
+    }
+
+    val rawTabs: List<PluginRuntimeWorkbenchTab> = if (workbenchTabs.isNotEmpty()) {
+        workbenchTabs.filter { tab ->
+            val cid = canonical(tab.pluginId)
+            tab.id.isNotBlank() && tab.pluginId.isNotBlank() &&
+                tab.pluginId !in disabledSet && cid !in disabledSet
+        }.map { tab ->
+            val path = tab.uiPath?.takeIf { it.isNotBlank() } ?: tab.entryUrl
+            tab.copy(uiPath = path, entryUrl = tab.entryUrl ?: path)
+        }
+    } else {
+        buildList {
+            if ("agy-remote" in enabledSet) {
+                add(
+                    PluginRuntimeWorkbenchTab(
+                        id = "agy-remote",
+                        pluginId = "agy-remote",
+                        pluginName = PluginI18nText(zh = "Antigravity 远程", en = "Antigravity Remote"),
+                        title = PluginI18nText(zh = "Antigravity 远程", en = "Antigravity Remote"),
+                        icon = "monitor",
+                        renderMode = "iframe",
+                        entryUrl = "/plugins/agy-remote/",
+                        uiPath = "/plugins/agy-remote/",
+                        keepAlive = true,
+                        order = 10
+                    )
+                )
+                add(
+                    PluginRuntimeWorkbenchTab(
+                        id = "agy-lan-ports",
+                        pluginId = "agy-remote",
+                        pluginName = PluginI18nText(zh = "本地端口预览", en = "Local Port Preview"),
+                        title = PluginI18nText(zh = "本地端口预览", en = "Local Port Preview"),
+                        icon = "globe",
+                        renderMode = "ports-grid",
+                        keepAlive = true,
+                        order = 30
+                    )
+                )
+            }
+            if ("coding-workbench" in enabledSet) {
+                add(
+                    PluginRuntimeWorkbenchTab(
+                        id = "coding-workbench",
+                        pluginId = "coding-workbench",
+                        pluginName = PluginI18nText(zh = "编码工作台", en = "Coding Workbench"),
+                        title = PluginI18nText(zh = "编码工作台", en = "Coding Workbench"),
+                        icon = "terminal",
+                        renderMode = "native-component",
+                        componentId = "coding-workbench",
+                        keepAlive = true,
+                        order = 20
+                    )
+                )
+            }
+        }
+    }
+
+    return rawTabs.sortedWith(compareBy<PluginRuntimeWorkbenchTab> { it.order }.thenBy { it.id })
+}
+
+// ---- AGY Remote & Coding Workbench DTOs ----
+
+@Serializable
+data class AgyCaffeinateStatus(
+    val enabled: Boolean = false,
+    val pid: Int? = null,
+    val since: Long? = null
+)
+
+@Serializable
+data class AgyMachineInfo(
+    val machineId: String = "",
+    val label: String = "",
+    val platform: String = "",
+    val hubOnline: Boolean = false,
+    val hubPort: Int? = null,
+    val caffeinate: AgyCaffeinateStatus = AgyCaffeinateStatus()
+)
+
+@Serializable
+data class AgyLanPortItem(
+    val port: Int = 0,
+    val title: String? = null,
+    val label: String? = null,
+    val process: String? = null,
+    val command: String? = null,
+    val url: String? = null
+)
+
+@Serializable
+data class WorkbenchProxyMachineInfo(
+    val machineId: String = "",
+    val label: String = "",
+    val platform: String = "",
+    val hubOnline: Boolean = true,
+    val runningCount: Int = 0,
+    val waitingCount: Int = 0,
+    val transport: String = "tunnel"
+)
+
+@Serializable
+data class WorkbenchMachineInfo(
+    val machineId: String = "",
+    val label: String = "",
+    val platform: String = "",
+    val source: String = "host",
+    val online: Boolean = true
+)
+
+@Serializable
+data class WorkbenchModelOption(
+    val id: String = "",
+    val name: String = "",
+    val isDefault: Boolean = false
+)
+
+@Serializable
+data class WorkbenchEngineInfo(
+    val id: String = "",
+    val name: String = "",
+    val available: Boolean = false,
+    val executable: String? = null,
+    val defaultModel: String? = null,
+    val defaultEffort: String? = null,
+    val models: List<WorkbenchModelOption> = emptyList()
+)
+
+@Serializable
+data class WorkbenchProject(
+    val id: String = "",
+    val name: String = "",
+    val path: String = "",
+    val isGitRepo: Boolean = false,
+    val branch: String? = null,
+    val addedAt: Long = 0L
+)
+
+@Serializable
+data class WorkbenchItem(
+    val id: String = "",
+    val kind: String = "system",
+    val text: String = "",
+    val title: String? = null,
+    val status: String? = null,
+    val command: String? = null,
+    val exitCode: Int? = null,
+    val approvalId: String? = null,
+    val approvalDecision: String? = null,
+    val createdAt: Long = 0L
+)
+
+@Serializable
+data class WorkbenchApprovalRequest(
+    val id: String = "",
+    val threadId: String = "",
+    val kind: String = "command",
+    val title: String = "",
+    val detail: String = "",
+    val command: String? = null,
+    val filePath: String? = null,
+    val cwd: String? = null,
+    val createdAt: Long = 0L
+)
+
+@Serializable
+data class WorkbenchThread(
+    val id: String = "",
+    val projectId: String = "",
+    val title: String = "",
+    val cwd: String = "",
+    val worktreePath: String? = null,
+    val branch: String? = null,
+    val engine: String = "codex",
+    val model: String? = null,
+    val effort: String? = null,
+    val permissionMode: String = "acceptEdits",
+    val externalSessionId: String? = null,
+    val status: String = "idle",
+    val items: List<WorkbenchItem> = emptyList(),
+    val pendingApprovals: List<WorkbenchApprovalRequest> = emptyList(),
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L
+)
+
+@Serializable
+data class WorkbenchDiffFile(
+    val path: String = "",
+    val status: String = "M",
+    val additions: Int = 0,
+    val deletions: Int = 0,
+    val patch: String = ""
+)
+
+@Serializable
+data class WorkbenchSnapshot(
+    val ok: Boolean = true,
+    val machineId: String? = null,
+    val engines: List<WorkbenchEngineInfo> = emptyList(),
+    val projects: List<WorkbenchProject> = emptyList(),
+    val threads: List<WorkbenchThread> = emptyList()
+)
+
+@Serializable
+data class WorkbenchEvent(
+    val type: String = "",
+    val threadId: String = "",
+    val thread: JsonObject? = null,
+    val item: WorkbenchItem? = null,
+    val itemId: String? = null,
+    val delta: String? = null,
+    val approval: WorkbenchApprovalRequest? = null,
+    val approvalId: String? = null,
+    val decision: String? = null,
+    val status: String? = null,
+    val error: String? = null
+)
+
+@Serializable
+data class WorkbenchBrowseEntry(
+    val name: String = "",
+    val path: String = "",
+    val isGitRepo: Boolean = false
+)
+
+@Serializable
+data class WorkbenchBrowseResult(
+    val ok: Boolean = true,
+    val path: String = "",
+    val parent: String = "",
+    val entries: List<WorkbenchBrowseEntry> = emptyList()
 )
 
 @Serializable

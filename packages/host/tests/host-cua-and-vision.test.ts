@@ -202,7 +202,7 @@ describe('Cross-platform Host OS Drivers (macOS / Windows / Linux X11 & Wayland)
     expect(winType).toContain(Buffer.from('测试\tOK', 'utf8').toString('base64'));
 
     const x11Scroll = buildLinuxXdotoolCommand({ type: 'mouseScroll', x: 10, y: 20, deltaX: 0, deltaY: -120 });
-    expect(x11Scroll.args).toEqual(['mousemove', '10', '20', 'click', '--repeat', '3', '4']);
+    expect(x11Scroll.args).toEqual(['mousemove', '10', '20', 'click', '--repeat', '2', '5']);
 
     const x11Hotkey = buildLinuxXdotoolCommand({ type: 'hotkey', keys: ['cmd', 'shift', 'c'] });
     expect(x11Hotkey.args).toEqual(['key', '--clearmodifiers', 'Super_L+shift+c']);

@@ -204,6 +204,7 @@ func mountWindow(mux *http.ServeMux, ws *gui.Service) {
 	mux.HandleFunc("/v1/mouse/scroll", httpx.Wrap(ws.HandleMouseScroll))
 	mux.HandleFunc("/v1/keyboard/key", httpx.Wrap(ws.HandleKey))
 	mux.HandleFunc("/v1/keyboard/type", httpx.Wrap(ws.HandleType))
+	mux.HandleFunc("/v1/gui/batch", httpx.Wrap(ws.HandleBatch))
 	mux.HandleFunc("/v1/clipboard", httpx.Wrap(ws.HandleClipboard))
 	mux.HandleFunc("/v1/windows", httpx.Wrap(ws.HandleWindows))
 	mux.HandleFunc("/v1/windows/", httpx.Wrap(func(w http.ResponseWriter, r *http.Request) error {

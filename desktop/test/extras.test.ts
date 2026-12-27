@@ -66,6 +66,20 @@ describe('TailcatManager & Codex probe & sound assets', () => {
     expect(found).toEqual({ available: true, path: fakeBin, version: 'codex 1.2.3' });
   });
 
+  it('probes nvm-style #!/usr/bin/env node wrappers under minimal GUI PATH and supports customPath/extraPaths', async () => {
+    const dir = await makeTmp('rokbot-codex-node-');
+    const fakeNode = path.join(dir, 'node');
+    await fs.writeFile(fakeNode, `#!/bin/sh\necho "codex-cli 0.99.0"\n`, { mode: 0o755 });
+    const fakeCodex = path.join(dir, 'codex');
+    await fs.writeFile(fakeCodex, `#!/usr/bin/env node\nconsole.log('ignored');\n`, { mode: 0o755 });
+
+    const viaExtra = await probeCodexCli({ env: { PATH: '/usr/bin:/bin' }, extraPaths: [fakeCodex] });
+    expect(viaExtra).toEqual({ available: true, path: fakeCodex, version: 'codex-cli 0.99.0' });
+
+    const viaCustom = await probeCodexCli({ env: { PATH: '/usr/bin:/bin' }, customPath: fakeCodex });
+    expect(viaCustom).toEqual({ available: true, path: fakeCodex, version: 'codex-cli 0.99.0' });
+  });
+
   it('resolves and reads all 5 design-tokens notification WAVs and allows custom sound', async () => {
     const soundsDir = path.resolve(import.meta.dirname, '../../packages/design-tokens/assets/sounds');
     expect(BUILTIN_SOUND_NAMES.size).toBe(5);

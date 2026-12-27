@@ -142,6 +142,35 @@ public struct UsageRequestItemV2: Sendable, Equatable, Identifiable {
     public var totalTokensPerSec: Double?
     public var cacheHitRate: Double?
     public var cost: Double?
+
+    public var effectiveCacheHitRate: Double? {
+        if let cacheHitRate, cacheHitRate.isFinite, cacheHitRate >= 0 {
+            return min(1.0, cacheHitRate)
+        }
+        guard input > 0, cached >= 0 else { return nil }
+        return min(1.0, max(0.0, Double(cached) / Double(input)))
+    }
+
+    public var effectiveOutputTokensPerSec: Double? {
+        if let outputTokensPerSec, outputTokensPerSec.isFinite, outputTokensPerSec > 0 {
+            return outputTokensPerSec
+        }
+        guard output > 0 else { return nil }
+        let effMs: Int64?
+        if let gen = generationMs, gen > 0 {
+            if gen <= 1, let dur = durationMs, dur > 50 {
+                effMs = dur
+            } else {
+                effMs = gen
+            }
+        } else if let dur = durationMs, dur > 0 {
+            effMs = dur
+        } else {
+            effMs = nil
+        }
+        guard let effMs, effMs > 0 else { return nil }
+        return (Double(output) / (Double(effMs) / 1000.0) * 10.0).rounded() / 10.0
+    }
 }
 
 public struct UsageReportV2: Sendable, Equatable {
@@ -516,6 +545,30 @@ public enum UsageFormatting {
             return raw.replacingOccurrences(of: #"\.?0+$"#, with: "", options: .regularExpression)
         }
         return raw
+    }
+
+    /// Compact K/M/B abbreviation matching Web `formatTokenShort` (e.g. `850`, `3.9K`, `128K`, `1.2M`, `1.3B`).
+    public static func formatTokenShort(_ value: Int64) -> String {
+        let v = max(0, value)
+        if v < 1_000 { return "\(v)" }
+        if v >= 999_500_000 {
+            let b = Double(v) / 1_000_000_000.0
+            let raw = b >= 10 ? String(format: "%.0f", b.rounded()) : String(format: "%.1f", (b * 10.0).rounded() / 10.0)
+            return "\(raw.replacingOccurrences(of: #"\.0$"#, with: "", options: .regularExpression))B"
+        }
+        if v >= 999_500 {
+            let mib = Double(v) / 1_048_576.0
+            if mib >= 1.0 && abs(mib - mib.rounded()) < 0.005 {
+                return "\(Int(mib.rounded()))M"
+            }
+            let m = Double(v) / 1_000_000.0
+            let raw = m >= 10 ? String(format: "%.0f", m.rounded()) : String(format: "%.1f", (m * 10.0).rounded() / 10.0)
+            return "\(raw.replacingOccurrences(of: #"\.0$"#, with: "", options: .regularExpression))M"
+        }
+        let k = Double(v) / 1_000.0
+        if k >= 100 { return "\(Int(k.rounded()))K" }
+        let raw = String(format: "%.1f", (k * 10.0).rounded() / 10.0)
+        return "\(raw.replacingOccurrences(of: #"\.0$"#, with: "", options: .regularExpression))K"
     }
 
     public static func formatExactGrouped(_ value: Int64) -> String {

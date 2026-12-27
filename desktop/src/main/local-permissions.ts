@@ -48,6 +48,8 @@ export const MUTATING_CUA_ACTIONS: ReadonlySet<string> = new Set([
   'cua_act',
   'computer_act',
   'cua_ax_press',
+  'cua_driver_call',
+  'computer_driver',
 ]);
 
 export class LocalToolDeniedError extends Error {

@@ -2,50 +2,91 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { buildCliProbeEnv, probeCliBinary } from '../codex-bridge.js';
 import { stripParentAgentEnv } from './codex-app-server.js';
-import type { WorkbenchEngineInfo, WorkbenchPermissionMode } from './types.js';
+import type { WorkbenchEngineInfo, WorkbenchModelOption, WorkbenchPermissionMode } from './types.js';
 
-export async function probeClaudeCli(options?: { env?: NodeJS.ProcessEnv }): Promise<WorkbenchEngineInfo> {
-  const env = options?.env ?? process.env;
-  const exeName = process.platform === 'win32' ? 'claude.exe' : 'claude';
-  const candidates: string[] = [];
-  if (env.ROKBOT_CLAUDE_PATH?.trim()) candidates.push(env.ROKBOT_CLAUDE_PATH.trim());
-  for (const dir of (env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
-    candidates.push(path.join(dir, exeName));
+async function readClaudeSettingsModel(homeDir: string): Promise<string | undefined> {
+  try {
+    const raw = JSON.parse(await fs.readFile(path.join(homeDir, '.claude', 'settings.json'), 'utf8')) as {
+      model?: unknown;
+    };
+    const model = typeof raw.model === 'string' ? raw.model.trim() : '';
+    return model || undefined;
+  } catch {
+    return undefined;
   }
-  candidates.push(
-    path.join(os.homedir(), '.local', 'bin', exeName),
-    '/opt/homebrew/bin/claude',
-    '/usr/local/bin/claude',
-  );
-  for (const candidate of new Set(candidates)) {
-    try {
-      await fs.access(candidate);
-      return {
-        id: 'claude',
-        name: 'Claude Code',
-        available: true,
-        executable: candidate,
-        models: [
-          { id: 'sonnet', name: 'Claude Sonnet (默认)', isDefault: true },
-          { id: 'opus', name: 'Claude Opus' },
-        ],
-      };
-    } catch {
-      // continue
+}
+
+export async function probeClaudeCli(options?: {
+  env?: NodeJS.ProcessEnv;
+  customPath?: string;
+  extraPaths?: string[];
+  homeDir?: string;
+}): Promise<WorkbenchEngineInfo> {
+  const homeDir = options?.homeDir ?? os.homedir();
+  const exeName = process.platform === 'win32' ? 'claude.exe' : 'claude';
+  const appBundlePaths =
+    process.platform === 'darwin' && options?.env === undefined
+      ? [
+          path.join(homeDir, '.claude', 'local', 'claude'),
+          '/Applications/Claude.app/Contents/Resources/claude-cli/bin/claude',
+          path.join(homeDir, 'Applications', 'Claude.app', 'Contents', 'Resources', 'claude-cli', 'bin', 'claude'),
+        ]
+      : [];
+
+  const probe = await probeCliBinary(exeName, {
+    env: options?.env,
+    envOverrideKey: 'ROKBOT_CLAUDE_PATH',
+    customPath: options?.customPath,
+    extraPaths: options?.extraPaths,
+    appBundlePaths,
+    homeDir,
+  });
+
+  if (!probe.available || !probe.path) {
+    return {
+      id: 'claude',
+      name: 'Claude Code',
+      available: false,
+      models: [],
+    };
+  }
+
+  const settingsModel = await readClaudeSettingsModel(homeDir);
+  const models: WorkbenchModelOption[] = [];
+  const seen = new Set<string>();
+  if (settingsModel) {
+    models.push({ id: settingsModel, name: `${settingsModel} (CLI 默认)`, isDefault: true });
+    seen.add(settingsModel);
+  }
+  for (const fallback of [
+    { id: 'sonnet', name: settingsModel ? 'Claude Sonnet' : 'Claude Sonnet (默认)', isDefault: !settingsModel },
+    { id: 'opus', name: 'Claude Opus' },
+    { id: 'haiku', name: 'Claude Haiku' },
+  ]) {
+    if (!seen.has(fallback.id)) {
+      models.push(fallback);
+      seen.add(fallback.id);
     }
   }
+
   return {
     id: 'claude',
     name: 'Claude Code',
-    available: false,
-    models: [],
+    available: true,
+    executable: probe.path,
+    version: probe.version,
+    defaultModel: settingsModel ?? 'sonnet',
+    models,
   };
 }
 
 export interface ClaudeTurnCallbacks {
   onTextDelta: (text: string) => void;
+  onReasoningDelta?: (text: string) => void;
   onToolUse: (name: string, detail: string) => void;
+  onToolResult?: (detail: string) => void;
   onSessionId: (id: string) => void;
   onComplete: (status: 'completed' | 'failed' | 'interrupted', error?: string) => void;
 }
@@ -54,6 +95,7 @@ export function runClaudeStreamTurn(params: {
   executable: string;
   cwd: string;
   prompt: string;
+  images?: Array<{ filePath?: string; name?: string }>;
   permissionMode: WorkbenchPermissionMode;
   model?: string;
   externalSessionId?: string;
@@ -62,16 +104,26 @@ export function runClaudeStreamTurn(params: {
   const args = ['-p', '--output-format', 'stream-json', '--verbose'];
   if (params.model) args.push('--model', params.model);
   if (params.externalSessionId) args.push('--resume', params.externalSessionId);
-  if (params.permissionMode === 'acceptEdits') args.push('--permission-mode', 'acceptEdits');
+  if (params.permissionMode === 'default') args.push('--permission-mode', 'default');
+  else if (params.permissionMode === 'acceptEdits') args.push('--permission-mode', 'acceptEdits');
   else if (params.permissionMode === 'plan') args.push('--permission-mode', 'plan');
   else if (params.permissionMode === 'fullAccess') args.push('--dangerously-skip-permissions');
-  args.push(params.prompt);
+
+  const imageLines = (params.images ?? [])
+    .filter((img) => typeof img.filePath === 'string' && img.filePath.trim())
+    .map((img, i) => `- Image ${i + 1}${img.name ? ` (${img.name})` : ''}: ${img.filePath}`);
+  const finalPrompt =
+    imageLines.length > 0
+      ? `Attached images (inspect them using your file reading tool):\n${imageLines.join('\n')}\n\n${params.prompt}`
+      : params.prompt;
+  args.push(finalPrompt);
 
   let cancelled = false;
   let buffer = '';
+  const childEnv = buildCliProbeEnv(params.executable, stripParentAgentEnv(process.env));
   const child: ChildProcessWithoutNullStreams = spawn(params.executable, args, {
     cwd: params.cwd,
-    env: stripParentAgentEnv(process.env),
+    env: childEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -98,11 +150,28 @@ export function runClaudeStreamTurn(params: {
         if (Array.isArray(content)) {
           for (const block of content) {
             if (!block || typeof block !== 'object') continue;
-            const b = block as { type?: string; text?: string; name?: string; input?: unknown };
+            const b = block as { type?: string; text?: string; thinking?: string; name?: string; input?: unknown };
             if (b.type === 'text' && b.text) {
               params.callbacks.onTextDelta(b.text);
+            } else if (b.type === 'thinking' && b.thinking) {
+              params.callbacks.onReasoningDelta?.(b.thinking);
             } else if (b.type === 'tool_use' && b.name) {
-              params.callbacks.onToolUse(b.name, JSON.stringify(b.input ?? {}).slice(0, 400));
+              params.callbacks.onToolUse(b.name, JSON.stringify(b.input ?? {}).slice(0, 600));
+            }
+          }
+        }
+      } else if (msg.type === 'user' && msg.message && typeof msg.message === 'object') {
+        const content = (msg.message as { content?: unknown[] }).content;
+        if (Array.isArray(content)) {
+          for (const block of content) {
+            if (!block || typeof block !== 'object') continue;
+            const b = block as { type?: string; content?: unknown };
+            if (b.type === 'tool_result' && b.content !== undefined) {
+              const text =
+                typeof b.content === 'string'
+                  ? b.content
+                  : JSON.stringify(b.content);
+              if (text.trim()) params.callbacks.onToolResult?.(text.slice(0, 600));
             }
           }
         }
@@ -113,7 +182,7 @@ export function runClaudeStreamTurn(params: {
   let stderr = '';
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', (c: string) => {
-    stderr = (stderr + c).slice(-1000);
+    stderr = (stderr + c).slice(-4096);
   });
 
   child.on('error', (err) => {

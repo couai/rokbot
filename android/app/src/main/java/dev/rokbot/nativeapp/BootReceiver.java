@@ -19,6 +19,9 @@ public class BootReceiver extends BroadcastReceiver {
             boolean handedOff = false;
             try {
                 Storage.init(context);
+                try {
+                    dev.rokbot.app.widget.WidgetDeckRefreshScheduler.ensurePeriodicScheduled(context);
+                } catch (Throwable ignored) {}
                 NotificationService.syncFromBoot(context, fromBoot, () -> {
                     if (pendingResult != null) {
                         try { pendingResult.finish(); } catch (Throwable ignored) {}

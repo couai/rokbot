@@ -431,6 +431,7 @@ describe('Wave 2 — Updater Race Lock, Context Menu, Tray & openAtLogin', () =>
     expect(reloaded.get()).toEqual({
       spellCheckEnabled: true,
       hardwareAccelerationEnabled: true,
+      cuaIndicatorEnabled: true,
       restartRequired: false,
     });
   });

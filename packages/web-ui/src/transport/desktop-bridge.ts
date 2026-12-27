@@ -180,6 +180,9 @@ export interface DesktopUpdateInfo {
   currentVersion: string;
   latestVersion?: string;
   notes?: string;
+  notesZh?: string;
+  notesEn?: string;
+  notesByLocale?: Record<string, string>;
   downloadUrl?: string;
   track?: DesktopUpdateTrack;
   status?: DesktopUpdateStatus;
@@ -271,6 +274,7 @@ export interface DesktopContextMenuRequest {
 export interface DesktopRuntimePreferences {
   spellCheckEnabled: boolean;
   hardwareAccelerationEnabled: boolean;
+  cuaIndicatorEnabled?: boolean;
   tailcatEnabled?: boolean;
   openAtLogin?: boolean;
   language?: string;
@@ -359,6 +363,8 @@ export interface CuaActiveTaskSnapshot {
   stepIndex?: number;
   totalSteps?: number;
   previewDataUrl?: string;
+  agentId?: string;
+  conversationAgentId?: string;
 }
 
 export interface DesktopMountState {
@@ -394,6 +400,7 @@ export interface DesktopCallBarResizeResult {
 
 export interface DesktopCallBarState {
   visible: boolean;
+  showSeq?: number;
   agentId?: string;
   agentName?: string;
   avatarColor?: string;
@@ -567,6 +574,7 @@ export interface CuaDriverSnapshot {
   actionLogCount: number;
   updatedAtMs: number;
   activeTask?: CuaActiveTaskSnapshot;
+  activeTasks?: CuaActiveTaskSnapshot[];
 }
 
 export interface DesktopCuaBridge {
@@ -621,8 +629,10 @@ export interface RokBotDesktopBridge {
     dismissUpdateRestart?(): Promise<void>;
     quitAndInstallUpdate?(): Promise<void>;
     getRuntimePreferences?(): Promise<DesktopRuntimePreferences>;
+    onRuntimePreferencesChanged?(cb: (prefs: DesktopRuntimePreferences) => void): Unsub;
     setSpellCheckEnabled?(enabled: boolean): Promise<DesktopRuntimePreferences>;
     setHardwareAccelerationEnabled?(enabled: boolean): Promise<DesktopRuntimePreferences>;
+    setCuaIndicatorEnabled?(enabled: boolean): Promise<DesktopRuntimePreferences>;
     getOpenAtLogin?(): Promise<boolean>;
     setOpenAtLogin?(enabled: boolean): Promise<boolean>;
     setLanguage?(lang: string): Promise<string>;

@@ -19,6 +19,8 @@ import dev.rokbot.app.data.local.LocalCacheDb
 import dev.rokbot.app.data.remote.HostApiService
 import dev.rokbot.app.data.remote.HostEventStream
 import dev.rokbot.app.data.repo.ChatRepository
+import dev.rokbot.app.widget.WidgetAudioRouteObserver
+import dev.rokbot.app.widget.WidgetDeckRefreshScheduler
 import dev.rokbot.nativeapp.AppContextHolder
 import dev.rokbot.nativeapp.HostApiClient
 import dev.rokbot.nativeapp.Storage
@@ -43,6 +45,7 @@ class RokBotApp : Application(), SingletonImageLoader.Factory {
 
     @Volatile
     private var imageOkHttpClient: OkHttpClient? = null
+    private var widgetAudioRouteObserver: WidgetAudioRouteObserver? = null
     private val _updateTrigger = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val updateTrigger = _updateTrigger.asSharedFlow()
 
@@ -113,6 +116,10 @@ class RokBotApp : Application(), SingletonImageLoader.Factory {
             }
         })
         eventStream.start()
+        widgetAudioRouteObserver = WidgetAudioRouteObserver(this) {
+            repository.refreshWidgetDeckNow("audio_route")
+        }.also { it.start() }
+        runCatching { WidgetDeckRefreshScheduler.ensurePeriodicScheduled(this) }
     }
 
     override fun newImageLoader(context: Context): ImageLoader {

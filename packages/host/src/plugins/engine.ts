@@ -25,6 +25,15 @@ import {
   type RemoteRegistryEntry,
 } from './hot-plug.js';
 import {
+  CODING_WORKBENCH_MOUNT_PREFIX,
+  CODING_WORKBENCH_PLUGIN_ID,
+  fetchWorkbenchHealth,
+  listWorkbenchProxyMachines,
+  proxyWorkbenchJson,
+  resolveWorkbenchTarget,
+  type CodingWorkbenchRuntimeContext,
+} from './coding-workbench-remote.js';
+import {
   AGY_REMOTE_MOUNT_PREFIX,
   AGY_REMOTE_PLUGIN_ID,
   discoverAgyLanPorts,
@@ -159,6 +168,7 @@ export class PluginEngine {
   private readonly tickets = new Map<string, UiTicketEntry>();
   private bus?: EventBus;
   private agyRuntime?: AgyRuntimeContext;
+  private workbenchRuntime?: CodingWorkbenchRuntimeContext;
   private triggers?: PluginTriggerEngine;
   private fetchImpl: FetchLike;
   private onConnectorsChanged?: () => void;
@@ -201,6 +211,14 @@ export class PluginEngine {
     this.agyRuntime = runtime;
   }
 
+  attachWorkbenchRuntime(runtime: CodingWorkbenchRuntimeContext): void {
+    this.workbenchRuntime = runtime;
+  }
+
+  getWorkbenchRuntime(): CodingWorkbenchRuntimeContext | undefined {
+    return this.workbenchRuntime;
+  }
+
   attachTriggerEngine(triggers: PluginTriggerEngine): void {
     this.triggers = triggers;
   }
@@ -225,13 +243,6 @@ export class PluginEngine {
     const id = String(row.id);
     const catalogManifest = BUILTIN_PLUGIN_MAP.get(id) ?? null;
     const rawManifest = safeJsonParse<Record<string, unknown>>(row.manifest_json, {});
-    const manifest: PluginManifest | null =
-      rawManifest && typeof rawManifest.id === 'string'
-        ? (rawManifest as unknown as PluginManifest)
-        : catalogManifest;
-
-    const rawConfig = safeJsonParse<Record<string, unknown>>(row.config_json, {});
-    const config = manifest ? { ...defaultConfigFromSchema(manifest), ...rawConfig } : rawConfig;
 
     const sourceRaw = String(row.source ?? '');
     const source: InstalledPluginRecord['source'] =
@@ -242,6 +253,22 @@ export class PluginEngine {
           : sourceRaw === 'builtin'
             ? 'builtin'
             : 'marketplace';
+
+    const rawVersion =
+      rawManifest && typeof rawManifest.version === 'string' ? rawManifest.version.trim() : '';
+    const useOfficialCatalogManifest =
+      source !== 'custom' &&
+      !row.third_party &&
+      Boolean(catalogManifest) &&
+      (!rawVersion || compareSemver(rawVersion, catalogManifest!.version) <= 0);
+    const manifest: PluginManifest | null = useOfficialCatalogManifest
+      ? catalogManifest
+      : rawManifest && typeof rawManifest.id === 'string'
+        ? (rawManifest as unknown as PluginManifest)
+        : catalogManifest;
+
+    const rawConfig = safeJsonParse<Record<string, unknown>>(row.config_json, {});
+    const config = manifest ? { ...defaultConfigFromSchema(manifest), ...rawConfig } : rawConfig;
 
     const fallbackName = String(row.name ?? id);
     const fallbackDesc = String(row.description ?? '');
@@ -1211,6 +1238,10 @@ export class PluginEngine {
       return this.executeAgyExtendedTool(match.plugin, agentId, _userId, toolName, args, execCtx);
     }
 
+    if (toolName.startsWith('plugin_coding_workbench_')) {
+      return this.executeCodingWorkbenchTool(match.plugin, agentId, _userId, toolName, args, execCtx);
+    }
+
     return {
       output: {
         ok: true,
@@ -1704,6 +1735,304 @@ export class PluginEngine {
     }
   }
 
+  private async executeCodingWorkbenchTool(
+    plugin: InstalledPluginRecord,
+    agentId: string,
+    userId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    execCtx?: PluginToolExecutionContext,
+  ): Promise<ToolExecutionResult> {
+    try {
+      const cfg = plugin.config;
+      const callerRole = this.db.getUserById(userId)?.role ?? 'member';
+      const machineId = typeof args.machineId === 'string' && args.machineId.trim() ? args.machineId.trim() : null;
+
+      if (toolName === 'plugin_coding_workbench_watch') {
+        if (!this.triggers) return { output: { ok: false, error: 'Trigger engine unavailable' }, isError: true };
+        const threadId = typeof args.threadId === 'string' ? args.threadId : undefined;
+        const trigger = this.triggers.createTrigger(
+          {
+            name: typeof args.name === 'string' ? args.name : undefined,
+            pluginId: CODING_WORKBENCH_PLUGIN_ID,
+            conversationId: threadId,
+            projectId: typeof args.projectId === 'string' ? args.projectId : undefined,
+            titleContains: typeof args.titleContains === 'string' ? args.titleContains : undefined,
+            agentId: typeof args.agentId === 'string' ? args.agentId : undefined,
+            agentName: typeof args.agentName === 'string' ? args.agentName : undefined,
+            events: Array.isArray(args.events) ? (args.events as string[]) : ['task_done'],
+            oneShot: typeof args.oneShot === 'boolean' ? args.oneShot : Boolean(threadId),
+            action: typeof args.mode === 'string' ? args.mode : 'wake',
+            minElapsedSec: typeof args.minElapsedSec === 'number' ? args.minElapsedSec : undefined,
+            promptTemplate: typeof args.promptTemplate === 'string' ? args.promptTemplate : undefined,
+          },
+          { userId, createdByAgentId: agentId },
+        );
+        return { output: { ok: true, trigger } };
+      }
+
+      if (toolName === 'plugin_coding_workbench_triggers') {
+        if (!this.triggers) return { output: { ok: false, error: 'Trigger engine unavailable' }, isError: true };
+        const action = String(args.action ?? 'list').toLowerCase();
+        if (action === 'list') {
+          return {
+            output: {
+              ok: true,
+              triggers: this.triggers.listTriggers({
+                pluginId: CODING_WORKBENCH_PLUGIN_ID,
+                userId,
+                role: callerRole,
+              }),
+            },
+          };
+        }
+        if (action === 'list_bots') {
+          return { output: { ok: true, bots: this.triggers.listAvailableBots(userId, callerRole) } };
+        }
+        if (action === 'history') {
+          return {
+            output: {
+              ok: true,
+              history: this.triggers.getHistory({
+                pluginId: CODING_WORKBENCH_PLUGIN_ID,
+                userId,
+                role: callerRole,
+                limit: typeof args.limit === 'number' ? args.limit : 20,
+              }),
+            },
+          };
+        }
+        const triggerId = String(args.triggerId ?? '').trim();
+        if (!triggerId) return { output: { ok: false, error: 'triggerId is required' }, isError: true };
+        if (action === 'delete') {
+          return { output: this.triggers.deleteTrigger(triggerId, { userId, role: callerRole }) };
+        }
+        if (action === 'toggle') {
+          return {
+            output: {
+              ok: true,
+              trigger: this.triggers.updateTrigger(triggerId, { enabled: Boolean(args.enabled) }, { userId, role: callerRole }),
+            },
+          };
+        }
+        if (action === 'test') {
+          return { output: await this.triggers.testTrigger(triggerId, { userId, role: callerRole }) };
+        }
+        return { output: { ok: false, error: `Unknown triggers action: ${action}` }, isError: true };
+      }
+
+      if (toolName === 'plugin_coding_workbench_list_machines') {
+        return {
+          output: { ok: true, machines: await listWorkbenchProxyMachines(this.workbenchRuntime, userId, callerRole) },
+        };
+      }
+
+      if (toolName === 'plugin_coding_workbench_status') {
+        const health = await fetchWorkbenchHealth(cfg, this.workbenchRuntime, userId, machineId, callerRole);
+        return {
+          output: { ...health, mountUrl: `${CODING_WORKBENCH_MOUNT_PREFIX}/` },
+          isError: !health.online,
+        };
+      }
+
+      const target = await resolveWorkbenchTarget(cfg, this.workbenchRuntime, userId, machineId, {
+        allowMachineFallback: !machineId,
+        userRole: callerRole,
+      });
+      if (!target) {
+        return { output: { ok: false, error: 'No online Coding Workbench desktop machine found' }, isError: true };
+      }
+
+      if (toolName === 'plugin_coding_workbench_projects') {
+        const res = await proxyWorkbenchJson<{ projects?: unknown[] }>(target, this.workbenchRuntime, 'GET', '/api/projects');
+        return { output: { ok: res.status < 400, projects: res.data?.projects ?? [] }, isError: res.status >= 400 };
+      }
+
+      if (toolName === 'plugin_coding_workbench_threads') {
+        const qs = new URLSearchParams();
+        if (typeof args.projectId === 'string' && args.projectId.trim()) qs.set('projectId', args.projectId.trim());
+        if (typeof args.status === 'string' && args.status.trim()) qs.set('status', args.status.trim());
+        const res = await proxyWorkbenchJson<{ threads?: Array<{ id?: string }> }>(
+          target,
+          this.workbenchRuntime,
+          'GET',
+          `/api/threads${qs.toString() ? `?${qs.toString()}` : ''}`,
+        );
+        const limit = typeof args.limit === 'number' ? Math.max(1, Math.min(100, args.limit)) : 30;
+        const threads = (res.data?.threads ?? []).slice(0, limit).map((t) => ({
+          ...t,
+          url: t.id ? `${CODING_WORKBENCH_MOUNT_PREFIX}/c/${encodeURIComponent(t.id)}` : `${CODING_WORKBENCH_MOUNT_PREFIX}/`,
+        }));
+        return { output: { ok: res.status < 400, count: threads.length, threads }, isError: res.status >= 400 };
+      }
+
+      if (toolName === 'plugin_coding_workbench_read_thread') {
+        const threadId = String(args.threadId ?? '').trim();
+        const res = await proxyWorkbenchJson<{ thread?: { id?: string; items?: unknown[] } }>(
+          target,
+          this.workbenchRuntime,
+          'GET',
+          `/api/threads/${encodeURIComponent(threadId)}`,
+        );
+        if (res.status >= 400 || !res.data?.thread) {
+          return { output: { ok: false, error: (res.data as { error?: string })?.error || 'Thread not found' }, isError: true };
+        }
+        const maxItems = typeof args.maxItems === 'number' ? Math.max(1, Math.min(80, args.maxItems)) : 30;
+        const t = res.data.thread;
+        return {
+          output: {
+            ok: true,
+            url: `${CODING_WORKBENCH_MOUNT_PREFIX}/c/${encodeURIComponent(threadId)}`,
+            thread: { ...t, items: Array.isArray(t.items) ? t.items.slice(-maxItems) : [] },
+          },
+        };
+      }
+
+      if (toolName === 'plugin_coding_workbench_start_task') {
+        const loadedImages = await this.resolveAndLoadAgyImages(args.images, agentId, execCtx);
+        const createRes = await proxyWorkbenchJson<{ thread?: { id?: string; title?: string; projectId?: string }; error?: string }>(
+          target,
+          this.workbenchRuntime,
+          'POST',
+          '/api/threads',
+          {
+            projectId: String(args.projectId ?? ''),
+            title: typeof args.title === 'string' ? args.title : undefined,
+            engine: args.engine === 'claude' ? 'claude' : (cfg.defaultEngine === 'claude' ? 'claude' : 'codex'),
+            model: typeof args.model === 'string' ? args.model : undefined,
+            effort: typeof args.effort === 'string' ? args.effort : undefined,
+            permissionMode: typeof args.permissionMode === 'string' ? args.permissionMode : (typeof cfg.defaultPermissionMode === 'string' ? cfg.defaultPermissionMode : 'acceptEdits'),
+            useWorktree: Boolean(args.useWorktree),
+            baseBranch: typeof args.baseBranch === 'string' ? args.baseBranch : undefined,
+            branch: typeof args.branch === 'string' ? args.branch : undefined,
+          },
+        );
+        const createdThread = createRes.data?.thread;
+        if (createRes.status >= 400 || !createdThread?.id) {
+          return { output: { ok: false, error: createRes.data?.error || 'Failed to create thread' }, isError: true };
+        }
+        const threadId = createdThread.id;
+        const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+        if (prompt || loadedImages.length > 0) {
+          const turnRes = await proxyWorkbenchJson<{ ok?: boolean; error?: string }>(
+            target,
+            this.workbenchRuntime,
+            'POST',
+            `/api/threads/${encodeURIComponent(threadId)}/turns`,
+            {
+              prompt,
+              images: loadedImages.map((im) => ({ name: im.fileName, mimeType: im.mimeType, dataBase64: im.dataBase64 })),
+            },
+          );
+          if (turnRes.status >= 400) {
+            return { output: { ok: false, threadId, error: turnRes.data?.error || 'Failed to start turn' }, isError: true };
+          }
+        }
+        let trigger = null;
+        if (args.notifyOnDone && this.triggers) {
+          trigger = this.triggers.createTrigger(
+            {
+              name: `编码完成 · ${(createdThread.title || threadId).slice(0, 40)}`,
+              pluginId: CODING_WORKBENCH_PLUGIN_ID,
+              conversationId: threadId,
+              projectId: createdThread.projectId,
+              agentId: typeof args.notifyAgentId === 'string' ? args.notifyAgentId : undefined,
+              agentName: typeof args.notifyAgentName === 'string' ? args.notifyAgentName : undefined,
+              events: Array.isArray(args.notifyEvents) ? (args.notifyEvents as string[]) : ['task_done'],
+              oneShot: true,
+              action: 'wake',
+              minElapsedSec: 0,
+              promptTemplate: typeof args.notifyPrompt === 'string' ? args.notifyPrompt : undefined,
+            },
+            { userId, createdByAgentId: agentId },
+          );
+        }
+        return {
+          output: {
+            ok: true,
+            threadId,
+            thread: createdThread,
+            url: `${CODING_WORKBENCH_MOUNT_PREFIX}/c/${encodeURIComponent(threadId)}`,
+            trigger,
+          },
+        };
+      }
+
+      if (toolName === 'plugin_coding_workbench_send_message') {
+        const threadId = String(args.threadId ?? '').trim();
+        const loadedImages = await this.resolveAndLoadAgyImages(args.images, agentId, execCtx);
+        const turnRes = await proxyWorkbenchJson<{ ok?: boolean; error?: string }>(
+          target,
+          this.workbenchRuntime,
+          'POST',
+          `/api/threads/${encodeURIComponent(threadId)}/turns`,
+          {
+            prompt: String(args.prompt ?? ''),
+            images: loadedImages.map((im) => ({ name: im.fileName, mimeType: im.mimeType, dataBase64: im.dataBase64 })),
+            engine: typeof args.engine === 'string' ? args.engine : undefined,
+            model: typeof args.model === 'string' ? args.model : undefined,
+            effort: typeof args.effort === 'string' ? args.effort : undefined,
+            permissionMode: typeof args.permissionMode === 'string' ? args.permissionMode : undefined,
+          },
+        );
+        if (turnRes.status >= 400) {
+          return { output: { ok: false, error: turnRes.data?.error || 'Failed to send turn' }, isError: true };
+        }
+        let trigger = null;
+        if (args.notifyOnDone && this.triggers) {
+          trigger = this.triggers.createTrigger(
+            {
+              name: `编码跟进 · ${threadId.slice(0, 8)}`,
+              pluginId: CODING_WORKBENCH_PLUGIN_ID,
+              conversationId: threadId,
+              agentId: typeof args.notifyAgentId === 'string' ? args.notifyAgentId : undefined,
+              agentName: typeof args.notifyAgentName === 'string' ? args.notifyAgentName : undefined,
+              events: Array.isArray(args.notifyEvents) ? (args.notifyEvents as string[]) : ['task_done'],
+              oneShot: true,
+              action: 'wake',
+              minElapsedSec: 0,
+              promptTemplate: typeof args.notifyPrompt === 'string' ? args.notifyPrompt : undefined,
+            },
+            { userId, createdByAgentId: agentId },
+          );
+        }
+        return {
+          output: {
+            ok: true,
+            threadId,
+            url: `${CODING_WORKBENCH_MOUNT_PREFIX}/c/${encodeURIComponent(threadId)}`,
+            trigger,
+          },
+        };
+      }
+
+      if (toolName === 'plugin_coding_workbench_cancel_task') {
+        const threadId = String(args.threadId ?? '').trim();
+        const res = await proxyWorkbenchJson(target, this.workbenchRuntime, 'POST', `/api/threads/${encodeURIComponent(threadId)}/interrupt`, {});
+        return { output: { ok: res.status < 400, ...res.data }, isError: res.status >= 400 };
+      }
+
+      if (toolName === 'plugin_coding_workbench_respond_approval') {
+        const approvalId = String(args.approvalId ?? '').trim();
+        const res = await proxyWorkbenchJson(target, this.workbenchRuntime, 'POST', `/api/approvals/${encodeURIComponent(approvalId)}`, {
+          decision: String(args.decision ?? 'decline'),
+          answers: args.answers && typeof args.answers === 'object' ? args.answers : undefined,
+        });
+        return { output: { ok: res.status < 400, ...res.data }, isError: res.status >= 400 };
+      }
+
+      if (toolName === 'plugin_coding_workbench_get_diff') {
+        const threadId = String(args.threadId ?? '').trim();
+        const res = await proxyWorkbenchJson(target, this.workbenchRuntime, 'GET', `/api/threads/${encodeURIComponent(threadId)}/diff`);
+        return { output: { ok: res.status < 400, ...res.data }, isError: res.status >= 400 };
+      }
+
+      return { output: { ok: false, error: `Unknown coding-workbench tool: ${toolName}` }, isError: true };
+    } catch (err) {
+      return { output: { ok: false, error: err instanceof Error ? err.message : String(err) }, isError: true };
+    }
+  }
+
   private async fireWebhook(
     plugin: InstalledPluginRecord,
     agentId: string,
@@ -1876,19 +2205,60 @@ export class PluginEngine {
     const machineId = typeof payload.machineId === 'string' && payload.machineId.trim() ? payload.machineId.trim() : null;
     const actionId = input.actionId?.trim() || '';
 
-    if (pluginId === 'coding-workbench') {
+    if (pluginId === CODING_WORKBENCH_PLUGIN_ID) {
+      const callerRole = userId ? (this.db.getUserById(userId)?.role ?? 'member') : 'member';
+      if (actionId === 'inspect-status') {
+        const health = await fetchWorkbenchHealth(plugin.config, this.workbenchRuntime, userId, machineId, callerRole);
+        return {
+          ok: health.online,
+          toast: health.online
+            ? { zh: `编码工作台在线（运行中 ${health.runningCount} / 待审批 ${health.waitingCount}）`, en: `Workbench online (${health.runningCount} running / ${health.waitingCount} waiting)` }
+            : { zh: '未检测到在线的编码工作台桌面端', en: 'Coding Workbench desktop is offline' },
+          data: health,
+        };
+      }
+      if (actionId === 'test-push') {
+        const now = Date.now();
+        const targetUsers = userId
+          ? [{ id: userId }]
+          : (this.db.db.prepare("SELECT id FROM users WHERE role = 'admin'").all() as Array<{ id: string }>);
+        for (const u of targetUsers) {
+          this.bus?.publishNotification(u.id, {
+            id: `wb-test-${uuid()}`,
+            type: 'plugin',
+            agentId: CODING_WORKBENCH_PLUGIN_ID,
+            title: '编码工作台 · 测试通知',
+            body: '通知链路正常，点击可直接打开工作台。',
+            deepLink: `rokbot://plugins/${CODING_WORKBENCH_PLUGIN_ID}`,
+            createdAt: new Date(now).toISOString(),
+            read: false,
+          });
+        }
+        return {
+          ok: true,
+          toast: { zh: '已发送编码工作台测试通知', en: 'Sent test notification for Coding Workbench' },
+        };
+      }
       const prompt = typeof payload.text === 'string' ? payload.text : typeof payload.prompt === 'string' ? payload.prompt : undefined;
+      const ticketRes = this.issueUiTicket(pluginId, userId ?? 'action');
+      const qs = new URLSearchParams();
+      if (machineId) qs.set('machine', machineId);
+      if (prompt) qs.set('prompt', prompt);
+      const url = `${ticketRes.url}${qs.toString() ? `&${qs.toString()}` : ''}`;
       return {
         ok: true,
         toast: {
-          zh: '已在工作区打开编码工作台',
-          en: 'Opened Coding Workbench in workspace',
+          zh: actionId === 'handoff-message' ? '已带入编码工作台' : '已在工作区打开编码工作台',
+          en: actionId === 'handoff-message' ? 'Sent to Coding Workbench' : 'Opened Coding Workbench in workspace',
         },
+        openPanelUrl: url,
         openWorkbenchTab: {
-          tabId: 'coding-workbench',
-          pluginId: 'coding-workbench',
+          tabId: CODING_WORKBENCH_PLUGIN_ID,
+          pluginId: CODING_WORKBENCH_PLUGIN_ID,
+          ...(machineId ? { machineId } : {}),
           ...(prompt ? { prompt } : {}),
         },
+        data: { url, ticket: ticketRes.ticket },
       };
     }
 
@@ -1932,7 +2302,7 @@ export class PluginEngine {
           },
         };
       }
-      if (actionId === 'toggle-caffeinate') {
+      if (actionId === 'toggle-caffeinate' || actionId === 'caffeinate') {
         const callerRole = userId ? (this.db.getUserById(userId)?.role ?? 'member') : 'member';
         const desired = typeof payload.enabled === 'boolean' ? payload.enabled : undefined;
         const caff = await toggleAgyCaffeinate(plugin.config, desired, this.agyRuntime, userId, machineId, callerRole);
@@ -1948,6 +2318,14 @@ export class PluginEngine {
                 en: `Failed: ${caff.error ?? 'offline'}`,
               },
           data: caff,
+        };
+      }
+      if (actionId === 'lan.ports' || actionId === 'lan-ports') {
+        const callerRole = userId ? (this.db.getUserById(userId)?.role ?? 'member') : 'member';
+        const portsRes = await discoverAgyLanPorts(plugin.config, this.agyRuntime, userId, machineId, callerRole);
+        return {
+          ok: portsRes.ok,
+          data: { ports: portsRes.ports },
         };
       }
       if (actionId === 'test-push') {

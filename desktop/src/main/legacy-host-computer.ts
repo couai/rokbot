@@ -1307,9 +1307,18 @@ export class LegacyHostComputerBridge {
       return { status: 'failed', error: 'Computer call cancelled' };
     }
 
+    const agentId =
+      typeof frame.agentId === 'string' && frame.agentId.trim() ? frame.agentId.trim() : undefined;
+    const conversationAgentId =
+      typeof frame.conversationAgentId === 'string' && frame.conversationAgentId.trim()
+        ? frame.conversationAgentId.trim()
+        : undefined;
+
     try {
       const output = await this.driver.executeCommand(rawToolId, normalizedArgs, {
         skipPermissionCheck: true,
+        ...(agentId ? { agentId } : {}),
+        ...(conversationAgentId ? { conversationAgentId } : {}),
       });
       if (typeof output.screenshotBase64 === 'string' && output.screenshotBase64.length > 0) {
         const meta: Record<string, unknown> = { ...output };

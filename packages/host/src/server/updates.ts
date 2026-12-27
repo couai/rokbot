@@ -8,6 +8,12 @@ import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import {
+  normalizeLocaleCode,
+  resolveLocalizedReleaseNotes,
+  sanitizeReleaseNotesByLocale,
+  type LocalizedReleaseNotesSource,
+} from '@rokbot/protocol';
 import type { EventBus } from '../events/bus.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { PushDispatcher } from '../notifications/push.js';
@@ -227,6 +233,9 @@ export interface PlatformManifestCacheEntry {
   versionCode?: number;
   downloadUrl?: string;
   releaseNotes?: string;
+  releaseNotesZh?: string;
+  releaseNotesEn?: string;
+  releaseNotesByLocale?: Record<string, string>;
   deltaCount?: number;
   size?: number;
   publishedAt?: string;
@@ -248,6 +257,9 @@ export interface PlatformManifestStatus {
   versionCode: number | null;
   downloadUrl: string | null;
   releaseNotes: string | null;
+  releaseNotesZh: string | null;
+  releaseNotesEn: string | null;
+  releaseNotesByLocale: Record<string, string> | null;
   deltaCount: number;
   size: number | null;
   publishedAt: string | null;
@@ -374,15 +386,186 @@ function extractManifestSummary(manifest: Record<string, unknown>) {
     : Array.isArray(manifest.deltas)
       ? manifest.deltas
       : [];
+  const releaseNotesByLocale = sanitizeReleaseNotesByLocale(
+    meta.releaseNotesByLocale ?? manifest.releaseNotesByLocale,
+  );
   return {
     versionName: pickStr('versionName', 'version'),
     versionCode: pickNum('versionCode'),
     downloadUrl: pickStr('apkUrl', 'fullUrl', 'downloadUrl', 'url', 'latestUrl'),
     releaseNotes: pickStr('releaseNotes', 'notes'),
+    releaseNotesZh: pickStr('releaseNotesZh'),
+    releaseNotesEn: pickStr('releaseNotesEn'),
+    releaseNotesByLocale,
     deltaCount: deltas.length,
     size: pickNum('apkSize', 'size'),
     publishedAt: pickStr('publishedAt', 'pubDate'),
   };
+}
+
+function updatePlatformLabel(platform: UpdatePlatformKey): string {
+  switch (platform) {
+    case 'android':
+      return 'Android';
+    case 'ios':
+      return 'iOS';
+    case 'mac':
+      return 'macOS';
+    case 'win':
+      return 'Windows';
+    case 'linux':
+      return 'Linux';
+    case 'web':
+      return 'Web';
+    case 'host':
+      return 'Host';
+    case 'box':
+      return 'Box';
+  }
+}
+
+export function formatLocalizedUpdateNotification(params: {
+  platform: UpdatePlatformKey;
+  versionName: string;
+  deltaCount: number;
+  summary: LocalizedReleaseNotesSource;
+  locale?: string | null;
+}): { title: string; body: string; releaseNotes: string } {
+  const code = normalizeLocaleCode(params.locale);
+  const label = updatePlatformLabel(params.platform);
+  const ver = params.versionName;
+  const hasMobileDelta =
+    (params.platform === 'android' || params.platform === 'ios') && params.deltaCount > 0;
+
+  let title: string;
+  let fallbackBody: string;
+  switch (code) {
+    case 'zh-CN':
+      title = `发现 RokBot ${label} 新版本 v${ver}`;
+      fallbackBody = hasMobileDelta
+        ? '支持 RBDELTA1 增量更新，点击查看并下载安装。'
+        : '点击查看更新详情并升级。';
+      break;
+    case 'zh-TW':
+      title = `發現 RokBot ${label} 新版本 v${ver}`;
+      fallbackBody = hasMobileDelta
+        ? '支援 RBDELTA1 增量更新，點擊查看並下載安裝。'
+        : '點擊查看更新詳情並升級。';
+      break;
+    case 'ja':
+      title = `RokBot ${label} v${ver} が利用可能です`;
+      fallbackBody = hasMobileDelta
+        ? 'RBDELTA1 差分アップデートに対応。タップして詳細を確認しインストールしてください。'
+        : 'タップして更新内容を確認しアップグレードしてください。';
+      break;
+    case 'ko':
+      title = `RokBot ${label} v${ver} 업데이트 가능`;
+      fallbackBody = hasMobileDelta
+        ? 'RBDELTA1 증분 업데이트를 지원합니다. 탭하여 확인하고 설치하세요.'
+        : '탭하여 업데이트 내용을 확인하고 업그레이드하세요.';
+      break;
+    case 'fr':
+      title = `RokBot ${label} v${ver} disponible`;
+      fallbackBody = hasMobileDelta
+        ? 'Mise à jour différentielle RBDELTA1 disponible. Appuyez pour installer.'
+        : 'Appuyez pour voir les notes de version et mettre à jour.';
+      break;
+    case 'de':
+      title = `RokBot ${label} v${ver} verfügbar`;
+      fallbackBody = hasMobileDelta
+        ? 'RBDELTA1-Delta-Update verfügbar. Tippen zum Anzeigen und Installieren.'
+        : 'Tippen, um die Versionshinweise anzuzeigen und zu aktualisieren.';
+      break;
+    case 'es':
+      title = `RokBot ${label} v${ver} disponible`;
+      fallbackBody = hasMobileDelta
+        ? 'Actualización incremental RBDELTA1 disponible. Toca para instalar.'
+        : 'Toca para ver las novedades y actualizar.';
+      break;
+    case 'pt':
+    case 'pt-PT':
+      title = `RokBot ${label} v${ver} disponível`;
+      fallbackBody = hasMobileDelta
+        ? 'Atualização incremental RBDELTA1 disponível. Toque para instalar.'
+        : 'Toque para ver as novidades e atualizar.';
+      break;
+    case 'ru':
+      title = `Доступна версия RokBot ${label} v${ver}`;
+      fallbackBody = hasMobileDelta
+        ? 'Доступно инкрементальное обновление RBDELTA1. Нажмите для установки.'
+        : 'Нажмите, чтобы посмотреть изменения и обновиться.';
+      break;
+    case 'it':
+      title = `RokBot ${label} v${ver} disponibile`;
+      fallbackBody = hasMobileDelta
+        ? 'Aggiornamento incrementale RBDELTA1 disponibile. Tocca per installare.'
+        : 'Tocca per vedere le novità e aggiornare.';
+      break;
+    case 'vi':
+      title = `Có bản cập nhật RokBot ${label} v${ver}`;
+      fallbackBody = hasMobileDelta
+        ? 'Hỗ trợ cập nhật gia tăng RBDELTA1. Nhấn để xem và cài đặt.'
+        : 'Nhấn để xem chi tiết cập nhật và nâng cấp.';
+      break;
+    case 'th':
+      title = `มี RokBot ${label} v${ver} ให้ใช้งานแล้ว`;
+      fallbackBody = hasMobileDelta
+        ? 'รองรับการอัปเดตแบบ RBDELTA1 แตะเพื่อดูและติดตั้ง'
+        : 'แตะเพื่อดูรายละเอียดและอัปเดต';
+      break;
+    case 'id':
+      title = `RokBot ${label} v${ver} tersedia`;
+      fallbackBody = hasMobileDelta
+        ? 'Pembaruan delta RBDELTA1 tersedia. Ketuk untuk memasang.'
+        : 'Ketuk untuk melihat catatan rilis dan memperbarui.';
+      break;
+    case 'tr':
+      title = `RokBot ${label} v${ver} hazır`;
+      fallbackBody = hasMobileDelta
+        ? 'RBDELTA1 artımlı güncellemesi mevcut. Yüklemek için dokunun.'
+        : 'Sürüm notlarını görmek ve güncellemek için dokunun.';
+      break;
+    case 'ar':
+      title = `يتوفر RokBot ${label} v${ver}`;
+      fallbackBody = hasMobileDelta
+        ? 'يتوفر تحديث RBDELTA1 التفاضلي. اضغط للعرض والتثبيت.'
+        : 'اضغط لعرض ملاحظات الإصدار والتحديث.';
+      break;
+    case 'hi':
+      title = `RokBot ${label} v${ver} उपलब्ध है`;
+      fallbackBody = hasMobileDelta
+        ? 'RBDELTA1 डेल्टा अपडेट उपलब्ध है। देखने और इंस्टॉल करने के लिए टैप करें।'
+        : 'अपडेट विवरण देखने और अपग्रेड करने के लिए टैप करें।';
+      break;
+    case 'nl':
+      title = `RokBot ${label} v${ver} beschikbaar`;
+      fallbackBody = hasMobileDelta
+        ? 'RBDELTA1-delta-update beschikbaar. Tik om te installeren.'
+        : 'Tik om de releaseopmerkingen te bekijken en bij te werken.';
+      break;
+    case 'pl':
+      title = `Dostępna wersja RokBot ${label} v${ver}`;
+      fallbackBody = hasMobileDelta
+        ? 'Dostępna aktualizacja przyrostowa RBDELTA1. Dotknij, aby zainstalować.'
+        : 'Dotknij, aby zobaczyć zmiany i zaktualizować.';
+      break;
+    case 'uk':
+      title = `Доступна версія RokBot ${label} v${ver}`;
+      fallbackBody = hasMobileDelta
+        ? 'Доступне інкрементальне оновлення RBDELTA1. Натисніть для встановлення.'
+        : 'Натисніть, щоб переглянути зміни та оновитися.';
+      break;
+    default:
+      title = `RokBot ${label} v${ver} Available`;
+      fallbackBody = hasMobileDelta
+        ? 'RBDELTA1 delta update available. Tap to view and install.'
+        : 'Tap to view release notes and update.';
+      break;
+  }
+
+  const releaseNotes = resolveLocalizedReleaseNotes(params.summary, code);
+  const body = (releaseNotes ? releaseNotes.slice(0, 160) : '') || fallbackBody;
+  return { title, body, releaseNotes };
 }
 
 function versionKeyFor(platform: UpdatePlatformKey, entry: { versionName?: string; versionCode?: number }): string | null {
@@ -612,6 +795,9 @@ export class HostUpdatesService {
         versionCode: cached?.versionCode ?? null,
         downloadUrl: cached?.downloadUrl ?? null,
         releaseNotes: cached?.releaseNotes ?? null,
+        releaseNotesZh: cached?.releaseNotesZh ?? null,
+        releaseNotesEn: cached?.releaseNotesEn ?? null,
+        releaseNotesByLocale: cached?.releaseNotesByLocale ?? null,
         deltaCount: cached?.deltaCount ?? 0,
         size: cached?.size ?? null,
         publishedAt: cached?.publishedAt ?? null,
@@ -917,7 +1103,7 @@ export class HostUpdatesService {
   async broadcastUpdateNotification(
     rawPlatform: string,
     manifestOverride?: Record<string, unknown>,
-    opts: { force?: boolean } = {},
+    opts: { force?: boolean; fallbackLocale?: string } = {},
   ): Promise<{ deliveredUsers: number; platforms: UpdatePlatformKey[] }> {
     const targets: UpdatePlatformKey[] =
       rawPlatform.trim().toLowerCase() === 'all'
@@ -961,6 +1147,9 @@ export class HostUpdatesService {
         versionCode: summary.versionCode ?? null,
         downloadUrl: summary.downloadUrl ?? `${cfg.upstreamBaseUrl}/`,
         releaseNotes: summary.releaseNotes ?? '',
+        ...(summary.releaseNotesZh ? { releaseNotesZh: summary.releaseNotesZh } : {}),
+        ...(summary.releaseNotesEn ? { releaseNotesEn: summary.releaseNotesEn } : {}),
+        ...(summary.releaseNotesByLocale ? { releaseNotesByLocale: summary.releaseNotesByLocale } : {}),
         deltaCount: summary.deltaCount ?? 0,
         size: summary.size ?? null,
         publishedAt: summary.publishedAt ?? checkedAt,
@@ -969,56 +1158,77 @@ export class HostUpdatesService {
       };
       this.bus.publish('app-update', eventPayload);
 
-      const label =
-        platform === 'android'
-          ? 'Android'
-          : platform === 'ios'
-            ? 'iOS'
-            : platform === 'mac'
-              ? 'macOS'
-              : platform === 'host'
-                ? 'Host'
-                : platform.toUpperCase();
-      const title = `发现 RokBot ${label} 新版本 v${versionName}`;
-      const body =
-        (summary.releaseNotes ? summary.releaseNotes.slice(0, 160) : '') ||
-        ((platform === 'android' || platform === 'ios') && (summary.deltaCount ?? 0) > 0
-          ? `支持 RBDELTA1 增量更新，点击查看并下载安装。`
-          : `点击查看更新详情并升级。`);
       const deepLink = 'rokbot://settings/updates';
 
       for (const user of users) {
+        const userLocale = this.db.resolveUserPreferredLocale(user.id, {
+          fallbackLocale: opts.fallbackLocale,
+        });
+        const userLocalized = formatLocalizedUpdateNotification({
+          platform,
+          versionName,
+          deltaCount: summary.deltaCount ?? 0,
+          summary,
+          locale: userLocale,
+        });
         const notificationId = uuid();
         const createdAt = new Date().toISOString();
         this.db.db
           .prepare(
             'INSERT INTO notifications (id, user_id, agent_id, type, title, body, deep_link, created_at_iso, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
           )
-          .run(notificationId, user.id, 'system', 'update', title, body, deepLink, createdAt, Date.now());
+          .run(
+            notificationId,
+            user.id,
+            'system',
+            'update',
+            userLocalized.title,
+            userLocalized.body,
+            deepLink,
+            createdAt,
+            Date.now(),
+          );
         this.bus.publishNotification(user.id, {
           id: notificationId,
           type: 'update',
           agentId: 'system',
-          title,
-          body,
+          title: userLocalized.title,
+          body: userLocalized.body,
           createdAt,
           deepLink,
           targetPlatform: platform,
           versionName,
           versionCode: summary.versionCode ?? undefined,
           downloadUrl: eventPayload.downloadUrl,
-          releaseNotes: eventPayload.releaseNotes,
+          deltaCount: summary.deltaCount ?? 0,
+          releaseNotes: userLocalized.releaseNotes || eventPayload.releaseNotes,
+          ...(summary.releaseNotesZh ? { releaseNotesZh: summary.releaseNotesZh } : {}),
+          ...(summary.releaseNotesEn ? { releaseNotesEn: summary.releaseNotesEn } : {}),
+          ...(summary.releaseNotesByLocale ? { releaseNotesByLocale: summary.releaseNotesByLocale } : {}),
         });
         if (this.opts.push) {
           void this.opts.push
-            .dispatchToUserDevices(user.id, {
-              title,
-              body,
-              deepLink,
-              agentId: 'system',
-              notificationId,
-              type: 'update',
-              priority: 'normal',
+            .dispatchToUserDevices(user.id, (device) => {
+              const devLocale = this.db.resolveUserPreferredLocale(user.id, {
+                deviceId: device.id,
+                fallbackLocale: opts.fallbackLocale,
+              });
+              const localized = formatLocalizedUpdateNotification({
+                platform,
+                versionName,
+                deltaCount: summary.deltaCount ?? 0,
+                summary,
+                locale: devLocale,
+              });
+              return {
+                title: localized.title,
+                body: localized.body,
+                deepLink,
+                agentId: 'system',
+                notificationId,
+                type: 'update',
+                priority: 'normal',
+              };
             })
             .catch(() => undefined);
         }
@@ -1542,6 +1752,9 @@ export class HostUpdatesService {
         latestVersion: hostLatest,
         updateAvailable: Boolean(hostLatest && compareSemver(hostLatest, cleanHostVer) > 0),
         releaseNotes: status.platforms.host?.releaseNotes ?? null,
+        releaseNotesZh: status.platforms.host?.releaseNotesZh ?? null,
+        releaseNotesEn: status.platforms.host?.releaseNotesEn ?? null,
+        releaseNotesByLocale: status.platforms.host?.releaseNotesByLocale ?? null,
         downloadUrl: status.platforms.host?.downloadUrl ?? null,
         publishedAt: status.platforms.host?.publishedAt ?? null,
         size: status.platforms.host?.size ?? null,
@@ -1552,6 +1765,9 @@ export class HostUpdatesService {
         latestVersion: webLatest,
         updateAvailable: Boolean(webCurrent && webLatest && compareSemver(webLatest, webCurrent) > 0),
         releaseNotes: status.platforms.web?.releaseNotes ?? null,
+        releaseNotesZh: status.platforms.web?.releaseNotesZh ?? null,
+        releaseNotesEn: status.platforms.web?.releaseNotesEn ?? null,
+        releaseNotesByLocale: status.platforms.web?.releaseNotesByLocale ?? null,
         downloadUrl: status.platforms.web?.downloadUrl ?? null,
         publishedAt: status.platforms.web?.publishedAt ?? null,
         size: status.platforms.web?.size ?? null,

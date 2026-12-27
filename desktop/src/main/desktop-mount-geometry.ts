@@ -126,6 +126,63 @@ export interface AnchoredCallBarBounds extends DisplayRect {
   anchorY: number;
 }
 
+export interface CallBarLifecycleState {
+  visible: boolean;
+  showSeq?: number;
+  phase?: 'idle' | 'connecting' | 'live' | 'ended' | 'failed';
+  activity?: 'quiet' | 'caller-speaking' | 'agent-thinking' | 'agent-speaking';
+  caption?: string;
+  transcript?: Array<{ id: string; role: 'user' | 'assistant'; text: string; timestampMs?: number }>;
+  streamingText?: string;
+  elapsedSec?: number;
+}
+
+/**
+ * Reset transient per-call fields when hiding the floating CallBar so a subsequent
+ * call never inherits a stale `live` phase, expanded state, or old transcript.
+ */
+export function createHiddenCallBarState<T extends CallBarLifecycleState>(prev: T): T {
+  return {
+    ...prev,
+    visible: false,
+    phase: 'ended',
+    activity: 'quiet',
+    elapsedSec: 0,
+    caption: undefined,
+    transcript: undefined,
+    streamingText: undefined,
+  };
+}
+
+/**
+ * Build the next CallBar state when showing/updating the floating CallBar.
+ * Increments `showSeq` and clears stale per-call fields on hidden -> visible transitions.
+ */
+export function createShownCallBarState<T extends CallBarLifecycleState>(
+  prev: T,
+  patch: Partial<T> | undefined,
+  wasVisible: boolean,
+): T {
+  const nextShowSeq = wasVisible ? (prev.showSeq ?? 1) : (prev.showSeq ?? 0) + 1;
+  const base: T = wasVisible
+    ? prev
+    : {
+        ...prev,
+        phase: 'connecting',
+        activity: 'quiet',
+        elapsedSec: 0,
+        caption: undefined,
+        transcript: undefined,
+        streamingText: undefined,
+      };
+  return {
+    ...base,
+    ...(patch ?? {}),
+    visible: true,
+    showSeq: nextShowSeq,
+  };
+}
+
 /**
  * Clamp the compact floating voice call capsule anchor inside the given display workArea.
  * Defaults to top-center when coordinates are missing or non-finite.

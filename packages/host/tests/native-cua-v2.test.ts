@@ -30,8 +30,9 @@ function makeMockDriver(): {
     displayId: 'display-1',
   };
   let shotSeq = 0;
-  const screenshot = vi.fn(async () => ({
+  const screenshot = vi.fn(async (opts?: { format?: 'png' | 'jpeg'; quality?: number }) => ({
     ...shot,
+    contentType: opts?.format === 'jpeg' ? 'image/jpeg' : 'image/png',
     bytes: Buffer.concat([shot.bytes, Buffer.from(`-${++shotSeq}`)]),
   }));
   const executeInput = vi.fn(async () => ({ method: 'mock' }));
@@ -281,5 +282,140 @@ describe('Native CUA v2 internalization & SOTA computer_* tools', () => {
     server.cuaRelay.submitResult('legacy-mac', pending[0]!.requestId, { ok: true, action: 'cua_click' });
     const out = await execPromise;
     expect(out.isError).toBe(false);
+  });
+
+  it('strips dataUrl from CuaRelay/ToolRunner outputs, wakes long-poll pending immediately, caches displays across cua_act steps, and exposes computerUse scenario', async () => {
+    const { ScenarioKeySchema } = await import('@rokbot/protocol');
+    expect(ScenarioKeySchema.options).toContain('computerUse');
+
+    // 1. Register a v2 desktop and verify HTTP long-poll wakes immediately (<300ms) when command is dispatched
+    server.cuaRelay.registerComputer(
+      {
+        id: 'lp-desk',
+        label: 'LP Desk',
+        platform: 'darwin',
+        cuaEnabled: true,
+        cuaReady: true,
+        capabilities: ['cua', 'cua-v2', 'screen', 'input'],
+        displays: [{ id: 'd1', name: 'Main', x: 0, y: 0, width: 1440, height: 900, scaleFactor: 1, isPrimary: true }],
+      },
+      userId,
+    );
+
+    const t0 = Date.now();
+    const pollPromise = fetch(`${server.url}/local/computers/lp-desk/cua/pending?waitMs=5000`, {
+      headers: { Authorization: `Bearer ${token}` },
+    }).then((r) => r.json() as Promise<{ commands: Array<{ requestId: string }> }>);
+
+    await new Promise((r) => setTimeout(r, 40));
+    const execPromise = server.kernel.tools.execute('main', userId, 'computer_observe', {
+      computerId: 'lp-desk',
+      shareToChat: false,
+    });
+    const polled = await pollPromise;
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(polled.commands).toHaveLength(1);
+
+    const tinyPng = Buffer.from(
+      '89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de',
+      'hex',
+    ).toString('base64');
+    server.cuaRelay.submitResult('lp-desk', polled.commands[0]!.requestId, {
+      ok: true,
+      action: 'cua_observe',
+      screenshotBase64: tinyPng,
+      dataUrl: `data:image/png;base64,${tinyPng}`,
+      mimeType: 'image/png',
+      width: 1440,
+      height: 900,
+    });
+    const obsOut = await execPromise;
+    expect(obsOut.isError).toBe(false);
+    expect((obsOut.output as Record<string, unknown>).screenshotBase64).toBeUndefined();
+    expect((obsOut.output as Record<string, unknown>).dataUrl).toBeUndefined();
+
+    // 2. HostCuaExecutor caches getDisplays() once across multi-step cua_act
+    const mock = makeMockDriver();
+    const getDisplaysSpy = vi.spyOn(mock.driver, 'getDisplays');
+    const executor = new HostCuaExecutor({ osDriver: mock.driver });
+    const actRes = await executor.execute('cua_act', {
+      coordinateSpace: 'normalized',
+      settleMs: 0,
+      actions: [
+        { action: 'click', x: 100, y: 100 },
+        { action: 'click', x: 200, y: 200 },
+        { action: 'scroll', x: 300, y: 300, direction: 'down', amount: 2 },
+      ],
+    });
+    expect(actRes.ok).toBe(true);
+    expect(actRes.mimeType).toBe('image/jpeg');
+    expect(mock.screenshot).toHaveBeenCalledWith(
+      expect.objectContaining({ format: 'jpeg', quality: 80 }),
+    );
+    expect(getDisplaysSpy).toHaveBeenCalledTimes(1);
+    expect(mock.executeInput).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'mouseScroll', deltaX: 0, deltaY: -240 }),
+    );
+
+    // 3. PromptAssembler includes CUA playbook across remote and none box modes
+    const speaker = server.db.getAgentRecord('main')!;
+    const remotePrompt = server.kernel.prompts.assemble({
+      role: 'parent',
+      speaker,
+      conversation: speaker,
+      userId,
+      boxMode: 'remote',
+      boxAvailable: true,
+    });
+    expect(remotePrompt.prompt).toContain('Fast & accurate desktop control (CUA playbook)');
+    const nonePrompt = server.kernel.prompts.assemble({
+      role: 'parent',
+      speaker,
+      conversation: speaker,
+      userId,
+      boxMode: 'none',
+    });
+    expect(nonePrompt.prompt).toContain('Fast & accurate desktop control (CUA playbook)');
+
+    // 4. box_gui_action batch actions[] executes steps and attaches post-action vision screenshot
+    const mockBoxClient = {
+      screenInfo: async () => ({ display: ':1', width: 1000, height: 1000 }),
+      windowAction: vi.fn(async () => ({ ok: true })),
+      screenshot: vi.fn(async (format: 'png' | 'jpeg' = 'jpeg') => ({
+        bytes: Buffer.from(tinyPng, 'base64'),
+        contentType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
+        width: 1000,
+        height: 1000,
+        logicalWidth: 1000,
+        logicalHeight: 1000,
+        scaleFactor: 1,
+      })),
+    };
+    const ensureSpy = vi
+      .spyOn(server.kernel.tools as unknown as { ensureBoxClient: () => Promise<unknown> }, 'ensureBoxClient')
+      .mockResolvedValue(mockBoxClient);
+    try {
+      const batchRes = await server.kernel.tools.execute('main', userId, 'box_gui_action', {
+        coordinateSpace: 'normalized',
+        settleMs: 0,
+        actions: [
+          { action: 'click', x: 500, y: 250 },
+          { action: 'type', text: 'rokbot' },
+        ],
+      });
+      expect(batchRes.isError).toBe(false);
+      expect(mockBoxClient.windowAction).toHaveBeenCalledWith(
+        '/v1/mouse/click',
+        expect.objectContaining({ x: 500, y: 250 }),
+      );
+      expect(mockBoxClient.windowAction).toHaveBeenCalledWith(
+        '/v1/keyboard/type',
+        expect.objectContaining({ text: 'rokbot' }),
+      );
+      expect(mockBoxClient.screenshot).toHaveBeenCalledWith('jpeg', 80, 1);
+      expect(batchRes.visionAttachments).toHaveLength(1);
+    } finally {
+      ensureSpy.mockRestore();
+    }
   });
 });

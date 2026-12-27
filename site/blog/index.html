@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN" data-page="zh-blog">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>工程博客 · RokBot</title>
+  <meta name="description" content="RokBot 团队的工程复盘与架构深度文章：拆解如何从内核状态机、快慢双系统与沉默原语打造真正聪明、懂分寸的多端 AI Agent。" />
+  <meta name="color-scheme" content="light dark" />
+  <link rel="canonical" href="https://rokbot.cosfoc.com/blog/" />
+  <link rel="alternate" hreflang="zh-CN" href="https://rokbot.cosfoc.com/blog/" />
+  <link rel="alternate" hreflang="en" href="https://rokbot.cosfoc.com/en/blog/" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="icon" type="image/png" href="/favicon.png" />
+  <script src="/theme.js"></script>
+  <script src="/lang.js"></script>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="/"><img src="/img/icon.png" alt="RokBot Logo" /><span>RokBot</span></a>
+      <nav class="nav-links" aria-label="主导航">
+        <a href="/">首页</a>
+        <a href="/#showcase">界面体验</a>
+        <a href="/#downloads">下载安装</a>
+        <a href="/changelog/">更新日志</a>
+        <a href="/blog/" style="color:var(--ink);font-weight:650;">工程博客</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="icon-btn" href="/en/blog/" data-lang-switch="en" aria-label="Switch to English">EN</a>
+        <button class="icon-btn" type="button" data-theme-toggle aria-label="切换主题">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="section">
+    <div class="container">
+      <div class="section-head">
+        <h2>工程博客</h2>
+        <p>来自 RokBot 源码一线的内核架构拆解、踩坑复盘与人机协作设计。</p>
+      </div>
+
+      <div class="blog-list">
+        <a class="blog-card" href="/blog/7-agent-runtime-patterns/">
+          <div class="blog-card-meta">
+            <span class="blog-tag">Agent 内核架构</span>
+            <span class="blog-tag">状态机</span>
+            <span>2026-12-27</span>
+            <span>·</span>
+            <span>约 8 分钟阅读</span>
+          </div>
+          <h3 class="blog-card-title">如何从内核架构把 AI Agent 调教得聪明、好用、懂人性？超越提示词工程的 7 套运行时设计</h3>
+          <p class="blog-card-desc">
+            大多数开源 Agent 仍停留在「ReAct 循环 + 一堆工具」阶段。我们结合 RokBot 内核源码，完整拆解 7 套决定分寸感与可靠性的架构机制：空头支票拦截、沉默优先与指数退避主动关怀、快慢双系统干活中途插话、多 Bot 群聊礼仪、10 字段可学习审批契约、重启安全在途账本，以及零心智负担智能输入建议。
+          </p>
+          <span class="blog-read-more">阅读全文 →</span>
+        </a>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer-mini">
+    <div class="container">
+      <a href="/">RokBot 首页</a> · <a href="/#showcase">在线互动 Demo</a> · <a href="https://github.com/hongfaqiu/rokbot" target="_blank" rel="noopener">GitHub</a> · <a href="/en/blog/">English Blog</a>
+    </div>
+  </footer>
+</body>
+</html>

@@ -88,4 +88,23 @@ describe('r65 desktop persistent media range cache & upgraded asset cache', () =
     expect(hit).not.toBeNull();
     expect(hit!.bytes.length).toBe(bigImg.length);
   });
+
+  it('serves subsequent DiskAssetCache hits up to 4 MiB from the in-memory LRU tier without disk reads', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rokbot-asset-mem-'));
+    tempDirs.push(dir);
+    const cache = new DiskAssetCache(dir);
+    const thumbUrl = new URL('http://127.0.0.1:41234/local/attachments/stream?agentId=a1&path=thumb.jpg&w=720');
+    const smallImg = Buffer.alloc(128 * 1024, 0xcd);
+
+    const stored = await cache.put('acct-1', thumbUrl, smallImg, { contentType: 'image/jpeg', immutable: true });
+    expect(stored).toBe(true);
+
+    // Remove the backing disk directory so a hit proves it came from the RAM LRU tier.
+    await fs.rm(dir, { recursive: true, force: true });
+
+    const hit = await cache.get('acct-1', thumbUrl);
+    expect(hit).not.toBeNull();
+    expect(hit!.bytes.length).toBe(smallImg.length);
+    expect(hit!.bytes[0]).toBe(0xcd);
+  });
 });

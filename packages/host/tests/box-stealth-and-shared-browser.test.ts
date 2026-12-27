@@ -1,7 +1,15 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { WebSocketServer } from 'ws';
+import { describe, expect, it, vi } from 'vitest';
+import type { BoxClientLike } from '../src/box/client.js';
+import { createHostServer } from '../src/server/app.js';
+import {
+  syncSharedBrowserInContainerBox,
+  syncSharedBrowserOnHost,
+} from '../src/server/shared-browser-sync.js';
 import {
   buildCanvasVariationScript,
   buildTimezoneLocaleCoherence,
@@ -129,5 +137,228 @@ describe('Batch 2: shared browser state sync', () => {
     );
     expect(plan.restore).toEqual([{ name: 'old', value: '1', domain: 'github.com', path: '/' }]);
     expect(plan.remove).toEqual([{ name: 'fresh', domain: 'github.com', path: '/' }]);
+  });
+
+  it('supports Host-mode /local/agents/:id/box/shared-browser import & export without ENOENT and persists state with 0o600', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-sb-host-'));
+    const server = createHostServer({
+      dataDir: tmpDir,
+      port: 0,
+      forceDemoLlm: true,
+      boxMode: 'host',
+      hostWorkspaceDir: path.join(tmpDir, 'ws'),
+    });
+    await server.start(false);
+    try {
+      server.auth.setupFirstRun({
+        username: 'admin',
+        displayName: 'Admin',
+        password: 'admin-password-123',
+      });
+      const token = server.auth.pair(
+        {
+          deviceName: 'Mac Desk',
+          platform: 'desktop',
+          clientDeviceId: 'mac-sb-1',
+          username: 'admin',
+          password: 'admin-password-123',
+        },
+        server.url,
+      ).token;
+
+      const importRes = await fetch(`${server.url}/local/agents/main/box/shared-browser/import`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          allowedHosts: ['google.com'],
+          cookies: [
+            { name: 'SID', value: 'secret-1', domain: '.google.com', path: '/', secure: true, httpOnly: true, sameSite: 'None' },
+            { name: 'PREF', value: 'lang=zh', domain: '.google.com', path: '/', secure: false, httpOnly: false, sameSite: 'None' },
+          ],
+          storage: [{ origin: 'https://www.google.com', localStorage: { theme: 'dark' } }],
+        }),
+      });
+      expect(importRes.status).toBe(200);
+      const importJson = (await importRes.json()) as { ok: boolean; mode: string; importedCookies: number; importedOrigins: number };
+      expect(importJson.ok).toBe(true);
+      expect(importJson.importedCookies).toBe(2);
+      expect(importJson.importedOrigins).toBe(1);
+      expect(['host-store', 'host-cdp']).toContain(importJson.mode);
+
+      // Verify state.json mode is 0o600
+      const sbRoot = path.join(tmpDir, 'shared-browser');
+      const subDirs = fs.readdirSync(sbRoot);
+      expect(subDirs.length).toBe(1);
+      const statePath = path.join(sbRoot, subDirs[0]!, 'state.json');
+      const mode = fs.statSync(statePath).mode & 0o777;
+      expect(mode).toBe(0o600);
+
+      const exportRes = await fetch(`${server.url}/local/agents/main/box/shared-browser/export`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allowedHosts: ['google.com'] }),
+      });
+      expect(exportRes.status).toBe(200);
+      const exportJson = (await exportRes.json()) as {
+        ok: boolean;
+        cookies: Array<{ name: string; sameSite: string }>;
+        storage: Array<{ origin: string }>;
+      };
+      expect(exportJson.ok).toBe(true);
+      expect(exportJson.cookies).toHaveLength(2);
+      const pref = exportJson.cookies.find((c) => c.name === 'PREF');
+      expect(pref?.sameSite).toBe('Lax'); // insecure SameSite=None downgraded to Lax
+      expect(exportJson.storage).toHaveLength(1);
+    } finally {
+      await server.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('syncs with a live loopback CDP WebSocket in Host mode and rolls back cookies on write error', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-sb-cdp-'));
+    const storedCookies: Array<Record<string, unknown>> = [
+      { name: 'SID', value: 'old', domain: '.example.com', path: '/', secure: true, httpOnly: true, sameSite: 'Lax' },
+    ];
+    let failNextSet = false;
+    const seenMethods: string[] = [];
+
+    const httpSrv = http.createServer((req, res) => {
+      if (req.url === '/json/version') {
+        const addr = httpSrv.address() as { port: number };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${addr.port}/devtools/browser/test` }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const wss = new WebSocketServer({ server: httpSrv, path: '/devtools/browser/test' });
+    wss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(String(raw)) as { id: number; method: string; params?: { cookies?: Array<Record<string, unknown>> } };
+        seenMethods.push(msg.method);
+        if (msg.method === 'Storage.getCookies') {
+          ws.send(JSON.stringify({ id: msg.id, result: { cookies: storedCookies } }));
+        } else if (msg.method === 'Storage.setCookies') {
+          if (failNextSet) {
+            failNextSet = false;
+            ws.send(JSON.stringify({ id: msg.id, error: { message: 'boom' } }));
+            return;
+          }
+          for (const c of msg.params?.cookies ?? []) {
+            const idx = storedCookies.findIndex((x) => x.name === c.name && x.domain === c.domain && x.path === c.path);
+            if (idx >= 0) storedCookies[idx] = c;
+            else storedCookies.push(c);
+          }
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        }
+      });
+    });
+    await new Promise<void>((r) => httpSrv.listen(0, '127.0.0.1', () => r()));
+    const cdpPort = (httpSrv.address() as { port: number }).port;
+
+    try {
+      const imp = await syncSharedBrowserOnHost({
+        action: 'import',
+        hostDataDir: tmpDir,
+        agentId: 'main',
+        ownerUserId: 'u1',
+        allowedHosts: ['example.com'],
+        cookies: [{ name: 'SID', value: 'new', domain: '.example.com', path: '/', secure: true, httpOnly: true, sameSite: 'Lax' }],
+        storage: [],
+        guiAvailable: false,
+        allowAutoLaunch: false,
+        cdpPortOverride: cdpPort,
+      });
+      expect(imp.mode).toBe('host-cdp');
+      expect(imp.cdpSynced).toBe(true);
+      expect(storedCookies[0]?.value).toBe('new');
+
+      const exp = await syncSharedBrowserOnHost({
+        action: 'export',
+        hostDataDir: tmpDir,
+        agentId: 'main',
+        ownerUserId: 'u1',
+        allowedHosts: ['example.com'],
+        guiAvailable: false,
+        allowAutoLaunch: false,
+        cdpPortOverride: cdpPort,
+      });
+      expect(exp.mode).toBe('host-cdp');
+      expect(exp.cookies?.[0]?.value).toBe('new');
+
+      failNextSet = true;
+      const rolledBack = await syncSharedBrowserOnHost({
+        action: 'import',
+        hostDataDir: tmpDir,
+        agentId: 'main',
+        ownerUserId: 'u1',
+        allowedHosts: ['example.com'],
+        cookies: [{ name: 'SID', value: 'bad', domain: '.example.com', path: '/', secure: true, httpOnly: true, sameSite: 'Lax' }],
+        storage: [],
+        guiAvailable: false,
+        allowAutoLaunch: false,
+        cdpPortOverride: cdpPort,
+      });
+      expect(rolledBack.cdpSynced).toBe(false);
+      expect(seenMethods.filter((m) => m === 'Storage.setCookies').length).toBeGreaterThanOrEqual(3);
+      expect(storedCookies[0]?.value).toBe('new');
+    } finally {
+      wss.close();
+      await new Promise<void>((r) => httpSrv.close(() => r()));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back to inline python3 via stdin when container Box lacks /usr/local/bin/rokbot-shared-browser', async () => {
+    const execCalls: Array<{ cmd: string | string[]; stdin?: string }> = [];
+    const mockBox = {
+      exec: vi.fn(async (req: { cmd: string | string[]; stdin?: string }) => {
+        execCalls.push({ cmd: req.cmd, stdin: req.stdin });
+        if (Array.isArray(req.cmd) && req.cmd[0] === '/usr/local/bin/rokbot-shared-browser') {
+          return {
+            id: 'e1',
+            stdout: '',
+            stderr: 'spawn /usr/local/bin/rokbot-shared-browser ENOENT',
+            stdoutBase64: false,
+            stderrBase64: false,
+            exitCode: 127,
+            signal: null,
+            timedOut: false,
+            cancelled: false,
+            truncated: false,
+            durationMs: 1,
+          };
+        }
+        return {
+          id: 'e2',
+          stdout: JSON.stringify({ ok: true, importedCookies: 1, importedOrigins: 0, allowedHosts: ['github.com'] }),
+          stderr: '',
+          stdoutBase64: false,
+          stderrBase64: false,
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          cancelled: false,
+          truncated: false,
+          durationMs: 5,
+        };
+      }),
+    } as unknown as BoxClientLike;
+
+    const res = await syncSharedBrowserInContainerBox(mockBox, 'import', {
+      allowedHosts: ['github.com'],
+      cookies: [{ name: 'secret_tok', value: 'SUPER_SECRET', domain: '.github.com', path: '/', secure: true, httpOnly: true, sameSite: 'Lax' }],
+      storage: [],
+    });
+    expect(res.ok).toBe(true);
+    expect(res.mode).toBe('container-python');
+    expect(res.importedCookies).toBe(1);
+    expect(execCalls).toHaveLength(2);
+    expect(Array.isArray(execCalls[1]!.cmd) && execCalls[1]!.cmd[0]).toBe('python3');
+    // Secret cookies must only go via stdin, never argv
+    expect(JSON.stringify(execCalls[1]!.cmd)).not.toContain('SUPER_SECRET');
+    expect(execCalls[1]!.stdin).toContain('SUPER_SECRET');
   });
 });

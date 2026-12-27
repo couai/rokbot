@@ -1,16 +1,19 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { WorkbenchProject, WorkbenchThread } from './types.js';
+import type { WorkbenchCustomPaths, WorkbenchProject, WorkbenchThread } from './types.js';
 
 const MAX_ITEMS_PER_THREAD = 500;
+const MAX_CHECKPOINTS_PER_THREAD = 30;
 
 interface PersistedState {
   version: 1;
+  customPaths?: WorkbenchCustomPaths;
   projects: WorkbenchProject[];
   threads: WorkbenchThread[];
 }
 
 export class WorkbenchStore {
+  private customPaths: WorkbenchCustomPaths = {};
   private projects: WorkbenchProject[] = [];
   private threads: WorkbenchThread[] = [];
   private loaded = false;
@@ -23,16 +26,29 @@ export class WorkbenchStore {
     this.loaded = true;
     try {
       const raw = JSON.parse(await fs.readFile(this.filePath, 'utf8')) as Partial<PersistedState>;
+      this.customPaths =
+        raw.customPaths && typeof raw.customPaths === 'object'
+          ? {
+              ...(typeof raw.customPaths.codexPath === 'string' && raw.customPaths.codexPath.trim()
+                ? { codexPath: raw.customPaths.codexPath.trim() }
+                : {}),
+              ...(typeof raw.customPaths.claudePath === 'string' && raw.customPaths.claudePath.trim()
+                ? { claudePath: raw.customPaths.claudePath.trim() }
+                : {}),
+            }
+          : {};
       this.projects = Array.isArray(raw.projects) ? raw.projects : [];
       this.threads = Array.isArray(raw.threads)
         ? raw.threads.map((t) => ({
             ...t,
             status: t.status === 'running' || t.status === 'awaiting_approval' ? 'interrupted' : t.status,
             pendingApprovals: [],
+            checkpoints: Array.isArray(t.checkpoints) ? t.checkpoints.slice(-MAX_CHECKPOINTS_PER_THREAD) : [],
             items: Array.isArray(t.items) ? t.items.slice(-MAX_ITEMS_PER_THREAD) : [],
           }))
         : [];
     } catch {
+      this.customPaths = {};
       this.projects = [];
       this.threads = [];
     }
@@ -43,10 +59,12 @@ export class WorkbenchStore {
       await fs.mkdir(path.dirname(this.filePath), { recursive: true });
       const payload: PersistedState = {
         version: 1,
+        ...(Object.keys(this.customPaths).length > 0 ? { customPaths: this.customPaths } : {}),
         projects: this.projects,
         threads: this.threads.map((t) => ({
           ...t,
           pendingApprovals: [],
+          checkpoints: Array.isArray(t.checkpoints) ? t.checkpoints.slice(-MAX_CHECKPOINTS_PER_THREAD) : [],
           items: t.items.slice(-MAX_ITEMS_PER_THREAD),
         })),
       };
@@ -57,6 +75,17 @@ export class WorkbenchStore {
     const next = this.saveChain.then(run, run);
     this.saveChain = next.catch(() => {});
     return next;
+  }
+
+  getCustomPaths(): WorkbenchCustomPaths {
+    return { ...this.customPaths };
+  }
+
+  setCustomPaths(next: WorkbenchCustomPaths): void {
+    this.customPaths = {
+      ...(next.codexPath?.trim() ? { codexPath: next.codexPath.trim() } : {}),
+      ...(next.claudePath?.trim() ? { claudePath: next.claudePath.trim() } : {}),
+    };
   }
 
   getProjects(): WorkbenchProject[] {

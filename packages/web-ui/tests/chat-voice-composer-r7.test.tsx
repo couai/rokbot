@@ -1111,7 +1111,7 @@ describe('Round 15 Web & Desktop Composer Cleanup, Header Phone, Phone-Call Moda
     );
     expect(screen.getByTestId('voice-memo-transcript-gone')).toBeInTheDocument();
 
-    // TranscriptEntryCard with voice_memo + preloaded attachment transcript opens ready modal
+    // TranscriptEntryCard with voice_memo + preloaded attachment transcript expands inline card (no modal)
     rerender(
       <TranscriptEntryCard
         agentId="bot-1"
@@ -1143,7 +1143,8 @@ describe('Round 15 Web & Desktop Composer Cleanup, Header Phone, Phone-Call Moda
       />,
     );
     fireEvent.click(screen.getByTestId('waveform-scrub-track'));
-    await waitFor(() => expect(screen.getByTestId('voice-memo-transcript-ready')).toBeInTheDocument());
-    expect(screen.getByTestId('voice-memo-transcript-ready')).toHaveTextContent('Ship the release');
+    await waitFor(() => expect(screen.getByTestId('voice-memo-inline-ready')).toBeInTheDocument());
+    expect(screen.getByTestId('voice-memo-karaoke-view')).toHaveTextContent('Ship the release');
+    expect(screen.queryByTestId('voice-memo-transcript-modal')).not.toBeInTheDocument();
   });
 });

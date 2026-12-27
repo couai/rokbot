@@ -67,4 +67,39 @@ struct R33MultiPlatformUpdatesTests {
         #expect(numAgent.avatarVersion == "42")
         #expect(nullAgent.avatarVersion == nil)
     }
+
+    @Test("Resolves localized release notes across zh-CN, zh-TW, en, ja, and legacy fallback")
+    func resolvesLocalizedReleaseNotes() throws {
+        let json = try JSONValue.decode(Data("""
+        {
+          "ok": true,
+          "platform": "ios",
+          "versionName": "0.2.0",
+          "versionCode": 57,
+          "releaseNotes": "English update summary",
+          "releaseNotesZh": "简体中文更新说明",
+          "releaseNotesEn": "English update summary",
+          "releaseNotesByLocale": {
+            "zh-CN": "简体中文更新说明",
+            "en": "English update summary",
+            "ja": "日本語の更新内容",
+            "pt": "Notas em PT"
+          }
+        }
+        """.utf8))
+
+        let manifest = try #require(AppUpdateManifest(json: json, defaultPlatform: "ios"))
+        #expect(manifest.localizedReleaseNotes(localeCode: "zh-CN") == "简体中文更新说明")
+        #expect(manifest.localizedReleaseNotes(localeCode: "zh-TW") == "简体中文更新说明")
+        #expect(manifest.localizedReleaseNotes(localeCode: "en") == "English update summary")
+        #expect(manifest.localizedReleaseNotes(localeCode: "ja-JP") == "日本語の更新内容")
+        #expect(manifest.localizedReleaseNotes(localeCode: "pt-PT") == "Notas em PT")
+        #expect(manifest.localizedReleaseNotes(localeCode: "fr-FR") == "English update summary")
+
+        let legacy = AppUpdateManifest(platform: "ios", versionName: "0.2.0", releaseNotes: "Legacy only")
+        #expect(legacy.localizedReleaseNotes(localeCode: "zh-CN") == "Legacy only")
+
+        let zhOnly = AppUpdateManifest(platform: "ios", versionName: "0.2.0", releaseNotesZh: "只有中文")
+        #expect(zhOnly.localizedReleaseNotes(localeCode: "en") == "只有中文")
+    }
 }

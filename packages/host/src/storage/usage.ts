@@ -203,6 +203,20 @@ function loadRows(
   return hasLedgerOnly ? rows.sort((a, b) => b.createdAtMs - a.createdAtMs) : rows;
 }
 
+function effectiveGenerationMs(r: Pick<UsageRow, 'generationMs' | 'latencyMs'>): number | null {
+  if (r.generationMs !== null && r.generationMs > 0) {
+    // Guard against non-streaming / single-tick clamped 1ms generation time distorting tok/s
+    if (r.generationMs <= 1 && r.latencyMs !== null && r.latencyMs > 50) {
+      return r.latencyMs;
+    }
+    return r.generationMs;
+  }
+  if (r.latencyMs !== null && r.latencyMs > 0) {
+    return r.latencyMs;
+  }
+  return null;
+}
+
 function summarizeCounts(rows: UsageRow[]) {
   let input = 0;
   let output = 0;
@@ -235,10 +249,9 @@ function summarizeCounts(rows: UsageRow[]) {
       ttftRecorded++;
       ttfts.push(r.ttftMs);
     }
-    if (r.generationMs !== null && r.generationMs > 0) {
-      genMsTotal += r.generationMs;
-    } else if (r.latencyMs !== null && r.latencyMs > 0) {
-      genMsTotal += r.latencyMs;
+    const effGenMs = effectiveGenerationMs(r);
+    if (effGenMs !== null) {
+      genMsTotal += effGenMs;
     }
     if (r.costUsd !== null) {
       costRecorded++;
@@ -286,7 +299,7 @@ function summarizeCounts(rows: UsageRow[]) {
     outputTokensPerSec,
     totalTokensPerSec,
     failureRate: requests > 0 ? failed / requests : null,
-    cacheHitRate: input > 0 ? cached / input : null,
+    cacheHitRate: input > 0 ? Math.min(1, Math.max(0, cached / input)) : null,
     cost: costRecorded > 0 ? cost : null,
   };
 }
@@ -622,6 +635,12 @@ export function buildUsageReport(
 
   const pageItems = filtered.slice(params.offset, params.offset + params.limit).map((r) => {
     const safeAgentId = redactAgentId(r);
+    const total = r.input + r.output;
+    const genMs = effectiveGenerationMs(r);
+    const genSec = genMs !== null && genMs > 0 ? genMs / 1000 : 0;
+    const cacheHitRate = r.input > 0 ? Math.min(1, Math.max(0, r.cached / r.input)) : null;
+    const outputTokensPerSec = genSec > 0 && r.output > 0 ? Math.round((r.output / genSec) * 10) / 10 : null;
+    const totalTokensPerSec = genSec > 0 && total > 0 ? Math.round((total / genSec) * 10) / 10 : null;
     return {
       id: r.id,
       at: new Date(r.createdAtMs).toISOString(),
@@ -637,11 +656,16 @@ export function buildUsageReport(
       provider: r.providerId,
       input: r.input,
       output: r.output,
-      total: r.input + r.output,
+      total,
       cached: r.cached,
       cacheWrite: r.cacheWrite,
       reasoning: r.reasoning,
       durationMs: r.latencyMs,
+      ttftMs: r.ttftMs,
+      generationMs: r.generationMs,
+      cacheHitRate,
+      outputTokensPerSec,
+      totalTokensPerSec,
       status: r.status,
       cost: r.costUsd,
       // Legacy flat fields preserved for older tests/clients

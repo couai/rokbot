@@ -284,7 +284,13 @@ public final class MediaDiskCache: @unchecked Sendable {
     }
 
     private func touch(_ url: URL) {
-        try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        let now = Date()
+        if let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
+           let mtime = vals.contentModificationDate,
+           now.timeIntervalSince(mtime) < 60 {
+            return
+        }
+        try? fm.setAttributes([.modificationDate: now], ofItemAtPath: url.path)
     }
 
     private func atomicWrite(_ data: Data, to target: URL) {

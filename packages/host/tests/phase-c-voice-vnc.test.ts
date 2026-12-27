@@ -9,6 +9,7 @@ import { createHostServer, type HostServer } from '../src/server/app.js';
 import {
   DEFAULT_VAD_ONSET_MS,
   DEFAULT_VAD_SILENCE_MS,
+  DEFAULT_VAD_SILENCE_THRESHOLD,
   DEFAULT_VAD_SPEECH_THRESHOLD,
   VAD_FRAME_BYTES,
   computePcm16Rms,
@@ -85,10 +86,14 @@ describe('Phase C: Voice Server-Side Silence VAD', () => {
     expect(rms).toBeGreaterThan(DEFAULT_VAD_SPEECH_THRESHOLD);
     expect(rms).toBeLessThan(0.2);
 
+    expect(DEFAULT_VAD_SILENCE_MS).toBe(1500);
+    expect(DEFAULT_VAD_SILENCE_THRESHOLD).toBe(0.01);
+
     const defaults = resolveVadConfigUpdate({});
     expect(defaults).toEqual({
       vadEnabled: true,
       speechThreshold: DEFAULT_VAD_SPEECH_THRESHOLD,
+      silenceThreshold: DEFAULT_VAD_SILENCE_THRESHOLD,
       onsetMs: DEFAULT_VAD_ONSET_MS,
       silenceMs: DEFAULT_VAD_SILENCE_MS,
     });
@@ -99,9 +104,19 @@ describe('Phase C: Voice Server-Side Silence VAD', () => {
     expect(updated).toEqual({
       vadEnabled: true,
       speechThreshold: 0.04,
+      silenceThreshold: DEFAULT_VAD_SILENCE_THRESHOLD,
       onsetMs: 140,
       silenceMs: 450,
     });
+
+    const explicitSilenceThreshold = resolveVadConfigUpdate({
+      turn_detection: { type: 'server_vad', speech_threshold: 0.05, silence_threshold: 0.02 },
+    });
+    expect(explicitSilenceThreshold.speechThreshold).toBe(0.05);
+    expect(explicitSilenceThreshold.silenceThreshold).toBe(0.02);
+
+    const clampedSilenceThreshold = resolveVadConfigUpdate({ speechThreshold: 0.012 });
+    expect(clampedSilenceThreshold.silenceThreshold).toBeCloseTo(0.0078, 6);
 
     const disabled = resolveVadConfigUpdate({ turn_detection: null }, updated);
     expect(disabled.vadEnabled).toBe(false);
@@ -110,7 +125,7 @@ describe('Phase C: Voice Server-Side Silence VAD', () => {
     expect(disabledFlag.vadEnabled).toBe(false);
   });
 
-  it('detects speech onset (>=120ms), auto-commits after silenceMs (900ms), and deduplicates explicit commit for same turn', async () => {
+  it('detects speech onset (>=120ms), auto-commits after default silenceMs (1500ms), and deduplicates explicit commit for same turn', async () => {
     const bot = (await call('createAgent', { name: 'VadAutoBot' })).body.agent;
     const sess = await createVoiceSession(bot.id);
 
@@ -139,8 +154,8 @@ describe('Phase C: Voice Server-Side Silence VAD', () => {
           for (let i = 0; i < 7; i++) {
             ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: speechFrameB64 }));
           }
-          // Followed by 45 quiet frames (900ms) -> triggers speech_stopped + auto-commit
-          for (let i = 0; i < 45; i++) {
+          // Followed by 75 quiet frames (1500ms) -> triggers speech_stopped + auto-commit
+          for (let i = 0; i < 75; i++) {
             ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: quietFrameB64 }));
           }
         } else if (msg.type === 'response.done' && phase === 1) {
@@ -175,8 +190,8 @@ describe('Phase C: Voice Server-Side Silence VAD', () => {
     expect(doneEvents).toHaveLength(2);
     // First speech onset started at 200ms (after the 4 speech + 6 quiet = 10 frames = 200ms)
     expect(startedEvents[0]!.audio_start_ms).toBe(200);
-    // First turn stopped at 200ms + 140ms + 900ms = 1240ms
-    expect(stoppedEvents[0]!.audio_end_ms).toBe(1240);
+    // First turn stopped at 200ms + 140ms + 1500ms = 1840ms
+    expect(stoppedEvents[0]!.audio_end_ms).toBe(1840);
 
     // Strictly 2 user turns + 2 assistant turns inside voice-call receipt without leaking chat messages
     const tail = server.db.getTranscriptTail(bot.id, undefined, 50).entries;
@@ -189,6 +204,221 @@ describe('Phase C: Voice Server-Side Silence VAD', () => {
     expect(receipts[0].turns).toHaveLength(4);
     expect(receipts[0].turns.filter((t: any) => t.speaker === 'user')).toHaveLength(2);
     expect(receipts[0].turns.filter((t: any) => t.speaker === 'assistant')).toHaveLength(2);
+  });
+
+  it('keeps speech alive in the hysteresis band (0.012 RMS) without premature auto-commit', async () => {
+    const bot = (await call('createAgent', { name: 'HysteresisBot' })).body.agent;
+    const sess = await createVoiceSession(bot.id);
+
+    const speechFrameB64 = makePcmFrame(5000).toString('base64');
+    // 556 amplitude -> ~0.012 RMS, inside [silenceThreshold=0.010, speechThreshold=0.015)
+    const softFrameB64 = makePcmFrame(556).toString('base64');
+    const quietFrameB64 = Buffer.alloc(VAD_FRAME_BYTES, 0).toString('base64');
+    const events: Array<{ type: string; [k: string]: unknown }> = [];
+
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(sess.websocketUrl, [`xai-client-secret.${sess.clientSecret}`]);
+      let phase = 0;
+      ws.on('error', reject);
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as { type: string; [k: string]: unknown };
+        events.push(msg);
+        if (msg.type === 'conversation.created' && phase === 0) {
+          phase = 1;
+          for (let i = 0; i < 7; i++) {
+            ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: speechFrameB64 }));
+          }
+          // 100 soft frames = 2000ms inside hysteresis band: must NOT accumulate silence
+          for (let i = 0; i < 100; i++) {
+            ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: softFrameB64 }));
+          }
+          // Followed by 75 true silence frames (1500ms) -> auto-commit
+          for (let i = 0; i < 75; i++) {
+            ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: quietFrameB64 }));
+          }
+        } else if (msg.type === 'response.done' && phase === 1) {
+          ws.close(1000, 'done');
+        }
+      });
+      ws.on('close', () => setTimeout(resolve, 40));
+    });
+
+    const stoppedEvents = events.filter((e) => e.type === 'input_audio_buffer.speech_stopped');
+    expect(stoppedEvents).toHaveLength(1);
+    // 140ms speech + 2000ms hysteresis band + 1500ms silence = 3640ms
+    expect(stoppedEvents[0]!.audio_end_ms).toBe(3640);
+  });
+
+  it('supports 2400ms long pacing via dynamic session.update', async () => {
+    const bot = (await call('createAgent', { name: 'LongPacingBot' })).body.agent;
+    const sess = await createVoiceSession(bot.id);
+
+    const speechFrameB64 = makePcmFrame(5000).toString('base64');
+    const quietFrameB64 = Buffer.alloc(VAD_FRAME_BYTES, 0).toString('base64');
+    const events: Array<{ type: string; [k: string]: unknown }> = [];
+
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(sess.websocketUrl, [`xai-client-secret.${sess.clientSecret}`]);
+      let phase = 0;
+      ws.on('error', reject);
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as { type: string; [k: string]: unknown };
+        events.push(msg);
+        if (msg.type === 'conversation.created' && phase === 0) {
+          phase = 1;
+          ws.send(
+            JSON.stringify({
+              type: 'session.update',
+              session: { turn_detection: { type: 'server_vad', silence_duration_ms: 2400 } },
+            }),
+          );
+          for (let i = 0; i < 7; i++) {
+            ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: speechFrameB64 }));
+          }
+          // 119 quiet frames = 2380ms (< 2400ms): must not commit yet
+          for (let i = 0; i < 119; i++) {
+            ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: quietFrameB64 }));
+          }
+          // 1 more frame reaches 2400ms -> auto-commit
+          ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: quietFrameB64 }));
+        } else if (msg.type === 'response.done' && phase === 1) {
+          ws.close(1000, 'done');
+        }
+      });
+      ws.on('close', () => setTimeout(resolve, 40));
+    });
+
+    const updatedEvents = events.filter((e) => e.type === 'session.updated') as Array<{
+      [k: string]: unknown;
+    }>;
+    const updatedSession = updatedEvents[0]?.session as { turn_detection?: { silence_duration_ms?: number } } | undefined;
+    expect(updatedSession?.turn_detection?.silence_duration_ms).toBe(2400);
+
+    const stoppedEvents = events.filter((e) => e.type === 'input_audio_buffer.speech_stopped');
+    expect(stoppedEvents).toHaveLength(1);
+    // 140ms speech + 2400ms silence = 2540ms
+    expect(stoppedEvents[0]!.audio_end_ms).toBe(2540);
+  });
+
+  it('resets accumulated silence when shortening silence_duration_ms and keeps it on same-level rewrites', async () => {
+    const bot = (await call('createAgent', { name: 'PacingShortenBot' })).body.agent;
+    const sess = await createVoiceSession(bot.id);
+
+    const speechFrameB64 = makePcmFrame(5000).toString('base64');
+    const quietFrameB64 = Buffer.alloc(VAD_FRAME_BYTES, 0).toString('base64');
+    const events: Array<{ type: string; [k: string]: unknown }> = [];
+
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(sess.websocketUrl, [`xai-client-secret.${sess.clientSecret}`]);
+      let phase = 0;
+      ws.on('error', reject);
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as { type: string; [k: string]: unknown };
+        events.push(msg);
+        if (msg.type === 'conversation.created' && phase === 0) {
+          phase = 1;
+          ws.send(
+            JSON.stringify({
+              type: 'session.update',
+              session: { turn_detection: { type: 'server_vad', silence_duration_ms: 2400 } },
+            }),
+          );
+          for (let i = 0; i < 7; i++) {
+            ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: speechFrameB64 }));
+          }
+          // 50 quiet frames = 1000ms accumulated under the 2400ms pacing (not enough to commit)
+          for (let i = 0; i < 50; i++) {
+            ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: quietFrameB64 }));
+          }
+          // Shorten to 900ms: previously accumulated silence must be discarded
+          ws.send(
+            JSON.stringify({
+              type: 'session.update',
+              session: { turn_detection: { type: 'server_vad', silence_duration_ms: 900 } },
+            }),
+          );
+          // 1 quiet frame right after the switch must NOT commit
+          ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: quietFrameB64 }));
+          // 24 more quiet frames = 500ms total since switch
+          for (let i = 0; i < 24; i++) {
+            ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: quietFrameB64 }));
+          }
+          // Same-level rewrite (voice/speed only, same silenceMs) must NOT reset accumulated silence
+          ws.send(
+            JSON.stringify({
+              type: 'session.update',
+              session: { speed: 1.1, turn_detection: { type: 'server_vad', silence_duration_ms: 900 } },
+            }),
+          );
+          // 19 quiet frames = 880ms since switch: still below 900ms, must not commit
+          for (let i = 0; i < 19; i++) {
+            ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: quietFrameB64 }));
+          }
+          // Final quiet frame reaches 900ms since switch -> auto-commit
+          ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: quietFrameB64 }));
+        } else if (msg.type === 'response.done' && phase === 1) {
+          ws.close(1000, 'done');
+        }
+      });
+      ws.on('close', () => setTimeout(resolve, 40));
+    });
+
+    const stoppedEvents = events.filter((e) => e.type === 'input_audio_buffer.speech_stopped');
+    expect(stoppedEvents).toHaveLength(1);
+    // 140ms speech + 1000ms pre-switch silence + 900ms post-switch silence = 2040ms
+    expect(stoppedEvents[0]!.audio_end_ms).toBe(2040);
+  });
+
+  it('manual mode (turn_detection: null) never auto-commits and only commits on explicit input_audio_buffer.commit', async () => {
+    const bot = (await call('createAgent', { name: 'ManualPacingBot' })).body.agent;
+    const sess = await createVoiceSession(bot.id);
+
+    const speechFrameB64 = makePcmFrame(5000).toString('base64');
+    const quietFrameB64 = Buffer.alloc(VAD_FRAME_BYTES, 0).toString('base64');
+    const events: Array<{ type: string; [k: string]: unknown }> = [];
+
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(sess.websocketUrl, [`xai-client-secret.${sess.clientSecret}`]);
+      let phase = 0;
+      ws.on('error', reject);
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as { type: string; [k: string]: unknown };
+        events.push(msg);
+        if (msg.type === 'conversation.created' && phase === 0) {
+          phase = 1;
+          ws.send(JSON.stringify({ type: 'session.update', session: { turn_detection: null } }));
+          for (let i = 0; i < 7; i++) {
+            ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: speechFrameB64 }));
+          }
+          // 250 quiet frames = 5000ms of silence: manual mode must not auto-commit
+          for (let i = 0; i < 250; i++) {
+            ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: quietFrameB64 }));
+          }
+          ws.send(
+            JSON.stringify({
+              type: 'input_audio_buffer.commit',
+              item_id: 'manual-item-1',
+              text: 'Manual mode explicit commit',
+            }),
+          );
+        } else if (msg.type === 'response.done' && phase === 1) {
+          phase = 2;
+          ws.close(1000, 'done');
+        }
+      });
+      ws.on('close', () => setTimeout(resolve, 40));
+    });
+
+    const updatedEvents = events.filter((e) => e.type === 'session.updated') as Array<{
+      [k: string]: unknown;
+    }>;
+    const updatedSession = updatedEvents[0]?.session as { turn_detection?: unknown } | undefined;
+    expect(updatedSession?.turn_detection).toBeNull();
+    expect(events.filter((e) => e.type === 'input_audio_buffer.speech_started')).toHaveLength(0);
+    const stoppedEvents = events.filter((e) => e.type === 'input_audio_buffer.speech_stopped');
+    expect(stoppedEvents).toHaveLength(1);
+    expect(stoppedEvents[0]!.item_id).toBe('manual-item-1');
+    expect(events.filter((e) => e.type === 'response.done')).toHaveLength(1);
   });
 
   it('cancels in-flight TTS response on barge-in and supports vadEnabled=false with explicit commit/cancel/truncate', async () => {
@@ -272,14 +502,13 @@ describe('Phase C: Voice Server-Side Silence VAD', () => {
     }
   });
 
-  it('splits first clause and subsequent sentences incrementally and emits multiple ordered response.audio.mp3 chunks before response.done', async () => {
+  it('chunks first segment smoothly and keeps follow-up short sentences batched before emitting ordered audio chunks', async () => {
     expect(stripMarkdownForSpeech('## Hello **world**! See [docs](https://example.com) https://raw.url')).toBe(
       'Hello world! See docs',
     );
     const first = extractSpeakableSegments('你好，我现在开始为你处理，请稍等。第二句来了。第三', true);
-    expect(first.ready[0]).toBe('你好，我现在开始为你处理，');
-    expect(first.ready.length).toBeGreaterThanOrEqual(2);
-    expect(first.rest).toBe('第三');
+    expect(first.ready).toEqual(['你好，我现在开始为你处理，请稍等。']);
+    expect(first.rest).toBe('第二句来了。第三');
 
     const ttsCalls: string[] = [];
     const mockTtsServer = http.createServer((req, res) => {
@@ -334,7 +563,7 @@ describe('Phase C: Voice Server-Side Silence VAD', () => {
     }
   });
 
-  it('resolves generic voice aliases to configured custom TTS voice and serializes clause TTS requests', async () => {
+  it('resolves generic voice aliases to configured custom TTS voice and caps prefetch=1 concurrency at 2', async () => {
     let inFlight = 0;
     let maxInFlight = 0;
     const seenVoices: string[] = [];
@@ -398,7 +627,8 @@ describe('Phase C: Voice Server-Side Silence VAD', () => {
 
       expect(seenVoices.length).toBeGreaterThanOrEqual(2);
       expect(seenVoices.every((v) => v === '7f92f8afb8ec43bf81429cc1c9199cb1')).toBe(true);
-      expect(maxInFlight).toBe(1);
+      expect(maxInFlight).toBeGreaterThanOrEqual(1);
+      expect(maxInFlight).toBeLessThanOrEqual(2);
     } finally {
       await new Promise<void>((r) => mockTtsServer.close(() => r()));
     }

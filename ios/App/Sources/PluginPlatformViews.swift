@@ -14,11 +14,42 @@ enum PluginVisualHelper {
         case "chart": return "chart.bar.xaxis"
         case "languages", "translate": return "character.book.closed.fill"
         case "download": return "arrow.down.doc.fill"
-        case "webhook": return "bolt.horizontal.circle.fill"
+        case "webhook": return "bolt.fill"
         case "monitor": return "desktopcomputer"
         case "terminal", "code": return "chevron.left.forwardslash.chevron.right"
         case "bot": return "cpu"
         default: return "puzzlepiece.extension.fill"
+        }
+    }
+
+    static func gradientColors(for pluginId: String, icon: String? = nil) -> [Color] {
+        switch pluginId.lowercased() {
+        case "coding-workbench", "coding-agents":
+            return [Color(rokHex: "#1E293B"), Color(rokHex: "#0F172A")]
+        case "markdown-exporter", "markdown-export":
+            return [Color(rokHex: "#0EA5E9"), Color(rokHex: "#2563EB")]
+        case "webhook-automator", "webhook":
+            return [Color(rokHex: "#F59E0B"), Color(rokHex: "#EA580C")]
+        case "agy-remote", "antigravity-remote":
+            return [Color(rokHex: "#10B981"), Color(rokHex: "#4F46E5")]
+        default:
+            switch (icon ?? "").lowercased() {
+            case "terminal", "code": return [Color(rokHex: "#1E293B"), Color(rokHex: "#0F172A")]
+            case "download": return [Color(rokHex: "#0EA5E9"), Color(rokHex: "#2563EB")]
+            case "webhook": return [Color(rokHex: "#F59E0B"), Color(rokHex: "#EA580C")]
+            case "monitor": return [Color(rokHex: "#10B981"), Color(rokHex: "#0D9488")]
+            default: return [Color(rokHex: "#6366F1"), Color(rokHex: "#4338CA")]
+            }
+        }
+    }
+
+    static func badgeSymbol(for pluginId: String, icon: String?) -> String {
+        switch pluginId.lowercased() {
+        case "coding-workbench", "coding-agents": return "terminal"
+        case "markdown-exporter", "markdown-export": return "arrow.down.doc.fill"
+        case "webhook-automator", "webhook": return "bolt.fill"
+        case "agy-remote", "antigravity-remote": return "sparkles"
+        default: return sfSymbol(for: icon)
         }
     }
 
@@ -821,7 +852,11 @@ struct PluginDeepLinkPanelLoaderView: View {
     @State private var errorText: String? = nil
 
     var body: some View {
-        let title = target.pluginId == "agy-remote" ? "Antigravity Remote" : target.pluginId
+        let title = target.pluginId == "agy-remote"
+            ? "Antigravity Remote"
+            : target.pluginId == "coding-workbench"
+                ? L10n.t("编码工作台", "Coding Workbench")
+                : target.pluginId
         Group {
             if let url = resolvedURL {
                 PluginSandboxedPanelSheet(title: title, url: url)
@@ -865,12 +900,13 @@ struct PluginDeepLinkPanelLoaderView: View {
         let isDark = (session.appearance == .dark) || (session.appearance == .system && scheme == .dark)
         let themeParam = isDark ? "dark" : "light"
         let basePath: String
-        if target.pluginId == "agy-remote" {
+        if target.pluginId == "agy-remote" || target.pluginId == "coding-workbench" {
+            let prefix = target.pluginId == "coding-workbench" ? "/plugins/coding-workbench" : "/plugins/agy-remote"
             if let conv = target.conversationId, !conv.isEmpty,
                let enc = conv.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) {
-                basePath = "/plugins/agy-remote/c/\(enc)"
+                basePath = "\(prefix)/c/\(enc)"
             } else {
-                basePath = "/plugins/agy-remote/"
+                basePath = "\(prefix)/"
             }
         } else {
             basePath = "/plugin-ui/\(target.pluginId)/"
@@ -933,7 +969,7 @@ private struct PluginSandboxedWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
-        if url.path.contains("/plugins/agy-remote") {
+        if url.path.contains("/plugins/agy-remote") || url.path.contains("/plugins/coding-workbench") {
             cfg.websiteDataStore = .default()
             cfg.allowsInlineMediaPlayback = true
         } else {

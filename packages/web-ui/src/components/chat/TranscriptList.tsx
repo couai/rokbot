@@ -26,6 +26,8 @@ import {
 const FIVE_MIN_MS = 5 * 60 * 1000;
 const FIFTEEN_MIN_MS = 15 * 60 * 1000;
 const BASE_FIRST_INDEX = 100_000;
+const VIRTUOSO_OVERSCAN_DESKTOP = { top: 1200, bottom: 1000 };
+const VIRTUOSO_OVERSCAN_COMPACT = { top: 600, bottom: 800 };
 const EMPTY_ENTRIES: TolerantTranscriptEntry[] = [];
 const EMPTY_OPTIMISTIC: OptimisticMessage[] = [];
 
@@ -705,6 +707,65 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
     });
   }, [renderItems]);
 
+  const rowKeysRef = useRef<string[]>(rowKeys);
+  rowKeysRef.current = rowKeys;
+  const firstItemIndexRef = useRef(firstItemIndex);
+  firstItemIndexRef.current = firstItemIndex;
+  const nextBeforeSeqRef = useRef(nextBeforeSeq);
+  nextBeforeSeqRef.current = nextBeforeSeq;
+  const loadingOlderRef = useRef(loadingOlder);
+  loadingOlderRef.current = loadingOlder;
+
+  const handleComputeItemKey = useCallback(
+    (virtIdx: number, item: VirtuosoRowItem) =>
+      rowKeysRef.current[virtIdx - firstItemIndexRef.current] ??
+      computeVirtuosoItemKey(virtIdx, item),
+    [],
+  );
+
+  const handleRangeChanged = useCallback(
+    (range: { startIndex: number; endIndex: number }) => {
+      const startIndex = range.startIndex - firstItemIndexRef.current;
+      const endIndex = range.endIndex - firstItemIndexRef.current;
+      visibleRangeRef.current = { startIndex, endIndex };
+      const divIdx = unreadDividerIdxRef.current;
+      const divId = unreadDividerEntryIdRef.current;
+      const nextShow = Boolean(divId && divIdx >= 0 && divIdx < startIndex);
+      setShowJumpToUnread((prev) => (prev === nextShow ? prev : nextShow));
+    },
+    [],
+  );
+
+  const handleAtBottomStateChange = useCallback(
+    (bottom: boolean) => {
+      if (bottom) {
+        if (
+          Date.now() > jumpProtectUntilRef.current &&
+          Date.now() - lastUserUpIntentAtRef.current > 200
+        ) {
+          updateScrollMode('pinned-bottom');
+          setUnviewedArrivalIds([]);
+        }
+      } else if (scrollModeRef.current === 'pinned-bottom') {
+        const recentUserUp =
+          Date.now() - lastUserUpIntentAtRef.current < 450 ||
+          pointerDownOnScrollbarRef.current;
+        const el = scrollerElRef.current;
+        const dist = el ? Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight) : 0;
+        if (recentUserUp && dist > 64) {
+          updateScrollMode('free');
+        }
+      }
+    },
+    [updateScrollMode],
+  );
+
+  const handleStartReached = useCallback(() => {
+    if (nextBeforeSeqRef.current !== null && !loadingOlderRef.current) {
+      void loadOlder(agentId);
+    }
+  }, [agentId, loadOlder]);
+
   const initialTopMostRef = useRef<{
     agentId: string;
     value: { index: number; align: 'end' | 'center' };
@@ -1212,7 +1273,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
     const touchStartYRef = { current: 0 };
     const onWheel = (e: WheelEvent) => {
       lastUserWheelAtRef.current = Date.now();
-      if (e.deltaY < -1) {
+      if (e.deltaY < 0) {
         cancelBottomSettle();
         cancelJumpSettle();
         lastUserUpIntentAtRef.current = Date.now();
@@ -1220,7 +1281,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
         if (scrollModeRef.current !== 'free') {
           updateScrollMode('free');
         }
-      } else if (e.deltaY > 1) {
+      } else if (e.deltaY > 0) {
         cancelJumpSettle();
         const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
         if (distFromBottom <= 32) {
@@ -1369,7 +1430,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
         if (
           roRafId ||
           scrollModeRef.current !== 'pinned-bottom' ||
-          Date.now() - lastUserWheelAtRef.current < 350 ||
+          Date.now() - lastUserWheelAtRef.current < 500 ||
           pointerDownInScrollerRef.current ||
           pointerDownOnScrollbarRef.current
         ) {
@@ -1379,7 +1440,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
           roRafId = 0;
           if (
             scrollModeRef.current !== 'pinned-bottom' ||
-            Date.now() - lastUserWheelAtRef.current < 350 ||
+            Date.now() - lastUserWheelAtRef.current < 500 ||
             pointerDownInScrollerRef.current ||
             pointerDownOnScrollbarRef.current
           ) {
@@ -1637,53 +1698,20 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
           className="flex-1 rok-transcript-scroller overflow-x-hidden"
           data={renderItems}
           context={virtuosoContext}
-          computeItemKey={(virtIdx, item) =>
-            rowKeys[virtIdx - firstItemIndex] ?? computeVirtuosoItemKey(virtIdx, item)
-          }
+          computeItemKey={handleComputeItemKey}
           firstItemIndex={firstItemIndex}
           initialTopMostItemIndex={
             initialTopMostRef.current?.agentId === agentId
               ? initialTopMostRef.current.value
               : { index: Math.max(0, renderItems.length - 1), align: 'end' }
           }
-          increaseViewportBy={{ top: 600, bottom: 800 }}
+          increaseViewportBy={compact ? VIRTUOSO_OVERSCAN_COMPACT : VIRTUOSO_OVERSCAN_DESKTOP}
           alignToBottom
           followOutput={false}
           atBottomThreshold={64}
-          rangeChanged={(range) => {
-            const startIndex = range.startIndex - firstItemIndex;
-            const endIndex = range.endIndex - firstItemIndex;
-            visibleRangeRef.current = { startIndex, endIndex };
-            const divIdx = unreadDividerIdxRef.current;
-            const divId = unreadDividerEntryIdRef.current;
-            const nextShow = Boolean(divId && divIdx >= 0 && divIdx < startIndex);
-            setShowJumpToUnread((prev) => (prev === nextShow ? prev : nextShow));
-          }}
-          atBottomStateChange={(bottom) => {
-            if (bottom) {
-              if (
-                Date.now() > jumpProtectUntilRef.current &&
-                Date.now() - lastUserUpIntentAtRef.current > 200
-              ) {
-                updateScrollMode('pinned-bottom');
-                setUnviewedArrivalIds([]);
-              }
-            } else if (scrollModeRef.current === 'pinned-bottom') {
-              const recentUserUp =
-                Date.now() - lastUserUpIntentAtRef.current < 450 ||
-                pointerDownOnScrollbarRef.current;
-              const el = scrollerElRef.current;
-              const dist = el ? Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight) : 0;
-              if (recentUserUp && dist > 64) {
-                updateScrollMode('free');
-              }
-            }
-          }}
-          startReached={() => {
-            if (nextBeforeSeq !== null && !loadingOlder) {
-              void loadOlder(agentId);
-            }
-          }}
+          rangeChanged={handleRangeChanged}
+          atBottomStateChange={handleAtBottomStateChange}
+          startReached={handleStartReached}
           components={VIRTUOSO_COMPONENTS}
           itemContent={(virtIdx, item) => {
             const idx = virtIdx - firstItemIndex;

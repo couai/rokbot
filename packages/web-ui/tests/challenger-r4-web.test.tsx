@@ -226,7 +226,7 @@ describe('Challenger R4 Web Probes (B1-B4)', () => {
     });
   });
 
-  it('B3: AudioPlaybackCoordinator isolates autoPlayNext per bubble, advances once when enabled, and cleans up on unmount', () => {
+  it('B3: AudioPlaybackCoordinator shares autoAdvanceEnabled, advances sequentially, preserves chip when paused, and cleans up on unmount', () => {
     const playCalls: string[] = [];
     vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(function (this: HTMLMediaElement) {
       playCalls.push(this.getAttribute('src') ?? '');
@@ -253,9 +253,10 @@ describe('Challenger R4 Web Probes (B1-B4)', () => {
     }
     const playBtns = screen.getAllByTestId('audio-waveform-play-btn');
 
-    // Play bubble 1 and enable its autoPlayNext toggle
+    // Play bubble 1 and enable coordinator-level auto-play
     fireEvent.click(playBtns[0]!);
     fireEvent.click(screen.getByTestId('voice-memo-autoplay-toggle'));
+    expect(audioPlaybackCoordinator.getAutoAdvanceEnabled()).toBe(true);
 
     // Bubble 1 ends -> advances to bubble 2
     act(() => {
@@ -264,19 +265,43 @@ describe('Challenger R4 Web Probes (B1-B4)', () => {
     });
     expect(playCalls).toEqual(['/audio/a.ogg', '/audio/b.ogg']);
 
-    // Bubble 2's autoPlayNext must remain isolated (false) -> ending bubble 2 must NOT start bubble 3
+    // Bubble 2 stays synced to shared autoAdvanceEnabled (true) -> ending bubble 2 advances to bubble 3
     const b2Toggle = screen.getByTestId('voice-memo-autoplay-toggle');
-    expect(b2Toggle).toHaveAttribute('aria-pressed', 'false');
+    expect(b2Toggle).toHaveAttribute('aria-pressed', 'true');
     act(() => {
       Object.defineProperty(audios[1]!, 'paused', { value: true, configurable: true });
       audios[1]!.dispatchEvent(new Event('ended'));
     });
-    expect(playCalls).toEqual(['/audio/a.ogg', '/audio/b.ogg']);
+    expect(playCalls).toEqual(['/audio/a.ogg', '/audio/b.ogg', '/audio/c.ogg']);
+
+    // Turning auto-play OFF stops advancing when bubble 3 ends
+    fireEvent.click(screen.getByTestId('voice-memo-autoplay-toggle'));
+    expect(audioPlaybackCoordinator.getAutoAdvanceEnabled()).toBe(false);
+    act(() => {
+      Object.defineProperty(audios[2]!, 'paused', { value: true, configurable: true });
+      audios[2]!.dispatchEvent(new Event('ended'));
+    });
+    expect(playCalls).toEqual(['/audio/a.ogg', '/audio/b.ogg', '/audio/c.ogg']);
     expect(audioPlaybackCoordinator.getActiveId()).toBeNull();
 
-    // Unmounting active bubble clears activeId
+    // Pausing keeps the toggle visible on the last-interacted bubble; toggling ON resumes playback
     fireEvent.click(playBtns[1]!);
+    fireEvent.click(playBtns[1]!);
+    expect(audioPlaybackCoordinator.getActiveId()).toBeNull();
+    const pausedToggle = screen.getByTestId('voice-memo-autoplay-toggle');
+    expect(pausedToggle).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(pausedToggle);
+    expect(audioPlaybackCoordinator.getAutoAdvanceEnabled()).toBe(true);
+    expect(playCalls).toEqual([
+      '/audio/a.ogg',
+      '/audio/b.ogg',
+      '/audio/c.ogg',
+      '/audio/b.ogg',
+      '/audio/b.ogg',
+    ]);
     expect(audioPlaybackCoordinator.getActiveId()).not.toBeNull();
+
+    // Unmounting active bubble clears activeId
     rerender(<AudioWaveformBubble src="/audio/c.ogg" name="c.ogg" voiceMemo lang="en" />);
     expect(audioPlaybackCoordinator.getActiveId()).toBeNull();
 

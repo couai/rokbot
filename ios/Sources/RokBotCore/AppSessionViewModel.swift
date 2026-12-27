@@ -1,6 +1,9 @@
 import Foundation
 import Network
 import SwiftUI
+#if os(iOS) && canImport(AVFoundation)
+import AVFoundation
+#endif
 
 // MARK: - Deep Link Router (API_CONTRACT §11)
 
@@ -169,6 +172,7 @@ public struct PluginPanelLaunchTarget: Identifiable, Sendable, Equatable {
 public enum RokBotDeepLink: Sendable, Equatable {
     case connect(RokBotConnectUriParams)
     case agent(id: String)
+    case agentVoice(id: String)
     case plugin(pluginId: String, conversationId: String?, machineId: String?, tabId: String?)
     case settings(anchor: String, agentId: String?)
     case connectors
@@ -287,6 +291,10 @@ public enum RokBotDeepLink: Sendable, Equatable {
             return .settings(anchor: "plugins", agentId: nil)
         }
         if host == "agent", let id = comps.first, !id.isEmpty {
+            let voiceVal = q?.first(where: { $0.name.lowercased() == "voice" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if voiceVal == "1" || voiceVal == "true" || voiceVal == "yes" {
+                return .agentVoice(id: id)
+            }
             return .agent(id: id)
         }
         if host == "settings" || comps.last?.lowercased() == "settings" {
@@ -330,6 +338,8 @@ public enum RokBotDeepLink: Sendable, Equatable {
             return "context"
         case "connection", "pairing":
             return "connection"
+        case "diagnostics", "diagnostic":
+            return "diagnostics"
         case "account", "profile":
             return "account"
         default:
@@ -345,6 +355,7 @@ public enum RokBotDeepLink: Sendable, Equatable {
 public final class AppSessionViewModel {
     public private(set) var hostProfile: HostProfile?
     public private(set) var isPaired: Bool = false
+    public private(set) var isBootstrapping: Bool = true
     public private(set) var connectionState: SSEConnectionState = .disconnected
     public private(set) var routeMode: String?
     public private(set) var needsModel: Bool = false
@@ -392,7 +403,11 @@ public final class AppSessionViewModel {
     public var backgroundTaskRunner: (@MainActor (@escaping @Sendable (@escaping @Sendable () -> Void) -> Void) -> Void)?
     /// Called after Host notification settings are fetched (when `sound` or `playSound` fields are present).
     public var onHostNotificationSettingsLoaded: (@MainActor @Sendable (NotificationSettings) -> Void)?
+    /// Injected by the iOS app target to trigger `WidgetCenter.shared.reloadTimelines(ofKind:)`.
+    public var onWidgetDeckUpdated: (@MainActor @Sendable () -> Void)?
     public private(set) var shouldShowOfflineUI: Bool = false
+    public private(set) var isManualReconnecting: Bool = false
+    public private(set) var lastReconnectError: String? = nil
     public static let foregroundOfflineGraceSeconds: TimeInterval = 8.0
     public var activeChatAgentId: String? {
         didSet {
@@ -424,7 +439,35 @@ public final class AppSessionViewModel {
     public var isAboutOnlyPresented: Bool = false
     public var isConnectorsPresented: Bool = false
     public var isPluginsPresented: Bool = false
+    public var isWorkbenchPresented: Bool = false
+    public var activeWorkbenchTabId: String? = nil
+    public var workbenchLaunchParams: WorkbenchLaunchParams? = nil
     public var pendingPluginPanel: PluginPanelLaunchTarget? = nil
+
+    public var normalizedWorkbenchTabs: [PluginRuntimeWorkbenchTab] {
+        pluginRuntime?.normalizedWorkbenchTabs ?? []
+    }
+
+    public func openWorkbench(tabId: String? = nil, params: WorkbenchLaunchParams? = nil) {
+        isSettingsPresented = false
+        isConnectorsPresented = false
+        isPluginsPresented = false
+        let tabs = normalizedWorkbenchTabs
+        if let tabId, tabs.contains(where: { $0.id == tabId }) {
+            activeWorkbenchTabId = tabId
+        } else if let paramsTab = params?.tabId, tabs.contains(where: { $0.id == paramsTab }) {
+            activeWorkbenchTabId = paramsTab
+        } else {
+            activeWorkbenchTabId = tabs.first?.id ?? tabId
+        }
+        workbenchLaunchParams = params
+        isWorkbenchPresented = true
+    }
+
+    public func closeWorkbench() {
+        isWorkbenchPresented = false
+        workbenchLaunchParams = nil
+    }
     public var isAvatarStylePresented: Bool = false
     public var isAddAccountPresented: Bool = false
     public var showOnboarding: Bool = false
@@ -447,6 +490,8 @@ public final class AppSessionViewModel {
     public let store: PersistenceStore
     public let home: HomeViewModel
     public let voiceCall: VoiceCallEngine
+    public let tailcat: TailcatTunnelManager
+    public var isTailcatActive: Bool = false
 
     public static let longBackgroundThresholdSeconds: TimeInterval = 30
     public static let socketResetBackgroundThresholdSeconds: TimeInterval = 5
@@ -460,10 +505,14 @@ public final class AppSessionViewModel {
     private var notifSSE: SSEStreamClient?
     private var pathMonitor: NWPathMonitor?
     private var lastNetworkSignature: NetworkPathSignature?
+    private var audioRouteObserver: NSObjectProtocol?
+    private var audioRouteRefreshTask: Task<Void, Never>?
+    private var lastObservedWidgetContext: String?
     private var scenePhaseTask: Task<Void, Never>?
     private var offlineGraceTask: Task<Void, Never>?
     private var snapshotSaveTask: Task<Void, Never>?
     private var foregroundRetryTask: Task<Void, Never>?
+    private var lastSyncedHostLocaleKey: String?
     private var backgroundedAt: Date?
     private var pendingLastEventIds: [String: (hostId: String, id: String)] = [:]
     private var lastEventIdFlushTask: Task<Void, Never>?
@@ -472,7 +521,12 @@ public final class AppSessionViewModel {
     private var activeExtrasListener: (@MainActor (HostSSEEvent) -> Void)?
     private var notificationWatermark = NotificationReadWatermark()
 
-    public init(http: RokBotHTTPClient? = nil, secrets: (any SecretStore)? = nil, store: PersistenceStore? = nil) {
+    public init(
+        http: RokBotHTTPClient? = nil,
+        secrets: (any SecretStore)? = nil,
+        store: PersistenceStore? = nil,
+        tailcatRuntime: (any TailcatNativeRuntime)? = nil
+    ) {
         let resolvedHTTP = http ?? RokBotHTTPClient()
         let resolvedSecrets = secrets ?? KeychainStore()
         let resolvedStore: PersistenceStore
@@ -485,6 +539,7 @@ public final class AppSessionViewModel {
         self.http = resolvedHTTP
         self.secrets = resolvedSecrets
         self.store = resolvedStore
+        self.tailcat = TailcatTunnelManager(runtime: tailcatRuntime, secrets: resolvedSecrets)
         self.home = HomeViewModel(http: resolvedHTTP, store: resolvedStore)
         self.voiceCall = VoiceCallEngine(http: resolvedHTTP, store: resolvedStore)
 
@@ -494,6 +549,7 @@ public final class AppSessionViewModel {
     }
 
     public func bootstrap() async {
+        defer { isBootstrapping = false }
         appearance = await store.loadAppearance()
         let savedLanguage = await store.loadLanguage()
         if !languageManuallySet {
@@ -511,26 +567,55 @@ public final class AppSessionViewModel {
                 self?.handleUnauthorized()
             }
         }
+        await http.setTailcatFailureHandler { [weak self] in
+            await MainActor.run {
+                self?.handleTailcatTransportFailure()
+            }
+        }
 
         self.savedAccounts = await store.loadSavedAccounts()
 
         if let savedHost = await store.loadHostProfile(),
            let token = try? secrets.loadSecret(forAccount: savedHost.hostId),
-           !token.isEmpty,
-           let baseURL = URL(string: savedHost.gatewayUrl) {
+           !token.isEmpty {
+            let isTcGateway = TailcatTunnelManager.looksLikeTailcatInput(savedHost.gatewayUrl)
+            let directURL = isTcGateway ? nil : URL(string: savedHost.gatewayUrl)
+            let savedTcLink = TailcatTunnelManager.normalizeLink(savedHost.tailcatLink ?? (isTcGateway ? savedHost.gatewayUrl : ""))
             self.hostProfile = savedHost
             self.isPaired = true
-            await http.configure(baseURL: baseURL, token: token)
+            self.isBootstrapping = false
             voiceCall.configure(hostId: savedHost.hostId)
-            await syncCurrentAccountToStore(token: token)
-            await evaluateOnboardingStatus(for: savedHost)
-            await loadCachedHome(hostId: savedHost.hostId)
-            await startStreams(profile: savedHost, baseURL: baseURL, token: token)
-            await refreshAll()
+            if let directURL {
+                await http.configureDualPath(directBaseURL: directURL, tailcatBaseURL: nil, token: token)
+                await syncCurrentAccountToStore(token: token)
+                await evaluateOnboardingStatus(for: savedHost)
+                await loadCachedHome(hostId: savedHost.hostId)
+                await startStreams(profile: savedHost, baseURL: directURL, token: token)
+                await refreshAll()
+                if savedHost.preferTailcat, let tc = savedTcLink, await tailcat.isRuntimeAvailable() {
+                    scheduleTailcatActivation(link: tc, directURL: directURL, token: token, epoch: sessionEpoch)
+                }
+            } else if let tc = savedTcLink, await tailcat.isRuntimeAvailable() {
+                if let started = await tailcat.startAndProbe(link: tc, timeoutSeconds: 10, probe: { [http] u in
+                    await http.probeHealth(baseURL: u)
+                }) {
+                    await http.configureDualPath(directBaseURL: nil, tailcatBaseURL: started.localURL, token: token)
+                    self.isTailcatActive = true
+                    self.routeMode = await tailcat.routeLabel(hasConfiguredLink: true, preferTailcat: true)
+                    await syncCurrentAccountToStore(token: token)
+                    await evaluateOnboardingStatus(for: savedHost)
+                    await loadCachedHome(hostId: savedHost.hostId)
+                    await startStreams(profile: savedHost, baseURL: started.localURL, token: token)
+                    await refreshAll()
+                }
+            }
             startNetworkMonitor()
+            startAudioRouteMonitoring()
             Task { [weak self] in
                 await self?.checkAppUpdates(force: false)
             }
+        } else {
+            self.isBootstrapping = false
         }
     }
 
@@ -544,6 +629,11 @@ public final class AppSessionViewModel {
         language = newLanguage
         L10n.language = newLanguage
         Task { try? await store.saveLanguage(newLanguage) }
+        if isPaired {
+            let effective = L10n.effectiveLocaleCode(for: newLanguage)
+            lastSyncedHostLocaleKey = "\(hostProfile?.hostId ?? ""):\(effective)"
+            Task { _ = try? await http.setHostSettings(["osLocale": .string(effective)]) }
+        }
     }
 
     public func setGlobalAvatarStyle(_ style: BotAvatarStyle) {
@@ -662,28 +752,16 @@ public final class AppSessionViewModel {
         return strippingTrailingSlash(reported)
     }
 
-    public func login(hostURLString: String, username: String, password: String, preferTailcat: Bool = true) async throws {
+    public func login(
+        hostURLString: String,
+        username: String,
+        password: String,
+        preferTailcat: Bool = true,
+        explicitTailcatLink: String? = nil
+    ) async throws {
         var trimmed = hostURLString.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isTailcatEntry = trimmed.lowercased().hasPrefix("tailcat://connect/")
-            || (trimmed.hasPrefix("tc") && trimmed.count > 30)
-        if isTailcatEntry {
-            throw RokBotError.invalidURL(
-                L10n.t(
-                    "当前 iOS 版本暂未内置 Tailcat 运行时，请填写 HTTP/HTTPS Host 地址。",
-                    "This iOS build does not bundle the Tailcat runtime yet. Please enter an HTTP(S) Host URL."
-                )
-            )
-        }
+        let isTailcatEntry = TailcatTunnelManager.looksLikeTailcatInput(trimmed)
         UserDefaults.standard.set(preferTailcat, forKey: "rokbot.preferTailcat")
-        if !trimmed.contains("://") {
-            trimmed = "http://\(trimmed)"
-        }
-        while trimmed.hasSuffix("/") {
-            trimmed.removeLast()
-        }
-        guard let url = URL(string: trimmed), url.host != nil else {
-            throw RokBotError.invalidURL(L10n.t("请输入有效的 Host 地址", "Enter a valid Host URL"))
-        }
 
         if isPaired {
             await syncCurrentAccountToStore()
@@ -697,18 +775,113 @@ public final class AppSessionViewModel {
             username: username.isEmpty ? "admin" : username,
             password: password
         )
+
+        if isTailcatEntry {
+            guard await tailcat.isRuntimeAvailable() else {
+                throw RokBotError.invalidURL(
+                    L10n.t(
+                        "当前 iOS 版本暂未内置 Tailcat 运行时，请填写 HTTP/HTTPS Host 地址。",
+                        "This iOS build does not bundle the Tailcat runtime yet. Please enter an HTTP(S) Host URL."
+                    )
+                )
+            }
+            guard let normalizedTc = TailcatTunnelManager.normalizeLink(trimmed) else {
+                throw RokBotError.invalidURL(L10n.t("请输入有效的 Tailcat 链接", "Enter a valid Tailcat link"))
+            }
+            guard let started = await tailcat.startAndProbe(link: normalizedTc, timeoutSeconds: 12, probe: { [http] u in
+                await http.probeHealth(baseURL: u)
+            }) else {
+                throw RokBotError.network(
+                    L10n.t("无法通过 Tailcat 连接到 Host，请检查链接或稍后重试。", "Unable to reach Host over Tailcat. Check the link and try again.")
+                )
+            }
+            let resp: PairResponse
+            do {
+                resp = try await http.login(hostURL: started.localURL, request: req)
+            } catch {
+                await tailcat.stop()
+                throw error
+            }
+            let fallbackHTTP: URL? = {
+                let raw = resp.gatewayUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let u = URL(string: raw),
+                      let scheme = u.scheme?.lowercased(),
+                      (scheme == "http" || scheme == "https"),
+                      let host = u.host?.lowercased(),
+                      host != "127.0.0.1", host != "localhost", host != "::1", host != "[::1]" else {
+                    return nil
+                }
+                return u
+            }()
+            let profile = HostProfile(
+                gatewayUrl: fallbackHTTP?.absoluteString ?? normalizedTc,
+                deviceId: resp.deviceId,
+                user: resp.user,
+                tailcatLink: normalizedTc,
+                preferTailcat: true
+            )
+            try secrets.saveSecret(resp.token, forAccount: profile.hostId)
+            try await store.saveHostProfile(profile)
+            self.hostProfile = profile
+            self.isPaired = true
+            self.isTailcatActive = true
+            self.routeMode = await tailcat.routeLabel(hasConfiguredLink: true, preferTailcat: true)
+            self.profileDisplayName = resp.user?.displayName ?? resp.user?.username
+            self.profileAvatarDataUrl = nil
+            await http.setTailcatFailureHandler { [weak self] in
+                await MainActor.run {
+                    self?.handleTailcatTransportFailure()
+                }
+            }
+            await http.configureDualPath(directBaseURL: fallbackHTTP, tailcatBaseURL: started.localURL, token: resp.token)
+            voiceCall.configure(hostId: profile.hostId)
+            await syncCurrentAccountToStore(token: resp.token)
+            await evaluateOnboardingStatus(for: profile)
+            notificationWatermark = await store.loadNotificationWatermark(hostId: profile.hostId)
+            await home.configure(hostId: profile.hostId)
+            await startStreams(profile: profile, baseURL: started.localURL, token: resp.token)
+            await refreshAll()
+            startNetworkMonitor()
+            startAudioRouteMonitoring()
+            return
+        }
+
+        if !trimmed.contains("://") {
+            trimmed = "http://\(trimmed)"
+        }
+        while trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        guard let url = URL(string: trimmed), url.host != nil else {
+            throw RokBotError.invalidURL(L10n.t("请输入有效的 Host 地址", "Enter a valid Host URL"))
+        }
+
         let resp = try await http.login(hostURL: url, request: req)
         let canonicalOrigin = Self.resolveCanonicalOrigin(enteredURL: url, reportedGatewayURL: resp.gatewayUrl)
-        let profile = HostProfile(gatewayUrl: canonicalOrigin.absoluteString, deviceId: resp.deviceId, user: resp.user)
+        let rawTailcat = resp.tailcatLink ?? resp.tailcat?.link ?? explicitTailcatLink ?? ""
+        let discoveredTailcat = TailcatTunnelManager.normalizeLink(rawTailcat)
+        let profile = HostProfile(
+            gatewayUrl: canonicalOrigin.absoluteString,
+            deviceId: resp.deviceId,
+            user: resp.user,
+            tailcatLink: discoveredTailcat,
+            preferTailcat: preferTailcat
+        )
 
         try secrets.saveSecret(resp.token, forAccount: profile.hostId)
         try await store.saveHostProfile(profile)
 
         self.hostProfile = profile
         self.isPaired = true
+        self.isTailcatActive = false
         self.profileDisplayName = resp.user?.displayName ?? resp.user?.username
         self.profileAvatarDataUrl = nil
-        await http.configure(baseURL: canonicalOrigin, token: resp.token)
+        await http.setTailcatFailureHandler { [weak self] in
+            await MainActor.run {
+                self?.handleTailcatTransportFailure()
+            }
+        }
+        await http.configureDualPath(directBaseURL: canonicalOrigin, tailcatBaseURL: nil, token: resp.token)
         voiceCall.configure(hostId: profile.hostId)
         await syncCurrentAccountToStore(token: resp.token)
         await evaluateOnboardingStatus(for: profile)
@@ -716,7 +889,11 @@ public final class AppSessionViewModel {
         await home.configure(hostId: profile.hostId)
         await startStreams(profile: profile, baseURL: canonicalOrigin, token: resp.token)
         await refreshAll()
+        if preferTailcat, let tc = discoveredTailcat, await tailcat.isRuntimeAvailable() {
+            scheduleTailcatActivation(link: tc, directURL: canonicalOrigin, token: resp.token, epoch: sessionEpoch)
+        }
         startNetworkMonitor()
+        startAudioRouteMonitoring()
     }
 
     @discardableResult
@@ -732,12 +909,17 @@ public final class AppSessionViewModel {
 
         sessionEpoch += 1
         await stopStreams()
+        await tailcat.stop()
+        isTailcatActive = false
         endVoiceCall(showFeedbackIfTurns: false)
         activeChatAgentId = nil
         pendingJumpEntryId = nil
         isSettingsPresented = false
         isConnectorsPresented = false
         isPluginsPresented = false
+        isWorkbenchPresented = false
+        activeWorkbenchTabId = nil
+        workbenchLaunchParams = nil
         isAvatarStylePresented = false
         let deviceId = account.deviceId.isEmpty ? getOrCreateInstallId() : account.deviceId
         let user = PairUser(
@@ -746,7 +928,16 @@ public final class AppSessionViewModel {
             displayName: account.displayName.isEmpty ? nil : account.displayName,
             role: account.role.isEmpty ? nil : account.role
         )
-        let profile = HostProfile(gatewayUrl: baseURL.absoluteString, deviceId: deviceId, user: user)
+        let profile = HostProfile(
+            gatewayUrl: baseURL.absoluteString,
+            deviceId: deviceId,
+            user: user,
+            tailcatLink: account.tailcatLink,
+            preferTailcat: account.preferTailcat
+        )
+
+        await tailcat.stop()
+        self.isTailcatActive = false
 
         home.reset()
         await home.configure(hostId: profile.hostId)
@@ -776,13 +967,17 @@ public final class AppSessionViewModel {
         self.profileDisplayName = account.displayName.isEmpty ? account.username : account.displayName
         self.profileAvatarDataUrl = account.avatarDataUrl
 
-        await http.configure(baseURL: baseURL, token: token)
+        await http.configureDualPath(directBaseURL: baseURL, tailcatBaseURL: nil, token: token)
         voiceCall.configure(hostId: profile.hostId)
         await loadCachedHome(hostId: profile.hostId)
         await startStreams(profile: profile, baseURL: baseURL, token: token)
         await refreshAll()
+        if profile.preferTailcat, let tc = profile.tailcatLink, await tailcat.isRuntimeAvailable() {
+            scheduleTailcatActivation(link: tc, directURL: baseURL, token: token, epoch: sessionEpoch)
+        }
         await syncCurrentAccountToStore(token: token)
         startNetworkMonitor()
+        startAudioRouteMonitoring()
         return true
     }
 
@@ -811,7 +1006,9 @@ public final class AppSessionViewModel {
             role: role,
             deviceId: profile.deviceId,
             avatarDataUrl: profileAvatarDataUrl ?? existing?.avatarDataUrl,
-            updatedAtMs: Date().timeIntervalSince1970 * 1000
+            updatedAtMs: Date().timeIntervalSince1970 * 1000,
+            tailcatLink: profile.tailcatLink ?? existing?.tailcatLink,
+            preferTailcat: profile.preferTailcat
         )
         list.insert(entry, at: 0)
         self.savedAccounts = list
@@ -857,6 +1054,8 @@ public final class AppSessionViewModel {
             try? await http.revokeThisDevice()
         }
         await stopStreams()
+        await tailcat.stop()
+        isTailcatActive = false
         endVoiceCall(showFeedbackIfTurns: false)
         if let profile = hostProfile {
             if revokeOnHost {
@@ -869,11 +1068,15 @@ public final class AppSessionViewModel {
         try? await store.saveHostProfile(nil)
         await http.configure(baseURL: nil, token: nil)
         hostProfile = nil
+        lastSyncedHostLocaleKey = nil
         isPaired = false
         activeChatAgentId = nil
         isSettingsPresented = false
         isConnectorsPresented = false
         isPluginsPresented = false
+        isWorkbenchPresented = false
+        activeWorkbenchTabId = nil
+        workbenchLaunchParams = nil
         showOnboarding = false
         pluginRuntime = nil
         pluginAccentHex = nil
@@ -888,6 +1091,8 @@ public final class AppSessionViewModel {
         deferredRefreshTask?.cancel()
         home.reset()
         notifications = []
+        WidgetDeckSharedStore.save(.unpaired())
+        onWidgetDeckUpdated?()
         unreadNotificationIds = []
         hasUnreadNotification = false
         notificationWatermark = NotificationReadWatermark()
@@ -920,6 +1125,9 @@ public final class AppSessionViewModel {
         isSettingsPresented = false
         isConnectorsPresented = false
         isPluginsPresented = false
+        isWorkbenchPresented = false
+        activeWorkbenchTabId = nil
+        workbenchLaunchParams = nil
         showOnboarding = true
     }
 
@@ -1084,8 +1292,16 @@ public final class AppSessionViewModel {
             foregroundRetryTask = nil
             if let status {
                 self.needsModel = status.needsModel
+                await self.syncTailcatFromStatus(status)
             }
-            self.routeMode = await http.lastRouteHeader ?? self.routeMode
+            if self.isTailcatActive {
+                self.routeMode = await self.tailcat.routeLabel(
+                    hasConfiguredLink: self.hostProfile?.tailcatLink != nil,
+                    preferTailcat: self.hostProfile?.preferTailcat ?? true
+                )
+            } else {
+                self.routeMode = await http.lastRouteHeader ?? self.routeMode
+            }
             self.isSnapshotStale = false
             self.markConnectionHealthy()
             if let settings {
@@ -1106,6 +1322,12 @@ public final class AppSessionViewModel {
                 }
                 let interimMainId = settings.raw["mainAgentId"]?.text
                 await home.applyFreshData(agents: agents, settings: settings, mainAgentId: interimMainId)
+                let effective = self.effectiveLocaleCode
+                let syncKey = "\(self.hostProfile?.hostId ?? ""):\(effective)"
+                if settings.raw["osLocale"]?.text != effective, self.lastSyncedHostLocaleKey != syncKey {
+                    self.lastSyncedHostLocaleKey = syncKey
+                    Task { _ = try? await self.http.setHostSettings(["osLocale": .string(effective)]) }
+                }
             } else {
                 await home.applyFreshData(agents: agents, settings: home.settings, mainAgentId: home.mainAgentId)
             }
@@ -1227,7 +1449,21 @@ public final class AppSessionViewModel {
             shouldShowOfflineUI = false
             return
         }
-        if state == .connected || (!isStale && state == .connecting) {
+        if state == .connected {
+            if !isManualReconnecting && lastReconnectError == nil {
+                offlineGraceTask?.cancel()
+                offlineGraceTask = nil
+                shouldShowOfflineUI = false
+            }
+            return
+        }
+        if isManualReconnecting || lastReconnectError != nil {
+            offlineGraceTask?.cancel()
+            offlineGraceTask = nil
+            shouldShowOfflineUI = true
+            return
+        }
+        if !isStale && state == .connecting {
             offlineGraceTask?.cancel()
             offlineGraceTask = nil
             shouldShowOfflineUI = false
@@ -1252,7 +1488,40 @@ public final class AppSessionViewModel {
     func markConnectionHealthy() {
         offlineGraceTask?.cancel()
         offlineGraceTask = nil
+        isManualReconnecting = false
+        lastReconnectError = nil
         shouldShowOfflineUI = false
+    }
+
+    public static func humanizeReconnectError(_ error: Error) -> String {
+        if let rokErr = error as? RokBotError {
+            if rokErr.statusCode == 401 || rokErr.statusCode == 403 {
+                return L10n.t("登录凭证已失效，请重新登录", "Session expired, please sign in again")
+            }
+            if let code = rokErr.statusCode {
+                return L10n.t("服务器返回 HTTP \(code)", "Host returned HTTP \(code)")
+            }
+            let msg = rokErr.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            return msg.isEmpty ? L10n.t("无法连接到 Host", "Unable to reach Host") : String(msg.prefix(120))
+        }
+        if let urlErr = error as? URLError {
+            switch urlErr.code {
+            case .timedOut:
+                return L10n.t("连接超时", "Connection timed out")
+            case .cannotFindHost, .dnsLookupFailed:
+                return L10n.t("域名解析失败", "DNS lookup failed")
+            case .cannotConnectToHost:
+                return L10n.t("服务器拒绝连接或不可达", "Connection refused or unreachable")
+            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
+                return L10n.t("当前网络不可用", "Network unavailable")
+            case .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateNotYetValid, .secureConnectionFailed:
+                return L10n.t("TLS/证书校验失败", "TLS handshake failed")
+            default:
+                break
+            }
+        }
+        let msg = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        return msg.isEmpty ? L10n.t("无法连接到 Host", "Unable to reach Host") : String(msg.prefix(120))
     }
 
     public func handleScenePhase(_ phase: ScenePhase) {
@@ -1291,6 +1560,16 @@ public final class AppSessionViewModel {
                     await self.notifSSE?.setExtraHeaders(["x-rokbot-foreground": "1"], reconnect: false)
                     await self.notifSSE?.resume(resetSession: finalResetSSE)
                 }()
+                await self.tailcat.resetRecoveryBackoff()
+                if let profile = self.hostProfile,
+                   profile.preferTailcat,
+                   let tc = profile.tailcatLink,
+                   !self.isTailcatActive,
+                   let directURL = URL(string: profile.gatewayUrl),
+                   let token = await self.http.currentToken(),
+                   await self.tailcat.isRuntimeAvailable() {
+                    self.scheduleTailcatActivation(link: tc, directURL: directURL, token: token, epoch: self.sessionEpoch)
+                }
                 await self.refreshAll()
                 _ = await (focusTask, mainTask, notifTask)
             }
@@ -1318,17 +1597,51 @@ public final class AppSessionViewModel {
     }
 
     public func reconnectNow() {
+        guard !isManualReconnecting else { return }
         scenePhaseTask?.cancel()
         scenePhaseTask = nil
         offlineGraceTask?.cancel()
         offlineGraceTask = nil
+        isManualReconnecting = true
+        lastReconnectError = nil
+        shouldShowOfflineUI = true
         scenePhaseTask = Task { [weak self] in
             guard let self else { return }
             await self.http.resetConnectionsForForegroundResume()
             await self.mainSSE?.resume(resetSession: true)
             await self.notifSSE?.resume(resetSession: true)
+            let baseURL = await self.http.currentBaseURL() ?? self.hostProfile.flatMap { URL(string: $0.gatewayUrl) }
+            guard let targetURL = baseURL else {
+                self.isManualReconnecting = false
+                let reason = L10n.t("未配置 Host 地址", "No Host URL configured")
+                self.lastReconnectError = reason
+                self.shouldShowOfflineUI = true
+                RokBotHaptics.reject()
+                self.showToast(L10n.t("未连接到 Host：\(reason)", "Could not connect to Host: \(reason)"))
+                return
+            }
+            do {
+                _ = try await self.http.checkHealth(hostURL: targetURL)
+            } catch {
+                guard !Task.isCancelled else {
+                    self.isManualReconnecting = false
+                    return
+                }
+                let reason = Self.humanizeReconnectError(error)
+                self.isManualReconnecting = false
+                self.lastReconnectError = reason
+                self.shouldShowOfflineUI = true
+                RokBotHaptics.reject()
+                self.showToast(L10n.t("未连接到 Host：\(reason)", "Could not connect to Host: \(reason)"))
+                return
+            }
             await self.refreshAll()
             await self.processOutboxQueue(ignoreBackoff: true)
+            self.isManualReconnecting = false
+            self.lastReconnectError = nil
+            self.markConnectionHealthy()
+            RokBotHaptics.confirm()
+            self.showToast(L10n.t("已重新连接到 Host", "Reconnected to Host"))
         }
     }
 
@@ -1509,21 +1822,50 @@ public final class AppSessionViewModel {
             isSettingsPresented = false
             isConnectorsPresented = false
             isAvatarStylePresented = false
-            pendingPluginPanel = PluginPanelLaunchTarget(
-                pluginId: pluginId,
-                conversationId: conversationId,
-                machineId: machineId,
-                tabId: tabId
-            )
+            let cid = pluginId == "coding-agents" ? "coding-workbench" : pluginId
+            let matchedTab = normalizedWorkbenchTabs.first {
+                ($0.id == tabId) || ($0.pluginId == cid) || ($0.id == cid)
+            }
+            if let matchedTab {
+                openWorkbench(
+                    tabId: matchedTab.id,
+                    params: WorkbenchLaunchParams(
+                        tabId: matchedTab.id,
+                        machineId: machineId,
+                        conversationId: conversationId
+                    )
+                )
+            } else {
+                pendingPluginPanel = PluginPanelLaunchTarget(
+                    pluginId: pluginId,
+                    conversationId: conversationId,
+                    machineId: machineId,
+                    tabId: tabId
+                )
+            }
         case .agent(let id):
             guard isPaired else { return }
             isSettingsPresented = false
             isConnectorsPresented = false
             isAvatarStylePresented = false
             if id.lowercased() == "agy-remote" {
-                pendingPluginPanel = PluginPanelLaunchTarget(pluginId: "agy-remote")
+                if normalizedWorkbenchTabs.contains(where: { $0.id == "agy-remote" || $0.pluginId == "agy-remote" }) {
+                    openWorkbench(tabId: "agy-remote")
+                } else {
+                    pendingPluginPanel = PluginPanelLaunchTarget(pluginId: "agy-remote")
+                }
             } else {
                 activeChatAgentId = id
+            }
+        case .agentVoice(let id):
+            guard isPaired else { return }
+            isSettingsPresented = false
+            isConnectorsPresented = false
+            isAvatarStylePresented = false
+            activeChatAgentId = id
+            let target = home.agent(for: id)
+            if target?.isGroup != true {
+                startVoiceCall(agentId: id)
             }
         case .settings(let anchor, let agentId):
             if !isPaired {
@@ -1562,16 +1904,22 @@ public final class AppSessionViewModel {
         isAutoPairing = true
         defer { isAutoPairing = false }
         do {
-            guard let targetUrl = params.url ?? hostProfile?.gatewayUrl else { return }
+            guard let targetUrl = params.url ?? params.tailcat ?? hostProfile?.gatewayUrl else { return }
             if let password = params.password, !password.isEmpty {
                 try await login(
                     hostURLString: targetUrl,
                     username: params.username ?? "admin",
-                    password: password
+                    password: password,
+                    explicitTailcatLink: params.tailcat
                 )
             } else if let token = params.token, !token.isEmpty,
                       let baseURL = URL(string: targetUrl) {
-                let profile = HostProfile(gatewayUrl: baseURL.absoluteString, deviceId: getOrCreateInstallId(), user: nil)
+                let profile = HostProfile(
+                    gatewayUrl: baseURL.absoluteString,
+                    deviceId: getOrCreateInstallId(),
+                    user: nil,
+                    tailcatLink: TailcatTunnelManager.normalizeLink(params.tailcat ?? "")
+                )
                 try secrets.saveSecret(token, forAccount: profile.hostId)
                 try await store.saveHostProfile(profile)
                 self.hostProfile = profile
@@ -1583,6 +1931,7 @@ public final class AppSessionViewModel {
                 await startStreams(profile: profile, baseURL: baseURL, token: token)
                 await refreshAll()
                 startNetworkMonitor()
+                startAudioRouteMonitoring()
             } else {
                 return
             }
@@ -2209,6 +2558,29 @@ public final class AppSessionViewModel {
     }
 
     @discardableResult
+    public func switchBotVoiceModelRoute(
+        agentId: String,
+        profileId: String?,
+        effort: String? = nil
+    ) async throws -> SetBotVoiceModelRouteResult {
+        let result = try await http.setBotVoiceModelRoute(agentId: agentId, profileId: profileId, effort: effort)
+        if var summary = modelSummary {
+            if let route = result.route {
+                summary.botVoiceRoutes[agentId] = route
+            } else {
+                summary.botVoiceRoutes.removeValue(forKey: agentId)
+            }
+            if !result.revision.isEmpty {
+                summary.revision = result.revision
+            }
+            applyModelSummary(summary)
+        } else {
+            await loadModelSummary()
+        }
+        return result
+    }
+
+    @discardableResult
     public func switchDefaultModelRoute(
         profileId: String?,
         effort: String? = nil
@@ -2292,7 +2664,85 @@ public final class AppSessionViewModel {
                 profileAvatarUrl: self.profileAvatarDataUrl
             )
             try? await self.store.saveHomeSnapshot(snap, hostId: hostId)
+            await self.syncWidgetDeckSnapshot()
         }
+    }
+
+    public func syncWidgetDeckSnapshot(contextOverride: String? = nil) async {
+        guard isPaired else {
+            lastObservedWidgetContext = nil
+            WidgetDeckSharedStore.save(.unpaired())
+            onWidgetDeckUpdated?()
+            return
+        }
+        let ctx = contextOverride ?? WidgetDeckContextDetector.currentContext()
+        lastObservedWidgetContext = ctx
+        // 1. Immediately publish local smart deck so widgets update without waiting for network.
+        let localDeck = WidgetDeckLocalBuilder.build(
+            agents: home.agents,
+            pinnedIds: home.settings.pinnedAgentIds,
+            isPaired: true,
+            context: ctx
+        )
+        WidgetDeckSharedStore.save(localDeck)
+        onWidgetDeckUpdated?()
+
+        // 2. Upgrade with Host-computed smart context deck (time habits, voice affinity, routines, audio/focus).
+        if let remoteDeck = try? await http.fetchWidgetDeck(
+            timeZone: TimeZone.current.identifier,
+            context: ctx
+        ) {
+            WidgetDeckSharedStore.save(remoteDeck)
+            onWidgetDeckUpdated?()
+        }
+    }
+
+    /// Lightweight refresh entry point for `BGAppRefreshTask` and silent remote pushes.
+    @discardableResult
+    public func refreshWidgetDeckInBackground() async -> Bool {
+        if !isPaired {
+            guard let savedHost = await store.loadHostProfile(),
+                  let token = try? secrets.loadSecret(forAccount: savedHost.hostId),
+                  !token.isEmpty,
+                  let baseURL = URL(string: savedHost.gatewayUrl) else {
+                return false
+            }
+            await http.configure(baseURL: baseURL, token: token)
+        }
+        let ctx = WidgetDeckContextDetector.currentContext()
+        lastObservedWidgetContext = ctx
+        guard let remoteDeck = try? await http.fetchWidgetDeck(
+            timeZone: TimeZone.current.identifier,
+            context: ctx
+        ) else {
+            return false
+        }
+        WidgetDeckSharedStore.save(remoteDeck)
+        onWidgetDeckUpdated?()
+        return true
+    }
+
+    public func startAudioRouteMonitoring() {
+        #if os(iOS) && canImport(AVFoundation)
+        guard audioRouteObserver == nil else { return }
+        audioRouteObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isPaired else { return }
+                self.audioRouteRefreshTask?.cancel()
+                self.audioRouteRefreshTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    guard !Task.isCancelled, let self, self.isPaired else { return }
+                    let nextCtx = WidgetDeckContextDetector.currentContext()
+                    guard nextCtx != self.lastObservedWidgetContext else { return }
+                    await self.syncWidgetDeckSnapshot(contextOverride: nextCtx)
+                }
+            }
+        }
+        #endif
     }
 
     private func startNetworkMonitor() {
@@ -2312,6 +2762,16 @@ public final class AppSessionViewModel {
                 let interfaceChanged = prevSig.interfaces != nextSig.interfaces
                 guard transitionedOnline || interfaceChanged else { return }
                 guard self.isForegroundScene, self.isPaired else { return }
+                await self.tailcat.resetRecoveryBackoff()
+                if let profile = self.hostProfile,
+                   profile.preferTailcat,
+                   let tc = profile.tailcatLink,
+                   !self.isTailcatActive,
+                   let directURL = URL(string: profile.gatewayUrl),
+                   let token = await self.http.currentToken(),
+                   await self.tailcat.isRuntimeAvailable() {
+                    self.scheduleTailcatActivation(link: tc, directURL: directURL, token: token, epoch: self.sessionEpoch)
+                }
                 await self.mainSSE?.reconnectNow()
                 await self.notifSSE?.reconnectNow()
                 await self.processOutboxQueue()
@@ -2319,6 +2779,91 @@ public final class AppSessionViewModel {
         }
         monitor.start(queue: DispatchQueue(label: "dev.rokbot.network"))
         pathMonitor = monitor
+    }
+
+    // MARK: - Tailcat Dual-Path Sync, Failover & Recovery
+
+    public func syncTailcatFromStatus(_ status: ConnectStatus) async {
+        guard let tc = status.tailcat, var profile = hostProfile else { return }
+        let rawLink = tc.link?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if tc.enabled, let normalized = TailcatTunnelManager.normalizeLink(rawLink) {
+            let linkChanged = profile.tailcatLink != normalized
+            if linkChanged {
+                profile.tailcatLink = normalized
+                self.hostProfile = profile
+                try? await store.saveHostProfile(profile)
+                await syncCurrentAccountToStore()
+                await tailcat.resetRecoveryBackoff()
+            }
+            guard profile.preferTailcat,
+                  await tailcat.isRuntimeAvailable(),
+                  let directURL = URL(string: profile.gatewayUrl),
+                  let token = await http.currentToken() else {
+                return
+            }
+            let shouldRecover = await tailcat.shouldAttemptRecovery(hasConfiguredLink: true, preferTailcat: true)
+            if linkChanged || shouldRecover {
+                scheduleTailcatActivation(link: normalized, directURL: directURL, token: token, epoch: sessionEpoch)
+            }
+        } else if !tc.enabled && rawLink.isEmpty {
+            let gwLower = profile.gatewayUrl.lowercased()
+            let hasHttpFallback = gwLower.hasPrefix("http://") || gwLower.hasPrefix("https://")
+            if hasHttpFallback, profile.tailcatLink != nil {
+                profile.tailcatLink = nil
+                self.hostProfile = profile
+                try? await store.saveHostProfile(profile)
+                await tailcat.stop()
+                isTailcatActive = false
+                if let directURL = URL(string: profile.gatewayUrl), let token = await http.currentToken() {
+                    await http.configureDualPath(directBaseURL: directURL, tailcatBaseURL: nil, token: token)
+                    await mainSSE?.updateCredentials(baseURL: directURL, token: token)
+                    await notifSSE?.updateCredentials(baseURL: directURL, token: token)
+                    await mainSSE?.resume(resetSession: true)
+                    await notifSSE?.resume(resetSession: true)
+                }
+                routeMode = "direct"
+            }
+        }
+    }
+
+    private func handleTailcatTransportFailure() {
+        guard isTailcatActive || (hostProfile?.tailcatLink != nil) else { return }
+        isTailcatActive = false
+        routeMode = "fallback"
+        Task { [weak self] in
+            guard let self else { return }
+            await self.tailcat.markFallbackActive(cooldownSeconds: 20)
+            if let directURL = await self.http.currentDirectBaseURL(),
+               let token = await self.http.currentToken() {
+                await self.mainSSE?.updateCredentials(baseURL: directURL, token: token)
+                await self.notifSSE?.updateCredentials(baseURL: directURL, token: token)
+                await self.mainSSE?.resume(resetSession: true)
+                await self.notifSSE?.resume(resetSession: true)
+            }
+        }
+    }
+
+    private func scheduleTailcatActivation(link: String, directURL: URL, token: String, epoch: Int) {
+        Task { [weak self] in
+            guard let self else { return }
+            guard let started = await self.tailcat.startAndProbe(link: link, timeoutSeconds: 8, probe: { [http = self.http] u in
+                await http.probeHealth(baseURL: u)
+            }) else {
+                await self.tailcat.markFallbackActive(cooldownSeconds: 20)
+                return
+            }
+            guard self.sessionEpoch == epoch, self.isPaired else {
+                await self.tailcat.stop()
+                return
+            }
+            await self.http.configureDualPath(directBaseURL: directURL, tailcatBaseURL: started.localURL, token: token)
+            await self.mainSSE?.updateCredentials(baseURL: started.localURL, token: token)
+            await self.notifSSE?.updateCredentials(baseURL: started.localURL, token: token)
+            await self.mainSSE?.resume(resetSession: true)
+            await self.notifSSE?.resume(resetSession: true)
+            self.isTailcatActive = true
+            self.routeMode = await self.tailcat.routeLabel(hasConfiguredLink: true, preferTailcat: true)
+        }
     }
 
     private func getOrCreateInstallId() -> String {

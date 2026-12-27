@@ -12,6 +12,7 @@ import {
   type DesktopMountState,
   type DesktopNotificationPreferences,
   type DesktopPlatform,
+  type DesktopRuntimePreferences,
   type DesktopStagedAttachmentResult,
   type DesktopSwipeDirection,
   type DesktopUpdateInfo,
@@ -63,6 +64,7 @@ const authInvalidListeners = new Set<(accountId: string) => void>();
 const focusListeners = new Set<(focused: boolean) => void>();
 const windowStateListeners = new Set<(state: WindowStateSnapshot) => void>();
 const updateStateListeners = new Set<(state: DesktopUpdateInfo) => void>();
+const runtimePrefsListeners = new Set<(prefs: DesktopRuntimePreferences) => void>();
 const notifyPrefsListeners = new Set<(prefs: DesktopNotificationPreferences) => void>();
 const deepLinkListeners = new Set<(l: DesktopDeepLink) => void>();
 let bufferedDeepLink: DesktopDeepLink | null = null;
@@ -153,6 +155,10 @@ ipcRenderer.on(IPC.WINDOW_STATE_CHANGED, (_event, state: WindowStateSnapshot) =>
 
 ipcRenderer.on(IPC.APP_UPDATE_STATE_CHANGED, (_event, state: DesktopUpdateInfo) => {
   for (const cb of updateStateListeners) cb(state);
+});
+
+ipcRenderer.on(IPC.APP_RUNTIME_PREFS_CHANGED, (_event, prefs: DesktopRuntimePreferences) => {
+  for (const cb of runtimePrefsListeners) cb(prefs);
 });
 
 ipcRenderer.on(IPC.NOTIFY_PREFS_CHANGED, (_event, prefs: DesktopNotificationPreferences) => {
@@ -289,8 +295,10 @@ const bridge: RokBotDesktopBridge = {
     dismissUpdateRestart: () => ipcRenderer.invoke(IPC.APP_DISMISS_UPDATE_RESTART),
     quitAndInstallUpdate: () => ipcRenderer.invoke(IPC.APP_QUIT_AND_INSTALL_UPDATE),
     getRuntimePreferences: () => ipcRenderer.invoke(IPC.APP_GET_RUNTIME_PREFS),
+    onRuntimePreferencesChanged: (cb) => addListener(runtimePrefsListeners, cb),
     setSpellCheckEnabled: (enabled) => ipcRenderer.invoke(IPC.APP_SET_SPELLCHECK, enabled),
     setHardwareAccelerationEnabled: (enabled) => ipcRenderer.invoke(IPC.APP_SET_HW_ACCEL, enabled),
+    setCuaIndicatorEnabled: (enabled) => ipcRenderer.invoke(IPC.APP_SET_CUA_INDICATOR_ENABLED, enabled),
     getOpenAtLogin: () => ipcRenderer.invoke(IPC.APP_GET_OPEN_AT_LOGIN),
     setOpenAtLogin: (enabled) => ipcRenderer.invoke(IPC.APP_SET_OPEN_AT_LOGIN, enabled),
     setLanguage: (lang) => ipcRenderer.invoke(IPC.APP_SET_LANGUAGE, lang),

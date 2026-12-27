@@ -114,6 +114,29 @@ class QuickModelSwitcherTest {
         )
         assertEquals("oauth", oauthProv.authType)
         assertEquals("connected", oauthProv.oauthStatus)
+
+        val legacyCfg = json.parseToJsonElement(
+            """
+            {
+              "ok": true,
+              "canConfigureModel": true,
+              "reload": { "revision": "12" },
+              "config": {
+                "providers": [{ "id": "p-local", "name": "Local", "authType": "none" }],
+                "profiles": [{ "id": "prof-fast", "name": "Fast Voice", "providerId": "p-local", "model": "qwen-fast" }],
+                "defaultRoute": { "profileId": "prof-fast", "effort": "default" },
+                "botRoutes": {},
+                "botVoiceRoutes": { "main": { "profileId": "prof-fast", "effort": "minimal" } },
+                "scenarioRoutes": { "voiceCall": { "profileId": "prof-fast", "effort": "low" } }
+              }
+            }
+            """.trimIndent()
+        ) as kotlinx.serialization.json.JsonObject
+        val synthesized = dev.rokbot.app.data.remote.synthesizeModelSummaryFromLegacy(legacyCfg, json)
+        assertEquals("prof-fast", synthesized.voiceCallRoute?.profileId)
+        assertEquals("low", synthesized.voiceCallRoute?.effort)
+        assertEquals("prof-fast", synthesized.botVoiceRoutes["main"]?.profileId)
+        assertEquals("minimal", synthesized.botVoiceRoutes["main"]?.effort)
     }
 
     @Test

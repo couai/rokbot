@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>更新日志 · RokBot</title>
-  <meta name="description" content="RokBot 全新自研版本更新日志：覆盖 2026-12-27 桌面原生交互对齐、Desktop/Web v0.1.31、Host v0.1.24、Android v0.1.67、iOS v0.1.54 及早期版本。" />
+  <meta name="description" content="RokBot 全新自研版本更新日志：覆盖 Desktop/Web/Host/Android v0.2.1、iOS v0.2.0（Build 57）、v0.2.0、v0.1.31 及早期版本。" />
   <link rel="canonical" href="https://rokbot.cosfoc.com/changelog/" />
   <link rel="alternate" hreflang="zh-CN" href="https://rokbot.cosfoc.com/changelog/" />
   <link rel="alternate" hreflang="en" href="https://rokbot.cosfoc.com/en/changelog/" />
@@ -21,6 +21,7 @@
         <a href="/">首页</a>
         <a href="/#downloads">下载安装</a>
         <a href="/#quickstart">快速部署</a>
+        <a href="/blog/">工程博客</a>
       </nav>
       <div class="nav-actions">
         <a class="icon-btn" href="/en/changelog/" data-lang-switch="en">EN</a>
@@ -40,7 +41,19 @@
       <div class="cl-list">
         <article class="cl-card">
           <div class="cl-head">
-            <span class="cl-ver">桌面原生交互对齐、实时看屏通话与全端效率升级（<code>main</code>）</span>
+            <span class="cl-ver">Desktop / Web / Host / Android v0.2.1 · iOS v0.2.0 (Build 57)</span>
+            <span class="cl-date">2026-12-27</span>
+          </div>
+          <ul>
+            <li><strong>移动端智能小组件与实时状态</strong>：新增智能旋转主屏小组件（#401）、iOS 灵动岛与 Android 灵动胶囊实时更新，并优化 iOS 聊天滚动、动画流畅度与媒体流缓存。</li>
+            <li><strong>移动端四维网络诊断与重连反馈</strong>：新增 API / SSE / 语音 / 延迟测速四维网络诊断页与手动重连错误提示，支持一键复制脱敏报告。</li>
+            <li><strong>桌面端 CUA 与多端协同修复</strong>：CUA 指示器按长任务与 Bot 维度精准门控并拆出独立「原生电脑控制」设置；修复 VNC 桥接浮层与跨模式共享浏览器同步（#400）、Windows 悬浮按钮任务栏独立窗口问题，以及 v0.2.0 之前 Linux 桌面客户端升级引导（#396）。</li>
+            <li><strong>Host 与移动端稳定性加固</strong>：新增多厂商 Decisions 决策模型适配（#393）；修复 Host 无感重启 HTTP 长连接死锁（#395）、Box 镜像摘要一致时的重复更新循环（#397）与 Android Markdown 表格对齐问题（#398）。</li>
+          </ul>
+        </article>
+        <article class="cl-card">
+          <div class="cl-head">
+            <span class="cl-ver">Desktop / Web / Host / Android / iOS v0.2.0</span>
             <span class="cl-date">2026-12-27</span>
           </div>
           <ul>

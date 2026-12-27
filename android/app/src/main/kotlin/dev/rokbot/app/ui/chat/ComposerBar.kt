@@ -1241,6 +1241,9 @@ fun ComposerBar(
     imePaddingEnabled: Boolean = true,
     connectionState: StreamConnectionState = StreamConnectionState.CONNECTED,
     onReconnect: () -> Unit = {},
+    isManualReconnecting: Boolean = false,
+    reconnectError: String? = null,
+    onOpenDiagnostics: (() -> Unit)? = null,
     floatingOverlayState: ComposerFloatingOverlayState? = null,
     hasHistory: Boolean = true,
     conversationTurnKey: String = ""
@@ -1916,13 +1919,23 @@ fun ComposerBar(
 
         // Offline / Reconnecting Retry banner above composer
         val showOfflineBanner = connectionState == StreamConnectionState.DISCONNECTED ||
-            connectionState == StreamConnectionState.RECONNECTING
+            connectionState == StreamConnectionState.RECONNECTING ||
+            isManualReconnecting ||
+            !reconnectError.isNullOrBlank()
         AnimatedVisibility(visible = showOfflineBanner) {
             OfflineReconnectBanner(
-                isReconnecting = connectionState == StreamConnectionState.RECONNECTING,
+                isReconnecting = connectionState == StreamConnectionState.RECONNECTING || isManualReconnecting,
+                isManualReconnecting = isManualReconnecting,
+                errorMessage = reconnectError,
                 onRetry = {
                     haptics.tick()
                     onReconnect()
+                },
+                onOpenDiagnostics = onOpenDiagnostics?.let { openDiag ->
+                    {
+                        haptics.tick()
+                        openDiag()
+                    }
                 }
             )
         }
@@ -2988,11 +3001,26 @@ private fun AttachPopoverRow(
 @Composable
 private fun OfflineReconnectBanner(
     isReconnecting: Boolean,
-    onRetry: () -> Unit
+    isManualReconnecting: Boolean = false,
+    errorMessage: String? = null,
+    onRetry: () -> Unit,
+    onOpenDiagnostics: (() -> Unit)? = null
 ) {
     val colors = RokBotPalette
-    val bgColor = if (colors.isDark) Color(0xFF262017) else Color(0xFFFFFBF2)
-    val borderColor = if (colors.isDark) Color(0xFF5A4522) else Color(0xFFEBD2A0)
+    val hasError = !isManualReconnecting && !errorMessage.isNullOrBlank()
+    val bgColor = when {
+        hasError && colors.isDark -> Color(0xFF2A1919)
+        hasError -> Color(0xFFFFF5F5)
+        colors.isDark -> Color(0xFF262017)
+        else -> Color(0xFFFFFBF2)
+    }
+    val borderColor = when {
+        hasError && colors.isDark -> Color(0xFF6B2D2D)
+        hasError -> Color(0xFFF0B4B4)
+        colors.isDark -> Color(0xFF5A4522)
+        else -> Color(0xFFEBD2A0)
+    }
+    val accentTone = if (hasError) colors.danger else colors.warning
     Surface(
         shape = SquircleShape(14.dp),
         color = bgColor,
@@ -3011,14 +3039,19 @@ private fun OfflineReconnectBanner(
                 .padding(horizontal = 12.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (isReconnecting) {
-                CircularProgressIndicator(
+            when {
+                isReconnecting -> CircularProgressIndicator(
                     modifier = Modifier.size(15.dp),
                     strokeWidth = 2.dp,
                     color = colors.warning
                 )
-            } else {
-                Icon(
+                hasError -> Icon(
+                    imageVector = Icons.Rounded.ErrorOutline,
+                    contentDescription = null,
+                    tint = colors.danger,
+                    modifier = Modifier.size(17.dp)
+                )
+                else -> Icon(
                     imageVector = Icons.Rounded.CloudOff,
                     contentDescription = null,
                     tint = colors.warning,
@@ -3026,21 +3059,49 @@ private fun OfflineReconnectBanner(
                 )
             }
             Spacer(Modifier.width(8.dp))
-            Text(
-                text = if (isReconnecting) tr("正在重新连接服务器…", "Reconnecting to server…")
-                else tr("无法连接到服务器", "Unable to connect to server"),
-                color = colors.textPrimary,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Spacer(Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = when {
+                        isReconnecting -> tr("正在重新连接服务器…", "Reconnecting to server…")
+                        hasError -> tr("仍未连接到服务器", "Still not connected")
+                        else -> tr("无法连接到服务器", "Unable to connect to server")
+                    },
+                    color = colors.textPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (hasError) {
+                    Text(
+                        text = errorMessage.orEmpty(),
+                        color = colors.danger,
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (onOpenDiagnostics != null) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = tr("诊断", "Diag"),
+                    color = colors.blueAccent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onOpenDiagnostics)
+                        .padding(horizontal = 5.dp, vertical = 4.dp)
+                )
+            }
+            Spacer(Modifier.width(6.dp))
             Surface(
                 onClick = onRetry,
+                enabled = !isManualReconnecting,
                 shape = RoundedCornerShape(RokBotRadius.pill),
-                color = colors.warning,
+                color = if (isManualReconnecting) accentTone.copy(alpha = 0.55f) else accentTone,
                 modifier = Modifier.heightIn(min = 30.dp)
             ) {
                 Box(
@@ -3048,7 +3109,7 @@ private fun OfflineReconnectBanner(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = tr("重试", "Retry"),
+                        text = if (isManualReconnecting) tr("重连中…", "Retrying…") else tr("重试", "Retry"),
                         color = Color.White,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold

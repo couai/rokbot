@@ -18,7 +18,7 @@ import org.json.JSONObject;
  * (/api/listAgents: avatarShape, avatarColor, avatarDataUrl), remembered per Bot id so a notification
  * never waits for the network on the main thread.
  */
-final class RokBotAvatars {
+public final class RokBotAvatars {
     private static final String PREF_ROSTER = "avatarRoster";
     private static final long ROSTER_TTL_MS = 30L * 60L * 1000L;
     private static final Map<String, String> sImages = new HashMap<>();
@@ -148,6 +148,38 @@ final class RokBotAvatars {
         RokBotAvatarRenderer.draw(c, style, RokBotAvatarShapes.path(look != null ? look.shape : null),
                 sizePx - 2 * pad, 0.0, 0f, false, color, isDark(context));
         return out;
+    }
+
+    /**
+     * Renders a Bot avatar bitmap at {@code sizePx} for live cards/notifications, falling back
+     * to deterministic RokBot silhouette geometry if the Bot isn't in the cached roster yet.
+     */
+    public static Bitmap renderForAgent(
+        Context context,
+        String agentId,
+        String fallbackShape,
+        String fallbackColor,
+        String agentName,
+        int sizePx
+    ) {
+        if (context == null || sizePx <= 0) return null;
+        try {
+            Look look = (agentId != null && !agentId.isEmpty()) ? cachedLook(context, agentId) : null;
+            if (look == null) {
+                String shape = (fallbackShape != null && !fallbackShape.isEmpty())
+                    ? fallbackShape
+                    : RokBotAvatarShapes.defaultShapeForId(agentId);
+                String color = (fallbackColor != null && !fallbackColor.isEmpty())
+                    ? fallbackColor
+                    : RokBotAvatarShapes.defaultColorForId(agentId);
+                look = new Look(shape, color, null, agentName != null ? agentName : "");
+            } else if ((look.shape == null || look.shape.isEmpty()) && fallbackShape != null && !fallbackShape.isEmpty()) {
+                look = new Look(fallbackShape, look.color, look.imageDataUrl, look.name);
+            }
+            return render(context, look, sizePx);
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     /** Animated avatar view for native Bot lists. */

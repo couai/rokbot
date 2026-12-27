@@ -39,7 +39,7 @@ public class NotificationService extends Service {
     public static final String CHANNEL_MESSAGES = "messages";
     public static final String CHANNEL_ATTENTION = "attention";
     public static final String CHANNEL_CONNECTION = "connection";
-    public static final String CHANNEL_VOICE_CALL = "voice_call";
+    public static final String CHANNEL_VOICE_CALL = "voice_call_v2";
     private static final String PREF_PLAY_SOUND = "play_notification_sound";
     private static final String PREF_SOUND_KEY = "notification_sound_key";
     public static final String PREF_CUSTOM_SOUND_PATH = "custom_notification_sound_path";
@@ -280,13 +280,16 @@ public class NotificationService extends Service {
             svcChannel.setDescription(Localize.t(context, "保持与 Host 的后台实时通知连接", "Keeps background notification stream connected to your Host"));
             svcChannel.setShowBadge(false);
 
+            try { nm.deleteNotificationChannel("voice_call"); } catch (Throwable ignored) {}
             NotificationChannel voiceCallChannel = new NotificationChannel(
                 CHANNEL_VOICE_CALL,
                 Localize.t(context, "RokBot 语音通话", "RokBot Voice Call"),
-                NotificationManager.IMPORTANCE_LOW);
-            voiceCallChannel.setDescription(Localize.t(context, "进行中的语音通话控制通知", "Ongoing voice call controls"));
+                NotificationManager.IMPORTANCE_DEFAULT);
+            voiceCallChannel.setDescription(Localize.t(context, "进行中的语音通话控制与灵动胶囊", "Ongoing voice call controls and live capsule"));
             voiceCallChannel.setSound(null, null);
+            voiceCallChannel.enableVibration(false);
             voiceCallChannel.setShowBadge(false);
+            voiceCallChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
 
             nm.createNotificationChannel(msgChannel);
             nm.createNotificationChannel(attentionChannel);
@@ -521,6 +524,7 @@ public class NotificationService extends Service {
         if (agentId == null || agentId.isEmpty()) return;
         NotificationManager nm = context.getSystemService(NotificationManager.class);
         if (nm != null) nm.cancel(idFor(agentId));
+        dev.rokbot.app.live.LiveActivityManager.cancelApprovalForAgent(context, agentId);
     }
 
     public static void deliverIncoming(Context context, String deviceId, JSONObject item, String explicitId, boolean updateCursor) {
@@ -547,6 +551,15 @@ public class NotificationService extends Service {
         TaskProgressOverlay.onProgressSignal(agentId);
         boolean isTest = "test".equalsIgnoreCase(type);
         boolean viewing = AppContextHolder.isForeground() && agentId.equals(AppContextHolder.getViewingAgentId());
+        if ("attention".equalsIgnoreCase(type) && !viewing) {
+            dev.rokbot.app.live.LiveActivityManager.onAttentionNotification(
+                context,
+                agentId,
+                UiChrome.jsonStr(item, "title", "RokBot"),
+                UiChrome.jsonStr(item, "body", ""),
+                UiChrome.jsonStr(item, "deepLink", "")
+            );
+        }
         if (!viewing || isTest) {
             showNotification(context, item);
         }

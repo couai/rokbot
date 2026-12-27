@@ -158,6 +158,7 @@ struct VoiceCallView: View {
     @State private var selectedVoiceId: String = ""
     @State private var selectedSpeed: Double = 1.0
     @State private var selectedLanguage: String = "auto"
+    @State private var vadPacing: VoiceVadPacing = .normal
     @State private var settingsTab: VoiceSettingsTab = .voice
     @State private var isLoadingVoices = false
     @State private var preferenceFeedback: String?
@@ -288,6 +289,10 @@ struct VoiceCallView: View {
             showTranscriptDrawer = false
             reconnectAttempts = 0
             selectedLanguage = UserDefaults.standard.string(forKey: "rokbot.voiceLang.\(agentId)") ?? "auto"
+            let storedPacing = UserDefaults.standard.string(forKey: "rokbot.voiceVadPacing.\(agentId)")
+                .flatMap(VoiceVadPacing.init(rawValue:)) ?? .normal
+            vadPacing = storedPacing
+            engine.setVADPacing(storedPacing)
             if let saved = await engine.loadSavedVoicePreference(agentId: agentId) {
                 selectedVoiceId = saved.resolvedId ?? ""
                 if let sp = saved.speed {
@@ -907,7 +912,9 @@ struct VoiceCallView: View {
                 }
 
                 // Floating green "说完" pill when keyboard composer is collapsed & speech buffered
-                if !showKeyboardInput && engine.hasUncommittedSpeech && callPhase == .live {
+                if !showKeyboardInput &&
+                    (engine.hasUncommittedSpeech || (vadPacing == .manual && !engine.isMuted)) &&
+                    callPhase == .live {
                     Button {
                         RokBotHaptics.confirm()
                         engine.commitInputAudio()
@@ -1243,21 +1250,33 @@ struct VoiceCallView: View {
                             }
                         }
 
-                        Toggle(isOn: Binding(
-                            get: { engine.vadEnabled },
-                            set: { next in
-                                RokBotHaptics.switchToggle()
-                                engine.setVADEnabled(next)
-                                preferenceFeedback = next
-                                    ? L10n.t("已开启 900ms 静音自动提交 (VAD)", "900ms silence auto-commit (VAD) enabled")
-                                    : L10n.t("已关闭静音自动提交 (VAD)", "Silence auto-commit (VAD) disabled")
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(L10n.t("断句节奏", "Turn pacing"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(p.textSecondary)
+                            VoiceChipFlowLayout(spacing: 6, rowSpacing: 6) {
+                                ForEach(VoiceVadPacing.allCases, id: \.rawValue) { pacing in
+                                    let selected = vadPacing == pacing
+                                    Button {
+                                        RokBotHaptics.tick()
+                                        vadPacing = pacing
+                                        UserDefaults.standard.set(pacing.rawValue, forKey: "rokbot.voiceVadPacing.\(agentId)")
+                                        engine.setVADPacing(pacing)
+                                        preferenceFeedback = L10n.t("已切换断句节奏", "Turn pacing updated")
+                                    } label: {
+                                        Text(vadPacingLabel(pacing))
+                                            .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                                            .foregroundStyle(selected ? accentColor : p.textPrimary)
+                                            .padding(.horizontal, 11)
+                                            .frame(height: 30)
+                                            .background(selected ? accentColor.opacity(0.16) : p.bgSurface2)
+                                            .clipShape(Capsule())
+                                            .overlay(Capsule().stroke(selected ? accentColor : p.border, lineWidth: selected ? 1.5 : 1))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
-                        )) {
-                            Text(L10n.t("静音自动提交 (900ms VAD)", "Auto-commit on silence (900ms VAD)"))
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(p.textPrimary)
                         }
-                        .tint(accentColor)
                     }
                 }
             }
@@ -1310,6 +1329,15 @@ struct VoiceCallView: View {
     private func snapSpeed(_ raw: Double) -> Double {
         let clamped = min(max(raw, 0.5), 2.0)
         return (clamped * 100.0).rounded() / 100.0
+    }
+
+    private func vadPacingLabel(_ pacing: VoiceVadPacing) -> String {
+        switch pacing {
+        case .fast: return L10n.t("快 0.9s", "Fast 0.9s")
+        case .normal: return L10n.t("标准 1.5s", "Standard 1.5s")
+        case .long: return L10n.t("长句 2.4s", "Long 2.4s")
+        case .manual: return L10n.t("手动发送", "Manual")
+        }
     }
 
     private func persistVoicePreference() {

@@ -3,31 +3,91 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { probeCodexCli } from '../codex-bridge.js';
 import { probeClaudeCli, runClaudeStreamTurn } from './claude-code.js';
-import { CodexAppServerClient, discoverCodexModels, normalizeEffort } from './codex-app-server.js';
+import {
+  CodexAppServerClient,
+  discoverCodexModels,
+  discoverLocalCodexSessions,
+  normalizeEffort,
+  readLocalCodexSessionPreview,
+} from './codex-app-server.js';
+import { WorkbenchPtyManager } from './pty-manager.js';
 import { WorkbenchStore } from './store.js';
 import type {
   WorkbenchApprovalDecision,
   WorkbenchApprovalRequest,
+  WorkbenchApprovalResponse,
+  WorkbenchCheckpoint,
+  WorkbenchCustomPaths,
   WorkbenchDiffFile,
+  WorkbenchDiffSummary,
   WorkbenchEngineId,
   WorkbenchEngineInfo,
   WorkbenchEvent,
+  WorkbenchImageAttachment,
   WorkbenchItem,
+  WorkbenchLifecycleEvent,
+  WorkbenchLocalSession,
   WorkbenchPermissionMode,
   WorkbenchProject,
+  WorkbenchReviewCommentInput,
   WorkbenchSnapshot,
+  WorkbenchStoredImage,
   WorkbenchThread,
 } from './types.js';
 import {
+  browseLocalDirectory,
   commitGitChanges,
+  createGitCheckpoint,
+  createGitPullRequest,
   createGitWorktree,
   detectGitRepo,
   discardGitFile,
   getGitDiff,
+  getGitDiffSummary,
+  listGitBranches,
+  openPathInApp,
+  pushGitBranch,
+  removeGitWorktree,
+  revertToGitCheckpoint,
   runOneShotCommand,
 } from './workspace.js';
 
-export type { WorkbenchEvent, WorkbenchSnapshot, WorkbenchThread, WorkbenchProject, WorkbenchDiffFile };
+export type {
+  WorkbenchEvent,
+  WorkbenchSnapshot,
+  WorkbenchThread,
+  WorkbenchProject,
+  WorkbenchDiffFile,
+  WorkbenchDiffSummary,
+  WorkbenchCheckpoint,
+  WorkbenchLocalSession,
+  WorkbenchLifecycleEvent,
+  WorkbenchImageAttachment,
+  WorkbenchCustomPaths,
+};
+
+const MAX_IMAGES_PER_TURN = 8;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_CHECKPOINTS_PER_THREAD = 30;
+
+const ALLOWED_IMAGE_EXT: Record<string, string> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'image/svg+xml': '.svg',
+};
+
+function sanitizeImageFileName(raw: string | undefined, mimeType: string): string {
+  const ext = ALLOWED_IMAGE_EXT[mimeType.toLowerCase()] ?? '.png';
+  const base = path
+    .basename(raw || 'image')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/\.[^.]+$/, '')
+    .slice(0, 40) || 'image';
+  return `${Date.now()}-${crypto.randomBytes(3).toString('hex')}-${base}${ext}`;
+}
 
 interface ActiveCodexSession {
   client: CodexAppServerClient;
@@ -35,40 +95,101 @@ interface ActiveCodexSession {
 }
 
 interface PendingApprovalEntry {
-  resolve: (decision: WorkbenchApprovalDecision) => void;
+  resolve: (response: WorkbenchApprovalResponse) => void;
   threadId: string;
   itemId: string;
 }
 
+export interface CodingWorkbenchServiceOptions {
+  codexExecutable?: string;
+  codexArgs?: string[];
+  worktreesBaseDir?: string;
+  mediaBaseDir?: string;
+  onLifecycleEvent?: (event: WorkbenchLifecycleEvent) => void;
+}
+
 export class CodingWorkbenchService {
   private readonly store: WorkbenchStore;
+  private readonly worktreesBaseDir: string;
+  private readonly mediaBaseDir: string;
   private readonly codexSessions = new Map<string, ActiveCodexSession>();
   private readonly claudeCancels = new Map<string, () => void>();
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
+  private readonly turnStartedAt = new Map<string, number>();
+  private readonly eventListeners = new Set<(event: WorkbenchEvent) => void>();
   private cachedEngines: WorkbenchEngineInfo[] | null = null;
+  readonly ptyManager = new WorkbenchPtyManager();
 
   constructor(
-    dataDir: string,
+    private readonly dataDir: string,
     private readonly emitEvent: (event: WorkbenchEvent) => void,
-    private readonly options?: { codexExecutable?: string; codexArgs?: string[] },
+    private readonly options?: CodingWorkbenchServiceOptions,
   ) {
     this.store = new WorkbenchStore(path.join(dataDir, 'coding-workbench.json'));
+    this.worktreesBaseDir = options?.worktreesBaseDir ?? path.join(dataDir, 'workbench-worktrees');
+    this.mediaBaseDir = options?.mediaBaseDir ?? path.join(dataDir, 'workbench-media');
+  }
+
+  subscribe(listener: (event: WorkbenchEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
+  }
+
+  private emit(event: WorkbenchEvent): void {
+    try {
+      this.emitEvent(event);
+    } catch {
+      // ignore listener errors
+    }
+    for (const listener of this.eventListeners) {
+      try {
+        listener(event);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+
+  private emitLifecycle(ev: WorkbenchLifecycleEvent): void {
+    try {
+      this.options?.onLifecycleEvent?.(ev);
+    } catch {
+      // ignore
+    }
+  }
+
+  getCustomCliPaths(): WorkbenchCustomPaths {
+    return this.store.getCustomPaths();
+  }
+
+  async setCustomCliPaths(paths: WorkbenchCustomPaths): Promise<WorkbenchEngineInfo[]> {
+    await this.store.load();
+    this.store.setCustomPaths(paths);
+    await this.store.save();
+    const engines = await this.detectEngines(true);
+    this.emit({ type: 'engines_updated', threadId: '', engines });
+    return engines;
   }
 
   async detectEngines(force = false): Promise<WorkbenchEngineInfo[]> {
+    await this.store.load();
     if (this.cachedEngines && !force) return this.cachedEngines;
+    const customPaths = this.store.getCustomPaths();
     const [codexProbe, codexModels, claudeInfo] = await Promise.all([
       this.options?.codexExecutable
-        ? Promise.resolve({ available: true, path: this.options.codexExecutable })
-        : probeCodexCli(),
+        ? Promise.resolve({ available: true, path: this.options.codexExecutable, version: undefined })
+        : probeCodexCli({ customPath: customPaths.codexPath }),
       discoverCodexModels(),
-      probeClaudeCli(),
+      probeClaudeCli({ customPath: customPaths.claudePath }),
     ]);
     const codexInfo: WorkbenchEngineInfo = {
       id: 'codex',
       name: 'Codex',
       available: codexProbe.available,
       executable: codexProbe.path,
+      version: codexProbe.version,
       defaultModel: codexModels.defaultModel,
       defaultEffort: codexModels.defaultEffort,
       models: codexModels.models,
@@ -82,9 +203,37 @@ export class CodingWorkbenchService {
     const engines = await this.detectEngines();
     return {
       engines,
+      customPaths: this.store.getCustomPaths(),
       projects: this.store.getProjects(),
       threads: this.store.getThreads(),
     };
+  }
+
+  getRuntimeSummary(): {
+    engines: { codex: boolean; claude: boolean };
+    runningCount: number;
+    waitingCount: number;
+  } {
+    const codex = this.cachedEngines?.find((e) => e.id === 'codex')?.available ?? false;
+    const claude = this.cachedEngines?.find((e) => e.id === 'claude')?.available ?? false;
+    let runningCount = 0;
+    let waitingCount = 0;
+    for (const t of this.store.getThreads()) {
+      if (t.status === 'running') runningCount += 1;
+      else if (t.status === 'awaiting_approval') waitingCount += 1;
+    }
+    return { engines: { codex, claude }, runningCount, waitingCount };
+  }
+
+  async browseDirectory(dirPath?: string) {
+    return browseLocalDirectory(dirPath);
+  }
+
+  async listBranches(projectId: string): Promise<{ current?: string; branches: string[] }> {
+    await this.store.load();
+    const project = this.store.getProjects().find((p) => p.id === projectId);
+    if (!project) throw new Error('Project not found');
+    return listGitBranches(project.path);
   }
 
   async addProject(dirPath: string): Promise<WorkbenchProject> {
@@ -121,6 +270,7 @@ export class CodingWorkbenchService {
     permissionMode?: WorkbenchPermissionMode;
     useWorktree?: boolean;
     branch?: string;
+    baseBranch?: string;
   }): Promise<WorkbenchThread> {
     await this.store.load();
     const project = this.store.getProjects().find((p) => p.id === input.projectId);
@@ -131,7 +281,10 @@ export class CodingWorkbenchService {
     let branch = project.branch;
 
     if (input.useWorktree && project.isGitRepo) {
-      const wt = await createGitWorktree(project.path, shortId, input.branch);
+      const wt = await createGitWorktree(project.path, shortId, input.branch, {
+        baseBranch: input.baseBranch,
+        worktreesBaseDir: this.worktreesBaseDir,
+      });
       cwd = wt.worktreePath;
       worktreePath = wt.worktreePath;
       branch = wt.branch;
@@ -149,6 +302,8 @@ export class CodingWorkbenchService {
       model: input.model?.trim() || undefined,
       effort: normalizeEffort(input.effort),
       permissionMode: input.permissionMode ?? 'acceptEdits',
+      externalSessionIds: {},
+      checkpoints: [],
       status: 'idle',
       items: [],
       pendingApprovals: [],
@@ -160,21 +315,152 @@ export class CodingWorkbenchService {
     return thread;
   }
 
-  async deleteThread(threadId: string): Promise<void> {
+  async updateThread(
+    threadId: string,
+    patch: {
+      title?: string;
+      engine?: WorkbenchEngineId;
+      model?: string;
+      effort?: string;
+      permissionMode?: WorkbenchPermissionMode;
+    },
+  ): Promise<WorkbenchThread> {
     await this.store.load();
+    const thread = this.store.getThread(threadId);
+    if (!thread) throw new Error('Thread not found');
+    if (patch.title !== undefined && patch.title.trim()) {
+      thread.title = patch.title.trim().slice(0, 120);
+    }
+    if (patch.engine && patch.engine !== thread.engine) {
+      if (!thread.externalSessionIds) thread.externalSessionIds = {};
+      if (thread.externalSessionId) {
+        thread.externalSessionIds[thread.engine] = thread.externalSessionId;
+      }
+      thread.engine = patch.engine === 'claude' ? 'claude' : 'codex';
+      thread.externalSessionId = thread.externalSessionIds[thread.engine];
+    }
+    if (patch.model !== undefined) {
+      thread.model = patch.model.trim() || undefined;
+    }
+    if (patch.effort !== undefined) {
+      thread.effort = normalizeEffort(patch.effort);
+    }
+    if (patch.permissionMode) {
+      thread.permissionMode = patch.permissionMode;
+    }
+    thread.updatedAt = Date.now();
+    await this.store.save();
+    this.emitThreadPatch(thread);
+    return thread;
+  }
+
+  async deleteThread(
+    threadId: string,
+    options?: { cleanupWorktree?: boolean; deleteBranch?: boolean },
+  ): Promise<void> {
+    await this.store.load();
+    const thread = this.store.getThread(threadId);
     await this.interruptThread(threadId);
+    this.ptyManager.closeThread(threadId);
     const activeCodex = this.codexSessions.get(threadId);
     if (activeCodex) {
       activeCodex.client.close();
       this.codexSessions.delete(threadId);
     }
+    if (thread?.worktreePath && options?.cleanupWorktree) {
+      const project = this.store.getProjects().find((p) => p.id === thread.projectId);
+      if (project) {
+        await removeGitWorktree(project.path, thread.worktreePath, {
+          branch: thread.branch,
+          deleteBranch: Boolean(options.deleteBranch),
+        }).catch(() => {});
+      }
+    }
     this.store.removeThread(threadId);
     await this.store.save();
+  }
+
+  private async persistImages(
+    threadId: string,
+    images: WorkbenchImageAttachment[] | undefined,
+  ): Promise<Array<WorkbenchStoredImage & { filePath: string }>> {
+    if (!Array.isArray(images) || images.length === 0) return [];
+    if (images.length > MAX_IMAGES_PER_TURN) {
+      throw new Error(`Too many images (max ${MAX_IMAGES_PER_TURN} per turn)`);
+    }
+    const dir = path.join(this.mediaBaseDir, threadId);
+    await fs.mkdir(dir, { recursive: true });
+    const out: Array<WorkbenchStoredImage & { filePath: string }> = [];
+    for (const img of images) {
+      const mimeType = String(img.mimeType || 'image/png').toLowerCase().trim();
+      if (!ALLOWED_IMAGE_EXT[mimeType]) {
+        throw new Error(`Unsupported image MIME type: ${mimeType}`);
+      }
+      const cleanB64 = String(img.dataBase64 || '').replace(/^data:[^;]+;base64,/i, '').trim();
+      const bytes = Buffer.from(cleanB64, 'base64');
+      if (bytes.length === 0) continue;
+      if (bytes.length > MAX_IMAGE_BYTES) {
+        throw new Error(`Image "${img.name || 'image'}" exceeds 10 MiB limit`);
+      }
+      const fileName = sanitizeImageFileName(img.name, mimeType);
+      const filePath = path.join(dir, fileName);
+      await fs.writeFile(filePath, bytes);
+      out.push({
+        name: img.name,
+        mimeType,
+        fileName,
+        filePath,
+        url: `/api/media/${encodeURIComponent(threadId)}/${encodeURIComponent(fileName)}`,
+        sizeBytes: bytes.length,
+      });
+    }
+    return out;
+  }
+
+  async getMediaFile(threadId: string, fileName: string): Promise<{ bytes: Buffer; mimeType: string } | null> {
+    const safeThread = threadId.replace(/[^a-zA-Z0-9_-]/g, '');
+    const safeName = path.basename(fileName);
+    if (!safeThread || !safeName || safeName.includes('..')) return null;
+    const target = path.resolve(this.mediaBaseDir, safeThread, safeName);
+    const root = path.resolve(this.mediaBaseDir);
+    if (!target.startsWith(root + path.sep)) return null;
+    try {
+      const bytes = await fs.readFile(target);
+      const ext = path.extname(safeName).toLowerCase();
+      const mimeType =
+        ext === '.jpg' || ext === '.jpeg'
+          ? 'image/jpeg'
+          : ext === '.webp'
+            ? 'image/webp'
+            : ext === '.gif'
+              ? 'image/gif'
+              : ext === '.svg'
+                ? 'image/svg+xml'
+                : 'image/png';
+      return { bytes, mimeType };
+    } catch {
+      return null;
+    }
+  }
+
+  private buildHandoffPromptIfNeeded(thread: WorkbenchThread, prompt: string): string {
+    const hasEngineSession = Boolean(
+      thread.externalSessionIds?.[thread.engine] || (thread.externalSessionId && !thread.importedFrom),
+    );
+    if (hasEngineSession || thread.items.length <= 1) return prompt;
+    const recent = thread.items
+      .filter((i) => i.kind === 'user' || i.kind === 'assistant')
+      .slice(-8)
+      .map((i) => `${i.kind === 'user' ? 'User' : 'Assistant'}: ${i.text.slice(0, 600)}`)
+      .join('\n\n');
+    if (!recent) return prompt;
+    return `Previous conversation context in this thread:\n---\n${recent}\n---\n\nContinue with this request:\n${prompt}`;
   }
 
   async sendTurn(input: {
     threadId: string;
     prompt: string;
+    images?: WorkbenchImageAttachment[];
     engine?: WorkbenchEngineId;
     model?: string;
     effort?: string;
@@ -183,30 +469,65 @@ export class CodingWorkbenchService {
     await this.store.load();
     const thread = this.store.getThread(input.threadId);
     if (!thread) throw new Error('Thread not found');
-    const prompt = input.prompt.trim();
-    if (!prompt) throw new Error('Prompt is required');
+    const rawPrompt = String(input.prompt ?? '').trim();
+    const hasImages = Array.isArray(input.images) && input.images.length > 0;
+    if (!rawPrompt && !hasImages) throw new Error('Prompt or image is required');
     if (thread.status === 'running') throw new Error('A turn is already running on this thread');
 
-    if (input.engine) thread.engine = input.engine;
+    // Cross-engine handoff: save previous engine session ID before switching
+    if (input.engine && input.engine !== thread.engine) {
+      if (!thread.externalSessionIds) thread.externalSessionIds = {};
+      if (thread.externalSessionId) {
+        thread.externalSessionIds[thread.engine] = thread.externalSessionId;
+      }
+      thread.engine = input.engine;
+      thread.externalSessionId = thread.externalSessionIds[input.engine];
+    }
     if (input.model !== undefined) thread.model = input.model.trim() || undefined;
     if (input.effort !== undefined) thread.effort = normalizeEffort(input.effort);
     if (input.permissionMode) thread.permissionMode = input.permissionMode;
 
+    const storedImages = await this.persistImages(thread.id, input.images);
+
+    // Auto-create pre-turn Git checkpoint (non-fatal if not a git repo)
+    let checkpointId: string | undefined;
+    const turnIndex = thread.items.filter((i) => i.kind === 'user').length + 1;
+    const cpId = `cp-${turnIndex}-${crypto.randomBytes(3).toString('hex')}`;
+    const cpData = await createGitCheckpoint(thread.cwd, thread.id, cpId);
+    if (cpData) {
+      checkpointId = cpId;
+      const cp: WorkbenchCheckpoint = {
+        id: cpId,
+        turnIndex,
+        label: (rawPrompt || 'Image turn').slice(0, 48),
+        treeHash: cpData.treeHash,
+        headCommit: cpData.headCommit,
+        createdAt: Date.now(),
+      };
+      thread.checkpoints = [...(thread.checkpoints ?? []), cp].slice(-MAX_CHECKPOINTS_PER_THREAD);
+    }
+
     const userItem: WorkbenchItem = {
       id: `user-${crypto.randomBytes(5).toString('hex')}`,
       kind: 'user',
-      text: prompt,
+      text: rawPrompt || '（发送了图片）',
+      ...(storedImages.length > 0
+        ? { images: storedImages.map((im) => ({ name: im.name, mimeType: im.mimeType, url: im.url })) }
+        : {}),
+      ...(checkpointId ? { checkpointId } : {}),
       createdAt: Date.now(),
     };
     this.appendItem(thread, userItem);
     thread.status = 'running';
     thread.updatedAt = Date.now();
+    this.turnStartedAt.set(thread.id, Date.now());
     if (thread.items.filter((i) => i.kind === 'user').length === 1 && thread.title.startsWith('任务 ')) {
-      thread.title = prompt.slice(0, 48);
+      thread.title = (rawPrompt || '图片任务').slice(0, 48);
     }
     await this.store.save();
     this.emitThreadPatch(thread);
 
+    const effectivePrompt = this.buildHandoffPromptIfNeeded(thread, rawPrompt);
     const engines = await this.detectEngines();
     if (thread.engine === 'claude') {
       const claude = engines.find((e) => e.id === 'claude');
@@ -214,7 +535,7 @@ export class CodingWorkbenchService {
         this.failThread(thread, '未检测到本机 Claude Code CLI (claude)');
         return;
       }
-      this.startClaudeTurn(thread, claude.executable, prompt);
+      this.startClaudeTurn(thread, claude.executable, effectivePrompt, storedImages);
       return;
     }
 
@@ -223,10 +544,15 @@ export class CodingWorkbenchService {
       this.failThread(thread, '未检测到本机 Codex CLI (codex)');
       return;
     }
-    await this.startCodexTurn(thread, codex.executable, prompt);
+    await this.startCodexTurn(thread, codex.executable, effectivePrompt, storedImages);
   }
 
-  private async startCodexTurn(thread: WorkbenchThread, executable: string, prompt: string): Promise<void> {
+  private async startCodexTurn(
+    thread: WorkbenchThread,
+    executable: string,
+    prompt: string,
+    images: Array<{ filePath: string }>,
+  ): Promise<void> {
     let session = this.codexSessions.get(thread.id);
     if (!session) {
       const client = new CodexAppServerClient({
@@ -245,7 +571,12 @@ export class CodingWorkbenchService {
           },
         },
       });
-      await client.start();
+      try {
+        await client.start();
+      } catch (err) {
+        this.failThread(thread, err instanceof Error ? err.message : String(err));
+        return;
+      }
       session = { client };
       this.codexSessions.set(thread.id, session);
     }
@@ -258,11 +589,14 @@ export class CodingWorkbenchService {
         externalSessionId: thread.externalSessionId,
       });
       thread.externalSessionId = extThreadId;
+      if (!thread.externalSessionIds) thread.externalSessionIds = {};
+      thread.externalSessionIds.codex = extThreadId;
       await this.store.save();
       const turnId = await session.client.startTurn({
         threadId: extThreadId,
         cwd: thread.cwd,
         prompt,
+        images,
         permissionMode: thread.permissionMode,
         model: thread.model,
         effort: thread.effort,
@@ -271,6 +605,10 @@ export class CodingWorkbenchService {
     } catch (err) {
       this.failThread(thread, err instanceof Error ? err.message : String(err));
     }
+  }
+
+  private getProjectName(projectId: string): string | undefined {
+    return this.store.getProjects().find((p) => p.id === projectId)?.name;
   }
 
   private handleCodexNotification(
@@ -302,7 +640,7 @@ export class CodingWorkbenchService {
       }
       existing.text += delta;
       thread.updatedAt = Date.now();
-      this.emitEvent({ type: 'item_delta', threadId, itemId, delta });
+      this.emit({ type: 'item_delta', threadId, itemId, delta });
       return;
     }
 
@@ -316,7 +654,7 @@ export class CodingWorkbenchService {
         this.appendItem(thread, existing);
       }
       existing.text += delta;
-      this.emitEvent({ type: 'item_delta', threadId, itemId, delta });
+      this.emit({ type: 'item_delta', threadId, itemId, delta });
       return;
     }
 
@@ -407,9 +745,27 @@ export class CodingWorkbenchService {
           createdAt: Date.now(),
         });
       }
+      const startedAt = this.turnStartedAt.get(thread.id);
+      this.turnStartedAt.delete(thread.id);
+      const elapsedSec = startedAt ? Math.max(0, Math.round((Date.now() - startedAt) / 1000)) : undefined;
+      const latestAssistant = [...thread.items].reverse().find((i) => i.kind === 'assistant');
+
       void this.store.save();
-      this.emitEvent({ type: 'turn_completed', threadId, status, error: turn.error?.message });
+      this.emit({ type: 'turn_completed', threadId, status, error: turn.error?.message });
       this.emitThreadPatch(thread);
+      if (status === 'completed' || status === 'failed') {
+        this.emitLifecycle({
+          kind: 'task_done',
+          threadId: thread.id,
+          title: thread.title,
+          projectId: thread.projectId,
+          projectName: this.getProjectName(thread.projectId),
+          branch: thread.branch,
+          engine: thread.engine,
+          elapsedSec,
+          latestReply: latestAssistant?.text.slice(0, 400) || turn.error?.message,
+        });
+      }
       return;
     }
 
@@ -422,7 +778,7 @@ export class CodingWorkbenchService {
         text: message,
         createdAt: Date.now(),
       });
-      this.emitEvent({ type: 'error', threadId, error: message });
+      this.emit({ type: 'error', threadId, error: message });
     }
   }
 
@@ -430,16 +786,17 @@ export class CodingWorkbenchService {
     threadId: string,
     req: {
       id: string | number;
-      kind: 'command' | 'file_change';
+      kind: WorkbenchApprovalRequest['kind'];
       title: string;
       detail: string;
       command?: string;
       filePath?: string;
       cwd?: string;
+      questions?: WorkbenchApprovalRequest['questions'];
     },
-  ): Promise<WorkbenchApprovalDecision> {
+  ): Promise<WorkbenchApprovalResponse> {
     const thread = this.store.getThread(threadId);
-    if (!thread) return Promise.resolve('decline');
+    if (!thread) return Promise.resolve({ decision: 'decline' });
     const approvalId = String(req.id);
     const approval: WorkbenchApprovalRequest = {
       id: approvalId,
@@ -450,31 +807,50 @@ export class CodingWorkbenchService {
       command: req.command,
       filePath: req.filePath,
       cwd: req.cwd,
+      ...(req.questions ? { questions: req.questions } : {}),
       createdAt: Date.now(),
     };
     const itemId = `approval-${approvalId}`;
     this.appendItem(thread, {
       id: itemId,
       kind: 'approval',
+      approvalKind: req.kind,
       title: req.title,
       text: req.detail,
       command: req.command,
       approvalId,
+      ...(req.questions ? { questions: req.questions } : {}),
       status: 'pending',
       createdAt: approval.createdAt,
     });
     thread.pendingApprovals.push(approval);
     thread.status = 'awaiting_approval';
     thread.updatedAt = Date.now();
-    this.emitEvent({ type: 'approval_requested', threadId, approval });
+    this.emit({ type: 'approval_requested', threadId, approval });
     this.emitThreadPatch(thread);
+    this.emitLifecycle({
+      kind: 'waiting_for_user',
+      threadId: thread.id,
+      title: thread.title,
+      projectId: thread.projectId,
+      projectName: this.getProjectName(thread.projectId),
+      branch: thread.branch,
+      engine: thread.engine,
+      approvalId,
+      approvalTitle: req.title,
+      approvalDetail: req.detail.slice(0, 300),
+    });
 
     return new Promise((resolve) => {
       this.pendingApprovals.set(approvalId, { resolve, threadId, itemId });
     });
   }
 
-  resolveApproval(approvalId: string, decision: WorkbenchApprovalDecision): boolean {
+  resolveApproval(
+    approvalId: string,
+    decision: WorkbenchApprovalDecision,
+    answers?: Record<string, string>,
+  ): boolean {
     const entry = this.pendingApprovals.get(approvalId);
     if (!entry) return false;
     this.pendingApprovals.delete(approvalId);
@@ -484,32 +860,42 @@ export class CodingWorkbenchService {
       const item = thread.items.find((i) => i.id === entry.itemId);
       if (item) {
         item.approvalDecision = decision;
+        if (answers) item.answers = answers;
         item.status = decision === 'decline' ? 'declined' : 'approved';
-        this.emitEvent({ type: 'item_upsert', threadId: thread.id, item });
+        this.emit({ type: 'item_upsert', threadId: thread.id, item });
       }
       if (thread.pendingApprovals.length === 0 && thread.status === 'awaiting_approval') {
         thread.status = 'running';
       }
       thread.updatedAt = Date.now();
-      this.emitEvent({ type: 'approval_resolved', threadId: thread.id, approvalId, decision });
+      this.emit({ type: 'approval_resolved', threadId: thread.id, approvalId, decision, answers });
       this.emitThreadPatch(thread);
     }
-    entry.resolve(decision);
+    entry.resolve({ decision, answers });
     return true;
   }
 
-  private startClaudeTurn(thread: WorkbenchThread, executable: string, prompt: string): void {
+  private startClaudeTurn(
+    thread: WorkbenchThread,
+    executable: string,
+    prompt: string,
+    images: Array<{ filePath: string; name?: string }>,
+  ): void {
     const asstId = `asst-${crypto.randomBytes(4).toString('hex')}`;
+    const reasonId = `reason-${crypto.randomBytes(4).toString('hex')}`;
     const handle = runClaudeStreamTurn({
       executable,
       cwd: thread.cwd,
       prompt,
+      images,
       permissionMode: thread.permissionMode,
       model: thread.model,
       externalSessionId: thread.externalSessionId,
       callbacks: {
         onSessionId: (id) => {
           thread.externalSessionId = id;
+          if (!thread.externalSessionIds) thread.externalSessionIds = {};
+          thread.externalSessionIds.claude = id;
         },
         onTextDelta: (text) => {
           let existing = thread.items.find((i) => i.id === asstId);
@@ -518,7 +904,16 @@ export class CodingWorkbenchService {
             this.appendItem(thread, existing);
           }
           existing.text += text;
-          this.emitEvent({ type: 'item_delta', threadId: thread.id, itemId: asstId, delta: text });
+          this.emit({ type: 'item_delta', threadId: thread.id, itemId: asstId, delta: text });
+        },
+        onReasoningDelta: (text) => {
+          let existing = thread.items.find((i) => i.id === reasonId);
+          if (!existing) {
+            existing = { id: reasonId, kind: 'reasoning', text: '', status: 'streaming', createdAt: Date.now() };
+            this.appendItem(thread, existing);
+          }
+          existing.text += text;
+          this.emit({ type: 'item_delta', threadId: thread.id, itemId: reasonId, delta: text });
         },
         onToolUse: (name, detail) => {
           this.appendItem(thread, {
@@ -542,9 +937,27 @@ export class CodingWorkbenchService {
               createdAt: Date.now(),
             });
           }
+          const startedAt = this.turnStartedAt.get(thread.id);
+          this.turnStartedAt.delete(thread.id);
+          const elapsedSec = startedAt ? Math.max(0, Math.round((Date.now() - startedAt) / 1000)) : undefined;
+          const latestAssistant = [...thread.items].reverse().find((i) => i.kind === 'assistant');
+
           void this.store.save();
-          this.emitEvent({ type: 'turn_completed', threadId: thread.id, status, error });
+          this.emit({ type: 'turn_completed', threadId: thread.id, status, error });
           this.emitThreadPatch(thread);
+          if (status === 'completed' || status === 'failed') {
+            this.emitLifecycle({
+              kind: 'task_done',
+              threadId: thread.id,
+              title: thread.title,
+              projectId: thread.projectId,
+              projectName: this.getProjectName(thread.projectId),
+              branch: thread.branch,
+              engine: thread.engine,
+              elapsedSec,
+              latestReply: latestAssistant?.text.slice(0, 400) || error,
+            });
+          }
         },
       },
     });
@@ -562,7 +975,6 @@ export class CodingWorkbenchService {
     if (codex && thread?.externalSessionId && codex.turnId) {
       await codex.client.interruptTurn(thread.externalSessionId, codex.turnId);
     }
-    // Decline any open approvals for this thread.
     for (const [id, entry] of this.pendingApprovals) {
       if (entry.threadId === threadId) {
         this.resolveApproval(id, 'decline');
@@ -583,6 +995,13 @@ export class CodingWorkbenchService {
     return getGitDiff(thread.cwd);
   }
 
+  async getDiffSummary(threadId: string): Promise<WorkbenchDiffSummary> {
+    await this.store.load();
+    const thread = this.store.getThread(threadId);
+    if (!thread) throw new Error('Thread not found');
+    return getGitDiffSummary(thread.cwd);
+  }
+
   async discardFile(threadId: string, filePath: string): Promise<WorkbenchDiffFile[]> {
     await this.store.load();
     const thread = this.store.getThread(threadId);
@@ -598,15 +1017,141 @@ export class CodingWorkbenchService {
     return commitGitChanges(thread.cwd, message);
   }
 
+  async push(threadId: string, setUpstream = true): Promise<{ branch: string; output: string }> {
+    await this.store.load();
+    const thread = this.store.getThread(threadId);
+    if (!thread) throw new Error('Thread not found');
+    return pushGitBranch(thread.cwd, setUpstream);
+  }
+
+  async createPr(
+    threadId: string,
+    input: { title: string; body?: string; base?: string; draft?: boolean },
+  ): Promise<{ url?: string; output: string }> {
+    await this.store.load();
+    const thread = this.store.getThread(threadId);
+    if (!thread) throw new Error('Thread not found');
+    return createGitPullRequest(thread.cwd, input);
+  }
+
+  async listCheckpoints(threadId: string): Promise<WorkbenchCheckpoint[]> {
+    await this.store.load();
+    const thread = this.store.getThread(threadId);
+    if (!thread) throw new Error('Thread not found');
+    return [...(thread.checkpoints ?? [])];
+  }
+
+  async revertCheckpoint(threadId: string, checkpointId: string): Promise<WorkbenchThread> {
+    await this.store.load();
+    const thread = this.store.getThread(threadId);
+    if (!thread) throw new Error('Thread not found');
+    if (thread.status === 'running') {
+      throw new Error('Cannot revert while a turn is running');
+    }
+    const cp = (thread.checkpoints ?? []).find((c) => c.id === checkpointId);
+    if (!cp) throw new Error('Checkpoint not found');
+    await revertToGitCheckpoint(thread.cwd, cp.treeHash);
+
+    this.appendItem(thread, {
+      id: `sys-${crypto.randomBytes(4).toString('hex')}`,
+      kind: 'system',
+      title: '已回滚检查点',
+      text: `工作区已回滚到第 ${cp.turnIndex} 轮之前的快照：${cp.label}`,
+      createdAt: Date.now(),
+    });
+    thread.updatedAt = Date.now();
+    await this.store.save();
+    this.emitThreadPatch(thread);
+    return thread;
+  }
+
+  async sendReviewComment(threadId: string, input: WorkbenchReviewCommentInput): Promise<void> {
+    const end = input.endLine && input.endLine >= input.startLine ? input.endLine : input.startLine;
+    const range = end > input.startLine ? `L${input.startLine}-L${end}` : `L${input.startLine}`;
+    const excerpt = input.codeExcerpt?.trim() ? `\n\`\`\`\n${input.codeExcerpt.trim().slice(0, 1200)}\n\`\`\`\n` : '\n';
+    const prompt = `Code review comment on \`${input.filePath}\` (${range}, ${input.side ?? 'new'} side):${excerpt}${input.comment.trim()}\n\nPlease address this review comment directly.`;
+    await this.sendTurn({
+      threadId,
+      prompt,
+      engine: input.engine,
+      model: input.model,
+      effort: input.effort,
+      permissionMode: input.permissionMode,
+    });
+  }
+
+  async openIn(threadId: string, target: 'cursor' | 'vscode' | 'finder' | 'terminal'): Promise<void> {
+    await this.store.load();
+    const thread = this.store.getThread(threadId);
+    if (!thread) throw new Error('Thread not found');
+    await openPathInApp(thread.cwd, target);
+  }
+
+  async listLocalSessions(limit = 40): Promise<WorkbenchLocalSession[]> {
+    return discoverLocalCodexSessions({ limit });
+  }
+
+  async importLocalSession(sessionId: string): Promise<WorkbenchThread> {
+    await this.store.load();
+    const sessions = await discoverLocalCodexSessions({ limit: 150 });
+    const match = sessions.find((s) => s.id === sessionId);
+    if (!match) throw new Error('Local Codex session not found');
+
+    const preview = await readLocalCodexSessionPreview(match.filePath, 100);
+    const cwd = preview.cwd || match.cwd || process.cwd();
+
+    // Ensure a matching project exists
+    let project = this.store.getProjects().find((p) => p.path === cwd);
+    if (!project) {
+      try {
+        project = await this.addProject(cwd);
+      } catch {
+        const git = await detectGitRepo(cwd);
+        project = {
+          id: crypto.randomBytes(6).toString('hex'),
+          name: path.basename(cwd) || cwd,
+          path: cwd,
+          isGitRepo: git.isGitRepo,
+          branch: git.branch ?? preview.branch ?? match.branch,
+          addedAt: Date.now(),
+        };
+        this.store.upsertProject(project);
+      }
+    }
+
+    const now = Date.now();
+    const thread: WorkbenchThread = {
+      id: crypto.randomBytes(8).toString('hex'),
+      projectId: project.id,
+      title: match.title,
+      cwd,
+      branch: preview.branch ?? match.branch ?? project.branch,
+      engine: 'codex',
+      permissionMode: 'acceptEdits',
+      externalSessionId: match.id,
+      externalSessionIds: { codex: match.id },
+      importedFrom: match.filePath,
+      checkpoints: [],
+      status: 'idle',
+      items: preview.items,
+      pendingApprovals: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.store.upsertThread(thread);
+    await this.store.save();
+    return thread;
+  }
+
   async runCommand(
     threadId: string,
     command: string,
-  ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  ): Promise<{ stdout: string; stderr: string; exitCode: number; item: WorkbenchItem }> {
     await this.store.load();
     const thread = this.store.getThread(threadId);
     if (!thread) throw new Error('Thread not found');
     const result = await runOneShotCommand(thread.cwd, command);
-    this.appendItem(thread, {
+    const item: WorkbenchItem = {
       id: `cmd-${crypto.randomBytes(4).toString('hex')}`,
       kind: 'command',
       title: command,
@@ -615,9 +1160,10 @@ export class CodingWorkbenchService {
       exitCode: result.exitCode,
       status: result.exitCode === 0 ? 'completed' : 'failed',
       createdAt: Date.now(),
-    });
+    };
+    this.appendItem(thread, item);
     await this.store.save();
-    return result;
+    return { ...result, item };
   }
 
   private appendItem(thread: WorkbenchThread, item: WorkbenchItem): void {
@@ -625,7 +1171,7 @@ export class CodingWorkbenchService {
     if (thread.items.length > 500) {
       thread.items = thread.items.slice(-500);
     }
-    this.emitEvent({ type: 'item_upsert', threadId: thread.id, item });
+    this.emit({ type: 'item_upsert', threadId: thread.id, item });
   }
 
   private upsertItem(thread: WorkbenchThread, item: WorkbenchItem): void {
@@ -635,12 +1181,13 @@ export class CodingWorkbenchService {
     if (thread.items.length > 500) {
       thread.items = thread.items.slice(-500);
     }
-    this.emitEvent({ type: 'item_upsert', threadId: thread.id, item });
+    this.emit({ type: 'item_upsert', threadId: thread.id, item });
   }
 
   private failThread(thread: WorkbenchThread, message: string): void {
     thread.status = 'failed';
     thread.updatedAt = Date.now();
+    this.turnStartedAt.delete(thread.id);
     this.appendItem(thread, {
       id: `err-${crypto.randomBytes(4).toString('hex')}`,
       kind: 'error',
@@ -648,12 +1195,12 @@ export class CodingWorkbenchService {
       createdAt: Date.now(),
     });
     void this.store.save();
-    this.emitEvent({ type: 'turn_completed', threadId: thread.id, status: 'failed', error: message });
+    this.emit({ type: 'turn_completed', threadId: thread.id, status: 'failed', error: message });
     this.emitThreadPatch(thread);
   }
 
   private emitThreadPatch(thread: WorkbenchThread): void {
-    this.emitEvent({
+    this.emit({
       type: 'thread_updated',
       threadId: thread.id,
       thread: {
@@ -665,6 +1212,7 @@ export class CodingWorkbenchService {
         effort: thread.effort,
         permissionMode: thread.permissionMode,
         externalSessionId: thread.externalSessionId,
+        checkpoints: thread.checkpoints,
         pendingApprovals: thread.pendingApprovals,
         updatedAt: thread.updatedAt,
       },
@@ -672,6 +1220,7 @@ export class CodingWorkbenchService {
   }
 
   dispose(): void {
+    this.ptyManager.dispose();
     for (const [, session] of this.codexSessions) {
       session.client.close();
     }

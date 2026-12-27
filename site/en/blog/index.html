@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en" data-page="en-blog">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Engineering Blog · RokBot</title>
+  <meta name="description" content="Deep-dives and runtime architecture notes from the RokBot team on building reliable, socially aware, self-hosted AI agents." />
+  <meta name="color-scheme" content="light dark" />
+  <link rel="canonical" href="https://rokbot.cosfoc.com/en/blog/" />
+  <link rel="alternate" hreflang="en" href="https://rokbot.cosfoc.com/en/blog/" />
+  <link rel="alternate" hreflang="zh-CN" href="https://rokbot.cosfoc.com/blog/" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="icon" type="image/png" href="/favicon.png" />
+  <script src="/theme.js"></script>
+  <script src="/lang.js"></script>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="/en/"><img src="/img/icon.png" alt="RokBot Logo" /><span>RokBot</span></a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="/en/">Home</a>
+        <a href="/en/#showcase">Experience</a>
+        <a href="/en/#downloads">Downloads</a>
+        <a href="/en/changelog/">Changelog</a>
+        <a href="/en/blog/" style="color:var(--ink);font-weight:650;">Blog</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="icon-btn" href="/blog/" data-lang-switch="zh" aria-label="切换到简体中文">中文</a>
+        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="section">
+    <div class="container">
+      <div class="section-head">
+        <h2>Engineering Blog</h2>
+        <p>Kernel architecture notes, real trade-offs, and runtime lessons from building RokBot.</p>
+      </div>
+
+      <div class="blog-list">
+        <a class="blog-card" href="/en/blog/7-agent-runtime-patterns/">
+          <div class="blog-card-meta">
+            <span class="blog-tag">Agent Kernel</span>
+            <span class="blog-tag">Architecture</span>
+            <span>2026-12-27</span>
+            <span>·</span>
+            <span>8 min read</span>
+          </div>
+          <h3 class="blog-card-title">How We Architected AI Agents to Feel Smart, Socially Aware, and Pleasant to Live With (7 Kernel-Level Patterns)</h3>
+          <p class="blog-card-desc">
+            Most open-source agents stop at a ReAct loop bolted onto 40 tools. Here are seven concrete runtime mechanisms from RokBot's kernel — unbacked-promise guards, silence-first proactive backoff, fast/slow mid-turn steering, multi-bot group etiquette, 10-field learning approval contracts, crash-safe continuity, and zero-friction input suggestions.
+          </p>
+          <span class="blog-read-more">Read article →</span>
+        </a>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer-mini">
+    <div class="container">
+      <a href="/en/">RokBot Home</a> · <a href="/en/#showcase">Live Web Demo</a> · <a href="https://github.com/hongfaqiu/rokbot" target="_blank" rel="noopener">GitHub</a> · <a href="/blog/">中文博客</a>
+    </div>
+  </footer>
+</body>
+</html>

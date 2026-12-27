@@ -1,5 +1,6 @@
 // Safe Local <-> Box Chromium shared browser session sync (cookies + localStorage).
 // Strictly zero dependencies; directly unit-testable from Vitest.
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -99,17 +100,20 @@ export function validateSharedBrowserPayload(payload, { allowPrivate = false } =
     if (!hostMatchesAllowed(domain, allowedHosts, { allowPrivate })) {
       return { ok: false, error: `Cookie domain ${domain} is outside allowedHosts` };
     }
+    const secure = Boolean(c.secure);
     const norm = {
       name,
       value,
       domain,
       path: pathVal.startsWith("/") ? pathVal : "/",
-      secure: Boolean(c.secure),
+      secure,
       httpOnly: Boolean(c.httpOnly),
       sameSite:
-        c.sameSite === "Strict" || c.sameSite === "Lax" || c.sameSite === "None"
-          ? c.sameSite
-          : "Lax",
+        c.sameSite === "Strict"
+          ? "Strict"
+          : c.sameSite === "None" && secure
+            ? "None"
+            : "Lax",
     };
     if (Number.isFinite(Number(c.expires)) && Number(c.expires) > 0) {
       norm.expires = Math.floor(Number(c.expires));
@@ -222,6 +226,34 @@ async function readStdin() {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+async function ensureCdpBrowser(port) {
+  try {
+    const info = await cdpHttpJson(port, "/json/version", 2500);
+    if (info && info.webSocketDebuggerUrl) return info;
+  } catch (_) {}
+
+  if (fs.existsSync("/usr/local/bin/chromium-box")) {
+    try {
+      const child = spawn("/usr/local/bin/chromium-box", ["about:blank"], {
+        env: { ...process.env, DISPLAY: process.env.DISPLAY || ":1", CHROMIUM_CDP_PORT: String(port) },
+        stdio: "ignore",
+        detached: true,
+      });
+      child.unref();
+    } catch (_) {}
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      try {
+        const info = await cdpHttpJson(port, "/json/version", 1000);
+        if (info && info.webSocketDebuggerUrl) return info;
+      } catch (_) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+  }
+  return null;
+}
+
 async function runCli() {
   const args = process.argv.slice(2);
   const mode = args[0];
@@ -229,7 +261,7 @@ async function runCli() {
   const port = portIdx >= 0 ? Number(args[portIdx + 1] || 9222) : 9222;
   const hostsIdx = args.indexOf("--hosts");
 
-  const versionInfo = await cdpHttpJson(port, "/json/version", 2500);
+  const versionInfo = await ensureCdpBrowser(port);
   const browserWs = versionInfo && versionInfo.webSocketDebuggerUrl;
   if (!browserWs) throw new Error(`Chromium CDP unavailable on port ${port}`);
 

@@ -23,6 +23,7 @@ struct PairingView: View {
     @State private var isScanningLAN: Bool = false
     @State private var keepPreviousAccount: Bool = false
     @State private var hostURL: String = "http://127.0.0.1:18990"
+    @State private var scannedTailcatLink: String? = nil
     @State private var username: String = "admin"
     @State private var password: String = ""
     @State private var showPassword: Bool = false
@@ -911,6 +912,10 @@ struct PairingView: View {
             hostURL = url
             showSignInForm = true
         }
+        if let tc = params.tailcat, !tc.isEmpty {
+            scannedTailcatLink = tc
+            isTailcat = true
+        }
         if let user = params.username, !user.isEmpty {
             username = user
             showSignInForm = true
@@ -956,12 +961,30 @@ struct PairingView: View {
             } else if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 focusedField = .username
             }
-        } else if params.tailcat != nil {
-            RokBotHaptics.reject()
-            errorText = L10n.t(
-                "检测到纯 Tailcat 二维码，当前 iOS 端请扫描 Host「扫码连接」二维码或填写 HTTP/HTTPS 地址。",
-                "Detected a Tailcat-only QR code. Please scan the Host Connect QR or enter an HTTP(S) Host URL on iOS."
-            )
+        } else if let tc = params.tailcat, !tc.isEmpty {
+            if TailcatRuntimeRegistry.current().isAvailable {
+                hostURL = tc
+                scannedTailcatLink = tc
+                isTailcat = true
+                showSignInForm = true
+                errorText = nil
+                logoState = .idle
+                RokBotHaptics.confirm()
+                session.showToast(L10n.t("已填入 Tailcat 连接信息", "Tailcat connection details filled"))
+                if params.auto && (params.password != nil || params.token != nil) {
+                    Task { await session.performAutoConnect(params) }
+                } else if !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && password.isEmpty {
+                    focusedField = .password
+                } else if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    focusedField = .username
+                }
+            } else {
+                RokBotHaptics.reject()
+                errorText = L10n.t(
+                    "检测到纯 Tailcat 二维码，当前构建未内置 Tailcat 运行时，请扫描 Host「扫码连接」二维码或填写 HTTP/HTTPS 地址。",
+                    "Detected a Tailcat-only QR code. This build does not bundle the Tailcat runtime; please scan the Host Connect QR or enter an HTTP(S) Host URL."
+                )
+            }
         } else if fromQR {
             RokBotHaptics.reject()
             session.showToast(L10n.t("未识别到有效的 RokBot 连接二维码", "Unrecognized RokBot QR code"))
@@ -1007,7 +1030,8 @@ struct PairingView: View {
                 hostURLString: hostURL,
                 username: username,
                 password: password,
-                preferTailcat: isTailcat
+                preferTailcat: isTailcat,
+                explicitTailcatLink: scannedTailcatLink
             )
             keepPreviousAccount = false
             showSignInForm = false

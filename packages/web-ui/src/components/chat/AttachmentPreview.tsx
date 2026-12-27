@@ -31,6 +31,13 @@ import {
 } from 'lucide-react';
 import { bi, formatBytes } from '@/lib/i18n';
 import { loadAttachmentBlobUrlViaChunks } from '@/lib/legacy-media-fallback';
+import {
+  appendThumbnailWidthParam,
+  getMemoryMediaUrl,
+  readCachedMediaBlobUrl,
+  setMemoryMediaUrl,
+  writeCachedMediaDataUrl,
+} from '@/lib/media-cache';
 import { resolveEffectiveTheme } from '@/lib/theme';
 import { useSessionStore } from '@/stores/session-store';
 import { api } from '@/transport';
@@ -1108,7 +1115,7 @@ export interface FanImageItem {
   name: string;
 }
 
-export const ImageFanPile: React.FC<{
+const ImageFanPileInner: React.FC<{
   agentId: string;
   images: FanImageItem[];
   onOpenIndex: (index: number, resolvedUrls: string[]) => void;
@@ -1118,27 +1125,79 @@ export const ImageFanPile: React.FC<{
   const [frontIndex, setFrontIndex] = useState(0);
   const [gridOpen, setGridOpen] = useState(false);
   const swipeStartXRef = useRef<number | null>(null);
+  const fallbackTriedRef = useRef<Set<string>>(new Set());
 
   const count = images.length;
   const safeFront = count > 0 ? ((frontIndex % count) + count) % count : 0;
 
-  // Lazily resolve ALL N image URLs (not just 3)
+  const streamInfos = useMemo(
+    () =>
+      images.map((img) => {
+        if (!img.path) {
+          const direct = img.url ? api.transport.assetUrl(img.url) : '';
+          return { fullUrl: direct, thumbUrl: direct, preferDesktopStream: false };
+        }
+        const fullUrl = api.transport.assetUrl(
+          `/local/attachments/stream?agentId=${encodeURIComponent(agentId)}&path=${encodeURIComponent(img.path)}`,
+        );
+        const thumbUrl = appendThumbnailWidthParam(fullUrl, 480);
+        return {
+          fullUrl,
+          thumbUrl,
+          preferDesktopStream: thumbUrl.startsWith('rokbot-host://'),
+        };
+      }),
+    [agentId, images],
+  );
+
+  useEffect(() => {
+    fallbackTriedRef.current.clear();
+  }, [agentId, images]);
+
+  // Desktop streams render thumbnails immediately without RPC; web/legacy lazily resolves visible fan slots first.
   useEffect(() => {
     let cancelled = false;
-    images.forEach((img, idx) => {
+    const targetIndices = gridOpen
+      ? images.map((_, i) => i)
+      : count > 0
+        ? Array.from(
+            new Set([safeFront, (safeFront + 1) % count, (safeFront + 2) % count]),
+          )
+        : [];
+
+    targetIndices.forEach((idx) => {
+      const img = images[idx];
+      if (!img) return;
       if (img.url && /^(?:data:|blob:)/i.test(img.url)) {
         setResolvedMap((prev) => (prev[idx] ? prev : { ...prev, [idx]: img.url! }));
         return;
       }
       if (img.path) {
-        void api
-          .readAttachmentImage(img.path, agentId)
-          .then((res) => {
+        const info = streamInfos[idx];
+        if (info?.preferDesktopStream) {
+          return;
+        }
+        const cacheKey = `img:${agentId}:${img.path}`;
+        const memHit = getMemoryMediaUrl(cacheKey);
+        if (memHit) {
+          setResolvedMap((prev) => (prev[idx] === memHit ? prev : { ...prev, [idx]: memHit }));
+          return;
+        }
+        void (async () => {
+          const persisted = await readCachedMediaBlobUrl(cacheKey);
+          if (cancelled) return;
+          if (persisted) {
+            setResolvedMap((prev) => (prev[idx] ? prev : { ...prev, [idx]: persisted }));
+            return;
+          }
+          try {
+            const res = await api.readAttachmentImage(img.path!, agentId);
             if (!cancelled && res?.dataUrl) {
+              setMemoryMediaUrl(cacheKey, res.dataUrl);
+              void writeCachedMediaDataUrl(cacheKey, res.dataUrl);
               setResolvedMap((prev) => ({ ...prev, [idx]: res.dataUrl }));
             }
-          })
-          .catch(() => {
+          } catch {
             if (!cancelled && img.path) {
               const fallback = img.url
                 ? api.transport.assetUrl(img.url)
@@ -1147,7 +1206,8 @@ export const ImageFanPile: React.FC<{
                   );
               setResolvedMap((prev) => ({ ...prev, [idx]: fallback }));
             }
-          });
+          }
+        })();
         return;
       }
       if (img.url) {
@@ -1158,7 +1218,43 @@ export const ImageFanPile: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [agentId, images]);
+  }, [agentId, count, gridOpen, images, safeFront, streamInfos]);
+
+  const getDisplaySrc = useCallback(
+    (idx: number): string | undefined => {
+      const override = resolvedMap[idx];
+      if (override) return override;
+      const info = streamInfos[idx];
+      if (info?.preferDesktopStream) return info.thumbUrl;
+      return undefined;
+    },
+    [resolvedMap, streamInfos],
+  );
+
+  const handleFanImageError = useCallback(
+    (idx: number) => {
+      const img = images[idx];
+      const info = streamInfos[idx];
+      if (!img?.path || !info?.preferDesktopStream) return;
+      const key = `${agentId}:${img.path}:${idx}`;
+      if (fallbackTriedRef.current.has(key)) return;
+      fallbackTriedRef.current.add(key);
+      void api
+        .readAttachmentImage(img.path, agentId)
+        .then((res) => {
+          if (res?.dataUrl) {
+            const cacheKey = `img:${agentId}:${img.path}`;
+            setMemoryMediaUrl(cacheKey, res.dataUrl);
+            void writeCachedMediaDataUrl(cacheKey, res.dataUrl);
+            setResolvedMap((prev) => ({ ...prev, [idx]: res.dataUrl }));
+          }
+        })
+        .catch(() => {
+          // ignore
+        });
+    },
+    [agentId, images, streamInfos],
+  );
 
   const cycle = useCallback(
     (delta: number) => {
@@ -1168,7 +1264,13 @@ export const ImageFanPile: React.FC<{
     [count],
   );
 
-  const resolvedUrls = images.map((_, i) => resolvedMap[i] ?? '');
+  const resolvedUrls = images.map((_, i) => {
+    const override = resolvedMap[i];
+    if (override) return override;
+    const info = streamInfos[i];
+    if (info?.preferDesktopStream) return info.fullUrl;
+    return '';
+  });
 
   // Monotonic fan geometry: back-left (-5deg), back-right (+4deg), front (0deg, zIndex: 4)
   const fanSlots: Array<{ imgIdx: number; zIndex: number; transform: string }> = [];
@@ -1213,7 +1315,7 @@ export const ImageFanPile: React.FC<{
       >
         {fanSlots.map(({ imgIdx, zIndex, transform }) => {
           const img = images[imgIdx]!;
-          const src = resolvedMap[imgIdx];
+          const src = getDisplaySrc(imgIdx);
           const isFront = imgIdx === safeFront;
           return (
             <button
@@ -1225,7 +1327,13 @@ export const ImageFanPile: React.FC<{
               className="absolute inset-2 rounded-[16px] overflow-hidden border-2 border-[var(--rok-bg-paper)] shadow-md bg-[var(--rok-bg-card)] transition-transform duration-200 cursor-zoom-in focus:outline-none hover:scale-[1.02]"
             >
               {src ? (
-                <img src={src} alt={img.name} className="w-full h-full object-cover" />
+                <img
+                  src={src}
+                  alt={img.name}
+                  decoding="async"
+                  onError={() => handleFanImageError(imgIdx)}
+                  className="w-full h-full object-cover"
+                />
               ) : (
                 <div className="w-full h-full rok-shimmer" />
               )}
@@ -1288,7 +1396,7 @@ export const ImageFanPile: React.FC<{
       >
         <div className="p-4 grid grid-cols-2 sm:grid-cols-3 gap-2.5 max-h-[65vh] overflow-y-auto">
           {images.map((img, idx) => {
-            const src = resolvedMap[idx];
+            const src = getDisplaySrc(idx);
             return (
               <button
                 key={`${img.path ?? img.url ?? img.name}-${idx}`}
@@ -1301,7 +1409,13 @@ export const ImageFanPile: React.FC<{
                 className="aspect-square rounded-[12px] overflow-hidden border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)] cursor-zoom-in hover:opacity-90 transition"
               >
                 {src ? (
-                  <img src={src} alt={img.name} className="w-full h-full object-cover" />
+                  <img
+                    src={src}
+                    alt={img.name}
+                    decoding="async"
+                    onError={() => handleFanImageError(idx)}
+                    className="w-full h-full object-cover"
+                  />
                 ) : (
                   <div className="w-full h-full rok-shimmer" />
                 )}
@@ -1313,3 +1427,6 @@ export const ImageFanPile: React.FC<{
     </>
   );
 };
+
+export const ImageFanPile = React.memo(ImageFanPileInner);
+ImageFanPile.displayName = 'ImageFanPile';

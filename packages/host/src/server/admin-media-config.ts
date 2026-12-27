@@ -1,3 +1,4 @@
+import type { ModelProvider } from '@rokbot/protocol';
 import type { HostDatabase } from '../storage/db.js';
 import { resolveActiveProviderCredentials } from '../kernel/router.js';
 import type {
@@ -12,8 +13,30 @@ import type {
   WebServicesFileConfig,
 } from './external-services.js';
 
-export const MEDIA_SECTION_KEYS = ['realtimeVoice', 'stt', 'tts', 'imageGen', 'videoGen', 'webSearch'] as const;
-export type MediaSectionKey = (typeof MEDIA_SECTION_KEYS)[number];
+import {
+  deriveMediaEndpointForProvider,
+  detectMediaProviderKind,
+  getMediaProviderDescriptor,
+  getOriginOrCleanBase,
+  getWebSearchProviderDescriptor,
+  MEDIA_SECTION_EXTRA_ENDPOINT_KEY,
+  MEDIA_SECTION_KEYS,
+  normalizeWebSearchBaseUrl,
+  resolveImageProviderEntry,
+  resolveMediaProviderId,
+  resolveVideoProviderEntry,
+  SUPPORTED_WEB_SEARCH_ADAPTERS,
+  type MediaSectionKey,
+} from './media-provider-registry.js';
+
+export {
+  deriveMediaEndpointForProvider,
+  detectMediaProviderKind,
+  getOriginOrCleanBase,
+  MEDIA_SECTION_KEYS,
+  SUPPORTED_WEB_SEARCH_ADAPTERS,
+  type MediaSectionKey,
+};
 
 export interface MediaConnectionEntry {
   id: string;
@@ -107,93 +130,6 @@ export const DEFAULT_MEDIA_CONFIG: Record<MediaSectionKey, Record<string, unknow
     maxResults: 5,
   },
 };
-
-export const SUPPORTED_WEB_SEARCH_ADAPTERS = new Set([
-  'deepseek-tools',
-  'responses-search',
-  'tavily',
-  'brave',
-  'serper',
-  'duckduckgo',
-  'exa',
-  'http-json',
-  'anthropic-tools',
-]);
-
-export function detectMediaProviderKind(
-  baseUrl: string,
-  oauthProviderId?: string,
-  providerId?: string,
-): string {
-  const base = (baseUrl || '').toLowerCase();
-  const oid = (oauthProviderId || '').toLowerCase();
-  const pid = (providerId || '').toLowerCase();
-  if (oid === 'openai-codex' || base.includes('chatgpt.com/backend-api/codex')) return 'openai-codex';
-  if (base.includes('openrouter.ai') || pid.includes('openrouter')) return 'openrouter';
-  if (base.includes('fish.audio') || pid.includes('fish-audio') || pid.includes('fishaudio')) return 'fish';
-  if (base.includes('elevenlabs.io') || pid.includes('elevenlabs')) return 'elevenlabs';
-  if (base.includes('deepgram.com') || pid.includes('deepgram')) return 'deepgram';
-  if (base.includes('fal.run') || base.includes('fal.ai') || pid.includes('fal-ai')) return 'fal';
-  if (base.includes('replicate.com') || pid.includes('replicate')) return 'replicate';
-  if (base.includes('groq.com') || pid.includes('groq')) return 'groq';
-  return 'openai';
-}
-
-export function getOriginOrCleanBase(cleanBase: string): string {
-  try {
-    return new URL(cleanBase).origin;
-  } catch {
-    return cleanBase.replace(/\/v1$/i, '');
-  }
-}
-
-export function deriveMediaEndpointForProvider(
-  kind: MediaSectionKey,
-  providerKind: string,
-  cleanBase: string,
-): { baseUrl: string; endpoint: string; url?: string } {
-  const origin = getOriginOrCleanBase(cleanBase);
-  if (kind === 'tts') {
-    if (/\/(tts|audio\/speech|text-to-speech)$/i.test(cleanBase)) {
-      return { baseUrl: cleanBase, endpoint: cleanBase };
-    }
-    if (providerKind === 'fish') return { baseUrl: cleanBase, endpoint: `${origin}/v1/tts` };
-    if (providerKind === 'elevenlabs') return { baseUrl: cleanBase, endpoint: `${cleanBase}/text-to-speech` };
-    return { baseUrl: cleanBase, endpoint: `${cleanBase}/audio/speech` };
-  }
-  if (kind === 'stt') {
-    if (/\/(transcriptions|asr|listen|transcribe)$/i.test(cleanBase)) {
-      return { baseUrl: cleanBase, endpoint: cleanBase };
-    }
-    if (providerKind === 'fish') return { baseUrl: cleanBase, endpoint: `${origin}/v1/asr` };
-    if (providerKind === 'openai-codex') {
-      return { baseUrl: cleanBase, endpoint: 'https://chatgpt.com/backend-api/transcribe' };
-    }
-    if (providerKind === 'deepgram') return { baseUrl: cleanBase, endpoint: `${cleanBase}/listen` };
-    return { baseUrl: cleanBase, endpoint: `${cleanBase}/audio/transcriptions` };
-  }
-  if (kind === 'imageGen') {
-    if (/\/(images\/generations|responses|chat\/completions)$/i.test(cleanBase)) {
-      return { baseUrl: cleanBase, endpoint: cleanBase };
-    }
-    if (providerKind === 'openrouter') return { baseUrl: cleanBase, endpoint: `${cleanBase}/chat/completions` };
-    if (providerKind === 'openai-codex') return { baseUrl: cleanBase, endpoint: `${cleanBase}/responses` };
-    if (providerKind === 'fal') return { baseUrl: cleanBase, endpoint: cleanBase };
-    return { baseUrl: cleanBase, endpoint: `${cleanBase}/images/generations` };
-  }
-  if (kind === 'videoGen') {
-    if (/\/videos$/i.test(cleanBase)) {
-      return { baseUrl: cleanBase, endpoint: cleanBase };
-    }
-    return { baseUrl: cleanBase, endpoint: `${cleanBase}/videos` };
-  }
-  if (kind === 'realtimeVoice') {
-    const wsBase = cleanBase.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
-    const wsUrl = wsBase.endsWith('/realtime') ? wsBase : `${wsBase}/realtime`;
-    return { baseUrl: wsUrl, endpoint: wsUrl, url: wsUrl };
-  }
-  return { baseUrl: cleanBase, endpoint: cleanBase };
-}
 
 function stripSectionMeta(sec: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
@@ -344,6 +280,17 @@ export function redactMediaConfig(stored: Record<string, unknown>): Record<strin
   return out;
 }
 
+function normalizeCustomHeaders(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim();
+    const val = typeof v === 'string' ? v.trim() : '';
+    if (key && val) out[key] = val;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function resolveSingleConnectionFromModelProvider(
   db: HostDatabase,
   kind: MediaSectionKey,
@@ -351,7 +298,6 @@ function resolveSingleConnectionFromModelProvider(
   incomingSec: Record<string, unknown>,
 ): Record<string, unknown> {
   const merged = mergeMediaSection(existingSec, incomingSec);
-  if (kind === 'webSearch') return merged;
 
   const hasProviderIdProp = Object.prototype.hasOwnProperty.call(incomingSec, 'providerId');
   const prevProvId = typeof existingSec.providerId === 'string' ? existingSec.providerId.trim() : '';
@@ -364,6 +310,7 @@ function resolveSingleConnectionFromModelProvider(
     delete merged.providerId;
     delete merged.providerName;
     delete merged.oauthAccountId;
+    delete merged.headers;
     if (incomingSec.clearApiKey === true || (providerChanged && !incomingSec.apiKey)) {
       merged.apiKey = '';
     }
@@ -381,8 +328,11 @@ function resolveSingleConnectionFromModelProvider(
   }
 
   const cleanBase = prov.baseUrl.replace(/\/+$/, '');
-  const providerKind = detectMediaProviderKind(cleanBase, prov.oauthProviderId, prov.id);
-  const derived = deriveMediaEndpointForProvider(kind, providerKind, cleanBase);
+  const extraEpKey = MEDIA_SECTION_EXTRA_ENDPOINT_KEY[kind];
+  const explicitProvEndpoint =
+    prov.extraEndpoints && typeof prov.extraEndpoints[extraEpKey] === 'string'
+      ? prov.extraEndpoints[extraEpKey]!.trim()
+      : '';
   const explicitBaseOverride =
     !providerChanged &&
     typeof incomingSec.baseUrl === 'string' &&
@@ -396,15 +346,65 @@ function resolveSingleConnectionFromModelProvider(
 
   merged.providerId = prov.id;
   merged.providerName = prov.name;
-  merged.provider = providerKind;
-  if (providerChanged || !explicitBaseOverride) {
-    merged.baseUrl = derived.baseUrl;
-    if (derived.url) merged.url = derived.url;
-    else if (kind !== 'realtimeVoice') delete merged.url;
+
+  if (kind === 'webSearch') {
+    const curWsProv = typeof merged.provider === 'string' ? merged.provider.trim().toLowerCase() : '';
+    if (!curWsProv || curWsProv === 'duckduckgo') {
+      merged.provider = cleanBase.toLowerCase().includes('deepseek.com') ? 'deepseek-tools' : 'responses-search';
+    }
+    if (providerChanged || !explicitBaseOverride) {
+      merged.baseUrl = cleanBase;
+    }
+    if (providerChanged || !explicitEpOverride) {
+      merged.endpoint = explicitProvEndpoint || cleanBase;
+      if (explicitProvEndpoint) {
+        merged.baseUrl = explicitProvEndpoint;
+      }
+    }
+  } else {
+    const detectedKind = detectMediaProviderKind(cleanBase, prov.oauthProviderId, prov.id);
+    const incomingExplicitProv =
+      typeof incomingSec.provider === 'string' && incomingSec.provider.trim()
+        ? incomingSec.provider.trim().toLowerCase()
+        : '';
+    const existingExplicitProv =
+      typeof existingSec.provider === 'string' && existingSec.provider.trim()
+        ? existingSec.provider.trim().toLowerCase()
+        : '';
+    const isBuiltinFallback = (p: string) => p === '' || p === 'host-native' || p === 'demo';
+    const providerKind =
+      !providerChanged && incomingExplicitProv && !isBuiltinFallback(incomingExplicitProv)
+        ? resolveMediaProviderId(incomingExplicitProv, cleanBase, prov.oauthProviderId, prov.id)
+        : !providerChanged && !isBuiltinFallback(existingExplicitProv)
+          ? resolveMediaProviderId(existingExplicitProv, cleanBase, prov.oauthProviderId, prov.id)
+          : detectedKind;
+    const provDesc = getMediaProviderDescriptor(providerKind);
+    const derived = deriveMediaEndpointForProvider(kind, providerKind, cleanBase);
+    merged.provider = providerKind;
+    if (providerChanged || !explicitBaseOverride) {
+      const baseFromExtra = explicitProvEndpoint
+        ? deriveMediaEndpointForProvider(kind, providerKind, explicitProvEndpoint).baseUrl
+        : '';
+      merged.baseUrl = baseFromExtra || derived.baseUrl;
+      if (derived.url) merged.url = derived.url;
+      else if (kind !== 'realtimeVoice') delete merged.url;
+    }
+    if (providerChanged || !explicitEpOverride) {
+      merged.endpoint = explicitProvEndpoint || derived.endpoint;
+      if (kind === 'realtimeVoice' && explicitProvEndpoint) {
+        merged.url = explicitProvEndpoint;
+        merged.baseUrl = explicitProvEndpoint;
+      }
+    }
+    if (kind === 'tts' && provDesc?.tts?.clearRedundantVoice && typeof merged.voice === 'string' && merged.voice.trim()) {
+      merged.referenceId = merged.voice.trim();
+    }
   }
-  if (providerChanged || !explicitEpOverride) {
-    merged.endpoint = derived.endpoint;
-  }
+
+  const provHeaders = normalizeCustomHeaders(prov.headers);
+  if (provHeaders) merged.headers = provHeaders;
+  else delete merged.headers;
+
   if (prov.authType === 'oauth' && prov.oauthAccountId) {
     merged.oauthAccountId = prov.oauthAccountId;
     delete merged.apiKey;
@@ -414,9 +414,6 @@ function resolveSingleConnectionFromModelProvider(
     if (!incomingSec.apiKey) {
       merged.apiKey = activeKey;
     }
-  }
-  if (kind === 'tts' && providerKind === 'fish' && typeof merged.voice === 'string' && merged.voice.trim()) {
-    merged.referenceId = merged.voice.trim();
   }
   return merged;
 }
@@ -549,7 +546,6 @@ export function resolveAllAdminMediaSectionsLive(db: HostDatabase): Record<strin
   const cur = normalizeMediaConfig(raw);
   const next: Record<string, unknown> = { ...cur };
   for (const key of MEDIA_SECTION_KEYS) {
-    if (key === 'webSearch') continue;
     next[key] = resolveMediaSectionFromModelProvider(
       db,
       key,
@@ -560,6 +556,125 @@ export function resolveAllAdminMediaSectionsLive(db: HostDatabase): Record<strin
   return next;
 }
 
+export function promoteMediaConnectionToUnifiedProvider(
+  db: HostDatabase,
+  kind: MediaSectionKey,
+  connectionId?: string,
+  overrideName?: string,
+): { ok: true; providerId: string; providerName: string; mediaConfig: Record<string, unknown> } {
+  const curRaw = db.getJsonScope<Record<string, unknown>>('media_config', {});
+  const cur = normalizeMediaConfig(curRaw);
+  const sec = (cur[kind] ?? {}) as Record<string, unknown>;
+  const conns = getResolvedConnections(sec);
+  const idx = connectionId
+    ? conns.findIndex((c) => c.id === connectionId)
+    : 0;
+  const targetIdx = idx >= 0 ? idx : 0;
+  const conn = conns[targetIdx] ?? conns[0]!;
+  const rawEndpoint = (typeof conn.endpoint === 'string' && conn.endpoint.trim()) || '';
+  const rawBase = (typeof conn.baseUrl === 'string' && conn.baseUrl.trim()) || rawEndpoint;
+  if (!rawBase) {
+    throw new Error('Standalone connection has no baseUrl or endpoint to promote');
+  }
+
+  let baseOrigin = rawBase.replace(/\/+$/, '');
+  try {
+    const parsed = new URL(rawBase);
+    baseOrigin = parsed.pathname && parsed.pathname !== '/'
+      ? rawBase.replace(/\/(tts|asr|audio\/speech|audio\/transcriptions|images\/generations|chat\/completions|videos|text-to-speech|speech-to-text|listen|v1\/tools\/search|search)\/?$/i, '').replace(/\/+$/, '') || parsed.origin
+      : parsed.origin;
+  } catch {
+    // keep rawBase
+  }
+  const extraEpKey = MEDIA_SECTION_EXTRA_ENDPOINT_KEY[kind];
+  const apiKey = typeof conn.apiKey === 'string' ? conn.apiKey.trim() : '';
+  const provHeaders = normalizeCustomHeaders(conn.headers);
+  const detectedName =
+    (overrideName && overrideName.trim()) ||
+    (typeof conn.label === 'string' && conn.label.trim()) ||
+    (typeof conn.providerName === 'string' && conn.providerName.trim()) ||
+    (() => {
+      try {
+        return new URL(baseOrigin).hostname;
+      } catch {
+        return `Custom ${kind}`;
+      }
+    })();
+
+  let boundProviderId = '';
+  let boundProviderName = detectedName;
+
+  db.mutateModelConfig((cfg) => {
+    const normBase = baseOrigin.toLowerCase();
+    const existing = cfg.providers.find((p) => {
+      const pBase = p.baseUrl.replace(/\/+$/, '').toLowerCase();
+      if (pBase !== normBase) return false;
+      const pKey = resolveActiveProviderCredentials(p).apiKey ?? '';
+      return !apiKey || !pKey || apiKey === pKey;
+    });
+
+    if (existing) {
+      boundProviderId = existing.id;
+      boundProviderName = existing.name;
+      const nextExtra = rawEndpoint
+        ? { ...(existing.extraEndpoints ?? {}), [extraEpKey]: rawEndpoint }
+        : existing.extraEndpoints;
+      const nextProv: ModelProvider = {
+        ...existing,
+        ...(apiKey && !resolveActiveProviderCredentials(existing).apiKey ? { apiKey } : {}),
+        ...(nextExtra ? { extraEndpoints: nextExtra } : {}),
+        ...(provHeaders ? { headers: { ...(existing.headers ?? {}), ...provHeaders } } : {}),
+      };
+      return {
+        config: {
+          ...cfg,
+          providers: cfg.providers.map((p) => (p.id === existing.id ? nextProv : p)),
+        },
+      };
+    }
+
+    const existingIds = new Set(cfg.providers.map((p) => p.id));
+    let newId = `prov-${kind}-${Date.now().toString(36)}`;
+    let suffix = 2;
+    while (existingIds.has(newId)) newId = `prov-${kind}-${Date.now().toString(36)}-${suffix++}`;
+    boundProviderId = newId;
+    const newProv: ModelProvider = {
+      id: newId,
+      name: detectedName,
+      apiFormat: 'openai',
+      baseUrl: baseOrigin,
+      ...(apiKey ? { apiKey } : {}),
+      ...(rawEndpoint ? { extraEndpoints: { [extraEpKey]: rawEndpoint } } : {}),
+      ...(provHeaders ? { headers: provHeaders } : {}),
+      enabled: true,
+    };
+    return {
+      config: {
+        ...cfg,
+        providers: [...cfg.providers, newProv],
+      },
+    };
+  });
+
+  const updatedConns = conns.map((c, i) =>
+    i === targetIdx
+      ? {
+          ...c,
+          providerId: boundProviderId,
+          providerName: boundProviderName,
+          ...(rawEndpoint ? { endpoint: rawEndpoint } : {}),
+        }
+      : c,
+  );
+  const nextSec = resolveMediaSectionFromModelProvider(db, kind, sec, {
+    ...sec,
+    connections: updatedConns,
+  });
+  const nextMedia = { ...cur, [kind]: nextSec, updatedAtMs: Date.now() };
+  db.setJsonScope('media_config', nextMedia);
+  return { ok: true, providerId: boundProviderId, providerName: boundProviderName, mediaConfig: nextMedia };
+}
+
 function mapRawVoiceCandidates(
   rawList: unknown,
   defaultProvider: string,
@@ -568,7 +683,8 @@ function mapRawVoiceCandidates(
   return rawList
     .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
     .map((c) => {
-      const id = String(c.id || c.referenceId || c.voice || '').trim();
+      const refVal = String(c.referenceId || c.voice || c.id || '').trim();
+      const id = String(c.id || refVal).trim();
       const name = String(c.name || id).trim();
       const langs = Array.isArray(c.languages) ? c.languages.map(String).filter(Boolean) : undefined;
       const tags = Array.isArray(c.tags)
@@ -580,10 +696,11 @@ function mapRawVoiceCandidates(
       const refId =
         typeof c.referenceId === 'string' && c.referenceId.trim()
           ? c.referenceId.trim()
-          : provider === 'fish'
-            ? id
-            : undefined;
-      const voice = typeof c.voice === 'string' && c.voice.trim() ? c.voice.trim() : id;
+          : refVal;
+      const voice =
+        typeof c.voice === 'string' && c.voice.trim()
+          ? c.voice.trim()
+          : refVal;
       return {
         id,
         name,
@@ -623,6 +740,7 @@ function toSpeechEntry(stt: Record<string, unknown>): Omit<SpeechFileConfig, 'fa
   if (!endpoint && !oauthAccountId && !providerId) {
     return null;
   }
+  const headers = normalizeCustomHeaders(stt.headers);
   return {
     enabled: stt.enabled !== false,
     ...(provider ? { provider } : {}),
@@ -630,6 +748,7 @@ function toSpeechEntry(stt: Record<string, unknown>): Omit<SpeechFileConfig, 'fa
     ...(oauthAccountId ? { oauthAccountId } : {}),
     ...(endpoint ? { endpoint } : {}),
     ...(apiKey && !oauthAccountId ? { apiKey } : {}),
+    ...(headers ? { headers } : {}),
     ...(typeof stt.model === 'string' && stt.model.trim() ? { model: stt.model.trim() } : {}),
     ...(typeof stt.language === 'string' && stt.language.trim() ? { language: stt.language.trim() } : {}),
   };
@@ -653,7 +772,8 @@ function toTtsEntry(tts: Record<string, unknown>): NonNullable<VoiceFileConfig['
 
   let referenceId = typeof tts.referenceId === 'string' ? tts.referenceId.trim() : '';
   let voice = typeof tts.voice === 'string' ? tts.voice.trim() : '';
-  if (provider === 'fish') {
+  const desc = getMediaProviderDescriptor(provider);
+  if (desc?.tts?.clearRedundantVoice) {
     if (!referenceId && voice && voice !== 'alloy') {
       referenceId = voice;
     }
@@ -662,6 +782,7 @@ function toTtsEntry(tts: Record<string, unknown>): NonNullable<VoiceFileConfig['
     }
   }
 
+  const headers = normalizeCustomHeaders(tts.headers);
   return {
     enabled: tts.enabled !== false,
     ...(provider ? { provider } : {}),
@@ -669,6 +790,7 @@ function toTtsEntry(tts: Record<string, unknown>): NonNullable<VoiceFileConfig['
     ...(oauthAccountId ? { oauthAccountId } : {}),
     ...(endpoint ? { endpoint } : {}),
     ...(apiKey && !oauthAccountId ? { apiKey } : {}),
+    ...(headers ? { headers } : {}),
     ...(typeof tts.model === 'string' && tts.model.trim() ? { model: tts.model.trim() } : {}),
     ...(referenceId ? { referenceId } : {}),
     voice,
@@ -755,6 +877,8 @@ export function buildExternalAdminMediaResolver(db: HostDatabase): ExternalAdmin
         const cacheKey = primaryProviderId || primaryProvider;
         const entry =
           (cacheKey ? fetchedCache[cacheKey] : undefined) ??
+          fetchedCache[primaryProvider] ??
+          fetchedCache.default ??
           (primaryProvider === 'fish' ? fetchedCache.fish : undefined);
         if (entry?.voices) {
           candidates = mapRawVoiceCandidates(entry.voices, primaryProvider);
@@ -809,33 +933,28 @@ export function buildExternalAdminMediaResolver(db: HostDatabase): ExternalAdmin
           const img = imgConns[i]!;
           if (img.enabled === false) continue;
           const imgModel = typeof img.model === 'string' ? img.model.trim() : '';
-          const imgBase =
-            (typeof img.baseUrl === 'string' && img.baseUrl.trim()) ||
-            (typeof img.endpoint === 'string' && img.endpoint.trim().replace(/\/(images\/generations|responses)\/?$/i, '')) ||
-            '';
+          const resolvedImg = resolveImageProviderEntry(img);
           const oauthAcctId = typeof img.oauthAccountId === 'string' ? img.oauthAccountId.trim() : '';
           const apiKey = typeof img.apiKey === 'string' ? img.apiKey.trim() : '';
-          const isOpenRouterImg = img.provider === 'openrouter' || imgBase.toLowerCase().includes('openrouter.ai');
-          const isCodexImg = img.provider === 'openai-codex' || imgBase.toLowerCase().includes('chatgpt.com/backend-api/codex');
-          if (!imgModel || (!imgBase && !oauthAcctId)) continue;
+          if (!imgModel || (!resolvedImg.baseUrl && !oauthAcctId)) continue;
 
-          const baseProvId =
-            (typeof img.providerId === 'string' && img.providerId.trim()) ||
-            (isCodexImg ? 'prov-oauth-openai-codex' : isOpenRouterImg ? 'prov-openrouter-free' : 'admin-image-default');
+          const baseProvId = resolvedImg.providerId;
           const connKey = img.id || `img-${i + 1}`;
           const mediaProvId = i === 0 && imgConns.length === 1 ? baseProvId : `${baseProvId}:${connKey}`;
           const mediaModelId =
             i === 0 && imgConns.length === 1
               ? `admin-img:${baseProvId}:${imgModel}`
               : `admin-img:${connKey}:${imgModel}`;
+          const imgHeaders = normalizeCustomHeaders(img.headers);
           const provEntry: MediaProviderConfig = {
             id: mediaProvId,
-            name: typeof img.providerName === 'string' ? img.providerName : String(img.provider || 'OpenAI'),
-            adapter: isOpenRouterImg ? 'openrouter-images' : isCodexImg ? 'chatgpt-codex-images' : 'openai-images',
-            baseUrl: (imgBase.replace(/\/chat\/completions\/?$/i, '') || 'https://chatgpt.com/backend-api/codex').replace(/\/+$/, ''),
+            name: typeof img.providerName === 'string' ? img.providerName : String(img.provider || resolvedImg.providerKind || 'OpenAI'),
+            adapter: resolvedImg.adapter,
+            baseUrl: resolvedImg.baseUrl || 'https://chatgpt.com/backend-api/codex',
             enabled: sectionEnabled,
             ...(oauthAcctId ? { oauthAccountId: oauthAcctId } : {}),
             ...(apiKey && !oauthAcctId ? { apiKey } : {}),
+            ...(imgHeaders ? { headers: imgHeaders } : {}),
           };
           providers = [...providers.filter((p) => p?.id !== mediaProvId), provEntry];
           const modelEntry: MediaModelConfig = {
@@ -873,30 +992,26 @@ export function buildExternalAdminMediaResolver(db: HostDatabase): ExternalAdmin
           const vid = vidConns[i]!;
           if (vid.enabled === false) continue;
           const vidModel = typeof vid.model === 'string' ? vid.model.trim() : '';
-          const vidBase =
-            (typeof vid.baseUrl === 'string' && vid.baseUrl.trim()) ||
-            (typeof vid.endpoint === 'string' && vid.endpoint.trim().replace(/\/videos\/?$/i, '')) ||
-            '';
+          const resolvedVid = resolveVideoProviderEntry(vid);
           const apiKey = typeof vid.apiKey === 'string' ? vid.apiKey.trim() : '';
-          const isOpenRouterVid = vid.provider === 'openrouter' || vidBase.toLowerCase().includes('openrouter.ai');
-          if (!vidModel || !vidBase) continue;
+          if (!vidModel || !resolvedVid.baseUrl) continue;
 
-          const baseProvId =
-            (typeof vid.providerId === 'string' && vid.providerId.trim()) ||
-            (isOpenRouterVid ? 'prov-openrouter-free' : 'admin-video-default');
+          const baseProvId = resolvedVid.providerId;
           const connKey = vid.id || `vid-${i + 1}`;
           const vidProvKey = i === 0 && vidConns.length === 1 ? `${baseProvId}:video` : `${baseProvId}:video:${connKey}`;
           const mediaModelId =
             i === 0 && vidConns.length === 1
               ? `admin-vid:${baseProvId}:${vidModel}`
               : `admin-vid:${connKey}:${vidModel}`;
+          const vidHeaders = normalizeCustomHeaders(vid.headers);
           const provEntry: MediaProviderConfig = {
             id: vidProvKey,
-            name: typeof vid.providerName === 'string' ? vid.providerName : String(vid.provider || 'OpenRouter'),
-            adapter: isOpenRouterVid ? 'openrouter-videos' : 'openai-videos',
-            baseUrl: vidBase.replace(/\/videos\/?$/i, '').replace(/\/+$/, ''),
+            name: typeof vid.providerName === 'string' ? vid.providerName : String(vid.provider || resolvedVid.providerKind || 'OpenRouter'),
+            adapter: resolvedVid.adapter,
+            baseUrl: resolvedVid.baseUrl,
             enabled: sectionEnabled,
             ...(apiKey ? { apiKey } : {}),
+            ...(vidHeaders ? { headers: vidHeaders } : {}),
           };
           providers = [...providers.filter((p) => p?.id !== vidProvKey), provEntry];
           const modelEntry: MediaModelConfig = {
@@ -932,27 +1047,14 @@ export function buildExternalAdminMediaResolver(db: HostDatabase): ExternalAdmin
       if (!raw || !raw.webSearch || typeof raw.webSearch !== 'object' || Array.isArray(raw.webSearch)) {
         return fileFallback;
       }
-      const wsSec = normalizeMediaConfig(raw).webSearch as Record<string, unknown>;
+      const cur = normalizeMediaConfig(raw);
+      const wsSec = resolveMediaSectionFromModelProvider(
+        db,
+        'webSearch',
+        (cur.webSearch ?? {}) as Record<string, unknown>,
+        {},
+      );
       const wsConns = getResolvedConnections(wsSec);
-      const defaultWsBaseByAdapter: Record<string, string> = {
-        'deepseek-tools': 'https://api.deepseek.com',
-        tavily: 'https://api.tavily.com',
-        brave: 'https://api.search.brave.com/res/v1/web/search',
-        serper: 'https://google.serper.dev/search',
-        duckduckgo: 'https://api.duckduckgo.com',
-        exa: 'https://api.exa.ai',
-      };
-      const wsLabelMap: Record<string, string> = {
-        'deepseek-tools': 'DeepSeek',
-        'responses-search': 'Responses Search',
-        tavily: 'Tavily',
-        brave: 'Brave Search',
-        serper: 'Serper',
-        duckduckgo: 'DuckDuckGo',
-        exa: 'Exa',
-        'http-json': 'Custom HTTP JSON Search',
-        'anthropic-tools': 'Anthropic Tools Search',
-      };
 
       const prevProvs: WebProviderConfig[] = Array.isArray(fileFallback?.providers)
         ? [...fileFallback!.providers!]
@@ -964,26 +1066,17 @@ export function buildExternalAdminMediaResolver(db: HostDatabase): ExternalAdmin
         const wsCfg = wsConns[i]!;
         if (wsCfg.enabled === false) continue;
         const wsProvider = typeof wsCfg.provider === 'string' ? wsCfg.provider.trim().toLowerCase() : '';
-        const wsAdapter = wsProvider === 'custom' ? 'http-json' : wsProvider;
-        if (!SUPPORTED_WEB_SEARCH_ADAPTERS.has(wsAdapter)) continue;
+        const wsDesc = getWebSearchProviderDescriptor(wsProvider);
+        if (!wsDesc || !SUPPORTED_WEB_SEARCH_ADAPTERS.has(wsDesc.adapter)) continue;
+        const wsAdapter = wsDesc.adapter;
 
         const rawWsBase =
           (typeof wsCfg.baseUrl === 'string' && wsCfg.baseUrl.trim()) ||
           (typeof wsCfg.endpoint === 'string' && wsCfg.endpoint.trim()) ||
-          defaultWsBaseByAdapter[wsAdapter] ||
+          wsDesc.defaultBaseUrl ||
           '';
-        const shouldStripSuffix =
-          wsAdapter === 'deepseek-tools' ||
-          wsAdapter === 'responses-search' ||
-          wsAdapter === 'tavily' ||
-          wsAdapter === 'exa' ||
-          wsAdapter === 'http-json' ||
-          wsAdapter === 'anthropic-tools';
-        const wsBase = shouldStripSuffix
-          ? rawWsBase.replace(/\/(v1\/tools\/search|tools\/search|responses|messages|search)\/?$/i, '').replace(/\/+$/, '')
-          : rawWsBase.replace(/\/+$/, '');
-        const wsNeedsBase = wsAdapter === 'responses-search' || wsAdapter === 'http-json' || wsAdapter === 'anthropic-tools';
-        if (!wsBase && wsNeedsBase) continue;
+        const wsBase = normalizeWebSearchBaseUrl(wsAdapter, rawWsBase);
+        if (!wsBase && wsDesc.needsBaseUrl) continue;
 
         const wsKey = typeof wsCfg.apiKey === 'string' ? wsCfg.apiKey.trim() : '';
         const wsModel = typeof wsCfg.model === 'string' ? wsCfg.model.trim() : '';
@@ -1012,7 +1105,8 @@ export function buildExternalAdminMediaResolver(db: HostDatabase): ExternalAdmin
         const labelBase =
           (typeof wsCfg.label === 'string' && wsCfg.label.trim()) ||
           (existingProv && typeof existingProv.name === 'string' && existingProv.name.trim()) ||
-          (wsAdapter === 'responses-search' && wsModel ? `Responses Search (${wsModel})` : wsLabelMap[wsAdapter] || wsAdapter);
+          (wsAdapter === 'responses-search' && wsModel ? `Responses Search (${wsModel})` : wsDesc.label || wsAdapter);
+        const wsHeaders = normalizeCustomHeaders(wsCfg.headers);
         const entry: WebProviderConfig = {
           ...(existingProv ?? {}),
           id: targetId,
@@ -1022,6 +1116,7 @@ export function buildExternalAdminMediaResolver(db: HostDatabase): ExternalAdmin
           enabled: wsSec.enabled !== false,
           model: wsModel,
           ...(wsKey ? { apiKey: wsKey } : {}),
+          ...(wsHeaders ? { headers: wsHeaders } : {}),
         };
         if (matchIdx >= 0) {
           prevProvs[matchIdx] = entry;

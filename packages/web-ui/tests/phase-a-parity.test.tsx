@@ -298,7 +298,8 @@ describe('Phase A Parity (Domains 2–4)', () => {
     const pellet = screen.getByTestId('audio-waveform-bubble');
     expect(pellet).toHaveAttribute('data-pellet', 'true');
     expect(screen.getByTestId('audio-waveform-play-btn').className).toContain('w-[38px]');
-    await userEvent.click(screen.getByTestId('voice-memo-karaoke-toggle'));
+    expect(screen.queryByTestId('voice-memo-karaoke-toggle')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByTestId('waveform-scrub-track'));
     expect(screen.getByTestId('voice-memo-karaoke-view')).toHaveTextContent('Ship it today');
 
     cleanup();

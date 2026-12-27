@@ -35,11 +35,60 @@ public final class GatewayEndpointRouter {
     }
 
     public static String resolveGatewayBaseUrl(Context context) {
-        String gatewayUrl = TailcatManager.get().resolveServerUrl(context);
-        if ((gatewayUrl == null || gatewayUrl.isEmpty()) && !Storage.isTailcatEnabled(context)) {
-            gatewayUrl = Storage.getGatewayUrl(context);
+        if (context == null) return null;
+        String directFallback = Storage.getDirectFallbackUrl(context);
+        boolean wantsTailcat = Storage.isTailcatEnabled(context) && Storage.isPreferTailcat(context);
+        if (wantsTailcat) {
+            if (!TailcatManager.get().isFallbackActive()) {
+                try {
+                    String tcUrl = TailcatManager.get().resolveServerUrl(context);
+                    if (tcUrl != null && !tcUrl.isEmpty()) {
+                        return tcUrl;
+                    }
+                } catch (RuntimeException ignored) {
+                    // Fall through to direct HTTP(S) fallback without wiping tailcatLink.
+                }
+                if (directFallback != null && !directFallback.isEmpty()) {
+                    TailcatManager.get().markFallbackActive(20_000L);
+                    return directFallback;
+                }
+            } else if (directFallback != null && !directFallback.isEmpty()) {
+                return directFallback;
+            }
+            return TailcatManager.get().resolveServerUrl(context);
         }
-        return gatewayUrl;
+        if (directFallback != null && !directFallback.isEmpty()) {
+            return directFallback;
+        }
+        return Storage.getGatewayUrl(context);
+    }
+
+    public static String recoverAfterTransportFailure(Context context, String failedUrl) {
+        if (context == null) return null;
+        String directFallback = Storage.getDirectFallbackUrl(context);
+        boolean failedLoopback = false;
+        if (failedUrl != null && !failedUrl.isEmpty()) {
+            try {
+                URI u = URI.create(failedUrl.trim());
+                failedLoopback = isLoopbackHost(u.getHost());
+            } catch (Throwable ignored) {}
+        }
+        if (failedLoopback && directFallback != null && !directFallback.isEmpty()) {
+            TailcatManager.get().markFallbackActive(20_000L);
+            return directFallback;
+        }
+        if (!failedLoopback && Storage.isTailcatEnabled(context) && Storage.isPreferTailcat(context)) {
+            TailcatManager.get().clearFallback();
+            try {
+                String tcUrl = TailcatManager.get().resolveServerUrl(context);
+                if (tcUrl != null && !tcUrl.isEmpty()) {
+                    return tcUrl;
+                }
+            } catch (RuntimeException ignored) {
+                TailcatManager.get().markFallbackActive(20_000L);
+            }
+        }
+        return (directFallback != null && !directFallback.isEmpty()) ? directFallback : Storage.getGatewayUrl(context);
     }
 
     public static boolean isLoopbackHost(String host) {

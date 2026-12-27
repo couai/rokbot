@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -56,8 +56,27 @@ export const CallBarShell: React.FC = () => {
   const didDragRef = useRef(false);
   const dragOriginRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const rafRef = useRef<number | null>(null);
+  const shellRef = useRef<HTMLDivElement>(null);
   const chatInputRef = useRef<HTMLInputElement>(null);
-  const transcriptEndRef = useRef<HTMLDivElement>(null);
+  const transcriptListRef = useRef<HTMLDivElement>(null);
+  const lastShowSeqRef = useRef<number | undefined>(undefined);
+
+  const resetExpandedUi = useCallback(() => {
+    setChatOpen(false);
+    setVerticalAlign('top');
+    setDraftText('');
+    setLocalLines([]);
+    setIsDragging(false);
+    isDraggingRef.current = false;
+    didDragRef.current = false;
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (shellRef.current) {
+      shellRef.current.scrollTop = 0;
+    }
+  }, []);
 
   useEffect(() => {
     if (typeof document !== 'undefined') {
@@ -65,15 +84,31 @@ export const CallBarShell: React.FC = () => {
     }
     const bridge = getDesktopBridge();
     if (!bridge?.callBar) return;
+    let cancelled = false;
+    const applyState = (next: DesktopCallBarState) => {
+      if (cancelled) return;
+      const showSeqChanged =
+        typeof next.showSeq === 'number' &&
+        lastShowSeqRef.current !== undefined &&
+        next.showSeq !== lastShowSeqRef.current;
+      if (!next.visible || showSeqChanged) {
+        resetExpandedUi();
+      }
+      if (typeof next.showSeq === 'number') {
+        lastShowSeqRef.current = next.showSeq;
+      }
+      setState(next);
+    };
     void Promise.resolve(bridge.callBar.setInteractive(false)).catch(() => undefined);
-    void bridge.callBar.getState().then(setState).catch(() => undefined);
-    const unsubState = bridge.callBar.onStateChanged(setState);
+    void bridge.callBar.getState().then(applyState).catch(() => undefined);
+    const unsubState = bridge.callBar.onStateChanged(applyState);
     const unsubAction = bridge.callBar.onAction((action) => {
       if (action === 'focus-chat') {
         setChatOpen(true);
       }
     });
     return () => {
+      cancelled = true;
       unsubState();
       unsubAction();
       if (rafRef.current !== null) {
@@ -81,21 +116,22 @@ export const CallBarShell: React.FC = () => {
         rafRef.current = null;
       }
     };
-  }, []);
+  }, [resetExpandedUi]);
 
-  const isVisible = state.visible || state.phase === 'live' || state.phase === 'connecting';
+  const isVisible = Boolean(state.visible);
   const hasCaption = Boolean(state.caption && !chatOpen);
 
   useEffect(() => {
     if (!isVisible) {
-      setChatOpen(false);
-      setDraftText('');
-      setLocalLines([]);
+      resetExpandedUi();
     }
-  }, [isVisible]);
+  }, [isVisible, resetExpandedUi]);
 
   useEffect(() => {
     if (!isVisible) return;
+    if (shellRef.current) {
+      shellRef.current.scrollTop = 0;
+    }
     const bridge = getDesktopBridge();
     if (!bridge?.callBar?.resize) return;
     let cancelled = false;
@@ -131,7 +167,7 @@ export const CallBarShell: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [isVisible, chatOpen, hasCaption, isDragging]);
+  }, [isVisible, chatOpen, hasCaption, isDragging, state.showSeq]);
 
   useEffect(() => {
     if (!chatOpen) return;
@@ -166,7 +202,10 @@ export const CallBarShell: React.FC = () => {
 
   useEffect(() => {
     if (!chatOpen) return;
-    transcriptEndRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' });
+    const listEl = transcriptListRef.current;
+    if (listEl) {
+      listEl.scrollTop = listEl.scrollHeight;
+    }
   }, [chatOpen, mergedLines, state.streamingText]);
 
   if (!isVisible) {
@@ -280,8 +319,9 @@ export const CallBarShell: React.FC = () => {
 
   return (
     <div
+      ref={shellRef}
       data-testid="call-bar-shell"
-      className={`h-screen w-screen bg-transparent pointer-events-none flex ${stackDirectionClass} items-center gap-2 py-2 px-3 select-none overflow-hidden ${
+      className={`h-screen w-screen bg-transparent pointer-events-none flex ${stackDirectionClass} items-center gap-2 py-2 px-3 select-none overflow-clip ${
         isDragging ? 'cursor-grabbing' : ''
       }`}
     >
@@ -454,7 +494,7 @@ export const CallBarShell: React.FC = () => {
             </button>
           </div>
 
-          <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-2">
+          <div ref={transcriptListRef} className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-2">
             {mergedLines.length === 0 && !state.streamingText ? (
               <div className="h-full flex items-center justify-center text-center text-[12px] text-[var(--rok-text-muted)] px-4">
                 {bi(
@@ -490,7 +530,6 @@ export const CallBarShell: React.FC = () => {
                 )}
               </>
             )}
-            <div ref={transcriptEndRef} />
           </div>
 
           <form

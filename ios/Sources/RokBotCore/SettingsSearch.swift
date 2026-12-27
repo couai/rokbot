@@ -22,6 +22,7 @@ public enum SettingsSearchDestination: String, Sendable, Hashable, Codable {
     case context
     case timezone
     case connection
+    case diagnostics
     case updates
     case about
     case signOut
@@ -399,6 +400,20 @@ public enum SettingsSearchCatalog {
             sfSymbol: "globe",
             anchor: "timezone",
             destination: .timezone,
+            isSection: true
+        ),
+        SettingsSearchItem(
+            id: "diagnostics",
+            titleZh: "运行诊断",
+            titleEn: "Diagnostics",
+            subtitleZh: "检查连接路由、实时事件流与延迟状态",
+            subtitleEn: "Inspect connection route, SSE stream, and latency",
+            sectionZh: secSysZh,
+            sectionEn: secSysEn,
+            keywords: ["diagnostics", "debug", "ping", "speedtest", "sse", "zhenduan", "zd", "wangluo"],
+            sfSymbol: "waveform.path.ecg",
+            anchor: "diagnostics",
+            destination: .diagnostics,
             isSection: true
         ),
         SettingsSearchItem(

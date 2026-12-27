@@ -34,6 +34,7 @@ internal val ALL_OFFICIAL_BRAND_RES_IDS: Map<String, Int> = mapOf(
     "ai302" to R.drawable.ic_model_brand_ai302,
     "aihubmix" to R.drawable.ic_model_brand_aihubmix,
     "anthropic" to R.drawable.ic_model_brand_anthropic,
+    "antigravity" to R.drawable.ic_model_brand_antigravity,
     "azure" to R.drawable.ic_model_brand_azure,
     "baiducloud" to R.drawable.ic_model_brand_baiducloud,
     "bailian" to R.drawable.ic_model_brand_bailian,
@@ -106,6 +107,7 @@ private val MONOCHROME_BRAND_KEYS = setOf(
 internal fun resolveOfficialBrandAsset(brandKey: String): OfficialBrandAsset? {
     val raw = brandKey.trim().lowercase().replace('_', '-').replace(' ', '-')
     val canonical = when (raw) {
+        "agy-remote", "antigravity-remote", "antigravity" -> "antigravity"
         "codex", "openai-codex" -> "openai"
         "anthropic-claude" -> "claude"
         "google-gemini" -> "gemini"

@@ -176,6 +176,7 @@ fun PairingScreen(
     }
     var showPassword by remember { mutableStateOf(false) }
     var useTailcat by remember { mutableStateOf(true) }
+    var scannedTailcatLink by remember { mutableStateOf<String?>(null) }
     var showQrScanner by remember { mutableStateOf(false) }
     var isPairing by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -247,7 +248,8 @@ fun PairingScreen(
                 username = cleanUser,
                 password = password,
                 useTailcat = useTailcat,
-                addConnection = state.isPaired || keepPreviousAccount
+                addConnection = state.isPaired || keepPreviousAccount,
+                explicitTailcatLink = scannedTailcatLink
             )
             res.onSuccess { needsModel ->
                 logoState = RokBotLogoState.SUCCESS
@@ -278,8 +280,14 @@ fun PairingScreen(
             if (!chosen.isNullOrBlank()) {
                 hostInput = chosen
             }
-            if (!parsed.tailcat.isNullOrBlank() || (!chosen.isNullOrBlank() && TailcatManager.looksLikeTailcatInput(chosen))) {
+            if (!parsed.tailcat.isNullOrBlank()) {
+                scannedTailcatLink = parsed.tailcat
                 useTailcat = true
+            } else if (!chosen.isNullOrBlank() && TailcatManager.looksLikeTailcatInput(chosen)) {
+                scannedTailcatLink = chosen
+                useTailcat = true
+            } else {
+                scannedTailcatLink = null
             }
             parsed.username?.let { username = it }
             parsed.password?.let { password = it }
@@ -309,7 +317,10 @@ fun PairingScreen(
         } else {
             hostInput = raw.trim()
             if (TailcatManager.looksLikeTailcatInput(hostInput)) {
+                scannedTailcatLink = hostInput
                 useTailcat = true
+            } else {
+                scannedTailcatLink = null
             }
         }
     }
@@ -503,7 +514,10 @@ fun PairingScreen(
                                     onValueChange = {
                                         hostInput = it
                                         if (TailcatManager.looksLikeTailcatInput(it)) {
+                                            scannedTailcatLink = it.trim()
                                             useTailcat = true
+                                        } else {
+                                            scannedTailcatLink = null
                                         }
                                         errorMessage = null
                                         if (logoState == RokBotLogoState.ERROR) logoState = RokBotLogoState.IDLE

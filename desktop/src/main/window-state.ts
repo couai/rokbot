@@ -154,6 +154,94 @@ export function buildSpotlightWindowOptions(
   };
 }
 
+export function resolveFloatingOverlayWindowType(
+  platform: DesktopPlatform | NodeJS.Platform,
+): 'panel' | 'toolbar' | undefined {
+  if (platform === 'darwin') return 'panel';
+  if (platform === 'win32') return 'toolbar';
+  return undefined;
+}
+
+export function buildDesktopMountWindowOptions(
+  platform: DesktopPlatform | NodeJS.Platform,
+  bounds: { x: number; y: number; width: number; height: number },
+) {
+  const windowType = resolveFloatingOverlayWindowType(platform);
+  return {
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
+    frame: false as const,
+    transparent: true as const,
+    alwaysOnTop: true as const,
+    focusable: true as const,
+    ...(windowType ? { type: windowType } : {}),
+    skipTaskbar: true as const,
+    hasShadow: false as const,
+    resizable: false as const,
+    minimizable: false as const,
+    maximizable: false as const,
+    fullscreenable: false as const,
+    roundedCorners: false as const,
+    acceptFirstMouse: true as const,
+    show: false as const,
+    backgroundColor: '#00000000' as const,
+  };
+}
+
+export function enforceAuxiliaryWindowSkipTaskbar(
+  win:
+    | {
+        isDestroyed?: () => boolean;
+        setSkipTaskbar?: (skip: boolean) => void;
+      }
+    | null
+    | undefined,
+): void {
+  if (!win || win.isDestroyed?.()) return;
+  try {
+    win.setSkipTaskbar?.(true);
+  } catch {
+    // ignore native window teardown errors
+  }
+}
+
+export function setAuxiliaryWindowFocusable(
+  win:
+    | {
+        isDestroyed?: () => boolean;
+        isFocusable?: () => boolean;
+        setFocusable?: (focusable: boolean) => void;
+        setSkipTaskbar?: (skip: boolean) => void;
+      }
+    | null
+    | undefined,
+  focusable: boolean,
+): void {
+  if (!win || win.isDestroyed?.()) return;
+  const alreadyMatches =
+    typeof win.isFocusable === 'function'
+      ? (() => {
+          try {
+            return win.isFocusable() === focusable;
+          } catch {
+            return false;
+          }
+        })()
+      : false;
+  if (!alreadyMatches) {
+    try {
+      win.setFocusable?.(focusable);
+    } catch {
+      // ignore native window teardown errors
+    }
+  }
+  // On Windows, NativeWindowViews::SetFocusable(true) implicitly calls
+  // SetSkipTaskbar(false) (ITaskbarList::AddTab); re-assert DeleteTab immediately.
+  enforceAuxiliaryWindowSkipTaskbar(win);
+}
+
 export function computeSpotlightBounds(
   area: DisplayWorkArea,
   opts: { cursorFollow: boolean; cursor?: { x: number; y: number } },

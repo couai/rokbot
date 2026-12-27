@@ -176,6 +176,7 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
 (function () {
   if (window.__rokbotVncBridgeInstalled) return;
   window.__rokbotVncBridgeInstalled = true;
+  window.__rokbotVncBridgeParentOriginAware = true;
 
   // Suppress benign Chromium ResizeObserver loop notifications in capture phase before noVNC error overlay catches them.
   if (typeof window.addEventListener === 'function') {
@@ -891,10 +892,18 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
     var canvas = getCanvas();
     var width = canvas && canvas.width ? canvas.width : 0;
     var height = canvas && canvas.height ? canvas.height : 0;
+    var connected = isConnected();
+    if (connected) {
+      hasConnectedOnce = true;
+      lastConnected = true;
+      if (currentPhase === 'disconnected' || currentPhase === 'connecting') {
+        currentPhase = 'connected';
+      }
+    }
     return {
       rokbotVnc: 1,
       phase: currentPhase,
-      connected: isConnected(),
+      connected: connected,
       credentialsRequired: isCredentialsOpen(),
       width: width,
       height: height,
@@ -975,14 +984,50 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
     return bridges;
   }
 
-  function resolveParentTargetOrigin() {
+  var TRUSTED_PARENT_SCHEMES_RE = /^(?:https?|rokbot-app|rokbot-host|capacitor|ionic|app):\\/\\//i;
+  var learnedParentOrigin = '';
+
+  function resolveExpectedParentOrigin() {
+    try {
+      var ancList = window.location && window.location.ancestorOrigins;
+      if (ancList && ancList.length > 0) {
+        var anc = String(ancList[0] || '');
+        if (anc && anc !== 'null' && TRUSTED_PARENT_SCHEMES_RE.test(anc)) {
+          return anc;
+        }
+      }
+    } catch (_e) {}
     try {
       var ref = document.referrer || '';
-      if (/^https?:\\/\\//i.test(ref)) {
+      if (TRUSTED_PARENT_SCHEMES_RE.test(ref)) {
         return new URL(ref).origin;
       }
     } catch (_e) {}
-    return window.location.origin;
+    return '';
+  }
+
+  function resolveParentTargetOrigin() {
+    if (learnedParentOrigin && learnedParentOrigin !== 'null') {
+      return learnedParentOrigin;
+    }
+    var expected = resolveExpectedParentOrigin();
+    if (expected) return expected;
+    try {
+      var ancList = window.location && window.location.ancestorOrigins;
+      if (ancList && ancList.length > 0 && ancList[0] === 'null') {
+        return '*';
+      }
+    } catch (_e) {}
+    try {
+      if (window.parent && window.parent !== window) {
+        if (window.parent.location && window.parent.location.origin === window.location.origin) {
+          return window.location.origin;
+        }
+      }
+    } catch (_crossOrigin) {
+      return '*';
+    }
+    return window.location.origin || '*';
   }
 
   function isTrustedParentMessageEvent(e) {
@@ -992,9 +1037,19 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
     }
     var origin = typeof e.origin === 'string' ? e.origin : '';
     if (!origin) return true;
+    if (origin === 'null') {
+      return !window.parent || window.parent === window || e.source === window.parent;
+    }
     if (origin === window.location.origin) return true;
-    if (/^https?:\\/\\//i.test(origin)) {
-      return origin === resolveParentTargetOrigin();
+    if (TRUSTED_PARENT_SCHEMES_RE.test(origin)) {
+      var expected = resolveExpectedParentOrigin();
+      if (expected && origin !== expected) {
+        return false;
+      }
+      if (window.parent && window.parent !== window && e.source === window.parent) {
+        learnedParentOrigin = origin;
+      }
+      return true;
     }
     return false;
   }
@@ -2306,6 +2361,9 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
         return sendKeySym(cmd.keysym != null ? cmd.keysym : cmd.key, cmd.down);
       case 'sendCombo':
         return sendCombo(cmd.keys || cmd.keysyms || cmd.combo, cmd);
+      case 'probeFirstPaint':
+        emitState();
+        return buildFullState();
       case 'getFullState':
         return buildFullState();
       case 'getState':
@@ -2324,6 +2382,9 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
     }
     if (data && data.rokbotVncCmd) {
       window.__rokbotVncExec(data);
+      if (data.rokbotVncCmd === 'getState' || data.rokbotVncCmd === 'getFullState') {
+        emitState();
+      }
     }
   });
 

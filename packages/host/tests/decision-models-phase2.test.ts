@@ -160,7 +160,7 @@ describe('Phase 2A: rerank classification, URL overrides & adapter', () => {
         'gemini-decision-1',
         'https://relay.example.com/v2/rerank',
       ),
-    ).toBe('https://generativelanguage.googleapis.com/v1beta/models/gemini-decision-1:createDecision');
+    ).toBe('https://generativelanguage.googleapis.com/v1beta/decisions');
     expect(
       resolveRerankUrl('https://api.cohere.com/v2', 'https://relay.example.com/v1/moderations'),
     ).toBe('https://api.cohere.com/v2/rerank');
@@ -326,10 +326,17 @@ describe('Phase 2B: unified LLM onboarding for decision models', () => {
 
   it('supports target=decision in apply-default and routes testProfile / test-models to native decision endpoints', async () => {
     const hitUrls: string[] = [];
-    const mockFetch: FetchLike = async (url) => {
+    const mockFetch: FetchLike = async (url, init) => {
       hitUrls.push(url);
-      if (url.includes(':createDecision')) {
-        return new Response(JSON.stringify({ decision: 'OK' }), { status: 200 });
+      if (url.includes('/v1beta/decisions')) {
+        return new Response(JSON.stringify({ answers: { decision: { type: 'choice', choice: 'OK', confidence: 0.99 } } }), { status: 200 });
+      }
+      if (url.includes('/v1/decisions')) {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        if (body.state !== undefined) {
+          return new Response(JSON.stringify({ answers: { decision: { type: 'choice', choice: 'OK', confidence: 0.97 } } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ answers: [{ name: 'decision', type: 'choice', choice: 'OK', confidence: 0.98 }] }), { status: 200 });
       }
       if (url.includes('/moderations')) {
         return new Response(JSON.stringify({ results: [{ flagged: false }] }), { status: 200 });
@@ -435,14 +442,15 @@ describe('Phase 2B: unified LLM onboarding for decision models', () => {
         baseUrl: 'https://relay.example.com/v1',
         apiFormat: 'openai',
         apiKey: 'rk',
-        models: ['gemini-decision-1', 'omni-moderation-latest', 'rerank-v3.5'],
+        models: ['gemini-decision-1', 'gpt-6-luna', 'microsoft/microsoft-decision-1', 'omni-moderation-latest', 'rerank-v3.5'],
         extraEndpoints: { decision: 'https://custom-rerank.example.com/v2/rerank' },
       }),
     });
     expect(tmRes.ok).toBe(true);
     const tmJson = (await tmRes.json()) as { results: Array<{ model: string; ok: boolean; status: number }> };
     expect(tmJson.results.every((r) => r.ok && r.status === 200)).toBe(true);
-    expect(hitUrls.some((u) => u.includes(':createDecision'))).toBe(true);
+    expect(hitUrls.some((u) => u.includes('/v1beta/decisions'))).toBe(true);
+    expect(hitUrls.some((u) => u.includes('/v1/decisions'))).toBe(true);
     expect(hitUrls.some((u) => u.includes('/moderations'))).toBe(true);
     expect(hitUrls.some((u) => u.includes('custom-rerank.example.com/v2/rerank'))).toBe(true);
   });
@@ -478,9 +486,12 @@ describe('Phase 2C: kernel decision hooks & telemetry', () => {
     let decisionCalls = 0;
     let chatCalls = 0;
     const mockFetch: FetchLike = async (url) => {
-      if (url.includes(':createDecision')) {
+      if (url.includes('/v1beta/decisions')) {
         decisionCalls += 1;
-        return new Response(JSON.stringify({ decision: 'SILENT' }), { status: 200 });
+        return new Response(
+          JSON.stringify({ answers: { decision: { type: 'choice', choice: 'SILENT', confidence: 0.96 } } }),
+          { status: 200 },
+        );
       }
       chatCalls += 1;
       return new Response('should not run', { status: 500 });

@@ -329,13 +329,23 @@ export function classifyModelModality(
     return 'image';
   }
 
+  const lowId = id.trim().toLowerCase();
   if (
     bare.startsWith('gemini-decision') ||
     bare.includes('-decision-') ||
     bare.endsWith('-decision') ||
+    /^gpt-[a-z0-9._-]+-luna(?:$|-)/.test(bare) ||
+    bare === 'd1-ultra' ||
+    bare === 'd1-mini' ||
+    bare.startsWith('d1-ultra-') ||
+    bare.startsWith('d1-mini-') ||
+    lowId.startsWith('liquid/d1-') ||
+    bare === 'decider' ||
+    lowId.endsWith('/clef') ||
     bare.startsWith('omni-moderation') ||
     bare.startsWith('text-moderation') ||
     bare.includes('-moderation') ||
+    bare === 'jev' ||
     bare === 'jev-latest' ||
     bare.startsWith('jev-') ||
     bare.includes('llama-guard') ||

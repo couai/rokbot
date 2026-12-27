@@ -1,5 +1,5 @@
 import { formatCronSchedule, type AgentSummary } from '@rokbot/protocol';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -46,7 +46,11 @@ import { resolveAvatarColorHex } from '@/lib/avatar-shapes';
 import { bi, formatExactClock } from '@/lib/i18n';
 import { resolveEffectiveTheme } from '@/lib/theme';
 import {
+  appendThumbnailWidthParam,
+  computeConstrainedImageBox,
   getCachedMediaDims,
+  isImageSrcLoaded,
+  markImageSrcLoaded,
   readCachedMediaBlobUrl,
   setCachedMediaDims,
   writeCachedMediaBlob,
@@ -77,6 +81,7 @@ import {
 import {
   AudioWaveformBubble,
   VoiceMemoTranscriptModal,
+  type VoiceMemoTranscriptResult,
   type VoiceMemoTranscriptState,
 } from './AudioWaveformBubble';
 import {
@@ -672,7 +677,7 @@ function resolvePeerRef(raw: unknown): { id?: string; name?: string } | null {
 
 const EMPTY_AGENTS: AgentSummary[] = [];
 
-const UserTextWithMentions: React.FC<{ text: string; highlightQuery?: string }> = ({
+const UserTextWithMentions: React.FC<{ text: string; highlightQuery?: string }> = React.memo(({
   text,
   highlightQuery,
 }) => {
@@ -687,7 +692,8 @@ const UserTextWithMentions: React.FC<{ text: string; highlightQuery?: string }> 
       })}
     </>
   );
-};
+});
+UserTextWithMentions.displayName = 'UserTextWithMentions';
 
 export interface ToolMediaItem {
   kind: 'tool-media';
@@ -756,7 +762,8 @@ const StreamingHeightBubble: React.FC<{
   </div>
 );
 
-const RESOLVED_IMAGE_CACHE_MAX = 120;
+const RESOLVED_IMAGE_URL_CACHE_MAX = 240;
+const RESOLVED_IMAGE_DIMS_CACHE_MAX = 1500;
 const resolvedImageCache = new Map<string, string>();
 const resolvedImageDimsCache = new Map<string, { w: number; h: number }>();
 
@@ -764,7 +771,7 @@ function setCachedImage(key: string, dataUrl: string): void {
   if (!key || !dataUrl) return;
   if (resolvedImageCache.has(key)) {
     resolvedImageCache.delete(key);
-  } else if (resolvedImageCache.size >= RESOLVED_IMAGE_CACHE_MAX) {
+  } else if (resolvedImageCache.size >= RESOLVED_IMAGE_URL_CACHE_MAX) {
     const oldestKey = resolvedImageCache.keys().next().value;
     if (oldestKey !== undefined) resolvedImageCache.delete(oldestKey);
   }
@@ -776,9 +783,13 @@ function setCachedImage(key: string, dataUrl: string): void {
 
 function setCachedImageDims(key: string, w: number, h: number): void {
   if (!key || !(w > 0) || !(h > 0)) return;
-  if (resolvedImageDimsCache.has(key)) {
+  const existing = resolvedImageDimsCache.get(key);
+  if (existing && existing.w === w && existing.h === h) {
+    return;
+  }
+  if (existing) {
     resolvedImageDimsCache.delete(key);
-  } else if (resolvedImageDimsCache.size >= RESOLVED_IMAGE_CACHE_MAX) {
+  } else if (resolvedImageDimsCache.size >= RESOLVED_IMAGE_DIMS_CACHE_MAX) {
     const oldestKey = resolvedImageDimsCache.keys().next().value;
     if (oldestKey !== undefined) resolvedImageDimsCache.delete(oldestKey);
   }
@@ -786,21 +797,119 @@ function setCachedImageDims(key: string, w: number, h: number): void {
   setCachedMediaDims(key, w, h);
 }
 
-function computeConstrainedImageBox(
-  w?: number,
-  h?: number,
-  maxW = 340,
-  maxH = 360,
-): { width: number; height: number } | null {
-  if (!w || !h || w <= 0 || h <= 0) return null;
-  const scale = Math.min(1, maxW / w, maxH / h);
-  return {
-    width: Math.max(80, Math.round(w * scale)),
-    height: Math.max(80, Math.round(h * scale)),
-  };
-}
+const SizedStreamImage: React.FC<{
+  src: string;
+  alt: string;
+  maxW?: number;
+  maxH?: number;
+  compactMaxW?: number;
+  compactMaxH?: number;
+  className?: string;
+}> = React.memo(
+  ({ src, alt, maxW = 380, maxH = 380, compactMaxW = 260, compactMaxH = 300, className = '' }) => {
+    const displaySrc = appendThumbnailWidthParam(src, 720);
+    const [knownDims, setKnownDims] = useState<{ w: number; h: number } | null>(() =>
+      src ? resolvedImageDimsCache.get(src) ?? getCachedMediaDims(src) ?? null : null,
+    );
+    const [loaded, setLoaded] = useState<boolean>(() => isImageSrcLoaded(displaySrc));
+    const isCompactViewport = typeof window !== 'undefined' && window.innerWidth < 640;
+    const box = computeConstrainedImageBox(
+      knownDims?.w,
+      knownDims?.h,
+      isCompactViewport ? compactMaxW : maxW,
+      isCompactViewport ? compactMaxH : maxH,
+    );
 
-const AttachmentImage: React.FC<{
+    useEffect(() => {
+      setLoaded(isImageSrcLoaded(displaySrc));
+      setKnownDims(src ? resolvedImageDimsCache.get(src) ?? getCachedMediaDims(src) ?? null : null);
+    }, [displaySrc, src]);
+
+    const handleReady = (el: HTMLImageElement) => {
+      if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+        if (src) setCachedImageDims(src, el.naturalWidth, el.naturalHeight);
+        setKnownDims((prev) =>
+          prev && prev.w === el.naturalWidth && prev.h === el.naturalHeight
+            ? prev
+            : { w: el.naturalWidth, h: el.naturalHeight },
+        );
+      }
+      if (displaySrc) markImageSrcLoaded(displaySrc);
+      setLoaded((prev) => (prev ? prev : true));
+    };
+
+    if (box) {
+      return (
+        <span
+          className="relative block min-w-0 bg-[var(--rok-bg-surface-2)]/40"
+          style={{ width: `min(100%, ${box.width}px)` }}
+        >
+          <span
+            className="relative block w-full"
+            style={{ aspectRatio: `${box.width} / ${box.height}` }}
+          >
+            {!loaded && <span aria-hidden="true" className="absolute inset-0 rok-shimmer" />}
+            <img
+              ref={(el) => {
+                if (el && el.complete && el.naturalWidth > 0) {
+                  if (
+                    !knownDims ||
+                    knownDims.w !== el.naturalWidth ||
+                    knownDims.h !== el.naturalHeight ||
+                    !loaded
+                  ) {
+                    handleReady(el);
+                  }
+                }
+              }}
+              src={displaySrc}
+              alt={alt}
+              width={knownDims?.w}
+              height={knownDims?.h}
+              decoding="async"
+              onLoad={(e) => handleReady(e.currentTarget)}
+              className={`w-full h-full object-contain block transition-opacity duration-150 ${
+                loaded ? 'opacity-100' : 'opacity-0'
+              } ${className}`}
+            />
+          </span>
+        </span>
+      );
+    }
+
+    return (
+      <span className="relative block w-fit max-w-[260px] sm:max-w-[380px] max-h-[300px] sm:max-h-[380px] min-w-0">
+        {!loaded && (
+          <span aria-hidden="true" className="block w-[260px] max-w-full h-[180px] rok-shimmer" />
+        )}
+        <img
+          ref={(el) => {
+            if (el && el.complete && el.naturalWidth > 0) {
+              if (
+                !knownDims ||
+                knownDims.w !== el.naturalWidth ||
+                knownDims.h !== el.naturalHeight ||
+                !loaded
+              ) {
+                handleReady(el);
+              }
+            }
+          }}
+          src={displaySrc}
+          alt={alt}
+          decoding="async"
+          onLoad={(e) => handleReady(e.currentTarget)}
+          className={`w-auto h-auto max-w-[260px] sm:max-w-[380px] max-h-[300px] sm:max-h-[380px] object-contain block transition-opacity duration-150 ${
+            loaded ? 'opacity-100' : 'opacity-0 absolute inset-0'
+          } ${className}`}
+        />
+      </span>
+    );
+  },
+);
+SizedStreamImage.displayName = 'SizedStreamImage';
+
+const AttachmentImageInner: React.FC<{
   agentId: string;
   path?: string;
   src?: string;
@@ -812,6 +921,10 @@ const AttachmentImage: React.FC<{
 }> = ({ agentId, path, src, name, width, height, onClick, onContextMenu }) => {
   const lang = useSessionStore((s) => s.lang);
   const containerRef = useRef<HTMLDivElement | HTMLButtonElement | null>(null);
+  const onClickRef = useRef(onClick);
+  onClickRef.current = onClick;
+  const onContextMenuRef = useRef(onContextMenu);
+  onContextMenuRef.current = onContextMenu;
   const cacheKey = path ? `${agentId}:${path}` : '';
   const dimKey = cacheKey || src || '';
   const directDataOrBlob = src && /^(?:data:|blob:)/i.test(src) ? src : '';
@@ -822,24 +935,23 @@ const AttachmentImage: React.FC<{
     : src
       ? api.transport.assetUrl(src)
       : '';
-  const thumbStreamUrl =
-    path && fullStreamUrl.includes('/local/attachments/stream')
-      ? `${fullStreamUrl}${fullStreamUrl.includes('?') ? '&' : '?'}w=720`
-      : fullStreamUrl;
+  const thumbStreamUrl = path ? appendThumbnailWidthParam(fullStreamUrl, 720) : fullStreamUrl;
   const preferDesktopStream = Boolean(thumbStreamUrl && thumbStreamUrl.startsWith('rokbot-host://'));
   const hasImmediateSrc = Boolean(
-    directDataOrBlob || (cacheKey && resolvedImageCache.has(cacheKey)) || (!path && src),
+    directDataOrBlob ||
+      preferDesktopStream ||
+      (cacheKey && resolvedImageCache.has(cacheKey)) ||
+      (!path && src),
   );
-  const noObserver = typeof IntersectionObserver === 'undefined';
   const [retryTick, setRetryTick] = useState(0);
   const inViewport = useViewportMediaVisible(containerRef, hasImmediateSrc || retryTick > 0, {
-    rootMargin: '200px 0px',
-    settleMs: 70,
+    rootMargin: '500px 0px',
+    settleMs: 30,
   });
   const initialDataUrl =
     directDataOrBlob ||
     (cacheKey ? (resolvedImageCache.get(cacheKey) ?? '') : '') ||
-    (preferDesktopStream && (hasImmediateSrc || noObserver) ? thumbStreamUrl : '') ||
+    (preferDesktopStream ? thumbStreamUrl : '') ||
     (!path && src ? api.transport.assetUrl(src) : '');
   const initialDims =
     width && height && width > 0 && height > 0
@@ -849,32 +961,45 @@ const AttachmentImage: React.FC<{
         : null;
   const [dataUrl, setDataUrl] = useState<string>(() => initialDataUrl);
   const [knownDims, setKnownDims] = useState<{ w: number; h: number } | null>(() => initialDims);
-  const [loaded, setLoaded] = useState<boolean>(
-    () => Boolean(initialDataUrl && dimKey && (resolvedImageDimsCache.has(dimKey) || getCachedMediaDims(dimKey))),
+  const [loaded, setLoaded] = useState<boolean>(() =>
+    Boolean(initialDataUrl && isImageSrcLoaded(initialDataUrl)),
   );
   const [loadFailed, setLoadFailed] = useState(false);
   const triedRpcRef = useRef(false);
-  const triedStreamRef = useRef(preferDesktopStream && (hasImmediateSrc || noObserver));
+  const triedStreamRef = useRef(preferDesktopStream);
   const triedChunkRef = useRef(false);
-  const placeholderBox = computeConstrainedImageBox(knownDims?.w, knownDims?.h);
+  const isCompactViewport = typeof window !== 'undefined' && window.innerWidth < 640;
+  const placeholderBox = computeConstrainedImageBox(
+    knownDims?.w,
+    knownDims?.h,
+    isCompactViewport ? 300 : 360,
+    isCompactViewport ? 340 : 380,
+  );
 
   useEffect(() => {
-    if (directDataOrBlob) {
-      setDataUrl(directDataOrBlob);
+    const applyNextUrl = (nextUrl: string) => {
+      setDataUrl((prev) => {
+        if (prev !== nextUrl) {
+          setLoaded(isImageSrcLoaded(nextUrl));
+        }
+        return nextUrl;
+      });
       setLoadFailed(false);
+    };
+
+    if (directDataOrBlob) {
+      applyNextUrl(directDataOrBlob);
       return;
     }
     if (!path) {
       if (src) {
-        setDataUrl(api.transport.assetUrl(src));
-        setLoadFailed(false);
+        applyNextUrl(api.transport.assetUrl(src));
       }
       return;
     }
     const cached = resolvedImageCache.get(cacheKey);
     if (cached && retryTick === 0) {
-      setDataUrl(cached);
-      setLoadFailed(false);
+      applyNextUrl(cached);
       return;
     }
     if (!inViewport && !hasImmediateSrc && retryTick === 0) {
@@ -884,8 +1009,7 @@ const AttachmentImage: React.FC<{
       triedStreamRef.current = true;
       triedRpcRef.current = false;
       triedChunkRef.current = false;
-      setDataUrl(thumbStreamUrl);
-      setLoadFailed(false);
+      applyNextUrl(thumbStreamUrl);
       return;
     }
     let cancelled = false;
@@ -898,7 +1022,7 @@ const AttachmentImage: React.FC<{
         const persistedUrl = await readCachedMediaBlobUrl(`img:${cacheKey}`);
         if (!cancelled && persistedUrl) {
           setCachedImage(cacheKey, persistedUrl);
-          setDataUrl(persistedUrl);
+          applyNextUrl(persistedUrl);
           return;
         }
       }
@@ -916,7 +1040,7 @@ const AttachmentImage: React.FC<{
           if (cancelled) return;
           if (res?.dataUrl) {
             setCachedImage(cacheKey, res.dataUrl);
-            setDataUrl(res.dataUrl);
+            applyNextUrl(res.dataUrl);
             return;
           }
         } catch {
@@ -937,7 +1061,7 @@ const AttachmentImage: React.FC<{
           const connectDataUrl = connectRes?.data?.dataUrl;
           if (connectDataUrl) {
             setCachedImage(cacheKey, connectDataUrl);
-            setDataUrl(connectDataUrl);
+            applyNextUrl(connectDataUrl);
             return;
           }
         } catch {
@@ -953,7 +1077,7 @@ const AttachmentImage: React.FC<{
             `/local/attachments/stream?agentId=${encodeURIComponent(agentId)}&path=${encodeURIComponent(path)}`,
           );
       if (fallback) {
-        setDataUrl(fallback);
+        applyNextUrl(fallback);
       } else {
         setLoadFailed(true);
       }
@@ -986,6 +1110,7 @@ const AttachmentImage: React.FC<{
         .then((res) => {
           if (res?.dataUrl) {
             setCachedImage(cacheKey, res.dataUrl);
+            setLoaded(false);
             setDataUrl(res.dataUrl);
             setLoadFailed(false);
             return;
@@ -1003,6 +1128,7 @@ const AttachmentImage: React.FC<{
             `/local/attachments/stream?agentId=${encodeURIComponent(agentId)}&path=${encodeURIComponent(path)}`,
           );
       if (streamFallback && streamFallback !== dataUrl) {
+        setLoaded(false);
         setDataUrl(streamFallback);
         return;
       }
@@ -1016,6 +1142,7 @@ const AttachmentImage: React.FC<{
             const mime = chunk.mime || 'image/png';
             const assembled = `data:${mime};base64,${chunk.bytesBase64}`;
             setCachedImage(cacheKey, assembled);
+            setLoaded(false);
             setDataUrl(assembled);
             setLoadFailed(false);
             return;
@@ -1070,18 +1197,91 @@ const AttachmentImage: React.FC<{
           placeholderBox
             ? {
                 width: `min(100%, ${placeholderBox.width}px)`,
-                aspectRatio: `${placeholderBox.width} / ${placeholderBox.height}`,
-                maxHeight: 380,
               }
             : undefined
         }
-        className={`${placeholderBox ? '' : 'w-full max-w-[220px] h-[160px] '}min-w-0 rounded-[14px] rok-shimmer border border-[var(--rok-border-subtle)]`}
-      />
+        className={`${
+          placeholderBox ? 'relative block ' : 'w-[240px] max-w-full h-[180px] rok-shimmer '
+        }min-w-0 rounded-[14px] overflow-hidden border border-[var(--rok-border-subtle)]`}
+      >
+        {placeholderBox && (
+          <div
+            aria-hidden="true"
+            className="relative w-full rok-shimmer"
+            style={{ aspectRatio: `${placeholderBox.width} / ${placeholderBox.height}` }}
+          />
+        )}
+      </div>
     );
   }
 
   const openFullSrc =
     preferDesktopStream && dataUrl === thumbStreamUrl && fullStreamUrl ? fullStreamUrl : dataUrl;
+
+  const handleImageReady = (el: HTMLImageElement) => {
+    if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+      if (dimKey) setCachedImageDims(dimKey, el.naturalWidth, el.naturalHeight);
+      setKnownDims((prev) =>
+        prev && prev.w === el.naturalWidth && prev.h === el.naturalHeight
+          ? prev
+          : { w: el.naturalWidth, h: el.naturalHeight },
+      );
+    }
+    if (dataUrl) markImageSrcLoaded(dataUrl);
+    setLoaded((prev) => (prev ? prev : true));
+  };
+
+  if (placeholderBox) {
+    return (
+      <button
+        ref={(el) => {
+          containerRef.current = el;
+        }}
+        type="button"
+        onClick={() => onClickRef.current(openFullSrc)}
+        onContextMenu={(e) => {
+          if (!onContextMenuRef.current) return;
+          e.preventDefault();
+          e.stopPropagation();
+          onContextMenuRef.current(e, openFullSrc);
+        }}
+        style={{ width: `min(100%, ${placeholderBox.width}px)` }}
+        className="group/img relative block max-w-[min(100%,300px)] sm:max-w-[min(100%,360px)] min-w-0 rounded-[14px] overflow-hidden border border-[var(--rok-border-subtle)] shadow-xs cursor-zoom-in focus:outline-none bg-white dark:bg-[var(--rok-bg-card)]"
+      >
+        <div
+          className="relative w-full"
+          style={{ aspectRatio: `${placeholderBox.width} / ${placeholderBox.height}` }}
+        >
+          {!loaded && <div aria-hidden="true" className="absolute inset-0 rok-shimmer" />}
+          <img
+            key={retryTick}
+            ref={(el) => {
+              if (el && el.complete && el.naturalWidth > 0) {
+                if (
+                  !knownDims ||
+                  knownDims.w !== el.naturalWidth ||
+                  knownDims.h !== el.naturalHeight ||
+                  !loaded
+                ) {
+                  handleImageReady(el);
+                }
+              }
+            }}
+            src={dataUrl}
+            alt={name}
+            width={knownDims?.w}
+            height={knownDims?.h}
+            decoding="async"
+            onLoad={(e) => handleImageReady(e.currentTarget)}
+            onError={handleImageError}
+            className={`w-full h-full max-w-full object-contain block transition-opacity duration-150 group-hover/img:scale-[1.01] ${
+              loaded ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
+        </div>
+      </button>
+    );
+  }
 
   return (
     <button
@@ -1089,69 +1289,56 @@ const AttachmentImage: React.FC<{
         containerRef.current = el;
       }}
       type="button"
-      onClick={() => onClick(openFullSrc)}
-      onContextMenu={
-        onContextMenu
-          ? (e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              onContextMenu(e, openFullSrc);
-            }
-          : undefined
-      }
+      onClick={() => onClickRef.current(openFullSrc)}
+      onContextMenu={(e) => {
+        if (!onContextMenuRef.current) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onContextMenuRef.current(e, openFullSrc);
+      }}
       className="group/img relative block w-fit max-w-[min(100%,300px)] sm:max-w-[min(100%,360px)] max-h-[340px] sm:max-h-[380px] min-w-0 rounded-[14px] overflow-hidden border border-[var(--rok-border-subtle)] shadow-xs cursor-zoom-in focus:outline-none bg-white dark:bg-[var(--rok-bg-card)]"
     >
       {!loaded && (
-        <div
-          aria-hidden="true"
-          style={
-            placeholderBox
-              ? {
-                  width: `min(100%, ${placeholderBox.width}px)`,
-                  aspectRatio: `${placeholderBox.width} / ${placeholderBox.height}`,
-                  maxHeight: 380,
-                }
-              : undefined
-          }
-          className={`${placeholderBox ? '' : 'w-full max-w-[220px] h-[160px] '}min-w-0 rok-shimmer`}
-        />
+        <div aria-hidden="true" className="w-[240px] max-w-full h-[180px] min-w-0 rok-shimmer" />
       )}
       <img
-        key={`${retryTick}-${dataUrl.slice(0, 64)}`}
+        key={retryTick}
         ref={(el) => {
           if (el && el.complete && el.naturalWidth > 0) {
-            if (dimKey) setCachedImageDims(dimKey, el.naturalWidth, el.naturalHeight);
-            if (!knownDims || knownDims.w !== el.naturalWidth || knownDims.h !== el.naturalHeight) {
-              setKnownDims({ w: el.naturalWidth, h: el.naturalHeight });
+            if (
+              !knownDims ||
+              knownDims.w !== el.naturalWidth ||
+              knownDims.h !== el.naturalHeight ||
+              !loaded
+            ) {
+              handleImageReady(el);
             }
-            if (!loaded) setLoaded(true);
           }
         }}
         src={dataUrl}
         alt={name}
-        loading="lazy"
         decoding="async"
-        onLoad={(e) => {
-          const el = e.currentTarget;
-          if (el.naturalWidth > 0 && el.naturalHeight > 0) {
-            if (dimKey) setCachedImageDims(dimKey, el.naturalWidth, el.naturalHeight);
-            setKnownDims((prev) =>
-              prev && prev.w === el.naturalWidth && prev.h === el.naturalHeight
-                ? prev
-                : { w: el.naturalWidth, h: el.naturalHeight },
-            );
-          }
-          setLoaded(true);
-        }}
+        onLoad={(e) => handleImageReady(e.currentTarget)}
         onError={handleImageError}
-        style={{ aspectRatio: 'auto' }}
-        className={`w-auto h-auto max-w-full max-h-[340px] sm:max-h-[380px] min-w-0 min-h-0 object-contain block transition-transform duration-200 group-hover/img:scale-[1.01] ${
+        className={`w-auto h-auto max-w-full max-h-[340px] sm:max-h-[380px] min-w-0 min-h-0 object-contain block transition-opacity duration-150 group-hover/img:scale-[1.01] ${
           loaded ? 'opacity-100' : 'opacity-0 absolute inset-0'
         }`}
       />
     </button>
   );
 };
+
+const AttachmentImage = React.memo(
+  AttachmentImageInner,
+  (prev, next) =>
+    prev.agentId === next.agentId &&
+    prev.path === next.path &&
+    prev.src === next.src &&
+    prev.name === next.name &&
+    prev.width === next.width &&
+    prev.height === next.height,
+);
+AttachmentImage.displayName = 'AttachmentImage';
 
 function buildAttachmentStreamUrl(agentId: string, att: { path?: string; url?: string }): string {
   if (att.url) return api.transport.assetUrl(att.url);
@@ -1647,12 +1834,7 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
           }}
           className="block rounded-[14px] overflow-hidden border border-[var(--rok-border)] cursor-zoom-in shadow-xs"
         >
-          <img
-            src={item.imageUrl}
-            alt={item.name}
-            decoding="async"
-            className="max-w-[260px] sm:max-w-[380px] max-h-[300px] sm:max-h-[380px] object-contain"
-          />
+          <SizedStreamImage src={item.imageUrl} alt={item.name} />
         </button>
       </div>
     );
@@ -2090,12 +2272,7 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
             }}
             className="block rounded-[14px] overflow-hidden border border-[var(--rok-border)] cursor-zoom-in shadow-xs"
           >
-            <img
-              src={shotUrl}
-              alt="Screenshot"
-              decoding="async"
-              className="max-w-[260px] sm:max-w-[380px] max-h-[300px] sm:max-h-[380px] object-contain"
-            />
+            <SizedStreamImage src={shotUrl} alt="Screenshot" />
           </button>
         </div>
       );
@@ -2202,15 +2379,18 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
     [isStreaming, editing, textContent, attachments, entryCanvasMeta],
   );
 
-  const handleReplyCode = (code: string, codeLang?: string) => {
-    if (!entry.id) return;
-    const fence = codeLang ? `\`\`\`${codeLang}` : '```';
-    setQuote(agentId, {
-      entryId: entry.id,
-      excerpt: `${fence}\n${code.slice(0, 140)}\n\`\`\``,
-      authorName: senderLabel,
-    });
-  };
+  const handleReplyCode = useCallback(
+    (code: string, codeLang?: string) => {
+      if (!entry.id) return;
+      const fence = codeLang ? `\`\`\`${codeLang}` : '```';
+      setQuote(agentId, {
+        entryId: entry.id,
+        excerpt: `${fence}\n${code.slice(0, 140)}\n\`\`\``,
+        authorName: senderLabel,
+      });
+    },
+    [agentId, entry.id, senderLabel, setQuote],
+  );
 
   const handleCopy = async (explicitSelection?: string) => {
     const selected = explicitSelection?.trim() || getSelectionWithin(bubbleContentRef.current)?.text;
@@ -2315,19 +2495,18 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
     }
   };
 
-  const loadVoiceMemoTranscript = async (att: (typeof attachments)[number]) => {
+  const fetchVoiceMemoTranscript = async (
+    att: (typeof attachments)[number],
+  ): Promise<VoiceMemoTranscriptResult> => {
     const cacheKey = att.path || att.url || att.name;
-    const preloaded = att.transcript ?? transcriptCache[cacheKey];
+    const preloaded = att.transcript?.trim() || transcriptCache[cacheKey];
     if (typeof preloaded === 'string' && preloaded.length > 0) {
-      setTranscriptModal({ open: true, state: 'ready', transcript: preloaded, att });
-      return;
+      return { state: 'ready', transcript: preloaded };
     }
 
-    setTranscriptModal({ open: true, state: 'loading', transcript: '', att });
     const streamUrl = buildAttachmentStreamUrl(agentId, att);
     if (!streamUrl && !att.path) {
-      setTranscriptModal({ open: true, state: 'gone', transcript: '', att });
-      return;
+      return { state: 'gone' };
     }
 
     try {
@@ -2339,8 +2518,7 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
           const resp = await fetch(streamUrl, { credentials: 'include' });
           if (resp.status === 404 || resp.status === 410) {
             if (!att.path) {
-              setTranscriptModal({ open: true, state: 'gone', transcript: '', att });
-              return;
+              return { state: 'gone' };
             }
           } else if (resp.ok) {
             bytes = new Uint8Array(await resp.arrayBuffer());
@@ -2379,29 +2557,52 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
       }
 
       if (!bytes || bytes.length === 0) {
-        setTranscriptModal({ open: true, state: 'gone', transcript: '', att });
-        return;
+        return { state: 'gone' };
       }
 
       const b64 = uint8ArrayToBase64(bytes);
       const res = await api.transcribeAudio(b64, resolvedMime);
-      const text = res.text ?? '';
-      setTranscriptCache((prev) => ({ ...prev, [cacheKey]: text }));
-      setTranscriptModal({ open: true, state: 'ready', transcript: text, att });
+      const text = (res.text ?? '').trim();
+      if (text) {
+        setTranscriptCache((prev) => ({ ...prev, [cacheKey]: text }));
+        return { state: 'ready', transcript: text };
+      }
+      return {
+        state: 'failed',
+        error: bi('未能识别出语音内容', 'No speech detected in audio', lang),
+      };
     } catch (err) {
       const status = (err as { status?: number })?.status;
       const msg = err instanceof Error ? err.message : '';
       if (status === 404 || status === 410 || /\b(404|410|ENOENT|not found|gone)\b/i.test(msg)) {
-        setTranscriptModal({ open: true, state: 'gone', transcript: '', att });
-      } else {
-        setTranscriptModal({
-          open: true,
-          state: 'failed',
-          transcript: '',
-          error: msg || undefined,
-          att,
-        });
+        return { state: 'gone' };
       }
+      return { state: 'failed', error: msg || undefined };
+    }
+  };
+
+  const loadVoiceMemoTranscript = async (att: (typeof attachments)[number]) => {
+    const cacheKey = att.path || att.url || att.name;
+    const preloaded = att.transcript ?? transcriptCache[cacheKey];
+    if (typeof preloaded === 'string' && preloaded.length > 0) {
+      setTranscriptModal({ open: true, state: 'ready', transcript: preloaded, att });
+      return;
+    }
+
+    setTranscriptModal({ open: true, state: 'loading', transcript: '', att });
+    const result = await fetchVoiceMemoTranscript(att);
+    if (result.state === 'ready') {
+      setTranscriptModal({ open: true, state: 'ready', transcript: result.transcript, att });
+    } else if (result.state === 'gone') {
+      setTranscriptModal({ open: true, state: 'gone', transcript: '', att });
+    } else {
+      setTranscriptModal({
+        open: true,
+        state: 'failed',
+        transcript: '',
+        error: result.error,
+        att,
+      });
     }
   };
 
@@ -2633,8 +2834,8 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
     return [...group1, ...group2, ...pluginMessageActions, ...group3, ...group4];
   })();
 
-  const imageAtts = attachments.filter((a) => a.kind === 'image');
-  const otherAtts = attachments.filter((a) => a.kind !== 'image');
+  const imageAtts = useMemo(() => attachments.filter((a) => a.kind === 'image'), [attachments]);
+  const otherAtts = useMemo(() => attachments.filter((a) => a.kind !== 'image'), [attachments]);
   const hasUserTextBubble = Boolean(editing || textContent.trim());
   const parsedCanvasFeedback = useMemo(
     () => (isUser && !editing && textContent ? parseCanvasFeedbackPrompt(textContent) : null),
@@ -2863,7 +3064,12 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
         const streamUrl = buildAttachmentStreamUrl(agentId, att);
         if (isVoiceMemo && att.kind !== 'video') {
           const cacheKey = att.path || att.url || att.name;
-          const cachedTranscript = att.transcript ?? transcriptCache[cacheKey];
+          const cachedTranscript =
+            att.transcript?.trim() ||
+            transcriptCache[cacheKey] ||
+            (!isUser ? textContent.trim() || undefined : undefined);
+          const sortOrder =
+            ((entry as { seq?: number }).seq ?? entry.timestampMs ?? 0) * 100 + idx;
           return (
             <AudioWaveformBubble
               key={idx}
@@ -2874,8 +3080,10 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
               peaks={att.peaks}
               voiceMemo
               transcript={cachedTranscript}
+              cacheKey={`${agentId}:${cacheKey}`}
+              sortOrder={sortOrder}
               lang={lang}
-              onOpenTranscript={() => void loadVoiceMemoTranscript(att)}
+              onRequestTranscript={() => fetchVoiceMemoTranscript(att)}
               onDownload={streamUrl || att.path ? () => void handleDownloadFile(att) : undefined}
             />
           );
@@ -3224,7 +3432,7 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
                     e.stopPropagation();
                     openContextMenu(pointAnchor(e.clientX, e.clientY), 'end');
                   }}
-                  className={`rok-go-bubble max-w-full min-w-0 ${bubbleCornersClass} px-3.5 py-2 bg-[var(--rok-user-bubble)] text-[var(--rok-user-bubble-text)] ${userContextBgClass}`}
+                  className={`rok-go-bubble rok-user-bubble max-w-full min-w-0 ${bubbleCornersClass} px-3.5 py-2 bg-[var(--rok-user-bubble)] text-[var(--rok-user-bubble-text)] ${userContextBgClass}`}
                 >
                   {editing ? (
                     <div data-testid={`edit-message-form-${entry.id}`} className="space-y-2 min-w-[240px]">

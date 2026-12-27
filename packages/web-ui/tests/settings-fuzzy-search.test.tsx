@@ -138,9 +138,9 @@ describe('settings-search catalog & visibility gating', () => {
     expect(searchSettingsItems('高危命令', { ...ADMIN_DESKTOP_CTX, isAdmin: false }, 'zh').some((h) => h.entry.id === 'autoreview.high-risk')).toBe(false);
     expect(searchSettingsItems('高危命令', ADMIN_DESKTOP_CTX, 'zh').some((h) => h.entry.id === 'autoreview.high-risk')).toBe(true);
 
-    // Coding workbench gated by plugin runtime
+    // Hardcoded coding-workbench settings section has been removed in favor of plugin workbench
     expect(searchSettingsItems('codex', { ...ADMIN_DESKTOP_CTX, codingWorkbenchEnabled: false }, 'en').some((h) => h.entry.id === 'coding-workbench')).toBe(false);
-    expect(searchSettingsItems('codex', ADMIN_DESKTOP_CTX, 'en').some((h) => h.entry.id === 'coding-workbench')).toBe(true);
+    expect(searchSettingsItems('codex', ADMIN_DESKTOP_CTX, 'en').some((h) => h.entry.id === 'coding-workbench')).toBe(false);
   });
 });
 

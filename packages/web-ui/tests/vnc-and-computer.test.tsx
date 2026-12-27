@@ -6,6 +6,7 @@ import { ChatPane } from '@/components/chat/ChatPane';
 import { TranscriptEntryCard } from '@/components/chat/TranscriptEntryCard';
 import { BotScreenPreviewCard } from '@/components/computer/BotScreenPreviewCard';
 import { CloudComputerModal } from '@/components/computer/CloudComputerModal';
+import { deriveDomainsFromHosts, SharedBrowserStage } from '@/components/computer/SharedBrowserStage';
 import { withVncQueryParams } from '@/components/computer/vnc-helpers';
 import { BotDetailPanel } from '@/components/detail/BotDetailPanel';
 import { ComputersSettingsPanel } from '@/components/settings/SettingsPanelsB';
@@ -617,5 +618,139 @@ describe('VNC resolution & Cloud Computer 1:1 UX', () => {
 
     const bare = withVncQueryParams('/vnc/desktop/vnc.html?path=websockify', {});
     expect(new URL(bare, 'http://host').searchParams.get('path')).toBe('websockify');
+  });
+
+  it('CloudComputerModal treats connected:true as connected even if phase was still disconnected', async () => {
+    vi.spyOn(api, 'getForeverBoxStatus').mockResolvedValue({
+      agentId: 'bot-phase-norm',
+      state: 'running',
+      vncUrl: '/vnc/desktop/vnc.html?ticket=norm-1',
+    });
+    const origResolve = api.transport.resolveVncUrl;
+    api.transport.resolveVncUrl = vi.fn(async (p: string) => `http://127.0.0.1:18990${p}`);
+
+    try {
+      useUiStore.getState().openComputerModal('bot-phase-norm', { initialInteractive: false });
+      render(<CloudComputerModal />);
+
+      await screen.findByTestId('novnc-iframe');
+      expect(screen.getByTestId('computer-connecting-overlay')).toBeInTheDocument();
+
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            data: { rokbotVnc: 1, phase: 'disconnected', connected: true },
+          }),
+        );
+      });
+      expect(screen.queryByTestId('computer-connecting-overlay')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('computer-hold-frame-overlay')).not.toBeInTheDocument();
+    } finally {
+      api.transport.resolveVncUrl = origResolve;
+    }
+  });
+
+  it('CloudComputerModal keeps the VNC iframe mounted and connected across Shared Browser tab switches', async () => {
+    vi.spyOn(api, 'getForeverBoxStatus').mockResolvedValue({
+      agentId: 'bot-tab-switch',
+      state: 'running',
+      vncUrl: '/vnc/desktop/vnc.html?ticket=tab-1',
+    });
+    const origResolve = api.transport.resolveVncUrl;
+    api.transport.resolveVncUrl = vi.fn(async (p: string) => `http://127.0.0.1:18990${p}`);
+    (window as unknown as { rokbotDesktop?: unknown }).rokbotDesktop = {
+      ...makeBridge(),
+      sharedBrowser: {
+        openLogin: vi.fn().mockResolvedValue({ ok: true, url: 'https://www.google.com' }),
+        extractCookies: vi.fn().mockResolvedValue({ ok: true, cookies: [] }),
+        clearSession: vi.fn().mockResolvedValue(true),
+      },
+    };
+
+    try {
+      useUiStore.getState().openComputerModal('bot-tab-switch', { initialInteractive: false });
+      render(<CloudComputerModal />);
+
+      const iframeBefore = await screen.findByTestId('novnc-iframe');
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            data: { rokbotVnc: 1, phase: 'connected', connected: true },
+          }),
+        );
+      });
+      expect(screen.queryByTestId('computer-connecting-overlay')).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId('computer-mode-shared-browser-btn'));
+      expect(screen.getByTestId('shared-browser-stage')).toBeInTheDocument();
+      expect(screen.getByTestId('novnc-iframe')).toBe(iframeBefore);
+
+      fireEvent.click(screen.getByTestId('computer-mode-vnc-btn'));
+      expect(screen.queryByTestId('shared-browser-stage')).not.toBeInTheDocument();
+      expect(screen.getByTestId('novnc-iframe')).toBe(iframeBefore);
+      expect(screen.queryByTestId('computer-connecting-overlay')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('computer-hold-frame-overlay')).not.toBeInTheDocument();
+    } finally {
+      delete (window as unknown as { rokbotDesktop?: unknown }).rokbotDesktop;
+      api.transport.resolveVncUrl = origResolve;
+    }
+  });
+
+  it('SharedBrowserStage filters private hosts, preserves multi-part public suffixes, and shows importedCookies count', async () => {
+    expect(
+      deriveDomainsFromHosts([
+        'localhost',
+        '127.0.0.1',
+        '192.168.1.2',
+        '10.0.0.5',
+        '172.16.0.1',
+        'sub.example.com.cn',
+        'app.service.co.uk',
+        'accounts.google.com',
+      ]),
+    ).toEqual([
+      'sub.example.com.cn',
+      'example.com.cn',
+      'app.service.co.uk',
+      'service.co.uk',
+      'accounts.google.com',
+      'google.com',
+    ]);
+
+    const extractCookies = vi.fn().mockResolvedValue({
+      ok: true,
+      cookies: Array.from({ length: 505 }, (_, i) => ({
+        name: `c${i}`,
+        value: 'v',
+        domain: i === 504 ? 'www.google.com' : 'other.example.com',
+        path: '/',
+      })),
+    });
+    const importSpy = vi.spyOn(api, 'importSharedBrowserState').mockResolvedValue({
+      ok: true,
+      importedCookies: 42,
+    });
+    (window as unknown as { rokbotDesktop?: unknown }).rokbotDesktop = {
+      ...makeBridge(),
+      sharedBrowser: {
+        openLogin: vi.fn(),
+        extractCookies,
+        clearSession: vi.fn(),
+      },
+    };
+
+    try {
+      render(<SharedBrowserStage agentId="bot-1" lang="zh" initialUrl="https://www.google.com" />);
+      fireEvent.click(screen.getByTestId('shared-browser-sync-pill'));
+      await waitFor(() => {
+        expect(importSpy).toHaveBeenCalledTimes(1);
+      });
+      const sentPayload = importSpy.mock.calls[0]![1];
+      expect(sentPayload.cookies).toHaveLength(500);
+      expect(sentPayload.cookies[0]?.domain).toBe('www.google.com');
+      expect(screen.getByTestId('shared-browser-sync-pill')).toHaveTextContent('已同步 42 条');
+    } finally {
+      delete (window as unknown as { rokbotDesktop?: unknown }).rokbotDesktop;
+    }
   });
 });

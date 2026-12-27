@@ -9,6 +9,7 @@ import {
   Loader2,
   Plug,
   Plus,
+  RefreshCw,
   Search,
   Server,
   Settings2,
@@ -99,7 +100,7 @@ export const PluginMarketplacePanel: React.FC = () => {
   const [configDraft, setConfigDraft] = useState<Record<string, unknown>>({});
   const [configErrors, setConfigErrors] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [busyAction, setBusyAction] = useState<'install' | 'connect' | 'disconnect' | 'uninstall' | 'toggle' | 'config' | null>(null);
+  const [busyAction, setBusyAction] = useState<'install' | 'connect' | 'disconnect' | 'uninstall' | 'toggle' | 'config' | 'reload' | null>(null);
   const [uninstallTarget, setUninstallTarget] = useState<{ id: string; title: string } | null>(null);
   const [manualOAuthTarget, setManualOAuthTarget] = useState<{
     connectorId: string;
@@ -730,7 +731,7 @@ export const PluginMarketplacePanel: React.FC = () => {
                 {installedCatalogPlugins.map((rec) => (
                   <div key={rec.id} className="py-2 flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2.5 min-w-0">
-                      <ConnectorIconTile id={rec.id} name={labelOf(rec.nameI18n ?? rec.name, lang)} category={rec.category} size="sm" />
+                      <ConnectorIconTile id={rec.id} name={labelOf(rec.nameI18n ?? rec.name, lang)} category={rec.category} icon={rec.icon} size="sm" />
                       <div className="min-w-0">
                         <div className="text-[13px] font-semibold truncate">
                           {labelOf(rec.nameI18n ?? rec.name, lang)}
@@ -788,7 +789,7 @@ export const PluginMarketplacePanel: React.FC = () => {
                 {customOnly.map((rec) => (
                   <div key={rec.id} className="py-2 flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2.5 min-w-0">
-                      <ConnectorIconTile id={rec.id} name={labelOf(rec.nameI18n ?? rec.name, lang)} category={rec.category} size="sm" />
+                      <ConnectorIconTile id={rec.id} name={labelOf(rec.nameI18n ?? rec.name, lang)} category={rec.category} icon={rec.icon} size="sm" />
                       <div className="min-w-0">
                         <div className="text-[13px] font-semibold truncate">
                           {labelOf(rec.nameI18n ?? rec.name, lang)}
@@ -879,14 +880,14 @@ export const PluginMarketplacePanel: React.FC = () => {
                 <span>{bi('5. 原生电脑控制与扩展运行时', '5. Native Computer Control & Runtime', lang)}</span>
               </div>
               <div className="text-xs text-[var(--rok-text-muted)] mt-0.5">
-                {cuaStatus?.enabled === false
-                  ? bi('电脑控制已暂停', 'Computer control paused', lang)
-                  : bi('原生电脑控制与插件沙箱运行中', 'Native computer control & plugin sandbox active', lang)}
+                {cuaStatus?.emergencyStopped
+                  ? bi('本机电脑控制已急停', 'Local computer control emergency stopped', lang)
+                  : bi('原生电脑控制与插件沙箱运行中（默认开启）', 'Native computer control & plugin sandbox active (on by default)', lang)}
               </div>
             </div>
             <button
               type="button"
-              onClick={() => openSettings('computers')}
+              onClick={() => openSettings('computer-control')}
               className="h-8 px-3 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
             >
               <Plug className="w-3.5 h-3.5" />
@@ -911,7 +912,7 @@ export const PluginMarketplacePanel: React.FC = () => {
                 className="py-2.5 flex items-center justify-between gap-3"
               >
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <ConnectorIconTile id={rec.id} name={labelOf(rec.nameI18n ?? rec.name, lang)} category={rec.category} size="sm" />
+                  <ConnectorIconTile id={rec.id} name={labelOf(rec.nameI18n ?? rec.name, lang)} category={rec.category} icon={rec.icon} size="sm" />
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
                       <span className="text-[13.5px] font-semibold truncate">
@@ -975,10 +976,10 @@ export const PluginMarketplacePanel: React.FC = () => {
         </div>
       )}
 
-      {/* Marketplace Catalog Cards (compact 2-column high-density grid) */}
-      {viewMode === 'discover' && <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+      {/* Marketplace Catalog Cards (clean 2-column grid with dedicated action bar) */}
+      {viewMode === 'discover' && <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         {marketItems.length === 0 ? (
-          <div className="sm:col-span-2 p-5 rounded-[14px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] text-center text-xs text-[var(--rok-text-muted)]">
+          <div className="sm:col-span-2 p-6 rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] text-center text-xs text-[var(--rok-text-muted)]">
             {bi('暂无匹配的插件', 'No matching plugins found', lang)}
           </div>
         ) : (
@@ -1006,54 +1007,145 @@ export const PluginMarketplacePanel: React.FC = () => {
             const slotCount = item.slots?.length ?? 0;
             const slashCount = item.slashCommands?.length ?? 0;
             const themeTokenCount = Object.keys(item.themeTokens ?? {}).length;
+            const showActionBar = isInstalled || supportsOAuth;
 
             return (
               <div
                 key={item.id}
                 data-testid={`plugin-card-${item.id}`}
-                className={`p-2.5 rounded-[12px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] flex flex-col justify-between gap-2 transition hover:border-[var(--rok-border)] ${
+                className={`p-3.5 rounded-[16px] bg-[var(--rok-bg-card)]/90 border border-[var(--rok-border-subtle)] flex flex-col justify-between gap-2.5 transition hover:border-[var(--rok-border)] hover:shadow-[0_4px_14px_rgba(0,0,0,0.05)] ${
                   isConfigOpen ? 'sm:col-span-2' : ''
                 }`}
               >
-                <div className="space-y-1.5 min-w-0">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <ConnectorIconTile id={item.id} name={title} category={item.category} size="sm" />
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1 flex-wrap">
-                          <span className="text-[13px] font-semibold text-[var(--rok-text-primary)] truncate max-w-[140px]">
+                <div className="space-y-2 min-w-0">
+                  <div className="flex items-start justify-between gap-2.5">
+                    <div className="flex items-center gap-2.5 flex-1 min-w-0">
+                      <ConnectorIconTile
+                        id={item.id}
+                        name={title}
+                        category={item.category}
+                        icon={item.icon}
+                        size="md"
+                        className="!w-10 !h-10 !rounded-[11px]"
+                      />
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            title={title}
+                            className="text-[13.5px] font-semibold text-[var(--rok-text-primary)] truncate leading-snug"
+                          >
                             {title}
-                          </span>
-                          <span className="text-[10px] font-mono px-1 py-px rounded bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] text-[var(--rok-text-muted)]">
-                            v{item.version}
                           </span>
                           {(item.overridingBuiltin || installedRec?.overridingBuiltin) && (
                             <span
                               data-testid={`plugin-hot-override-${item.id}`}
-                              className="text-[10px] px-1 py-px rounded bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] font-medium"
+                              className="text-[10px] px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] font-medium shrink-0"
                             >
                               {bi('已热覆盖', 'Hot Override', lang)}
                             </span>
                           )}
-                        </div>
-                        <div className="flex items-center gap-1 text-[10px] text-[var(--rok-text-muted)] truncate">
-                          <span>{item.category}</span>
-                          {item.author && (
-                            <>
-                              <span>·</span>
-                              <span className="truncate">{item.author}</span>
-                            </>
-                          )}
                           {item.experimental && (
-                            <span className="px-1 rounded bg-[var(--rok-warning)]/14 text-[var(--rok-warning)] font-semibold">
+                            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[var(--rok-warning)]/14 text-[var(--rok-warning)] font-semibold shrink-0">
                               Beta
                             </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 text-[11px] text-[var(--rok-text-muted)] mt-0.5 min-w-0">
+                          <span className="font-mono text-[10px] px-1.5 py-px rounded bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] text-[var(--rok-text-secondary)] shrink-0">
+                            v{item.version}
+                          </span>
+                          <span className="truncate">{item.category}</span>
+                          {item.author && (
+                            <>
+                              <span className="opacity-50 shrink-0">·</span>
+                              <span className="truncate">{item.author}</span>
+                            </>
                           )}
                         </div>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1 shrink-0">
+                    <div className="flex items-center shrink-0 pt-0.5">
+                      {!isInstalled ? (
+                        isAdmin ? (
+                          <button
+                            type="button"
+                            data-testid={`plugin-install-${item.id}`}
+                            disabled={busyId === item.id}
+                            onClick={() => void handleInstall(item.id)}
+                            className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition hover:opacity-90"
+                          >
+                            {busyId === item.id && busyAction === 'install' && (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            )}
+                            <span>{bi('安装', 'Install', lang)}</span>
+                          </button>
+                        ) : (
+                          <span className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)] text-[10.5px] font-medium inline-flex items-center">
+                            {bi('仅管理员可安装', 'Admin only', lang)}
+                          </span>
+                        )
+                      ) : isAdmin ? (
+                        <RokBotSwitch
+                          size="sm"
+                          testId={`plugin-toggle-${item.id}`}
+                          disabled={busyId === item.id}
+                          checked={isEnabled}
+                          onChange={(checked) => void handleToggle(item.id, checked)}
+                        />
+                      ) : (
+                        <span
+                          className={`text-[10.5px] px-2 py-0.5 rounded-full font-medium ${
+                            isEnabled
+                              ? 'bg-[var(--rok-success)]/12 text-[var(--rok-success)]'
+                              : 'bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)]'
+                          }`}
+                        >
+                          {isEnabled ? bi('已启用', 'Enabled', lang) : bi('已停用', 'Disabled', lang)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <p className="text-[12px] text-[var(--rok-text-secondary)] leading-[1.48] line-clamp-2">
+                    {desc}
+                  </p>
+                </div>
+
+                {/* Clean capability metadata chips */}
+                {(themeTokenCount > 0 || slotCount > 0 || toolCount > 0 || slashCount > 0 || item.hasUi) && (
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {themeTokenCount > 0 && (
+                      <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)]/80 text-[var(--rok-text-secondary)] font-medium">
+                        {bi(`${themeTokenCount} 主题变量`, `${themeTokenCount} tokens`, lang)}
+                      </span>
+                    )}
+                    {slotCount > 0 && (
+                      <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)]/80 text-[var(--rok-text-secondary)]">
+                        {bi(`${slotCount} 插槽`, `${slotCount} slots`, lang)}
+                      </span>
+                    )}
+                    {toolCount > 0 && (
+                      <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)]/80 text-[var(--rok-text-secondary)]">
+                        {bi(`${toolCount} 工具`, `${toolCount} tools`, lang)}
+                      </span>
+                    )}
+                    {slashCount > 0 && (
+                      <span className="text-[10.5px] font-mono px-2 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)]/80 text-[var(--rok-text-secondary)] truncate max-w-[160px]">
+                        {item.slashCommands!.map((s) => s.command).join(' ')}
+                      </span>
+                    )}
+                    {item.hasUi && (
+                      <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] text-[var(--rok-text-muted)]">
+                        {bi('内置面板', 'Web UI', lang)}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {showActionBar && (
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--rok-border-subtle)]/70">
+                    <div className="flex items-center gap-1.5 flex-wrap min-w-0">
                       {supportsOAuth && (
                         connectedAcct ? (
                           <button
@@ -1061,7 +1153,7 @@ export const PluginMarketplacePanel: React.FC = () => {
                             data-testid={`plugin-disconnect-${item.id}`}
                             disabled={busyId === connectedAcct.id && busyAction === 'disconnect'}
                             onClick={() => void handleDisconnectOAuth(item.id, connectedAcct.id)}
-                            className="h-7 px-2 rounded-full bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            className="h-7 px-2.5 rounded-full bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                           >
                             {busyId === connectedAcct.id && busyAction === 'disconnect' ? (
                               <Loader2 className="w-3 h-3 animate-spin" />
@@ -1076,7 +1168,7 @@ export const PluginMarketplacePanel: React.FC = () => {
                             data-testid={`plugin-connect-${item.id}`}
                             disabled={busyId === item.id && busyAction === 'connect'}
                             onClick={() => void handleConnectOAuth(item.id, title)}
-                            className="h-7 px-2 rounded-full bg-[var(--rok-bg-surface-2)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                           >
                             {busyId === item.id && busyAction === 'connect' ? (
                               <Loader2 className="w-3 h-3 animate-spin" />
@@ -1087,153 +1179,89 @@ export const PluginMarketplacePanel: React.FC = () => {
                           </button>
                         )
                       )}
-                      {!isInstalled ? (
-                        isAdmin ? (
-                          <button
-                            type="button"
-                            data-testid={`plugin-install-${item.id}`}
-                            disabled={busyId === item.id}
-                            onClick={() => void handleInstall(item.id)}
-                            className="h-7 px-2.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                          >
-                            {busyId === item.id && busyAction === 'install' && (
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                            )}
-                            <span>{bi('安装', 'Install', lang)}</span>
-                          </button>
-                        ) : (
-                          <span className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)] text-[10.5px] font-medium inline-flex items-center">
-                            {bi('仅管理员可安装', 'Admin only', lang)}
-                          </span>
-                        )
-                      ) : (
-                        <>
-                          {isAdmin && item.updateAvailable && (
-                            <button
-                              type="button"
-                              data-testid={`plugin-upgrade-${item.id}`}
-                              disabled={busyId === item.id}
-                              onClick={() => void handleUpgrade(item.id, item.registryUrl)}
-                              className="h-7 px-2.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[10.5px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                            >
-                              <span>{bi(`升级 v${item.version}`, `Update v${item.version}`, lang)}</span>
-                            </button>
-                          )}
-                          {isAdmin && (
-                            <button
-                              type="button"
-                              data-testid={`plugin-reload-${item.id}`}
-                              disabled={busyId === item.id}
-                              onClick={() => void handleReload(item.id)}
-                              className="h-7 px-2 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-[10.5px] font-medium cursor-pointer disabled:opacity-50"
-                              title={bi('热重载', 'Reload', lang)}
-                            >
-                              {bi('重载', 'Reload', lang)}
-                            </button>
-                          )}
-                          {item.hasUi && isEnabled && (
-                            <button
-                              type="button"
-                              data-testid={`plugin-open-ui-${item.id}`}
-                              onClick={() => void handleOpenUiPanel(item.id, title)}
-                              className="h-7 px-2 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-[10.5px] font-semibold cursor-pointer inline-flex items-center gap-0.5"
-                            >
-                              <ExternalLink className="w-2.5 h-2.5" />
-                              <span>{bi('面板', 'UI', lang)}</span>
-                            </button>
-                          )}
-                          {isAdmin && schema.length > 0 && (
-                            <button
-                              type="button"
-                              data-testid={`plugin-config-btn-${item.id}`}
-                              onClick={() => {
-                                if (isConfigOpen) {
-                                  setConfigOpenId(null);
-                                  setConfigErrors({});
-                                } else {
-                                  setConfigDraft({ ...currentConfig });
-                                  setConfigErrors({});
-                                  setConfigOpenId(item.id);
-                                }
-                              }}
-                              className="w-7 h-7 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] flex items-center justify-center text-[var(--rok-text-secondary)] cursor-pointer"
-                              title={bi('配置', 'Configure', lang)}
-                            >
-                              <Settings2 className="w-3 h-3" />
-                            </button>
-                          )}
-                          {isAdmin && (
-                            <>
-                              <RokBotSwitch
-                                size="sm"
-                                testId={`plugin-toggle-${item.id}`}
-                                disabled={busyId === item.id}
-                                checked={isEnabled}
-                                onChange={(checked) => void handleToggle(item.id, checked)}
-                              />
-                              <button
-                                type="button"
-                                data-testid={`plugin-uninstall-${item.id}`}
-                                disabled={busyId === item.id}
-                                onClick={() => setUninstallTarget({ id: item.id, title })}
-                                className="w-6 h-6 rounded-full hover:bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] flex items-center justify-center cursor-pointer disabled:opacity-50"
-                                title={
-                                  item.overridingBuiltin || installedRec?.overridingBuiltin
-                                    ? bi('恢复内置', 'Revert Built-in', lang)
-                                    : bi('卸载', 'Uninstall', lang)
-                                }
-                              >
-                            {busyId === item.id && busyAction === 'uninstall' ? (
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                            ) : (
-                              <Trash2 className="w-3 h-3" />
-                            )}
-                          </button>
-                            </>
-                          )}
-                        </>
+                      {isInstalled && item.hasUi && isEnabled && (
+                        <button
+                          type="button"
+                          data-testid={`plugin-open-ui-${item.id}`}
+                          onClick={() => void handleOpenUiPanel(item.id, title)}
+                          className="h-7 px-2.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11px] font-semibold cursor-pointer inline-flex items-center gap-1 transition hover:opacity-90"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          <span>{bi('打开面板', 'Open', lang)}</span>
+                        </button>
+                      )}
+                      {isInstalled && isAdmin && item.updateAvailable && (
+                        <button
+                          type="button"
+                          data-testid={`plugin-upgrade-${item.id}`}
+                          disabled={busyId === item.id}
+                          onClick={() => void handleUpgrade(item.id, item.registryUrl)}
+                          className="h-7 px-2.5 rounded-full bg-[var(--rok-blue-accent)]/12 text-[var(--rok-blue-accent)] border border-[var(--rok-blue-accent)]/30 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        >
+                          <span>{bi(`升级 v${item.version}`, `Update v${item.version}`, lang)}</span>
+                        </button>
+                      )}
+                      {isInstalled && isAdmin && (
+                        <button
+                          type="button"
+                          data-testid={`plugin-reload-${item.id}`}
+                          disabled={busyId === item.id}
+                          onClick={() => void handleReload(item.id)}
+                          className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-paper)] border border-[var(--rok-border)] hover:bg-[var(--rok-bg-surface-2)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition"
+                          title={bi('热重载', 'Reload', lang)}
+                        >
+                          <RefreshCw className={`w-3 h-3 ${busyId === item.id && busyAction === 'reload' ? 'animate-spin' : ''}`} />
+                          <span>{bi('重载', 'Reload', lang)}</span>
+                        </button>
+                      )}
+                      {isInstalled && isAdmin && schema.length > 0 && (
+                        <button
+                          type="button"
+                          data-testid={`plugin-config-btn-${item.id}`}
+                          onClick={() => {
+                            if (isConfigOpen) {
+                              setConfigOpenId(null);
+                              setConfigErrors({});
+                            } else {
+                              setConfigDraft({ ...currentConfig });
+                              setConfigErrors({});
+                              setConfigOpenId(item.id);
+                            }
+                          }}
+                          className={`h-7 px-2.5 rounded-full border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition ${
+                            isConfigOpen
+                              ? 'bg-[var(--rok-bg-surface-2)] border-[var(--rok-border-strong)] text-[var(--rok-text-primary)]'
+                              : 'bg-[var(--rok-bg-paper)] border-[var(--rok-border)] hover:bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)]'
+                          }`}
+                          title={bi('配置', 'Configure', lang)}
+                        >
+                          <Settings2 className="w-3 h-3" />
+                          <span>{bi('配置', 'Config', lang)}</span>
+                        </button>
                       )}
                     </div>
+                    {isInstalled && isAdmin && (
+                      <button
+                        type="button"
+                        data-testid={`plugin-uninstall-${item.id}`}
+                        disabled={busyId === item.id}
+                        onClick={() => setUninstallTarget({ id: item.id, title })}
+                        className="w-7 h-7 rounded-full hover:bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] flex items-center justify-center cursor-pointer disabled:opacity-50 shrink-0 transition"
+                        title={
+                          item.overridingBuiltin || installedRec?.overridingBuiltin
+                            ? bi('恢复内置', 'Revert Built-in', lang)
+                            : bi('卸载', 'Uninstall', lang)
+                        }
+                      >
+                        {busyId === item.id && busyAction === 'uninstall' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    )}
                   </div>
-
-                  <p className="text-[11.5px] text-[var(--rok-text-secondary)] leading-[1.36] line-clamp-2">
-                    {desc}
-                  </p>
-                </div>
-
-                {/* Dense capability & permission metadata chips */}
-                <div className="flex items-center gap-1 flex-wrap pt-1 border-t border-[var(--rok-border-subtle)]/60">
-                  {themeTokenCount > 0 && (
-                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] font-medium">
-                      {bi(`${themeTokenCount} 主题变量`, `${themeTokenCount} tokens`, lang)}
-                    </span>
-                  )}
-                  {slotCount > 0 && (
-                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)]">
-                      {bi(`${slotCount} 插槽`, `${slotCount} slots`, lang)}
-                    </span>
-                  )}
-                  {toolCount > 0 && (
-                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)]">
-                      {bi(`${toolCount} 工具`, `${toolCount} tools`, lang)}
-                    </span>
-                  )}
-                  {slashCount > 0 && (
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] truncate max-w-[130px]">
-                      {item.slashCommands!.map((s) => s.command).join(' ')}
-                    </span>
-                  )}
-                  {item.hasUi && (
-                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] text-[var(--rok-text-muted)]">
-                      {bi('内置面板', 'Web UI', lang)}
-                    </span>
-                  )}
-                  {(item.permissions?.length ?? 0) > 0 && (
-                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] text-[var(--rok-text-muted)] truncate max-w-[140px]">
-                      {item.permissions!.slice(0, 2).join(', ')}
-                    </span>
-                  )}
-                </div>
+                )}
 
                 {isInstalled && isConfigOpen && schema.length > 0 && (
                   <div

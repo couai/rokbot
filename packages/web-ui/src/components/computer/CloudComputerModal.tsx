@@ -249,7 +249,19 @@ export const CloudComputerModal: React.FC = () => {
   const initialConnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pointerModeRef = useRef<VncPointerMode>(pointerMode);
   pointerModeRef.current = pointerMode;
+  const stageModeRef = useRef<'vnc' | 'shared-browser'>(stageMode);
+  stageModeRef.current = stageMode;
   const viewOnlyResyncCountRef = useRef(0);
+
+  useEffect(() => {
+    if (stageMode === 'shared-browser') {
+      try {
+        iframeRef.current?.blur();
+      } catch {
+        // ignore
+      }
+    }
+  }, [stageMode]);
 
   const [isMacDesktop, setIsMacDesktop] = useState(() => isMacDesktopFrameless());
   useEffect(() => {
@@ -609,6 +621,15 @@ export const CloudComputerModal: React.FC = () => {
           initialConnectTimerRef.current = null;
         }
         setVncPhase('credentials');
+      } else if (data.connected === true && rawPhase !== 'reconnecting') {
+        if (initialConnectTimerRef.current) {
+          clearTimeout(initialConnectTimerRef.current);
+          initialConnectTimerRef.current = null;
+        }
+        hasConnectedOnceRef.current = true;
+        initialConnectTimedOutRef.current = false;
+        setVncPhase('connected');
+        setHoldFrameUrl(null);
       } else if (
         rawPhase === 'connecting' ||
         rawPhase === 'connected' ||
@@ -634,15 +655,6 @@ export const CloudComputerModal: React.FC = () => {
         } else {
           setVncPhase(rawPhase);
         }
-      } else if (data.connected === true) {
-        if (initialConnectTimerRef.current) {
-          clearTimeout(initialConnectTimerRef.current);
-          initialConnectTimerRef.current = null;
-        }
-        hasConnectedOnceRef.current = true;
-        initialConnectTimedOutRef.current = false;
-        setVncPhase('connected');
-        setHoldFrameUrl(null);
       } else if (data.connected === false) {
         setVncPhase(hasConnectedOnceRef.current || initialConnectTimedOutRef.current ? 'disconnected' : 'connecting');
       }
@@ -740,6 +752,7 @@ export const CloudComputerModal: React.FC = () => {
       }
     };
     const onPaste = (e: ClipboardEvent) => {
+      if (stageModeRef.current !== 'vnc') return;
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
         return;
@@ -1203,7 +1216,7 @@ export const CloudComputerModal: React.FC = () => {
             }
           }}
           onWheel={(e) => {
-            if (e.ctrlKey || e.metaKey) {
+            if (stageMode === 'vnc' && (e.ctrlKey || e.metaKey)) {
               e.preventDefault();
               const factor = Math.exp(-e.deltaY * 0.004);
               const nextZoom = clampVncZoom(zoom * factor);
@@ -1232,14 +1245,18 @@ export const CloudComputerModal: React.FC = () => {
                 : 'min(100cqw, calc(100cqh * 1280 / 800))',
             }}
           >
-            {stageMode === 'shared-browser' && Boolean(getDesktopBridge()?.sharedBrowser) && agentId ? (
-              <SharedBrowserStage
-                agentId={agentId}
-                lang={lang}
-                initialUrl={syncUrl && syncUrl !== 'https://' ? syncUrl : 'https://www.google.com'}
-                onToast={(msg, tone) => pushToast(msg, tone)}
-              />
-            ) : isLive ? (
+            {stageMode === 'shared-browser' && Boolean(getDesktopBridge()?.sharedBrowser) && agentId && (
+              <div className="absolute inset-0 z-40">
+                <SharedBrowserStage
+                  agentId={agentId}
+                  lang={lang}
+                  initialUrl={syncUrl && syncUrl !== 'https://' ? syncUrl : 'https://www.google.com'}
+                  onToast={(msg, tone) => pushToast(msg, tone)}
+                />
+              </div>
+            )}
+            <div className={stageMode === 'shared-browser' && Boolean(getDesktopBridge()?.sharedBrowser) && agentId ? 'hidden' : 'w-full h-full'}>
+            {isLive ? (
               <>
                 <iframe
                   ref={iframeRef}
@@ -1254,6 +1271,7 @@ export const CloudComputerModal: React.FC = () => {
                     if (zoom > 1.0) {
                       postVncCmd({ rokbotVncCmd: 'setZoom', scale: zoom });
                     }
+                    postVncCmd({ rokbotVncCmd: 'getFullState' });
                     postVncCmd({
                       rokbotVncCmd: 'probeFirstPaint',
                       points: VNC_FIVE_POINT_PROBE_RATIOS,
@@ -1431,6 +1449,7 @@ export const CloudComputerModal: React.FC = () => {
                 )}
               </div>
             )}
+            </div>
           </div>
 
           {/* 52px Footer Row seated below stage frame (never overlaps X11 taskbar) */}

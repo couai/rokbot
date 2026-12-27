@@ -18,6 +18,9 @@ export interface DiskAssetHit {
 }
 
 const MAX_CACHEABLE_BYTES = 32 * 1024 * 1024; // 32 MiB per avatar/chat image asset
+const MAX_MEM_BYTES = 48 * 1024 * 1024; // 48 MiB RAM LRU tier
+const MAX_MEM_ENTRIES = 160;
+const MAX_MEM_ITEM_BYTES = 4 * 1024 * 1024; // 4 MiB per RAM-cached entry
 const PRUNE_HIGH_WATER_BYTES = 256 * 1024 * 1024; // 256 MiB
 const PRUNE_LOW_WATER_BYTES = 192 * 1024 * 1024; // 192 MiB
 const REVALIDATE_MIN_INTERVAL_MS = 30_000;
@@ -53,11 +56,42 @@ export function isImmutableVersionedAvatarUrl(url: URL): boolean {
 export class DiskAssetCache {
   readonly dir: string;
   private readonly lastRevalidateAt = new Map<string, number>();
+  private readonly memCache = new Map<string, DiskAssetHit>();
+  private memCacheBytes = 0;
   private writeCount = 0;
   private pruning = false;
 
   constructor(cacheDir: string) {
     this.dir = cacheDir;
+  }
+
+  private setMemEntry(key: string, hit: DiskAssetHit): void {
+    if (hit.bytes.length === 0 || hit.bytes.length > MAX_MEM_ITEM_BYTES) return;
+    const prev = this.memCache.get(key);
+    if (prev) {
+      this.memCacheBytes -= prev.bytes.length;
+      this.memCache.delete(key);
+    }
+    while (
+      this.memCache.size > 0 &&
+      (this.memCache.size >= MAX_MEM_ENTRIES ||
+        this.memCacheBytes + hit.bytes.length > MAX_MEM_BYTES)
+    ) {
+      const oldestKey = this.memCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.memCache.get(oldestKey);
+      this.memCache.delete(oldestKey);
+      if (oldest) this.memCacheBytes -= oldest.bytes.length;
+    }
+    this.memCache.set(key, hit);
+    this.memCacheBytes += hit.bytes.length;
+  }
+
+  private deleteMemEntry(key: string): void {
+    const prev = this.memCache.get(key);
+    if (!prev) return;
+    this.memCacheBytes -= prev.bytes.length;
+    this.memCache.delete(key);
   }
 
   private computeKey(accountKey: string, url: URL): string {
@@ -74,6 +108,12 @@ export class DiskAssetCache {
 
   async get(accountKey: string, url: URL): Promise<DiskAssetHit | null> {
     const key = this.computeKey(accountKey, url);
+    const memHit = this.memCache.get(key);
+    if (memHit) {
+      this.memCache.delete(key);
+      this.memCache.set(key, memHit);
+      return memHit;
+    }
     const { binPath, metaPath } = this.pathsFor(key);
     try {
       const [metaRaw, bytes] = await Promise.all([
@@ -85,7 +125,9 @@ export class DiskAssetCache {
         return null;
       }
       if (bytes.length === 0 || bytes.length > MAX_CACHEABLE_BYTES) return null;
-      return { bytes, meta, filePath: binPath };
+      const hit: DiskAssetHit = { bytes, meta, filePath: binPath };
+      this.setMemEntry(key, hit);
+      return hit;
     } catch {
       return null;
     }
@@ -118,6 +160,7 @@ export class DiskAssetCache {
       await fs.rename(tmpBin, binPath);
       await fs.writeFile(tmpMeta, JSON.stringify(payload), 'utf8');
       await fs.rename(tmpMeta, metaPath);
+      this.setMemEntry(key, { bytes, meta: payload, filePath: binPath });
       this.writeCount += 1;
       if (this.writeCount % 25 === 0) {
         void this.pruneIfNeeded();
@@ -178,6 +221,7 @@ export class DiskAssetCache {
         if (total <= PRUNE_LOW_WATER_BYTES) break;
         await fs.rm(item.binPath, { force: true }).catch(() => undefined);
         await fs.rm(item.metaPath, { force: true }).catch(() => undefined);
+        this.deleteMemEntry(item.key);
         total -= item.size;
       }
     } catch {

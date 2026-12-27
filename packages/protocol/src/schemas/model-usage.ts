@@ -13,6 +13,7 @@ export const ScenarioKeySchema = z.enum([
   'automation',
   'proactive',
   'voiceCall',
+  'computerUse',
 ]);
 export type ScenarioKey = z.infer<typeof ScenarioKeySchema>;
 
@@ -147,6 +148,7 @@ export const ModelRoutingConfigSchema = z.object({
   profiles: z.array(ModelProfileSchema),
   defaultRoute: ModelRouteSchema.nullable(),
   botRoutes: z.record(z.string(), ModelRouteSchema).default({}),
+  botVoiceRoutes: z.record(z.string(), ScenarioRouteSchema).optional(),
   scenarioRoutes: z.partialRecord(ScenarioKeySchema, ScenarioRouteSchema).default({}),
   adaptiveRouting: AdaptiveRoutingSchema.optional(),
   migrateLegacyRouting: z.boolean().optional(),
@@ -217,6 +219,8 @@ export const ModelSummaryResponseSchema = z.object({
   revision: z.string(),
   defaultRoute: ModelRouteSchema.nullable(),
   botRoutes: z.record(z.string(), ModelRouteSchema).default({}),
+  voiceCallRoute: ScenarioRouteSchema.nullable().optional(),
+  botVoiceRoutes: z.record(z.string(), ScenarioRouteSchema).optional(),
   profiles: z.array(ModelSummaryProfileSchema),
   canEditDefaultRoute: z.boolean(),
 });
@@ -238,6 +242,33 @@ export const SetBotModelRouteResponseSchema = z.object({
   revision: z.string(),
 });
 export type SetBotModelRouteResponse = z.infer<typeof SetBotModelRouteResponseSchema>;
+
+export const SetBotVoiceModelRouteSchema = z.object({
+  profileId: z.string().min(1).nullable(),
+  effort: EffortLevelSchema.optional(),
+});
+export type SetBotVoiceModelRoute = z.infer<typeof SetBotVoiceModelRouteSchema>;
+
+export const SetBotVoiceModelRouteResponseSchema = z.object({
+  ok: z.boolean(),
+  agentId: z.string().min(1),
+  route: ScenarioRouteSchema.nullable(),
+  revision: z.string(),
+});
+export type SetBotVoiceModelRouteResponse = z.infer<typeof SetBotVoiceModelRouteResponseSchema>;
+
+export const SetVoiceCallModelRouteSchema = z.object({
+  profileId: z.string().min(1).nullable(),
+  effort: EffortLevelSchema.optional(),
+});
+export type SetVoiceCallModelRoute = z.infer<typeof SetVoiceCallModelRouteSchema>;
+
+export const SetVoiceCallModelRouteResponseSchema = z.object({
+  ok: z.boolean(),
+  voiceCallRoute: ScenarioRouteSchema.nullable(),
+  revision: z.string(),
+});
+export type SetVoiceCallModelRouteResponse = z.infer<typeof SetVoiceCallModelRouteResponseSchema>;
 
 export const SetDefaultModelRouteSchema = z.object({
   profileId: z.string().min(1).nullable(),

@@ -37,15 +37,50 @@ function normalizeHttpUrl(raw: string): string {
   return `https://${trimmed}`;
 }
 
-function deriveDomainsFromHosts(hosts: readonly string[]): string[] {
+const TWO_PART_PUBLIC_SUFFIXES = new Set([
+  'co.uk',
+  'org.uk',
+  'ac.uk',
+  'com.cn',
+  'net.cn',
+  'org.cn',
+  'gov.cn',
+  'edu.cn',
+  'com.hk',
+  'com.tw',
+  'co.jp',
+  'ne.jp',
+  'or.jp',
+  'com.au',
+  'com.sg',
+  'co.kr',
+  'com.br',
+]);
+
+function isPrivateOrLocalHostname(host: string): boolean {
+  const h = host.toLowerCase();
+  if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') return true;
+  if (/^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[0-1])\./.test(h)) return true;
+  return false;
+}
+
+export function deriveDomainsFromHosts(hosts: readonly string[]): string[] {
   const out = new Set<string>();
   for (const h of hosts) {
-    const clean = h.trim().toLowerCase().replace(/^\.+/, '');
-    if (!clean) continue;
+    const clean = h.trim().toLowerCase().replace(/^\.+/, '').replace(/\.+$/, '').replace(/:\d+$/, '');
+    if (!clean || !clean.includes('.') || clean.includes('*') || !/^[a-z0-9.-]+$/.test(clean)) continue;
+    if (isPrivateOrLocalHostname(clean)) continue;
     out.add(clean);
     const parts = clean.split('.');
     if (parts.length > 2) {
-      out.add(parts.slice(-2).join('.'));
+      const lastTwo = parts.slice(-2).join('.');
+      if (TWO_PART_PUBLIC_SUFFIXES.has(lastTwo)) {
+        if (parts.length > 3) {
+          out.add(parts.slice(-3).join('.'));
+        }
+      } else {
+        out.add(lastTwo);
+      }
     }
   }
   return [...out];
@@ -180,16 +215,34 @@ export const SharedBrowserStage: React.FC<SharedBrowserStageProps> = ({
     setSyncPhase('syncing');
     try {
       const extracted = await shared.extractCookies(domains);
-      const cookies = extracted.cookies ?? [];
-      await api.importSharedBrowserState(agentId, {
+      let cookies = extracted.cookies ?? [];
+      if (cookies.length > 500) {
+        let curHost = '';
+        try {
+          curHost = new URL(normalizeHttpUrl(currentUrl)).hostname.toLowerCase();
+        } catch {
+          curHost = '';
+        }
+        const curNoWww = curHost.startsWith('www.') ? curHost.slice(4) : curHost;
+        const matchesCurrent = (domain: string | undefined): number => {
+          if (!curNoWww || !domain) return 0;
+          const d = domain.toLowerCase().replace(/^\.+/, '');
+          return d === curHost || d === curNoWww || curHost.endsWith(`.${d}`) ? 1 : 0;
+        };
+        cookies = [...cookies]
+          .sort((a, b) => matchesCurrent(b.domain) - matchesCurrent(a.domain))
+          .slice(0, 500);
+      }
+      const res = await api.importSharedBrowserState(agentId, {
         allowedHosts: domains,
         cookies: cookies as unknown as Array<Record<string, unknown>>,
       });
-      setSyncedCount(cookies.length);
+      const count = res.importedCookies ?? cookies.length;
+      setSyncedCount(count);
       setSyncPhase('synced');
-      onSynced?.(cookies.length);
+      onSynced?.(count);
       onToast?.(
-        bi(`已同步 ${cookies.length} 条 Cookie 到云电脑`, `Synced ${cookies.length} cookies to cloud computer`, lang),
+        bi(`已同步 ${count} 条 Cookie 到云电脑`, `Synced ${count} cookies to cloud computer`, lang),
         'success',
       );
     } catch (err) {

@@ -218,7 +218,7 @@ struct HomeView: View {
                     .ignoresSafeArea(edges: .bottom)
                     .allowsHitTesting(false)
 
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         let isAdminRole = (session.hostProfile?.user?.role ?? "").lowercased() == "admin"
                         if isAdminRole {
                             Button {
@@ -257,6 +257,37 @@ struct HomeView: View {
                                 }
                             }
                             .accessibilityLabel(L10n.t("连接应用与 MCP", "Connectors & Apps"))
+                        }
+
+                        if !session.normalizedWorkbenchTabs.isEmpty {
+                            Button {
+                                RokBotHaptics.lightClick()
+                                session.openWorkbench(tabId: nil)
+                            } label: {
+                                LucideTerminalIcon(lineWidth: 2.0)
+                                    .foregroundStyle(p.textPrimary)
+                                    .frame(width: 20, height: 20)
+                                    .frame(width: 48, height: 48)
+                                    .rokBotGlassPill(in: Circle(), palette: p, scheme: scheme)
+                            }
+                            .buttonStyle(RokBotTactileButtonStyle())
+                            .contextMenu {
+                                ForEach(session.normalizedWorkbenchTabs) { tab in
+                                    Button {
+                                        session.openWorkbench(tabId: tab.id)
+                                    } label: {
+                                        let sym = tab.icon == "terminal" ? "terminal" : (tab.icon == "globe" ? "globe" : "desktopcomputer")
+                                        Label(tab.title.localized, systemImage: sym)
+                                    }
+                                }
+                                Divider()
+                                Button {
+                                    session.isPluginsPresented = true
+                                } label: {
+                                    Label(L10n.t("插件市场与扩展", "Plugins Marketplace"), systemImage: "puzzlepiece.extension")
+                                }
+                            }
+                            .accessibilityLabel(L10n.t("工作台", "Workbench"))
                         }
 
                         Button {
@@ -323,6 +354,9 @@ struct HomeView: View {
         .onAppear {
             if session.home.unreadFilter != .all {
                 session.home.setUnreadFilter(.all)
+            }
+            if session.pluginRuntime == nil {
+                Task { await session.refreshPluginRuntime() }
             }
             Task { await refreshFailedOutboxCount() }
         }
@@ -690,23 +724,58 @@ struct HomeView: View {
                 }
             }
 
-            if session.shouldShowOfflineUI {
-                HStack {
-                    Image(systemName: "wifi.slash")
-                        .font(.system(size: 13))
-                    Text(L10n.t("未连接到 Host", "Not connected"))
-                        .font(.system(size: 13, weight: .medium))
-                    Spacer()
-                    Button(L10n.t("重试", "Retry")) {
-                        session.reconnectNow()
+            if session.shouldShowOfflineUI || session.isManualReconnecting || session.lastReconnectError != nil {
+                let isRetrying = session.isManualReconnecting
+                let errText = isRetrying ? nil : session.lastReconnectError
+                let hasErr = (errText?.isEmpty == false)
+                let tint = hasErr ? p.danger : p.warning
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        if isRetrying {
+                            ProgressView()
+                                .scaleEffect(0.75)
+                                .tint(p.warning)
+                        } else {
+                            Image(systemName: hasErr ? "exclamationmark.triangle.fill" : "wifi.slash")
+                                .font(.system(size: 13))
+                                .foregroundStyle(tint)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(isRetrying
+                                 ? L10n.t("正在重连 Host…", "Reconnecting to Host…")
+                                 : (hasErr ? L10n.t("仍未连接到 Host", "Still not connected") : L10n.t("未连接到 Host", "Not connected")))
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(p.textPrimary)
+                                .lineLimit(1)
+                            if let errText, !errText.isEmpty {
+                                Text(errText)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(p.danger)
+                                    .lineLimit(2)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        Button(L10n.t("诊断", "Diag")) {
+                            RokBotHaptics.lightClick()
+                            session.settingsDeepLinkAnchor = "diagnostics"
+                            session.isSettingsPresented = true
+                        }
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(p.blueAccent)
+                        Button(isRetrying ? L10n.t("重连中…", "Retrying…") : L10n.t("重试", "Retry")) {
+                            RokBotHaptics.lightClick()
+                            session.reconnectNow()
+                        }
+                        .disabled(isRetrying)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(isRetrying ? tint.opacity(0.6) : tint)
                     }
-                    .font(.system(size: 13, weight: .bold))
                 }
-                .foregroundStyle(p.warning)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .background(p.warning.opacity(0.12))
+                .background(tint.opacity(0.12))
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(tint.opacity(0.28), lineWidth: 0.8))
                 .padding(.horizontal, 16)
             }
 
@@ -927,25 +996,58 @@ struct HomeView: View {
                 Text(L10n.t("正在同步 Bot 列表…", "Loading Bots…"))
                     .font(.system(size: 14.5))
                     .foregroundStyle(p.textSecondary)
-            } else if session.shouldShowOfflineUI && session.home.agents.isEmpty {
-                Image(systemName: "wifi.slash")
-                    .font(.system(size: 44))
-                    .foregroundStyle(p.textMuted)
-                Text(L10n.t("暂时无法连接到 Host", "Unable to reach Host"))
+            } else if (session.shouldShowOfflineUI || session.isManualReconnecting || session.lastReconnectError != nil) && session.home.agents.isEmpty {
+                let isRetrying = session.isManualReconnecting
+                let errText = isRetrying ? nil : session.lastReconnectError
+                let hasErr = (errText?.isEmpty == false)
+                if isRetrying {
+                    ProgressView()
+                        .tint(p.warning)
+                        .scaleEffect(1.2)
+                } else {
+                    Image(systemName: hasErr ? "exclamationmark.triangle" : "wifi.slash")
+                        .font(.system(size: 44))
+                        .foregroundStyle(hasErr ? p.danger : p.textMuted)
+                }
+                Text(isRetrying
+                     ? L10n.t("正在重连 Host…", "Reconnecting to Host…")
+                     : (hasErr ? L10n.t("仍无法连接到 Host", "Still unable to reach Host") : L10n.t("暂时无法连接到 Host", "Unable to reach Host")))
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(p.textPrimary)
+                if let errText, !errText.isEmpty {
+                    Text(errText)
+                        .font(.system(size: 13))
+                        .foregroundStyle(p.danger)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+                }
                 Button {
                     RokBotHaptics.lightClick()
                     session.reconnectNow()
-                    Task { await session.refreshAll() }
                 } label: {
-                    Text(L10n.t("重试连接", "Retry"))
+                    Text(isRetrying ? L10n.t("重连中…", "Retrying…") : L10n.t("重试连接", "Retry"))
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(p.accentText)
                         .padding(.horizontal, 22)
                         .frame(height: 40)
-                        .background(p.accent)
+                        .background(isRetrying ? p.accent.opacity(0.6) : p.accent)
                         .clipShape(Capsule())
+                }
+                .disabled(isRetrying)
+                .buttonStyle(.plain)
+                Button {
+                    RokBotHaptics.lightClick()
+                    session.settingsDeepLinkAnchor = "diagnostics"
+                    session.isSettingsPresented = true
+                } label: {
+                    Text(L10n.t("运行诊断", "Run Diagnostics"))
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(p.textPrimary)
+                        .padding(.horizontal, 20)
+                        .frame(height: 36)
+                        .background(p.bgCard)
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(p.border, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
             } else if visibleAgents.isEmpty && !hiddenAgents.isEmpty {

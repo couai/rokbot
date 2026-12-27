@@ -159,6 +159,43 @@ ${assets.script}
         } catch (_e) {}
         return false;
       };
+      const readNormalizedState = () => {
+        if (!window.__rokbotVnc || typeof window.__rokbotVnc.getState !== 'function') return null;
+        const st = window.__rokbotVnc.getState();
+        if (!st || typeof st !== 'object') return null;
+        if (st.connected === true && (st.phase === 'disconnected' || st.phase === 'connecting')) {
+          return { ...st, phase: 'connected' };
+        }
+        return st;
+      };
+      const relayLegacyState = () => {
+        try {
+          if (window.__rokbotVncBridgeParentOriginAware) return;
+          const st = readNormalizedState();
+          if (st && window.parent && window.parent !== window) {
+            window.parent.postMessage(st, '*');
+          }
+        } catch (_e) {}
+      };
+      if (!window.__rokbotVncBridgeParentOriginAware && typeof document !== 'undefined' && document.documentElement) {
+        let lastRelayedConnected = document.documentElement.classList.contains('noVNC_connected');
+        const checkLegacyConnection = (force) => {
+          try {
+            if (window.__rokbotVncBridgeParentOriginAware) return;
+            const nowConnected = document.documentElement.classList.contains('noVNC_connected');
+            if (nowConnected !== lastRelayedConnected || (force && nowConnected)) {
+              lastRelayedConnected = nowConnected;
+              relayLegacyState();
+            }
+          } catch (_e) {}
+        };
+        if (typeof MutationObserver !== 'undefined') {
+          const legacyObserver = new MutationObserver(() => checkLegacyConnection(false));
+          legacyObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+        }
+        setTimeout(() => checkLegacyConnection(true), 300);
+        setTimeout(() => checkLegacyConnection(true), 1200);
+      }
       window.addEventListener('message', (ev) => {
         const d = ev && ev.data;
         if (!d || typeof d !== 'object') return;
@@ -182,6 +219,16 @@ ${assets.script}
             if (window.parent && window.parent !== window) {
               window.parent.postMessage({ rokbotVnc: 1, event: 'thumbnail', dataUrl, width: w, height: h }, '*');
             }
+          } catch (_e) {}
+        } else if (
+          !window.__rokbotVncBridgeParentOriginAware &&
+          d.rokbotVncCmd &&
+          ev.source === window.parent &&
+          typeof window.__rokbotVncExec === 'function'
+        ) {
+          try {
+            window.__rokbotVncExec(d);
+            relayLegacyState();
           } catch (_e) {}
         }
       });

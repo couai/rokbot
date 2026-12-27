@@ -341,7 +341,79 @@ describe('CuaDriver', () => {
     expect(String(postedResults[1]?.error)).toContain('Unsupported CUA action');
     expect(postedResults[0]?.mimeType).toBe('image/png');
     expect(typeof postedResults[0]?.screenshotBase64).toBe('string');
+    // Lean upload: no dataUrl and no duplicate screenshotBase64 inside metadata/result.
+    expect(postedResults[0]?.dataUrl).toBeUndefined();
+    expect(postedResults[0]?.metadata).toBeUndefined();
+    expect((postedResults[0]?.result as Record<string, unknown> | undefined)?.screenshotBase64).toBeUndefined();
+    expect((postedResults[0]?.result as Record<string, unknown> | undefined)?.dataUrl).toBeUndefined();
     relay.stop();
+  });
+
+  it('uses HTTP long-poll query ?waitMs=... and defaults cua_observe/cua_act to lean JPEG without dataUrl', async () => {
+    const store = await makeStore();
+    await store.upsertAccount({
+      gatewayUrl: 'http://127.0.0.1:18995',
+      deviceId: 'dev-cua-lp',
+      clientDeviceId: 'mac-cua-lp',
+      token: 'T'.repeat(43),
+      label: 'Test Host',
+      makeActive: true,
+    });
+    const seenUrls: string[] = [];
+    const hostBridge = new HostBridge({
+      store,
+      platform: 'darwin',
+      clientDeviceId: 'mac-cua-lp',
+      fetchImpl: async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        seenUrls.push(url);
+        if (url.endsWith('/local/computers/register')) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ commands: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      },
+    });
+    const { adapter, calls } = createMockAdapter();
+    const driver = new CuaDriver({ adapter, machineId: 'mac-cua-lp' });
+    const relay = new CuaHostRelay({ driver, hostBridge, store, machineId: 'mac-cua-lp', longPollMs: 15_000 });
+    await relay.pollOnce();
+    expect(seenUrls.some((u) => u.includes('/cua/pending?waitMs=15000'))).toBe(true);
+    relay.stop();
+
+    const obs = await driver.executeCommand('cua_observe', {});
+    expect(obs.mimeType).toBe('image/jpeg');
+    expect(obs.dataUrl).toBeUndefined();
+
+    const actStart = Date.now();
+    const act = await driver.executeCommand('cua_act', {
+      actions: [{ action: 'scroll', x: 100, y: 100, direction: 'down', amount: 2 }],
+      settleMs: 30,
+    });
+    expect(Date.now() - actStart).toBeGreaterThanOrEqual(20);
+    expect(act.mimeType).toBe('image/jpeg');
+    expect(act.dataUrl).toBeUndefined();
+    expect(calls.some((c) => c.fn === 'mouseScroll' && c.args[2] === 0 && c.args[3] === -240)).toBe(true);
+  });
+
+  it('unifies Linux xdotool scroll direction (negative deltaY = down button 5) and repeat count', async () => {
+    const osCalls: Array<{ file: string; args: string[] }> = [];
+    const adapter = createElectronPlatformAdapter({
+      platform: 'linux',
+      screen: { getAllDisplays: () => [], getPrimaryDisplay: () => ({ id: 1 }) },
+      clipboard: { readText: () => '', writeText: () => undefined },
+      shell: { openExternal: async () => undefined },
+      osExecRunner: async (file, args) => {
+        osCalls.push({ file, args });
+        return { stdout: '', stderr: '' };
+      },
+    });
+    await adapter.mouseScroll(200, 300, -120, -240);
+    expect(osCalls).toEqual([
+      {
+        file: 'xdotool',
+        args: ['mousemove', '200', '300', 'click', '--repeat', '4', '5', 'click', '--repeat', '2', '7'],
+      },
+    ]);
   });
 });
 

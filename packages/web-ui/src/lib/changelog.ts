@@ -13,10 +13,57 @@ export interface ChangelogRelease {
   date: string;
   highlightsZh: string[];
   highlightsEn: string[];
+  highlightsByLocale?: Record<string, string[]>;
   items?: TaggedHighlight[];
 }
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '0.2.1',
+    date: '2026-12-27',
+    highlightsZh: [
+      'Host v0.2.1 新增智能旋转桌面小组件数据接口（GET /local/widget/deck）、灵动岛与实时任务状态推送，以及移动端四维网络诊断与手动重连错误反馈支持。',
+      '新增 Google / OpenAI / System-One 多厂商 Decisions 决策模型适配（#393）；修复 VNC 顶层桥接浮层与跨模式共享浏览器状态同步（#400）。',
+      '修复 Host 无感重启时的 HTTP 长连接死锁（#395）以及 Box 镜像摘要一致时的重复更新循环（#397），并优化桌面端 CUA 指示器按长任务门控与独立「原生电脑控制」设置。',
+    ],
+    highlightsEn: [
+      'Host v0.2.1 adds the smart rotating home-screen widget deck API (GET /local/widget/deck), Dynamic Island & Live Updates push support, and 4-category mobile network diagnostics with humanized reconnect error feedback.',
+      'Adds multi-vendor Google / OpenAI / System-One Decisions model adapters (#393) and fixes VNC parent-origin bridge overlays and cross-mode shared browser sync (#400).',
+      'Prevents seamless Host restart deadlocks on open HTTP sockets (#395), stops Box manifest update loops when digests match (#397), and gates desktop CUA indicators to long-running Bot-scoped tasks with standalone Native Computer Control settings.',
+    ],
+    items: [
+      {
+        zh: 'Host v0.2.1 新增智能旋转桌面小组件数据接口（GET /local/widget/deck）、灵动岛与实时任务状态推送，以及四维网络诊断与手动重连错误反馈支持。',
+        en: 'Host v0.2.1 adds the smart rotating home-screen widget deck API (GET /local/widget/deck), Dynamic Island & Live Updates push support, and 4-category network diagnostics with humanized reconnect feedback.',
+        platforms: ['all'],
+      },
+      {
+        zh: '新增 Google / OpenAI / System-One 多厂商 Decisions 决策模型适配（#393）；修复 VNC 顶层桥接浮层与跨模式共享浏览器状态同步（#400）。',
+        en: 'Adds Google / OpenAI / System-One Decisions model adapters (#393) and fixes VNC parent-origin bridge overlays and cross-mode shared browser sync (#400).',
+        platforms: ['all'],
+      },
+      {
+        zh: '修复 Host 无感重启时的 HTTP 长连接死锁（#395）以及 Box 镜像摘要一致时的重复更新循环（#397）。',
+        en: 'Prevents seamless Host restart deadlocks on open HTTP sockets (#395) and stops Box manifest update loops when digests match (#397).',
+        platforms: ['all'],
+      },
+      {
+        zh: '桌面端 CUA 指示器按长任务与 Bot 维度精准门控，并拆出独立「原生电脑控制」设置面板。',
+        en: 'Desktop CUA indicators are now gated to long-running Bot-scoped tasks with a standalone Native Computer Control settings panel.',
+        platforms: ['desktop'],
+      },
+      {
+        zh: '修复 Windows 悬浮按钮在任务栏显示为独立窗口的问题。',
+        en: 'Fixes the Windows floating button appearing as a separate taskbar window.',
+        platforms: ['win'],
+      },
+      {
+        zh: '为 v0.2.0 之前的 Linux 桌面客户端提供明确的手动升级引导提示（#396）。',
+        en: 'Prompts manual upgrade guidance for pre-v0.2.0 Linux desktop clients (#396).',
+        platforms: ['linux'],
+      },
+    ],
+  },
   {
     version: '0.2.0',
     date: '2026-12-27',
@@ -690,28 +737,80 @@ export async function fetchRemoteChangelogRelease(
     if (!res.ok) return null;
     const data = (await res.json()) as {
       updatedAt?: string;
-      win?: { versionName?: string; version?: string; releaseNotes?: string; notes?: string; publishedAt?: string };
-      mac?: { versionName?: string; version?: string; releaseNotes?: string; notes?: string; publishedAt?: string };
-      linux?: { versionName?: string; version?: string; releaseNotes?: string; notes?: string; publishedAt?: string };
-      web?: { versionName?: string; version?: string; releaseNotes?: string; notes?: string; publishedAt?: string };
+      win?: {
+        versionName?: string;
+        version?: string;
+        releaseNotes?: string;
+        notes?: string;
+        releaseNotesZh?: string;
+        releaseNotesEn?: string;
+        releaseNotesByLocale?: Record<string, string>;
+        publishedAt?: string;
+      };
+      mac?: {
+        versionName?: string;
+        version?: string;
+        releaseNotes?: string;
+        notes?: string;
+        releaseNotesZh?: string;
+        releaseNotesEn?: string;
+        releaseNotesByLocale?: Record<string, string>;
+        publishedAt?: string;
+      };
+      linux?: {
+        versionName?: string;
+        version?: string;
+        releaseNotes?: string;
+        notes?: string;
+        releaseNotesZh?: string;
+        releaseNotesEn?: string;
+        releaseNotesByLocale?: Record<string, string>;
+        publishedAt?: string;
+      };
+      web?: {
+        versionName?: string;
+        version?: string;
+        releaseNotes?: string;
+        notes?: string;
+        releaseNotesZh?: string;
+        releaseNotesEn?: string;
+        releaseNotesByLocale?: Record<string, string>;
+        publishedAt?: string;
+      };
     };
     const pick = platform
       ? data?.[platform]
-      : data?.win?.releaseNotes || data?.win?.notes
+      : data?.win?.releaseNotes || data?.win?.notes || data?.win?.releaseNotesZh || data?.win?.releaseNotesEn
         ? data.win
         : data?.mac;
     const versionRaw = pick?.versionName || pick?.version;
-    const notesRaw = pick?.releaseNotes || pick?.notes;
-    if (!versionRaw || !notesRaw) return null;
-    const bullets = filterBulletsForPlatform(splitNotesToBullets(notesRaw), platform);
-    if (bullets.length === 0) return null;
+    const byLocaleRaw =
+      pick?.releaseNotesByLocale && typeof pick.releaseNotesByLocale === 'object' && !Array.isArray(pick.releaseNotesByLocale)
+        ? pick.releaseNotesByLocale
+        : undefined;
+    const notesRaw = pick?.releaseNotes || pick?.notes || '';
+    const zhRaw = pick?.releaseNotesZh || byLocaleRaw?.['zh-CN'] || byLocaleRaw?.zh || notesRaw;
+    const enRaw = pick?.releaseNotesEn || byLocaleRaw?.en || notesRaw;
+    if (!versionRaw || (!zhRaw && !enRaw && !notesRaw)) return null;
+    const zhBullets = filterBulletsForPlatform(splitNotesToBullets(zhRaw || enRaw), platform);
+    const enBullets = filterBulletsForPlatform(splitNotesToBullets(enRaw || zhRaw), platform);
+    if (zhBullets.length === 0 && enBullets.length === 0) return null;
+    const highlightsByLocale: Record<string, string[]> = {};
+    if (byLocaleRaw) {
+      for (const [loc, text] of Object.entries(byLocaleRaw)) {
+        if (typeof text !== 'string' || !text.trim()) continue;
+        const b = filterBulletsForPlatform(splitNotesToBullets(text), platform);
+        if (b.length > 0) highlightsByLocale[loc] = b;
+      }
+    }
     const dateRaw = pick?.publishedAt || data?.updatedAt || '';
     const dateMatch = /^\d{4}-\d{2}-\d{2}/.exec(dateRaw);
     return {
       version: normalizeVersion(versionRaw),
       date: dateMatch ? dateMatch[0] : '',
-      highlightsZh: bullets,
-      highlightsEn: bullets,
+      highlightsZh: zhBullets.length > 0 ? zhBullets : enBullets,
+      highlightsEn: enBullets.length > 0 ? enBullets : zhBullets,
+      ...(Object.keys(highlightsByLocale).length > 0 ? { highlightsByLocale } : {}),
     };
   } catch {
     return null;

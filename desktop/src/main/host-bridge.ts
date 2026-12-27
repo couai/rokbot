@@ -894,7 +894,7 @@ export class HostBridge {
       let tcTimedOut = false;
       const tcTimeoutMs = Math.min(Math.max(1_500, Math.floor(timeoutMs * 0.5)), 4_000);
       try {
-        if (hasDirectFallback && isIdempotent) {
+        if (hasDirectFallback && isIdempotent && !req.longPoll) {
           const tcCtrl = new AbortController();
           const onOuterAbort = () => tcCtrl.abort();
           if (controller.signal.aborted) {
