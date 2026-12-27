@@ -3450,12 +3450,34 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
                     latestVersion: pc.latestVersion,
                     updateAvailable: pc.updateAvailable,
                   });
+                  const trimmedAppVersion = typeof pc.appVersion === 'string' ? pc.appVersion.trim() : '';
+                  const hasValidSemver = /^v?\d+\.\d+/i.test(trimmedAppVersion);
+                  const isLegacyLinuxVersion =
+                    hasValidSemver && compareSemver(trimmedAppVersion, '0.2.0') < 0;
+                  const isLegacyLinuxError =
+                    typeof pc.updateError === 'string' &&
+                    /not implemented for platform:\s*linux/i.test(pc.updateError);
+                  const needsManualLinuxUpdate =
+                    pc.normalizedPlatform === 'linux' &&
+                    (isLegacyLinuxVersion || (!hasValidSemver && isLegacyLinuxError));
+                  const visibleUpdateError =
+                    pc.normalizedPlatform === 'linux' &&
+                    hasValidSemver &&
+                    !isLegacyLinuxVersion &&
+                    isLegacyLinuxError
+                      ? null
+                      : pc.updateError;
                   const pcInProgress =
                     remoteComputerBusyId === pc.id ||
                     pc.updateState === 'downloading' ||
                     pc.updateState === 'verifying' ||
                     pc.updateState === 'installing';
-                  const pcBtnDisabled = pcInProgress || !pcCanUpdate;
+                  const pcBtnDisabled = pcInProgress || !pcCanUpdate || needsManualLinuxUpdate;
+                  const manualLinuxHint = bi(
+                    'Linux v0.2.0 以前版本不支持远程自动更新，请在该设备手动升级一次至 v0.2.0 后即可启用。',
+                    'Linux clients below v0.2.0 do not support remote auto-update. Manually upgrade this device to v0.2.0 once to enable it.',
+                    lang,
+                  );
                   return (
                   <div
                     key={pc.id}
@@ -3479,15 +3501,25 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
                           ? ` · ${pc.updateState}${pc.updateProgress > 0 ? ` ${pc.updateProgress}%` : ''}`
                           : ''}
                       </div>
-                      {pc.updateError && (
-                        <div className="text-[10.5px] text-[var(--rok-danger)] truncate">{pc.updateError}</div>
-                      )}
+                      {needsManualLinuxUpdate && (pcCanUpdate || isLegacyLinuxError) ? (
+                        <div className="text-[10.5px] text-amber-600 dark:text-amber-400">
+                          {manualLinuxHint}
+                        </div>
+                      ) : visibleUpdateError ? (
+                        <div className="text-[10.5px] text-[var(--rok-danger)] truncate">{visibleUpdateError}</div>
+                      ) : null}
                     </div>
                     <button
                       type="button"
                       data-testid={`admin-apply-computer-update-${pc.id}`}
                       disabled={pcBtnDisabled}
-                      title={!pcCanUpdate ? bi('当前已是最新版本', 'Already up to date', lang) : undefined}
+                      title={
+                        needsManualLinuxUpdate && pcCanUpdate
+                          ? manualLinuxHint
+                          : !pcCanUpdate
+                            ? bi('当前已是最新版本', 'Already up to date', lang)
+                            : undefined
+                      }
                       onClick={() => void triggerRemoteComputerUpdate(pc.id, pc.latestVersion)}
                       className={`h-7 px-3 rounded-full border border-[var(--rok-border)] text-[11px] font-medium shrink-0 transition ${
                         pcBtnDisabled
@@ -3497,7 +3529,9 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
                     >
                       {remoteComputerBusyId === pc.id
                         ? bi('下发中…', 'Sending…', lang)
-                        : bi('更新并重启', 'Update & Restart', lang)}
+                        : needsManualLinuxUpdate && pcCanUpdate
+                          ? bi('需手动更新', 'Manual Update', lang)
+                          : bi('更新并重启', 'Update & Restart', lang)}
                     </button>
                   </div>
                   );

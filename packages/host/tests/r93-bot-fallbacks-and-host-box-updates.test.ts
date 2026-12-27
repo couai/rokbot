@@ -644,4 +644,134 @@ describe('r93: per-bot multi-fallbacks, host self-update, and box image updater'
     await context.openSystemUpdateModal(false);
     expect(renderedHtml).toContain('未找到容器');
   });
+
+  it('does not loop cloud_manifest_update when running Box digest already matches upstream GHCR digest', async () => {
+    const sharedDigest = 'sha256:daf2a7ffb3011111111111111111111111111111111111111111111111111111';
+    const missingSocket = path.join(os.tmpdir(), `rokbot-missing-sock-match-${Date.now()}`);
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/box.json')) {
+        return new Response(
+          JSON.stringify({
+            platform: 'box',
+            version: '0.2.0',
+            image: 'ghcr.io/hongfaqiu/rokbot-box:latest',
+            releaseNotes: 'v0.2.0 notes',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/v2/hongfaqiu/rokbot-box/manifests/latest')) {
+        return new Response('', {
+          status: 200,
+          headers: { 'docker-content-digest': sharedDigest },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const { server } = await startTempHost({ fetchImpl: mockFetch, dockerSocketPath: missingSocket });
+    await server.updates.syncNow({ platforms: ['box'] });
+
+    // Running image already matches upstream digest, even though baked imageVersion (0.1.18) lags box.json (0.2.0).
+    const updater = new BoxUpdaterService(server.db, server.bus, server.boxManager, server.updates, {
+      fetchImpl: mockFetch,
+      dockerSocketPath: missingSocket,
+      healthCheckFn: async () => ({
+        ok: true,
+        version: '0.1.0',
+        imageVersion: '0.1.18',
+        imageDigest: sharedDigest,
+      }),
+    });
+    updater.updateConfig({
+      upstreamImage: 'ghcr.io/hongfaqiu/rokbot-box:latest',
+      containerName: 'rokbot-v01-box',
+    });
+
+    const st = await updater.checkForUpdates({ refresh: true });
+    expect(st.currentDigest).toBe(sharedDigest);
+    expect(st.remoteDigest).toBe(sharedDigest);
+    expect(st.updateAvailable).toBe(false);
+    expect(st.updateReason).toBeNull();
+  });
+
+  it('shows clear Box digest status and keeps an explicit result modal after Box update succeeds or fails', async () => {
+    const modals: Array<{ title: string; html: string }> = [];
+    const toasts: Array<{ msg: string; kind: string }> = [];
+    const context = vm.createContext({
+      window: {},
+      document: { getElementById: () => null },
+    });
+    vm.runInContext(ADMIN_UI_CORE_JS, context);
+    context.openModal = (title: string, html: string) => {
+      modals.push({ title, html });
+    };
+    context.toast = (msg: string, kind: string) => {
+      toasts.push({ msg, kind });
+    };
+    context.loadSystemUpdatesOverview = async () => context.state.updatesOverview;
+
+    // 1. Matching digests show "镜像 Digest 一致" instead of "A -> A", and differing digests show target version + Local -> Upstream.
+    context.state.updatesOverview = {
+      host: { updateAvailable: false, currentVersion: '0.2.0', latestVersion: '0.2.0' },
+      box: {
+        configuredImage: 'ghcr.io/hongfaqiu/rokbot-box:latest',
+        containerName: 'rokbot-v01-box',
+        containerFound: true,
+        boxReachable: true,
+        dockerSocketAvailable: true,
+        currentDigest: 'sha256:daf2a7ffb3011111111111111111111111111111111111111111111111111111',
+        remoteDigest: 'sha256:daf2a7ffb3011111111111111111111111111111111111111111111111111111',
+        digestCheckUnavailable: false,
+        currentImageVersion: '0.1.18',
+        latestVersion: '0.2.0',
+        updateAvailable: false,
+        updateReason: null,
+        canAutoApply: true,
+      },
+    };
+    await context.openSystemUpdateModal(false);
+    const matchedHtml = modals.at(-1)!.html;
+    expect(matchedHtml).toContain('镜像 Digest 一致：sha256:daf2a7ffb301');
+    expect(matchedHtml).not.toContain('sha256:daf2a7ffb301… → sha256:daf2a7ffb301…');
+
+    context.state.updatesOverview.box.remoteDigest = 'sha256:9999999999991111111111111111111111111111111111111111111111111111';
+    context.state.updatesOverview.box.updateAvailable = true;
+    context.state.updatesOverview.box.updateReason = 'upstream_image_digest_changed';
+    await context.openSystemUpdateModal(false);
+    const diffHtml = modals.at(-1)!.html;
+    expect(diffHtml).toContain('v0.1.18 → v0.2.0');
+    expect(diffHtml).toContain('本地 sha256:daf2a7ffb301… → 上游 sha256:999999999999…');
+
+    // 2. Success keeps an explicit result modal with Done / Back buttons instead of silently dismissing.
+    context.api = async () => ({
+      ok: true,
+      containerName: 'rokbot-v01-box',
+      targetImage: 'ghcr.io/hongfaqiu/rokbot-box:latest',
+      previousImageId: 'sha256:old',
+      newImageId: 'sha256:new',
+      newDigest: 'sha256:9999999999991111111111111111111111111111111111111111111111111111',
+      pulled: true,
+      rolledBack: false,
+    });
+    await context.runBoxImageUpdate('ghcr.io/hongfaqiu/rokbot-box:latest');
+    const okModal = modals.at(-1)!;
+    expect(okModal.title).toBe('Box 更新完成');
+    expect(okModal.html).toContain('Box 云电脑镜像更新成功');
+    expect(okModal.html).toContain('boxUpdResultDoneBtn');
+    expect(toasts.at(-1)?.kind).toBe('success');
+
+    // 3. Failure keeps an explicit error modal with the rollback/failure message.
+    context.api = async () => {
+      throw new Error('Box 镜像更新失败（已自动回滚至旧版 Box 容器）: health timeout');
+    };
+    await context.runBoxImageUpdate('ghcr.io/hongfaqiu/rokbot-box:latest');
+    const errModal = modals.at(-1)!;
+    expect(errModal.title).toBe('Box 更新失败');
+    expect(errModal.html).toContain('已自动回滚至旧版 Box 容器');
+    expect(errModal.html).toContain('boxUpdResultDoneBtn');
+    expect(toasts.at(-1)?.kind).toBe('danger');
+  });
 });

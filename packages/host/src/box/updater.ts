@@ -678,15 +678,20 @@ export class BoxUpdaterService {
         currentImage &&
         currentImage !== configuredImage,
     );
+    const digestMatchesUpstream = Boolean(
+      remoteDigest &&
+        !switchedToUpstreamImage &&
+        ((normalizedRepoDigests.length > 0 && normalizedRepoDigests.includes(remoteDigest)) ||
+          (normalizedRepoDigests.length === 0 && currentDigest !== null && currentDigest === remoteDigest)),
+    );
 
     let updateAvailable = false;
     let updateReason: BoxUpdateStatus['updateReason'] = null;
 
     if (
       remoteDigest &&
-      ((normalizedRepoDigests.length > 0 && !normalizedRepoDigests.includes(remoteDigest)) ||
-        (normalizedRepoDigests.length === 0 && currentDigest !== null && currentDigest !== remoteDigest) ||
-        switchedToUpstreamImage)
+      !digestMatchesUpstream &&
+      (normalizedRepoDigests.length > 0 || currentDigest !== null || switchedToUpstreamImage)
     ) {
       updateAvailable = true;
       updateReason = 'upstream_image_digest_changed';
@@ -698,6 +703,7 @@ export class BoxUpdaterService {
       updateAvailable = true;
       updateReason = 'local_image_rebuilt';
     } else if (
+      !digestMatchesUpstream &&
       latestVersionRaw &&
       ((boxdHealth.imageVersion && compareSemver(latestVersionRaw, boxdHealth.imageVersion) > 0) ||
         (!boxdHealth.imageVersion &&

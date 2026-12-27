@@ -423,4 +423,37 @@ describe('Desktop CUA Relay, Pre-seeded cua-driver Plugin & Agent Kernel CUA Flo
     const singleRes = await singlePromise;
     expect(singleRes.ok).toBe(true);
   });
+
+  it('clears stale updateError when a desktop computer reconnects with a newer appVersion without an active update command', () => {
+    const admin = server.db.getUserByUsername('admin')!;
+    server.cuaRelay.registerComputer(
+      { id: 'desk-linux-upg', label: 'Linux Box', platform: 'linux', appVersion: '0.1.25' },
+      admin.id,
+    );
+    server.cuaRelay.recordComputerUpdateStatus('desk-linux-upg', {
+      state: 'error',
+      error: 'In-app auto-update is not implemented for platform: linux',
+    });
+    const before = server.cuaRelay.getComputer('desk-linux-upg');
+    expect(before?.updateError).toBe('In-app auto-update is not implemented for platform: linux');
+    expect(before?.updateState).toBe('error');
+
+    // Reconnecting at the same version preserves the error.
+    server.cuaRelay.registerComputer(
+      { id: 'desk-linux-upg', label: 'Linux Box', platform: 'linux', appVersion: '0.1.25' },
+      admin.id,
+    );
+    expect(server.cuaRelay.getComputer('desk-linux-upg')?.updateError).toBe(
+      'In-app auto-update is not implemented for platform: linux',
+    );
+
+    // Manually upgrading to v0.2.0 clears the stale error and resets failed/error updateState.
+    const after = server.cuaRelay.registerComputer(
+      { id: 'desk-linux-upg', label: 'Linux Box', platform: 'linux', appVersion: '0.2.0' },
+      admin.id,
+    );
+    expect(after.appVersion).toBe('0.2.0');
+    expect(after.updateError).toBeNull();
+    expect(after.updateState).toBe('idle');
+  });
 });

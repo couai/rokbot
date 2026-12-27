@@ -62,6 +62,10 @@ export interface ExtendedDesktopComputer extends RegisteredDesktopComputer {
 const COMPUTER_ONLINE_TTL_MS = 95_000;
 export const HOST_CUA_APPROVAL_PREFIX = 'rokbot-host-approval:';
 
+function isValidSemverBasic(v: string | null | undefined): v is string {
+  return typeof v === 'string' && /^v?\d+\.\d+/i.test(v.trim());
+}
+
 function compareSemverBasic(a: string, b: string): number {
   const clean = (v: string) =>
     v
@@ -279,16 +283,26 @@ export class CuaRelay {
 
     // Auto-complete any active remote update command once the desktop reports back with target/newer version or after restart.
     const activeCmd = this.getPendingComputerUpdateCommand(id, { includeDispatched: true });
+    const versionAdvanced =
+      isValidSemverBasic(appVersion) &&
+      isValidSemverBasic(existing?.appVersion) &&
+      compareSemverBasic(appVersion, existing.appVersion) > 0;
     if (activeCmd && appVersion) {
       const targetReached =
         (activeCmd.targetVersion && compareSemverBasic(appVersion, activeCmd.targetVersion) >= 0) ||
-        (existing?.appVersion && compareSemverBasic(appVersion, existing.appVersion) > 0) ||
+        versionAdvanced ||
         existing?.updateState === 'restarting';
       if (targetReached) {
         this.markComputerUpdateCommand(id, 'completed');
         updateState = 'up_to_date';
         updateProgress = 100;
         updateError = null;
+      }
+    } else if (versionAdvanced) {
+      updateError = null;
+      if (!input.updateState?.trim() && (updateState === 'error' || updateState === 'failed')) {
+        updateState = 'idle';
+        updateProgress = 0;
       }
     }
 

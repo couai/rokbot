@@ -2329,6 +2329,35 @@ export const ADMIN_UI_CORE_JS = `
   }
 
   async function runBoxImageUpdate(imageOverride) {
+    var renderBoxResult = function (ok, titleText, detailText, resObj) {
+      var toneBg = ok ? 'var(--success-bg)' : 'var(--danger-bg)';
+      var toneColor = ok ? 'var(--success)' : 'var(--danger)';
+      var metaParts = [];
+      if (resObj && resObj.containerName) metaParts.push(t('容器：', 'Container: ') + resObj.containerName);
+      if (resObj && resObj.targetImage) metaParts.push(t('镜像：', 'Image: ') + resObj.targetImage);
+      if (resObj && resObj.newDigest) metaParts.push('Digest: ' + _updShortDigest(resObj.newDigest));
+      var metaHtml = metaParts.length
+        ? '<div class="mono" style="margin-top:8px;font-size:11.5px;color:var(--text-secondary);line-height:1.6">' +
+          metaParts.map(function (line) { return '<div>' + esc(line) + '</div>'; }).join('') +
+          '</div>'
+        : '';
+      var bodyHtml =
+        '<div style="padding:11px 13px;border-radius:11px;background:' + toneBg + ';color:' + toneColor + ';font-size:13px;font-weight:500;line-height:1.5">' +
+        esc(detailText) +
+        '</div>' +
+        metaHtml +
+        '<div class="row" style="justify-content:flex-end;margin-top:14px;gap:8px">' +
+        '<button type="button" class="btn btn-secondary btn-sm" id="boxUpdResultBackBtn">' + esc(t('返回更新面板', 'Back to Updates')) + '</button>' +
+        '<button type="button" class="btn btn-sm" id="boxUpdResultDoneBtn">' + esc(ok ? t('完成', 'Done') : t('关闭', 'Close')) + '</button>' +
+        '</div>';
+      openModal(titleText, bodyHtml, function (closeModal) {
+        var backBtn = document.getElementById('boxUpdResultBackBtn');
+        if (backBtn) backBtn.onclick = function () { void openSystemUpdateModal(false); };
+        var doneBtn = document.getElementById('boxUpdResultDoneBtn');
+        if (doneBtn) doneBtn.onclick = closeModal;
+      }, { wide: false });
+    };
+
     openModal(
       t('正在更新 Box 云电脑镜像', 'Updating Box Image'),
       '<div style="font-size:13px;color:var(--text-secondary)">' + esc(t('正在拉取最新镜像并保留全部工作区卷（/workspace、/home/box、/data）进行无感重建；若健康检查失败将自动回滚至旧版容器。', 'Pulling latest image and recreating Box with all volumes preserved and automatic rollback on failure.')) + '</div>' +
@@ -2341,13 +2370,18 @@ export const ADMIN_UI_CORE_JS = `
         method: 'POST',
         body: JSON.stringify({ image: imageOverride || undefined })
       });
+      await loadSystemUpdatesOverview(true);
+      var sameImage = Boolean(res && res.previousImageId && res.newImageId && res.previousImageId === res.newImageId);
+      var successMsg = sameImage
+        ? t('Box 容器已重建完成，本地已是上游最新镜像（未发现新的镜像层）。', 'Box container recreated; image already matches the latest upstream build.')
+        : t('Box 云电脑镜像更新成功，新容器已通过健康检查。', 'Box image updated successfully and passed health checks.');
+      renderBoxResult(true, t('Box 更新完成', 'Box Update Complete'), successMsg, res);
       toast(t('Box 镜像更新完成', 'Box image updated') + (res && res.newDigest ? (' · ' + _updShortDigest(res.newDigest)) : ''), 'success');
-      await loadSystemUpdatesOverview(false);
-      openSystemUpdateModal();
     } catch (e) {
-      toast((e && e.message) || t('Box 更新失败', 'Box update failed'), 'danger');
+      var errMsg = (e && e.message) || t('Box 更新失败', 'Box update failed');
       await loadSystemUpdatesOverview(false);
-      openSystemUpdateModal();
+      renderBoxResult(false, t('Box 更新失败', 'Box Update Failed'), errMsg, null);
+      toast(errMsg, 'danger');
     }
   }
 
@@ -2403,18 +2437,33 @@ export const ADMIN_UI_CORE_JS = `
             : (box.boxReachable ? t('Box 在线', 'Box online') : t('未挂载 Docker Socket', 'No Docker socket'))))
       : '';
 
-    var boxVersionSuffix = box && box.currentImageVersion
-      ? (' · v' + esc(String(box.currentImageVersion).replace(/^v/i, '')))
+    var curBoxVer = box && box.currentImageVersion
+      ? String(box.currentImageVersion).replace(/^v/i, '').trim()
       : '';
+    var latestBoxVer = box && box.latestVersion
+      ? String(box.latestVersion).replace(/^v/i, '').trim()
+      : '';
+    var boxVersionSuffix = curBoxVer
+      ? (' · v' + esc(curBoxVer) + (bUp && latestBoxVer && latestBoxVer !== curBoxVer ? (' → v' + esc(latestBoxVer)) : ''))
+      : (bUp && latestBoxVer ? (' · → v' + esc(latestBoxVer)) : '');
 
-    var boxDigestSuffix = box
-      ? ((box.currentDigest ? (' · ' + esc(_updShortDigest(box.currentDigest))) : '') +
-         (box.remoteDigest
-           ? (box.currentDigest
-               ? (' → ' + esc(_updShortDigest(box.remoteDigest)))
-               : (' · ' + esc(t('上游 ', 'Upstream ')) + esc(_updShortDigest(box.remoteDigest))))
-           : ''))
-      : '';
+    var boxDigestLine = '';
+    if (box) {
+      if (box.currentDigest && box.remoteDigest) {
+        if (box.currentDigest === box.remoteDigest) {
+          boxDigestLine = t('镜像 Digest 一致：', 'Image digest matches upstream: ') + _updShortDigest(box.currentDigest);
+        } else {
+          boxDigestLine =
+            t('本地 ', 'Local ') + _updShortDigest(box.currentDigest) +
+            ' → ' +
+            t('上游 ', 'Upstream ') + _updShortDigest(box.remoteDigest);
+        }
+      } else if (box.remoteDigest) {
+        boxDigestLine = t('上游 ', 'Upstream ') + _updShortDigest(box.remoteDigest);
+      } else if (box.currentDigest) {
+        boxDigestLine = t('本地 ', 'Local ') + _updShortDigest(box.currentDigest);
+      }
+    }
 
     var boxCard = box
       ? '<div class="upd-section-card">' +
@@ -2428,8 +2477,10 @@ export const ADMIN_UI_CORE_JS = `
         esc(boxContainerLabel) +
         boxVersionSuffix +
         ' · ' + esc(box.currentImage || box.configuredImage || '-') +
-        boxDigestSuffix +
         '</div>' +
+        (boxDigestLine
+          ? '<div class="mono" style="font-size:11px;color:var(--text-muted);margin-top:2px">' + esc(boxDigestLine) + '</div>'
+          : '') +
         '</div>' +
         '<div class="row" style="gap:6px">' +
         '<button type="button" class="btn btn-secondary btn-xs" id="updModalCheckBoxBtn">' + esc(t('检查镜像', 'Check Image')) + '</button>' +
