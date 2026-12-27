@@ -258,4 +258,93 @@ describe('R77: platform-scoped changelog, streamingReplies default OFF, and admi
     expect(container.querySelectorAll('select').length).toBe(0);
     expect(container.querySelectorAll('input[type="date"]').length).toBe(0);
   });
+
+  it('waits for target Host version during seamless restart polling and tolerates transient 502s', async () => {
+    const getStatusSpy = vi
+      .spyOn(api, 'getHostStatus')
+      // Initial panel mount check
+      .mockResolvedValueOnce({ hostVersion: '0.1.24-native' } as any)
+      // Poll 1: old process still responding right before shutdown
+      .mockResolvedValueOnce({ hostVersion: '0.1.24-native' } as any)
+      // Poll 2: reverse proxy returns 502 while Host is restarting
+      .mockRejectedValueOnce(new Error('Request failed (HTTP 502)'))
+      // Poll 3: new Host v0.2.0 is up
+      .mockResolvedValue({ hostVersion: '0.2.0-native' } as any);
+
+    vi.spyOn(api, 'getUpdatesManifest').mockResolvedValue(null);
+    vi.spyOn(api, 'getUpdatesConfig').mockResolvedValue({
+      ok: true,
+      canEdit: true,
+      config: {
+        enabled: true,
+        upstreamBaseUrl: 'https://updates.rokbot.cosfoc.com',
+        track: 'stable',
+        autoCheckEnabled: true,
+        autoCheckIntervalMinutes: 30,
+        autoPushEnabled: true,
+        allowProxyDownload: true,
+        platformUrls: {},
+        updatedAt: '',
+      },
+      status: {
+        enabled: true,
+        upstreamBaseUrl: 'https://updates.rokbot.cosfoc.com',
+        track: 'stable',
+        lastSyncedAt: null,
+        platforms: {} as any,
+      },
+    });
+    vi.spyOn(api, 'getUpdatesOverview').mockResolvedValue({
+      ok: true,
+      canEdit: true,
+      host: {
+        currentVersion: '0.1.24',
+        fullVersion: '0.1.24-native',
+        latestVersion: '0.2.0',
+        updateAvailable: true,
+        releaseNotes: null,
+        downloadUrl: null,
+        publishedAt: null,
+      },
+      web: {
+        currentVersion: '0.2.0',
+        latestVersion: '0.2.0',
+        updateAvailable: false,
+        releaseNotes: null,
+        downloadUrl: null,
+        publishedAt: null,
+      },
+      computers: [],
+      config: {} as any,
+      status: { enabled: true, upstreamBaseUrl: '', track: 'stable', lastSyncedAt: null, platforms: {} as any },
+    });
+    vi.spyOn(api, 'applyHostUpdate').mockResolvedValue({
+      ok: true,
+      version: '0.2.0',
+      previousVersion: '0.1.24',
+      appliedAt: new Date().toISOString(),
+      webUpdated: true,
+      restarting: true,
+      seamless: true,
+    });
+
+    useSessionStore.setState({
+      activeAccount: { id: 'acc-1', gatewayUrl: 'http://127.0.0.1:18990', username: 'u', role: 'admin' } as any,
+      hostVersion: '0.1.24-native',
+    });
+
+    render(React.createElement(UpdatesAboutSettingsPanel));
+    await waitFor(() => expect(screen.getByTestId('admin-apply-host-update-btn')).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId('admin-apply-host-update-btn'));
+
+    // Wait for all 3 polling ticks (stale -> 502 -> 0.2.0) to complete (~3.6s real timers)
+    await waitFor(
+      () => {
+        expect(useSessionStore.getState().hostVersion).toBe('0.2.0-native');
+      },
+      { timeout: 8_000 },
+    );
+    expect(getStatusSpy.mock.calls.length).toBeGreaterThanOrEqual(4);
+  }, 12_000);
 });

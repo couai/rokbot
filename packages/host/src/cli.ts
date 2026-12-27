@@ -347,6 +347,27 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   let serverRef: ReturnType<typeof createHostServer> | null = null;
   let restartingForUpdate = false;
+  const stopServerBounded = async (timeoutMs = 8_000): Promise<void> => {
+    const srv = serverRef;
+    if (!srv) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        srv.stop(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            console.warn(`[rokbot-host] Graceful shutdown exceeded ${timeoutMs}ms; forcing exit.`);
+            resolve();
+          }, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } catch {
+      // ensure handoff / exit continues
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
   const server = createHostServer({
     port: opts.port,
     host: opts.host,
@@ -366,11 +387,7 @@ async function main() {
       restartingForUpdate = true;
       console.log(`[rokbot-host] Seamless self-update applied (v${info.previousVersion ?? '?'} -> v${info.version}), restarting…`);
       void (async () => {
-        try {
-          await serverRef?.stop();
-        } catch {
-          // ensure handoff continues
-        }
+        await stopServerBounded();
         const supervised = Boolean(process.env.INVOCATION_ID || process.env.ROKBOT_SUPERVISED === '1' || process.pid === 1);
         if (!supervised) {
           try {
@@ -459,7 +476,7 @@ async function main() {
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
-    await server.stop();
+    await stopServerBounded();
     process.exit(0);
   };
   process.on('SIGINT', () => void shutdown());

@@ -796,7 +796,30 @@ export class HostServer {
       // ignore on shutdown
     }
     await new Promise<void>((resolve) => {
-      this.httpServer.close(() => resolve());
+      if (!this.httpServer.listening) {
+        resolve();
+        return;
+      }
+      let settled = false;
+      let forceCloseTimer: ReturnType<typeof setTimeout> | null = null;
+      let hardTimeout: ReturnType<typeof setTimeout> | null = null;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (forceCloseTimer) clearTimeout(forceCloseTimer);
+        if (hardTimeout) clearTimeout(hardTimeout);
+        resolve();
+      };
+      this.httpServer.close(done);
+      // Drop idle keep-alive sockets (e.g. reverse proxy pools) immediately so
+      // seamless self-update restarts cannot deadlock waiting on open sockets.
+      this.httpServer.closeIdleConnections?.();
+      forceCloseTimer = setTimeout(() => {
+        this.httpServer.closeAllConnections?.();
+      }, 250);
+      forceCloseTimer.unref?.();
+      hardTimeout = setTimeout(done, 3_000);
+      hardTimeout.unref?.();
     });
     this.db.close();
   }
