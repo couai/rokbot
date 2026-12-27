@@ -274,6 +274,23 @@ export function extractEntryAttachments(entry: unknown): ExtractedAttachment[] {
       asNonEmptyString(firstAtt?.name) ??
       basenameFromPathOrUrl(effectivePath) ??
       'attachment';
+    const rawUserAudioStatus = (
+      asNonEmptyString(rec.audioStatus) ??
+      asNonEmptyString(rec.audio_status) ??
+      asNonEmptyString(firstAtt?.audioStatus) ??
+      asNonEmptyString(firstAtt?.audio_status)
+    )?.toLowerCase();
+    const userAudioStatus: ExtractedAttachment['audioStatus'] =
+      rawUserAudioStatus === 'synthesizing' ||
+      rawUserAudioStatus === 'ready' ||
+      rawUserAudioStatus === 'failed'
+        ? rawUserAudioStatus
+        : undefined;
+    const userAudioError =
+      asNonEmptyString(rec.audioError) ??
+      asNonEmptyString(rec.audio_error) ??
+      asNonEmptyString(firstAtt?.audioError) ??
+      asNonEmptyString(firstAtt?.audio_error);
     return [
       {
         kind: inferAttachmentKind(name, mime),
@@ -300,6 +317,8 @@ export function extractEntryAttachments(entry: unknown): ExtractedAttachment[] {
           asNonEmptyString(rec.thumbnailUrl) ??
           asNonEmptyString(firstAtt?.posterUrl) ??
           asNonEmptyString(firstAtt?.thumbnailUrl),
+        ...(userAudioStatus ? { audioStatus: userAudioStatus } : {}),
+        ...(userAudioError ? { audioError: userAudioError } : {}),
       },
     ];
   }

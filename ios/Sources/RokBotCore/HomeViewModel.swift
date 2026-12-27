@@ -253,6 +253,20 @@ public final class HomeViewModel {
         rebuildGroups()
     }
 
+    public func updateAgentActiveProgress(agentId: String, progress: AgentActiveProgress?) {
+        guard let idx = agents.firstIndex(where: { $0.id == agentId }) else { return }
+        var updated = agents[idx]
+        let nextText = progress?.currentStep ?? progress?.title ?? progress?.summary
+        if updated.activeProgress == progress && updated.progressText == nextText {
+            return
+        }
+        updated.activeProgress = progress
+        updated.progressText = nextText
+        agents[idx] = updated
+        agentsById[agentId] = updated
+        rebuildGroups()
+    }
+
     public func removeAgent(id: String) {
         agents.removeAll { $0.id == id }
         agentsById.removeValue(forKey: id)

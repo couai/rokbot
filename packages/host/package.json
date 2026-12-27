@@ -1,6 +1,6 @@
 {
   "name": "@rokbot/host",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Cleanroom unified RokBot Host server + Agent kernel (Node.js, TypeScript, SQLite)",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",

@@ -49,12 +49,12 @@ const TOOL_ACTIVITY_LABELS: ReadonlyArray<{
   { match: (n) => /send_?voice_?note|sendvoicenote/.test(n), zh: '正在合成语音…', en: 'Generating voice note…' },
   { match: (n) => /read_?spilled_?output|readspilledoutput/.test(n), zh: '正在查阅完整输出…', en: 'Reading full output…' },
   { match: (n) => /tool_?search|toolsearch/.test(n), zh: '正在按需加载工具…', en: 'Loading tools on demand…' },
-  { match: (n) => /dispatch_?worker_?task|dispatchworkertask/.test(n), zh: '正在安排后台任务…', en: 'Dispatching background worker…' },
-  { match: (n) => /check_?worker_?status|checkworkerstatus/.test(n), zh: '正在查看任务进度…', en: 'Checking worker progress…' },
+  { match: (n) => /dispatch_?worker_?task|dispatchworkertask/.test(n), zh: '正在处理…', en: 'Working on it…' },
+  { match: (n) => /check_?worker_?status|checkworkerstatus/.test(n), zh: '正在查看进度…', en: 'Checking progress…' },
   { match: (n) => /transcribe|whisper|speech_to_text/.test(n), zh: '正在转写语音…', en: 'Transcribing audio…' },
   { match: (n) => /send_?message|sendmessagetoolcall|reply_?user/.test(n), zh: '正在发送消息…', en: 'Sending message…' },
   { match: (n) => /message_?agent|send_?agent_?message|ask_?agent/.test(n), zh: '正在联系其他 Bot…', en: 'Messaging another Bot…' },
-  { match: (n) => /subagent|spawn_?agent|delegate/.test(n), zh: '正在委派子任务…', en: 'Delegating task…' },
+  { match: (n) => /subagent|spawn_?agent|delegate/.test(n), zh: '正在处理…', en: 'Working on it…' },
   { match: (n) => /memory_?search|search_?memory|recall/.test(n), zh: '正在检索记忆…', en: 'Searching memory…' },
   { match: (n) => /memory_?write|save_?memory|remember|store_memory/.test(n), zh: '正在记录重点…', en: 'Saving to memory…' },
   { match: (n) => /automation|schedule|routine|cron/.test(n), zh: '正在配置例行任务…', en: 'Configuring routine…' },
@@ -526,7 +526,10 @@ export function evaluateBotActivity(params: {
     activeProgress,
   } = params;
   const parsedAp = parseActiveProgressForActivity(activeProgress);
-  const bgWorkerCount = (parsedAp?.runningWorkers ?? 0) + (parsedAp?.runningJobs ?? 0);
+  const bgWorkerCount = Math.max(
+    (parsedAp?.runningWorkers ?? 0) + (parsedAp?.runningJobs ?? 0),
+    parsedAp?.workersPreview?.length ?? 0,
+  );
 
   // Suppressed on failed user send
   if (hasFailedSend) {
@@ -669,7 +672,10 @@ export const BotActivityRow: React.FC<BotActivityRowProps> = ({
   activeProgress,
 }) => {
   const parsedAp = useMemo(() => parseActiveProgressForActivity(activeProgress), [activeProgress]);
-  const activeBgCount = (parsedAp?.runningWorkers ?? 0) + (parsedAp?.runningJobs ?? 0);
+  const activeBgCount = Math.max(
+    (parsedAp?.runningWorkers ?? 0) + (parsedAp?.runningJobs ?? 0),
+    parsedAp?.workersPreview?.length ?? 0,
+  );
   const [expanded, setExpanded] = useState(false);
   const [projection, setProjection] = useState<ActivityProjection | null>(null);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
@@ -843,7 +849,10 @@ export const BotActivityRow: React.FC<BotActivityRowProps> = ({
   const effectiveGraceMs = immediate || evalResult.activeToolName || effectiveTool ? 0 : evalResult.graceMs;
   const elapsedMs = runStartedAtMs ? Math.max(0, nowMs - runStartedAtMs) : 0;
 
-  const hasStreamingEntry = useMemo(() => hasVisibleStreamingMessage(entries), [entries]);
+  const hasStreamingEntry = useMemo(
+    () => streamingRepliesEnabled && hasVisibleStreamingMessage(entries),
+    [entries, streamingRepliesEnabled],
+  );
 
   const shouldBeVisible =
     !hasFailedSend &&
@@ -960,7 +969,7 @@ export const BotActivityRow: React.FC<BotActivityRowProps> = ({
         }
         return `${raw}…`;
       }
-      return bi('正在后台处理中…', 'Working in the background…', lang);
+      return bi('正在处理中…', 'Working on it…', lang);
     }
     if (effectiveTool) {
       return resolveCommandAwareToolLabel(effectiveTool, evalResult.activeToolDetail, lang, evalResult.activeToolInput)!;

@@ -216,7 +216,7 @@ struct PluginWorkbenchHubView: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel(L10n.t("刷新", "Reload"))
 
-                            if tab.renderMode == "iframe" {
+                            if tab.renderMode != "ports-grid" {
                                 Button {
                                     Task { await openExternal(tab: tab) }
                                 } label: {

@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { RokBotSelect } from '@/components/common/RokBotSelect';
+import { StructuredMemoryList } from '@/components/common/StructuredMemoryList';
+import type { BotMemoryEntry } from '@/transport/api-client';
 import {
   Brain,
   Check,
@@ -23,6 +25,7 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Sparkles,
   Trash2,
   Undo2,
   Upload,
@@ -2533,10 +2536,13 @@ export const ContextSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
 
   const [memoryContent, setMemoryContent] = useState('');
   const [savedMemoryContent, setSavedMemoryContent] = useState('');
-  const [memoryEntries, setMemoryEntries] = useState<Array<{ id?: string; date?: string; title?: string; content: string; updatedAtMs?: number }>>([]);
+  const [memoryEntries, setMemoryEntries] = useState<BotMemoryEntry[]>([]);
   const [memoryReadOnly, setMemoryReadOnly] = useState(false);
   const [memoryLoading, setMemoryLoading] = useState(false);
   const [memorySaving, setMemorySaving] = useState(false);
+  const [memoryExtracting, setMemoryExtracting] = useState(false);
+  const [memoryDreaming, setMemoryDreaming] = useState(false);
+  const [memoryLearnEnabled, setMemoryLearnEnabled] = useState(true);
   const [memoryError, setMemoryError] = useState<string | null>(null);
 
   const load = useCallback(() => {
@@ -2551,14 +2557,72 @@ export const ContextSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
       .then((res) => {
         setMemoryContent(res.content ?? '');
         setSavedMemoryContent(res.content ?? '');
-        setMemoryEntries((res.entries ?? []) as Array<{ id?: string; date?: string; title?: string; content: string; updatedAtMs?: number }>);
+        setMemoryEntries((res.entries ?? []) as BotMemoryEntry[]);
         setMemoryReadOnly(Boolean((res as { readOnly?: boolean }).readOnly));
+        if (typeof res.learnEnabled === 'boolean') setMemoryLearnEnabled(res.learnEnabled);
       })
       .catch((err) => {
         setMemoryError(err instanceof Error ? err.message : bi('读取记忆失败', 'Failed to load memory', lang));
       })
       .finally(() => setMemoryLoading(false));
   }, [agentId, lang]);
+
+  const handleToggleLearn = async () => {
+    const next = !memoryLearnEnabled;
+    setMemoryLearnEnabled(next);
+    try {
+      await api.setAgentMemoryLearnEnabled(agentId, next);
+      pushToast(
+        next
+          ? bi('已开启此 Bot 自动记忆提炼', 'Auto-extraction enabled for this Bot', lang)
+          : bi('已关闭此 Bot 自动记忆提炼', 'Auto-extraction paused for this Bot', lang),
+        'success',
+      );
+    } catch (err) {
+      setMemoryLearnEnabled(!next);
+      pushToast(err instanceof Error ? err.message : 'Update failed', 'danger');
+    }
+  };
+
+  const handleExtractNow = async () => {
+    setMemoryExtracting(true);
+    try {
+      const res = await api.extractAgentMemoryNow(agentId);
+      loadMemory();
+      pushToast(
+        bi(
+          `提炼完成：新增 ${res.added}，替代 ${res.superseded}，强化 ${res.reinforced}`,
+          `Extracted: +${res.added}, superseded ${res.superseded}, reinforced ${res.reinforced}`,
+          lang,
+        ),
+        'success',
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Extract failed', 'danger');
+    } finally {
+      setMemoryExtracting(false);
+    }
+  };
+
+  const handleDreamNow = async () => {
+    setMemoryDreaming(true);
+    try {
+      const res = await api.runMemoryDream(agentId);
+      loadMemory();
+      pushToast(
+        bi(
+          `整理完成：替代 ${res.superseded}，归档 ${res.archived}`,
+          `Auto Dream: superseded ${res.superseded}, archived ${res.archived}`,
+          lang,
+        ),
+        'success',
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Dream failed', 'danger');
+    } finally {
+      setMemoryDreaming(false);
+    }
+  };
 
   useEffect(() => {
     load();
@@ -2626,7 +2690,7 @@ export const ContextSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
         data-testid="bot-memory-panel"
         className="p-3.5 rounded-[14px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-2.5"
       >
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-1.5 text-[13.5px] font-semibold">
             <Brain className="w-4 h-4 text-[var(--rok-text-primary)]" />
             <span>{bi('Bot 持久记忆', 'Bot Memory', lang)}</span>
@@ -2636,16 +2700,55 @@ export const ContextSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
               </span>
             )}
           </div>
-          <button
-            type="button"
-            data-testid="bot-memory-reload-btn"
-            disabled={memoryLoading}
-            onClick={loadMemory}
-            className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3 h-3 ${memoryLoading ? 'animate-spin' : ''}`} />
-            <span>{bi('刷新', 'Reload', lang)}</span>
-          </button>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {!memoryReadOnly && (
+              <>
+                <button
+                  type="button"
+                  data-testid="bot-memory-learn-toggle"
+                  onClick={() => void handleToggleLearn()}
+                  className={`h-7 px-2.5 rounded-full text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer ${
+                    memoryLearnEnabled
+                      ? 'bg-[var(--rok-accent)]/12 text-[var(--rok-text-primary)]'
+                      : 'bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)]'
+                  }`}
+                >
+                  <Zap className="w-3 h-3" />
+                  <span>{memoryLearnEnabled ? bi('自动学习: 开', 'Auto-learn: On', lang) : bi('自动学习: 关', 'Auto-learn: Off', lang)}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="bot-memory-extract-btn"
+                  disabled={memoryExtracting}
+                  onClick={() => void handleExtractNow()}
+                  className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  {memoryExtracting ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                  <span>{bi('立即提炼', 'Extract', lang)}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="bot-memory-dream-btn"
+                  disabled={memoryDreaming}
+                  onClick={() => void handleDreamNow()}
+                  className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  {memoryDreaming ? <Loader2 className="w-3 h-3 animate-spin" /> : <Brain className="w-3 h-3" />}
+                  <span>{bi('整理', 'Dream', lang)}</span>
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              data-testid="bot-memory-reload-btn"
+              disabled={memoryLoading}
+              onClick={loadMemory}
+              className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${memoryLoading ? 'animate-spin' : ''}`} />
+              <span>{bi('刷新', 'Reload', lang)}</span>
+            </button>
+          </div>
         </div>
 
         {memoryError && (
@@ -2675,7 +2778,6 @@ export const ContextSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
           saveBtnTestId="bot-memory-save-btn"
           saveLabel={bi('保存记忆', 'Save Memory', lang)}
           onSave={() => void handleSaveMemory()}
-          entries={memoryEntries}
           placeholder={
             memoryLoading
               ? bi('读取记忆中…', 'Loading memory…', lang)
@@ -2688,6 +2790,16 @@ export const ContextSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
                 : bi('暂无记忆内容，可使用 Markdown 编辑并保存…', 'No memory recorded yet. Edit in Markdown and save…', lang)
           }
         />
+
+        {!memoryReadOnly && (
+          <StructuredMemoryList
+            scope="agent"
+            agentId={agentId}
+            entries={memoryEntries}
+            onRefresh={loadMemory}
+            testIdPrefix="bot-memory"
+          />
+        )}
       </div>
 
       <div className="p-3.5 rounded-[14px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] flex items-center justify-between gap-2">

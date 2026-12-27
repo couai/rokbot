@@ -108,7 +108,7 @@ public enum HomeArrangement {
         if agent.pendingAction != nil || agent.awaitingUserResponse {
             return .pending
         }
-        if agent.isRunning || agent.isComposingMessage {
+        if agent.isRunning || agent.isComposingMessage || agent.hasActiveBackgroundWork {
             return .running
         }
         let messageNewerThanView = (agent.lastMessageAt ?? 0) > agent.lastViewedAt

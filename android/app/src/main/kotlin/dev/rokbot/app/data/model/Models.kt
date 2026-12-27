@@ -134,6 +134,17 @@ data class ActiveProgressLiveStep(
 )
 
 @Serializable
+data class ActiveProgressWorkerPreview(
+    val id: String = "",
+    val title: String? = null,
+    val activity: String? = null,
+    val model: String? = null,
+    val steps: Int? = null,
+    val startedAtMs: Long? = null,
+    val kind: String? = null
+)
+
+@Serializable
 data class ActiveProgress(
     val title: String? = null,
     val summary: String? = null,
@@ -157,7 +168,8 @@ data class ActiveProgress(
     val touchedFilesCount: Int? = null,
     val lastVerificationPassed: Boolean? = null,
     val liveStep: ActiveProgressLiveStep? = null,
-    val currentStep: String? = null
+    val currentStep: String? = null,
+    val workersPreview: List<ActiveProgressWorkerPreview> = emptyList()
 )
 
 @Serializable
@@ -1040,6 +1052,12 @@ data class BotMemoryResponse(
     val profile: String = "",
     val items: List<BotMemoryEntry> = emptyList(),
     val entries: List<BotMemoryEntry> = emptyList(),
+    val activeCount: Int = 0,
+    val archivedCount: Int = 0,
+    val learnEnabled: Boolean = true,
+    val lastExtractedAtMs: Long = 0L,
+    val lastDreamAtMs: Long = 0L,
+    val externalProviderKind: String? = null,
     val updatedAtMs: Long = 0L,
     val readOnly: Boolean = false,
     val source: String? = null
@@ -1048,27 +1066,44 @@ data class BotMemoryResponse(
         get() = if (entries.isNotEmpty()) entries else items
 
     val resolvedContent: String
-        get() = when {
-            content.isNotBlank() -> content
-            profile.isNotBlank() -> profile
-            allEntries.isNotEmpty() -> allEntries.joinToString("\n\n") { item ->
-                val heading = item.title?.takeIf { it.isNotBlank() }
-                    ?: item.date?.takeIf { it.isNotBlank() }
-                val prefix = heading?.let { "## $it\n" } ?: ""
-                "$prefix${item.content}"
-            }
-            else -> ""
-        }
+        get() = content.ifBlank { profile }
 }
 
 @Serializable
 data class BotMemoryEntry(
     val id: String = "",
+    val scope: String = "agent",
+    val category: String = "fact",
+    val status: String = "active",
     val title: String? = null,
     val date: String? = null,
     val content: String = "",
     val kind: String? = null,
+    val confidence: Double = 1.0,
+    val evidenceCount: Int = 1,
+    val pinned: Boolean = false,
+    val source: String = "manual",
     val updatedAtMs: Long = 0L
+)
+
+@Serializable
+data class MemoryExtractResponse(
+    val ok: Boolean = true,
+    val added: Int = 0,
+    val superseded: Int = 0,
+    val reinforced: Int = 0,
+    val archived: Int = 0,
+    val skippedReason: String? = null
+)
+
+@Serializable
+data class MemoryDreamResponse(
+    val ok: Boolean = true,
+    val scannedAgents: Int = 0,
+    val merged: Int = 0,
+    val superseded: Int = 0,
+    val archived: Int = 0,
+    val skippedReason: String? = null
 )
 
 data class BotDetailCacheEntry(
@@ -2648,4 +2683,74 @@ data class RemoteUpdateActionResponse(
     val previousVersion: String? = null,
     val message: String? = null,
     val restarting: Boolean = false
+)
+
+@Serializable
+data class SessionProjectionStatus(
+    val isRunning: Boolean = false
+)
+
+@Serializable
+data class SessionProjectionPlan(
+    val status: String? = null,
+    val title: String? = null
+)
+
+@Serializable
+data class SessionProjectionGoal(
+    val status: String? = null,
+    val objective: String? = null,
+    val roundsCompleted: Int? = null,
+    val maxRounds: Int? = null
+)
+
+@Serializable
+data class SessionProjectionVerification(
+    val passed: Boolean = false
+)
+
+@Serializable
+data class SessionProjectionWorkingState(
+    val touchedFiles: List<JsonElement> = emptyList(),
+    val verifications: List<SessionProjectionVerification> = emptyList()
+)
+
+@Serializable
+data class SessionProjectionSubagent(
+    val id: String = "",
+    val prompt: String? = null,
+    val status: String? = null,
+    val model: String? = null,
+    val currentActivity: String? = null,
+    val stepsCompleted: Int? = null,
+    val startedAtMs: Long? = null
+)
+
+@Serializable
+data class SessionProjectionBackgroundJob(
+    val jobId: String = "",
+    val command: String? = null,
+    val status: String? = null,
+    val startedAtMs: Long? = null
+)
+
+@Serializable
+data class SessionProjection(
+    val version: Int = 1,
+    val agentId: String = "",
+    val generatedAtMs: Long? = null,
+    val status: SessionProjectionStatus = SessionProjectionStatus(),
+    val plan: SessionProjectionPlan? = null,
+    val goal: SessionProjectionGoal? = null,
+    val workingState: SessionProjectionWorkingState? = null,
+    val activeSubagents: List<SessionProjectionSubagent> = emptyList(),
+    val backgroundJobs: List<SessionProjectionBackgroundJob> = emptyList(),
+    val pendingApprovalsCount: Int = 0,
+    val fileSnapshotsCount: Int = 0
+)
+
+@Serializable
+data class SessionProjectionEnvelope(
+    val ok: Boolean = false,
+    val projection: SessionProjection? = null
 )

@@ -2,6 +2,7 @@ export * from './common.js';
 export * from './agent.js';
 export * from './cards.js';
 export * from './vault.js';
+export * from './memory.js';
 export * from './templates.js';
 export * from './transcript.js';
 export * from './model-usage.js';

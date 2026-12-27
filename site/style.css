@@ -537,6 +537,23 @@ html[data-theme="dark"] .hero {
   max-width: 1120px;
   margin: 0 auto;
 }
+.video-card.is-featured {
+  grid-column: 1 / -1;
+  padding: 22px;
+}
+.video-card.is-featured .video-card-head {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 14px;
+}
+.video-card.is-featured .video-card-head h3 {
+  font-size: 22px;
+}
+.video-card.is-featured .video-card-head p {
+  flex-basis: 100%;
+  font-size: 14.5px;
+}
 .video-card {
   background: var(--surface);
   border: 1px solid var(--line);

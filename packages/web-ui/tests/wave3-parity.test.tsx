@@ -311,7 +311,8 @@ describe('Wave 3 Deep Parity & Redlines', () => {
 
     vi.spyOn(api, 'listSecrets').mockResolvedValue({ ok: true, secrets: [] });
     vi.spyOn(api, 'createSecret').mockResolvedValue({ ok: true, secret: { id: 'sec-1', name: 'GH_TOKEN', scope: 'global', description: '', hasValue: true, envVarName: 'GITHUB_TOKEN', maskedPreview: 'ghp_***', createdAtMs: 1, updatedAtMs: 1 } });
-    vi.spyOn(api, 'revealSecret').mockResolvedValue({ ok: true, secret: { id: 'sec-1', name: 'GH_TOKEN', scope: 'global', description: '', hasValue: true, envVarName: 'GITHUB_TOKEN', createdAtMs: 1, updatedAtMs: 1 }, value: 'ghp_supersecret123' });
+    const updateSecretSpy = vi.spyOn(api, 'updateSecret').mockResolvedValue({ ok: true, secret: { id: 'sec-1', name: 'GH_TOKEN_V2', scope: 'global', description: 'Rotated note', hasValue: true, envVarName: 'GITHUB_TOKEN', maskedPreview: 'ghp_***', createdAtMs: 1, updatedAtMs: 2 } });
+    const revealSecretSpy = vi.spyOn(api, 'revealSecret').mockResolvedValue({ ok: true, secret: { id: 'sec-1', name: 'GH_TOKEN', scope: 'global', description: '', hasValue: true, envVarName: 'GITHUB_TOKEN', createdAtMs: 1, updatedAtMs: 1 }, value: 'ghp_supersecret123' });
     vi.spyOn(api, 'getHostStatus').mockResolvedValue({});
     vi.spyOn(api, 'getNotificationSettings').mockResolvedValue({ frequency: 'every-reply' });
 
@@ -344,7 +345,7 @@ describe('Wave 3 Deep Parity & Redlines', () => {
     expect(screen.queryByTestId('vault-secrets-panel')).toBeNull();
     unmountAuto();
 
-    // 3b. VaultSecretsPanel: CRUD & Reveal
+    // 3b. VaultSecretsPanel: CRUD, Reveal & Repeatable Edit
     const { unmount: unmountVault } = render(<VaultSecretsPanel />);
     await userEvent.click(screen.getByTestId('vault-new-btn'));
     await userEvent.type(screen.getByTestId('vault-name-input'), 'GH_TOKEN');
@@ -358,6 +359,58 @@ describe('Wave 3 Deep Parity & Redlines', () => {
     await waitFor(() => expect(screen.getByTestId('vault-reveal-sec-1')).toBeInTheDocument());
     await userEvent.click(screen.getByTestId('vault-reveal-sec-1'));
     await waitFor(() => expect(screen.getByTestId('vault-reveal-modal')).toHaveTextContent('ghp_supersecret123'));
+
+    // Close reveal modal via Edit button -> opens edit form
+    await userEvent.click(screen.getByTestId('vault-reveal-edit-btn'));
+    await waitFor(() => expect(screen.getByTestId('vault-edit-form')).toBeInTheDocument());
+    expect(screen.queryByTestId('vault-reveal-modal')).toBeNull();
+    expect(screen.getByTestId('vault-name-input')).toHaveValue('GH_TOKEN');
+    expect(screen.getByTestId('vault-env-input')).toHaveValue('GITHUB_TOKEN');
+    expect(screen.getByTestId('vault-value-input')).toHaveValue('');
+
+    // First edit: update metadata while leaving secret value empty (unchanged)
+    await userEvent.clear(screen.getByTestId('vault-name-input'));
+    await userEvent.type(screen.getByTestId('vault-name-input'), 'GH_TOKEN_V2');
+    await userEvent.type(screen.getByTestId('vault-desc-input'), 'Rotated note');
+    vi.spyOn(api, 'listSecrets').mockResolvedValue({
+      ok: true,
+      secrets: [{ id: 'sec-1', name: 'GH_TOKEN_V2', scope: 'global', description: 'Rotated note', hasValue: true, envVarName: 'GITHUB_TOKEN', maskedPreview: 'ghp_***', createdAtMs: 1, updatedAtMs: 2 }],
+    });
+    await userEvent.click(screen.getByTestId('vault-submit-btn'));
+    await waitFor(() => expect(updateSecretSpy).toHaveBeenCalledTimes(1));
+    expect(updateSecretSpy).toHaveBeenNthCalledWith(1, 'sec-1', {
+      name: 'GH_TOKEN_V2',
+      scope: 'global',
+      agentId: null,
+      envVarName: 'GITHUB_TOKEN',
+      description: 'Rotated note',
+    });
+    expect(updateSecretSpy.mock.calls[0]?.[1]).not.toHaveProperty('value');
+
+    // Second edit (repeatable): re-open edit from row button, load current value, clear envVarName, rotate value
+    await waitFor(() => expect(screen.getByTestId('vault-edit-sec-1')).toBeInTheDocument());
+    await userEvent.click(screen.getByTestId('vault-edit-sec-1'));
+    await waitFor(() => expect(screen.getByTestId('vault-edit-form')).toBeInTheDocument());
+    expect(screen.getByTestId('vault-name-input')).toHaveValue('GH_TOKEN_V2');
+    expect(screen.getByTestId('vault-desc-input')).toHaveValue('Rotated note');
+    const revealsBeforeLoad = revealSecretSpy.mock.calls.length;
+    await userEvent.click(screen.getByTestId('vault-load-current-value-btn'));
+    await waitFor(() => expect(revealSecretSpy).toHaveBeenCalledTimes(revealsBeforeLoad + 1));
+    expect(screen.getByTestId('vault-value-input')).toHaveValue('ghp_supersecret123');
+    expect(screen.getByTestId('vault-value-input')).toHaveAttribute('type', 'text');
+    await userEvent.clear(screen.getByTestId('vault-env-input'));
+    await userEvent.clear(screen.getByTestId('vault-value-input'));
+    await userEvent.type(screen.getByTestId('vault-value-input'), 'ghp_newsecret456');
+    await userEvent.click(screen.getByTestId('vault-submit-btn'));
+    await waitFor(() => expect(updateSecretSpy).toHaveBeenCalledTimes(2));
+    expect(updateSecretSpy).toHaveBeenNthCalledWith(2, 'sec-1', {
+      name: 'GH_TOKEN_V2',
+      scope: 'global',
+      agentId: null,
+      envVarName: null,
+      description: 'Rotated note',
+      value: 'ghp_newsecret456',
+    });
     unmountVault();
 
     // 4. DiagnosticsSettingsPanel: 4-category Network Diagnostics

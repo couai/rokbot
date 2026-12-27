@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>更新日志 · RokBot</title>
-  <meta name="description" content="RokBot 全新自研版本更新日志：覆盖 Desktop/Web/Host/Android v0.2.1、iOS v0.2.0（Build 57）、v0.2.0、v0.1.31 及早期版本。" />
+  <meta name="description" content="RokBot 全新自研版本更新日志：覆盖 Desktop/Web/Host/Android v0.3.0、iOS v0.2.0（Build 58）、v0.2.1、v0.2.0 及早期版本。" />
   <link rel="canonical" href="https://rokbot.cosfoc.com/changelog/" />
   <link rel="alternate" hreflang="zh-CN" href="https://rokbot.cosfoc.com/changelog/" />
   <link rel="alternate" hreflang="en" href="https://rokbot.cosfoc.com/en/changelog/" />
@@ -39,6 +39,18 @@
         <p>全新自研版本（Android / iOS / Desktop / Web / Host）迭代记录。</p>
       </div>
       <div class="cl-list">
+        <article class="cl-card">
+          <div class="cl-head">
+            <span class="cl-ver">Desktop / Web / Host / Android v0.3.0 · iOS v0.2.0 (Build 58)</span>
+            <span class="cl-date">2026-12-28</span>
+          </div>
+          <ul>
+            <li><strong>双脑前台默认开启、并行加速与 99% KV 缓存</strong>：主从模式（<code>dualBrainFrontdesk</code>）现已默认开启，更新后直接生效（管理后台可随时关闭）；主线程专注即时沟通与轻量问答，重任务并发派发至独立后台线程并在派单后单轮自动收尾；支持可选 JEV 工作线程自适应路由与 4 向 + NEW_TASK 插话（#427、#442、#449）；消除跨轮 KV 缓存悬崖并升级多上下文独立检查与压缩（#416、#419、#422、#431、#435、#440）。</li>
+            <li><strong>主动语音来电与全端语音体验革新</strong>：支持可选 Bot 主动来电弹窗与后台唤醒（#443）；隔离语音工作线程防止阻塞与重复播报（#434）；新增 Watch-Along 屏幕记忆与边讲边画演示教学录屏（#438）；语音备忘录支持流式占位与合成就绪自动播放（#426、#451），打断说话完整保留 ASR 开口词（#441），统一 <code>/model</code> 语音媒体注册表（#407）。</li>
+            <li><strong>Memory v2、Vault、MCP 桥接与编码工作台</strong>：新增 Memory v2 自动提取、Auto Dream、可插拔外部记忆提供商与 Vault 密钥重复编辑（#447）；统一 MCP 桥接、跨工具交接与 ACP 编码工作台引擎（#414、#430）；接入 <code>trycua cua-driver</code> 后台无感 CUA（#411、#413）。</li>
+            <li><strong>小组件、实时活动与核心体验修复</strong>：统一 Task Capsule、Smart Widget 与 Live Activity 并新增样式定制预览与 <code>4×2</code> 布局修复（#429、#444）；后台任务期间左下角动态 Bot 常驻且去除弹窗闪烁（#433、#439、#450）；修复后台视频/文件交付（#450）、未读角标自动对账（#446）、Favicon 抖动（#452）、图表抖动（#448）与 Markdown 表格滚动条（#409、#410）。</li>
+          </ul>
+        </article>
         <article class="cl-card">
           <div class="cl-head">
             <span class="cl-ver">Desktop / Web / Host / Android v0.2.1 · iOS v0.2.0 (Build 57)</span>

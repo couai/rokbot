@@ -198,6 +198,31 @@ class Round4TrackCUnitTest {
     }
 
     @Test
+    fun `C3b AudioBubbleCoordinator claimAutoPlayIfIdle enforces enabled and single-active guards`() {
+        AudioBubbleCoordinator.resetForTest()
+
+        // Disabled -> never claims
+        assertFalse(AudioBubbleCoordinator.claimAutoPlayIfIdle("s1"))
+        assertNull(AudioBubbleCoordinator.activeMemoKey.value)
+
+        // Enabled & idle -> first claim succeeds and sets active/lastInteracted
+        AudioBubbleCoordinator.setAutoAdvanceEnabled(true)
+        assertTrue(AudioBubbleCoordinator.claimAutoPlayIfIdle("s1"))
+        assertEquals("s1", AudioBubbleCoordinator.activeMemoKey.value)
+        assertEquals("s1", AudioBubbleCoordinator.lastInteractedMemoKey.value)
+
+        // Second simultaneous claim while s1 is active fails without disturbing s1
+        assertFalse(AudioBubbleCoordinator.claimAutoPlayIfIdle("s2"))
+        assertEquals("s1", AudioBubbleCoordinator.activeMemoKey.value)
+
+        // Finishing s1 clears active so a later claim can succeed
+        assertFalse(AudioBubbleCoordinator.onPlaybackEnded("s1"))
+        assertNull(AudioBubbleCoordinator.activeMemoKey.value)
+        assertTrue(AudioBubbleCoordinator.claimAutoPlayIfIdle("s2"))
+        assertEquals("s2", AudioBubbleCoordinator.activeMemoKey.value)
+    }
+
+    @Test
     fun `C4 decodes AgentDraftResponse flat and wrapped envelopes`() {
         val flat = HostEventDecoder.json.decodeFromString<AgentDraftResponse>(
             """{"ok":true,"agentId":"bot-1","text":"draft hello","replyTo":"entry-9","updatedAtMs":1734451200123}"""

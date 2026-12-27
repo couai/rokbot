@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -34,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -693,14 +695,36 @@ fun PluginWebPanelDialog(
 ) {
     val context = LocalContext.current
     val colors = RokBotPalette
+    val isZh = LocalIsChinese.current
     var isLoading by remember(url) { mutableStateOf(true) }
+    var canGoBack by remember(url) { mutableStateOf(false) }
+    var currentUrl by remember(url) { mutableStateOf(url) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
     val initialHeaders = remember(authToken) {
         if (!authToken.isNullOrBlank()) mapOf("Authorization" to "Bearer $authToken") else emptyMap()
     }
+    val gatewayOrigin = remember(url) {
+        runCatching {
+            val u = Uri.parse(url)
+            if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) {
+                val p = if (u.port > 0) ":${u.port}" else ""
+                "${u.scheme}://${u.host}$p"
+            } else null
+        }.getOrNull()
+    }
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = true)
+        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false)
     ) {
+        androidx.activity.compose.BackHandler(enabled = true) {
+            val wv = webViewRef
+            if (wv != null && wv.canGoBack()) {
+                wv.goBack()
+                canGoBack = wv.canGoBack()
+            } else {
+                onDismiss()
+            }
+        }
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = colors.bgPaper
@@ -713,6 +737,18 @@ fun PluginWebPanelDialog(
                         .padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (canGoBack) {
+                        IconButton(onClick = {
+                            webViewRef?.let { wv ->
+                                if (wv.canGoBack()) {
+                                    wv.goBack()
+                                    canGoBack = wv.canGoBack()
+                                }
+                            }
+                        }) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = tr("后退", "Back"), tint = colors.textPrimary)
+                        }
+                    }
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Rounded.Close, contentDescription = tr("关闭", "Close"), tint = colors.textPrimary)
                     }
@@ -727,7 +763,7 @@ fun PluginWebPanelDialog(
                     )
                     IconButton(onClick = {
                         runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl.ifBlank { url })))
                         }
                     }) {
                         Icon(Icons.Rounded.OpenInBrowser, contentDescription = tr("在浏览器打开", "Open in browser"), tint = colors.textPrimary)
@@ -745,10 +781,12 @@ fun PluginWebPanelDialog(
                     modifier = Modifier.fillMaxSize().imePadding(),
                     factory = { ctx ->
                         WebView(ctx).apply {
+                            webViewRef = this
                             layoutParams = ViewGroup.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
                             )
+                            setBackgroundColor(colors.bgPaper.toArgb())
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
                             settings.databaseEnabled = true
@@ -760,15 +798,30 @@ fun PluginWebPanelDialog(
                             settings.displayZoomControls = false
                             CookieManager.getInstance().setAcceptCookie(true)
                             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            WebViewDownloadHelper.attach(
+                                context = ctx,
+                                webView = this,
+                                gatewayUrlProvider = { gatewayOrigin },
+                                authTokenProvider = { authToken },
+                                isZh = isZh
+                            )
                             webViewClient = object : WebViewClient() {
                                 override fun shouldOverrideUrlLoading(
                                     view: WebView?,
                                     request: WebResourceRequest?
                                 ): Boolean = false
 
-                                override fun onPageFinished(view: WebView?, url: String?) {
-                                    super.onPageFinished(view, url)
+                                override fun onPageFinished(view: WebView?, pageUrl: String?) {
+                                    super.onPageFinished(view, pageUrl)
                                     isLoading = false
+                                    canGoBack = view?.canGoBack() == true
+                                    if (!pageUrl.isNullOrBlank()) currentUrl = pageUrl
+                                    WebViewDownloadHelper.injectBlobInterceptor(view)
+                                }
+
+                                override fun doUpdateVisitedHistory(view: WebView?, pageUrl: String?, isReload: Boolean) {
+                                    canGoBack = view?.canGoBack() == true
+                                    if (!pageUrl.isNullOrBlank()) currentUrl = pageUrl
                                 }
                             }
                             webChromeClient = WebChromeClient()
@@ -784,6 +837,7 @@ fun PluginWebPanelDialog(
                         if (view.tag != url) {
                             view.tag = url
                             isLoading = true
+                            currentUrl = url
                             if (initialHeaders.isNotEmpty()) {
                                 view.loadUrl(url, initialHeaders)
                             } else {

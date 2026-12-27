@@ -39,25 +39,36 @@
 <div align="center">
   <table>
     <tr>
-      <th align="center">2.0 新特性宣传片</th>
-      <th align="center">初版基础介绍片</th>
+      <th align="center" colspan="2">RokBot 0.3 发布宣传片（最新主片）</th>
     </tr>
     <tr>
-      <td align="center">
-        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=2.0-r3">
-          <img src="docs/assets/intro-poster-zh.png" alt="点击播放 RokBot 2.0 1080p 中文产品宣传片（1:22）" width="100%" />
+      <td align="center" colspan="2">
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=0.3.0">
+          <img src="docs/assets/intro-poster-zh.png" alt="点击播放 RokBot 0.3 1080p 中文发布宣传片（1:38）" width="88%" />
         </a><br />
-        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=2.0-r3">中文版 (1:22)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=2.0-r3">English (1:24)</a>
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=0.3.0">中文版 (1:38)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.3.0">English (1:40)</a>
       </td>
-      <td align="center">
+    </tr>
+    <tr>
+      <th align="center">RokBot 0.2 宣传片（归档）</th>
+      <th align="center">RokBot 0.1 基础介绍片（归档）</th>
+    </tr>
+    <tr>
+      <td align="center" width="50%">
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v02-zh.mp4?v=0.2.0">
+          <img src="docs/assets/intro-poster-v02-zh.png" alt="点击播放 RokBot 0.2 1080p 中文产品宣传片（1:22）" width="100%" />
+        </a><br />
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v02-zh.mp4?v=0.2.0">中文版 (1:22)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v02.mp4?v=0.2.0">English (1:24)</a>
+      </td>
+      <td align="center" width="50%">
         <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1-zh.mp4?v=1.0">
-          <img src="docs/assets/intro-poster-v1-zh.png" alt="点击播放 RokBot 初版 1080p 中文基础介绍片（1:31）" width="100%" />
+          <img src="docs/assets/intro-poster-v1-zh.png" alt="点击播放 RokBot 0.1 1080p 中文基础介绍片（1:31）" width="100%" />
         </a><br />
         <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1-zh.mp4?v=1.0">中文版 (1:31)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1.mp4?v=1.0">English (1:32)</a>
       </td>
     </tr>
   </table>
-  <p><strong>▶ 点击任意封面播放 1080p 宣传片</strong> — 或前往 <a href="https://rokbot.cosfoc.com/#video">官网播放页</a></p>
+  <p><strong>▶ 点击任意封面播放 1080p 宣传片</strong> — 或前往 <a href="https://rokbot.cosfoc.com/#video">官网播放页观看全部三部影片</a></p>
 </div>
 
 | 桌面端工作台 | 移动端原生体验 |
@@ -87,15 +98,16 @@
 
 ## 为什么你会爱上 RokBot？
 
-- **🎯 指点快问 & 桌面常驻悬浮 Bot**：桌角常驻透明鼠标穿透的活体小 Bot（右键 0 偏移搜索切换）。按 `Option + Space`（设置已拆出独立一级菜单「桌面快捷与悬浮窗」，支持自定义录制与按住修饰键指屏）一键框选屏幕任意区域——连 RokBot 自身窗口也能截，按 `Tab` 秒切 Bot，内嵌语音输入、语音通话与可缩放看图器。
-- **🎙️ 实时看屏语音通话 & 悬浮通话条**：低延迟 VAD 语音通话支持实时看屏幕边看边答；收起主窗后顶部保留穿透迷你通话条并完整留存多轮记录，支持语音喊停后台任务、断线自动重拨、麦克风诊断、iOS 硬件回声消除与流式听写。
-- **🤖 真正会协作的多 Bot 团队与持久记忆**：灵动有机轮廓头像、群聊 `@mention` 委派、人类可读的 Markdown 记忆（`profile.md` + `log/*.md`）、主动关怀提醒与无损上下文压缩。
-- **🖥️ 沙箱云电脑（`boxd`）、共享浏览器与本机 CUA v2**：隔离 Debian Linux 桌面容器内置 LibreOffice、反检测 Chromium/Playwright、最多 **8 个并发 Fork 桌面**与 **noVNC 实时接管**；支持**共享浏览器**本地登录态安全同步（告别远程反复输验证码）、Instabox **闲置 30 分钟自动休眠**，以及本机 `cua_batch` 批量连招、实时急停卡与透明悬浮审批。
-- **📄 画布图钉批注、进程内矢量 PDF & 独立悬浮台**：在交互画布上框选/划词打图钉，以富卡片回传 Bot 精准改稿；内置 **VMPrint** 矢量 PDF（No-Box 模式同样可用）；可选 **Oasis** L1 零截图浏览器；**编码工作台**（Codex / Claude Code）与 **`agy-remote`** 支持脱离主窗口置顶悬浮。
-- **🔀 OAuth 2.1 热切、12 级容灾 & 决策路由**：混用 API Key 与 **OAuth 2.1 DCR** 直接登录（OpenAI、Claude、Gemini、GitHub Copilot、Qwen 及自定义端点），提供聊天内授权卡、自适应决策模型路由与实时 Token / 费用统计。
-- **📅 7 档可视化定时任务、FTS5 搜索 & 严格多租户隔离**：全六端告别手写 Cron；新增 `Cmd/Ctrl+L` 划词引用、跨 Bot FTS5 消息/媒体全文检索、全局直搜设置项、可视化 Webhook 请求头/密钥表单，取消 25MB 聊天文件上传上限，并完成数据面/控制面严格多租户隐私隔离。
-- **📱 全六端真正原生打磨 & 增量 OTA**：**Web**、**Electron 桌面端**、**原生 SwiftUI iOS**（TestFlight 公测）与 **原生 Jetpack Compose Android** 共享统一协议与设计令牌，支持 **38 种语言**、后台秒重连、移动端视频双指缩放，以及 Cloudflare R2 **`RBDELTA1` 增量 OTA**（含 Linux AppImage/deb 应用内自动更新）。
-- **🧩 热插拔插件平台 v2 & Tailcat 穿透**：支持第三方 HTTPS 注册表、热重载、热覆盖内置插件（一键恢复）与跨插件自动唤醒 Bot 触发器；内置 **Tailcat** 扫码加密穿透与零依赖 **`npx rokbot`** 全屏 TUI。
+- **📞 主动语音来电 & 抢话不断句**：Bot 可在授权后主动打来语音电话（桌面/手机双端接听）；支持实时抢话打断并保留完整开场词，独立语音 Worker 避免后台重任务拖卡通话；搭配顶部穿透 **CallBar**、语音喊停、断线重拨、iOS 硬件回声消除与流式听写。
+- **⚡ 双脑不堵塞 & 稳态任务胶囊**：后台执行工具时前台仍能秒回聊天；约 200ms 完成 4 路运行中插话分流（继续/改向/暂停/回答），并配备不闪烁的 **任务胶囊** 控制弹层随时查看进度。
+- **🎓 边讲边画教学 & 看屏记忆**：同一次操作同时录制屏幕、语音口述与画笔圈选箭头，自动整理成可保存试跑的技能草稿；通话中的看屏记忆会记住你刚才翻看过的网页和数据。
+- **🧩 智能轮换小组件 & 灵动岛实时状态**：**iOS WidgetKit** 与 **Android Glance** 提供 4×2 / 2×2 智能轮换桌面组件；后台进度与高危审批同步显示在 **iOS 灵动岛** 与 **Android 实时更新通知** 上。
+- **💻 统一编码工作台 & MCP 桥接**：桌面端与手机远程统一接管编程会话（实时终端流、Diff 审查与 ACP 协议），并提供 **统一 MCP Bridge** 设置面板，一处配置多端共享工具。
+- **🖱️ 后台不抢鼠标 CUA & 分机独立授权**：基于 `trycua cua-driver`（`axPress`）在后台窗口直接点击、填表与提交，不抢走鼠标指针；配套按电脑独立授权、`cua_batch` 急停卡与透明悬浮审批卡片。
+- **🧠 99% KV 缓存、多线程上下文 & Memory v2**：跨轮次前缀复用约 99%、本地首字延迟约 0.3 秒；主聊与后台工作线程采用独立上下文窗口并支持按范围压缩，搭配 **Memory v2 与加密 Vault**、群聊 `@mention` 委派与 Markdown 记忆（`profile.md` + `log/*.md`）。
+- **🎯 指点快问、沙箱云电脑 & 共享浏览器**：桌角常驻透明穿透悬浮 Bot（`Option + Space` 框选、`Tab` 秒切 Bot）；`boxd` 隔离 Linux 桌面内置 LibreOffice 与反检测 Chromium，支持 **8 并发 Fork**、**noVNC 接管**、**共享浏览器**登录态同步与 Instabox **闲置 30 分钟自动休眠**。
+- **📄 画布图钉批注、7 档定时 & 严格多租户隔离**：区域/划词图钉批注回传改稿，内置 **VMPrint** 矢量 PDF 与可选 **Oasis** 零截图浏览，全六端 **7 档可视化定时任务**（告别手写 Cron），附 `Cmd/Ctrl+L` 划词引用、FTS5 全文检索、取消 25MB 上传上限及数据面/控制面严格多租户隔离。
+- **🔀 OAuth 2.1 热切、六端真原生 & 增量 OTA**：混用 API Key 与 **OAuth 2.1 DCR**（最多 12 级备用与实时费用统计）；**Web**、**Electron 桌面端**、**原生 SwiftUI iOS**（TestFlight 公测）与 **原生 Jetpack Compose Android** 共享 **38 种语言**、后台秒重连、Tailcat 扫码穿透、插件平台 v2 与 Cloudflare R2 **`RBDELTA1` 增量 OTA**。
 
 ---
 

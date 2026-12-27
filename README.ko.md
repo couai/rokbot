@@ -39,25 +39,36 @@
 <div align="center">
   <table>
     <tr>
-      <th align="center">RokBot 2.0 Launch Film</th>
-      <th align="center">RokBot 1.0 Intro Film</th>
+      <th align="center" colspan="2">RokBot 0.3 Launch Film (Latest)</th>
     </tr>
     <tr>
-      <td align="center">
-        <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=2.0-r3">
-          <img src="docs/assets/intro-poster.png" alt="RokBot 2.0 1080p 제품 소개 영상 재생 (1:24)" width="100%" />
+      <td align="center" colspan="2">
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.3.0">
+          <img src="docs/assets/intro-poster.png" alt="RokBot 0.3 1080p 제품 소개 영상 재생 (1:40)" width="88%" />
         </a><br />
-        <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=2.0-r3">English (1:24)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=2.0-r3">中文版 (1:22)</a>
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.3.0">English (1:40)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=0.3.0">中文版 (1:38)</a>
       </td>
-      <td align="center">
+    </tr>
+    <tr>
+      <th align="center">RokBot 0.2 Film (Archive)</th>
+      <th align="center">RokBot 0.1 Intro Film (Archive)</th>
+    </tr>
+    <tr>
+      <td align="center" width="50%">
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v02.mp4?v=0.2.0">
+          <img src="docs/assets/intro-poster-v02.png" alt="RokBot 0.2 1080p 제품 소개 영상 재생 (1:24)" width="100%" />
+        </a><br />
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v02.mp4?v=0.2.0">English (1:24)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v02-zh.mp4?v=0.2.0">中文版 (1:22)</a>
+      </td>
+      <td align="center" width="50%">
         <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1.mp4?v=1.0">
-          <img src="docs/assets/intro-poster-v1.png" alt="RokBot 1.0 1080p 초판 소개 영상 재생 (1:32)" width="100%" />
+          <img src="docs/assets/intro-poster-v1.png" alt="RokBot 0.1 1080p 초판 소개 영상 재생 (1:32)" width="100%" />
         </a><br />
         <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1.mp4?v=1.0">English (1:32)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1-zh.mp4?v=1.0">中文版 (1:31)</a>
       </td>
     </tr>
   </table>
-  <p><strong>▶ 커버를 클릭해 1080p 영상 바로 재생</strong> — <a href="https://rokbot.cosfoc.com/en/#video">공식 사이트에서 모두 보기</a></p>
+  <p><strong>▶ 커버를 클릭해 1080p 영상 바로 재생</strong> — <a href="https://rokbot.cosfoc.com/en/#video">공식 사이트에서 3편 모두 보기</a></p>
 </div>
 
 | 데스크톱 워크스페이스 | 모바일 네이티브 경험 |
@@ -83,15 +94,16 @@
 
 ## RokBot이 특별한 이유
 
-- **🎯 Point & Chat & 데스크톱 플로팅 Bot**: 바탕화면 투명 클릭 통과 플로팅 Bot(우클릭 0오프셋 검색 전환). `Option + Space`(전용 **데스크톱 빠른 접근** 메뉴, 키 홀드 트리거)로 RokBot 창까지 포함해 화면 영역을 즉시 선택하고 `Tab`으로 Bot을 전환하며 음성 입력·통화·확대 뷰어를 바로 사용합니다.
-- **🎙️ 실시간 화면 공유 음성 통화 & 플로팅 CallBar**: 저지연 VAD 통화 중 실시간 화면 보기, 다중 턴 기록을 유지하는 상단 투명 CallBar, 통화 중 작업 취소, 자동 재연결, 마이크 진단, iOS 하드웨어 AEC 및 스트리밍 받아쓰기 지원.
-- **🤖 자율 협업 멀티 Bot & 영구 메모리**: 유기적 아바타, `@mention` 위임 그룹룸, Markdown 메모리(`profile.md` + `log/*.md`), 능동 체크인, 무손실 압축.
-- **🖥️ 샌드박스 클라우드 PC(`boxd`)·공유 브라우저·Native CUA v2**: 격리 Debian Linux에 LibreOffice, 탐지 방지 Chromium/Playwright, 최대 **8개 동시 Fork**, **noVNC 실시간 제어** 탑재. **공유 브라우저** 로컬 로그인 동기화(원격 캡차 반복 방지), Instabox **30분 유휴 자동 절전**, `cua_batch` 일괄 실행·즉시 중지 카드·투명 승인 카드 지원.
-- **📄 Canvas 핀 주석·VMPrint PDF·독립 플로팅 워크벤치**: Canvas 영역/텍스트 선택 핀 주석을 리치 피드백 카드로 Bot에 전송. 내장 **VMPrint** 벡터 PDF(No-Box 지원), 선택형 **Oasis** L1 제로 스크린샷 탐색, **Coding Workbench** 및 **`agy-remote`** 독립 항상 위 플로팅 창 지원.
-- **🔀 OAuth 2.1 핫 리로드·12단계 폴백·적응형 라우팅**: API 키와 **OAuth 2.1 DCR**(OpenAI, Claude, Gemini, GitHub Copilot, Qwen, 커스텀) 혼용, 채팅 내 인증 카드, 적응형 의사결정 모델 라우팅, 실시간 토큰·비용 분석.
-- **📅 7단계 시각적 루틴·FTS5 검색·엄격한 멀티테넌트 격리**: 전 6개 플랫폼 Cron 없는 스케줄러, `Cmd/Ctrl+L` 부분 인용, Bot 횡단 FTS5 검색, 설정 퍼지 검색, Webhook 헤더 편집기, 채팅 파일 업로드 25MB 제한 해제, 데이터/제어 평면 엄격 격리.
-- **📱 6개 플랫폼 진짜 네이티브 & 증분 OTA**: **Web**, **Electron Desktop**, **네이티브 SwiftUI iOS**(TestFlight 공개 베타), **네이티브 Jetpack Compose Android** 단일 프로토콜 공유 — **38개 언어**, 빠른 백그라운드 재연결, 모바일 동영상 핀치 줌, Cloudflare R2 **`RBDELTA1` 증분 OTA**(Linux AppImage/deb 자동 업데이트 포함).
-- **🧩 핫플러그 플러그인 플랫폼 v2 & Tailcat P2P**: HTTPS 레지스트리, 핫 리로드, 내장 오버라이드 원클릭 복원, Bot 자동 호출 트리거, 포트 포워딩 없는 **Tailcat** QR 페어링, 제로 의존성 **`npx rokbot`** TUI 제공.
+- **📞 능동형 음성 수신 전화 & 끼어들기 음성 인식**: 허용된 Bot이 데스크톱·모바일로 먼저 음성 전화를 겁니다(옵트인). 첫 단어를 놓치지 않는 끼어들기 ASR과 분리된 음성 워커로 무거운 작업 중에도 통화가 끊기지 않으며, 상단 투명 **CallBar**, 통화 중 작업 취소, 자동 재연결, iOS 하드웨어 AEC 및 스트리밍 받아쓰기를 지원합니다.
+- **⚡ 듀얼 브레인 논블로킹 채팅 & 태스크 캡슐**: 백그라운드 도구 실행 중에도 프론트데스크 채팅은 즉시 응답합니다. 약 200ms 4갈래 실행 중 인터럽트 분기(계속/전환/일시정지/답변)와 깜박임 없는 **Task Capsule** 팝오버를 제공합니다.
+- **🎓 시연 학습(Teach by Demo) & 화면 기억**: 화면 녹화, 음성 설명, 펜 드로잉·화살표 주석을 동시에 기록해 저장·시범 실행 가능한 스킬 초안으로 변환합니다. 통화 중 화면 기억으로 방금 본 웹 페이지와 수치를 떠올립니다.
+- **🧩 스마트 회전 위젯 & 잠금화면 실시간 업데이트**: **iOS WidgetKit** / **Android Glance** 4×2·2×2 회전 홈 화면 위젯을 제공하며, 작업 진행률과 원탭 승인을 **iOS 다이내믹 아일랜드** 및 **Android 실시간 업데이트**에 표시합니다.
+- **💻 통합 Coding Workbench & MCP Bridge**: 데스크톱과 모바일 원격에서 라이브 터미널 스트림, Diff 리뷰, ACP 연동을 통합 제어하며, **Unified MCP Bridge** 패널에서 도구를 한 번만 설정해 여러 클라이언트가 공유합니다.
+- **🖱️ 백그라운드 비간섭 CUA & PC별 권한**: `trycua cua-driver`(`axPress`)로 마우스 커서를 빼앗지 않고 백그라운드 창을 클릭·입력·제출하며, PC별 개별 권한, `cua_batch` 중지 카드, 투명 승인 카드를 함께 제공합니다.
+- **🧠 99% KV 캐시·멀티 스레드 컨텍스트 & Memory v2**: 턴 간 프리픽스 재사용 약 99%, 로컬 TTFT 약 0.3초. 메인/워커 독립 컨텍스트와 범위별 압축, **Memory v2 & 암호화 Vault**, `@mention` 위임 그룹룸, Markdown 메모리(`profile.md` + `log/*.md`)를 지원합니다.
+- **🎯 Point & Chat·샌드박스 클라우드 PC·공유 브라우저**: 투명 플로팅 Bot(`Option + Space` 영역 선택, `Tab` 전환), `boxd` 격리 Linux(LibreOffice, 스텔스 Chromium, 최대 **8 Fork**, **noVNC**), **공유 브라우저** 로그인 동기화, Instabox **30분 유휴 자동 절전** 지원.
+- **📄 Canvas 핀 주석·7단계 루틴 & 멀티테넌트 격리**: 핀/영역/텍스트 주석 피드백, 내장 **VMPrint** 벡터 PDF, 선택형 **Oasis** 탐색, 전 6개 플랫폼 **7단계 시각적 루틴**(Cron 없음), `Cmd/Ctrl+L` 인용, FTS5 검색, 25MB 업로드 제한 해제, 데이터/제어 평면 엄격 격리.
+- **🔀 OAuth 2.1 핫 리로드·6개 진짜 네이티브 & 증분 OTA**: API 키와 **OAuth 2.1 DCR**(최대 12단계 폴백 및 실시간 비용 분석), **38개 언어**, 빠른 재연결, Tailcat QR 페어링, 플러그인 플랫폼 v2, Cloudflare R2 **`RBDELTA1` 증분 OTA** 지원.
 
 ---
 

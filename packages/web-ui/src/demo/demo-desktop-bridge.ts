@@ -24,7 +24,11 @@ export type DemoOverlayCommand =
   | 'point-and-ask'
   | 'call-bar'
   | 'close-overlays'
-  | 'settings-search';
+  | 'settings-search'
+  | 'incoming-call'
+  | 'dual-brain'
+  | 'teach-demo'
+  | 'multi-context';
 
 export interface DemoDesktopBridgeController {
   startDemoCuaTask: (lang?: DemoLang, agentId?: string) => CuaDriverSnapshot;
@@ -40,7 +44,7 @@ export interface DemoDesktopBridgeController {
   dispose: () => void;
 }
 
-const DEMO_VERSION = '0.1.31';
+const DEMO_VERSION = '0.3.0';
 
 function buildSyntheticPreviewSvg(step: number, total: number, isEn: boolean): string {
   const pct = Math.round((step / total) * 100);
@@ -216,7 +220,7 @@ export function installDemoDesktopBridge(
     emergencyStopped: false,
     platform: 'linux',
     machineId: 'boxd-ubuntu-24.04',
-    version: '2.0.0',
+    version: '0.3.0',
     mode: 'native',
     engine: 'boxd-wayland',
     capabilities: ['screenshot', 'click', 'type', 'scroll', 'ui-tree'],

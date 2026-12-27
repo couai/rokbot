@@ -10,6 +10,7 @@ import {
   resolveActiveTranscriptTokenIndex,
   type VoiceMemoTranscriptResult,
 } from '@/components/chat/AudioWaveformBubble';
+import { extractEntryAttachments } from '@/lib/entry-attachments';
 
 describe('VoiceMemo Android parity (Desktop/Web UI)', () => {
   beforeEach(() => {
@@ -424,5 +425,436 @@ describe('VoiceMemo Android parity (Desktop/Web UI)', () => {
     expect(screen.getByTestId('voice-memo-error-row')).toHaveTextContent('Voice synthesis failed');
     fireEvent.click(screen.getByTestId('voice-memo-retry-btn'));
     await waitFor(() => expect(retrySpy).toHaveBeenCalledTimes(1));
+  });
+
+  it('never calls speechSynthesis when audioStatus is omitted, waits on play/word-tap/auto-advance, and auto-plays when src arrives', async () => {
+    const speakSpy = vi.fn();
+    Object.defineProperty(window, 'speechSynthesis', {
+      value: { speak: speakSpy, cancel: vi.fn() },
+      configurable: true,
+    });
+    const playCalls: string[] = [];
+    const playSpy = vi
+      .spyOn(HTMLMediaElement.prototype, 'play')
+      .mockImplementation(function (this: HTMLMediaElement) {
+        playCalls.push(this.getAttribute('src') ?? '');
+        Object.defineProperty(this, 'paused', { value: false, configurable: true });
+        this.dispatchEvent(new Event('play'));
+        return Promise.resolve();
+      });
+
+    const text = 'Alpha beta gamma delta';
+    const tokens = buildTranscriptSeekTokens(text).filter((t) => t.tokenIdx >= 0);
+    const targetTok = tokens[2]!;
+
+    // 1. Omitted audioStatus + empty src -> shows Loading…, never speaks locally, cancels on second click
+    const { rerender, unmount } = render(
+      <AudioWaveformBubble
+        src=""
+        name="pending-no-status.mp3"
+        voiceMemo
+        transcript={text}
+        lang="zh"
+      />,
+    );
+    expect(screen.getByTestId('audio-waveform-bubble')).toHaveAttribute('data-audio-pending', 'true');
+    expect(screen.getByTestId('audio-waveform-bubble')).not.toHaveAttribute('data-tts-fallback');
+    expect(screen.getByTestId('audio-waveform-timer')).toHaveTextContent('加载中…');
+
+    const playBtn = screen.getByTestId('audio-waveform-play-btn');
+    fireEvent.click(playBtn);
+    expect(screen.getByTestId('audio-waveform-loading-spinner')).toBeInTheDocument();
+    expect(speakSpy).not.toHaveBeenCalled();
+    expect(playSpy).not.toHaveBeenCalled();
+
+    // Second click cancels waiting
+    fireEvent.click(playBtn);
+    expect(screen.queryByTestId('audio-waveform-loading-spinner')).not.toBeInTheDocument();
+
+    // 2. Transcript word tap while pending queues seek ratio and waits without calling speechSynthesis
+    fireEvent.click(screen.getByTestId('waveform-scrub-track'));
+    fireEvent.click(screen.getByTestId(`karaoke-word-${targetTok.tokenIdx}`), { detail: 1 });
+    expect(screen.getByTestId('audio-waveform-loading-spinner')).toBeInTheDocument();
+    expect(speakSpy).not.toHaveBeenCalled();
+
+    rerender(
+      <AudioWaveformBubble
+        src="/audio/late-ready.mp3"
+        name="pending-no-status.mp3"
+        voiceMemo
+        transcript={text}
+        durationMs={10_000}
+        lang="zh"
+      />,
+    );
+    const audio = document.querySelector('audio')!;
+    Object.defineProperty(audio, 'duration', { value: 10, configurable: true });
+    fireEvent.loadedMetadata(audio);
+    await waitFor(() => expect(playCalls).toEqual(['/audio/late-ready.mp3']));
+    expect(audio.currentTime).toBeCloseTo(targetTok.startFraction * 10, 4);
+    expect(speakSpy).not.toHaveBeenCalled();
+    unmount();
+
+    // 3. Auto-play-next advancing into a pending memo (no audioStatus) waits without calling speechSynthesis
+    playCalls.length = 0;
+    const { rerender: rerenderChain } = render(
+      <>
+        <AudioWaveformBubble
+          src="/audio/first-chain.mp3"
+          name="first-chain.mp3"
+          voiceMemo
+          sortOrder={1}
+          lang="en"
+        />
+        <AudioWaveformBubble
+          src=""
+          name="second-pending.mp3"
+          voiceMemo
+          transcript="Second pending memo"
+          sortOrder={2}
+          lang="en"
+        />
+      </>,
+    );
+    const chainAudios = Array.from(document.querySelectorAll('audio'));
+    Object.defineProperty(chainAudios[0]!, 'paused', { value: true, configurable: true });
+    fireEvent.click(screen.getAllByTestId('audio-waveform-play-btn')[0]!);
+    fireEvent.click(screen.getByTestId('voice-memo-autoplay-toggle'));
+    act(() => {
+      Object.defineProperty(chainAudios[0]!, 'paused', { value: true, configurable: true });
+      chainAudios[0]!.dispatchEvent(new Event('ended'));
+    });
+
+    expect(screen.getByTestId('audio-waveform-loading-spinner')).toBeInTheDocument();
+    expect(speakSpy).not.toHaveBeenCalled();
+    expect(playCalls).toEqual(['/audio/first-chain.mp3']);
+
+    rerenderChain(
+      <>
+        <AudioWaveformBubble
+          src="/audio/first-chain.mp3"
+          name="first-chain.mp3"
+          voiceMemo
+          sortOrder={1}
+          lang="en"
+        />
+        <AudioWaveformBubble
+          src="/audio/second-ready.mp3"
+          name="second-pending.mp3"
+          voiceMemo
+          transcript="Second pending memo"
+          sortOrder={2}
+          lang="en"
+        />
+      </>,
+    );
+    await waitFor(() => expect(playCalls).toEqual(['/audio/first-chain.mp3', '/audio/second-ready.mp3']));
+    expect(speakSpy).not.toHaveBeenCalled();
+  });
+
+  it('shows buffering spinner while network audio play() is pending, cancels on second click, and clears on resolve', async () => {
+    let resolvePlay!: () => void;
+    const pauseSpy = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvePlay = resolve;
+        }),
+    );
+
+    render(
+      <AudioWaveformBubble
+        src="/audio/slow-network.mp3"
+        name="slow-network.mp3"
+        voiceMemo
+        durationMs={6000}
+        lang="en"
+      />,
+    );
+    const audio = document.querySelector('audio')!;
+    Object.defineProperty(audio, 'paused', { value: true, configurable: true });
+    Object.defineProperty(audio, 'readyState', { value: 1, configurable: true });
+
+    const playBtn = screen.getByTestId('audio-waveform-play-btn');
+    fireEvent.click(playBtn);
+    await waitFor(() =>
+      expect(screen.getByTestId('audio-waveform-loading-spinner')).toBeInTheDocument(),
+    );
+
+    // Clicking while buffering cancels cleanly
+    fireEvent.click(playBtn);
+    expect(screen.queryByTestId('audio-waveform-loading-spinner')).not.toBeInTheDocument();
+    expect(pauseSpy).toHaveBeenCalled();
+
+    // Starting again and resolving play() clears the spinner
+    fireEvent.click(playBtn);
+    await waitFor(() =>
+      expect(screen.getByTestId('audio-waveform-loading-spinner')).toBeInTheDocument(),
+    );
+    await act(async () => {
+      resolvePlay();
+    });
+    expect(screen.queryByTestId('audio-waveform-loading-spinner')).not.toBeInTheDocument();
+  });
+
+  it('preserves audioStatus and audioError on user-attachment entries in extractEntryAttachments', () => {
+    const topLevel = extractEntryAttachments({
+      kind: 'user-attachment',
+      fileName: 'memo.mp3',
+      mimeType: 'audio/mpeg',
+      audioStatus: 'synthesizing',
+      audioError: 'retrying',
+    });
+    expect(topLevel[0]?.audioStatus).toBe('synthesizing');
+    expect(topLevel[0]?.audioError).toBe('retrying');
+
+    const nestedSnake = extractEntryAttachments({
+      kind: 'user-attachment',
+      attachments: [
+        {
+          fileName: 'memo-nested.mp3',
+          mimeType: 'audio/mpeg',
+          audio_status: 'FAILED',
+          audio_error: 'HTTP 502',
+        },
+      ],
+    });
+    expect(nestedSnake[0]?.audioStatus).toBe('failed');
+    expect(nestedSnake[0]?.audioError).toBe('HTTP 502');
+  });
+
+  it('auto-plays newly synthesized assistant voice memos when auto-play is enabled without interrupting active playback or honoring cancelled/user memos', async () => {
+    const playCalls: string[] = [];
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(function (this: HTMLMediaElement) {
+      playCalls.push(this.getAttribute('src') ?? '');
+      Object.defineProperty(this, 'paused', { value: false, configurable: true });
+      this.dispatchEvent(new Event('play'));
+      return Promise.resolve();
+    });
+
+    // 1. autoAdvanceEnabled = false -> finishing synthesis does NOT auto-play
+    const { rerender, unmount } = render(
+      <AudioWaveformBubble
+        src=""
+        name="off-case.mp3"
+        voiceMemo
+        audioStatus="synthesizing"
+        transcript="Auto play off"
+        lang="zh"
+      />,
+    );
+    rerender(
+      <AudioWaveformBubble
+        src="/audio/off-case.mp3"
+        name="off-case.mp3"
+        voiceMemo
+        audioStatus="ready"
+        transcript="Auto play off"
+        durationMs={3000}
+        lang="zh"
+      />,
+    );
+    expect(playCalls).toEqual([]);
+    unmount();
+
+    // Enable auto-play
+    audioPlaybackCoordinator.setAutoAdvanceEnabled(true);
+
+    // 2. Historical memo already ready on mount -> does NOT auto-play
+    const { unmount: unmountHist } = render(
+      <AudioWaveformBubble
+        src="/audio/historical.mp3"
+        name="historical.mp3"
+        voiceMemo
+        audioStatus="ready"
+        transcript="Historical memo"
+        durationMs={3000}
+        lang="zh"
+      />,
+    );
+    expect(playCalls).toEqual([]);
+    unmountHist();
+
+    // 3. Idle + auto-play enabled: synthesizing -> ready auto-plays automatically
+    const { rerender: rerenderAuto, unmount: unmountAuto } = render(
+      <AudioWaveformBubble
+        src=""
+        name="auto-1.mp3"
+        voiceMemo
+        audioStatus="synthesizing"
+        transcript="Synthesized while auto-play on"
+        lang="zh"
+      />,
+    );
+    rerenderAuto(
+      <AudioWaveformBubble
+        src="/audio/auto-1.mp3"
+        name="auto-1.mp3"
+        voiceMemo
+        audioStatus="ready"
+        transcript="Synthesized while auto-play on"
+        durationMs={4000}
+        lang="zh"
+      />,
+    );
+    await waitFor(() => expect(playCalls).toEqual(['/audio/auto-1.mp3']));
+    unmountAuto();
+
+    // 4. Another memo currently playing -> newly finished memo does NOT interrupt, plays after active ends
+    playCalls.length = 0;
+    const { rerender: rerenderBusy, unmount: unmountBusy } = render(
+      <>
+        <AudioWaveformBubble
+          src="/audio/current.mp3"
+          name="current.mp3"
+          voiceMemo
+          audioStatus="ready"
+          sortOrder={1}
+          lang="zh"
+        />
+        <AudioWaveformBubble
+          src=""
+          name="queued-synth.mp3"
+          voiceMemo
+          audioStatus="synthesizing"
+          sortOrder={2}
+          lang="zh"
+        />
+      </>,
+    );
+    const busyAudios = Array.from(document.querySelectorAll('audio'));
+    Object.defineProperty(busyAudios[0]!, 'paused', { value: true, configurable: true });
+    fireEvent.click(screen.getAllByTestId('audio-waveform-play-btn')[0]!);
+    expect(playCalls).toEqual(['/audio/current.mp3']);
+
+    rerenderBusy(
+      <>
+        <AudioWaveformBubble
+          src="/audio/current.mp3"
+          name="current.mp3"
+          voiceMemo
+          audioStatus="ready"
+          sortOrder={1}
+          lang="zh"
+        />
+        <AudioWaveformBubble
+          src="/audio/queued-synth.mp3"
+          name="queued-synth.mp3"
+          voiceMemo
+          audioStatus="ready"
+          sortOrder={2}
+          lang="zh"
+        />
+      </>,
+    );
+    expect(playCalls).toEqual(['/audio/current.mp3']);
+
+    act(() => {
+      Object.defineProperty(busyAudios[0]!, 'paused', { value: true, configurable: true });
+      busyAudios[0]!.dispatchEvent(new Event('ended'));
+    });
+    await waitFor(() => expect(playCalls).toEqual(['/audio/current.mp3', '/audio/queued-synth.mp3']));
+    unmountBusy();
+
+    // 5. Two synthesizing memos finish in the same commit -> only first claims immediately, second plays on ended
+    playCalls.length = 0;
+    const { rerender: rerenderDual, unmount: unmountDual } = render(
+      <>
+        <AudioWaveformBubble
+          src=""
+          name="dual-1.mp3"
+          voiceMemo
+          audioStatus="synthesizing"
+          sortOrder={1}
+          lang="zh"
+        />
+        <AudioWaveformBubble
+          src=""
+          name="dual-2.mp3"
+          voiceMemo
+          audioStatus="synthesizing"
+          sortOrder={2}
+          lang="zh"
+        />
+      </>,
+    );
+    rerenderDual(
+      <>
+        <AudioWaveformBubble
+          src="/audio/dual-1.mp3"
+          name="dual-1.mp3"
+          voiceMemo
+          audioStatus="ready"
+          sortOrder={1}
+          lang="zh"
+        />
+        <AudioWaveformBubble
+          src="/audio/dual-2.mp3"
+          name="dual-2.mp3"
+          voiceMemo
+          audioStatus="ready"
+          sortOrder={2}
+          lang="zh"
+        />
+      </>,
+    );
+    await waitFor(() => expect(playCalls).toEqual(['/audio/dual-1.mp3']));
+    const dualAudios = Array.from(document.querySelectorAll('audio'));
+    act(() => {
+      Object.defineProperty(dualAudios[0]!, 'paused', { value: true, configurable: true });
+      dualAudios[0]!.dispatchEvent(new Event('ended'));
+    });
+    await waitFor(() => expect(playCalls).toEqual(['/audio/dual-1.mp3', '/audio/dual-2.mp3']));
+    unmountDual();
+
+    // 6. Explicit user cancel suppresses auto-play when synthesis finishes
+    playCalls.length = 0;
+    const { rerender: rerenderCancel, unmount: unmountCancel } = render(
+      <AudioWaveformBubble
+        src=""
+        name="cancelled.mp3"
+        voiceMemo
+        audioStatus="synthesizing"
+        lang="zh"
+      />,
+    );
+    const cancelPlayBtn = screen.getByTestId('audio-waveform-play-btn');
+    fireEvent.click(cancelPlayBtn); // wait
+    fireEvent.click(cancelPlayBtn); // cancel explicitly
+    rerenderCancel(
+      <AudioWaveformBubble
+        src="/audio/cancelled.mp3"
+        name="cancelled.mp3"
+        voiceMemo
+        audioStatus="ready"
+        lang="zh"
+      />,
+    );
+    expect(playCalls).toEqual([]);
+    unmountCancel();
+
+    // 7. User's own voice memo (isUser=true) transitioning pending -> ready does NOT auto-play
+    playCalls.length = 0;
+    const { rerender: rerenderUser } = render(
+      <AudioWaveformBubble
+        src=""
+        name="user-memo.mp3"
+        isUser
+        voiceMemo
+        audioStatus="synthesizing"
+        lang="zh"
+      />,
+    );
+    rerenderUser(
+      <AudioWaveformBubble
+        src="/audio/user-memo.mp3"
+        name="user-memo.mp3"
+        isUser
+        voiceMemo
+        audioStatus="ready"
+        lang="zh"
+      />,
+    );
+    expect(playCalls).toEqual([]);
   });
 });

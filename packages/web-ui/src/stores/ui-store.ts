@@ -71,6 +71,7 @@ export type SettingsAnchor =
   | 'suggestions'
   | 'proactive'
   | 'computers'
+  | 'memory'
   | 'migrate'
   | 'diagnostics'
   | 'updates'

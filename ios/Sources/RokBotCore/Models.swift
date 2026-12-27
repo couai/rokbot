@@ -57,6 +57,42 @@ public struct AgentProgressStep: Sendable, Hashable, Codable, Identifiable {
     }
 }
 
+public struct AgentActiveProgressWorkerPreview: Sendable, Hashable, Codable, Identifiable {
+    public var id: String
+    public var title: String?
+    public var activity: String?
+    public var model: String?
+    public var steps: Int?
+    public var startedAtMs: Double?
+    public var kind: String?
+
+    public init(id: String, title: String? = nil, activity: String? = nil,
+                model: String? = nil, steps: Int? = nil, startedAtMs: Double? = nil,
+                kind: String? = nil) {
+        self.id = id
+        self.title = title
+        self.activity = activity
+        self.model = model
+        self.steps = steps
+        self.startedAtMs = startedAtMs
+        self.kind = kind
+    }
+
+    public init?(json: JSONValue, index: Int) {
+        guard !json.isNull, json.object != nil else { return nil }
+        let id = json["id"]?.text ?? "worker-\(index)"
+        self.init(
+            id: id,
+            title: json["title"]?.text,
+            activity: json["activity"]?.text,
+            model: json["model"]?.text,
+            steps: json["steps"]?.int,
+            startedAtMs: json["startedAtMs"]?.double,
+            kind: json["kind"]?.text
+        )
+    }
+}
+
 public struct AgentActiveProgress: Sendable, Hashable, Codable {
     public var title: String?
     public var summary: String?
@@ -85,6 +121,7 @@ public struct AgentActiveProgress: Sendable, Hashable, Codable {
     public var liveStepDetail: String?
     public var liveStepStartedAtMs: Double?
     public var steps: [AgentProgressStep]
+    public var workersPreview: [AgentActiveProgressWorkerPreview]
 
     public init(title: String? = nil, summary: String? = nil, currentStep: String? = nil,
                 phase: String? = nil, kind: String? = nil, lane: String? = nil,
@@ -96,7 +133,8 @@ public struct AgentActiveProgress: Sendable, Hashable, Codable {
                 touchedFilesCount: Int = 0, lastVerificationPassed: Bool? = nil,
                 liveStepIndex: Int? = nil, liveStepToolName: String? = nil,
                 liveStepDetail: String? = nil, liveStepStartedAtMs: Double? = nil,
-                steps: [AgentProgressStep] = []) {
+                steps: [AgentProgressStep] = [],
+                workersPreview: [AgentActiveProgressWorkerPreview] = []) {
         self.title = title
         self.summary = summary
         self.currentStep = currentStep
@@ -124,6 +162,7 @@ public struct AgentActiveProgress: Sendable, Hashable, Codable {
         self.liveStepDetail = liveStepDetail
         self.liveStepStartedAtMs = liveStepStartedAtMs
         self.steps = steps
+        self.workersPreview = workersPreview
     }
 
     public init?(json: JSONValue) {
@@ -157,7 +196,9 @@ public struct AgentActiveProgress: Sendable, Hashable, Codable {
         let liveStepStartedAtMs = liveStepObj?["startedAtMs"]?.double
         let rawSteps = json["steps"]?.array ?? json["tasks"]?.array ?? json["items"]?.array ?? []
         let steps = rawSteps.enumerated().compactMap { AgentProgressStep(json: $1, index: $0) }
-        let hasRichSignal = runningWorkers > 0 || runningJobs > 0 || pendingApprovals > 0 ||
+        let rawWorkers = json["workersPreview"]?.array ?? []
+        let workersPreview = rawWorkers.enumerated().compactMap { AgentActiveProgressWorkerPreview(json: $1, index: $0) }
+        let hasRichSignal = runningWorkers > 0 || runningJobs > 0 || !workersPreview.isEmpty || pendingApprovals > 0 ||
             planStatus != nil || goalStatus != nil || liveStepIndex != nil
         if title == nil && summary == nil && currentStep == nil && total == 0 && steps.isEmpty && !hasRichSignal {
             return nil
@@ -189,7 +230,8 @@ public struct AgentActiveProgress: Sendable, Hashable, Codable {
             liveStepToolName: liveStepToolName,
             liveStepDetail: liveStepDetail,
             liveStepStartedAtMs: liveStepStartedAtMs,
-            steps: steps
+            steps: steps,
+            workersPreview: workersPreview
         )
     }
 
@@ -210,6 +252,175 @@ public struct AgentActiveProgress: Sendable, Hashable, Codable {
             return Double(completed) / Double(steps.count)
         }
         return nil
+    }
+}
+
+public struct SessionProjectionPlan: Sendable, Hashable, Codable {
+    public var status: String?
+    public var title: String?
+
+    public init(status: String? = nil, title: String? = nil) {
+        self.status = status
+        self.title = title
+    }
+
+    public init?(json: JSONValue) {
+        guard !json.isNull, json.object != nil else { return nil }
+        self.init(status: json["status"]?.text, title: json["title"]?.text)
+    }
+}
+
+public struct SessionProjectionGoal: Sendable, Hashable, Codable {
+    public var status: String?
+    public var objective: String?
+    public var roundsCompleted: Int?
+    public var maxRounds: Int?
+
+    public init(status: String? = nil, objective: String? = nil,
+                roundsCompleted: Int? = nil, maxRounds: Int? = nil) {
+        self.status = status
+        self.objective = objective
+        self.roundsCompleted = roundsCompleted
+        self.maxRounds = maxRounds
+    }
+
+    public init?(json: JSONValue) {
+        guard !json.isNull, json.object != nil else { return nil }
+        self.init(
+            status: json["status"]?.text,
+            objective: json["objective"]?.text,
+            roundsCompleted: json["roundsCompleted"]?.int,
+            maxRounds: json["maxRounds"]?.int
+        )
+    }
+}
+
+public struct SessionProjectionSubagent: Sendable, Hashable, Codable, Identifiable {
+    public var id: String
+    public var prompt: String?
+    public var status: String?
+    public var model: String?
+    public var currentActivity: String?
+    public var stepsCompleted: Int?
+    public var startedAtMs: Double?
+
+    public init(id: String, prompt: String? = nil, status: String? = nil,
+                model: String? = nil, currentActivity: String? = nil,
+                stepsCompleted: Int? = nil, startedAtMs: Double? = nil) {
+        self.id = id
+        self.prompt = prompt
+        self.status = status
+        self.model = model
+        self.currentActivity = currentActivity
+        self.stepsCompleted = stepsCompleted
+        self.startedAtMs = startedAtMs
+    }
+
+    public init?(json: JSONValue, index: Int) {
+        guard !json.isNull, json.object != nil else { return nil }
+        let id = json["id"]?.text ?? "sub-\(index)"
+        self.init(
+            id: id,
+            prompt: json["prompt"]?.text,
+            status: json["status"]?.text,
+            model: json["model"]?.text,
+            currentActivity: json["currentActivity"]?.text,
+            stepsCompleted: json["stepsCompleted"]?.int,
+            startedAtMs: json["startedAtMs"]?.double
+        )
+    }
+}
+
+public struct SessionProjectionBackgroundJob: Sendable, Hashable, Codable, Identifiable {
+    public var jobId: String
+    public var command: String?
+    public var status: String?
+    public var startedAtMs: Double?
+
+    public var id: String { jobId }
+
+    public init(jobId: String, command: String? = nil, status: String? = nil, startedAtMs: Double? = nil) {
+        self.jobId = jobId
+        self.command = command
+        self.status = status
+        self.startedAtMs = startedAtMs
+    }
+
+    public init?(json: JSONValue, index: Int) {
+        guard !json.isNull, json.object != nil else { return nil }
+        let id = json["jobId"]?.text ?? json["id"]?.text ?? "job-\(index)"
+        self.init(
+            jobId: id,
+            command: json["command"]?.text,
+            status: json["status"]?.text,
+            startedAtMs: json["startedAtMs"]?.double
+        )
+    }
+}
+
+public struct SessionProjection: Sendable, Hashable, Codable {
+    public var version: Int
+    public var agentId: String
+    public var generatedAtMs: Double?
+    public var isRunning: Bool
+    public var plan: SessionProjectionPlan?
+    public var goal: SessionProjectionGoal?
+    public var touchedFilesCount: Int
+    public var lastVerificationPassed: Bool?
+    public var activeSubagents: [SessionProjectionSubagent]
+    public var backgroundJobs: [SessionProjectionBackgroundJob]
+    public var pendingApprovalsCount: Int
+    public var fileSnapshotsCount: Int
+
+    public init(version: Int = 1, agentId: String, generatedAtMs: Double? = nil,
+                isRunning: Bool = false, plan: SessionProjectionPlan? = nil,
+                goal: SessionProjectionGoal? = nil, touchedFilesCount: Int = 0,
+                lastVerificationPassed: Bool? = nil,
+                activeSubagents: [SessionProjectionSubagent] = [],
+                backgroundJobs: [SessionProjectionBackgroundJob] = [],
+                pendingApprovalsCount: Int = 0, fileSnapshotsCount: Int = 0) {
+        self.version = version
+        self.agentId = agentId
+        self.generatedAtMs = generatedAtMs
+        self.isRunning = isRunning
+        self.plan = plan
+        self.goal = goal
+        self.touchedFilesCount = touchedFilesCount
+        self.lastVerificationPassed = lastVerificationPassed
+        self.activeSubagents = activeSubagents
+        self.backgroundJobs = backgroundJobs
+        self.pendingApprovalsCount = pendingApprovalsCount
+        self.fileSnapshotsCount = fileSnapshotsCount
+    }
+
+    public init?(json: JSONValue) {
+        let root = json["projection"] ?? json
+        guard !root.isNull, root.object != nil else { return nil }
+        let agentId = root["agentId"]?.text ?? ""
+        let ws = root["workingState"]
+        let touched = ws?["touchedFiles"]?.array?.count ?? 0
+        let verifs = ws?["verifications"]?.array ?? []
+        let lastVerifPassed = verifs.last?["passed"]?.bool
+        let subagents = (root["activeSubagents"]?.array ?? []).enumerated().compactMap {
+            SessionProjectionSubagent(json: $1, index: $0)
+        }
+        let jobs = (root["backgroundJobs"]?.array ?? []).enumerated().compactMap {
+            SessionProjectionBackgroundJob(json: $1, index: $0)
+        }
+        self.init(
+            version: root["version"]?.int ?? 1,
+            agentId: agentId,
+            generatedAtMs: root["generatedAtMs"]?.double,
+            isRunning: root["status"]?["isRunning"]?.bool ?? false,
+            plan: root["plan"].flatMap(SessionProjectionPlan.init(json:)),
+            goal: root["goal"].flatMap(SessionProjectionGoal.init(json:)),
+            touchedFilesCount: touched,
+            lastVerificationPassed: lastVerifPassed,
+            activeSubagents: subagents,
+            backgroundJobs: jobs,
+            pendingApprovalsCount: root["pendingApprovalsCount"]?.int ?? 0,
+            fileSnapshotsCount: root["fileSnapshotsCount"]?.int ?? 0
+        )
     }
 }
 
@@ -366,6 +577,17 @@ public struct AgentSummary: Sendable, Hashable, Identifiable, Codable {
         ownerUserId = json["ownerUserId"]?.string
         ownerUsername = json["ownerUsername"]?.string
         ownerDisplayName = json["ownerDisplayName"]?.string
+    }
+
+    public var hasActiveBackgroundWork: Bool {
+        guard let prog = activeProgress else { return false }
+        if max(0, prog.runningWorkers) + max(0, prog.runningJobs) > 0 { return true }
+        if !prog.workersPreview.isEmpty { return true }
+        if prog.phase?.lowercased() == "working",
+           prog.lane?.lowercased() == "worker" || prog.kind?.lowercased() == "workers" {
+            return true
+        }
+        return false
     }
 
     /// Structured single-line rich preview separating media badge, leading TTS prosody tags,
@@ -5600,13 +5822,36 @@ public struct WebhookCreateResult: Sendable {
 public struct BotMemoryItem: Sendable, Identifiable, Equatable {
     public var id: String
     public var kind: String
+    public var category: String
+    public var status: String
     public var content: String
+    public var confidence: Double
+    public var pinned: Bool
+    public var source: String
+    public var evidenceCount: Int
     public var updatedAtMs: Double?
 
-    public init(id: String = UUID().uuidString, kind: String = "note", content: String, updatedAtMs: Double? = nil) {
+    public init(
+        id: String = UUID().uuidString,
+        kind: String = "note",
+        category: String? = nil,
+        status: String = "active",
+        content: String,
+        confidence: Double = 1.0,
+        pinned: Bool = false,
+        source: String = "manual",
+        evidenceCount: Int = 1,
+        updatedAtMs: Double? = nil
+    ) {
         self.id = id
         self.kind = kind
+        self.category = category ?? kind
+        self.status = status
         self.content = content
+        self.confidence = confidence
+        self.pinned = pinned
+        self.source = source
+        self.evidenceCount = max(1, evidenceCount)
         self.updatedAtMs = updatedAtMs
     }
 
@@ -5614,16 +5859,23 @@ public struct BotMemoryItem: Sendable, Identifiable, Equatable {
         if let str = json.string {
             let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
-            self.init(id: trimmed, kind: "fact", content: trimmed, updatedAtMs: nil)
+            self.init(id: trimmed, kind: "fact", category: "fact", content: trimmed, updatedAtMs: nil)
             return
         }
         guard let content = json["content"]?.string ?? json["text"]?.string ?? json["fact"]?.string else {
             return nil
         }
+        let cat = json["category"]?.text ?? json["kind"]?.text ?? "fact"
         self.init(
             id: json["id"]?.text ?? UUID().uuidString,
-            kind: json["kind"]?.text ?? json["category"]?.text ?? "note",
+            kind: json["kind"]?.text ?? cat,
+            category: cat,
+            status: json["status"]?.text ?? "active",
             content: content,
+            confidence: json["confidence"]?.double ?? 1.0,
+            pinned: json["pinned"]?.bool ?? false,
+            source: json["source"]?.text ?? "manual",
+            evidenceCount: json["evidenceCount"]?.int ?? 1,
             updatedAtMs: json["updatedAtMs"]?.double ?? json["updatedAt"]?.double
         )
     }
@@ -5632,7 +5884,13 @@ public struct BotMemoryItem: Sendable, Identifiable, Equatable {
         var obj: [String: JSONValue] = [
             "id": .string(id),
             "kind": .string(kind),
+            "category": .string(category),
+            "status": .string(status),
             "content": .string(content),
+            "confidence": .number(confidence),
+            "pinned": .bool(pinned),
+            "source": .string(source),
+            "evidenceCount": .number(Double(evidenceCount)),
         ]
         if let updatedAtMs { obj["updatedAtMs"] = .number(updatedAtMs) }
         return .object(obj)
@@ -5642,12 +5900,35 @@ public struct BotMemoryItem: Sendable, Identifiable, Equatable {
 public struct BotMemoryDocument: Sendable, Equatable {
     public var content: String
     public var items: [BotMemoryItem]
+    public var activeCount: Int
+    public var archivedCount: Int
+    public var learnEnabled: Bool
+    public var lastExtractedAtMs: Double?
+    public var lastDreamAtMs: Double?
+    public var externalProviderKind: String?
     public var updatedAtMs: Double?
     public var readOnly: Bool
 
-    public init(content: String = "", items: [BotMemoryItem] = [], updatedAtMs: Double? = nil, readOnly: Bool = false) {
+    public init(
+        content: String = "",
+        items: [BotMemoryItem] = [],
+        activeCount: Int? = nil,
+        archivedCount: Int? = nil,
+        learnEnabled: Bool = true,
+        lastExtractedAtMs: Double? = nil,
+        lastDreamAtMs: Double? = nil,
+        externalProviderKind: String? = nil,
+        updatedAtMs: Double? = nil,
+        readOnly: Bool = false
+    ) {
         self.content = content
         self.items = items
+        self.activeCount = activeCount ?? items.filter { $0.status == "active" }.count
+        self.archivedCount = archivedCount ?? items.filter { $0.status == "archived" || $0.status == "superseded" }.count
+        self.learnEnabled = learnEnabled
+        self.lastExtractedAtMs = lastExtractedAtMs
+        self.lastDreamAtMs = lastDreamAtMs
+        self.externalProviderKind = externalProviderKind
         self.updatedAtMs = updatedAtMs
         self.readOnly = readOnly
     }
@@ -5656,11 +5937,53 @@ public struct BotMemoryDocument: Sendable, Equatable {
         let items = (json["items"]?.array ?? json["memories"]?.array ?? json["entries"]?.array ?? [])
             .compactMap(BotMemoryItem.init(json:))
         let directContent = json["content"]?.string ?? json["markdown"]?.string ?? json["text"]?.string
-        let resolvedContent = directContent ?? items.map(\.content).joined(separator: "\n")
+        let resolvedContent = directContent ?? ""
         self.content = resolvedContent
         self.items = items
+        self.activeCount = json["activeCount"]?.int ?? items.filter { $0.status == "active" }.count
+        self.archivedCount = json["archivedCount"]?.int ?? items.filter { $0.status == "archived" || $0.status == "superseded" }.count
+        self.learnEnabled = json["learnEnabled"]?.bool ?? json["settings"]?["enabled"]?.bool ?? true
+        self.lastExtractedAtMs = json["lastExtractedAtMs"]?.double
+        self.lastDreamAtMs = json["lastDreamAtMs"]?.double
+        self.externalProviderKind = json["externalProviderKind"]?.text ?? json["settings"]?["externalProviderKind"]?.text
         self.updatedAtMs = json["updatedAtMs"]?.double ?? json["updatedAt"]?.double
         self.readOnly = json["readOnly"]?.bool ?? false
+    }
+}
+
+public struct MemoryExtractResult: Sendable, Equatable {
+    public var ok: Bool
+    public var added: Int
+    public var superseded: Int
+    public var reinforced: Int
+    public var archived: Int
+    public var skippedReason: String?
+
+    public init(json: JSONValue) {
+        self.ok = json["ok"]?.bool ?? true
+        self.added = json["added"]?.int ?? 0
+        self.superseded = json["superseded"]?.int ?? 0
+        self.reinforced = json["reinforced"]?.int ?? 0
+        self.archived = json["archived"]?.int ?? 0
+        self.skippedReason = json["skippedReason"]?.text
+    }
+}
+
+public struct MemoryDreamResult: Sendable, Equatable {
+    public var ok: Bool
+    public var scannedAgents: Int
+    public var merged: Int
+    public var superseded: Int
+    public var archived: Int
+    public var skippedReason: String?
+
+    public init(json: JSONValue) {
+        self.ok = json["ok"]?.bool ?? true
+        self.scannedAgents = json["scannedAgents"]?.int ?? 0
+        self.merged = json["merged"]?.int ?? 0
+        self.superseded = json["superseded"]?.int ?? 0
+        self.archived = json["archived"]?.int ?? 0
+        self.skippedReason = json["skippedReason"]?.text
     }
 }
 
@@ -6577,5 +6900,76 @@ public struct IncomingVoiceCall: Sendable, Hashable, Identifiable, Codable {
             createdAtMs: json["createdAtMs"]?.double ?? nowMs,
             expiresAtMs: json["expiresAtMs"]?.double ?? (nowMs + 45_000)
         )
+    }
+}
+// MARK: - Encrypted Vault Secrets (/local/secrets*)
+
+public enum VaultSecretScope: String, Sendable, Hashable, Codable, CaseIterable {
+    case global
+    case agent
+}
+
+public struct VaultSecretItem: Sendable, Hashable, Codable, Identifiable {
+    public var id: String
+    public var name: String
+    public var scope: VaultSecretScope
+    public var agentId: String?
+    public var envVarName: String?
+    public var description: String
+    public var hasValue: Bool
+    public var maskedPreview: String?
+    public var createdAtMs: Double
+    public var updatedAtMs: Double
+
+    public init(
+        id: String,
+        name: String,
+        scope: VaultSecretScope = .global,
+        agentId: String? = nil,
+        envVarName: String? = nil,
+        description: String = "",
+        hasValue: Bool = true,
+        maskedPreview: String? = nil,
+        createdAtMs: Double = 0,
+        updatedAtMs: Double = 0
+    ) {
+        self.id = id
+        self.name = name
+        self.scope = scope
+        self.agentId = agentId
+        self.envVarName = envVarName
+        self.description = description
+        self.hasValue = hasValue
+        self.maskedPreview = maskedPreview
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+
+    public init?(json: JSONValue) {
+        guard let id = json["id"]?.text, !id.isEmpty,
+              let name = json["name"]?.text, !name.isEmpty else { return nil }
+        let scope: VaultSecretScope = json["scope"]?.text == "agent" ? .agent : .global
+        self.init(
+            id: id,
+            name: name,
+            scope: scope,
+            agentId: json["agentId"]?.text,
+            envVarName: json["envVarName"]?.text,
+            description: json["description"]?.string ?? "",
+            hasValue: json["hasValue"]?.bool ?? true,
+            maskedPreview: json["maskedPreview"]?.text,
+            createdAtMs: json["createdAtMs"]?.double ?? 0,
+            updatedAtMs: json["updatedAtMs"]?.double ?? 0
+        )
+    }
+}
+
+public struct VaultSecretRevealResult: Sendable, Hashable {
+    public var secret: VaultSecretItem?
+    public var value: String
+
+    public init(secret: VaultSecretItem? = nil, value: String) {
+        self.secret = secret
+        self.value = value
     }
 }

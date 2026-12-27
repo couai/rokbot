@@ -692,13 +692,40 @@ export interface AgentExchangeResponse {
 
 export interface BotMemoryEntry {
   id?: string;
+  scope?: 'agent' | 'user';
+  ownerId?: string;
+  category?: 'profile' | 'preference' | 'feedback' | 'project' | 'fact' | 'reference';
+  status?: 'active' | 'superseded' | 'archived' | 'rejected';
+  title?: string;
+  date?: string;
   content: string;
+  tags?: string[];
+  importance?: number;
+  confidence?: number;
+  pinned?: boolean;
+  source?: string;
+  evidenceCount?: number;
+  supersededBy?: string | null;
+  validAtMs?: number | null;
+  invalidAtMs?: number | null;
+  sourceEntryIds?: string[];
   updatedAtMs?: number;
 }
 
 export interface BotMemoryResponse {
   content: string;
   entries: BotMemoryEntry[];
+  activeCount?: number;
+  archivedCount?: number;
+  learnEnabled?: boolean;
+  lastExtractedAtMs?: number | null;
+  lastDreamAtMs?: number | null;
+  settings?: {
+    enabled?: boolean;
+    autoDreamEnabled?: boolean;
+    externalProviderKind?: string;
+    externalProviderMode?: string;
+  };
   updatedAtMs?: number | null;
 }
 
@@ -2409,9 +2436,26 @@ export class RokBotApi {
           const contentStr = String(item.content ?? item.text ?? '');
           return {
             ...(typeof item.id === 'string' && item.id ? { id: item.id } : {}),
+            ...(item.scope === 'agent' || item.scope === 'user'
+              ? { scope: item.scope as 'agent' | 'user' }
+              : {}),
+            ...(typeof item.ownerId === 'string' ? { ownerId: item.ownerId } : {}),
+            ...(typeof item.category === 'string' ? { category: item.category as BotMemoryEntry['category'] } : {}),
+            ...(typeof item.status === 'string' ? { status: item.status as BotMemoryEntry['status'] } : {}),
             ...(typeof item.date === 'string' && item.date ? { date: item.date } : {}),
             ...(typeof item.title === 'string' && item.title ? { title: item.title } : {}),
             content: contentStr,
+            ...(Array.isArray(item.tags) ? { tags: item.tags.filter((t): t is string => typeof t === 'string') } : {}),
+            ...(typeof item.importance === 'number' ? { importance: item.importance } : {}),
+            ...(typeof item.confidence === 'number' ? { confidence: item.confidence } : {}),
+            ...(typeof item.pinned === 'boolean' ? { pinned: item.pinned } : {}),
+            ...(typeof item.source === 'string' ? { source: item.source } : {}),
+            ...(typeof item.evidenceCount === 'number' ? { evidenceCount: item.evidenceCount } : {}),
+            ...(item.supersededBy === null || typeof item.supersededBy === 'string'
+              ? { supersededBy: item.supersededBy }
+              : {}),
+            ...(typeof item.validAtMs === 'number' ? { validAtMs: item.validAtMs } : {}),
+            ...(typeof item.invalidAtMs === 'number' ? { invalidAtMs: item.invalidAtMs } : {}),
             ...(typeof item.updatedAtMs === 'number' ? { updatedAtMs: item.updatedAtMs } : {}),
           };
         })
@@ -2426,18 +2470,22 @@ export class RokBotApi {
               : typeof d.markdown === 'string'
                 ? d.markdown
                 : '';
-      const synthesized =
-        rawContent.trim().length > 0
-          ? rawContent
-          : entries
-              .map((e) => {
-                const heading = e.title || e.date;
-                return heading ? `## ${heading}\n${e.content}` : e.content;
-              })
-              .join('\n\n');
+      const synthesized = rawContent;
       return {
         content: synthesized,
         entries,
+        ...(typeof d.activeCount === 'number' ? { activeCount: d.activeCount } : {}),
+        ...(typeof d.archivedCount === 'number' ? { archivedCount: d.archivedCount } : {}),
+        ...(typeof d.learnEnabled === 'boolean' ? { learnEnabled: d.learnEnabled } : {}),
+        ...(d.lastExtractedAtMs === null || typeof d.lastExtractedAtMs === 'number'
+          ? { lastExtractedAtMs: d.lastExtractedAtMs }
+          : {}),
+        ...(d.lastDreamAtMs === null || typeof d.lastDreamAtMs === 'number'
+          ? { lastDreamAtMs: d.lastDreamAtMs }
+          : {}),
+        ...(d.settings && typeof d.settings === 'object'
+          ? { settings: d.settings as BotMemoryResponse['settings'] }
+          : {}),
         updatedAtMs: (typeof d.updatedAtMs === 'number' ? d.updatedAtMs : null) as number | null,
       };
     };
@@ -5118,6 +5166,137 @@ export class RokBotApi {
     const r = await this.transport.request<{ ok: boolean; id: string }>({
       method: 'DELETE',
       path: `/local/secrets/${encodeURIComponent(id)}`,
+    });
+    return r.data;
+  }
+
+  // Memory v2 APIs
+  async getUserMemory(): Promise<BotMemoryResponse> {
+    const r = await this.transport.request<BotMemoryResponse>({
+      method: 'GET',
+      path: '/local/memory',
+    });
+    return {
+      content: r.data?.content ?? '',
+      entries: Array.isArray(r.data?.entries) ? r.data.entries : [],
+      activeCount: r.data?.activeCount,
+      archivedCount: r.data?.archivedCount,
+      settings: r.data?.settings,
+      updatedAtMs: r.data?.updatedAtMs ?? null,
+    };
+  }
+
+  async updateUserMemory(content: string): Promise<BotMemoryResponse> {
+    const r = await this.transport.request<BotMemoryResponse>({
+      method: 'PUT',
+      path: '/local/memory',
+      body: { content },
+    });
+    return {
+      content: r.data?.content ?? content,
+      entries: Array.isArray(r.data?.entries) ? r.data.entries : [],
+      activeCount: r.data?.activeCount,
+      archivedCount: r.data?.archivedCount,
+      updatedAtMs: r.data?.updatedAtMs ?? null,
+    };
+  }
+
+  async createMemoryItem(body: {
+    scope: 'agent' | 'user';
+    agentId?: string;
+    category?: BotMemoryEntry['category'];
+    title?: string;
+    content: string;
+    pinned?: boolean;
+  }): Promise<{ ok: boolean; item: BotMemoryEntry }> {
+    const r = await this.transport.request<{ ok: boolean; item: BotMemoryEntry }>({
+      method: 'POST',
+      path: '/local/memory/items',
+      body,
+    });
+    return r.data;
+  }
+
+  async updateMemoryItem(
+    id: string,
+    body: {
+      category?: BotMemoryEntry['category'];
+      status?: BotMemoryEntry['status'];
+      title?: string;
+      content?: string;
+      pinned?: boolean;
+    },
+  ): Promise<{ ok: boolean; item: BotMemoryEntry }> {
+    const r = await this.transport.request<{ ok: boolean; item: BotMemoryEntry }>({
+      method: 'PATCH',
+      path: `/local/memory/items/${encodeURIComponent(id)}`,
+      body,
+    });
+    return r.data;
+  }
+
+  async deleteMemoryItem(id: string): Promise<{ ok: boolean; id: string }> {
+    const r = await this.transport.request<{ ok: boolean; id: string }>({
+      method: 'DELETE',
+      path: `/local/memory/items/${encodeURIComponent(id)}`,
+    });
+    return r.data;
+  }
+
+  async extractAgentMemoryNow(agentId: string): Promise<{
+    ok: boolean;
+    added: number;
+    superseded: number;
+    reinforced: number;
+    archived: number;
+    skippedReason?: string;
+  }> {
+    const r = await this.transport.request<{
+      ok: boolean;
+      added: number;
+      superseded: number;
+      reinforced: number;
+      archived: number;
+      skippedReason?: string;
+    }>({
+      method: 'POST',
+      path: `/local/agents/${encodeURIComponent(agentId)}/memory/extract`,
+      body: {},
+    });
+    return r.data;
+  }
+
+  async setAgentMemoryLearnEnabled(
+    agentId: string,
+    learnEnabled: boolean,
+  ): Promise<{ ok: boolean; agentId: string; learnEnabled: boolean }> {
+    const r = await this.transport.request<{ ok: boolean; agentId: string; learnEnabled: boolean }>({
+      method: 'PATCH',
+      path: `/local/agents/${encodeURIComponent(agentId)}/memory/settings`,
+      body: { learnEnabled },
+    });
+    return r.data;
+  }
+
+  async runMemoryDream(agentId?: string): Promise<{
+    ok: boolean;
+    scannedAgents: number;
+    merged: number;
+    superseded: number;
+    archived: number;
+    skippedReason?: string;
+  }> {
+    const r = await this.transport.request<{
+      ok: boolean;
+      scannedAgents: number;
+      merged: number;
+      superseded: number;
+      archived: number;
+      skippedReason?: string;
+    }>({
+      method: 'POST',
+      path: '/local/memory/dream',
+      body: agentId ? { agentId, force: true } : { force: true },
     });
     return r.data;
   }

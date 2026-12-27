@@ -50,6 +50,7 @@ async function boot() {
     { DemoTransport },
     { installDemoDesktopBridge },
     { Demo20Overlays },
+    { Demo030Overlays, createDemo030Controller },
     { useSessionStore },
     { useRosterStore },
     { useUiStore },
@@ -62,6 +63,7 @@ async function boot() {
     import('./DemoTransport'),
     import('./demo-desktop-bridge'),
     import('./Demo20Overlays'),
+    import('./Demo030Overlays'),
     import('@/stores/session-store'),
     import('@/stores/roster-store'),
     import('@/stores/ui-store'),
@@ -76,6 +78,8 @@ async function boot() {
     theme: initialTheme,
   });
   resetTransportForTesting(demoTransport);
+
+  const demo030Controller = createDemo030Controller();
 
   const desktopBridgeController =
     viewMode === 'desktop'
@@ -104,6 +108,11 @@ async function boot() {
       <React.StrictMode>
         <App />
         {desktopBridgeController && <Demo20Overlays bridgeController={desktopBridgeController} />}
+        <Demo030Overlays
+          controller={demo030Controller}
+          transport={demoTransport}
+          viewMode={viewMode}
+        />
       </React.StrictMode>,
     );
   }
@@ -115,6 +124,7 @@ async function boot() {
     if (!action) return;
 
     if (action === 'canvas-annotate') {
+      demo030Controller.closeAll();
       desktopBridgeController?.triggerOverlayCommand('close-overlays');
       desktopBridgeController?.stopDemoCuaTask('action-switch');
       ui.dismissOverlaysForNavigation();
@@ -137,6 +147,7 @@ async function boot() {
     }
 
     if (action === 'point-and-ask') {
+      demo030Controller.closeAll();
       desktopBridgeController?.stopDemoCuaTask('action-switch');
       ui.dismissOverlaysForNavigation();
       roster.selectAgent('nova');
@@ -150,6 +161,7 @@ async function boot() {
     }
 
     if (action === 'call-bar') {
+      demo030Controller.closeAll();
       desktopBridgeController?.stopDemoCuaTask('action-switch');
       ui.dismissOverlaysForNavigation();
       roster.selectAgent('echo');
@@ -163,6 +175,7 @@ async function boot() {
     }
 
     if (action === 'cua-stop') {
+      demo030Controller.closeAll();
       desktopBridgeController?.triggerOverlayCommand('close-overlays');
       ui.dismissOverlaysForNavigation();
       roster.selectAgent('atlas');
@@ -176,6 +189,7 @@ async function boot() {
     }
 
     if (action === 'routines') {
+      demo030Controller.closeAll();
       desktopBridgeController?.triggerOverlayCommand('close-overlays');
       desktopBridgeController?.stopDemoCuaTask('action-switch');
       ui.dismissOverlaysForNavigation();
@@ -190,7 +204,84 @@ async function boot() {
       return;
     }
 
+    if (action === 'workbench') {
+      demo030Controller.closeAll();
+      desktopBridgeController?.triggerOverlayCommand('close-overlays');
+      desktopBridgeController?.stopDemoCuaTask('action-switch');
+      ui.dismissOverlaysForNavigation();
+      roster.selectAgent('forge');
+      void chat.openChat('forge');
+      ui.openWorkbenchTab('agy-remote');
+      return;
+    }
+
+    if (action === 'squad') {
+      demo030Controller.closeAll();
+      desktopBridgeController?.triggerOverlayCommand('close-overlays');
+      desktopBridgeController?.stopDemoCuaTask('action-switch');
+      ui.dismissOverlaysForNavigation();
+      roster.selectAgent('squad');
+      void chat.openChat('squad');
+      if (viewMode === 'mobile') {
+        ui.setMobileView('chat');
+      }
+      return;
+    }
+
+    if (action === 'incoming-call') {
+      desktopBridgeController?.triggerOverlayCommand('close-overlays');
+      desktopBridgeController?.stopDemoCuaTask('action-switch');
+      ui.dismissOverlaysForNavigation();
+      roster.selectAgent('echo');
+      void chat.openChat('echo');
+      if (viewMode === 'mobile') {
+        ui.setMobileView('chat');
+      }
+      demo030Controller.openScenario('incoming-call');
+      return;
+    }
+
+    if (action === 'dual-brain') {
+      desktopBridgeController?.triggerOverlayCommand('close-overlays');
+      desktopBridgeController?.stopDemoCuaTask('action-switch');
+      ui.dismissOverlaysForNavigation();
+      roster.selectAgent('nova');
+      void chat.openChat('nova');
+      if (viewMode === 'mobile') {
+        ui.setMobileView('chat');
+      }
+      demo030Controller.openScenario('dual-brain');
+      return;
+    }
+
+    if (action === 'teach-demo') {
+      desktopBridgeController?.triggerOverlayCommand('close-overlays');
+      desktopBridgeController?.stopDemoCuaTask('action-switch');
+      ui.dismissOverlaysForNavigation();
+      roster.selectAgent('nova');
+      void chat.openChat('nova');
+      if (viewMode === 'mobile') {
+        ui.setMobileView('chat');
+      }
+      demo030Controller.openScenario('teach-demo');
+      return;
+    }
+
+    if (action === 'multi-context') {
+      desktopBridgeController?.triggerOverlayCommand('close-overlays');
+      desktopBridgeController?.stopDemoCuaTask('action-switch');
+      ui.dismissOverlaysForNavigation();
+      roster.selectAgent('nova');
+      void chat.openChat('nova');
+      if (viewMode === 'mobile') {
+        ui.setMobileView('chat');
+      }
+      demo030Controller.openScenario('multi-context');
+      return;
+    }
+
     if (action === 'settings-search') {
+      demo030Controller.closeAll();
       desktopBridgeController?.triggerOverlayCommand('close-overlays');
       desktopBridgeController?.stopDemoCuaTask('action-switch');
       ui.dismissOverlaysForNavigation();
@@ -281,6 +372,7 @@ async function boot() {
         const botId = typeof data.bot === 'string' ? data.bot : 'nova';
         const mode = data.workspaceMode === 'workbench' ? 'workbench' : 'chat';
         const ui = useUiStore.getState();
+        demo030Controller.closeAll();
         desktopBridgeController?.triggerOverlayCommand('close-overlays');
         desktopBridgeController?.stopDemoCuaTask('scenario-switch');
         ui.dismissOverlaysForNavigation();
@@ -336,6 +428,7 @@ async function boot() {
         break;
       }
       case 'rokbot-demo:reset': {
+        demo030Controller.closeAll();
         desktopBridgeController?.triggerOverlayCommand('close-overlays');
         desktopBridgeController?.stopDemoCuaTask('reset');
         desktopBridgeController?.setMountState({ visible: true });

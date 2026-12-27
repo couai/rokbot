@@ -3815,7 +3815,29 @@ export async function handleLocalRoute(
   if (pathname === '/local/memory') {
     if (method === 'GET') {
       const mem = deps.db.getUserMemory(auth.user.id);
-      sendJson(res, 200, { ok: true, userId: auth.user.id, content: mem.content, updatedAtMs: mem.updatedAtMs });
+      const items = deps.db.listMemoryItems({
+        owners: [{ scope: 'user', ownerId: auth.user.id }],
+        status: 'all',
+        limit: 200,
+      });
+      const activeCount = items.filter((i) => i.status === 'active').length;
+      const archivedCount = items.filter((i) => i.status === 'archived' || i.status === 'superseded').length;
+      const pubCfg = deps.db.getMemoryConfigPublic();
+      sendJson(res, 200, {
+        ok: true,
+        userId: auth.user.id,
+        content: mem.content,
+        entries: items,
+        activeCount,
+        archivedCount,
+        settings: {
+          enabled: pubCfg.enabled,
+          autoDreamEnabled: pubCfg.autoDreamEnabled,
+          externalProviderKind: pubCfg.externalProvider.provider,
+          externalProviderMode: pubCfg.externalProvider.mode,
+        },
+        updatedAtMs: mem.updatedAtMs,
+      });
       return true;
     }
     if (method === 'PUT' || method === 'POST' || method === 'PATCH') {
@@ -3823,7 +3845,127 @@ export async function handleLocalRoute(
       const content = typeof body.content === 'string' ? body.content : typeof body.memory === 'string' ? body.memory : null;
       if (content === null) throw badRequest('content must be a string');
       const saved = deps.db.setUserMemory(auth.user.id, content);
-      sendJson(res, 200, { ok: true, userId: auth.user.id, content: saved.content, updatedAtMs: saved.updatedAtMs });
+      const items = deps.db.listMemoryItems({
+        owners: [{ scope: 'user', ownerId: auth.user.id }],
+        status: 'all',
+        limit: 200,
+      });
+      sendJson(res, 200, {
+        ok: true,
+        userId: auth.user.id,
+        content: saved.content,
+        entries: items,
+        activeCount: items.filter((i) => i.status === 'active').length,
+        archivedCount: items.filter((i) => i.status === 'archived' || i.status === 'superseded').length,
+        updatedAtMs: saved.updatedAtMs,
+      });
+      return true;
+    }
+  }
+
+  if (pathname === '/local/memory/dream' && method === 'POST') {
+    const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
+    const agentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : undefined;
+    if (agentId) deps.auth.assertAgentAccess(auth, agentId);
+    const result = await deps.kernel.memoryExtractor.runDreamConsolidation({
+      agentId,
+      userId: auth.user.id,
+      force: body.force !== false,
+    });
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  if (pathname === '/local/memory/items') {
+    if (method === 'GET') {
+      const scopeParam = url.searchParams.get('scope');
+      const agentId = url.searchParams.get('agentId');
+      const statusParam = url.searchParams.get('status') ?? 'all';
+      const categoryParam = url.searchParams.get('category') ?? undefined;
+      const limit = Math.min(300, Math.max(1, Number(url.searchParams.get('limit') ?? 200) || 200));
+      const owners: Array<{ scope: 'agent' | 'user'; ownerId: string }> = [];
+      if (agentId) {
+        deps.auth.assertAgentAccess(auth, agentId);
+        if (scopeParam !== 'user') owners.push({ scope: 'agent', ownerId: agentId });
+      }
+      if (scopeParam !== 'agent' || !agentId) {
+        owners.push({ scope: 'user', ownerId: auth.user.id });
+      }
+      const items = deps.db.listMemoryItems({
+        owners,
+        status: statusParam === 'active' || statusParam === 'archived' || statusParam === 'superseded' || statusParam === 'rejected'
+          ? statusParam
+          : 'all',
+        category: categoryParam,
+        limit,
+      });
+      sendJson(res, 200, { ok: true, items });
+      return true;
+    }
+    if (method === 'POST') {
+      const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+      const content = typeof body.content === 'string' ? body.content.trim() : '';
+      if (!content) throw badRequest('content is required');
+      const scope: 'agent' | 'user' = body.scope === 'user' ? 'user' : 'agent';
+      const agentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : '';
+      if (scope === 'agent') {
+        if (!agentId) throw badRequest('agentId is required for agent-scoped memory item');
+        deps.auth.assertAgentAccess(auth, agentId);
+      }
+      const validCats = new Set(['profile', 'preference', 'feedback', 'project', 'fact', 'reference']);
+      const category = typeof body.category === 'string' && validCats.has(body.category)
+        ? (body.category as 'profile' | 'preference' | 'feedback' | 'project' | 'fact' | 'reference')
+        : scope === 'user' ? 'preference' : 'fact';
+      const item = deps.kernel.memoryEngine.upsertItem({
+        scope,
+        ownerId: scope === 'user' ? auth.user.id : agentId,
+        category,
+        title: typeof body.title === 'string' ? body.title : '',
+        content,
+        tags: Array.isArray(body.tags) ? body.tags.filter((t): t is string => typeof t === 'string') : [],
+        importance: typeof body.importance === 'number' ? body.importance : 1.0,
+        confidence: 1.0,
+        pinned: Boolean(body.pinned),
+        source: 'manual',
+      });
+      sendJson(res, 201, { ok: true, item });
+      return true;
+    }
+  }
+
+  const memItemMatch = /^\/local\/memory\/items\/([^/]+)$/.exec(pathname);
+  if (memItemMatch) {
+    const itemId = decodeURIComponent(memItemMatch[1]!);
+    const existing = deps.db.getMemoryItemById(itemId);
+    if (!existing) throw notFound(`memory item not found: ${itemId}`);
+    if (existing.scope === 'user') {
+      if (existing.ownerId !== auth.user.id && auth.user.role !== 'admin') throw forbidden('access denied');
+    } else {
+      deps.auth.assertAgentAccess(auth, existing.ownerId);
+    }
+    if (method === 'PATCH' || method === 'PUT') {
+      const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+      const validCats = new Set(['profile', 'preference', 'feedback', 'project', 'fact', 'reference']);
+      const validStatuses = new Set(['active', 'superseded', 'archived', 'rejected']);
+      const updated = deps.db.updateMemoryItem(itemId, {
+        ...(typeof body.title === 'string' ? { title: body.title } : {}),
+        ...(typeof body.content === 'string' && body.content.trim() ? { content: body.content.trim() } : {}),
+        ...(typeof body.category === 'string' && validCats.has(body.category)
+          ? { category: body.category as 'profile' | 'preference' | 'feedback' | 'project' | 'fact' | 'reference' }
+          : {}),
+        ...(typeof body.status === 'string' && validStatuses.has(body.status)
+          ? { status: body.status as 'active' | 'superseded' | 'archived' | 'rejected' }
+          : {}),
+        ...(Array.isArray(body.tags) ? { tags: body.tags.filter((t): t is string => typeof t === 'string') } : {}),
+        ...(typeof body.importance === 'number' ? { importance: body.importance } : {}),
+        ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
+      });
+      sendJson(res, 200, { ok: true, item: updated });
+      return true;
+    }
+    if (method === 'DELETE') {
+      deps.db.deleteMemoryItem(itemId);
+      sendJson(res, 200, { ok: true, id: itemId });
       return true;
     }
   }
@@ -3988,7 +4130,7 @@ export async function handleLocalRoute(
     }
   }
 
-  const agentSubMatch = /^\/local\/agents\/([^/]+)(\/model|\/voice-model|\/memory|\/tool-permissions|\/voice-nudge|\/proactive-call|\/draft|\/proactive(?:\/test)?)?$/.exec(pathname);
+  const agentSubMatch = /^\/local\/agents\/([^/]+)(\/model|\/voice-model|\/memory(?:\/extract|\/settings)?|\/tool-permissions|\/voice-nudge|\/proactive-call|\/draft|\/proactive(?:\/test)?)?$/.exec(pathname);
   if (agentSubMatch) {
     const agentId = decodeURIComponent(agentSubMatch[1]!);
     const sub = agentSubMatch[2] ?? '';
@@ -4162,7 +4304,26 @@ export async function handleLocalRoute(
     if (sub === '/memory') {
       if (method === 'GET') {
         const mem = deps.db.getAgentMemory(agentId);
-        sendJson(res, 200, { ok: true, agentId, content: mem.content, entries: [], updatedAtMs: mem.updatedAtMs });
+        const items = deps.db.listMemoryItems({
+          owners: [{ scope: 'agent', ownerId: agentId }],
+          status: 'all',
+          limit: 200,
+        });
+        const cursor = deps.db.getMemoryExtractionCursor(agentId);
+        const activeCount = items.filter((i) => i.status === 'active').length;
+        const archivedCount = items.filter((i) => i.status === 'archived' || i.status === 'superseded').length;
+        sendJson(res, 200, {
+          ok: true,
+          agentId,
+          content: mem.content,
+          entries: items,
+          activeCount,
+          archivedCount,
+          learnEnabled: deps.db.isAgentMemoryLearnEnabled(agentId),
+          lastExtractedAtMs: cursor.lastExtractedAtMs || null,
+          lastDreamAtMs: cursor.lastDreamAtMs || null,
+          updatedAtMs: mem.updatedAtMs,
+        });
         return true;
       }
       if (method === 'PUT' || method === 'POST' || method === 'PATCH') {
@@ -4170,9 +4331,45 @@ export async function handleLocalRoute(
         const content = typeof body.content === 'string' ? body.content : typeof body.memory === 'string' ? body.memory : null;
         if (content === null) throw badRequest('content must be a string');
         const saved = deps.db.setAgentMemory(agentId, content);
-        sendJson(res, 200, { ok: true, agentId, content: saved.content, entries: [], updatedAtMs: saved.updatedAtMs });
+        const items = deps.db.listMemoryItems({
+          owners: [{ scope: 'agent', ownerId: agentId }],
+          status: 'all',
+          limit: 200,
+        });
+        const cursor = deps.db.getMemoryExtractionCursor(agentId);
+        sendJson(res, 200, {
+          ok: true,
+          agentId,
+          content: saved.content,
+          entries: items,
+          activeCount: items.filter((i) => i.status === 'active').length,
+          archivedCount: items.filter((i) => i.status === 'archived' || i.status === 'superseded').length,
+          learnEnabled: deps.db.isAgentMemoryLearnEnabled(agentId),
+          lastExtractedAtMs: cursor.lastExtractedAtMs || null,
+          lastDreamAtMs: cursor.lastDreamAtMs || null,
+          updatedAtMs: saved.updatedAtMs,
+        });
         return true;
       }
+    }
+
+    if (sub === '/memory/extract' && method === 'POST') {
+      const result = await deps.kernel.memoryExtractor.extractIncrementalForAgent(agentId, {
+        force: true,
+        source: 'manual_extract',
+      });
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    if (sub === '/memory/settings' && (method === 'PATCH' || method === 'PUT')) {
+      const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+      if (typeof body.learnEnabled !== 'boolean') {
+        throw badRequest('learnEnabled must be a boolean');
+      }
+      deps.db.setAgentMemoryLearnEnabled(agentId, body.learnEnabled);
+      sendJson(res, 200, { ok: true, agentId, learnEnabled: deps.db.isAgentMemoryLearnEnabled(agentId) });
+      return true;
     }
 
     if (!sub && method === 'PATCH') {

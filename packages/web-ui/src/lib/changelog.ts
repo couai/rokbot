@@ -19,6 +19,96 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.3.1',
+    date: '2026-12-28',
+    highlightsZh: [
+      '插件富文本链接修复：Web / Android / iOS 现已支持将反引号包裹或裸写的 `/plugins/...`、`/plugin-ui/...`、`/local/plugins/.../ui` 路径自动识别为可点击的友好链接芯片（如 `反重力远程 · 94e2d042`），插件停用时平滑降级为纯文本（#459）。',
+      '移动端任务胶囊与列表分组优化：前台空闲但后台 Worker 运行中的 Bot 正确归入「进行中」并常驻顶部任务胶囊，当 `done == total` 时显示不确定进度转圈而非卡住的 100% 圆环（#459）。',
+      '桌面端对齐的左下角动态 Bot 气泡：Android 与 iOS 接入 `getSessionProjection`（3 秒静默轮询、零加载闪烁、无停止/催促按钮），支持内联计划批准/驳回与长期目标暂停/恢复（#459）。',
+      'Android 编码工作台全面重构与下载支持：消除黑屏闪现与首屏卡顿，支持系统返回键与页内后退、全非端口页在浏览器打开（同步修复 iOS）、文件上传选择器以及 `blob:` / `data:` / 同源鉴权 HTTP 下载保存到系统下载目录（#459）。',
+      '修复 Android 未读消息雪崩提示：修复历史消息向前加载时被误判为数百条新消息的问题（`↓ 635 条新消息` / `未在已加载的记录中找到该消息`）（#459）。',
+    ],
+    highlightsEn: [
+      'Plugin Rich Link Fix: Web, Android, and iOS now turn both backtick-wrapped and bare `/plugins/...`, `/plugin-ui/...`, and `/local/plugins/.../ui` paths into clickable friendly chips (e.g. `Antigravity Remote · 94e2d042`), degrading cleanly when disabled (#459).',
+      'Mobile Task Capsule & Grouping: Bots with idle frontdesk and active background workers now classify into Running and keep the top Task Capsule visible, showing an indeterminate spinner instead of a stuck 100% ring when `done == total` (#459).',
+      'Desktop-Parity Bottom-Left Activity Popover: Android and iOS now poll `getSessionProjection` every 3s without loading spinner flicker or stop/nudge clutter, adding inline Plan Approve/Reject and Goal Pause/Resume (#459).',
+      'Android Coding Workbench Overhaul & Downloads: Eliminates black flash and startup freeze, adds in-page browser Back navigation, enables Open-in-Browser for all non-ports-grid tabs (also fixed on iOS), adds file upload chooser, and saves `blob:`, `data:`, and same-origin authenticated HTTP downloads to MediaStore Downloads (#459).',
+      'Android Unread Arrival Avalanche Fix: Prevents prepended older history and hidden tool rows from triggering false unread arrival counts or jump-to-message errors (#459).',
+    ],
+    items: [
+      {
+        zh: '支持反引号包裹及裸写的 `/plugins/...`、`/plugin-ui/...`、`/local/plugins/.../ui` 路径自动转为可点击友好链接芯片（如 `反重力远程 · 94e2d042`）（#459）。',
+        en: 'Linkifies both backtick-wrapped and bare `/plugins/...`, `/plugin-ui/...`, and `/local/plugins/.../ui` paths into clickable friendly chips (e.g. `Antigravity Remote · 94e2d042`) (#459).',
+        platforms: ['all'],
+      },
+      {
+        zh: '移动端「进行中」分组、顶部任务胶囊、桌面端对齐的左下角动态 Bot 气泡与 `getSessionProjection` 静默轮询（#459）。',
+        en: 'Mobile Running grouping, top Task Capsule visibility, and Desktop-parity bottom-left activity popover backed by silent `getSessionProjection` polling (#459).',
+        platforms: ['all'],
+      },
+      {
+        zh: 'Web 端工作台与插件链接行为对齐（#459）。',
+        en: 'Web UI plugin link rendering parity for backtick and bare routes (#459).',
+        platforms: ['web'],
+      },
+    ],
+  },
+  {
+    version: '0.3.0',
+    date: '2026-12-28',
+    highlightsZh: [
+      '双脑前台默认开启与并行加速：主从模式（dualBrainFrontdesk）现已默认开启，更新后直接生效（管理后台可随时关闭）；主线程专注即时沟通与轻量问答，重任务并发派发至独立后台线程并在派单后单轮自动收尾，路由提示改为持久化隐藏锚点不破坏 KV 缓存（#427、#442、#449）。',
+      '跨轮 KV 缓存稳定化与 Harness v3：引入 dsh 启发式上下文增量、热压缩、规范化工具与分叉子代理策略，消除缓存悬崖并恢复语音缓存命中；升级只读并发、结果落盘、持久化恢复、ToolSearch、Plan Mode、Goal/Ralph 循环与多上下文独立压缩（#416、#419、#422、#431、#435、#440）。',
+      '主动语音来电与全端语音革新：支持可选 Bot 主动来电弹窗与后台唤醒（#443）；隔离语音工作线程防止阻塞与重复播报（#434）；新增 Watch-Along 屏幕记忆与边讲边画演示教学录屏（#438）；语音备忘录支持流式占位与合成就绪自动播放（#426、#451），打断说话完整保留 ASR 开口词（#441），并统一 /model 语音媒体注册表（#407）。',
+      'Memory v2、Vault 与统一 MCP / 编码工作台：支持 Memory v2 自动提取、Auto Dream 与外部记忆提供商（Mem0 / Supermemory / Honcho / Hindsight）及 Vault 密钥重复编辑（#447）；统一 MCP 桥接、跨工具交接与 ACP 编码工作台引擎（#414、#430）；接入 trycua cua-driver 后台无感 CUA（#411、#413）。',
+      '小组件、灵动岛与稳定性修复：统一任务胶囊 / 小组件 / 实时活动并新增样式定制预览（#429、#444）；后台任务期间左下角动态 Bot 常驻并去除弹窗闪烁（#433、#439、#450）；修复后台视频/文件产物交付（#450）、未读角标自动对账（#446）、Favicon 抖动（#452）、图表悬停抖动（#448）与 Markdown 表格滚动条（#409、#410）。',
+    ],
+    highlightsEn: [
+      'Dual-Brain Frontdesk Default-ON & Parallel Dispatch: Dual-brain orchestration (dualBrainFrontdesk) is now enabled by default and active immediately after upgrading (toggleable in Admin UI); dispatches heavy work to parallel non-blocking worker threads (1-call auto-end) with persisted anchored lane hints preserving KV cache stability (#427, #442, #449).',
+      'KV Cache Stabilization & Harness v3: Ships dsh-inspired context deltas, warm compaction, canonical tool ordering, and forked subagents to eliminate cache cliffs and restore voice cache hits; upgrades read-only concurrency, spill-to-disk, durable resume, ToolSearch, Plan Mode, Goal/Ralph loops, and multi-thread context windows with scoped compaction (#416, #419, #422, #431, #435, #440).',
+      'Proactive Incoming Calls & Voice Overhaul: Adds opt-in Bot-initiated voice calls with popups and background wake-up (#443), isolated voice workers (#434), Watch-Along screen memory and Teach-by-Demonstration recording (#438), streaming voice memo bubbles with auto-play on synthesis ready (#426, #451), barge-in ASR preservation (#441), and a unified /model voice & media registry (#407).',
+      'Memory v2, Vault & Unified MCP / Coding Workbench: Adds Memory v2 auto-extraction, Auto Dream, external providers (Mem0/Supermemory/Honcho/Hindsight), and repeatable Vault secret editing (#447); ships unified MCP bridge, ACP workbench engine, and coding-workbench plugin (#414, #430); integrates trycua cua-driver background CUA (#411, #413).',
+      'Widgets, Live Activities & Reliability Fixes: Unifies Task Capsule, Smart Widgets, and Live Activities with style preview and quick pin (#429, #444); keeps the living bottom-left Bot visible during background work without popover flicker (#433, #439, #450); fixes worker video/file delivery (#450), activity inbox unread badges (#446), favicon flicker (#452), chart hover jitter (#448), and Markdown table scrollbars (#409, #410).',
+    ],
+    items: [
+      {
+        zh: '双脑前台（主从模式）现已默认开启（管理后台可随时关闭），支持并行非阻塞派单、可选 JEV 决策路由、4 向 + NEW_TASK 运行中插话，并持久化路由锚点保护跨轮 KV 缓存（#427、#442、#449）。',
+        en: 'Dual-brain frontdesk is now enabled by default (toggleable in Admin UI) with parallel non-blocking dispatch, optional JEV routing, 4-way + NEW_TASK interjection, and persisted lane hints preserving KV cache stability (#427, #442, #449).',
+        platforms: ['all'],
+      },
+      {
+        zh: '消除跨轮 KV 缓存悬崖，新增上下文增量、热压缩、规范化工具与多上下文线程独立检查/压缩/角色化用量统计（#415、#416、#431、#435、#440）。',
+        en: 'Eliminates cross-turn KV cache cliffs with context deltas, warm compaction, canonical tools, and multi-thread context inspection/compaction/analytics (#415, #416, #431, #435, #440).',
+        platforms: ['all'],
+      },
+      {
+        zh: '新增可选 Bot 主动语音来电、隔离语音工作线程、Watch-Along 屏幕记忆、边讲边画演示教学录屏、Barge-in ASR 保留与语音备忘录自动播放（#426、#434、#438、#441、#443、#451）。',
+        en: 'Adds opt-in proactive Bot calls, isolated voice workers, Watch-Along screen memory, Teach-by-Demo recording, barge-in ASR preservation, and voice memo auto-play (#426, #434, #438, #441, #443, #451).',
+        platforms: ['all'],
+      },
+      {
+        zh: '新增 Memory v2 自动提取、外部记忆提供商与 Vault 密钥重复编辑（#447）；统一 MCP 桥接、ACP 编码工作台与后台无感 CUA（trycua cua-driver）（#411、#413、#414、#430）。',
+        en: 'Adds Memory v2 auto-extraction, external memory providers, repeatable Vault secret editing (#447), unified MCP bridge, ACP workbench, and trycua cua-driver CUA (#411, #413, #414, #430).',
+        platforms: ['all'],
+      },
+      {
+        zh: '修复后台任务视频/文件产物交付、未读角标自动对账与自然第一人称话术，后台任务期间左下角动态 Bot 常驻（#446、#450）。',
+        en: 'Fixes worker video/file artifact delivery, activity inbox unread reconciliation, and first-person voice, keeping the living Bot visible during background work (#446, #450).',
+        platforms: ['all'],
+      },
+      {
+        zh: '修复行内链接 Favicon 水平闪烁（#452）、图表悬停抖动（#448）、Markdown 裸 <br> 与表格滚动条/全屏弹窗适配（#409、#410）。',
+        en: 'Fixes inline link favicon horizontal flicker (#452), chart hover jitter (#448), bare <br> line breaks, and Markdown table scrollbars/modals (#409, #410).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '改进 Windows 麦克风拾音、AGC、设备选择、STT 语言处理与 CUA UTF-8 编码（#428、#434）。',
+        en: 'Improves Windows mic pickup, AGC, device selection, STT language handling, and CUA UTF-8 encoding (#428, #434).',
+        platforms: ['win'],
+      },
+    ],
+  },
+  {
     version: '0.2.1',
     date: '2026-12-27',
     highlightsZh: [

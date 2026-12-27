@@ -924,6 +924,7 @@ export class HostServer {
       this.kernel.setAutoOnboardingEnabled(true);
       this.kernel.backgroundWatchdog.start();
       this.kernel.idleCompaction.start();
+      this.kernel.memoryScheduler.start();
       this.scheduler.start();
       this.kernel.proactive.start();
       this.updates.start();
@@ -955,6 +956,8 @@ export class HostServer {
     this.scheduler.stop();
     this.kernel.proactive.stop();
     this.kernel.backgroundWatchdog.stop();
+    this.kernel.memoryScheduler.stop();
+    this.kernel.memoryExtractor.stop();
     this.teach.disposeAll();
     this.connectors.close();
     this.updates.stop();

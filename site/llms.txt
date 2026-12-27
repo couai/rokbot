@@ -10,12 +10,17 @@
 - Release Manifest JSON: https://updates.rokbot.cosfoc.com/releases.json
 - License: AGPL-3.0-or-later + No Claude (commercial licenses available)
 
-## Core Architecture
-- `@rokbot/host`: Self-hosted Node.js + TypeScript + SQLite backend (4 deployment modes: `local`, `host`, `remote`, `none` with live prompt/tool adaptation; REST/SSE/WebSocket, strict multi-tenant isolation, OAuth 2.1 DCR hot-reload, adaptive decision routing, FTS5 search, 7-mode visual routines, unlimited streaming uploads, token analytics, Plugin Platform v2).
+## Promo Films (1080p)
+- RokBot 0.3 Launch Film (primary): https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.3.0 (EN, 1:40) / https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=0.3.0 (ZH, 1:38)
+- RokBot 0.2 Film (archive): https://rokbot.cosfoc.com/media/rokbot-intro-v02.mp4?v=0.2.0 (EN, 1:24) / https://rokbot.cosfoc.com/media/rokbot-intro-v02-zh.mp4?v=0.2.0 (ZH, 1:22)
+- RokBot 0.1 Intro Film (archive): https://rokbot.cosfoc.com/media/rokbot-intro-v1.mp4?v=1.0 (EN, 1:32) / https://rokbot.cosfoc.com/media/rokbot-intro-v1-zh.mp4?v=1.0 (ZH, 1:31)
+
+## Core Architecture (RokBot 0.3)
+- `@rokbot/host`: Self-hosted Node.js + TypeScript + SQLite backend (4 deployment modes: `local`, `host`, `remote`, `none` with live prompt/tool adaptation; REST/SSE/WebSocket, strict multi-tenant isolation, Dual-Brain non-blocking frontdesk with ~200ms 4-way running-turn interjection, proactive opt-in Bot incoming voice calls with isolated voice workers, 99% cross-turn KV cache / ~0.3s local TTFT, multi-thread context windows & scoped compaction, Memory v2 & Vault, Unified MCP Bridge, OAuth 2.1 DCR hot-reload, adaptive decision routing, FTS5 search, 7-mode visual routines, unlimited streaming uploads, token analytics, Plugin Platform v2).
 - `box` (`boxd`): Isolated Linux desktop container with LibreOffice, stealth Chromium/Playwright, Shared Browser login sync, Instabox 30-min idle auto-suspend, up to 8 Fork desktops, and interactive noVNC takeover.
-- `@rokbot/web-ui`: React 19 + Vite workspace served from `/web/` with 38 locales, Canvas pin annotations, and in-process VMPrint vector PDF.
-- `@rokbot/desktop`: Electron desktop client (macOS `arm64`/`x64`, Windows `x64`, Linux `x64`/`arm64`) with Point & Chat (`Option + Space`), floating desktop Bot, live screen-vision CallBar, `cua_batch` + stop card, floating approvals, and detached Coding Workbench / `agy-remote` windows.
-- `android`: Native Kotlin + Jetpack Compose app with `RBDELTA1` delta OTA, fast reconnect, streaming dictation, and video pinch-to-zoom.
-- `ios`: Native SwiftUI app (TestFlight public beta open: https://testflight.apple.com/join/fkxkCeAz) with hardware AEC voice calls, fast reconnect, and video pinch-to-zoom.
+- `@rokbot/web-ui`: React 19 + Vite workspace served from `/web/` with 38 locales, Teach-by-Demonstration (screen record + voice narration + pen drawing), Watch-Along screen memory, flicker-free Task Capsule, Canvas pin annotations, and in-process VMPrint vector PDF.
+- `@rokbot/desktop`: Electron desktop client (macOS `arm64`/`x64`, Windows `x64`, Linux `x64`/`arm64`) with Point & Chat (`Option + Space`), floating desktop Bot, live screen-vision CallBar, background non-intrusive CUA (`trycua cua-driver` `axPress`) with per-computer permissions, `cua_batch` + stop card, floating approvals, and Unified Coding Workbench (Desktop + Mobile remote + ACP).
+- `android`: Native Kotlin + Jetpack Compose app with Glance rotating home-screen widgets, Live Updates notifications, barge-in ASR voice calls, `RBDELTA1` delta OTA, fast reconnect, streaming dictation, and video pinch-to-zoom.
+- `ios`: Native SwiftUI app (TestFlight public beta open: https://testflight.apple.com/join/fkxkCeAz) with WidgetKit rotating home-screen widgets, Dynamic Island Live Activities, hardware AEC voice calls with barge-in ASR, fast reconnect, and video pinch-to-zoom.
 - Built-in Tailcat NAT traversal, zero-clone `npx rokbot` full-screen TUI, and optional Oasis L1 zero-screenshot browser.
-- Current live versions: Desktop/Web `v0.2.1`, Host `v0.2.1`, Android `v0.2.1`, iOS `v0.2.0`.
+- Current live versions: Desktop/Web `v0.3.0`, Host `v0.3.0`, Android `v0.3.0`, iOS `v0.2.0` (Build 58).

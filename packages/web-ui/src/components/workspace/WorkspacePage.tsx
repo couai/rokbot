@@ -73,6 +73,7 @@ export function mapDeepLinkAnchor(anchor: string): SettingsAnchor {
   if (a.includes('connector') || a.includes('connected-app') || a.includes('mcp')) return 'connectors';
   if (a.includes('review')) return 'autoreview';
   if (a.includes('vault') || a.includes('secret')) return 'vault';
+  if (a.includes('memory')) return 'memory';
   if (a.includes('appearance') || a.includes('notification') || a.includes('sound')) return 'appearance';
   if (a.includes('diagnostic')) return 'diagnostics';
   return 'account';

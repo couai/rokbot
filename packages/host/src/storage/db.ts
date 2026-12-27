@@ -9,9 +9,14 @@ import {
   normalizeLocaleCode,
   type AgentSummary,
   type BotAvatarStyle,
+  type ExternalMemoryProviderKind,
+  type ExternalMemoryProviderMode,
   type HostSettings,
   type LastEntry,
   type LocalToolPermission,
+  type MemoryCategory,
+  type MemoryExtractionSettings,
+  type MemoryStatus,
   type ModelRoutingConfig,
   type NotificationSound,
   type PushMessageContent,
@@ -25,6 +30,7 @@ import { stripThinkTagBlocks } from '../kernel/providers/think-tag-filter.js';
 import { formatSemanticToolStep } from '../kernel/engine/turn-steer.js';
 import { badRequest, forbidden } from '../util/http.js';
 import { uuid } from '../util/ids.js';
+import { decryptVaultSecret, encryptVaultSecret } from '../util/vault-crypto.js';
 
 export type UserRole = 'admin' | 'member';
 
@@ -68,15 +74,67 @@ export interface MemoryItemRow {
   id: string;
   scope: 'agent' | 'user';
   ownerId: string;
+  category: MemoryCategory;
+  status: MemoryStatus;
   title: string;
   content: string;
   tags: string[];
   importance: number;
+  confidence: number;
   pinned: boolean;
   source: string;
+  evidenceCount: number;
+  supersededBy: string | null;
+  validAtMs: number | null;
+  invalidAtMs: number | null;
+  sourceEntryIds: string[];
   contentHash: string;
   createdAtMs: number;
   updatedAtMs: number;
+}
+
+export interface MemoryExtractionCursorRow {
+  agentId: string;
+  lastExtractedSeq: number;
+  lastExtractedAtMs: number;
+  lastDreamAtMs: number;
+  itemsSinceDream: number;
+  lastError: string | null;
+  updatedAtMs: number;
+}
+
+export interface StoredEncryptedSecret {
+  cipherText: string;
+  iv: string;
+  authTag: string;
+  keyVersion?: number;
+}
+
+export interface RawMemoryConfig {
+  enabled: boolean;
+  fallbackToChatModel: boolean;
+  extractFromCron: boolean;
+  extractFromGroupChat: boolean;
+  minNewTurns: number;
+  idleSeconds: number;
+  preCompactionFlush: boolean;
+  autoDreamEnabled: boolean;
+  dreamIdleMinutes: number;
+  dreamIntervalHours: number;
+  dreamMinNewItems: number;
+  promptBudgetChars: number;
+  perBotDisabledAgentIds: string[];
+  externalProvider: {
+    provider: ExternalMemoryProviderKind;
+    mode: ExternalMemoryProviderMode;
+    baseUrl: string;
+    apiKeyEncrypted?: StoredEncryptedSecret | null;
+    apiKeyMasked?: string;
+    namespace: string;
+    timeoutMs: number;
+    allowLocalhost: boolean;
+    headers: Record<string, string>;
+  };
 }
 
 export interface UserRow {
@@ -150,7 +208,7 @@ export const DEFAULT_HOST_SETTINGS: HostSettings = {
   autoReviewInstructions: { isEnabled: false, allowInstructions: [], blockInstructions: [] },
   localToolPermission: 'ask',
   highRiskCommandApprovalEnabled: true,
-  dualBrainFrontdesk: false,
+  dualBrainFrontdesk: true,
   webauthnProxyEnabled: true,
   pinnedAgentIds: [],
   sidebarSections: [],
@@ -2624,7 +2682,7 @@ export class HostDatabase {
       blockInstructions: Array.isArray(rawAuto?.blockInstructions) ? rawAuto.blockInstructions.map(String) : [],
     };
     merged.highRiskCommandApprovalEnabled = globalSettings.highRiskCommandApprovalEnabled !== false;
-    merged.dualBrainFrontdesk = globalSettings.dualBrainFrontdesk === true;
+    merged.dualBrainFrontdesk = globalSettings.dualBrainFrontdesk !== false;
     if (!Array.isArray(merged.pinnedAgentIds)) {
       merged.pinnedAgentIds = [];
     }
@@ -3125,7 +3183,7 @@ export class HostDatabase {
           : undefined;
         return {
           id: w.workId,
-          title: formatTaskShortTitle(w.title, 44) || '子代理任务',
+          title: formatTaskShortTitle(w.title, 44) || '处理中',
           ...(cleanActivity ? { activity: cleanActivity } : {}),
           ...(w.model && w.model.trim() ? { model: w.model.trim() } : {}),
           ...(Number.isFinite(w.toolCallCount) ? { steps: Math.max(0, Math.floor(w.toolCallCount)) } : {}),
@@ -3324,21 +3382,41 @@ export class HostDatabase {
     if (op === 'create') {
       const title = String(payload.title ?? '').trim();
       if (!title) throw badRequest('task title is required');
-      const id = payload.id?.trim() || `task-${uuid().slice(0, 10)}`;
-      const key = payload.key?.trim() || id;
+      const rawKey = payload.key?.trim() || '';
       const status = normalizeTaskStatus(payload.status, payload.done);
       const done = status === 'done' || payload.done === true ? 1 : 0;
       const notes = typeof payload.notes === 'string' ? payload.notes : '';
       const pinned = payload.pinned ? 1 : 0;
       const read = payload.read ? 1 : 0;
-      this.db
-        .prepare(
-          `INSERT INTO agent_tasks (id, agent_id, task_key, title, status, notes, done, read, pinned, kind, created_at_ms, updated_at_ms)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'task', ?, ?)`,
-        )
-        .run(id, agentId, key, title, done ? 'done' : status, notes, done, read, pinned, now, now);
-      if (done === 1) {
-        completedTask = { id, title, status: 'done' };
+      const existingOpen = rawKey
+        ? (this.db
+            .prepare(
+              "SELECT * FROM agent_tasks WHERE agent_id = ? AND LOWER(task_key) = LOWER(?) AND done = 0 AND status NOT IN ('done', 'canceled') ORDER BY updated_at_ms DESC LIMIT 1",
+            )
+            .get(agentId, rawKey) as Record<string, unknown> | undefined)
+        : undefined;
+      if (existingOpen) {
+        const exId = String(existingOpen.id);
+        this.db
+          .prepare(
+            `UPDATE agent_tasks SET title = ?, status = ?, notes = ?, done = ?, read = ?, pinned = ?, updated_at_ms = ? WHERE id = ? AND agent_id = ?`,
+          )
+          .run(title, done ? 'done' : status, notes || String(existingOpen.notes ?? ''), done, read, pinned, now, exId, agentId);
+        if (done === 1) {
+          completedTask = { id: exId, title, status: 'done' };
+        }
+      } else {
+        const id = payload.id?.trim() || `task-${uuid().slice(0, 10)}`;
+        const key = rawKey || id;
+        this.db
+          .prepare(
+            `INSERT INTO agent_tasks (id, agent_id, task_key, title, status, notes, done, read, pinned, kind, created_at_ms, updated_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'task', ?, ?)`,
+          )
+          .run(id, agentId, key, title, done ? 'done' : status, notes, done, read, pinned, now, now);
+        if (done === 1) {
+          completedTask = { id, title, status: 'done' };
+        }
       }
     } else if (op === 'update') {
       const cur = findTask();
@@ -3360,6 +3438,14 @@ export class HostDatabase {
           `UPDATE agent_tasks SET title = ?, status = ?, notes = ?, done = ?, read = ?, pinned = ?, updated_at_ms = ? WHERE id = ? AND agent_id = ?`,
         )
         .run(nextTitle, nextStatus, nextNotes, nextDone ? 1 : 0, nextRead, nextPinned, now, String(cur.id), agentId);
+      const matchedByKeyOnly = !payload.id?.trim() && Boolean(payload.key?.trim());
+      if (matchedByKeyOnly && (nextDone || nextStatus === 'done' || nextStatus === 'canceled')) {
+        this.db
+          .prepare(
+            "UPDATE agent_tasks SET status = ?, done = ?, updated_at_ms = ? WHERE agent_id = ? AND LOWER(task_key) = LOWER(?) AND id != ? AND done = 0 AND status NOT IN ('done', 'canceled')",
+          )
+          .run(nextStatus, nextDone ? 1 : 0, now, agentId, payload.key!.trim(), String(cur.id));
+      }
       if (!curDone && nextDone) {
         completedTask = { id: String(cur.id), title: nextTitle, status: nextStatus };
       }
@@ -3376,6 +3462,14 @@ export class HostDatabase {
         this.db
           .prepare('UPDATE agent_tasks SET done = ?, status = ?, updated_at_ms = ? WHERE id = ? AND agent_id = ?')
           .run(done ? 1 : 0, nextStatus, now, String(cur.id), agentId);
+        const matchedByKeyOnly = !payload.id?.trim() && Boolean(payload.key?.trim());
+        if (matchedByKeyOnly && done) {
+          this.db
+            .prepare(
+              "UPDATE agent_tasks SET done = 1, status = 'done', updated_at_ms = ? WHERE agent_id = ? AND LOWER(task_key) = LOWER(?) AND id != ? AND done = 0 AND status NOT IN ('done', 'canceled')",
+            )
+            .run(now, agentId, payload.key!.trim(), String(cur.id));
+        }
         if (!Boolean(cur.done) && done) {
           completedTask = { id: String(cur.id), title: String(cur.title ?? ''), status: nextStatus };
         }
@@ -4040,6 +4134,82 @@ export class HostDatabase {
       .prepare("UPDATE activity_inbox SET status = 'resolved', read_at_ms = COALESCE(read_at_ms, ?), resolved_at_ms = ?, payload_json = ?, updated_at_ms = ? WHERE id = ? AND user_id = ?")
       .run(now, now, JSON.stringify(payload), now, itemId, userId);
     return true;
+  }
+
+  markAgentActivityRead(userId: string, agentId: string, opts?: { includeApprovals?: boolean }): number {
+    const now = Date.now();
+    if (opts?.includeApprovals) {
+      return this.db
+        .prepare(
+          "UPDATE activity_inbox SET status = 'read', read_at_ms = COALESCE(read_at_ms, ?), updated_at_ms = ? WHERE user_id = ? AND agent_id = ? AND status = 'unread'",
+        )
+        .run(now, now, userId, agentId).changes;
+    }
+    return this.db
+      .prepare(
+        "UPDATE activity_inbox SET status = 'read', read_at_ms = COALESCE(read_at_ms, ?), updated_at_ms = ? WHERE user_id = ? AND agent_id = ? AND status = 'unread' AND kind != 'approval-needed'",
+      )
+      .run(now, now, userId, agentId).changes;
+  }
+
+  resolveApprovalActivityItems(
+    userId: string,
+    agentId: string,
+    entryId?: string,
+    resolution?: string,
+  ): number {
+    const now = Date.now();
+    const rows = this.db
+      .prepare(
+        "SELECT id, payload_json FROM activity_inbox WHERE user_id = ? AND agent_id = ? AND kind = 'approval-needed' AND status != 'resolved'",
+      )
+      .all(userId, agentId) as Array<{ id: string; payload_json: string }>;
+    let updated = 0;
+    for (const row of rows) {
+      const payload = safeJsonParse<Record<string, unknown>>(row.payload_json, {});
+      if (entryId && typeof payload.entryId === 'string' && payload.entryId !== entryId) {
+        continue;
+      }
+      if (resolution) payload.resolution = resolution;
+      const res = this.db
+        .prepare(
+          "UPDATE activity_inbox SET status = 'resolved', read_at_ms = COALESCE(read_at_ms, ?), resolved_at_ms = COALESCE(resolved_at_ms, ?), payload_json = ?, updated_at_ms = ? WHERE id = ? AND user_id = ?",
+        )
+        .run(now, now, JSON.stringify(payload), now, row.id, userId);
+      updated += res.changes;
+    }
+    return updated;
+  }
+
+  reconcileStaleApprovalActivities(): number {
+    const now = Date.now();
+    const rows = this.db
+      .prepare("SELECT id, agent_id, payload_json FROM activity_inbox WHERE kind = 'approval-needed' AND status != 'resolved'")
+      .all() as Array<{ id: string; agent_id: string | null; payload_json: string }>;
+    let resolved = 0;
+    for (const row of rows) {
+      const payload = safeJsonParse<Record<string, unknown>>(row.payload_json, {});
+      const entryId = typeof payload.entryId === 'string' ? payload.entryId : '';
+      let stillPending = false;
+      if (row.agent_id && entryId) {
+        const apr = this.db
+          .prepare('SELECT status, expires_at_ms FROM approvals WHERE agent_id = ? AND entry_id = ?')
+          .get(row.agent_id, entryId) as { status?: string; expires_at_ms?: number | null } | undefined;
+        if (apr && apr.status === 'pending' && (apr.expires_at_ms == null || Number(apr.expires_at_ms) > now)) {
+          stillPending = true;
+        }
+      }
+      if (!stillPending) {
+        payload.resolution = payload.resolution ?? 'expired';
+        const res = this.db
+          .prepare(
+            "UPDATE activity_inbox SET status = 'resolved', read_at_ms = COALESCE(read_at_ms, ?), resolved_at_ms = COALESCE(resolved_at_ms, ?), payload_json = ?, updated_at_ms = ? WHERE id = ?",
+          )
+          .run(now, now, JSON.stringify(payload), now, row.id);
+        resolved += res.changes;
+      }
+    }
+    return resolved;
   }
 
   setActivityItemState(
@@ -4767,51 +4937,102 @@ export class HostDatabase {
   /* --------------------------- Hybrid Memory Items ----------------------------- */
 
   private mapMemoryItemRow(r: Record<string, unknown>): MemoryItemRow {
+    const rawCat = String(r.category ?? 'fact');
+    const validCats = new Set(['profile', 'preference', 'feedback', 'project', 'fact', 'reference']);
+    const rawStatus = String(r.status ?? 'active');
+    const validStatuses = new Set(['active', 'superseded', 'archived', 'rejected']);
     return {
       id: String(r.id),
       scope: String(r.scope) as 'agent' | 'user',
       ownerId: String(r.owner_id),
+      category: (validCats.has(rawCat) ? rawCat : 'fact') as MemoryCategory,
+      status: (validStatuses.has(rawStatus) ? rawStatus : 'active') as MemoryStatus,
       title: String(r.title ?? ''),
       content: String(r.content ?? ''),
       tags: safeJsonParse<string[]>(String(r.tags_json ?? '[]'), []),
       importance: Number(r.importance ?? 1.0),
+      confidence: Number.isFinite(Number(r.confidence)) ? Number(r.confidence) : 1.0,
       pinned: Boolean(r.pinned),
       source: String(r.source ?? 'manual'),
+      evidenceCount: Math.max(1, Math.floor(Number(r.evidence_count ?? 1) || 1)),
+      supersededBy: r.superseded_by ? String(r.superseded_by) : null,
+      validAtMs: r.valid_at_ms !== null && r.valid_at_ms !== undefined ? Number(r.valid_at_ms) : null,
+      invalidAtMs: r.invalid_at_ms !== null && r.invalid_at_ms !== undefined ? Number(r.invalid_at_ms) : null,
+      sourceEntryIds: safeJsonParse<string[]>(String(r.source_entry_ids_json ?? '[]'), []),
       contentHash: String(r.content_hash ?? ''),
       createdAtMs: Number(r.created_at_ms ?? 0),
       updatedAtMs: Number(r.updated_at_ms ?? 0),
     };
   }
 
+  private syncMemoryItemFtsRow(row: MemoryItemRow): void {
+    try {
+      this.db.prepare('DELETE FROM memory_items_fts WHERE item_id = ?').run(row.id);
+      this.db
+        .prepare(
+          'INSERT INTO memory_items_fts (item_id, scope, owner_id, title, content, tags) VALUES (?, ?, ?, ?, ?, ?)',
+        )
+        .run(row.id, row.scope, row.ownerId, row.title, row.content, row.tags.join(' '));
+    } catch {
+      // FTS5 may be unavailable; ignore cleanly.
+    }
+  }
+
+  getMemoryItemById(id: string): MemoryItemRow | null {
+    const row = this.db.prepare('SELECT * FROM memory_items WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapMemoryItemRow(row) : null;
+  }
+
   upsertMemoryItem(params: {
     scope: 'agent' | 'user';
     ownerId: string;
+    category?: MemoryCategory;
+    status?: MemoryStatus;
     title: string;
     content: string;
     tags: string[];
     importance: number;
+    confidence?: number;
     pinned: boolean;
     source: string;
     contentHash: string;
+    validAtMs?: number | null;
+    sourceEntryIds?: string[];
   }): MemoryItemRow {
     const now = Date.now();
+    const category = params.category ?? 'fact';
+    const status = params.status ?? 'active';
+    const confidence = Math.max(0.1, Math.min(1.0, params.confidence ?? 1.0));
+    const entryIds = Array.isArray(params.sourceEntryIds) ? [...new Set(params.sourceEntryIds.filter(Boolean))].slice(0, 20) : [];
     const existing = this.db
       .prepare('SELECT * FROM memory_items WHERE scope = ? AND owner_id = ? AND content_hash = ?')
       .get(params.scope, params.ownerId, params.contentHash) as Record<string, unknown> | undefined;
     const id = existing ? String(existing.id) : `mem-${uuid().slice(0, 10)}`;
     if (existing) {
+      const prevIds = safeJsonParse<string[]>(String(existing.source_entry_ids_json ?? '[]'), []);
+      const mergedIds = [...new Set([...prevIds, ...entryIds])].slice(-20);
+      const nextStatus = existing.status === 'rejected' ? 'rejected' : status;
       this.db
         .prepare(
           `UPDATE memory_items
-           SET title = ?, content = ?, tags_json = ?, importance = MAX(importance, ?), pinned = MAX(pinned, ?), updated_at_ms = ?
+           SET category = ?, status = ?, title = ?, content = ?, tags_json = ?,
+               importance = MAX(importance, ?), confidence = MAX(confidence, ?),
+               pinned = MAX(pinned, ?), evidence_count = evidence_count + 1,
+               source_entry_ids_json = ?, invalid_at_ms = CASE WHEN ? = 'active' THEN NULL ELSE invalid_at_ms END,
+               updated_at_ms = ?
            WHERE id = ?`,
         )
         .run(
+          params.category ? category : String(existing.category ?? category),
+          nextStatus,
           params.title || String(existing.title ?? ''),
           params.content,
-          JSON.stringify(params.tags),
+          JSON.stringify(params.tags.length > 0 ? params.tags : safeJsonParse<string[]>(String(existing.tags_json ?? '[]'), [])),
           params.importance,
+          confidence,
           params.pinned ? 1 : 0,
+          JSON.stringify(mergedIds),
+          nextStatus,
           now,
           id,
         );
@@ -4819,53 +5040,487 @@ export class HostDatabase {
       this.db
         .prepare(
           `INSERT INTO memory_items (
-            id, scope, owner_id, title, content, tags_json, importance, pinned, source, content_hash, created_at_ms, updated_at_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, scope, owner_id, category, status, title, content, tags_json,
+            importance, confidence, pinned, source, evidence_count,
+            superseded_by, valid_at_ms, invalid_at_ms, source_entry_ids_json,
+            content_hash, created_at_ms, updated_at_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, NULL, ?, ?, ?, ?)`,
         )
         .run(
           id,
           params.scope,
           params.ownerId,
+          category,
+          status,
           params.title,
           params.content,
           JSON.stringify(params.tags),
           params.importance,
+          confidence,
           params.pinned ? 1 : 0,
           params.source,
+          params.validAtMs ?? now,
+          JSON.stringify(entryIds),
           params.contentHash,
           now,
           now,
         );
     }
+    const row = this.db.prepare('SELECT * FROM memory_items WHERE id = ?').get(id) as Record<string, unknown>;
+    const mapped = this.mapMemoryItemRow(row);
+    this.syncMemoryItemFtsRow(mapped);
+    return mapped;
+  }
+
+  updateMemoryItem(
+    id: string,
+    patch: Partial<{
+      title: string;
+      content: string;
+      contentHash: string;
+      category: MemoryCategory;
+      status: MemoryStatus;
+      tags: string[];
+      importance: number;
+      confidence: number;
+      pinned: boolean;
+      supersededBy: string | null;
+      validAtMs: number | null;
+      invalidAtMs: number | null;
+      sourceEntryIds: string[];
+    }>,
+  ): MemoryItemRow | null {
+    const existing = this.getMemoryItemById(id);
+    if (!existing) return null;
+    const now = Date.now();
+    const nextContent = patch.content !== undefined ? patch.content.trim() : existing.content;
+    if (!nextContent) return existing;
+    const nextHash =
+      patch.contentHash ??
+      (patch.content !== undefined
+        ? createHmac('sha256', 'rokbot-mem').update(nextContent.toLowerCase().replace(/\s+/g, ' ').trim()).digest('hex').slice(0, 24)
+        : existing.contentHash);
+    const nextStatus = patch.status ?? existing.status;
+    const nextInvalid =
+      patch.invalidAtMs !== undefined
+        ? patch.invalidAtMs
+        : nextStatus === 'active'
+          ? null
+          : existing.invalidAtMs ?? now;
     try {
-      this.db.prepare('DELETE FROM memory_items_fts WHERE item_id = ?').run(id);
       this.db
         .prepare(
-          'INSERT INTO memory_items_fts (item_id, scope, owner_id, title, content, tags) VALUES (?, ?, ?, ?, ?, ?)',
+          `UPDATE memory_items
+           SET category = ?, status = ?, title = ?, content = ?, tags_json = ?,
+               importance = ?, confidence = ?, pinned = ?, superseded_by = ?,
+               valid_at_ms = ?, invalid_at_ms = ?, source_entry_ids_json = ?,
+               content_hash = ?, updated_at_ms = ?
+           WHERE id = ?`,
         )
-        .run(id, params.scope, params.ownerId, params.title, params.content, params.tags.join(' '));
+        .run(
+          patch.category ?? existing.category,
+          nextStatus,
+          patch.title ?? existing.title,
+          nextContent,
+          JSON.stringify(patch.tags ?? existing.tags),
+          patch.importance !== undefined ? Math.max(0.1, Math.min(2.0, patch.importance)) : existing.importance,
+          patch.confidence !== undefined ? Math.max(0.1, Math.min(1.0, patch.confidence)) : existing.confidence,
+          patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : existing.pinned ? 1 : 0,
+          patch.supersededBy !== undefined ? patch.supersededBy : existing.supersededBy,
+          patch.validAtMs !== undefined ? patch.validAtMs : existing.validAtMs,
+          nextInvalid,
+          JSON.stringify(patch.sourceEntryIds ?? existing.sourceEntryIds),
+          nextHash,
+          now,
+          id,
+        );
     } catch {
-      // FTS5 may be unavailable; ignore cleanly.
+      // Unique constraint collision on content_hash: keep metadata update without hash change
+      this.db
+        .prepare(
+          `UPDATE memory_items
+           SET category = ?, status = ?, title = ?, tags_json = ?,
+               importance = ?, confidence = ?, pinned = ?, superseded_by = ?,
+               valid_at_ms = ?, invalid_at_ms = ?, updated_at_ms = ?
+           WHERE id = ?`,
+        )
+        .run(
+          patch.category ?? existing.category,
+          nextStatus,
+          patch.title ?? existing.title,
+          JSON.stringify(patch.tags ?? existing.tags),
+          patch.importance !== undefined ? Math.max(0.1, Math.min(2.0, patch.importance)) : existing.importance,
+          patch.confidence !== undefined ? Math.max(0.1, Math.min(1.0, patch.confidence)) : existing.confidence,
+          patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : existing.pinned ? 1 : 0,
+          patch.supersededBy !== undefined ? patch.supersededBy : existing.supersededBy,
+          patch.validAtMs !== undefined ? patch.validAtMs : existing.validAtMs,
+          nextInvalid,
+          now,
+          id,
+        );
     }
-    const row = this.db.prepare('SELECT * FROM memory_items WHERE id = ?').get(id) as Record<string, unknown>;
-    return this.mapMemoryItemRow(row);
+    const updated = this.getMemoryItemById(id);
+    if (updated) this.syncMemoryItemFtsRow(updated);
+    return updated;
+  }
+
+  supersedeMemoryItem(oldId: string, newId: string, nowMs = Date.now()): boolean {
+    if (!oldId || !newId || oldId === newId) return false;
+    const res = this.db
+      .prepare(
+        `UPDATE memory_items
+         SET status = 'superseded', superseded_by = ?, invalid_at_ms = ?, updated_at_ms = ?
+         WHERE id = ? AND status = 'active'`,
+      )
+      .run(newId, nowMs, nowMs, oldId);
+    return res.changes > 0;
+  }
+
+  reinforceMemoryItem(id: string, nowMs = Date.now(), addEntryIds: string[] = []): MemoryItemRow | null {
+    const existing = this.getMemoryItemById(id);
+    if (!existing) return null;
+    const mergedIds = [...new Set([...existing.sourceEntryIds, ...addEntryIds.filter(Boolean)])].slice(-20);
+    this.db
+      .prepare(
+        `UPDATE memory_items
+         SET evidence_count = evidence_count + 1,
+             confidence = MIN(1.0, confidence + 0.05),
+             source_entry_ids_json = ?,
+             updated_at_ms = ?
+         WHERE id = ?`,
+      )
+      .run(JSON.stringify(mergedIds), nowMs, id);
+    return this.getMemoryItemById(id);
+  }
+
+  deleteMemoryItem(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM memory_items WHERE id = ?').run(id);
+    try {
+      this.db.prepare('DELETE FROM memory_items_fts WHERE item_id = ?').run(id);
+    } catch {
+      // ignore if FTS unavailable
+    }
+    return res.changes > 0;
+  }
+
+  listMemoryItems(params: {
+    owners: Array<{ scope: 'agent' | 'user'; ownerId: string }>;
+    status?: MemoryStatus | 'all';
+    category?: MemoryCategory | string;
+    limit?: number;
+  }): MemoryItemRow[] {
+    if (params.owners.length === 0) return [];
+    const ownerClause = params.owners.map(() => '(scope = ? AND owner_id = ?)').join(' OR ');
+    const where: string[] = [`(${ownerClause})`];
+    const bind: unknown[] = [];
+    for (const o of params.owners) {
+      bind.push(o.scope, o.ownerId);
+    }
+    if (params.status && params.status !== 'all') {
+      where.push('status = ?');
+      bind.push(params.status);
+    }
+    if (params.category && params.category !== 'all') {
+      where.push('category = ?');
+      bind.push(params.category);
+    }
+    bind.push(Math.max(1, Math.min(500, params.limit ?? 250)));
+    const rows = this.db
+      .prepare(`SELECT * FROM memory_items WHERE ${where.join(' AND ')} ORDER BY pinned DESC, updated_at_ms DESC LIMIT ?`)
+      .all(...bind) as Record<string, unknown>[];
+    return rows.map((r) => this.mapMemoryItemRow(r));
   }
 
   listMemoryItemsForOwners(
     owners: Array<{ scope: 'agent' | 'user'; ownerId: string }>,
     limit = 250,
   ): MemoryItemRow[] {
-    if (owners.length === 0) return [];
-    const clauses = owners.map(() => '(scope = ? AND owner_id = ?)').join(' OR ');
-    const params: unknown[] = [];
-    for (const o of owners) {
-      params.push(o.scope, o.ownerId);
+    return this.listMemoryItems({ owners, status: 'active', limit });
+  }
+
+  getMemoryExtractionCursor(agentId: string): MemoryExtractionCursorRow {
+    const row = this.db
+      .prepare('SELECT * FROM memory_extraction_cursors WHERE agent_id = ?')
+      .get(agentId) as Record<string, unknown> | undefined;
+    if (!row) {
+      return {
+        agentId,
+        lastExtractedSeq: 0,
+        lastExtractedAtMs: 0,
+        lastDreamAtMs: 0,
+        itemsSinceDream: 0,
+        lastError: null,
+        updatedAtMs: 0,
+      };
     }
-    params.push(Math.max(1, Math.min(500, limit)));
-    const rows = this.db
-      .prepare(`SELECT * FROM memory_items WHERE ${clauses} ORDER BY pinned DESC, updated_at_ms DESC LIMIT ?`)
-      .all(...params) as Record<string, unknown>[];
-    return rows.map((r) => this.mapMemoryItemRow(r));
+    return {
+      agentId: String(row.agent_id),
+      lastExtractedSeq: Number(row.last_extracted_seq ?? 0),
+      lastExtractedAtMs: Number(row.last_extracted_at_ms ?? 0),
+      lastDreamAtMs: Number(row.last_dream_at_ms ?? 0),
+      itemsSinceDream: Number(row.items_since_dream ?? 0),
+      lastError: row.last_error ? String(row.last_error) : null,
+      updatedAtMs: Number(row.updated_at_ms ?? 0),
+    };
+  }
+
+  upsertMemoryExtractionCursor(
+    agentId: string,
+    patch: Partial<Omit<MemoryExtractionCursorRow, 'agentId' | 'updatedAtMs'>>,
+  ): MemoryExtractionCursorRow {
+    const cur = this.getMemoryExtractionCursor(agentId);
+    const now = Date.now();
+    const next: MemoryExtractionCursorRow = {
+      agentId,
+      lastExtractedSeq: patch.lastExtractedSeq ?? cur.lastExtractedSeq,
+      lastExtractedAtMs: patch.lastExtractedAtMs ?? cur.lastExtractedAtMs,
+      lastDreamAtMs: patch.lastDreamAtMs ?? cur.lastDreamAtMs,
+      itemsSinceDream: patch.itemsSinceDream ?? cur.itemsSinceDream,
+      lastError: patch.lastError !== undefined ? patch.lastError : cur.lastError,
+      updatedAtMs: now,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO memory_extraction_cursors
+          (agent_id, last_extracted_seq, last_extracted_at_ms, last_dream_at_ms, items_since_dream, last_error, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(agent_id) DO UPDATE SET
+           last_extracted_seq = excluded.last_extracted_seq,
+           last_extracted_at_ms = excluded.last_extracted_at_ms,
+           last_dream_at_ms = excluded.last_dream_at_ms,
+           items_since_dream = excluded.items_since_dream,
+           last_error = excluded.last_error,
+           updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(
+        next.agentId,
+        next.lastExtractedSeq,
+        next.lastExtractedAtMs,
+        next.lastDreamAtMs,
+        next.itemsSinceDream,
+        next.lastError,
+        next.updatedAtMs,
+      );
+    return next;
+  }
+
+  getMemoryStats(): {
+    totalActive: number;
+    totalArchived: number;
+    totalSuperseded: number;
+    agentActive: number;
+    userActive: number;
+  } {
+    const row = this.db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS total_active,
+           SUM(CASE WHEN status = 'archived' THEN 1 ELSE 0 END) AS total_archived,
+           SUM(CASE WHEN status = 'superseded' THEN 1 ELSE 0 END) AS total_superseded,
+           SUM(CASE WHEN status = 'active' AND scope = 'agent' THEN 1 ELSE 0 END) AS agent_active,
+           SUM(CASE WHEN status = 'active' AND scope = 'user' THEN 1 ELSE 0 END) AS user_active
+         FROM memory_items`,
+      )
+      .get() as Record<string, unknown> | undefined;
+    return {
+      totalActive: Number(row?.total_active ?? 0),
+      totalArchived: Number(row?.total_archived ?? 0),
+      totalSuperseded: Number(row?.total_superseded ?? 0),
+      agentActive: Number(row?.agent_active ?? 0),
+      userActive: Number(row?.user_active ?? 0),
+    };
+  }
+
+  getMemoryConfigRaw(): RawMemoryConfig {
+    const defaults: RawMemoryConfig = {
+      enabled: true,
+      fallbackToChatModel: true,
+      extractFromCron: false,
+      extractFromGroupChat: true,
+      minNewTurns: 3,
+      idleSeconds: 90,
+      preCompactionFlush: true,
+      autoDreamEnabled: true,
+      dreamIdleMinutes: 120,
+      dreamIntervalHours: 24,
+      dreamMinNewItems: 12,
+      promptBudgetChars: 4000,
+      perBotDisabledAgentIds: [],
+      externalProvider: {
+        provider: 'none',
+        mode: 'recall_only',
+        baseUrl: '',
+        apiKeyEncrypted: null,
+        apiKeyMasked: '',
+        namespace: '',
+        timeoutMs: 15000,
+        allowLocalhost: true,
+        headers: {},
+      },
+    };
+    const stored = this.getJsonScope<Partial<RawMemoryConfig>>('memory_config', {});
+    const ext = stored.externalProvider ?? ({} as Partial<RawMemoryConfig['externalProvider']>);
+    const validProviders = new Set<ExternalMemoryProviderKind>(['none', 'mem0', 'supermemory', 'honcho', 'hindsight']);
+    const provider = validProviders.has(ext.provider as ExternalMemoryProviderKind)
+      ? (ext.provider as ExternalMemoryProviderKind)
+      : 'none';
+    const mode: ExternalMemoryProviderMode = ext.mode === 'recall_and_write' ? 'recall_and_write' : 'recall_only';
+    return {
+      enabled: stored.enabled !== undefined ? Boolean(stored.enabled) : defaults.enabled,
+      fallbackToChatModel:
+        stored.fallbackToChatModel !== undefined ? Boolean(stored.fallbackToChatModel) : defaults.fallbackToChatModel,
+      extractFromCron: stored.extractFromCron !== undefined ? Boolean(stored.extractFromCron) : defaults.extractFromCron,
+      extractFromGroupChat:
+        stored.extractFromGroupChat !== undefined ? Boolean(stored.extractFromGroupChat) : defaults.extractFromGroupChat,
+      minNewTurns: Math.max(1, Math.min(20, Math.round(Number(stored.minNewTurns ?? defaults.minNewTurns) || defaults.minNewTurns))),
+      idleSeconds: Math.max(10, Math.min(3600, Math.round(Number(stored.idleSeconds ?? defaults.idleSeconds) || defaults.idleSeconds))),
+      preCompactionFlush:
+        stored.preCompactionFlush !== undefined ? Boolean(stored.preCompactionFlush) : defaults.preCompactionFlush,
+      autoDreamEnabled:
+        stored.autoDreamEnabled !== undefined ? Boolean(stored.autoDreamEnabled) : defaults.autoDreamEnabled,
+      dreamIdleMinutes: Math.max(5, Math.min(1440, Math.round(Number(stored.dreamIdleMinutes ?? defaults.dreamIdleMinutes) || defaults.dreamIdleMinutes))),
+      dreamIntervalHours: Math.max(1, Math.min(168, Math.round(Number(stored.dreamIntervalHours ?? defaults.dreamIntervalHours) || defaults.dreamIntervalHours))),
+      dreamMinNewItems: Math.max(2, Math.min(200, Math.round(Number(stored.dreamMinNewItems ?? defaults.dreamMinNewItems) || defaults.dreamMinNewItems))),
+      promptBudgetChars: Math.max(500, Math.min(16000, Math.round(Number(stored.promptBudgetChars ?? defaults.promptBudgetChars) || defaults.promptBudgetChars))),
+      perBotDisabledAgentIds: Array.isArray(stored.perBotDisabledAgentIds)
+        ? [...new Set(stored.perBotDisabledAgentIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0))]
+        : [],
+      externalProvider: {
+        provider,
+        mode,
+        baseUrl: typeof ext.baseUrl === 'string' ? ext.baseUrl.trim() : '',
+        apiKeyEncrypted: ext.apiKeyEncrypted ?? null,
+        apiKeyMasked: typeof ext.apiKeyMasked === 'string' ? ext.apiKeyMasked : '',
+        namespace: typeof ext.namespace === 'string' ? ext.namespace.trim() : '',
+        timeoutMs: Math.max(2000, Math.min(30000, Math.round(Number(ext.timeoutMs ?? 15000) || 15000))),
+        allowLocalhost: ext.allowLocalhost !== undefined ? Boolean(ext.allowLocalhost) : true,
+        headers: ext.headers && typeof ext.headers === 'object' ? { ...ext.headers } : {},
+      },
+    };
+  }
+
+  getMemoryConfigPublic(): MemoryExtractionSettings {
+    const raw = this.getMemoryConfigRaw();
+    return {
+      enabled: raw.enabled,
+      fallbackToChatModel: raw.fallbackToChatModel,
+      extractFromCron: raw.extractFromCron,
+      extractFromGroupChat: raw.extractFromGroupChat,
+      minNewTurns: raw.minNewTurns,
+      idleSeconds: raw.idleSeconds,
+      preCompactionFlush: raw.preCompactionFlush,
+      autoDreamEnabled: raw.autoDreamEnabled,
+      dreamIdleMinutes: raw.dreamIdleMinutes,
+      dreamIntervalHours: raw.dreamIntervalHours,
+      dreamMinNewItems: raw.dreamMinNewItems,
+      promptBudgetChars: raw.promptBudgetChars,
+      perBotDisabledAgentIds: raw.perBotDisabledAgentIds,
+      externalProvider: {
+        provider: raw.externalProvider.provider,
+        mode: raw.externalProvider.mode,
+        baseUrl: raw.externalProvider.baseUrl,
+        hasApiKey: Boolean(raw.externalProvider.apiKeyEncrypted),
+        apiKeyMasked: raw.externalProvider.apiKeyMasked ?? '',
+        namespace: raw.externalProvider.namespace,
+        timeoutMs: raw.externalProvider.timeoutMs,
+        allowLocalhost: raw.externalProvider.allowLocalhost,
+        headers: raw.externalProvider.headers,
+      },
+    };
+  }
+
+  getExternalMemoryApiKey(): string | null {
+    const blob = this.getMemoryConfigRaw().externalProvider.apiKeyEncrypted;
+    if (!blob) return null;
+    try {
+      return decryptVaultSecret(this.dataDir, blob);
+    } catch {
+      return null;
+    }
+  }
+
+  saveMemoryConfig(patch: {
+    enabled?: boolean;
+    fallbackToChatModel?: boolean;
+    extractFromCron?: boolean;
+    extractFromGroupChat?: boolean;
+    minNewTurns?: number;
+    idleSeconds?: number;
+    preCompactionFlush?: boolean;
+    autoDreamEnabled?: boolean;
+    dreamIdleMinutes?: number;
+    dreamIntervalHours?: number;
+    dreamMinNewItems?: number;
+    promptBudgetChars?: number;
+    perBotDisabledAgentIds?: string[];
+    externalProvider?: {
+      provider?: ExternalMemoryProviderKind;
+      mode?: ExternalMemoryProviderMode;
+      baseUrl?: string;
+      apiKey?: string;
+      clearApiKey?: boolean;
+      namespace?: string;
+      timeoutMs?: number;
+      allowLocalhost?: boolean;
+      headers?: Record<string, string>;
+    };
+  }): MemoryExtractionSettings {
+    const cur = this.getMemoryConfigRaw();
+    const extPatch = patch.externalProvider;
+    let apiKeyEncrypted = cur.externalProvider.apiKeyEncrypted ?? null;
+    let apiKeyMasked = cur.externalProvider.apiKeyMasked ?? '';
+    if (extPatch?.clearApiKey) {
+      apiKeyEncrypted = null;
+      apiKeyMasked = '';
+    } else if (typeof extPatch?.apiKey === 'string' && extPatch.apiKey.trim().length > 0) {
+      const plain = extPatch.apiKey.trim();
+      apiKeyEncrypted = encryptVaultSecret(this.dataDir, plain);
+      apiKeyMasked = plain.length <= 8 ? '••••••••' : `${plain.slice(0, 3)}••••${plain.slice(-4)}`;
+    }
+    const next: RawMemoryConfig = {
+      enabled: patch.enabled ?? cur.enabled,
+      fallbackToChatModel: patch.fallbackToChatModel ?? cur.fallbackToChatModel,
+      extractFromCron: patch.extractFromCron ?? cur.extractFromCron,
+      extractFromGroupChat: patch.extractFromGroupChat ?? cur.extractFromGroupChat,
+      minNewTurns: patch.minNewTurns !== undefined ? Math.max(1, Math.min(20, Math.round(patch.minNewTurns))) : cur.minNewTurns,
+      idleSeconds: patch.idleSeconds !== undefined ? Math.max(10, Math.min(3600, Math.round(patch.idleSeconds))) : cur.idleSeconds,
+      preCompactionFlush: patch.preCompactionFlush ?? cur.preCompactionFlush,
+      autoDreamEnabled: patch.autoDreamEnabled ?? cur.autoDreamEnabled,
+      dreamIdleMinutes: patch.dreamIdleMinutes !== undefined ? Math.max(5, Math.min(1440, Math.round(patch.dreamIdleMinutes))) : cur.dreamIdleMinutes,
+      dreamIntervalHours: patch.dreamIntervalHours !== undefined ? Math.max(1, Math.min(168, Math.round(patch.dreamIntervalHours))) : cur.dreamIntervalHours,
+      dreamMinNewItems: patch.dreamMinNewItems !== undefined ? Math.max(2, Math.min(200, Math.round(patch.dreamMinNewItems))) : cur.dreamMinNewItems,
+      promptBudgetChars: patch.promptBudgetChars !== undefined ? Math.max(500, Math.min(16000, Math.round(patch.promptBudgetChars))) : cur.promptBudgetChars,
+      perBotDisabledAgentIds: patch.perBotDisabledAgentIds !== undefined
+        ? [...new Set(patch.perBotDisabledAgentIds.filter((s) => typeof s === 'string' && s.trim().length > 0))]
+        : cur.perBotDisabledAgentIds,
+      externalProvider: {
+        provider: extPatch?.provider ?? cur.externalProvider.provider,
+        mode: extPatch?.mode ?? cur.externalProvider.mode,
+        baseUrl: extPatch?.baseUrl !== undefined ? extPatch.baseUrl.trim().replace(/\/+$/, '') : cur.externalProvider.baseUrl,
+        apiKeyEncrypted,
+        apiKeyMasked,
+        namespace: extPatch?.namespace !== undefined ? extPatch.namespace.trim() : cur.externalProvider.namespace,
+        timeoutMs: extPatch?.timeoutMs !== undefined ? Math.max(2000, Math.min(30000, Math.round(extPatch.timeoutMs))) : cur.externalProvider.timeoutMs,
+        allowLocalhost: extPatch?.allowLocalhost ?? cur.externalProvider.allowLocalhost,
+        headers: extPatch?.headers !== undefined ? { ...extPatch.headers } : cur.externalProvider.headers,
+      },
+    };
+    this.setJsonScope('memory_config', next);
+    return this.getMemoryConfigPublic();
+  }
+
+  setAgentMemoryLearnEnabled(agentId: string, learnEnabled: boolean): boolean {
+    const cur = this.getMemoryConfigRaw();
+    const set = new Set(cur.perBotDisabledAgentIds);
+    if (learnEnabled) set.delete(agentId);
+    else set.add(agentId);
+    this.saveMemoryConfig({ perBotDisabledAgentIds: [...set] });
+    return learnEnabled;
+  }
+
+  isAgentMemoryLearnEnabled(agentId: string): boolean {
+    const cur = this.getMemoryConfigRaw();
+    return cur.enabled && !cur.perBotDisabledAgentIds.includes(agentId);
   }
 
   searchMemoryItemsFts(

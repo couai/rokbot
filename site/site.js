@@ -116,6 +116,7 @@
         var botId = btn.getAttribute('data-demo-scenario') || 'nova';
         var action = btn.getAttribute('data-demo-action') || '';
         var wbMode = btn.getAttribute('data-demo-mode-target') || 'chat';
+        var mobileView = (action === 'routines' || action === 'multi-context') ? 'detail' : 'chat';
         scenarioBtns.forEach(function (x) {
           var on = x === btn;
           x.classList.toggle('is-active', on);
@@ -126,11 +127,11 @@
           bot: botId,
           action: action,
           workspaceMode: wbMode,
-          mobileView: action === 'routines' ? 'detail' : 'chat'
+          mobileView: mobileView
         };
         postTo(desktopFrame, payload);
         postTo(mobileFrame, payload);
-        if (wbMode !== 'workbench') setMobilePillActive(action === 'routines' ? 'detail' : 'chat');
+        if (wbMode !== 'workbench') setMobilePillActive(mobileView);
       });
     });
 

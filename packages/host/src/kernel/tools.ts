@@ -54,6 +54,7 @@ import type { BackgroundJobManager, PersistentShellTracker } from './engine/back
 import { searchDeferredTools } from './engine/deferred-tools.js';
 import { DEFAULT_GOAL_MAX_ROUNDS, HARD_GOAL_MAX_ROUNDS, type GoalMode } from './engine/goal-driver.js';
 import { HybridMemoryEngine } from './engine/memory-engine.js';
+import type { MemoryExtractionController } from './engine/memory-extractor.js';
 import type { PlanModeManager } from './engine/plan-mode.js';
 import type { ToolSpillStore } from './engine/tool-spill.js';
 import type { WorkingStateProjector } from './engine/working-state.js';
@@ -715,12 +716,14 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'RecallMemory',
-    description: 'Read persistent agent memory and shared user memory profiles.',
+    description: 'Read persistent agent memory, shared user memory, archived notes, and optional external memory providers.',
     parameters: {
       type: 'object',
       properties: {
         scope: { type: 'string', enum: ['agent', 'user', 'all'] },
         query: { type: 'string' },
+        includeArchived: { type: 'boolean', description: 'Include superseded or archived historical memories.' },
+        category: { type: 'string', enum: ['profile', 'preference', 'feedback', 'project', 'fact', 'reference'] },
       },
     },
   },
@@ -732,6 +735,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
       properties: {
         scope: { type: 'string', enum: ['agent', 'user'] },
         mode: { type: 'string', enum: ['replace', 'append'] },
+        category: { type: 'string', enum: ['profile', 'preference', 'feedback', 'project', 'fact', 'reference'] },
         content: { type: 'string' },
       },
       required: ['content'],
@@ -1551,7 +1555,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'DispatchWorkerTask',
     description:
-      'Delegate execution work (shell/code edits, tests, builds, desktop/browser control, or multi-step research) to a background or sticky worker sub-thread so the main conversation stays fast and responsive.',
+      'Delegate execution work (shell/code edits, tests, builds, desktop/browser control, external account/forum lookups, or multi-step research) to a background worker sub-thread so the main conversation stays fast and responsive. Multiple independent tasks can be dispatched concurrently in parallel. In Dual-Brain Frontdesk mode this always runs asynchronously in background — reply briefly in the same step and end your turn immediately (workers wake you automatically when done).',
     parameters: {
       type: 'object',
       properties: {
@@ -1559,7 +1563,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
         subagentType: { type: 'string', enum: ['generalPurpose', 'computerUse', 'browserUse', 'automation'] },
         fork: { type: 'boolean', description: 'Reuse parent KV prompt cache by inheriting conversation prefix.' },
         worktree: { type: 'boolean', description: 'Run inside an isolated git worktree branch (bypasses workspace write lock).' },
-        background: { type: 'boolean', description: 'Run asynchronously in background (default true).' },
+        background: { type: 'boolean', description: 'Run asynchronously in background (default true; always forced true in Dual-Brain Frontdesk mode).' },
         reuseSticky: { type: 'boolean', description: 'Resume the recent sticky worker for this conversation when available.' },
         maxSteps: { type: 'number' },
       },
@@ -1578,13 +1582,14 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'MessageWorker',
-    description: 'Steer a running worker or resume the latest sticky worker for this conversation with follow-up instructions.',
+    description:
+      'Asynchronously steer a running worker or resume the latest sticky worker for this conversation with NEW follow-up instructions. NEVER call this right after DispatchWorkerTask to wait on it or say "继续" — workers wake the parent automatically when done.',
     parameters: {
       type: 'object',
       properties: {
         subagentId: { type: 'string', description: 'Optional worker ID; defaults to the latest sticky worker.' },
         message: { type: 'string', description: 'Follow-up instruction for the worker.' },
-        awaitResult: { type: 'boolean' },
+        awaitResult: { type: 'boolean', description: 'Ignored in Dual-Brain Frontdesk mode (always asynchronous).' },
         timeoutMs: { type: 'number' },
       },
       required: ['message'],
@@ -2477,6 +2482,7 @@ export interface ToolRunnerHooks {
   shellSessions?: PersistentShellTracker;
   planMode?: PlanModeManager;
   workingState?: WorkingStateProjector;
+  memoryExtractor?: MemoryExtractionController;
   fsGuard?: FileObservationGuard;
   runWorkflowFn?: (params: {
     agentId: string;
@@ -4047,6 +4053,8 @@ export class ToolRunner {
         | 'user'
         | 'all';
       const query = typeof args.query === 'string' ? args.query.trim() : '';
+      const includeArchived = Boolean(args.includeArchived);
+      const category = typeof args.category === 'string' ? args.category : undefined;
       const queryLower = query.toLowerCase();
       const filterLines = (txt: string) =>
         !queryLower
@@ -4058,14 +4066,29 @@ export class ToolRunner {
       const agentMem = scope === 'user' ? '' : filterLines(this.db.getAgentMemory(agentId).content);
       const userMem = scope === 'agent' ? '' : filterLines(this.db.getUserMemory(userId).content);
       const memEngine = new HybridMemoryEngine(this.db);
-      const items = query
-        ? memEngine.search({ scope, agentId, userId, query, limit: 12 })
+      let items = query
+        ? memEngine.search({ scope, agentId, userId, query, limit: 12, includeArchived, category })
         : [];
+      let externalItems: unknown[] = [];
+      if (query && this.hooks.memoryExtractor) {
+        const res = await this.hooks.memoryExtractor.recallWithExternalProvider({
+          scope,
+          agentId,
+          userId,
+          query,
+          limit: 12,
+          includeArchived,
+          category,
+        });
+        items = res.localItems;
+        externalItems = res.externalItems;
+      }
       return {
         output: {
           ...(scope !== 'user' ? { agentMemory: agentMem } : {}),
           ...(scope !== 'agent' ? { userMemory: userMem } : {}),
-          ...(query ? { items, searchMode: 'hybrid' } : {}),
+          ...(query ? { items, searchMode: externalItems.length > 0 ? 'hybrid+external' : 'hybrid' } : {}),
+          ...(externalItems.length > 0 ? { externalItems } : {}),
         },
       };
     }
@@ -4074,18 +4097,28 @@ export class ToolRunner {
       const scope = args.scope === 'user' ? 'user' : 'agent';
       const mode = args.mode === 'append' ? 'append' : 'replace';
       const incoming = String(args.content ?? '');
+      const validCats = new Set(['profile', 'preference', 'feedback', 'project', 'fact', 'reference']);
+      const category = typeof args.category === 'string' && validCats.has(args.category)
+        ? (args.category as 'profile' | 'preference' | 'feedback' | 'project' | 'fact' | 'reference')
+        : undefined;
       const memEngine = new HybridMemoryEngine(this.db);
       if (scope === 'user') {
         const cur = this.db.getUserMemory(userId).content;
         const next = mode === 'append' && cur.trim() ? `${cur.trimEnd()}\n${incoming}` : incoming;
         const saved = this.db.setUserMemory(userId, next);
-        memEngine.syncMarkdown('user', userId, incoming, 'manual');
+        memEngine.syncMarkdown('user', userId, incoming, 'tool');
+        if (category) {
+          memEngine.upsertItem({ scope: 'user', ownerId: userId, category, content: incoming, confidence: 1.0, source: 'tool' });
+        }
         return { output: { ok: true, scope: 'user', updatedAtMs: saved.updatedAtMs } };
       }
       const cur = this.db.getAgentMemory(agentId).content;
       const next = mode === 'append' && cur.trim() ? `${cur.trimEnd()}\n${incoming}` : incoming;
       const saved = this.db.setAgentMemory(agentId, next);
-      memEngine.syncMarkdown('agent', agentId, incoming, 'manual');
+      memEngine.syncMarkdown('agent', agentId, incoming, 'tool');
+      if (category) {
+        memEngine.upsertItem({ scope: 'agent', ownerId: agentId, category, content: incoming, confidence: 1.0, source: 'tool' });
+      }
       return { output: { ok: true, scope: 'agent', updatedAtMs: saved.updatedAtMs } };
     }
 
@@ -6757,6 +6790,25 @@ export class ToolRunner {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(uuid(), convId, userId, safeName, absPath, mime, sizeBytes, fileSha256, Date.now());
+        if (mime.startsWith('video/')) {
+          return {
+            output: {
+              ok: true,
+              path: absPath,
+              fileName: safeName,
+              mimeType: mime,
+              sizeBytes,
+              sentToChat: true,
+            },
+            videoAttachment: {
+              path: absPath,
+              fileName: safeName,
+              mimeType: mime,
+              sizeBytes,
+              ...(caption ? { caption } : {}),
+            },
+          };
+        }
         return {
           output: {
             ok: true,

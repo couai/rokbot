@@ -186,4 +186,31 @@ describe('BotActivityRow transparent progress detail', () => {
     expect(panel.querySelectorAll('svg.animate-spin').length).toBe(1);
     expect(panel.querySelector('.border-t')).toBeNull();
   });
+
+  it('keeps bottom-left BotActivityRow visible when background workers run even with streamingRepliesEnabled=false and streaming tail', () => {
+    render(
+      <BotActivityRow
+        agentId="b-bg-nonstream"
+        agentName="通用 bot"
+        entries={[
+          {
+            kind: 'send-message',
+            id: 's-1',
+            streaming: true,
+            message: { type: 'text', content: '正在帮你处理…' },
+            timestampMs: Date.now(),
+          } as unknown as TolerantTranscriptEntry,
+        ]}
+        isRunning={false}
+        streamingRepliesEnabled={false}
+        activeProgress={{
+          runningWorkers: 1,
+          workersPreview: [{ id: 'sub-9', title: '处理视频', activity: '连接远程主机' }],
+        }}
+        lang="zh"
+        immediate
+      />,
+    );
+    expect(screen.getByTestId('chat-progress-indicator')).toBeInTheDocument();
+  });
 });

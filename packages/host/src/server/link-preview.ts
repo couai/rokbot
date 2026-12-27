@@ -568,6 +568,20 @@ export class LinkPreviewService {
     if (!body || body.length === 0) return null;
     const mime = res.contentType.split(';')[0]!.trim().toLowerCase();
     if (mime === 'image/svg+xml' || !ALLOWED_IMAGE_MIME_RE.test(mime)) return null;
+    const head = body
+      .subarray(0, 64)
+      .toString('utf8')
+      .replace(/^\uFEFF/, '')
+      .trimStart()
+      .toLowerCase();
+    if (
+      head.startsWith('<!doctype') ||
+      head.startsWith('<html') ||
+      head.startsWith('<svg') ||
+      head.startsWith('<?xml')
+    ) {
+      return null;
+    }
     const normalizedMime = mime === 'image/jpg' ? 'image/jpeg' : mime;
     return `data:${normalizedMime};base64,${body.toString('base64')}`;
   }

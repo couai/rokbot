@@ -366,6 +366,86 @@ public final class BotDetailViewModel {
         }
     }
 
+    public func toggleMemoryLearnEnabled(_ enabled: Bool) async {
+        do {
+            let confirmed = try await http.setAgentMemoryLearnEnabled(agentId: agentId, learnEnabled: enabled)
+            memoryDocument.learnEnabled = confirmed
+            session.showToast(
+                confirmed
+                    ? L10n.t("已开启自动记忆提炼", "Auto-extraction enabled")
+                    : L10n.t("已关闭自动记忆提炼", "Auto-extraction paused")
+            )
+        } catch {
+            memoryError = error.localizedDescription
+            session.showToast(error.localizedDescription)
+        }
+    }
+
+    public func extractMemoryNow() async {
+        isLoadingMemory = true
+        memoryError = nil
+        defer { isLoadingMemory = false }
+        do {
+            let res = try await http.extractAgentMemoryNow(agentId: agentId)
+            memoryDocument = try await http.getBotMemory(agentId: agentId)
+            session.showToast(
+                L10n.t(
+                    "提炼完成：+\(res.added)，替代 \(res.superseded)，强化 \(res.reinforced)",
+                    "Extracted: +\(res.added), superseded \(res.superseded), reinforced \(res.reinforced)"
+                )
+            )
+        } catch {
+            memoryError = error.localizedDescription
+            session.showToast(error.localizedDescription)
+        }
+    }
+
+    public func runMemoryDream() async {
+        isLoadingMemory = true
+        memoryError = nil
+        defer { isLoadingMemory = false }
+        do {
+            let res = try await http.runMemoryDream(agentId: agentId)
+            memoryDocument = try await http.getBotMemory(agentId: agentId)
+            session.showToast(
+                L10n.t(
+                    "整理完成：替代 \(res.superseded)，归档 \(res.archived)",
+                    "Auto Dream: superseded \(res.superseded), archived \(res.archived)"
+                )
+            )
+        } catch {
+            memoryError = error.localizedDescription
+            session.showToast(error.localizedDescription)
+        }
+    }
+
+    public func toggleMemoryItemPin(_ item: BotMemoryItem) async {
+        do {
+            _ = try await http.updateMemoryItem(id: item.id, pinned: !item.pinned)
+            memoryDocument = try await http.getBotMemory(agentId: agentId)
+        } catch {
+            memoryError = error.localizedDescription
+        }
+    }
+
+    public func setMemoryItemStatus(_ item: BotMemoryItem, status: String) async {
+        do {
+            _ = try await http.updateMemoryItem(id: item.id, status: status)
+            memoryDocument = try await http.getBotMemory(agentId: agentId)
+        } catch {
+            memoryError = error.localizedDescription
+        }
+    }
+
+    public func deleteMemoryItem(_ item: BotMemoryItem) async {
+        do {
+            try await http.deleteMemoryItem(id: item.id)
+            memoryDocument = try await http.getBotMemory(agentId: agentId)
+        } catch {
+            memoryError = error.localizedDescription
+        }
+    }
+
     @discardableResult
     public func createAutomation(
         name: String,

@@ -300,6 +300,9 @@ private struct ChatContentView: View {
     @State private var showFileImporter = false
     @State private var previewQueuedAttachment: ComposerAttachment? = nil
     @State private var showTaskProgressCard = false
+    @State private var showActivityProgressPopover = false
+    @State private var sessionProjection: SessionProjection? = nil
+    @State private var activityActionBusy: String? = nil
     @State private var showStartFreshConfirm = false
     @State private var showDeleteConfirm = false
     @State private var singleDeleteCandidate: TranscriptEntry?
@@ -405,6 +408,17 @@ private struct ChatContentView: View {
         vm.isRunning || (agent?.isRunning ?? false) || (agent?.isComposingMessage ?? false)
     }
 
+    private var hasActiveBackgroundWorkers: Bool {
+        guard let prog = resolvedActiveProgress else { return false }
+        if max(0, prog.runningWorkers) + max(0, prog.runningJobs) > 0 { return true }
+        if !prog.workersPreview.isEmpty { return true }
+        if prog.phase?.lowercased() == "working",
+           prog.lane?.lowercased() == "worker" || prog.kind?.lowercased() == "workers" {
+            return true
+        }
+        return false
+    }
+
     private var headerBotLivingState: BotLivingState {
         if isAgentActiveRunning {
             if vm.isStreamingAssistantText { return .streaming }
@@ -424,7 +438,16 @@ private struct ChatContentView: View {
     }
 
     private var shouldShowTaskCapsule: Bool {
-        vm.activeBackgroundTasks > 0
+        if vm.activeBackgroundTasks > 0 || hasActiveBackgroundWorkers { return true }
+        if let prog = resolvedActiveProgress {
+            if prog.pendingApprovals > 0 || prog.planStatus == "awaiting_approval" || prog.goalStatus == "blocked" || prog.goalStatus == "active" {
+                return true
+            }
+            if prog.open > 0 || prog.blocked > 0 || prog.phase == "background" || prog.phase == "scheduled" {
+                return true
+            }
+        }
+        return false
     }
 
     private var currentUnreadAnchorKey: String? {
@@ -444,6 +467,7 @@ private struct ChatContentView: View {
     }
 
     private var resolvedTaskHeadline: String {
+        if let act = resolvedActiveProgress?.workersPreview.first?.activity, !act.isEmpty { return act }
         if let step = resolvedActiveProgress?.currentStep, !step.isEmpty { return step }
         if let title = resolvedActiveProgress?.title, !title.isEmpty { return title }
         if let summary = resolvedActiveProgress?.summary, !summary.isEmpty { return summary }
@@ -752,6 +776,7 @@ private struct ChatContentView: View {
                                         || overlayEntryId != nil
                                         || lightboxSession != nil
                                         || showTaskProgressCard
+                                        || showActivityProgressPopover
                                         || showContextSheet
                                         || fullScreenReaderEntry != nil
                                         || exchangePeerAgentId != nil
@@ -764,10 +789,18 @@ private struct ChatContentView: View {
                                         globalStyle: session.globalAvatarStyle,
                                         http: session.http,
                                         livingState: activityLivingState,
+                                        isRunning: isAgentActiveRunning,
                                         toolName: activityDisplayTool,
+                                        activeProgress: resolvedActiveProgress,
                                         startedAt: activityStartedAt,
                                         isOccluded: isActivityOccluded,
-                                        palette: p
+                                        palette: p,
+                                        onTap: {
+                                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                                showTaskProgressCard = false
+                                                showActivityProgressPopover.toggle()
+                                            }
+                                        }
                                     )
                                     .padding(.top, 10)
                                     .transition(
@@ -916,7 +949,10 @@ private struct ChatContentView: View {
                                 }
                             }
                         }
-                        .onChange(of: showInTranscriptActivity) { _, _ in
+                        .onChange(of: showInTranscriptActivity) { _, visible in
+                            if !visible {
+                                showActivityProgressPopover = false
+                            }
                             if isPinnedToBottom && !scrollMetricsBox.isUserDragging && !scrollMetricsBox.isUserInteracting && !vm.isLoadingOlder && !showFindBar && highlightedEntryId == nil {
                                 proxy.scrollTo("transcript-tail", anchor: .bottom)
                             }
@@ -1065,10 +1101,12 @@ private struct ChatContentView: View {
                     palette: p,
                     scheme: scheme,
                     onJumpUnread: {
-                        if let firstId = vm.firstArrivalEntryId {
+                        if let firstId = vm.firstArrivalEntryId,
+                           vm.visibleEntries.contains(where: { $0.id == firstId }) {
                             jumpTargetId = firstId
                             vm.resetUnreadBelow()
                         } else {
+                            vm.resetUnreadBelow()
                             forceScrollTrigger += 1
                         }
                     },
@@ -1087,11 +1125,41 @@ private struct ChatContentView: View {
                             }
                         }
                         .overlay(alignment: .topTrailing) {
-                            taskProgressCard(palette: p)
+                            taskProgressCard(palette: p, showControlActions: true)
                                 .padding(.top, 60)
                                 .padding(.trailing, 14)
                         }
                         .transition(.opacity.combined(with: .move(edge: .top)))
+                        .zIndex(20)
+                }
+
+                if showActivityProgressPopover && showInTranscriptActivity {
+                    Color.black.opacity(0.001)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                showActivityProgressPopover = false
+                            }
+                        }
+                        .overlay(alignment: .bottomLeading) {
+                            activityProgressPopover(palette: p)
+                                .padding(.leading, 14)
+                                .padding(.bottom, measuredBottomDockHeight + 14)
+                                .task(id: "\(agentId)-\(showActivityProgressPopover)") {
+                                    while !Task.isCancelled && showActivityProgressPopover {
+                                        if let proj = await session.http.getSessionProjection(agentId: agentId) {
+                                            sessionProjection = proj
+                                            if !isAgentActiveRunning && !hasActiveBackgroundWorkers && !proj.isRunning {
+                                                break
+                                            }
+                                        } else if !isAgentActiveRunning && !hasActiveBackgroundWorkers {
+                                            break
+                                        }
+                                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                                    }
+                                }
+                        }
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
                         .zIndex(20)
                 }
                 }
@@ -1231,6 +1299,16 @@ private struct ChatContentView: View {
             recomputeActivityPacing()
         }
         .onChange(of: vm.isStreamingAssistantText) { _, _ in
+            recomputeActivityPacing()
+        }
+        .onChange(of: resolvedActiveProgress?.runningWorkers) { _, _ in
+            recomputeActivityPacing()
+        }
+        .onChange(of: resolvedActiveProgress?.runningJobs) { _, _ in
+            recomputeActivityPacing()
+        }
+        .onChange(of: agent?.activeProgress) { _, nextProgress in
+            vm.syncActiveProgressFromAgent(nextProgress)
             recomputeActivityPacing()
         }
         .onAppear {
@@ -2364,11 +2442,12 @@ private struct ChatContentView: View {
         Button {
             RokBotHaptics.tick()
             withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                showActivityProgressPopover = false
                 showTaskProgressCard.toggle()
             }
         } label: {
             HStack(spacing: 6) {
-                if isAgentActiveRunning {
+                if isAgentActiveRunning || hasActiveBackgroundWorkers {
                     ProgressView()
                         .scaleEffect(0.72)
                         .tint(p.textPrimary)
@@ -2402,14 +2481,314 @@ private struct ChatContentView: View {
         .accessibilityLabel(L10n.t("任务进度", "Task progress"))
     }
 
-    private func taskProgressCard(palette p: RokBotPalette) -> some View {
+    private func activityProgressPopover(palette p: RokBotPalette) -> some View {
+        let ap = resolvedActiveProgress
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        let subagents: [SessionProjectionSubagent] = {
+            if let fromProj = sessionProjection?.activeSubagents, !fromProj.isEmpty {
+                return Array(fromProj.prefix(8))
+            }
+            return (ap?.workersPreview ?? [])
+                .filter { $0.kind != "job" }
+                .map { w in
+                    SessionProjectionSubagent(
+                        id: w.id,
+                        prompt: w.title,
+                        status: "running",
+                        model: w.model,
+                        currentActivity: w.activity,
+                        stepsCompleted: w.steps,
+                        startedAtMs: w.startedAtMs
+                    )
+                }
+        }()
+        let jobs: [SessionProjectionBackgroundJob] = {
+            if let fromProj = sessionProjection?.backgroundJobs, !fromProj.isEmpty {
+                return fromProj.filter { $0.status == "running" }
+            }
+            return (ap?.workersPreview ?? [])
+                .filter { $0.kind == "job" }
+                .map { w in
+                    SessionProjectionBackgroundJob(
+                        jobId: w.id,
+                        command: w.title,
+                        status: "running",
+                        startedAtMs: w.startedAtMs
+                    )
+                }
+        }()
+        let planStatus = sessionProjection?.plan?.status ?? ap?.planStatus
+        let planTitle = (sessionProjection?.plan?.title).flatMap { $0.isEmpty ? nil : $0 } ?? ap?.planTitle
+        let goalStatus = sessionProjection?.goal?.status ?? ap?.goalStatus
+        let goalObjective = (sessionProjection?.goal?.objective).flatMap { $0.isEmpty ? nil : $0 } ?? ap?.goalObjective
+        let goalRound = sessionProjection?.goal?.roundsCompleted ?? ap?.goalRound ?? 0
+        let goalMaxRounds = sessionProjection?.goal?.maxRounds ?? ap?.goalMaxRounds
+        let touchedFilesCount = sessionProjection?.touchedFilesCount ?? ap?.touchedFilesCount ?? 0
+        let lastVerificationPassed = sessionProjection?.lastVerificationPassed ?? ap?.lastVerificationPassed
+
+        let hasMainStep = isAgentActiveRunning && (activityDisplayTool != nil || ap?.liveStepIndex != nil)
+        let hasPlan = (planStatus?.isEmpty == false) && planStatus != "inactive"
+        let hasGoal = goalStatus == "active" || goalStatus == "paused" || goalStatus == "blocked"
+        let hasAnySection = hasMainStep || !subagents.isEmpty || !jobs.isEmpty || hasPlan || hasGoal
+
+        return VStack(alignment: .leading, spacing: 10) {
+            // Header row matching Desktop BotActivityRow
+            HStack(spacing: 6) {
+                ProgressView()
+                    .scaleEffect(0.68)
+                    .tint(p.accent)
+                    .frame(width: 14, height: 14)
+                Text(L10n.t("任务进展", "Task Progress"))
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundStyle(p.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+
+            // Main thread live step
+            if hasMainStep {
+                let stepIdx = max(1, ap?.liveStepIndex ?? 1)
+                let stepTitle: String = {
+                    if let step = ap?.currentStep, !step.isEmpty { return step }
+                    if let tool = activityDisplayTool ?? ap?.liveStepToolName, !tool.isEmpty { return tool }
+                    return L10n.t("执行中", "Running")
+                }()
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text(L10n.t("主线程 · 第 \(stepIdx) 步", "Main · Step \(stepIdx)"))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(p.textMuted)
+                        Spacer(minLength: 4)
+                        if let started = ap?.liveStepStartedAtMs, started > 0, nowMs >= started {
+                            Text("\(Int((nowMs - started) / 1000))s")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(p.textMuted)
+                        }
+                    }
+                    Text(stepTitle)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(p.textPrimary)
+                        .lineLimit(1)
+                    if let detail = ap?.liveStepDetail, !detail.isEmpty {
+                        Text(detail)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(p.textMuted)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(10)
+                .background(p.bgCard.opacity(0.65))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(p.borderSubtle, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            // Background tasks (subagents + background jobs)
+            if !subagents.isEmpty || !jobs.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L10n.t("后台任务", "Background Tasks"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(p.textMuted)
+                    ForEach(subagents) { sub in
+                        let isSubRunning = (sub.status?.isEmpty ?? true) || sub.status == "running"
+                        let dotColor: Color = isSubRunning ? p.accent : (sub.status == "done" ? p.success : p.textMuted)
+                        let elapsedSec: Int? = sub.startedAtMs.flatMap { $0 > 0 && nowMs >= $0 ? Int((nowMs - $0) / 1000) : nil }
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Circle().fill(dotColor).frame(width: 6, height: 6)
+                                Text(sub.prompt.flatMap { $0.isEmpty ? nil : String($0.prefix(60)) } ?? L10n.t("后台任务", "Background task"))
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(p.textPrimary)
+                                    .lineLimit(1)
+                            }
+                            if let act = sub.currentActivity, !act.isEmpty {
+                                Text(act)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(p.textSecondary)
+                                    .lineLimit(1)
+                                    .padding(.leading, 12)
+                            }
+                            let meta: [String] = {
+                                var items: [String] = []
+                                if let model = sub.model, !model.isEmpty { items.append(model) }
+                                if let steps = sub.stepsCompleted, steps > 0 {
+                                    items.append(L10n.t("\(steps) 步", "\(steps) steps"))
+                                }
+                                if isSubRunning, let elapsedSec { items.append("\(elapsedSec)s") }
+                                return items
+                            }()
+                            if !meta.isEmpty {
+                                Text(meta.joined(separator: " · "))
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(p.textMuted)
+                                    .lineLimit(1)
+                                    .padding(.leading, 12)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(p.bgCard.opacity(0.65))
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    ForEach(jobs) { job in
+                        HStack(spacing: 6) {
+                            Circle().fill(p.accent).frame(width: 6, height: 6)
+                            Text(job.command ?? "")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(p.textPrimary)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(p.bgCard.opacity(0.65))
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+            }
+
+            // Plan compact card
+            if hasPlan {
+                HStack(spacing: 8) {
+                    Text(planTitle ?? L10n.t("执行计划", "Plan"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(p.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if planStatus == "awaiting_approval" {
+                        Button {
+                            Task {
+                                activityActionBusy = "plan-approve"
+                                _ = await session.http.resolvePlanMode(agentId: agentId, decision: "approve")
+                                if let proj = await session.http.getSessionProjection(agentId: agentId) {
+                                    sessionProjection = proj
+                                }
+                                activityActionBusy = nil
+                            }
+                        } label: {
+                            Text(L10n.t("批准", "Approve"))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(p.accent)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(activityActionBusy == "plan-approve")
+
+                        Button {
+                            Task {
+                                activityActionBusy = "plan-reject"
+                                _ = await session.http.resolvePlanMode(agentId: agentId, decision: "reject")
+                                if let proj = await session.http.getSessionProjection(agentId: agentId) {
+                                    sessionProjection = proj
+                                }
+                                activityActionBusy = nil
+                            }
+                        } label: {
+                            Text(L10n.t("驳回", "Reject"))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(p.textSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(p.borderSubtle, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(activityActionBusy == "plan-reject")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(p.bgCard.opacity(0.65))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(p.borderSubtle, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            // Goal compact card
+            if hasGoal {
+                let isGoalActive = goalStatus == "active"
+                let action = isGoalActive ? "pause" : "resume"
+                HStack(spacing: 8) {
+                    Text(goalMaxRounds.map { $0 > 0 ? "\(goalObjective ?? L10n.t("长期目标", "Goal"))  \(goalRound)/\($0)" : (goalObjective ?? L10n.t("长期目标", "Goal")) } ?? (goalObjective ?? L10n.t("长期目标", "Goal")))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(p.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button {
+                        Task {
+                            activityActionBusy = "goal-\(action)"
+                            _ = await session.http.controlAgentGoal(agentId: agentId, action: action)
+                            if let proj = await session.http.getSessionProjection(agentId: agentId) {
+                                sessionProjection = proj
+                            }
+                            activityActionBusy = nil
+                        }
+                    } label: {
+                        Text(isGoalActive ? L10n.t("暂停", "Pause") : L10n.t("恢复", "Resume"))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(isGoalActive ? p.textPrimary : p.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(isGoalActive ? Color.clear : p.accent.opacity(0.14))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(isGoalActive ? p.borderSubtle : Color.clear, lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(activityActionBusy == "goal-\(action)")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(p.bgCard.opacity(0.65))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(p.borderSubtle, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            if !hasAnySection {
+                Text(ap?.currentStep ?? ap?.title ?? L10n.t("正在处理中…", "Working on it…"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(p.textSecondary)
+            }
+
+            if touchedFilesCount > 0 || lastVerificationPassed != nil {
+                Divider()
+                HStack(spacing: 10) {
+                    if touchedFilesCount > 0 {
+                        Text(L10n.t("\(touchedFilesCount) 个改动文件", "\(touchedFilesCount) file(s)"))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(p.textMuted)
+                    }
+                    if let passed = lastVerificationPassed {
+                        Text(passed ? L10n.t("✓ 验证通过", "✓ Verified") : L10n.t("✕ 验证失败", "✕ Check failed"))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(passed ? p.success : p.danger)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 304)
+        .background(p.bgCard)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(p.border, lineWidth: 1))
+        .shadow(color: p.shadowAmbient.opacity(1.6), radius: 14, y: 6)
+    }
+
+    private func taskProgressCard(palette p: RokBotPalette, showControlActions: Bool = true) -> some View {
         let progress = resolvedActiveProgress
-        let fraction = progress?.progressFraction
+        let isEffectivelyActive = isAgentActiveRunning || hasActiveBackgroundWorkers
+        let hasOpenRatio = (progress?.total ?? 0) > 0 && (!hasActiveBackgroundWorkers || (progress?.done ?? 0) < (progress?.total ?? 0))
+        let fraction: Double? = (hasActiveBackgroundWorkers && !hasOpenRatio) ? nil : progress?.progressFraction
         let steps = progress?.steps ?? []
+        let previewWorkers = progress?.workersPreview ?? []
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                if isAgentActiveRunning {
+                if isEffectivelyActive {
                     ProgressView()
                         .scaleEffect(0.75)
                         .tint(p.textPrimary)
@@ -2418,14 +2797,18 @@ private struct ChatContentView: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(p.success)
                 }
-                Text(progress?.cardTitle ?? resolvedTaskHeadline)
+                Text(showControlActions ? (progress?.cardTitle ?? resolvedTaskHeadline) : resolvedTaskHeadline)
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(p.textPrimary)
                     .lineLimit(2)
                 Spacer(minLength: 4)
                 Button {
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                        showTaskProgressCard = false
+                        if showControlActions {
+                            showTaskProgressCard = false
+                        } else {
+                            showActivityProgressPopover = false
+                        }
                     }
                 } label: {
                     Image(systemName: "xmark")
@@ -2498,6 +2881,36 @@ private struct ChatContentView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                 }
+            } else if !previewWorkers.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(previewWorkers.prefix(3)) { worker in
+                        let wTitle = worker.activity.flatMap({ $0.isEmpty ? nil : $0 })
+                            ?? worker.title.flatMap({ $0.isEmpty ? nil : $0 })
+                            ?? L10n.t("后台执行中", "Running in background")
+                        HStack(alignment: .top, spacing: 8) {
+                            Circle()
+                                .fill(p.textPrimary)
+                                .frame(width: 6, height: 6)
+                                .padding(.top, 5)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(wTitle)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(p.textPrimary)
+                                    .lineLimit(2)
+                                if let wSteps = worker.steps, wSteps > 0 {
+                                    Text(L10n.t("第 \(wSteps) 步", "Step \(wSteps)"))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(p.textSecondary)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(p.bgSurface2)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
             } else {
                 HStack(spacing: 8) {
                     MiniProgressOrb(size: 16)
@@ -2514,7 +2927,7 @@ private struct ChatContentView: View {
             }
 
             HStack(spacing: 10) {
-                if let agent {
+                if showControlActions, let agent {
                     Button {
                         RokBotHaptics.tick()
                         Task { try? await session.home.toggleNotifications(agent) }
@@ -2529,7 +2942,7 @@ private struct ChatContentView: View {
                     .buttonStyle(.plain)
                 }
 
-                if isAgentActiveRunning, resolvedActiveProgress?.liveStepIndex != nil {
+                if showControlActions, isAgentActiveRunning, resolvedActiveProgress?.liveStepIndex != nil {
                     Button {
                         RokBotHaptics.tick()
                         Task { await vm.skipActiveStep() }
@@ -2547,7 +2960,7 @@ private struct ChatContentView: View {
                     .buttonStyle(.plain)
                 }
 
-                if isAgentActiveRunning {
+                if showControlActions, isAgentActiveRunning {
                     Button {
                         RokBotHaptics.heavyClick()
                         showTaskProgressCard = false
@@ -2572,7 +2985,7 @@ private struct ChatContentView: View {
                     Text("\(Int(round(fraction * 100)))%")
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .foregroundStyle(p.textSecondary)
-                } else if isAgentActiveRunning {
+                } else if isEffectivelyActive {
                     Text(L10n.t("进行中", "Running"))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(p.textSecondary)
@@ -3891,7 +4304,7 @@ private struct ChatContentView: View {
 
         let exitAnim = Animation.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.26)
 
-        if !isAgentActiveRunning || vm.tailUserMessageFailed {
+        if (!isAgentActiveRunning && !hasActiveBackgroundWorkers) || vm.tailUserMessageFailed {
             withAnimation(exitAnim) {
                 showInTranscriptActivity = false
             }
@@ -3902,6 +4315,18 @@ private struct ChatContentView: View {
 
         if activityStartedAt == .distantPast || (!showInTranscriptActivity && activityDisplayTool == nil && !vm.isStreamingAssistantText) {
             activityStartedAt = Date()
+        }
+
+        if !isAgentActiveRunning && hasActiveBackgroundWorkers {
+            activityDisplayTool = nil
+            activityLivingState = .working
+            if !showInTranscriptActivity {
+                activityStepChangedAt = Date()
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
+                    showInTranscriptActivity = true
+                }
+            }
+            return
         }
 
         if let tool = vm.activeToolName, !tool.isEmpty {
@@ -4812,10 +5237,13 @@ private struct ActiveThinkingStatusRow: View {
     let globalStyle: BotAvatarStyle
     let http: RokBotHTTPClient
     let livingState: ActivityLivingState
+    var isRunning: Bool = true
     let toolName: String?
+    var activeProgress: AgentActiveProgress? = nil
     let startedAt: Date
     let isOccluded: Bool
     let palette: RokBotPalette
+    var onTap: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pokeScale: CGFloat = 1.0
@@ -4846,6 +5274,32 @@ private struct ActiveThinkingStatusRow: View {
     ]
 
     private func semanticLabel(elapsedSeconds: Int) -> String {
+        switch livingState {
+        case .turnFailed:
+            return L10n.t("这一轮遇到了一点问题", "Turn ran into an issue")
+        case .needsYou:
+            return L10n.t("等待你的确认…", "Needs your input…")
+        case .typing:
+            return L10n.t("正在输入回复…", "Typing reply…")
+        default:
+            break
+        }
+        if !isRunning, let prog = activeProgress,
+           max(prog.runningWorkers + prog.runningJobs, prog.workersPreview.count) > 0 {
+            if let raw = prog.workersPreview.first?.activity.flatMap({ $0.isEmpty ? nil : $0 })
+                ?? prog.currentStep.flatMap({ $0.isEmpty ? nil : $0 }),
+               !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "…."))
+                if !clean.isEmpty {
+                    if L10n.isChinese && !clean.hasPrefix("正在") && !clean.hasPrefix("在") {
+                        return "正在\(clean)…"
+                    }
+                    return "\(clean)…"
+                }
+            }
+            return L10n.t("正在处理中…", "Working on it…")
+        }
         if let raw = toolName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty {
             // 25+ semantic tool shimmer labels
             if raw.contains("web_search") || raw.contains("search_web") || raw == "search" {
@@ -4945,6 +5399,19 @@ private struct ActiveThinkingStatusRow: View {
         case .turnFailed:
             return L10n.t("运行遇到问题", "Run failed")
         case .working:
+            if let prog = activeProgress,
+               let raw = prog.workersPreview.first?.activity.flatMap({ $0.isEmpty ? nil : $0 })
+                   ?? prog.currentStep.flatMap({ $0.isEmpty ? nil : $0 }),
+               !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "…."))
+                if !clean.isEmpty {
+                    if L10n.isChinese && !clean.hasPrefix("正在") && !clean.hasPrefix("在") {
+                        return "正在\(clean)"
+                    }
+                    return clean
+                }
+            }
             let pool = L10n.isChinese ? Self.genericWorkingLabelsZh : Self.genericWorkingLabelsEn
             return pool[(elapsedSeconds / 5) % pool.count]
         }
@@ -4975,19 +5442,20 @@ private struct ActiveThinkingStatusRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
-            Button {
-                RokBotHaptics.tick()
-                pokeBounceNonce += 1
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.45)) {
-                    pokeScale = 1.18
+        Button {
+            RokBotHaptics.tick()
+            pokeBounceNonce += 1
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.45)) {
+                pokeScale = 1.18
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.62)) {
+                    pokeScale = 1.0
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.62)) {
-                        pokeScale = 1.0
-                    }
-                }
-            } label: {
+            }
+            onTap?()
+        } label: {
+            HStack(spacing: 12) {
                 ZStack(alignment: .bottomTrailing) {
                     if let agent, (agent.avatarDataUrl?.isEmpty == false || agent.avatarUrl?.isEmpty == false || (agent.avatarVersion.map { let v = $0.trimmingCharacters(in: .whitespacesAndNewlines); return !v.isEmpty && v != "0" && v.lowercased() != "null" } ?? false) || agent.isGroup) {
                         AgentAvatarView(
@@ -5022,45 +5490,46 @@ private struct ActiveThinkingStatusRow: View {
                 }
                 .scaleEffect(markArrived ? pokeScale : 0.68)
                 .opacity(markArrived ? 1.0 : 0.0)
-            }
-            .buttonStyle(.plain)
-            .onAppear {
-                withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
-                    markArrived = true
-                }
-            }
-
-            TimelineView(.periodic(from: startedAt, by: 1.0)) { timeline in
-                let elapsed = max(0, Int(timeline.date.timeIntervalSince(startedAt)))
-                let label = semanticLabel(elapsedSeconds: elapsed)
-
-                HStack(spacing: 6) {
-                    if reduceMotion || isOccluded {
-                        Text(label)
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(palette.textSecondary)
-                            .lineLimit(1)
-                    } else {
-                        GPUShimmerLabel(
-                            text: label,
-                            font: .system(size: 14, weight: .medium),
-                            baseColor: palette.textSecondary.opacity(0.62),
-                            highlightColor: palette.textPrimary.opacity(0.95)
-                        )
-                    }
-                    if let elapsedLabel = ActiveThinkingFormatter.formatElapsed(elapsed) {
-                        Text("· \(elapsedLabel)")
-                            .font(.system(size: 12.5, weight: .regular, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(palette.textMuted)
+                .onAppear {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
+                        markArrived = true
                     }
                 }
-            }
 
-            Spacer(minLength: 24)
+                TimelineView(.periodic(from: startedAt, by: 1.0)) { timeline in
+                    let elapsed = max(0, Int(timeline.date.timeIntervalSince(startedAt)))
+                    let label = semanticLabel(elapsedSeconds: elapsed)
+
+                    HStack(spacing: 6) {
+                        if reduceMotion || isOccluded {
+                            Text(label)
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(palette.textSecondary)
+                                .lineLimit(1)
+                        } else {
+                            GPUShimmerLabel(
+                                text: label,
+                                font: .system(size: 14, weight: .medium),
+                                baseColor: palette.textSecondary.opacity(0.62),
+                                highlightColor: palette.textPrimary.opacity(0.95)
+                            )
+                        }
+                        if let elapsedLabel = ActiveThinkingFormatter.formatElapsed(elapsed) {
+                            Text("· \(elapsedLabel)")
+                                .font(.system(size: 12.5, weight: .regular, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(palette.textMuted)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 24)
+            }
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
         }
-        .padding(.vertical, 4)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .buttonStyle(.plain)
     }
 }
 

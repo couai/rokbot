@@ -42,6 +42,10 @@ import { ProviderPluginManager } from '../kernel/provider-plugins.js';
 import { sanitizeOAuthErrorMessage, type ModelOAuthManager } from '../kernel/oauth-providers.js';
 import type { OAuthQuotaService, QuotaHistoryRange } from '../kernel/oauth-quota.js';
 import type { ModelModality } from '@rokbot/protocol';
+import {
+  DEFAULT_EXTERNAL_MEMORY_BASE_URLS,
+  createExternalMemoryProvider,
+} from '../kernel/engine/memory-providers.js';
 import { classifyModelModality } from '../kernel/model-catalog.js';
 import {
   createDedicatedDecisionProvider,
@@ -6269,7 +6273,7 @@ export async function handleAdminApi(
       });
       return {
         ...merged,
-        dualBrainFrontdesk: merged.dualBrainFrontdesk === true,
+        dualBrainFrontdesk: merged.dualBrainFrontdesk !== false,
         dualBrainFrontdeskEnvForced: process.env.ROKBOT_DUAL_BRAIN_FRONTDESK === '1',
         userTimeZone: resolvedTz,
         timeZone: resolvedTz,
@@ -6870,6 +6874,141 @@ export async function handleAdminApi(
         globalLegacyMigrationStaging.remove(previewId);
       }
     }
+  }
+
+  /* ---------------------- Memory v2 Config & External Provider ---------------------- */
+  if (sub === '/memory/config') {
+    if (method === 'GET') {
+      const cfg = deps.db.getMemoryConfigPublic();
+      const stats = deps.db.getMemoryStats();
+      const modelCfg = deps.db.getModelConfigRow().config;
+      const memoryRoute = modelCfg.scenarioRoutes?.memory ?? null;
+      const profile = memoryRoute
+        ? modelCfg.profiles.find((p) => p.id === memoryRoute.profileId) ?? null
+        : null;
+      sendJson(res, 200, {
+        ok: true,
+        config: cfg,
+        stats,
+        defaultBaseUrls: DEFAULT_EXTERNAL_MEMORY_BASE_URLS,
+        scenarioRoute: memoryRoute
+          ? {
+              profileId: memoryRoute.profileId,
+              profileName: profile?.name ?? memoryRoute.profileId,
+              model: profile?.model ?? '',
+              effort: memoryRoute.effort,
+            }
+          : null,
+      });
+      return true;
+    }
+    if (method === 'PUT' || method === 'PATCH') {
+      const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+      const extRaw = body.externalProvider && typeof body.externalProvider === 'object'
+        ? (body.externalProvider as Record<string, unknown>)
+        : undefined;
+      const validProviders = new Set(['none', 'mem0', 'supermemory', 'honcho', 'hindsight']);
+      const extProvider = extRaw?.provider !== undefined ? String(extRaw.provider) : undefined;
+      if (extProvider !== undefined && !validProviders.has(extProvider)) {
+        throw badRequest(`invalid external memory provider: ${extProvider}`);
+      }
+      if (extRaw?.baseUrl && typeof extRaw.baseUrl === 'string' && extRaw.baseUrl.trim()) {
+        try {
+          const u = new URL(extRaw.baseUrl.trim());
+          if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+            throw new Error('unsupported protocol');
+          }
+        } catch {
+          throw badRequest('invalid external memory provider baseUrl');
+        }
+      }
+      const saved = deps.db.saveMemoryConfig({
+        ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
+        ...(typeof body.fallbackToChatModel === 'boolean' ? { fallbackToChatModel: body.fallbackToChatModel } : {}),
+        ...(typeof body.extractFromCron === 'boolean' ? { extractFromCron: body.extractFromCron } : {}),
+        ...(typeof body.extractFromGroupChat === 'boolean' ? { extractFromGroupChat: body.extractFromGroupChat } : {}),
+        ...(typeof body.minNewTurns === 'number' ? { minNewTurns: body.minNewTurns } : {}),
+        ...(typeof body.idleSeconds === 'number' ? { idleSeconds: body.idleSeconds } : {}),
+        ...(typeof body.preCompactionFlush === 'boolean' ? { preCompactionFlush: body.preCompactionFlush } : {}),
+        ...(typeof body.autoDreamEnabled === 'boolean' ? { autoDreamEnabled: body.autoDreamEnabled } : {}),
+        ...(typeof body.dreamIdleMinutes === 'number' ? { dreamIdleMinutes: body.dreamIdleMinutes } : {}),
+        ...(typeof body.dreamIntervalHours === 'number' ? { dreamIntervalHours: body.dreamIntervalHours } : {}),
+        ...(typeof body.dreamMinNewItems === 'number' ? { dreamMinNewItems: body.dreamMinNewItems } : {}),
+        ...(typeof body.promptBudgetChars === 'number' ? { promptBudgetChars: body.promptBudgetChars } : {}),
+        ...(extRaw
+          ? {
+              externalProvider: {
+                ...(extProvider !== undefined
+                  ? { provider: extProvider as 'none' | 'mem0' | 'supermemory' | 'honcho' | 'hindsight' }
+                  : {}),
+                ...(extRaw.mode === 'recall_and_write' || extRaw.mode === 'recall_only'
+                  ? { mode: extRaw.mode }
+                  : {}),
+                ...(typeof extRaw.baseUrl === 'string' ? { baseUrl: extRaw.baseUrl } : {}),
+                ...(typeof extRaw.apiKey === 'string' ? { apiKey: extRaw.apiKey } : {}),
+                ...(extRaw.clearApiKey === true ? { clearApiKey: true } : {}),
+                ...(typeof extRaw.namespace === 'string' ? { namespace: extRaw.namespace } : {}),
+                ...(typeof extRaw.timeoutMs === 'number' ? { timeoutMs: extRaw.timeoutMs } : {}),
+                ...(typeof extRaw.allowLocalhost === 'boolean' ? { allowLocalhost: extRaw.allowLocalhost } : {}),
+              },
+            }
+          : {}),
+      });
+      sendJson(res, 200, { ok: true, config: saved, stats: deps.db.getMemoryStats() });
+      return true;
+    }
+  }
+
+  if (sub === '/memory/provider/test' && method === 'POST') {
+    const body = (await readJson(req, 32 * 1024).catch(() => ({}))) as Record<string, unknown>;
+    const saved = deps.db.getMemoryConfigPublic().externalProvider;
+    const validProviders = new Set(['none', 'mem0', 'supermemory', 'honcho', 'hindsight']);
+    const provider = typeof body.provider === 'string' && validProviders.has(body.provider)
+      ? (body.provider as 'none' | 'mem0' | 'supermemory' | 'honcho' | 'hindsight')
+      : saved.provider;
+    if (provider === 'none') {
+      sendJson(res, 200, { ok: false, latencyMs: 0, detail: 'No external memory provider selected' });
+      return true;
+    }
+    const apiKey =
+      typeof body.apiKey === 'string' && body.apiKey.trim()
+        ? body.apiKey.trim()
+        : deps.db.getExternalMemoryApiKey();
+    const adapter = createExternalMemoryProvider(
+      {
+        provider,
+        mode: body.mode === 'recall_and_write' ? 'recall_and_write' : saved.mode,
+        baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : saved.baseUrl,
+        hasApiKey: Boolean(apiKey),
+        apiKeyMasked: '',
+        namespace: typeof body.namespace === 'string' ? body.namespace : saved.namespace,
+        timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : saved.timeoutMs,
+        allowLocalhost: typeof body.allowLocalhost === 'boolean' ? body.allowLocalhost : saved.allowLocalhost,
+        headers: saved.headers,
+      },
+      apiKey,
+    );
+    if (!adapter) {
+      sendJson(res, 200, { ok: false, latencyMs: 0, detail: 'Provider adapter unavailable' });
+      return true;
+    }
+    const result = await adapter.testConnection();
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  if (sub === '/memory/dream' && method === 'POST') {
+    const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
+    const agentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : undefined;
+    if (!deps.kernel) {
+      throw new HttpError(503, 'agent kernel unavailable');
+    }
+    const result = await deps.kernel.memoryExtractor.runDreamConsolidation({
+      agentId,
+      force: true,
+    });
+    sendJson(res, 200, { ...result, stats: deps.db.getMemoryStats() });
+    return true;
   }
 
   void badRequest;

@@ -7,7 +7,7 @@ import { getPluginEngine } from '../plugins/engine.js';
 import { getConfiguredMediaCapabilities } from '../server/external-services.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
-import { HybridMemoryEngine } from './engine/memory-engine.js';
+import { DURABLE_MEMORY_GUARD_NOTE, HybridMemoryEngine } from './engine/memory-engine.js';
 import { modelSupportsNativeVision } from './model-catalog.js';
 
 export type PromptRole = 'parent' | 'automation' | 'generalPurpose' | 'computerUse' | 'browserUse';
@@ -292,6 +292,26 @@ export function taskProgressDirective(): string {
     'When blocked on a decision, ambiguity, or approval, ask clearly via emit_user_form, emit_widget, or concise options instead of guessing or stalling silently.',
   ].join(' ');
 }
+
+export function frontdeskTaskProgressDirective(): string {
+  return [
+    'Task tracking (Dual-Brain Frontdesk):',
+    'Do NOT call CreateTrackedTasks or UpdateTrackedTasks for casual replies, acknowledgements, or before dispatching background workers.',
+    'Only create or update tracked task checklists when the user explicitly asks you to maintain a checklist or track specific tasks.',
+    'When blocked on a decision, ambiguity, or approval, ask clearly via emit_user_form, emit_widget, or concise options instead of guessing or stalling silently.',
+  ].join(' ');
+}
+
+const DUAL_BRAIN_FRONTDESK_DIRECTIVE = [
+  '## Dual-Brain Frontdesk Mode',
+  '- **Direct chat / acknowledgements (`DIRECT_CHAT`)**: Reply immediately in 1 step with **zero tool calls**. Never call `UpdateTrackedTasks` or `RecallMemory` on simple replies or acknowledgements.',
+  '- **First-person natural voice ("我" / "I")**: Always talk to the user naturally in first person as one unified assistant doing the work yourself. NEVER mention internal delegation mechanics or third-party phrasing — forbidden words/phrases include "子任务", "子代理", "子线程", "后台任务", "后台子线程", "派任务", "让子任务", "我让人", "安排人", "找人", "worker", "subagent", "I\'ll have someone". Say naturally e.g. "我去查一下…", "好的，我这就把视频传过来发给你", "那边我还在查，查完马上发你".',
+  '- **Execution & lookup (`WORKER_EXEC`)**: For shell/git/repo/code/file edits, release/changelog checks, tests, builds, desktop/browser automation, external accounts/forums/sites, checking other bots/agents/sessions, or multi-step work, emit a crisp 1-sentence acknowledgement **AND** call `DispatchWorkerTask` (`background: true`) in the **same single step**, then stop immediately. If a file is already on disk or in attachments, you may call `send_file` directly; otherwise delegate transfer + `send_file` to `DispatchWorkerTask`.',
+  '- Do NOT waste a preliminary round calling `RecallMemory`, `CreateTrackedTasks`, or `UpdateTrackedTasks` before dispatching — workers have their own `RecallMemory` and full tools.',
+  '- **Parallel dispatch**: You can invoke multiple `DispatchWorkerTask` calls in parallel (either in one turn or across consecutive turns while earlier workers are still running) for independent tasks.',
+  '- **Never block or nudge right after dispatch**: Never call `MessageWorker` or `CheckWorkerStatus` right after `DispatchWorkerTask` to wait or say "继续"; background workers automatically wake you when finished.',
+  '- Never repeatedly retry failing `WebFetch` or `WebSearch` calls in this frontdesk thread; delegate to `DispatchWorkerTask` instead.',
+].join('\n');
 
 export function memoryAccessDirective(memoryRoot: string): string {
   const root = memoryRoot.replace(/\/+$/, '') || '/';
@@ -965,6 +985,7 @@ export interface AssemblePromptParams {
   userId: string;
   isGroup?: boolean;
   voiceCallMode?: boolean;
+  dualBrainFrontdesk?: boolean;
   proactiveCallEnabled?: boolean;
   boxAvailable?: boolean;
   boxMode?: BoxMode;
@@ -1166,7 +1187,19 @@ export class PromptAssembler {
     sections.push({ tier: 'cohort', key: 'model_identity', content: identityParts.join('\n\n') });
 
     if (role === 'parent' && process.env.ROKBOT_TASK_PROGRESS_PROMPT !== '0') {
-      sections.push({ tier: 'cohort', key: 'task_progress', content: taskProgressDirective() });
+      sections.push({
+        tier: 'cohort',
+        key: 'task_progress',
+        content: params.dualBrainFrontdesk ? frontdeskTaskProgressDirective() : taskProgressDirective(),
+      });
+    }
+
+    if (role === 'parent' && params.dualBrainFrontdesk === true) {
+      sections.push({
+        tier: 'cohort',
+        key: 'dual_brain_frontdesk',
+        content: DUAL_BRAIN_FRONTDESK_DIRECTIVE,
+      });
     }
 
     if (role === 'parent' && Boolean(params.voiceCallMode)) {
@@ -1363,17 +1396,38 @@ export class PromptAssembler {
     const botMem = this.db.getAgentMemory(speaker.id);
     const userMem = this.db.getUserMemory(userId);
     const memEngine = new HybridMemoryEngine(this.db);
+    const memBudget = this.db.getMemoryConfigPublic().promptBudgetChars;
+    const botItems = this.db.listMemoryItems({
+      owners: [{ scope: 'agent', ownerId: speaker.id }],
+      status: 'active',
+      limit: 100,
+    });
+    const userItems = this.db.listMemoryItems({
+      owners: [{ scope: 'user', ownerId: userId }],
+      status: 'active',
+      limit: 100,
+    });
     const memLines: string[] = [];
-    if (botMem.content.trim()) {
-      const botItems = this.db.listMemoryItemsForOwners([{ scope: 'agent', ownerId: speaker.id }], 100);
-      memLines.push(`## Memory\n${memEngine.formatBoundedPromptMemory(botMem.content.trim(), botItems, 4000)}`);
-    }
-    if (userMem.content.trim()) {
-      const userItems = this.db.listMemoryItemsForOwners([{ scope: 'user', ownerId: userId }], 100);
-      memLines.push(`## Shared user memory\n${memEngine.formatBoundedPromptMemory(userMem.content.trim(), userItems, 4000)}`);
-    }
+    const botMemSection = memEngine.formatDurableMemoryPromptSection({
+      heading: '## Memory',
+      manualMarkdown: botMem.content.trim(),
+      activeItems: botItems,
+      maxChars: memBudget,
+    });
+    if (botMemSection) memLines.push(botMemSection);
+    const userMemSection = memEngine.formatDurableMemoryPromptSection({
+      heading: '## Shared user memory',
+      manualMarkdown: userMem.content.trim(),
+      activeItems: userItems,
+      maxChars: memBudget,
+    });
+    if (userMemSection) memLines.push(userMemSection);
     if (memLines.length > 0) {
-      sections.push({ tier: 'bot', key: 'memory', content: memLines.join('\n\n') });
+      sections.push({
+        tier: 'bot',
+        key: 'memory',
+        content: `<durable-memory-data>\n${DURABLE_MEMORY_GUARD_NOTE}\n\n${memLines.join('\n\n')}\n</durable-memory-data>`,
+      });
     }
 
     const autoRows = this.db.db

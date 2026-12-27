@@ -1470,7 +1470,7 @@ private struct PinnedTile<MenuContent: View>: View {
     }
 
     private var isTyping: Bool {
-        agent.isRunning || agent.isComposingMessage
+        agent.isRunning || agent.isComposingMessage || agent.hasActiveBackgroundWork
     }
 
     var body: some View {
@@ -1569,7 +1569,7 @@ private struct AgentChatPreview: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(p.textPrimary)
                         .lineLimit(1)
-                    Text(agent.isRunning
+                    Text((agent.isRunning || agent.hasActiveBackgroundWork)
                          ? L10n.t("正在处理…", "Working…")
                          : (agent.isGroup ? L10n.t("群聊 · \(agent.memberIds.count) 位成员", "Group · \(agent.memberIds.count) members") : (agent.title.isEmpty ? "RokBot" : agent.title)))
                         .font(.system(size: 11.5))
@@ -2325,7 +2325,10 @@ private struct AgentListRow: View, Equatable {
             return parsed
         case .running:
             let body: String
-            if let prog = agent.progressText, !prog.isEmpty {
+            let bestProg = agent.activeProgress?.workersPreview.first?.activity.flatMap({ $0.isEmpty ? nil : $0 })
+                ?? agent.activeProgress?.currentStep.flatMap({ $0.isEmpty ? nil : $0 })
+                ?? agent.progressText.flatMap({ $0.isEmpty ? nil : $0 })
+            if let prog = bestProg {
                 body = TranscriptNormaliser.stripMarkdownForPreview(prog)
             } else {
                 let raw = TranscriptNormaliser.stripMarkdownForPreview(agent.previewText)
@@ -2358,7 +2361,10 @@ private struct AgentListRow: View, Equatable {
                 : L10n.t("等待你的回复", "Waiting for your reply"))
             formatted = TranscriptNormaliser.stripMarkdownForPreview(baseRaw)
         case .running:
-            if let prog = agent.progressText, !prog.isEmpty {
+            let bestProg = agent.activeProgress?.workersPreview.first?.activity.flatMap({ $0.isEmpty ? nil : $0 })
+                ?? agent.activeProgress?.currentStep.flatMap({ $0.isEmpty ? nil : $0 })
+                ?? agent.progressText.flatMap({ $0.isEmpty ? nil : $0 })
+            if let prog = bestProg {
                 formatted = TranscriptNormaliser.stripMarkdownForPreview(prog)
             } else {
                 let raw = TranscriptNormaliser.stripMarkdownForPreview(agent.previewText)

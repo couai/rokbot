@@ -103,6 +103,16 @@ fun BotMarkdownEditorSheet(
     readOnlyBanner: String? = null,
     loadError: String? = null,
     memoryEntries: List<BotMemoryEntry> = emptyList(),
+    learnEnabled: Boolean? = null,
+    onToggleLearnEnabled: ((Boolean) -> Unit)? = null,
+    extracting: Boolean = false,
+    onExtractNow: (() -> Unit)? = null,
+    dreaming: Boolean = false,
+    onRunDream: (() -> Unit)? = null,
+    onTogglePinEntry: ((BotMemoryEntry) -> Unit)? = null,
+    onToggleArchiveEntry: ((BotMemoryEntry) -> Unit)? = null,
+    onDeleteEntry: ((BotMemoryEntry) -> Unit)? = null,
+    onAddMemoryEntry: ((category: String, content: String) -> Unit)? = null,
     onReload: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onSave: (String) -> Unit
@@ -119,7 +129,10 @@ fun BotMarkdownEditorSheet(
     var isPreviewMode by remember(readOnly) {
         mutableStateOf(readOnly || initialContent.isNotBlank())
     }
-    var logsExpanded by remember { mutableStateOf(false) }
+    var showArchivedEntries by remember { mutableStateOf(false) }
+    var addingEntry by remember { mutableStateOf(false) }
+    var newEntryCategory by remember { mutableStateOf("fact") }
+    var newEntryContent by remember { mutableStateOf("") }
     var showDiscardAlert by remember { mutableStateOf(false) }
 
     LaunchedEffect(initialContent) {
@@ -419,55 +432,296 @@ fun BotMarkdownEditorSheet(
                             }
                         }
 
-                        if (memoryEntries.isNotEmpty()) {
+                        val hasMemoryV2Controls = onToggleLearnEnabled != null || onExtractNow != null || onRunDream != null || onAddMemoryEntry != null || memoryEntries.isNotEmpty()
+                        if (hasMemoryV2Controls) {
+                            val activeEntries = memoryEntries.filter { it.status == "active" }
+                            val archivedEntries = memoryEntries.filter { it.status != "active" }
+                            val shownEntries = if (showArchivedEntries) archivedEntries else activeEntries
+
+                            if (onToggleLearnEnabled != null || onExtractNow != null || onRunDream != null) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = colors.bgCard,
+                                    border = BorderStroke(RokBotSize.border, colors.border),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        if (learnEnabled != null && onToggleLearnEnabled != null) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Switch(
+                                                    checked = learnEnabled,
+                                                    onCheckedChange = {
+                                                        haptics.tick()
+                                                        onToggleLearnEnabled(it)
+                                                    }
+                                                )
+                                                Text(
+                                                    text = tr("自动学习", "Auto-learn"),
+                                                    color = colors.textPrimary,
+                                                    fontSize = 12.5.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.weight(1f))
+                                        if (onExtractNow != null) {
+                                            FilledTonalButton(
+                                                onClick = { haptics.tick(); onExtractNow() },
+                                                enabled = !extracting && !dreaming,
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.height(30.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (extracting) tr("提炼中…", "Extracting…") else tr("提炼", "Extract"),
+                                                    fontSize = 11.5.sp
+                                                )
+                                            }
+                                        }
+                                        if (onRunDream != null) {
+                                            FilledTonalButton(
+                                                onClick = { haptics.tick(); onRunDream() },
+                                                enabled = !dreaming && !extracting,
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.height(30.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (dreaming) tr("整理中…", "Dreaming…") else tr("整理", "Dream"),
+                                                    fontSize = 11.5.sp
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
                                 color = colors.bgCard,
                                 border = BorderStroke(RokBotSize.border, colors.border),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Column(modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
                                     Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable {
-                                                haptics.tick()
-                                                logsExpanded = !logsExpanded
-                                            }
-                                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Icon(Icons.Rounded.History, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(17.dp))
-                                        Spacer(Modifier.width(8.dp))
-                                        Text(
-                                            text = tr("记忆日志 (${memoryEntries.size})", "Memory Logs (${memoryEntries.size})"),
-                                            color = colors.textPrimary,
-                                            fontSize = 13.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Icon(
-                                            imageVector = if (logsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                            contentDescription = null,
-                                            tint = colors.textMuted,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                    AnimatedVisibility(visible = logsExpanded) {
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
-                                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                        Surface(
+                                            shape = RoundedCornerShape(RokBotRadius.pill),
+                                            color = colors.bgSurface2
                                         ) {
-                                            memoryEntries.forEach { entry ->
-                                                HorizontalDivider(color = colors.border)
-                                                val label = entry.title?.takeIf { it.isNotBlank() }
-                                                    ?: entry.date?.takeIf { it.isNotBlank() }
-                                                    ?: entry.id
-                                                if (label.isNotBlank()) {
+                                            Row(modifier = Modifier.padding(2.dp)) {
+                                                listOf(
+                                                    false to tr("活跃 (${activeEntries.size})", "Active (${activeEntries.size})"),
+                                                    true to tr("归档 (${archivedEntries.size})", "Archive (${archivedEntries.size})")
+                                                ).forEach { (isArch, label) ->
+                                                    val selected = showArchivedEntries == isArch
+                                                    Surface(
+                                                        onClick = { haptics.tick(); showArchivedEntries = isArch },
+                                                        shape = RoundedCornerShape(RokBotRadius.pill),
+                                                        color = if (selected) colors.bgCard else androidx.compose.ui.graphics.Color.Transparent
+                                                    ) {
+                                                        Text(
+                                                            text = label,
+                                                            color = if (selected) colors.textPrimary else colors.textMuted,
+                                                            fontSize = 11.5.sp,
+                                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Spacer(Modifier.weight(1f))
+                                        if (onAddMemoryEntry != null) {
+                                            TextButton(
+                                                onClick = { haptics.tick(); addingEntry = !addingEntry },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                            ) {
+                                                Icon(
+                                                    if (addingEntry) Icons.Rounded.Close else Icons.Rounded.Add,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Spacer(Modifier.width(3.dp))
+                                                Text(if (addingEntry) tr("取消", "Cancel") else tr("新增", "Add"), fontSize = 12.sp)
+                                            }
+                                        }
+                                    }
+
+                                    AnimatedVisibility(visible = addingEntry && onAddMemoryEntry != null) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            val cats = listOf(
+                                                "profile" to tr("画像", "Profile"),
+                                                "preference" to tr("偏好", "Pref"),
+                                                "feedback" to tr("纠偏", "Feedback"),
+                                                "project" to tr("项目", "Project"),
+                                                "fact" to tr("事实", "Fact"),
+                                                "reference" to tr("参考", "Ref")
+                                            )
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                cats.forEach { (key, label) ->
+                                                    val active = newEntryCategory == key
+                                                    Surface(
+                                                        onClick = { newEntryCategory = key },
+                                                        shape = RoundedCornerShape(RokBotRadius.pill),
+                                                        color = if (active) colors.accent else colors.bgSurface2
+                                                    ) {
+                                                        Text(
+                                                            text = label,
+                                                            color = if (active) colors.accentText else colors.textSecondary,
+                                                            fontSize = 11.5.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            OutlinedTextField(
+                                                value = newEntryContent,
+                                                onValueChange = { newEntryContent = it },
+                                                placeholder = { Text(tr("输入长期记忆事实或偏好…", "Enter durable fact or preference…"), fontSize = 13.sp) },
+                                                modifier = Modifier.fillMaxWidth(),
+                                                minLines = 2,
+                                                maxLines = 4
+                                            )
+                                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                                Button(
+                                                    onClick = {
+                                                        val trimmed = newEntryContent.trim()
+                                                        if (trimmed.isNotEmpty() && onAddMemoryEntry != null) {
+                                                            haptics.confirm()
+                                                            onAddMemoryEntry(newEntryCategory, trimmed)
+                                                            newEntryContent = ""
+                                                            addingEntry = false
+                                                        }
+                                                    },
+                                                    enabled = newEntryContent.isNotBlank(),
+                                                    shape = RoundedCornerShape(RokBotRadius.pill),
+                                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                                                    modifier = Modifier.height(32.dp)
+                                                ) {
+                                                    Text(tr("添加", "Add"), fontSize = 12.sp)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (shownEntries.isEmpty()) {
+                                        Text(
+                                            text = if (showArchivedEntries) {
+                                                tr("暂无归档或已替代条目", "No archived or superseded entries")
+                                            } else {
+                                                tr("暂无活跃结构化记忆条目", "No active structured memory items")
+                                            },
+                                            color = colors.textMuted,
+                                            fontSize = 12.5.sp,
+                                            modifier = Modifier.padding(vertical = 8.dp)
+                                        )
+                                    } else {
+                                        shownEntries.forEachIndexed { idx, entry ->
+                                            if (idx > 0) HorizontalDivider(color = colors.border)
+                                            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(RokBotRadius.pill),
+                                                        color = colors.bgSurface2
+                                                    ) {
+                                                        Text(
+                                                            text = entry.category.ifBlank { entry.kind ?: "fact" },
+                                                            color = colors.textPrimary,
+                                                            fontSize = 10.5.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                        )
+                                                    }
                                                     Text(
-                                                        text = label,
+                                                        text = "${(entry.confidence * 100).toInt()}%",
+                                                        color = colors.textMuted,
+                                                        fontSize = 10.5.sp,
+                                                        fontFamily = FontFamily.Monospace
+                                                    )
+                                                    if (entry.evidenceCount > 1) {
+                                                        Text(
+                                                            text = "×${entry.evidenceCount}",
+                                                            color = colors.textMuted,
+                                                            fontSize = 10.5.sp,
+                                                            fontFamily = FontFamily.Monospace
+                                                        )
+                                                    }
+                                                    if (entry.pinned) {
+                                                        Icon(Icons.Rounded.PushPin, contentDescription = null, tint = colors.textPrimary, modifier = Modifier.size(12.dp))
+                                                    }
+                                                    if (entry.status == "superseded") {
+                                                        Text(tr("已替代", "Superseded"), color = colors.textMuted, fontSize = 10.sp)
+                                                    }
+                                                    Spacer(Modifier.weight(1f))
+                                                    if (onTogglePinEntry != null) {
+                                                        IconButton(
+                                                            onClick = { haptics.tick(); onTogglePinEntry(entry) },
+                                                            modifier = Modifier.size(28.dp)
+                                                        ) {
+                                                            Icon(
+                                                                if (entry.pinned) Icons.Rounded.PushPin else Icons.Rounded.OutlinedFlag,
+                                                                contentDescription = tr("置顶", "Pin"),
+                                                                tint = if (entry.pinned) colors.textPrimary else colors.textMuted,
+                                                                modifier = Modifier.size(15.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                    if (onToggleArchiveEntry != null) {
+                                                        IconButton(
+                                                            onClick = { haptics.tick(); onToggleArchiveEntry(entry) },
+                                                            modifier = Modifier.size(28.dp)
+                                                        ) {
+                                                            Icon(
+                                                                if (entry.status == "active") Icons.Rounded.Inventory2 else Icons.Rounded.Restore,
+                                                                contentDescription = if (entry.status == "active") tr("归档", "Archive") else tr("恢复", "Restore"),
+                                                                tint = colors.textSecondary,
+                                                                modifier = Modifier.size(15.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                    if (onDeleteEntry != null) {
+                                                        IconButton(
+                                                            onClick = { haptics.tick(); onDeleteEntry(entry) },
+                                                            modifier = Modifier.size(28.dp)
+                                                        ) {
+                                                            Icon(
+                                                                Icons.Rounded.DeleteOutline,
+                                                                contentDescription = tr("删除", "Delete"),
+                                                                tint = colors.danger,
+                                                                modifier = Modifier.size(15.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                if (!entry.title.isNullOrBlank()) {
+                                                    Text(
+                                                        text = entry.title,
                                                         color = colors.textSecondary,
                                                         fontSize = 12.sp,
                                                         fontWeight = FontWeight.SemiBold

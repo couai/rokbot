@@ -2638,14 +2638,14 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
 
         (function () {
           var ts = state.tenantSettings || {};
-          var dbEnabled = Boolean(ts.dualBrainFrontdesk);
+          var dbEnabled = ts.dualBrainFrontdesk !== false;
           var envForced = Boolean(ts.dualBrainFrontdeskEnvForced);
           return (
             '<div class="card-flush" style="margin-bottom:16px" id="dualBrainFrontdeskCard">' +
             '<div class="row" style="padding:14px 18px;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center">' +
             '<div style="flex:1;min-width:240px"><strong style="font-size:14px">' + esc(t('双脑前台统筹模式', 'Dual-Brain Frontdesk Orchestration')) + '</strong>' +
             (envForced ? ' <span class="badge">' + esc(t('环境变量强制开启', 'Forced by env')) + '</span>' : '') +
-            '<div style="font-size:12px;color:var(--text-muted);margin-top:2px">' + esc(t('主线程仅负责快速回复与统筹协调，将耗时工具执行（命令、改代码、桌面/浏览器操作、长调研等）自动派发给独立后台工作子线程，避免主线程阻塞与上下文污染（默认关闭，建议配合强主模型或 JEV 决策模型启用）', 'Keeps the main thread focused on fast replies and coordination while automatically delegating heavy tool tasks (shell, code edits, desktop/browser automation, deep research) to isolated background workers (opt-in; recommended with a strong main model or JEV decision model)')) + '</div></div>' +
+            '<div style="font-size:12px;color:var(--text-muted);margin-top:2px">' + esc(t('主线程仅负责快速回复与统筹协调，将耗时工具执行（命令、改代码、桌面/浏览器操作、长调研等）自动派发给独立后台工作子线程，避免主线程阻塞与上下文污染（默认开启，可在此关闭或配合 JEV 决策模型使用）', 'Keeps the main thread focused on fast replies and coordination while automatically delegating heavy tool tasks (shell, code edits, desktop/browser automation, deep research) to isolated background workers (enabled by default; can be toggled off here or paired with a JEV decision model)')) + '</div></div>' +
             '<div class="row" style="gap:10px;align-items:center">' +
             switchHtml('dualBrainFrontdeskToggle', dbEnabled || envForced) +
             '<span style="font-size:12.5px">' + esc((dbEnabled || envForced) ? t('已启用', 'Enabled') : t('已关闭', 'Disabled')) + '</span>' +
@@ -10243,6 +10243,255 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
             } catch (e) { toast(e.message, 'danger'); }
           }
         });
+      };
+    }
+  }
+
+  /* ========================== LONG-TERM MEMORY & EXTERNAL PROVIDERS ========================== */
+
+  async function loadMemory() {
+    var r = await api('/memory/config');
+    state.memoryData = r || null;
+  }
+
+  function renderMemoryPage() {
+    var data = state.memoryData || {};
+    var cfg = data.config || {
+      enabled: true,
+      fallbackToChatModel: true,
+      extractFromCron: false,
+      extractFromGroupChat: true,
+      minNewTurns: 3,
+      idleSeconds: 90,
+      preCompactionFlush: true,
+      autoDreamEnabled: true,
+      dreamIdleMinutes: 120,
+      dreamIntervalHours: 24,
+      dreamMinNewItems: 12,
+      promptBudgetChars: 4000,
+      externalProvider: { provider: 'none', mode: 'recall_only', baseUrl: '', hasApiKey: false, apiKeyMasked: '', namespace: '', timeoutMs: 15000, allowLocalhost: true }
+    };
+    var ext = cfg.externalProvider || { provider: 'none', mode: 'recall_only', baseUrl: '', hasApiKey: false, apiKeyMasked: '', namespace: '', timeoutMs: 15000, allowLocalhost: true };
+    var stats = data.stats || { totalActive: 0, totalArchived: 0, totalSuperseded: 0, agentActive: 0, userActive: 0 };
+    var sr = data.scenarioRoute || null;
+    var defaultUrls = data.defaultBaseUrls || {
+      mem0: 'https://api.mem0.ai',
+      supermemory: 'https://api.supermemory.ai',
+      honcho: 'https://api.honcho.dev',
+      hindsight: 'http://127.0.0.1:8888'
+    };
+    var testRes = state.memoryTestResult;
+
+    var routeBadge = sr
+      ? '<span class="badge badge-ok">' + esc(sr.profileName || sr.profileId) + (sr.model ? ' · ' + esc(sr.model) : '') + '</span>'
+      : '<span class="badge badge-muted">' + esc(cfg.fallbackToChatModel !== false ? t('跟随对话模型（回退）', 'Fallback to chat model') : t('未配置记忆模型', 'Not configured')) + '</span>';
+
+    var testBadge = '';
+    if (testRes) {
+      testBadge = '<div style="margin-top:8px;padding:8px 12px;border-radius:10px;font-size:12.5px;border:1px solid ' +
+        (testRes.ok ? 'rgba(16,185,129,0.4)' : 'rgba(239,68,68,0.4)') +
+        ';background:' + (testRes.ok ? 'rgba(16,185,129,0.08)' : 'rgba(239,68,68,0.08)') + '">' +
+        '<strong>' + esc(testRes.ok ? t('连接成功', 'Connected') : t('连接失败', 'Failed')) + '</strong>' +
+        ' · ' + esc(String(testRes.latencyMs || 0)) + 'ms · ' + esc(testRes.detail || '') +
+        '</div>';
+    }
+
+    var providerHint = '';
+    if (ext.provider === 'mem0') providerHint = defaultUrls.mem0;
+    else if (ext.provider === 'supermemory') providerHint = defaultUrls.supermemory;
+    else if (ext.provider === 'honcho') providerHint = defaultUrls.honcho;
+    else if (ext.provider === 'hindsight') providerHint = defaultUrls.hindsight;
+
+    return (
+      '<section data-page="memory">' +
+      '<div class="page-header">' +
+        '<div>' +
+          '<h1 class="page-title">' + esc(t('长期记忆与外部提供商', 'Long-Term Memory & Providers')) + '</h1>' +
+          '<p class="page-sub">' + esc(t('管理自动记忆提炼、压缩前刷盘、Auto Dream 睡眠整理及可选外部记忆后端（Mem0 / Supermemory / Honcho / Hindsight）', 'Configure automatic memory extraction, pre-compaction flush, Auto Dream consolidation, and pluggable external memory providers.')) + '</p>' +
+        '</div>' +
+        '<div class="row" style="gap:8px">' +
+          '<button type="button" class="btn btn-secondary" id="memDreamRunBtn"' + (state.memoryDreamBusy ? ' disabled' : '') + '>' +
+            esc(state.memoryDreamBusy ? t('整理中…', 'Running…') : t('立即整理 (Auto Dream)', 'Run Auto Dream')) +
+          '</button>' +
+          '<button type="button" class="btn btn-primary" id="memSaveBtn"' + (state.memorySaving ? ' disabled' : '') + '>' +
+            esc(state.memorySaving ? t('保存中…', 'Saving…') : t('保存配置', 'Save Config')) +
+          '</button>' +
+        '</div>' +
+      '</div>' +
+
+      '<div class="grid-4" style="margin-bottom:14px">' +
+        '<div class="card"><div class="kpi-label">' + esc(t('活跃记忆条目', 'Active Memories')) + '</div><div class="kpi-value">' + esc(String(stats.totalActive || 0)) + '</div><div class="kpi-sub">Bot ' + esc(String(stats.agentActive || 0)) + ' · ' + esc(t('共享', 'Shared')) + ' ' + esc(String(stats.userActive || 0)) + '</div></div>' +
+        '<div class="card"><div class="kpi-label">' + esc(t('已替代 (Superseded)', 'Superseded')) + '</div><div class="kpi-value">' + esc(String(stats.totalSuperseded || 0)) + '</div><div class="kpi-sub">' + esc(t('软失效可溯源', 'Soft-replaced')) + '</div></div>' +
+        '<div class="card"><div class="kpi-label">' + esc(t('已归档 (Archived)', 'Archived')) + '</div><div class="kpi-value">' + esc(String(stats.totalArchived || 0)) + '</div><div class="kpi-sub">' + esc(t('RecallMemory 可查', 'Searchable')) + '</div></div>' +
+        '<div class="card"><div class="kpi-label">' + esc(t('记忆提炼模型路由', 'Extraction Model')) + '</div><div style="margin-top:6px">' + routeBadge + '</div><div class="kpi-sub" style="margin-top:6px"><a href="#models/scenarios" style="color:var(--accent);text-decoration:none">' + esc(t('前往场景路由配置 →', 'Configure scenario route →')) + '</a></div></div>' +
+      '</div>' +
+
+      '<div class="card" style="margin-bottom:14px">' +
+        '<div class="card-title">' + esc(t('自动提炼与生命周期 (Memory v2)', 'Automatic Extraction & Lifecycle')) + '</div>' +
+        '<div class="grid-2" style="gap:12px;margin-top:10px">' +
+          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memEnabled"' + (cfg.enabled !== false ? ' checked' : '') + ' /><span>' + esc(t('启用自动记忆提炼', 'Enable automatic memory extraction')) + '</span></label>' +
+          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memFallbackChat"' + (cfg.fallbackToChatModel !== false ? ' checked' : '') + ' /><span>' + esc(t('未指定记忆模型时回退到对话模型', 'Fallback to Bot chat model when no memory route is set')) + '</span></label>' +
+          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memPreCompaction"' + (cfg.preCompactionFlush !== false ? ' checked' : '') + ' /><span>' + esc(t('压缩上下文前强制刷盘 (Pre-Compaction Flush)', 'Pre-compaction memory flush')) + '</span></label>' +
+          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memAutoDream"' + (cfg.autoDreamEnabled !== false ? ' checked' : '') + ' /><span>' + esc(t('启用空闲睡眠整理 (Auto Dream)', 'Enable Auto Dream sleep-time consolidation')) + '</span></label>' +
+          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memFromCron"' + (cfg.extractFromCron ? ' checked' : '') + ' /><span>' + esc(t('从定时任务巡检中提炼（默认关闭防噪声）', 'Extract from cron automation turns')) + '</span></label>' +
+          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memFromGroup"' + (cfg.extractFromGroupChat !== false ? ' checked' : '') + ' /><span>' + esc(t('从群聊对话中提炼', 'Extract from group chat turns')) + '</span></label>' +
+        '</div>' +
+        '<div class="grid-3" style="gap:12px;margin-top:14px">' +
+          '<div class="field-group"><label class="field-label">' + esc(t('增量提炼最少轮数', 'Min new turns')) + '</label><input class="input" id="memMinTurns" type="number" min="1" max="20" value="' + esc(String(cfg.minNewTurns || 3)) + '" /></div>' +
+          '<div class="field-group"><label class="field-label">' + esc(t('提炼空闲防抖 (秒)', 'Idle debounce (s)')) + '</label><input class="input" id="memIdleSeconds" type="number" min="10" max="3600" value="' + esc(String(cfg.idleSeconds || 90)) + '" /></div>' +
+          '<div class="field-group"><label class="field-label">' + esc(t('工作记忆注入预算 (字符)', 'Prompt budget (chars)')) + '</label><input class="input" id="memBudgetChars" type="number" min="500" max="16000" value="' + esc(String(cfg.promptBudgetChars || 4000)) + '" /></div>' +
+          '<div class="field-group"><label class="field-label">' + esc(t('Dream 空闲阈值 (分钟)', 'Dream idle (min)')) + '</label><input class="input" id="memDreamIdleMin" type="number" min="5" max="1440" value="' + esc(String(cfg.dreamIdleMinutes || 120)) + '" /></div>' +
+          '<div class="field-group"><label class="field-label">' + esc(t('Dream 间隔周期 (小时)', 'Dream interval (h)')) + '</label><input class="input" id="memDreamIntervalH" type="number" min="1" max="168" value="' + esc(String(cfg.dreamIntervalHours || 24)) + '" /></div>' +
+          '<div class="field-group"><label class="field-label">' + esc(t('Dream 触发新增条数', 'Dream min new items')) + '</label><input class="input" id="memDreamMinItems" type="number" min="2" max="200" value="' + esc(String(cfg.dreamMinNewItems || 12)) + '" /></div>' +
+        '</div>' +
+      '</div>' +
+
+      '<div class="card">' +
+        '<div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">' +
+          '<div>' +
+            '<div class="card-title">' + esc(t('可插拔外部记忆提供商 (External Memory Provider)', 'External Memory Provider')) + '</div>' +
+            '<div style="font-size:12.5px;color:var(--text-secondary)">' + esc(t('默认使用内置 SQLite + FTS5 零依赖引擎；按需外接自托管或云端 Mem0 / Supermemory / Honcho / Hindsight。API Key 服务端 AES-256-GCM 加密存储。', 'Built-in SQLite + FTS5 works out of the box. Optionally connect Mem0, Supermemory, Honcho, or Hindsight. API keys are encrypted at rest.')) + '</div>' +
+          '</div>' +
+          '<button type="button" class="btn btn-secondary btn-sm" id="memTestProviderBtn">' + esc(t('测试连接', 'Test Connection')) + '</button>' +
+        '</div>' +
+        '<div class="grid-2" style="gap:12px">' +
+          '<div class="field-group"><label class="field-label">' + esc(t('提供商类型', 'Provider')) + '</label>' +
+            '<select class="select" id="memExtProvider">' +
+              '<option value="none"' + (ext.provider === 'none' ? ' selected' : '') + '>' + esc(t('仅使用内置 SQLite（禁用外部）', 'None (Built-in SQLite only)')) + '</option>' +
+              '<option value="mem0"' + (ext.provider === 'mem0' ? ' selected' : '') + '>Mem0</option>' +
+              '<option value="supermemory"' + (ext.provider === 'supermemory' ? ' selected' : '') + '>Supermemory</option>' +
+              '<option value="honcho"' + (ext.provider === 'honcho' ? ' selected' : '') + '>Honcho</option>' +
+              '<option value="hindsight"' + (ext.provider === 'hindsight' ? ' selected' : '') + '>Hindsight</option>' +
+            '</select>' +
+          '</div>' +
+          '<div class="field-group"><label class="field-label">' + esc(t('同步模式', 'Mode')) + '</label>' +
+            '<select class="select" id="memExtMode">' +
+              '<option value="recall_only"' + (ext.mode === 'recall_only' ? ' selected' : '') + '>' + esc(t('仅召回（只读，Recall only）', 'Recall only (read-only)')) + '</option>' +
+              '<option value="recall_and_write"' + (ext.mode === 'recall_and_write' ? ' selected' : '') + '>' + esc(t('召回并同步写入（Recall & Write）', 'Recall and write')) + '</option>' +
+            '</select>' +
+          '</div>' +
+          '<div class="field-group"><label class="field-label">' + esc(t('Base URL（留空使用官方默认地址）', 'Base URL (optional)')) + '</label>' +
+            '<input class="input mono" id="memExtBaseUrl" value="' + esc(ext.baseUrl || '') + '" placeholder="' + esc(providerHint || 'https://api.mem0.ai') + '" />' +
+          '</div>' +
+          '<div class="field-group"><label class="field-label">' + esc(t('命名空间 / Workspace / Bank（可选）', 'Namespace / Workspace / Bank')) + '</label>' +
+            '<input class="input mono" id="memExtNamespace" value="' + esc(ext.namespace || '') + '" placeholder="rokbot" />' +
+          '</div>' +
+          '<div class="field-group"><label class="field-label">' + esc(t('API Key（留空保持已存密钥）', 'API Key (leave blank to keep)')) + (ext.hasApiKey ? ' <span class="badge badge-ok" style="margin-left:4px">' + esc(ext.apiKeyMasked || t('已保存', 'Saved')) + '</span>' : '') + '</label>' +
+            '<div class="row" style="gap:6px"><input class="input mono" id="memExtApiKey" type="password" placeholder="' + esc(ext.hasApiKey ? t('••••••••（已加密保存）', '•••••••• (encrypted)') : t('输入 API Key', 'Enter API Key')) + '" />' +
+            (ext.hasApiKey ? '<label class="row" style="gap:4px;white-space:nowrap;font-size:12px"><input type="checkbox" id="memExtClearKey" />' + esc(t('清除', 'Clear')) + '</label>' : '') +
+            '</div>' +
+          '</div>' +
+          '<div class="field-group"><label class="field-label">' + esc(t('超时时间 (ms)', 'Timeout (ms)')) + '</label>' +
+            '<input class="input" id="memExtTimeout" type="number" min="2000" max="30000" value="' + esc(String(ext.timeoutMs || 15000)) + '" />' +
+          '</div>' +
+        '</div>' +
+        '<div style="margin-top:10px">' +
+          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memExtAllowLocal"' + (ext.allowLocalhost !== false ? ' checked' : '') + ' /><span>' + esc(t('允许访问本机 / 自托管地址（如 127.0.0.1:8888；仍屏蔽云元数据地址）', 'Allow localhost / self-hosted endpoints (cloud metadata IPs remain blocked)')) + '</span></label>' +
+        '</div>' +
+        testBadge +
+      '</div>' +
+      '</section>'
+    );
+  }
+
+  function readMemoryFormPayload() {
+    var apiKeyEl = document.getElementById('memExtApiKey');
+    var clearKeyEl = document.getElementById('memExtClearKey');
+    return {
+      enabled: Boolean((document.getElementById('memEnabled') || {}).checked),
+      fallbackToChatModel: Boolean((document.getElementById('memFallbackChat') || {}).checked),
+      preCompactionFlush: Boolean((document.getElementById('memPreCompaction') || {}).checked),
+      autoDreamEnabled: Boolean((document.getElementById('memAutoDream') || {}).checked),
+      extractFromCron: Boolean((document.getElementById('memFromCron') || {}).checked),
+      extractFromGroupChat: Boolean((document.getElementById('memFromGroup') || {}).checked),
+      minNewTurns: Number((document.getElementById('memMinTurns') || {}).value || 3),
+      idleSeconds: Number((document.getElementById('memIdleSeconds') || {}).value || 90),
+      promptBudgetChars: Number((document.getElementById('memBudgetChars') || {}).value || 4000),
+      dreamIdleMinutes: Number((document.getElementById('memDreamIdleMin') || {}).value || 120),
+      dreamIntervalHours: Number((document.getElementById('memDreamIntervalH') || {}).value || 24),
+      dreamMinNewItems: Number((document.getElementById('memDreamMinItems') || {}).value || 12),
+      externalProvider: {
+        provider: (document.getElementById('memExtProvider') || {}).value || 'none',
+        mode: (document.getElementById('memExtMode') || {}).value || 'recall_only',
+        baseUrl: ((document.getElementById('memExtBaseUrl') || {}).value || '').trim(),
+        namespace: ((document.getElementById('memExtNamespace') || {}).value || '').trim(),
+        timeoutMs: Number((document.getElementById('memExtTimeout') || {}).value || 15000),
+        allowLocalhost: Boolean((document.getElementById('memExtAllowLocal') || {}).checked),
+        apiKey: apiKeyEl ? apiKeyEl.value : '',
+        clearApiKey: Boolean(clearKeyEl && clearKeyEl.checked)
+      }
+    };
+  }
+
+  function bindMemoryEvents() {
+    var providerSel = document.getElementById('memExtProvider');
+    var baseUrlInput = document.getElementById('memExtBaseUrl');
+    if (providerSel && baseUrlInput) {
+      providerSel.onchange = function () {
+        var defaultUrls = (state.memoryData && state.memoryData.defaultBaseUrls) || {
+          mem0: 'https://api.mem0.ai',
+          supermemory: 'https://api.supermemory.ai',
+          honcho: 'https://api.honcho.dev',
+          hindsight: 'http://127.0.0.1:8888'
+        };
+        var p = providerSel.value || 'none';
+        baseUrlInput.placeholder = p === 'none' ? '' : (defaultUrls[p] || '');
+      };
+    }
+
+    var saveBtn = document.getElementById('memSaveBtn');
+    if (saveBtn) {
+      saveBtn.onclick = async function () {
+        state.memorySaving = true;
+        render();
+        try {
+          var payload = readMemoryFormPayload();
+          var r = await api('/memory/config', { method: 'PUT', body: JSON.stringify(payload) });
+          state.memoryData = Object.assign({}, state.memoryData || {}, { config: r.config, stats: r.stats });
+          toast(t('长期记忆配置已保存', 'Memory settings saved'), 'success');
+        } catch (e) {
+          toast((e && e.message) || t('保存失败', 'Save failed'), 'danger');
+        } finally {
+          state.memorySaving = false;
+          render();
+        }
+      };
+    }
+
+    var testBtn = document.getElementById('memTestProviderBtn');
+    if (testBtn) {
+      testBtn.onclick = async function () {
+        try {
+          var payload = readMemoryFormPayload();
+          var res = await api('/memory/provider/test', {
+            method: 'POST',
+            body: JSON.stringify(payload.externalProvider)
+          });
+          state.memoryTestResult = res;
+          toast(res.ok ? t('外部记忆服务连接成功', 'External provider connected') : (res.detail || t('连接失败', 'Connection failed')), res.ok ? 'success' : 'danger');
+        } catch (e) {
+          state.memoryTestResult = { ok: false, latencyMs: 0, detail: (e && e.message) || 'Test failed' };
+          toast((e && e.message) || t('测试失败', 'Test failed'), 'danger');
+        }
+        render();
+      };
+    }
+
+    var dreamBtn = document.getElementById('memDreamRunBtn');
+    if (dreamBtn) {
+      dreamBtn.onclick = async function () {
+        state.memoryDreamBusy = true;
+        render();
+        try {
+          var res = await api('/memory/dream', { method: 'POST', body: JSON.stringify({ force: true }) });
+          if (state.memoryData && res.stats) state.memoryData.stats = res.stats;
+          toast(t('Auto Dream 完成：扫描 ' + (res.scannedAgents || 0) + ' 个 Bot，合并 ' + (res.merged || 0) + '，替代 ' + (res.superseded || 0) + '，归档 ' + (res.archived || 0), 'Auto Dream done: scanned ' + (res.scannedAgents || 0) + ', merged ' + (res.merged || 0) + ', superseded ' + (res.superseded || 0) + ', archived ' + (res.archived || 0)), 'success');
+        } catch (e) {
+          toast((e && e.message) || t('整理失败', 'Dream failed'), 'danger');
+        } finally {
+          state.memoryDreamBusy = false;
+          render();
+        }
       };
     }
   }

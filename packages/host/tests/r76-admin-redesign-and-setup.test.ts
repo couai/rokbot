@@ -75,7 +75,7 @@ describe('r76 Admin UI 5-group redesign & integration', () => {
     expect(ADMIN_HTML).not.toMatch(/https?:\/\/(?:cdn\.|unpkg\.com|jsdelivr\.net|fonts\.googleapis\.com)/i);
   });
 
-  it('defines exact 5 nav groups and 14 unique page items with privacy toggle & mobile backdrop', () => {
+  it('defines exact 5 nav groups and 15 unique page items with privacy toggle & mobile backdrop', () => {
     const navGroupsMatch = ADMIN_SCRIPTS.match(/function navGroups\(\) \{[\s\S]*?\n  \}/);
     expect(navGroupsMatch).toBeTruthy();
     const fnBody = navGroupsMatch![0]!;
@@ -94,12 +94,12 @@ describe('r76 Admin UI 5-group redesign & integration', () => {
     const allIds = groups.flatMap((g) => g.items.map((it) => it.id));
     expect(allIds).toEqual([
       'overview', 'usage', 'tasks',
-      'models', 'media', 'connectors',
+      'models', 'media', 'memory', 'connectors',
       'bots', 'webhooks',
       'execution', 'devices', 'updates',
       'users', 'audit', 'diagnostics',
     ]);
-    expect(new Set(allIds).size).toBe(14);
+    expect(new Set(allIds).size).toBe(15);
 
     for (const id of allIds) {
       expect(ADMIN_HTML).toContain(`data-page="${id}"`);
@@ -124,7 +124,7 @@ describe('r76 Admin UI 5-group redesign & integration', () => {
       modelsSubTab: 'providers',
     };
     const VALID_PAGES = [
-      'overview', 'usage', 'tasks', 'bots', 'models', 'media',
+      'overview', 'usage', 'tasks', 'bots', 'models', 'media', 'memory',
       'connectors', 'webhooks', 'execution', 'devices', 'updates',
       'users', 'audit', 'diagnostics',
     ];

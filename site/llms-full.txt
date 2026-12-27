@@ -2,16 +2,22 @@
 
 RokBot is a private, self-hosted multi-bot AI workspace licensed under AGPL-3.0-or-later + No Claude (commercial licenses available).
 
-## Key Capabilities
-1. Point & Chat & Floating Desktop Bot: Transparent click-through desktop Bot with 0-offset searchable right-click menu; `Option + Space` global screen pick (including RokBot's own windows), `Tab` Bot switch, dedicated Desktop Quick Access menu, hold-key pick trigger, voice input/calls, and interactive zoom lightbox.
-2. Live Screen-Vision Voice & Floating CallBar: Low-latency VAD calls with live screen vision, click-through top CallBar preserving multi-turn transcripts, in-call task cancellation, auto-redial, mic stall diagnostics, iOS hardware AEC, and streaming dictation.
-3. Multi-Bot Teams & Durable Memory: Specialized bots with living organic avatars, group rooms with `@mention` delegation, persistent Markdown memory, FTS5 message/media search, `Cmd/Ctrl+L` quote composer, and fuzzy Settings search.
-4. Sandboxed Cloud Computers (`boxd`), Shared Browser & Native CUA v2: Isolated Debian Linux desktops with LibreOffice, stealth Chromium/Playwright, Shared Browser local-to-cloud login sync, Instabox 30-min idle auto-suspend, up to 8 Fork desktops, noVNC takeover, `cua_batch` local automation, live stop card, and transparent floating approvals.
-5. OAuth 2.1 DCR & Adaptive Routing: API keys and OAuth 2.1 DCR login (OpenAI, Claude, Gemini, GitHub Copilot, Qwen, custom endpoints) with in-chat auth cards, up to 12 fallbacks, and adaptive decision model routing.
-6. Interactive Canvas Annotations, VMPrint PDF & Oasis: Pin/region/text-selection Canvas feedback cards sent back to Bots, in-process VMPrint vector PDF (works in No-Box mode), and optional Oasis L1 zero-screenshot browser.
-7. 7-Mode Visual Routines, Unlimited Uploads & Strict Multi-Tenant Privacy: Visual routine scheduler across all 6 platforms (no raw Cron), visual Webhook header/secret editor, unlimited streaming file uploads (removed 25MB limit), and strict data-plane / control-plane multi-tenant isolation.
-8. Unified Plugin Platform v2 & Detached Workbenches: Third-party HTTPS registries, live reload, built-in override with one-click revert, Bot-wake triggers, and detached always-on-top Coding Workbench (Codex / Claude Code) & `agy-remote` windows.
-9. Native Cross-Platform Clients, Tailcat & Delta OTA: Web, Electron Desktop, Android (Kotlin + Jetpack Compose), and iOS (SwiftUI, TestFlight public beta open) with 38 locales, fast reconnect, mobile video pinch-to-zoom, Tailcat QR-paired remote access, and Cloudflare R2 `RBDELTA1` delta OTA (including Linux AppImage/deb auto-update).
+## Key Capabilities (RokBot 0.3)
+1. Proactive Incoming Voice Calls & Barge-In ASR: Opt-in Bot-initiated calls on desktop and mobile, barge-in speech recognition that keeps opening words intact, isolated voice workers, click-through top CallBar preserving multi-turn transcripts, in-call task cancellation, auto-redial, mic stall diagnostics, iOS hardware AEC, and streaming dictation.
+2. Dual-Brain Non-Blocking Chat & Flicker-Free Task Capsule: Frontdesk responds immediately while heavy tools run in the background, ~200ms 4-way running-turn interjection (`continue`, `redirect`, `pause`, `answer`), and a steady Task Capsule popover tracking live steps without flicker.
+3. Teach-by-Demonstration & Watch-Along Screen Memory: Simultaneous screen recording, voice narration, and pen drawing/annotations compiled into reusable saveable skills, paired with Watch-Along screen memory during calls.
+4. Smart Home-Screen Widgets & Lock-Screen Live Updates: Rotating 4×2 and 2×2 widgets on iOS (WidgetKit) and Android (Glance), plus iOS Dynamic Island and Android Live Updates showing live task progress and one-tap approvals.
+5. Unified Coding Workbench & MCP Bridge: Manage coding sessions across Desktop and Mobile remote with live terminal streaming, diff review, and ACP integration, alongside a Unified MCP Bridge settings panel.
+6. Background Non-Intrusive CUA & Per-Computer Permissions: Uses `trycua cua-driver` (`axPress`) to click, fill, and submit forms in background windows without stealing your mouse pointer, plus per-computer permission controls, `cua_batch`, live stop card, and transparent floating approvals.
+7. Multi-Thread Contexts, 99% KV Cache & Memory v2: Separate main and worker context threads with scoped compaction, ~99% cross-turn KV cache hit rates / ~0.3s local TTFT, Memory v2 & encrypted Vault, group rooms with `@mention` delegation, FTS5 message/media search, and `Cmd/Ctrl+L` quote composer.
+8. Point & Chat, Floating Desktop Bot & Cloud Computers (`boxd`): Transparent click-through desktop Bot with 0-offset searchable right-click menu; `Option + Space` global screen pick, `Tab` Bot switch, and isolated Debian Linux desktops with LibreOffice, stealth Chromium/Playwright, Shared Browser login sync, Instabox 30-min idle auto-suspend, up to 8 Fork desktops, and noVNC takeover.
+9. OAuth 2.1 DCR, Canvas Annotations, Routines & Multi-Tenant Privacy: API keys and OAuth 2.1 DCR logins with up to 12 fallbacks, adaptive decision routing, pin/region/text Canvas feedback cards, in-process VMPrint vector PDF, optional Oasis L1 zero-screenshot browser, 7-mode visual routines, unlimited streaming file uploads, and strict data-plane / control-plane multi-tenant isolation.
+10. Native Cross-Platform Clients, Tailcat & Delta OTA: Web, Electron Desktop, Android (Kotlin + Jetpack Compose), and iOS (SwiftUI, TestFlight public beta open) with 38 locales, fast reconnect, mobile video pinch-to-zoom, Tailcat QR-paired remote access, Plugin Platform v2, and Cloudflare R2 `RBDELTA1` delta OTA (including Linux AppImage/deb auto-update).
+
+## Promo Films (1080p)
+- RokBot 0.3 Launch Film (primary): https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.3.0 (EN, 1:40) / https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=0.3.0 (ZH, 1:38)
+- RokBot 0.2 Film (archive): https://rokbot.cosfoc.com/media/rokbot-intro-v02.mp4?v=0.2.0 (EN, 1:24) / https://rokbot.cosfoc.com/media/rokbot-intro-v02-zh.mp4?v=0.2.0 (ZH, 1:22)
+- RokBot 0.1 Intro Film (archive): https://rokbot.cosfoc.com/media/rokbot-intro-v1.mp4?v=1.0 (EN, 1:32) / https://rokbot.cosfoc.com/media/rokbot-intro-v1-zh.mp4?v=1.0 (ZH, 1:31)
 
 ## Quick Start (4 Deployment Modes)
 Modes (`ROKBOT_BOX_MODE`): `local` (2C/4G+, Docker Box), `host` (1C/512M+, no Docker), `remote` (Host 1C/512M + remote/Instabox with 30m idle suspend), `none` (1C/512M pure chat/voice/Canvas/VMPrint PDF). Bot prompts and toolsets adapt dynamically when switching modes.
@@ -34,4 +40,4 @@ Default ports:
 - GitHub Releases (full installers + SHA256SUMS.txt): https://github.com/hongfaqiu/rokbot/releases/latest
 - iOS TestFlight Public Beta (Open): https://testflight.apple.com/join/fkxkCeAz
 - Cloudflare R2 CDN (latest builds + RBDELTA1 incremental patches): https://updates.rokbot.cosfoc.com/
-- Current live versions: Desktop/Web `v0.2.1`, Host `v0.2.1`, Android `v0.2.1`, iOS `v0.2.0`.
+- Current live versions: Desktop/Web `v0.3.0`, Host `v0.3.0`, Android `v0.3.0`, iOS `v0.2.0` (Build 58).

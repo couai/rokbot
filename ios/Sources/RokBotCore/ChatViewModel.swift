@@ -2362,12 +2362,22 @@ public final class ChatViewModel {
         }
     }
 
+    public func syncActiveProgressFromAgent(_ progress: AgentActiveProgress?) {
+        if activeProgress == progress { return }
+        activeProgress = progress
+        taskProgressText = progress?.currentStep ?? progress?.title ?? progress?.summary ?? progress?.headline
+        recomputeBackgroundTasks()
+    }
+
     private func recomputeBackgroundTasks() {
         let runningSubagents = entries.filter {
             $0.kind == "subagent" && ($0.subagentStatus == "running" || $0.subagentStatus == "pending")
         }.count
         if let prog = activeProgress {
-            let bgCount = max(0, prog.runningWorkers) + max(0, prog.runningJobs)
+            let explicitBg = max(0, prog.runningWorkers) + max(0, prog.runningJobs)
+            let isWorkerLane = prog.phase?.lowercased() == "working" &&
+                (prog.lane?.lowercased() == "worker" || prog.kind?.lowercased() == "workers")
+            let bgCount = max(explicitBg, prog.workersPreview.count, isWorkerLane ? 1 : 0)
             let needsAttention = prog.pendingApprovals > 0 || prog.planStatus == "awaiting_approval" || prog.goalStatus == "blocked"
             let hasActiveGoal = prog.goalStatus == "active"
             let hasLiveStep = isRunning && prog.liveStepIndex != nil

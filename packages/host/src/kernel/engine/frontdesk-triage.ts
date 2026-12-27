@@ -23,7 +23,8 @@ export type RunningInterjectionKind =
   | 'STATUS_CHECK'
   | 'ABORT_AND_PIVOT'
   | 'APPEND_CONTEXT'
-  | 'UNRELATED_CHAT';
+  | 'UNRELATED_CHAT'
+  | 'NEW_TASK';
 
 export type TurnDispatchLane =
   | 'DIRECT_CHAT'
@@ -68,7 +69,7 @@ const CONTINUE_WORKER_EN_RE =
   /\b(?:continue|keep going|also fix|also add|follow up|that task|the previous|same branch|same file|commit it|push it|merge it|re-?run|retry)\b/i;
 
 const WORKER_EXEC_HINT_RE =
-  /(?:写代码|改代码|重构|修复|排查|调试|运行测试|跑测试|编译|构建|部署|打包|安装|卸载|执行命令|终端|脚本|创建文件|编辑文件|修改文件|打开应用|点击|截屏|操作桌面|操作电脑|控制电脑|浏览器自动化|登录网站|填写表单|拉取|提交|推送|开\s*pr|squash|merge|refactor|debug|implement|patch|edit file|write file|run tests?|build|deploy|compile|ssh|docker|curl|git\s+|click|screenshot|desktop|browser automation|multi-step|benchmark|延迟测试|测一下|测下)/i;
+  /(?:写代码|改代码|重构|修复|排查|调试|运行测试|跑测试|编译|构建|部署|打包|安装|卸载|执行命令|终端|脚本|创建文件|编辑文件|修改文件|打开应用|点击|截屏|操作桌面|操作电脑|控制电脑|浏览器自动化|登录网站|填写表单|拉取|提交|推送|开\s*pr|仓库|代码库|版本|发布说明|更新内容|更新日志|提交记录|帖子|论坛|主页|账号|反重力|\bagy\b|会话记录|在做什么任务|在跑什么|登录态|ego-browser|小红书|linux\.?do|squash|merge|refactor|debug|implement|patch|edit file|write file|run tests?|build|deploy|compile|ssh|docker|curl|git\s+|changelog|release notes|commits?|tags?|click|screenshot|desktop|browser automation|multi-step|benchmark|延迟测试|测一下|测下)/i;
 
 const FAST_READ_HINT_RE =
   /(?:查一下|搜一下|搜索|看看天气|最新新闻|查文档|读一下|总结一下网页|打开链接|回忆|记忆里|笔记里|待办|日程|任务列表|有哪些|是什么时候|多少|what is|search for|look up|check my notes|recall|list tasks|weather|latest news|read this url|summarize this link)/i;
@@ -109,9 +110,14 @@ export const FRONTDESK_SLIM_TOOLS: ReadonlySet<string> = new Set([
   'ReactToMessage',
   'SendVoiceNote',
   'GenerateImage',
+  'GenerateVideo',
+  'render_pdf',
+  'send_file',
+  'box_send_file',
   'render_card',
   'emit_widget',
   'emit_user_form',
+  'ListAgents',
   'RecallMemory',
   'UpdateMemory',
   'ListTrackedTasks',
@@ -129,14 +135,12 @@ export const FRONTDESK_SLIM_TOOLS: ReadonlySet<string> = new Set([
   'CheckWorkerStatus',
   'MessageWorker',
   'CancelWorker',
-  'list_subagents',
-  'await_subagent',
-  'message_subagent',
-  'stop_subagent',
 ]);
 
 const WORKER_CORE_KEEP_TOOLS: ReadonlySet<string> = new Set([
   'SendToUser',
+  'send_file',
+  'box_send_file',
   'ReadSpilledOutput',
   'ToolSearch',
   'ListAttachments',
@@ -221,10 +225,11 @@ export async function classifyRunningTurnInterjection(params: {
     const res = await params.decisionProvider.decide({
       instruction: [
         'A bot is currently executing a task for the user. Classify the user\'s new message into exactly ONE label:',
-        '- STATUS_CHECK: asking about progress, ETA, or current status.',
+        '- NEW_TASK: asking the bot to look up, inspect, check, or perform a separate/independent task or query about a different topic, bot, tool, or project (e.g., while checking linux.do the user asks "反重力现在在做什么任务" or "顺便查一下天气").',
+        '- APPEND_CONTEXT: adding requirements, clarifying, or modifying instructions for the active task itself.',
+        '- UNRELATED_CHAT: ONLY pure casual chat, greeting, or sharing a brief update that needs NO tools and NO action (e.g. "tts已经好了", "晚安", "谢谢", "对了明天会议是几点来着" when no tool action is requested).',
+        '- STATUS_CHECK: ONLY when directly asking for progress/ETA on the currently running task itself (e.g. "进展如何", "好了吗", "how is it going?", "done yet?"). NEVER choose STATUS_CHECK when the user names a different bot, tool, or entity.',
         '- ABORT_AND_PIVOT: asking to stop, cancel, skip the current slow step, or switch approach immediately.',
-        '- APPEND_CONTEXT: adding requirements, clarifying, or modifying the active task.',
-        '- UNRELATED_CHAT: casual small talk or a quick unrelated question that should get a fast side reply without interrupting the task.',
         'Reply with only the label.',
       ].join('\n'),
       input: [
@@ -234,12 +239,13 @@ export async function classifyRunningTurnInterjection(params: {
       ]
         .filter(Boolean)
         .join('\n'),
-      candidates: ['STATUS_CHECK', 'ABORT_AND_PIVOT', 'APPEND_CONTEXT', 'UNRELATED_CHAT'],
+      candidates: ['NEW_TASK', 'APPEND_CONTEXT', 'UNRELATED_CHAT', 'STATUS_CHECK', 'ABORT_AND_PIVOT'],
       timeoutMs: clampTimeoutMs(params.timeoutMs),
       signal: params.signal,
     });
     const label = res.label;
     if (
+      label === 'NEW_TASK' ||
       label === 'STATUS_CHECK' ||
       label === 'ABORT_AND_PIVOT' ||
       label === 'APPEND_CONTEXT' ||
@@ -557,8 +563,8 @@ export function formatPersonaStatusReply(params: {
       const act = w.lastActivity ? ` · ${w.lastActivity}` : '';
       lines.push(
         isZh
-          ? `后台任务 \`${w.id.slice(-6)}\`：${title}${act}（已 ${sec}s）`
-          : `Worker \`${w.id.slice(-6)}\`: ${title}${act} (${sec}s)`,
+          ? `正在处理（${w.id.slice(-6)}）：${title}${act}（已 ${sec}s）`
+          : `Working (${w.id.slice(-6)}): ${title}${act} (${sec}s)`,
       );
     }
   }
@@ -567,30 +573,30 @@ export function formatPersonaStatusReply(params: {
   if (isZh) {
     switch (archetype) {
       case 'companion':
-        return `在忙着呢，给你汇报一下～\n${detail}\n要是等急了，跟我说声「停」或「换方式」我马上调整。`;
+        return `在忙着呢，给你汇报一下～\n${detail}`;
       case 'coach':
-        return `进度同步一下，正在推进中：\n${detail}\n想提速或换思路的话随时说「换方式」。`;
+        return `进度同步一下，正在推进中：\n${detail}`;
       case 'researcher':
-        return `当前执行状态：\n${detail}\n完成后会整理结论反馈；如需中止当前步骤可说「停」。`;
+        return `当前进度：\n${detail}\n弄完马上整理发你。`;
       case 'concise':
         return `${detail}`;
       case 'executive':
       default:
-        return `正在执行中：\n${detail}\n完成后会直接汇报，如需打断当前步骤可说「停」或「换方式」。`;
+        return `正在处理中：\n${detail}\n好了马上发你。`;
     }
   }
   switch (archetype) {
     case 'companion':
-      return `Still on it! Here's where things stand:\n${detail}\nSay "stop" or "try another way" if you'd like me to switch gears.`;
+      return `Still on it! Here's where things stand:\n${detail}`;
     case 'coach':
-      return `Quick progress check:\n${detail}\nSay "try another way" anytime if you want to speed it up.`;
+      return `Quick progress check:\n${detail}`;
     case 'researcher':
-      return `Current execution state:\n${detail}\nI'll synthesize the results once finished; say "stop" to interrupt the active step.`;
+      return `Current progress:\n${detail}\nI'll share the findings once finished.`;
     case 'concise':
       return `${detail}`;
     case 'executive':
     default:
-      return `In progress:\n${detail}\nI'll report back when done — say "stop" or "try another way" to interrupt.`;
+      return `In progress:\n${detail}\nI'll report back as soon as it's done.`;
   }
 }
 

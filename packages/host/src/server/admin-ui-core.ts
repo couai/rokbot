@@ -154,7 +154,7 @@ export const ADMIN_UI_CORE_JS = `
   }
 
   var VALID_PAGES = [
-    'overview', 'usage', 'tasks', 'bots', 'models', 'media',
+    'overview', 'usage', 'tasks', 'bots', 'models', 'media', 'memory',
     'connectors', 'webhooks', 'execution', 'devices', 'updates',
     'users', 'audit', 'diagnostics'
   ];
@@ -216,6 +216,10 @@ export const ADMIN_UI_CORE_JS = `
     profileTestResults: {},
     mediaConfig: null,
     mediaTestResults: {},
+    memoryData: null,
+    memoryTestResult: null,
+    memorySaving: false,
+    memoryDreamBusy: false,
     connectors: [],
     connectorCatalog: BUILTIN_CONNECTOR_CATALOG,
     connectorCategory: 'all',

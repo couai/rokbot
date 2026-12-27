@@ -36,9 +36,11 @@
 		A9EAE346E6225E64E7E7E751 /* RichCardViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0EBC38D6CF7126D182DBBCFB /* RichCardViews.swift */; };
 		C2A313FF218DC99CA39807B2 /* RokBotApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73502310076D97A625073B6C /* RokBotApp.swift */; };
 		31876122D4A89B133E8DF8B1 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E31AAFE485E043C801E4D669 /* SettingsView.swift */; };
+		A4FCAA613FCF1F0F3AF01EBF /* SharedMemorySettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40A4AE8578C2ED769B12EB7E /* SharedMemorySettingsView.swift */; };
 		4F1EC0F44B9CF3B69629D3D3 /* ThemeComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18A11E6D6B636A206255CD72 /* ThemeComponents.swift */; };
 		4F6F327D796B58BB2F4F3A66 /* UsageReportView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D0BD4EF8E6AF4A182534D01 /* UsageReportView.swift */; };
 		FD66024393E08AA8E0875DCA /* VNCWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41240DA90E55B7A7405F48D1 /* VNCWebView.swift */; };
+		ED029E58E702F64F7B0F6A1D /* VaultSecretsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8764900335B49BFC213DB463 /* VaultSecretsView.swift */; };
 		810984ECCC743774A9B46EAB /* VoiceCallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E6D4E77BEB55BACC60027A5 /* VoiceCallView.swift */; };
 		DBF3A4DF59FED52E95A13AE4 /* WelcomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A935DDA71215BF3904FDF195 /* WelcomeView.swift */; };
 		D67BCB13B6D121FF16E93F08 /* WidgetStyleSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7BEEE82463968D3EB511F1B /* WidgetStyleSettingsView.swift */; };
@@ -107,9 +109,11 @@
 		0EBC38D6CF7126D182DBBCFB /* RichCardViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RichCardViews.swift"; sourceTree = "<group>"; };
 		73502310076D97A625073B6C /* RokBotApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RokBotApp.swift"; sourceTree = "<group>"; };
 		E31AAFE485E043C801E4D669 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SettingsView.swift"; sourceTree = "<group>"; };
+		40A4AE8578C2ED769B12EB7E /* SharedMemorySettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SharedMemorySettingsView.swift"; sourceTree = "<group>"; };
 		18A11E6D6B636A206255CD72 /* ThemeComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ThemeComponents.swift"; sourceTree = "<group>"; };
 		8D0BD4EF8E6AF4A182534D01 /* UsageReportView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "UsageReportView.swift"; sourceTree = "<group>"; };
 		41240DA90E55B7A7405F48D1 /* VNCWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VNCWebView.swift"; sourceTree = "<group>"; };
+		8764900335B49BFC213DB463 /* VaultSecretsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VaultSecretsView.swift"; sourceTree = "<group>"; };
 		4E6D4E77BEB55BACC60027A5 /* VoiceCallView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VoiceCallView.swift"; sourceTree = "<group>"; };
 		A935DDA71215BF3904FDF195 /* WelcomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WelcomeView.swift"; sourceTree = "<group>"; };
 		A7BEEE82463968D3EB511F1B /* WidgetStyleSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WidgetStyleSettingsView.swift"; sourceTree = "<group>"; };
@@ -196,9 +200,11 @@
 				0EBC38D6CF7126D182DBBCFB /* RichCardViews.swift */,
 				73502310076D97A625073B6C /* RokBotApp.swift */,
 				E31AAFE485E043C801E4D669 /* SettingsView.swift */,
+				40A4AE8578C2ED769B12EB7E /* SharedMemorySettingsView.swift */,
 				18A11E6D6B636A206255CD72 /* ThemeComponents.swift */,
 				8D0BD4EF8E6AF4A182534D01 /* UsageReportView.swift */,
 				41240DA90E55B7A7405F48D1 /* VNCWebView.swift */,
+				8764900335B49BFC213DB463 /* VaultSecretsView.swift */,
 				4E6D4E77BEB55BACC60027A5 /* VoiceCallView.swift */,
 				A935DDA71215BF3904FDF195 /* WelcomeView.swift */,
 				A7BEEE82463968D3EB511F1B /* WidgetStyleSettingsView.swift */,
@@ -382,9 +388,11 @@
 				A9EAE346E6225E64E7E7E751 /* RichCardViews.swift in Sources */,
 				C2A313FF218DC99CA39807B2 /* RokBotApp.swift in Sources */,
 				31876122D4A89B133E8DF8B1 /* SettingsView.swift in Sources */,
+				A4FCAA613FCF1F0F3AF01EBF /* SharedMemorySettingsView.swift in Sources */,
 				4F1EC0F44B9CF3B69629D3D3 /* ThemeComponents.swift in Sources */,
 				4F6F327D796B58BB2F4F3A66 /* UsageReportView.swift in Sources */,
 				FD66024393E08AA8E0875DCA /* VNCWebView.swift in Sources */,
+				ED029E58E702F64F7B0F6A1D /* VaultSecretsView.swift in Sources */,
 				810984ECCC743774A9B46EAB /* VoiceCallView.swift in Sources */,
 				DBF3A4DF59FED52E95A13AE4 /* WelcomeView.swift in Sources */,
 				D67BCB13B6D121FF16E93F08 /* WidgetStyleSettingsView.swift in Sources */,
@@ -455,7 +463,7 @@
 				CODE_SIGN_ENTITLEMENTS = App/RokBot.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = 33R6USA42W;
-				CURRENT_PROJECT_VERSION = 57;
+				CURRENT_PROJECT_VERSION = 59;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -489,7 +497,7 @@
 				CODE_SIGN_ENTITLEMENTS = App/RokBot.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = 33R6USA42W;
-				CURRENT_PROJECT_VERSION = 57;
+				CURRENT_PROJECT_VERSION = 59;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -522,7 +530,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = WidgetExtension/RokBotWidgetExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 57;
+				CURRENT_PROJECT_VERSION = 59;
 				DEVELOPMENT_TEAM = 33R6USA42W;
 				ENABLE_DEBUG_DYLIB = NO;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -549,7 +557,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = WidgetExtension/RokBotWidgetExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 57;
+				CURRENT_PROJECT_VERSION = 59;
 				DEVELOPMENT_TEAM = 33R6USA42W;
 				ENABLE_DEBUG_DYLIB = NO;
 				GENERATE_INFOPLIST_FILE = NO;

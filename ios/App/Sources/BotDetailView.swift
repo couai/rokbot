@@ -218,6 +218,7 @@ struct BotDetailView: View {
     @State private var showToolPermissionsSheet = false
     @State private var showSkillsSheet = false
     @State private var showMemorySheet = false
+    @State private var showVaultSheet = false
     @State private var showDeleteConfirm = false
     @State private var showCompactConfirm = false
     @State private var isCompacting = false
@@ -596,6 +597,15 @@ struct BotDetailView: View {
                             }
                             RokBotDivider()
                             detailRow(
+                                icon: "key.fill",
+                                title: L10n.t("密钥保险库", "Vault Secrets"),
+                                trailing: nil,
+                                palette: p
+                            ) {
+                                showVaultSheet = true
+                            }
+                            RokBotDivider()
+                            detailRow(
                                 icon: "paintpalette",
                                 title: L10n.t("外观样式", "Appearance Style"),
                                 trailing: L10n.isChinese ? resolvedStyle.nameZh : resolvedStyle.nameEn,
@@ -874,6 +884,9 @@ struct BotDetailView: View {
         }
         .sheet(isPresented: $showMemorySheet) {
             BotMemorySheet(vm: vm)
+        }
+        .sheet(isPresented: $showVaultSheet) {
+            VaultSecretsView(session: session, initialAgentId: agentId, isPresentedAsSheet: true)
         }
         .fullScreenCover(item: $vncPayload) { payload in
             VNCWebViewSheet(
@@ -4349,9 +4362,13 @@ private struct BotMemorySheet: View {
     @State private var draftContent: String = ""
     @State private var didHydrate = false
     @State private var savedBanner = false
+    @State private var itemTab: String = "active"
 
     var body: some View {
         let p = RokBotPalette.forScheme(scheme)
+        let activeItems = vm.memoryDocument.items.filter { $0.status == "active" }
+        let archivedItems = vm.memoryDocument.items.filter { $0.status == "archived" || $0.status == "superseded" }
+        let visibleItems = itemTab == "active" ? activeItems : archivedItems
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -4380,25 +4397,136 @@ private struct BotMemorySheet: View {
                         .transition(.opacity)
                     }
 
-                    if !vm.memoryDocument.items.isEmpty {
-                        Text(L10n.t("结构化记忆条目", "Memory Entries"))
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(p.textSecondary)
-                            .padding(.leading, 4)
-
+                    if !vm.memoryDocument.readOnly {
                         RokBotCardGroup {
-                            ForEach(Array(vm.memoryDocument.items.enumerated()), id: \.element.id) { idx, entry in
-                                if idx > 0 { RokBotDivider() }
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(entry.kind.uppercased())
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(p.textSecondary)
-                                    Text(entry.content)
-                                        .font(.system(size: 14))
+                            Toggle(
+                                L10n.t("自动从对话提炼记忆", "Auto-extract from chats"),
+                                isOn: Binding(
+                                    get: { vm.memoryDocument.learnEnabled },
+                                    set: { next in Task { await vm.toggleMemoryLearnEnabled(next) } }
+                                )
+                            )
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            RokBotDivider()
+                            HStack(spacing: 10) {
+                                Button {
+                                    RokBotHaptics.lightClick()
+                                    Task { await vm.extractMemoryNow() }
+                                } label: {
+                                    Label(L10n.t("立即提炼", "Extract Now"), systemImage: "sparkles")
+                                        .font(.system(size: 13, weight: .medium))
                                         .foregroundStyle(p.textPrimary)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 8)
+                                        .background(p.bgSurface2)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
-                                .padding(14)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .buttonStyle(.plain)
+                                .disabled(vm.isLoadingMemory)
+
+                                Button {
+                                    RokBotHaptics.lightClick()
+                                    Task { await vm.runMemoryDream() }
+                                } label: {
+                                    Label(L10n.t("整理记忆", "Auto Dream"), systemImage: "brain.head.profile")
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(p.textPrimary)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 8)
+                                        .background(p.bgSurface2)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(vm.isLoadingMemory)
+                            }
+                            .padding(12)
+                        }
+                    }
+
+                    if !vm.memoryDocument.items.isEmpty {
+                        RokBotSegmentedTabs(
+                            options: [
+                                RokBotSegmentedTabOption(value: "active", label: L10n.t("活跃 (\(activeItems.count))", "Active (\(activeItems.count))")),
+                                RokBotSegmentedTabOption(value: "archived", label: L10n.t("归档 (\(archivedItems.count))", "Archive (\(archivedItems.count))")),
+                            ],
+                            selection: $itemTab,
+                            isCompact: true
+                        )
+
+                        if !visibleItems.isEmpty {
+                            RokBotCardGroup {
+                                ForEach(Array(visibleItems.enumerated()), id: \.element.id) { idx, entry in
+                                    if idx > 0 { RokBotDivider() }
+                                    HStack(alignment: .top, spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            HStack(spacing: 6) {
+                                                Text(entry.category.uppercased())
+                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                                    .foregroundStyle(p.textSecondary)
+                                                if entry.pinned {
+                                                    Image(systemName: "pin.fill")
+                                                        .font(.system(size: 10))
+                                                        .foregroundStyle(p.textPrimary)
+                                                }
+                                                if entry.status == "superseded" {
+                                                    Text(L10n.t("已替代", "Superseded"))
+                                                        .font(.system(size: 10))
+                                                        .foregroundStyle(p.textMuted)
+                                                }
+                                            }
+                                            Text(entry.content)
+                                                .font(.system(size: 14))
+                                                .foregroundStyle(p.textPrimary)
+                                        }
+                                        Spacer(minLength: 4)
+                                        if !vm.memoryDocument.readOnly {
+                                            HStack(spacing: 2) {
+                                                if itemTab == "active" {
+                                                    Button {
+                                                        Task { await vm.toggleMemoryItemPin(entry) }
+                                                    } label: {
+                                                        Image(systemName: entry.pinned ? "pin.slash" : "pin")
+                                                            .font(.system(size: 13))
+                                                            .foregroundStyle(p.textSecondary)
+                                                            .frame(width: 28, height: 28)
+                                                    }
+                                                    .buttonStyle(.plain)
+                                                    Button {
+                                                        Task { await vm.setMemoryItemStatus(entry, status: "archived") }
+                                                    } label: {
+                                                        Image(systemName: "archivebox")
+                                                            .font(.system(size: 13))
+                                                            .foregroundStyle(p.textSecondary)
+                                                            .frame(width: 28, height: 28)
+                                                    }
+                                                    .buttonStyle(.plain)
+                                                } else {
+                                                    Button {
+                                                        Task { await vm.setMemoryItemStatus(entry, status: "active") }
+                                                    } label: {
+                                                        Image(systemName: "arrow.uturn.backward")
+                                                            .font(.system(size: 13))
+                                                            .foregroundStyle(p.textSecondary)
+                                                            .frame(width: 28, height: 28)
+                                                    }
+                                                    .buttonStyle(.plain)
+                                                }
+                                                Button {
+                                                    Task { await vm.deleteMemoryItem(entry) }
+                                                } label: {
+                                                    Image(systemName: "trash")
+                                                        .font(.system(size: 13))
+                                                        .foregroundStyle(p.danger)
+                                                        .frame(width: 28, height: 28)
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
+                                    }
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
                         }
                     }

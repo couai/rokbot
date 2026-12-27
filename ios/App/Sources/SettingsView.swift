@@ -90,7 +90,7 @@ struct SettingsView: View {
     }
 
     enum SettingsPage: String, Hashable {
-        case account, usage, autoReview, plugins, connectors, avatarStyle, widgetStyle, computers, timezone, migrate, models, suggestions, proactive, taskProgress, notifications, appearance, language, haptics, context, library, connection, diagnostics, updates, about
+        case account, usage, autoReview, vault, memory, plugins, connectors, avatarStyle, widgetStyle, computers, timezone, migrate, models, suggestions, proactive, taskProgress, notifications, appearance, language, haptics, context, library, connection, diagnostics, updates, about
     }
 
     private var accountDisplayName: String {
@@ -335,6 +335,19 @@ struct SettingsView: View {
                                     .id("auto-review")
                                     .background(highlightBg("auto-review", palette: p))
                                 }
+
+                                RokBotDivider()
+
+                                navSubtitleRow(
+                                    title: L10n.t("密钥保险库", "Vault Secrets"),
+                                    subtitle: L10n.t("加密环境变量与全局 / Bot 密钥", "Encrypted env vars & global/Bot secrets"),
+                                    icon: "key.fill",
+                                    palette: p
+                                ) {
+                                    path.append(.vault)
+                                }
+                                .id("vault")
+                                .background(highlightBg("vault", palette: p))
                             }
 
                             // 3. Extensions
@@ -378,6 +391,19 @@ struct SettingsView: View {
                             // 4. System & Data
                             sectionLabel(L10n.t("系统与数据", "System & Data"), palette: p)
                             RokBotCardGroup {
+                                navSubtitleRow(
+                                    title: L10n.t("长期记忆", "Memory"),
+                                    subtitle: L10n.t("共享用户画像、自动提炼条目与归档", "Shared user memory, extracted items & archive"),
+                                    icon: "brain.head.profile",
+                                    palette: p
+                                ) {
+                                    path.append(.memory)
+                                }
+                                .id("memory")
+                                .background(highlightBg("memory", palette: p))
+
+                                RokBotDivider()
+
                                 if isAdminRole {
                                     navRow(title: L10n.t("数据与迁移", "Data & Migration"), icon: "square.and.arrow.down", palette: p) {
                                         path.append(.migrate)
@@ -482,6 +508,10 @@ struct SettingsView: View {
                             withAnimation { proxy.scrollTo(anchor, anchor: .center) }
                             if rawDest == nil && anchor == "diagnostics" && path.isEmpty {
                                 path.append(.diagnostics)
+                            } else if rawDest == nil && anchor == "vault" && path.isEmpty {
+                                path.append(.vault)
+                            } else if rawDest == nil && anchor == "memory" && path.isEmpty {
+                                path.append(.memory)
                             }
                             Task {
                                 try? await Task.sleep(nanoseconds: 1_200_000_000)
@@ -600,6 +630,8 @@ struct SettingsView: View {
         case "avatar-style", "language", "haptics", "theme": return "appearance"
         case "widget", "widgets", "widget-style": return "widget-style"
         case "autoreview", "auto-review": return "auto-review"
+        case "vault", "secrets", "vault-secrets": return "vault"
+        case "memory", "shared-memory": return "memory"
         case "models": return "model"
         case "proactive": return "proactive-interaction"
         case "tasks": return "task-progress"
@@ -634,6 +666,10 @@ struct SettingsView: View {
                 highRiskCommandApprovalEnabled: $highRiskCommandApprovalEnabled,
                 isAdminRole: isAdminRole
             )
+        case .vault:
+            VaultSecretsView(session: session)
+        case .memory:
+            SharedMemorySettingsView(session: session)
         case .plugins: PluginMarketplaceView(session: session, embeddedInNavigation: true, onOpenComputers: { path.append(.computers) })
         case .connectors: ConnectorsView(session: session, embeddedInNavigation: true, onOpenComputers: { path.append(.computers) })
         case .avatarStyle: AvatarStyleView(session: session)

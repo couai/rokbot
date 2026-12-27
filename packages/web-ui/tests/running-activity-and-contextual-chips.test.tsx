@@ -14,8 +14,8 @@ describe('Running activity anti-anxiety polish and contextual chips', () => {
     expect(resolveToolActivityLabel('SendVoiceNote', 'zh')).toBe('正在合成语音…');
     expect(resolveToolActivityLabel('ReadSpilledOutput', 'zh')).toBe('正在查阅完整输出…');
     expect(resolveToolActivityLabel('ToolSearch', 'zh')).toBe('正在按需加载工具…');
-    expect(resolveToolActivityLabel('DispatchWorkerTask', 'zh')).toBe('正在安排后台任务…');
-    expect(resolveToolActivityLabel('CheckWorkerStatus', 'zh')).toBe('正在查看任务进度…');
+    expect(resolveToolActivityLabel('DispatchWorkerTask', 'zh')).toBe('正在处理…');
+    expect(resolveToolActivityLabel('CheckWorkerStatus', 'zh')).toBe('正在查看进度…');
 
     expect(resolveCommandAwareToolLabel('box_exec', 'ssh mbp echo hi', 'zh')).toBe('正在连接远程主机…');
     expect(resolveCommandAwareToolLabel('box_exec', 'grep -rn foo src/', 'zh')).toBe('正在检索日志与文件…');

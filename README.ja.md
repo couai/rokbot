@@ -39,25 +39,36 @@
 <div align="center">
   <table>
     <tr>
-      <th align="center">RokBot 2.0 Launch Film</th>
-      <th align="center">RokBot 1.0 Intro Film</th>
+      <th align="center" colspan="2">RokBot 0.3 Launch Film (Latest)</th>
     </tr>
     <tr>
-      <td align="center">
-        <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=2.0-r3">
-          <img src="docs/assets/intro-poster.png" alt="RokBot 2.0 1080p 製品紹介動画を再生 (1:24)" width="100%" />
+      <td align="center" colspan="2">
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.3.0">
+          <img src="docs/assets/intro-poster.png" alt="RokBot 0.3 1080p 製品紹介動画を再生 (1:40)" width="88%" />
         </a><br />
-        <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=2.0-r3">English (1:24)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=2.0-r3">中文版 (1:22)</a>
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.3.0">English (1:40)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=0.3.0">中文版 (1:38)</a>
       </td>
-      <td align="center">
+    </tr>
+    <tr>
+      <th align="center">RokBot 0.2 Film (Archive)</th>
+      <th align="center">RokBot 0.1 Intro Film (Archive)</th>
+    </tr>
+    <tr>
+      <td align="center" width="50%">
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v02.mp4?v=0.2.0">
+          <img src="docs/assets/intro-poster-v02.png" alt="RokBot 0.2 1080p 製品紹介動画を再生 (1:24)" width="100%" />
+        </a><br />
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v02.mp4?v=0.2.0">English (1:24)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v02-zh.mp4?v=0.2.0">中文版 (1:22)</a>
+      </td>
+      <td align="center" width="50%">
         <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1.mp4?v=1.0">
-          <img src="docs/assets/intro-poster-v1.png" alt="RokBot 1.0 1080p 初版紹介動画を再生 (1:32)" width="100%" />
+          <img src="docs/assets/intro-poster-v1.png" alt="RokBot 0.1 1080p 初版紹介動画を再生 (1:32)" width="100%" />
         </a><br />
         <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1.mp4?v=1.0">English (1:32)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1-zh.mp4?v=1.0">中文版 (1:31)</a>
       </td>
     </tr>
   </table>
-  <p><strong>▶ カバーをクリックして 1080p 動画を再生</strong> — <a href="https://rokbot.cosfoc.com/en/#video">公式サイトで両方視聴</a></p>
+  <p><strong>▶ カバーをクリックして 1080p 動画を再生</strong> — <a href="https://rokbot.cosfoc.com/en/#video">公式サイトで全 3 本を視聴</a></p>
 </div>
 
 | デスクトップワークスペース | モバイルネイティブ体験 |
@@ -83,15 +94,16 @@
 
 ## RokBot が選ばれる理由
 
-- **🎯 Point & Chat & デスクトップ浮遊 Bot**：画面端の透過クリック透過 Bot（右クリックで 0 オフセット検索切替）。`Option + Space`（専用の「デスクトップショートカット」設定メニュー、修飾キー長押し対応）で RokBot 自身を含む任意領域を枠選択し、`Tab` で Bot 切替・音声入力・通話・拡大ビューアをそのまま利用できます。
-- **🎙️ ライブ画面共有音声通話 & 浮遊 CallBar**：低遅延 VAD 通話で画面を見ながら相談可能。最小化時は上部に透過 CallBar を残して複数ターンの履歴を保持し、通話中のタスク停止・自動再接続・マイク診断・iOS ハードウェア AEC・ストリーミング音声入力に対応。
-- **🤖 自律協働マルチ Bot & 永続メモリ**：有機的アバター、`@mention` 委任グループルーム、人間が読める Markdown メモリ（`profile.md` + `log/*.md`）、プロアクティブ通知、ロスレス圧縮。
-- **🖥️ サンドボックスクラウド PC (`boxd`)・共有ブラウザ・Native CUA v2**：隔離 Debian Linux に LibreOffice・ステルス強化 Chromium/Playwright・最大 **8 つの同時 Fork**・**noVNC ライブ操作**を統合。**共有ブラウザ**のログイン状態同期（再認証不要）、Instabox **30 分アイドル自動スリープ**、`cua_batch` 一括操作・停止カード・透過承認カード付き。
-- **📄 Canvas ピン注釈・VMPrint PDF・独立浮遊ワークベンチ**：Canvas 上の領域/テキスト選択ピン注釈をリッチカードで Bot へ返送。内蔵 **VMPrint** ベクター PDF（No-Box 対応）、任意の **Oasis** L1 ゼロスクショ閲覧、**Coding Workbench** と **`agy-remote`** の独立最前面ウィンドウ化に対応。
-- **🔀 OAuth 2.1 ホットリロード・12 段フォールバック・適応ルーティング**：API キーと **OAuth 2.1 DCR**（OpenAI / Claude / Gemini / GitHub Copilot / Qwen / カスタム）を混在。チャット内認証カード・適応判断モデルルーティング・リアルタイムコスト分析を内蔵。
-- **📅 7 段階ビジュアル定時タスク・FTS5 検索・厳密なマルチテナント隔離**：全 6 環境で Cron 不要のスケジュール設定、`Cmd/Ctrl+L` 部分引用、Bot 横断 FTS5 検索、設定項目のあいまい検索、Webhook ヘッダー編集 UI、チャット添付上限撤廃（25MB 制限廃止）、データ面/制御面の厳格なテナント隔離。
-- **📱 6 プラットフォーム完全ネイティブ & 差分 OTA**：**Web**・**Electron Desktop**・**ネイティブ SwiftUI iOS**（TestFlight 公開ベータ）・**ネイティブ Jetpack Compose Android** が単一プロトコルを共有。**38 言語**・高速再接続・モバイル動画ピンチズーム・Cloudflare R2 **`RBDELTA1` 差分 OTA**（Linux AppImage/deb 自動更新含む）対応。
-- **🧩 ホットプラグプラグイン基盤 v2 & Tailcat P2P**：HTTPS レジストリ・ホットリロード・内蔵上書き復元・Bot 自動起動トリガー、ポート開放不要の **Tailcat** QR ペアリング、ゼロ依存 **`npx rokbot`** 全画面 TUI を統合。
+- **📞 能動的な音声着信 & 割り込み音声認識**：許可した Bot からデスクトップ/モバイルへ音声着信（オプトイン）。冒頭の言葉を欠かさない割り込み ASR と独立音声ワーカーで重作業中も通話が途切れず、透過 **CallBar**・通話中タスク停止・自動再接続・iOS ハードウェア AEC・ストリーミング音声入力にも対応。
+- **⚡ デュアルブレイン非ブロッキング会話 & タスクカプセル**：裏でツールを実行しながら表で即返信。約 200ms の 4 方向割り込み振り分け（続行/方向転換/一時停止/回答）と、ちらつきのない **Task Capsule** コントロールを内蔵。
+- **🎓 実演ティーチング & 画面視聴メモリ**：画面操作・音声説明・ペン描画/矢印注釈を同時録画し、保存・試走できるスキル下書きへ変換。通話中の画面視聴メモリで直前に確認したページや数値を覚えます。
+- **🧩 スマート切替ウィジェット & ライブアクティビティ**：**iOS WidgetKit** / **Android Glance** の 4×2・2×2 切替ウィジェットを搭載。進行状況とワンタップ承認を **iOS Dynamic Island** と **Android Live Updates** に表示。
+- **💻 統合 Coding Workbench & MCP Bridge**：デスクトップとモバイル遠隔から開発セッションを統一操作（ライブ端末ストリーム・差分レビュー・ACP 対応）。**Unified MCP Bridge** で一度設定したツールを複数クライアントで共有。
+- **🖱️ バックグラウンド非干渉 CUA & コンピュータ別権限**：`trycua cua-driver`（`axPress`）でマウスカーソルを奪わず背面ウィンドウへ入力・送信。PC ごとの個別権限、`cua_batch` 停止カード、透過承認カード付き。
+- **🧠 99% KV キャッシュ・マルチスレッド文脈 & Memory v2**：ターン間のプレフィックス再利用約 99%、ローカル TTFT 約 0.3 秒。メインとワーカーの独立スレッド＆範囲指定圧縮、**Memory v2 & 暗号化 Vault**、`@mention` 委任グループルーム、Markdown メモリ（`profile.md` + `log/*.md`）を統合。
+- **🎯 Point & Chat・サンドボックス PC・共有ブラウザ**：透過浮遊 Bot（`Option + Space` 範囲選択、`Tab` 切替）。`boxd` 隔離 Linux に LibreOffice・ステルス Chromium・最大 **8 Fork**・**noVNC**・**共有ブラウザ**同期・Instabox **30 分アイドル自動スリープ**を搭載。
+- **📄 Canvas ピン注釈・7 段階定時タスク・マルチテナント隔離**：ピン/領域/選択注釈の返送、内蔵 **VMPrint** ベクター PDF、任意の **Oasis** 閲覧、全 6 環境の **7 段階ビジュアル定時タスク**（Cron 不要）、`Cmd/Ctrl+L` 部分引用、FTS5 検索、25MB 制限廃止、データ面/制御面の厳格な隔離。
+- **🔀 OAuth 2.1 ホットリロード・6 端完全ネイティブ・差分 OTA**：API キーと **OAuth 2.1 DCR**（最大 12 予備＆費用分析）、**38 言語**、高速再接続、Tailcat QR ペアリング、プラグイン基盤 v2、Cloudflare R2 **`RBDELTA1` 差分 OTA** に対応。
 
 ---
 

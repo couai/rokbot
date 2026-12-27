@@ -21,6 +21,7 @@ import dev.rokbot.app.data.model.VaultSecretItem
 import dev.rokbot.app.data.remote.HostEvent
 import dev.rokbot.app.data.remote.HostEventDecoder
 import dev.rokbot.app.data.remote.SseFrame
+import dev.rokbot.app.data.remote.buildUpdateVaultSecretPayload
 import dev.rokbot.app.data.repo.NormalizedChatItem
 import dev.rokbot.app.data.repo.TranscriptNormalizer
 import dev.rokbot.app.ui.chat.VOICE_ISLAND_HEIGHT_DP
@@ -208,6 +209,34 @@ class Wave5DeepParityTest {
         )
         assertEquals("OPENAI_API_KEY", secret.envVarName)
 
+        // Vault PATCH payload #1: metadata edit + clear envVarName, leave value untouched
+        val patch1 = buildUpdateVaultSecretPayload(
+            name = "OpenAI v2",
+            value = null,
+            scope = "agent",
+            agentId = "bot-1",
+            envVarName = "",
+            clearEnvVarName = true,
+            description = "Rotated"
+        )
+        assertEquals(kotlinx.serialization.json.JsonNull, patch1["envVarName"])
+        assertFalse(patch1.containsKey("value"))
+        assertEquals("bot-1", patch1["agentId"]?.toString()?.trim('"'))
+
+        // Vault PATCH payload #2: switch to global (agentId: null), rotate value & envVarName
+        val patch2 = buildUpdateVaultSecretPayload(
+            name = "OpenAI v2",
+            value = "new-tok",
+            scope = "global",
+            agentId = "bot-1",
+            envVarName = "ROTATED_KEY",
+            clearEnvVarName = false,
+            description = "Rotated"
+        )
+        assertEquals(kotlinx.serialization.json.JsonNull, patch2["agentId"])
+        assertEquals("new-tok", patch2["value"]?.toString()?.trim('"'))
+        assertEquals("ROTATED_KEY", patch2["envVarName"]?.toString()?.trim('"'))
+
         val dev = HostEventDecoder.json.decodeFromString<DeviceInfo>(
             """{"id":"dev-1","deviceName":"Pixel 9","platform":"android","isCurrent":true,"lastSeenAtMs":999}"""
         )
@@ -295,5 +324,61 @@ class Wave5DeepParityTest {
         assertEquals(0, normalized.filterIsInstance<NormalizedChatItem.MessageBubble>().size)
         val toolGroup = normalized.filterIsInstance<NormalizedChatItem.ToolGroup>().single()
         assertTrue(TranscriptNormalizer.extractCuaScreenshots(toolGroup).isEmpty())
+    }
+
+    @Test
+    fun decodesMemoryV2AndBuildsUpdatePayloadWithoutSynthesizingEntriesIntoContent() {
+        val mem = HostEventDecoder.json.decodeFromString<dev.rokbot.app.data.model.BotMemoryResponse>(
+            """{
+                "agentId": "bot-1",
+                "content": "",
+                "profile": "",
+                "activeCount": 1,
+                "archivedCount": 1,
+                "learnEnabled": false,
+                "lastExtractedAtMs": 1234,
+                "lastDreamAtMs": 5678,
+                "entries": [
+                    {
+                        "id": "m1",
+                        "scope": "agent",
+                        "category": "feedback",
+                        "status": "active",
+                        "content": "Prefer concise answers",
+                        "confidence": 0.92,
+                        "evidenceCount": 3,
+                        "pinned": true,
+                        "source": "auto_extract"
+                    },
+                    {
+                        "id": "m2",
+                        "scope": "agent",
+                        "category": "fact",
+                        "status": "archived",
+                        "content": "Old note"
+                    }
+                ]
+            }"""
+        )
+        assertEquals("", mem.resolvedContent)
+        assertEquals(false, mem.learnEnabled)
+        assertEquals(1, mem.activeCount)
+        assertEquals(1, mem.archivedCount)
+        assertEquals(2, mem.allEntries.size)
+        assertEquals("feedback", mem.allEntries[0].category)
+        assertTrue(mem.allEntries[0].pinned)
+        assertEquals(3, mem.allEntries[0].evidenceCount)
+
+        val payload = dev.rokbot.app.data.remote.buildUpdateMemoryItemPayload(
+            category = "preference",
+            status = "archived",
+            content = "Updated",
+            pinned = true
+        )
+        assertEquals("preference", payload["category"]?.toString()?.trim('"'))
+        assertEquals("archived", payload["status"]?.toString()?.trim('"'))
+        assertEquals("Updated", payload["content"]?.toString()?.trim('"'))
+        assertEquals("true", payload["pinned"]?.toString())
+        assertTrue(payload["title"] == null)
     }
 }

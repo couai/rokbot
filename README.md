@@ -39,25 +39,36 @@
 <div align="center">
   <table>
     <tr>
-      <th align="center">RokBot 2.0 Launch Film</th>
-      <th align="center">RokBot 1.0 Intro Film</th>
+      <th align="center" colspan="2">RokBot 0.3 Launch Film (Latest)</th>
     </tr>
     <tr>
-      <td align="center">
-        <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=2.0-r3">
-          <img src="docs/assets/intro-poster.png" alt="Watch the RokBot 2.0 Launch Film (1080p, 1:24)" width="100%" />
+      <td align="center" colspan="2">
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.3.0">
+          <img src="docs/assets/intro-poster.png" alt="Watch the RokBot 0.3 Launch Film (1080p, 1:40)" width="88%" />
         </a><br />
-        <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=2.0-r3">English (1:24)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=2.0-r3">中文版 (1:22)</a>
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.3.0">English (1:40)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=0.3.0">中文版 (1:38)</a>
       </td>
-      <td align="center">
+    </tr>
+    <tr>
+      <th align="center">RokBot 0.2 Film (Archive)</th>
+      <th align="center">RokBot 0.1 Intro Film (Archive)</th>
+    </tr>
+    <tr>
+      <td align="center" width="50%">
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v02.mp4?v=0.2.0">
+          <img src="docs/assets/intro-poster-v02.png" alt="Watch the RokBot 0.2 Film (1080p, 1:24)" width="100%" />
+        </a><br />
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v02.mp4?v=0.2.0">English (1:24)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v02-zh.mp4?v=0.2.0">中文版 (1:22)</a>
+      </td>
+      <td align="center" width="50%">
         <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1.mp4?v=1.0">
-          <img src="docs/assets/intro-poster-v1.png" alt="Watch the RokBot 1.0 Intro Film (1080p, 1:32)" width="100%" />
+          <img src="docs/assets/intro-poster-v1.png" alt="Watch the RokBot 0.1 Intro Film (1080p, 1:32)" width="100%" />
         </a><br />
         <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1.mp4?v=1.0">English (1:32)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1-zh.mp4?v=1.0">中文版 (1:31)</a>
       </td>
     </tr>
   </table>
-  <p><strong>▶ Click either cover to play 1080p HD video</strong> — or <a href="https://rokbot.cosfoc.com/en/#video">watch both on the website</a></p>
+  <p><strong>▶ Click any cover to play 1080p HD video</strong> — or <a href="https://rokbot.cosfoc.com/en/#video">watch all three on the website</a></p>
 </div>
 
 | Desktop Workspace | Mobile App Experience |
@@ -87,15 +98,16 @@
 
 ## Why Builders Love RokBot
 
-- **🎯 Point & Chat & Floating Desktop Bot**: Transparent click-through floating Bot on your desktop (0-offset right-click search). Press `Option + Space` (custom shortcut, dedicated **Desktop Quick Access** settings menu, hold-key trigger) to pick any screen region — including RokBot's own windows — press `Tab` to switch Bots, and use voice input, voice calls, or interactive zoom lightbox inline.
-- **🎙️ Live Screen-Vision Voice & Floating CallBar**: Realtime VAD voice calls with live screen vision, a click-through top **CallBar** preserving multi-turn transcripts, in-call task cancellation, auto-redial, mic stall diagnostics, iOS hardware AEC & streaming dictation.
-- **🤖 Autonomous Multi-Bot Teams & Durable Memory**: Living organic avatars, group rooms with `@mention` delegation, human-readable Markdown memory (`profile.md` + `log/*.md`), proactive check-ins, and lossless context compaction.
-- **🖥️ Sandboxed Computers (`boxd`), Shared Browser & Native CUA v2**: Isolated Debian Linux desktops with LibreOffice, Chromium/Playwright stealth upgrades, up to **8 concurrent Fork desktops**, **noVNC** takeover, **Shared Browser** local-to-cloud login sync (no repeated remote CAPTCHAs), Instabox **30-min idle auto-suspend**, and `cua_batch` local automation with live stop card & transparent floating approvals.
-- **📄 Canvas Pin Annotations, VMPrint PDF & Detached Workbenches**: Pin, region, or text-selection **Canvas annotations** sent back as rich feedback cards; built-in **VMPrint** vector PDF (works in No-Box mode); optional **Oasis** L1 zero-screenshot browser; **Coding Workbench** (Codex / Claude Code) & **`agy-remote`** detached always-on-top floating windows.
-- **🔀 OAuth 2.1 Hot-Reload, 12 Fallbacks & Adaptive Routing**: Mix API keys and direct **OAuth 2.1 DCR** login (OpenAI, Claude, Gemini, GitHub Copilot, Qwen, custom endpoints) with in-chat auth cards, adaptive decision model routing, and realtime token & cost analytics.
-- **📅 7-Mode Visual Routines, FTS5 Search & Strict Multi-Tenant Privacy**: Visual routine scheduler across all 6 platforms (no raw Cron), `Cmd/Ctrl+L` partial-quote composer, cross-bot FTS5 message/media search, fuzzy Settings search, visual Webhook header/secret editor, unlimited chat file uploads (removed 25MB limit), and strict data-plane / control-plane multi-tenant isolation.
-- **📱 Six True Native Platforms & Delta OTA**: **Web**, **Electron Desktop**, **native SwiftUI iOS** (TestFlight public beta), and **native Jetpack Compose Android** share one typed protocol and design-token system — with **38 locales**, fast background reconnect, mobile video pinch-to-zoom, and Cloudflare R2 **`RBDELTA1` delta OTA** (including Linux AppImage/deb in-app auto-update).
-- **🧩 Hot-Plug Plugin Platform v2 & Tailcat P2P**: Third-party HTTPS registries, live reload, **built-in override with one-click revert**, cross-plugin Bot-wake triggers, built-in **Tailcat** encrypted QR-paired remote access, and the zero-dependency **`npx rokbot`** TUI.
+- **📞 Proactive Incoming Calls & Barge-In Voice**: Opt-in Bot-initiated voice calls across desktop and mobile. Barge-in ASR keeps your opening words intact, backed by isolated voice workers so heavy background tasks never stall calls — alongside the click-through live screen-vision **CallBar**, in-call task cancellation, auto-redial, iOS hardware AEC & streaming dictation.
+- **⚡ Dual-Brain Non-Blocking Chat & Task Capsule**: Frontdesk chat stays responsive while heavy tools execute in the background. ~200ms 4-way running-turn interjection (`continue`, `redirect`, `pause`, `answer`) routes follow-ups on the fly, paired with a flicker-free **Task Capsule** control popover.
+- **🎓 Teach by Demo & Watch-Along Screen Memory**: Record screen actions, voice narration, and pen drawing/annotations simultaneously to turn walkthroughs into saveable, runnable skill drafts. Watch-Along screen memory recalls pages and numbers you checked during a call.
+- **🧩 Smart Rotating Widgets & Lock-Screen Live Updates**: 4×2 and 2×2 rotating home-screen widgets on **iOS WidgetKit** and **Android Glance**, plus **iOS Dynamic Island** and **Android Live Updates** surfacing live task progress and one-tap approvals.
+- **💻 Unified Coding Workbench & MCP Bridge**: Steer coding sessions across Desktop and Mobile remote with live terminal streaming, diff review, and ACP support — plus a **Unified MCP Bridge** panel to configure tools once and share them across clients.
+- **🖱️ Background Non-Intrusive CUA & Per-Computer Permissions**: Uses `trycua cua-driver` (`axPress`) to click, fill, and submit forms in background windows without stealing your mouse pointer, backed by per-computer permissions, `cua_batch`, live stop cards, and transparent floating approvals.
+- **🧠 99% KV Cache, Multi-Thread Contexts & Memory v2**: Cross-turn prefix reuse hits ~99% with ~0.3s local TTFT. Separate main and worker context threads support scoped compaction, paired with **Memory v2 & encrypted Vault**, group rooms with `@mention` delegation, and human-readable Markdown memory (`profile.md` + `log/*.md`).
+- **🎯 Point & Chat, Cloud Computers & Shared Browser**: Transparent click-through floating desktop Bot (`Option + Space` global screen pick, `Tab` Bot switch); isolated `boxd` Linux desktops with LibreOffice, stealth Chromium/Playwright, up to **8 concurrent Fork desktops**, **noVNC** takeover, **Shared Browser** login sync, and Instabox **30-min idle auto-suspend**.
+- **📄 Canvas Pin Annotations, Routines & Multi-Tenant Privacy**: Pin/region/text Canvas feedback cards, built-in **VMPrint** vector PDF (works in No-Box mode), optional **Oasis** L1 zero-screenshot browser, **7-mode visual routines** across all 6 platforms (no raw Cron), `Cmd/Ctrl+L` quote composer, FTS5 search, unlimited file uploads, and strict data-plane / control-plane multi-tenant isolation.
+- **🔀 OAuth 2.1 Hot-Reload, Six Native Apps & Delta OTA**: Mix API keys and **OAuth 2.1 DCR** logins with up to 12 fallback tiers and live cost analytics; **Web**, **Electron Desktop**, **native SwiftUI iOS** (TestFlight public beta), and **native Jetpack Compose Android** share 38 locales, fast reconnect, Tailcat QR pairing, Plugin Platform v2, and Cloudflare R2 **`RBDELTA1` delta OTA**.
 
 ---
 

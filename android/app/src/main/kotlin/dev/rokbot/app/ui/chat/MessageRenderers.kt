@@ -523,6 +523,7 @@ fun MessageBubbleView(
                                     onOpenImage = onOpenImage,
                                     onOpenImageGallery = onOpenImageGallery,
                                     entryId = item.entryId,
+                                    isUser = item.isUser,
                                     isVoiceMemo = item.voiceMemo,
                                     transcriptOverride = item.content.takeIf { it.isNotBlank() },
                                     onOpenVoiceMemoTranscript = onOpenVoiceMemoTranscript
@@ -1476,6 +1477,7 @@ private fun AttachmentListSection(
     onOpenImage: (String) -> Unit,
     onOpenImageGallery: ((List<MediaLightboxItem>, Int) -> Unit)? = null,
     entryId: String? = null,
+    isUser: Boolean = false,
     isVoiceMemo: Boolean = false,
     transcriptOverride: String? = null,
     onOpenVoiceMemoTranscript: ((AttachmentRef, String?) -> Unit)? = null
@@ -1588,6 +1590,7 @@ private fun AttachmentListSection(
                         agentId = agentId,
                         repository = repository,
                         entryId = entryId,
+                        isUser = isUser,
                         transcript = resolvedTranscript,
                         initialDurationMs = ref.resolvedDurationMs,
                         peaks = ref.peaks,

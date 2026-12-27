@@ -122,6 +122,9 @@ import dev.rokbot.app.data.model.ActiveProgress
 import dev.rokbot.app.data.model.AgentSummary
 import dev.rokbot.app.data.model.AttachmentRef
 import dev.rokbot.app.data.model.SearchConversationHit
+import dev.rokbot.app.data.model.SessionProjection
+import dev.rokbot.app.data.model.SessionProjectionBackgroundJob
+import dev.rokbot.app.data.model.SessionProjectionSubagent
 import dev.rokbot.app.data.model.TranscriptEntry
 import dev.rokbot.app.data.model.VoiceCallNudgeEvent
 import dev.rokbot.app.data.remote.HostEventDecoder
@@ -224,8 +227,14 @@ fun computeActiveBackgroundTasks(
         val st = w.status.orEmpty().lowercase(Locale.US)
         st == "running" || st == "in_progress" || w.stalled
     } ?: 0
-    val progWorkers = ((prog?.runningWorkers ?: 0) + (prog?.runningJobs ?: 0)).coerceAtLeast(0)
-    val activeWorkers = maxOf(snapWorkers, progWorkers)
+    val progWorkers = maxOf(
+        ((prog?.runningWorkers ?: 0) + (prog?.runningJobs ?: 0)).coerceAtLeast(0),
+        prog?.workersPreview?.size ?: 0
+    )
+    val isActiveWorkerLane = prog != null &&
+        prog.phase.equals("working", ignoreCase = true) &&
+        (prog.lane.equals("worker", ignoreCase = true) || prog.kind.equals("workers", ignoreCase = true))
+    val activeWorkers = maxOf(snapWorkers, progWorkers, if (isActiveWorkerLane) 1 else 0)
 
     val snapTasks = snapshot?.tasks?.count { t ->
         val st = t.status.orEmpty().lowercase(Locale.US)
@@ -373,7 +382,8 @@ class BotActivityPacingStateMachine {
         val activeSubagentSpawning: Boolean,
         val activeToolName: String?,
         val activeProgressStep: String?,
-        val activeProgressPhase: String?
+        val activeProgressPhase: String?,
+        val activeBackgroundWorkers: Int = 0
     )
 
     data class Output(
@@ -432,6 +442,7 @@ class BotActivityPacingStateMachine {
             input.isComposing ||
             input.hasStreamingEntry ||
             input.activeSubagentSpawning ||
+            input.activeBackgroundWorkers > 0 ||
             !input.activeToolName.isNullOrBlank()
         if (active) {
             if (!wasActiveRun) {
@@ -460,7 +471,7 @@ class BotActivityPacingStateMachine {
                 return Output(
                     visible = true,
                     expression = LivingBotExpression.SPAWNING,
-                    semanticLabel = SemanticActivityLabel("spawning", "正在委派子任务", "Delegating task", true),
+                    semanticLabel = SemanticActivityLabel("spawning", "正在处理", "Working", true),
                     elapsedSec = elapsed,
                     elapsedMs = elapsedMs
                 )
@@ -538,6 +549,16 @@ class BotActivityPacingStateMachine {
                     visible = true,
                     expression = LivingBotExpression.TYPING,
                     semanticLabel = SemanticActivityLabel("typing", "正在回复", "Replying", false),
+                    elapsedSec = elapsed,
+                    elapsedMs = elapsedMs
+                )
+            }
+
+            if (!input.isRunning && !input.isComposing && input.activeBackgroundWorkers > 0) {
+                return Output(
+                    visible = true,
+                    expression = LivingBotExpression.WORKING,
+                    semanticLabel = SemanticActivityLabel("bg_working", "正在处理中", "Working", false),
                     elapsedSec = elapsed,
                     elapsedMs = elapsedMs
                 )
@@ -875,6 +896,83 @@ private fun ImePinToBottomEffect(
     }
 }
 
+/**
+ * Extracts chronological IDs of rendered, user-visible arrival items from [displayRowsReversed].
+ * Excludes non-rendered ToolGroups, reasoning/compaction metadata, subagent rows, and local echoes.
+ */
+internal fun extractTrackableVisibleArrivalIds(displayRowsReversed: List<ChatRowModel>): List<String> {
+    val result = ArrayList<String>(displayRowsReversed.size)
+    for (i in displayRowsReversed.indices.reversed()) {
+        when (val row = displayRowsReversed[i]) {
+            is ChatRowModel.ApprovalStackRow -> {
+                row.items.firstOrNull()?.entryId?.takeIf { it.isNotBlank() }?.let { result.add(it) }
+            }
+            is ChatRowModel.EntryRow -> {
+                val item = row.item
+                val id = item.entryId
+                if (id.isBlank()) continue
+                val include = when (item) {
+                    is NormalizedChatItem.MessageBubble -> !(item.isUser && id.startsWith("local-"))
+                    is NormalizedChatItem.UserAttachmentTile -> !id.startsWith("local-")
+                    is NormalizedChatItem.ApprovalCard,
+                    is NormalizedChatItem.FormCard,
+                    is NormalizedChatItem.HandoffBanner,
+                    is NormalizedChatItem.TurnErrorChip,
+                    is NormalizedChatItem.VoiceCallReceipt,
+                    is NormalizedChatItem.RoutineSuggestionCard,
+                    is NormalizedChatItem.RichCard -> true
+                    is NormalizedChatItem.ToolGroup,
+                    is NormalizedChatItem.ReasoningCard,
+                    is NormalizedChatItem.CompactionDivider,
+                    is NormalizedChatItem.SubagentRow -> false
+                    else -> false
+                }
+                if (include) result.add(id)
+            }
+            else -> Unit
+        }
+    }
+    return result
+}
+
+/**
+ * Computes genuinely newly appended tail arrival IDs, ignoring any prepended older history.
+ */
+internal fun computeNewTailArrivals(
+    visibleIdsChronological: List<String>,
+    prevTailId: String?,
+    knownIds: Set<String>
+): List<String> {
+    if (visibleIdsChronological.isEmpty()) return emptyList()
+    if (prevTailId != null) {
+        val prevIdx = visibleIdsChronological.lastIndexOf(prevTailId)
+        if (prevIdx >= 0) {
+            if (prevIdx >= visibleIdsChronological.lastIndex) return emptyList()
+            return visibleIdsChronological
+                .subList(prevIdx + 1, visibleIdsChronological.size)
+                .filter { it !in knownIds }
+        }
+        // Tail was deleted or replaced; only treat items after the last known visible ID as new.
+        val lastKnownIdx = visibleIdsChronological.indexOfLast { it in knownIds }
+        if (lastKnownIdx < 0 || lastKnownIdx >= visibleIdsChronological.lastIndex) return emptyList()
+        return visibleIdsChronological
+            .subList(lastKnownIdx + 1, visibleIdsChronological.size)
+            .filter { it !in knownIds }
+    }
+    return visibleIdsChronological.filter { it !in knownIds }
+}
+
+private fun countActiveBackgroundWorkers(prog: ActiveProgress?): Int {
+    if (prog == null) return 0
+    val explicit = ((prog.runningWorkers ?: 0) + (prog.runningJobs ?: 0)).coerceAtLeast(0)
+    val previewCount = prog.workersPreview.size
+    val laneFallback = if (
+        prog.phase.equals("working", ignoreCase = true) &&
+        (prog.lane.equals("worker", ignoreCase = true) || prog.kind.equals("workers", ignoreCase = true))
+    ) 1 else 0
+    return maxOf(explicit, previewCount, laneFallback)
+}
+
 @Composable
 private fun ChatLivingActivityFooterSlot(
     agent: AgentSummary,
@@ -888,13 +986,16 @@ private fun ChatLivingActivityFooterSlot(
     hasTurnErrorTail: Boolean,
     activeSubagentSpawning: Boolean,
     activeToolName: String?,
+    turnToolCount: Int = 0,
     isMultiSelect: Boolean,
     isCovered: Boolean,
     hapticsEnabled: Boolean,
+    onToggleActivityPopover: (() -> Unit)? = null,
     onVisibilityChange: (Boolean) -> Unit = {}
 ) {
     val pacingStateMachine = remember(agent.id) { BotActivityPacingStateMachine() }
     var pacingTickMs by remember(agent.id) { mutableLongStateOf(System.currentTimeMillis()) }
+    val activeBgWorkers = countActiveBackgroundWorkers(agent.activeProgress)
     LaunchedEffect(
         agent.id,
         isRunning,
@@ -905,10 +1006,11 @@ private fun ChatLivingActivityFooterSlot(
         hasTurnErrorTail,
         activeSubagentSpawning,
         activeToolName,
+        activeBgWorkers,
         agent.activeProgress
     ) {
         pacingTickMs = System.currentTimeMillis()
-        while (isActive && (isRunning || agent.isComposingMessage || hasStreamingEntry || activeSubagentSpawning || activeToolName != null)) {
+        while (isActive && (isRunning || agent.isComposingMessage || hasStreamingEntry || activeSubagentSpawning || activeBgWorkers > 0 || activeToolName != null)) {
             delay(250L)
             pacingTickMs = System.currentTimeMillis()
         }
@@ -923,6 +1025,7 @@ private fun ChatLivingActivityFooterSlot(
         hasTurnErrorTail,
         activeSubagentSpawning,
         activeToolName,
+        activeBgWorkers,
         agent.activeProgress
     ) {
         pacingStateMachine.step(
@@ -937,7 +1040,8 @@ private fun ChatLivingActivityFooterSlot(
                 activeSubagentSpawning = activeSubagentSpawning,
                 activeToolName = activeToolName,
                 activeProgressStep = agent.activeProgress?.currentStep,
-                activeProgressPhase = agent.activeProgress?.phase
+                activeProgressPhase = agent.activeProgress?.phase,
+                activeBackgroundWorkers = activeBgWorkers
             )
         )
     }
@@ -979,8 +1083,12 @@ private fun ChatLivingActivityFooterSlot(
                 expression = pacingOutput.expression,
                 semanticLabel = pacingOutput.semanticLabel,
                 elapsedMs = pacingOutput.elapsedMs,
+                activeBgWorkers = activeBgWorkers,
+                isRunning = isRunning,
+                turnToolCount = turnToolCount,
                 isCovered = isCovered,
-                hapticsEnabled = hapticsEnabled
+                hapticsEnabled = hapticsEnabled,
+                onToggleActivityPopover = onToggleActivityPopover
             )
         }
     }
@@ -1152,9 +1260,9 @@ fun ChatScreen(
     }
     val timeZone = homeState.hostSettings.userTimeZone.takeIf { homeState.hostSettings.userTimeZoneOverride }
     val isRunning = agent.isRunning || agent.isComposingMessage
-    val taskCapsuleEnabled = remember(homeState.hostSettings) {
-        runCatching { Storage.getStringPref(context, "task_capsule_enabled", "0") == "1" }.getOrDefault(false)
-    }
+    // In-chat top bar TaskCapsule stays enabled whenever active background work exists (matches Web UI & iOS).
+    // System overlay floating bubble remains separately controlled by Storage.isTaskCapsuleEnabled.
+    val taskCapsuleEnabled = true
 
     // Composer, Edit Mode & Draft state
     var textValue by remember(agentId) { mutableStateOf(TextFieldValue("")) }
@@ -1236,7 +1344,10 @@ fun ChatScreen(
             localShowVoiceCall = true
         }
     }
-    var showTaskProgressPopover by remember { mutableStateOf(false) }
+    var showTaskProgressPopover by remember(agentId) { mutableStateOf(false) }
+    var showActivityPopover by remember(agentId) { mutableStateOf(false) }
+    var sessionProjection by remember(agentId) { mutableStateOf<SessionProjection?>(null) }
+    var activityActionBusy by remember(agentId) { mutableStateOf<String?>(null) }
     var taskProgressSnapshot by remember(agentId) { mutableStateOf<TaskProgressModel.AgentProgressSnapshot?>(null) }
     var loadingTaskProgress by remember { mutableStateOf(false) }
     var activePluginSlashSheet by remember { mutableStateOf<Triple<String, String, kotlinx.serialization.json.JsonObject>?>(null) }
@@ -1289,10 +1400,10 @@ fun ChatScreen(
         focusComposerIme()
     }
 
-    // Load task progress snapshot when popover opens OR when activeProgress reports background work
+    // Load top task progress snapshot when the top popover opens OR when activeProgress reports background work
     LaunchedEffect(showTaskProgressPopover, agentId, agent.activeProgress) {
         if (showTaskProgressPopover || agent.activeProgress != null) {
-            if (showTaskProgressPopover) loadingTaskProgress = true
+            if (showTaskProgressPopover && taskProgressSnapshot == null) loadingTaskProgress = true
             val snap = withContext(Dispatchers.IO) {
                 runCatching {
                     val json = HostApiClient.getAgentTaskProgress(context, agentId)
@@ -1300,7 +1411,19 @@ fun ChatScreen(
                 }.getOrNull()
             }
             if (snap != null) taskProgressSnapshot = snap
-            if (showTaskProgressPopover) loadingTaskProgress = false
+            loadingTaskProgress = false
+        }
+    }
+
+    // Desktop-parity SessionProjection polling for the bottom-left activity popover (3s interval, ZERO loading flicker)
+    LaunchedEffect(showActivityPopover, agentId, isRunning, agent.activeProgress) {
+        if (!showActivityPopover) return@LaunchedEffect
+        val bgCount = countActiveBackgroundWorkers(agent.activeProgress)
+        while (isActive) {
+            val proj = repository.api.getSessionProjection(agentId)
+            if (proj != null) sessionProjection = proj
+            if (!isRunning && bgCount == 0 && proj?.status?.isRunning != true) break
+            delay(3000L)
         }
     }
 
@@ -1337,6 +1460,7 @@ fun ChatScreen(
     val unviewedArrivalIds = remember(agentId) { mutableStateListOf<String>() }
     val knownEntryIds = remember(agentId) { mutableSetOf<String>() }
     val knownClientNonces = remember(agentId) { mutableSetOf<String>() }
+    var lastKnownTailVisibleId by remember(agentId) { mutableStateOf<String?>(null) }
     var seededKnownEntries by remember(agentId) { mutableStateOf(false) }
     var restoredScrollPosition by remember(agentId) { mutableStateOf(false) }
 
@@ -1840,14 +1964,19 @@ fun ChatScreen(
 
     val rowsState = rememberUpdatedState(displayRowsReversed)
     var consumedJumpToken by rememberSaveable(agentId) { mutableStateOf<String?>(null) }
-    suspend fun jumpToEntry(entryId: String, pulseHighlight: Boolean = true) {
+    suspend fun jumpToEntry(
+        entryId: String,
+        pulseHighlight: Boolean = true,
+        allowLoadOlder: Boolean = true
+    ): Boolean {
         var attempts = 0
         while (true) {
             val idx = rowsState.value.indexOfFirst { row ->
-                row is ChatRowModel.EntryRow && (
+                (row is ChatRowModel.EntryRow && (
                     row.item.entryId == entryId ||
                         (row.item is NormalizedChatItem.ToolGroup && row.item.items.any { it.entryId == entryId })
-                    )
+                    )) ||
+                    (row is ChatRowModel.ApprovalStackRow && row.items.any { it.entryId == entryId })
             }
             if (idx >= 0) {
                 val layoutInfo = listState.layoutInfo
@@ -1871,11 +2000,12 @@ fun ChatScreen(
                     delay(1800L)
                     if (highlightEntryId == entryId) highlightEntryId = null
                 }
-                return
+                return true
             }
+            if (!allowLoadOlder) return false
             if (repository.chatState.value.nextBeforeSeq == null || attempts >= 8) {
                 Toast.makeText(context, trZh(isZh, "未在已加载的记录中找到该消息", "Message not found in loaded history"), Toast.LENGTH_SHORT).show()
-                return
+                return false
             }
             attempts++
             repository.loadOlderMessages()
@@ -2566,11 +2696,12 @@ fun ChatScreen(
         quoteState = null
         triggerDraftSave()
     }
-    BackHandler(enabled = !isBackSwipePreview && actionMenuItem == null && !showFindBar && !isMultiSelect && showTaskProgressPopover) {
+    BackHandler(enabled = !isBackSwipePreview && actionMenuItem == null && !showFindBar && !isMultiSelect && (showTaskProgressPopover || showActivityPopover)) {
         showTaskProgressPopover = false
+        showActivityPopover = false
     }
     BackHandler(
-        enabled = !isBackSwipePreview && actionMenuItem == null && !showFindBar && !isMultiSelect && !showTaskProgressPopover &&
+        enabled = !isBackSwipePreview && actionMenuItem == null && !showFindBar && !isMultiSelect && !showTaskProgressPopover && !showActivityPopover &&
             (pendingDeleteIds.isNotEmpty() || showStartFreshConfirm)
     ) {
         if (!deleteInFlight) {
@@ -2581,7 +2712,7 @@ fun ChatScreen(
         showStartFreshConfirm = false
     }
     BackHandler(
-        enabled = !isBackSwipePreview && actionMenuItem == null && !showFindBar && !isMultiSelect && !showTaskProgressPopover &&
+        enabled = !isBackSwipePreview && actionMenuItem == null && !showFindBar && !isMultiSelect && !showTaskProgressPopover && !showActivityPopover &&
             pendingDeleteIds.isEmpty() && !showStartFreshConfirm && localShowVoiceCall && voiceCallController == null
     ) {
         localShowVoiceCall = false
@@ -2626,6 +2757,15 @@ fun ChatScreen(
             it.status.lowercase(Locale.US) in activeStatuses
         }
         runningItem?.name
+    }
+    val activeTurnToolCount = remember(chatState.normalizedItems) {
+        var count = 0
+        for (i in chatState.normalizedItems.indices.reversed()) {
+            val item = chatState.normalizedItems[i]
+            if (item is NormalizedChatItem.MessageBubble && item.isUser) break
+            if (item is NormalizedChatItem.ToolGroup) count += item.items.size
+        }
+        count
     }
 
     LaunchedEffect(
@@ -2873,26 +3013,43 @@ fun ChatScreen(
             }
     }
 
-    // Track unviewed new arrivals while scrolled up in FREE mode + play arrival haptic
-    LaunchedEffect(agentId, chatState.agentId, openChatFinished, chatState.hasLoadedServerWindow, chatState.normalizedItems.size) {
+    // Track unviewed new tail arrivals while scrolled up in FREE mode + play arrival haptic.
+    // Driven by displayRowsReversed so prepended older history and hidden ToolGroups never inflate unread counts.
+    LaunchedEffect(agentId, chatState.agentId, openChatFinished, chatState.hasLoadedServerWindow, chatState.isLoadingOlder, displayRowsReversed) {
         if (chatState.agentId != agentId) return@LaunchedEffect
-        val items = chatState.normalizedItems
+        val visibleIds = extractTrackableVisibleArrivalIds(displayRowsReversed)
+        val visibleIdSet = visibleIds.toSet()
+        unviewedArrivalIds.removeAll { it !in visibleIdSet }
+
+        val itemsById = chatState.normalizedItems.associateBy { it.entryId }
         if (!openChatFinished || !chatState.hasLoadedServerWindow || !seededKnownEntries) {
-            items.forEach {
-                knownEntryIds.add(it.entryId)
-                val nonce = (it as? NormalizedChatItem.MessageBubble)?.clientNonce
-                    ?: (it as? NormalizedChatItem.UserAttachmentTile)?.clientNonce
+            visibleIds.forEach { id ->
+                knownEntryIds.add(id)
+                val item = itemsById[id]
+                val nonce = (item as? NormalizedChatItem.MessageBubble)?.clientNonce
+                    ?: (item as? NormalizedChatItem.UserAttachmentTile)?.clientNonce
                 if (!nonce.isNullOrBlank()) knownClientNonces.add(nonce)
             }
+            lastKnownTailVisibleId = visibleIds.lastOrNull()
             if (openChatFinished && chatState.hasLoadedServerWindow) {
                 seededKnownEntries = true
             }
             return@LaunchedEffect
         }
-        val newlyArrived = items.filter { it.entryId !in knownEntryIds }
-        if (newlyArrived.isNotEmpty()) {
+        if (chatState.isLoadingOlder) {
+            visibleIds.forEach { knownEntryIds.add(it) }
+            if (lastKnownTailVisibleId == null) lastKnownTailVisibleId = visibleIds.lastOrNull()
+            return@LaunchedEffect
+        }
+
+        val tailNewIds = computeNewTailArrivals(visibleIds, lastKnownTailVisibleId, knownEntryIds)
+        visibleIds.forEach { knownEntryIds.add(it) }
+        if (visibleIds.isNotEmpty()) {
+            lastKnownTailVisibleId = visibleIds.last()
+        }
+        if (tailNewIds.isNotEmpty()) {
+            val newlyArrived = tailNewIds.mapNotNull { itemsById[it] }
             newlyArrived.forEach { arrival ->
-                knownEntryIds.add(arrival.entryId)
                 val nonce = (arrival as? NormalizedChatItem.MessageBubble)?.clientNonce
                     ?: (arrival as? NormalizedChatItem.UserAttachmentTile)?.clientNonce
                 val alreadyAnimatedByNonce = !nonce.isNullOrBlank() && nonce in knownClientNonces
@@ -2914,11 +3071,13 @@ fun ChatScreen(
                 RokBotHaptics.arrival(hostView, homeState.hapticsEnabled)
             }
             if (scrollMode == ChatScrollMode.FREE) {
-                newlyArrived.forEach { arrival ->
-                    val isUserLocal = (arrival as? NormalizedChatItem.MessageBubble)?.isUser == true &&
-                        arrival.entryId.startsWith("local-")
-                    if (!isUserLocal && arrival.entryId !in unviewedArrivalIds) {
-                        unviewedArrivalIds.add(arrival.entryId)
+                tailNewIds.forEach { id ->
+                    val arrival = itemsById[id]
+                    val isUserEcho = arrival is NormalizedChatItem.MessageBubble &&
+                        arrival.isUser &&
+                        (id.startsWith("local-") || recentSentMap.containsKey(arrival.content.trim()))
+                    if (!isUserEcho && id !in unviewedArrivalIds) {
+                        unviewedArrivalIds.add(id)
                     }
                 }
             }
@@ -3155,6 +3314,7 @@ fun ChatScreen(
                                 showTaskPopover = showTaskProgressPopover,
                                 onToggleTaskPopover = {
                                     RokBotHaptics.tick(hostView)
+                                    showActivityPopover = false
                                     showTaskProgressPopover = !showTaskProgressPopover
                                 },
                                 onBack = dismissKeyboardAndBack,
@@ -3735,11 +3895,17 @@ fun ChatScreen(
                                                 hasTurnErrorTail = hasTurnErrorTail,
                                                 activeSubagentSpawning = activeSubagentSpawning,
                                                 activeToolName = activeToolName,
+                                                turnToolCount = activeTurnToolCount,
                                                 isMultiSelect = isMultiSelect,
-                                                isCovered = isActivityCovered,
+                                                isCovered = isActivityCovered || showActivityPopover || showTaskProgressPopover,
                                                 hapticsEnabled = homeState.hapticsEnabled,
+                                                onToggleActivityPopover = {
+                                                    showTaskProgressPopover = false
+                                                    showActivityPopover = !showActivityPopover
+                                                },
                                                 onVisibilityChange = { vis ->
                                                     hasBottomActivityIndicator = vis
+                                                    if (!vis) showActivityPopover = false
                                                 }
                                             )
                                         }
@@ -4176,6 +4342,7 @@ fun ChatScreen(
                                         isRunning = isRunning,
                                         snapshot = taskProgressSnapshot,
                                         loading = loadingTaskProgress,
+                                        compactActivityMode = false,
                                         onClose = { showTaskProgressPopover = false },
                                         onNudge = { kind ->
                                             RokBotHaptics.tick(hostView)
@@ -4208,6 +4375,49 @@ fun ChatScreen(
                                         modifier = Modifier
                                             .align(Alignment.TopEnd)
                                             .padding(top = statusBarTop + 64.dp, start = 36.dp, end = 14.dp)
+                                    )
+                                }
+
+                                // Lightweight Desktop-parity Task Progress Popover triggered by tapping the bottom-left dynamic Bot
+                                if (showActivityPopover && hasBottomActivityIndicator) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clickable(
+                                                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                                                indication = null
+                                            ) { showActivityPopover = false }
+                                    )
+                                    FloatingActivityProgressPopover(
+                                        agent = agent,
+                                        isRunning = effectiveIsRunning,
+                                        projection = sessionProjection,
+                                        activeToolName = activeToolName,
+                                        turnToolCount = activeTurnToolCount,
+                                        actionBusy = activityActionBusy,
+                                        onPlanDecision = { decision ->
+                                            activityActionBusy = "plan-$decision"
+                                            scope.launch {
+                                                repository.api.resolvePlanMode(agentId, decision)
+                                                repository.api.getSessionProjection(agentId)?.let { sessionProjection = it }
+                                                activityActionBusy = null
+                                            }
+                                        },
+                                        onGoalAction = { action ->
+                                            activityActionBusy = "goal-$action"
+                                            scope.launch {
+                                                repository.api.controlAgentGoal(agentId, action)
+                                                repository.api.getSessionProjection(agentId)?.let { sessionProjection = it }
+                                                activityActionBusy = null
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .align(Alignment.BottomStart)
+                                            .padding(
+                                                bottom = measuredDockHeightDp.value.dp + 12.dp,
+                                                start = 14.dp,
+                                                end = 24.dp
+                                            )
                                     )
                                 }
 
@@ -4340,10 +4550,15 @@ fun ChatScreen(
                                     isMultiSelect = isMultiSelect,
                                     isZh = isZh,
                                     onJumpToFirstArrival = {
-                                        val firstArrivalId = unviewedArrivalIds.firstOrNull()
+                                        val visibleIdSet = extractTrackableVisibleArrivalIds(rowsState.value).toSet()
+                                        val targetId = unviewedArrivalIds.firstOrNull { it in visibleIdSet }
                                         unviewedArrivalIds.clear()
-                                        if (firstArrivalId != null) {
-                                            scope.launch { jumpToEntry(firstArrivalId, pulseHighlight = true) }
+                                        scope.launch {
+                                            val jumped = targetId != null && jumpToEntry(targetId, pulseHighlight = true, allowLoadOlder = false)
+                                            if (!jumped) {
+                                                scrollMode = ChatScrollMode.PINNED_BOTTOM
+                                                listState.animateScrollToItem(0)
+                                            }
                                         }
                                     },
                                     onJumpToBottom = {
@@ -5393,21 +5608,26 @@ private fun ChatTopBar(
             }
 
             if (showTaskCapsule) {
-                val rawStep = prog?.currentStep?.takeIf { it.isNotBlank() }
+                val activeBgWorkers = countActiveBackgroundWorkers(prog)
+                val rawStep = prog?.workersPreview?.firstOrNull()?.activity?.takeIf { it.isNotBlank() }
+                    ?: prog?.currentStep?.takeIf { it.isNotBlank() }
                     ?: prog?.title?.takeIf { it.isNotBlank() }
                     ?: prog?.summary?.takeIf { it.isNotBlank() }
                 val stepLabel = humanizeTaskStep(rawStep, isZh) ?: tr("正在推进…", "Working…")
+                val hasOpenTaskRatio = prog?.done != null && prog.total != null && prog.total > 0 &&
+                    (activeBgWorkers == 0 || prog.done < prog.total)
                 val subLabel = when {
                     isReviewOrBlocked -> tr("• 等待确认", "• Needs input")
-                    prog?.done != null && prog.total != null && prog.total > 0 ->
-                        "• ${prog.done}/${prog.total}"
+                    hasOpenTaskRatio -> "• ${prog!!.done}/${prog.total}"
+                    activeBgWorkers == 1 -> tr("• 后台执行中", "• Background")
+                    activeBgWorkers > 1 -> tr("• $activeBgWorkers 个后台任务", "• $activeBgWorkers bg")
                     else -> prog?.status?.takeIf { it.isNotBlank() }?.let { "• $it" }
                         ?: tr("• $activeBackgroundTasks 个后台任务", "• $activeBackgroundTasks active")
                 }
                 val determinate = when {
+                    activeBgWorkers > 0 && !hasOpenTaskRatio -> null
                     prog?.percent != null -> (prog.percent / 100f).coerceIn(0f, 1f)
-                    prog?.done != null && prog.total != null && prog.total > 0 ->
-                        (prog.done.toFloat() / prog.total.toFloat()).coerceIn(0f, 1f)
+                    hasOpenTaskRatio -> (prog!!.done!!.toFloat() / prog.total!!.toFloat()).coerceIn(0f, 1f)
                     else -> null
                 }
                 val taskInteraction = remember { MutableInteractionSource() }
@@ -5547,6 +5767,7 @@ private fun FloatingTaskProgressPopover(
     isRunning: Boolean,
     snapshot: TaskProgressModel.AgentProgressSnapshot?,
     loading: Boolean,
+    compactActivityMode: Boolean = false,
     onClose: () -> Unit,
     onNudge: (String) -> Unit,
     onOpenFullTaskProgress: () -> Unit,
@@ -5556,38 +5777,51 @@ private fun FloatingTaskProgressPopover(
     val isZh = LocalIsChinese.current
     val snapProg = snapshot?.activeProgress
     val agentProg = agent.activeProgress
+    val activeBgWorkers = countActiveBackgroundWorkers(agentProg)
+    val isEffectivelyActive = isRunning || activeBgWorkers > 0
     val now = System.currentTimeMillis()
 
     // Stale task filtering (tasks-proactive.cjs parity: drop stale open > 24h & idle in_progress > 6h)
-    val tasks = remember(snapshot, isRunning) {
+    val tasks = remember(snapshot, isEffectivelyActive) {
         snapshot?.tasks.orEmpty().filter { t ->
             val st = t.status.orEmpty().lowercase(Locale.US)
             val updated = t.updatedAtMs
             when {
                 updated <= 0L -> true
                 st == "done" || st == "completed" -> true
-                (st == "in_progress" || st == "running") && !isRunning -> (now - updated) < STALE_IN_PROGRESS_TASK_MS
+                (st == "in_progress" || st == "running") && !isEffectivelyActive -> (now - updated) < STALE_IN_PROGRESS_TASK_MS
                 st == "open" || st == "pending" -> (now - updated) < STALE_OPEN_TASK_MS
                 else -> true
             }
         }
     }
     val workers = snapshot?.workers.orEmpty()
+    val fallbackPreviewWorkers = agentProg?.workersPreview.orEmpty()
     val recentActivities = remember(snapshot) {
         snapshot?.activity.orEmpty().takeLast(3).asReversed()
     }
 
     val doneCount = snapProg?.done ?: agentProg?.done ?: tasks.count { it.status == "done" || it.status == "completed" }
     val totalCount = snapProg?.total ?: agentProg?.total ?: tasks.size
+    val hasOpenRatio = totalCount > 0 && (activeBgWorkers == 0 || doneCount < totalCount)
     val progressRatio: Float? = when {
+        activeBgWorkers > 0 && !hasOpenRatio -> null
         agentProg?.percent != null -> (agentProg.percent / 100f).coerceIn(0f, 1f)
-        totalCount > 0 -> (doneCount.toFloat() / totalCount.toFloat()).coerceIn(0f, 1f)
+        hasOpenRatio -> (doneCount.toFloat() / totalCount.toFloat()).coerceIn(0f, 1f)
         else -> null
     }
-    val rawHeadline = snapProg?.summary?.takeIf { it.isNotBlank() }
-        ?: agentProg?.title?.takeIf { it.isNotBlank() }
-        ?: agentProg?.currentStep?.takeIf { it.isNotBlank() }
-        ?: agentProg?.summary?.takeIf { it.isNotBlank() }
+    val rawHeadline = if (compactActivityMode) {
+        agentProg?.workersPreview?.firstOrNull()?.activity?.takeIf { it.isNotBlank() }
+            ?: agentProg?.currentStep?.takeIf { it.isNotBlank() }
+            ?: agentProg?.title?.takeIf { it.isNotBlank() }
+            ?: snapProg?.summary?.takeIf { it.isNotBlank() }
+            ?: agentProg?.summary?.takeIf { it.isNotBlank() }
+    } else {
+        snapProg?.summary?.takeIf { it.isNotBlank() }
+            ?: agentProg?.title?.takeIf { it.isNotBlank() }
+            ?: agentProg?.currentStep?.takeIf { it.isNotBlank() }
+            ?: agentProg?.summary?.takeIf { it.isNotBlank() }
+    }
     val headline = humanizeTaskStep(rawHeadline, isZh) ?: tr("正在推进任务", "Working on task")
 
     Surface(
@@ -5658,7 +5892,7 @@ private fun FloatingTaskProgressPopover(
                         .height(3.dp)
                         .clip(RoundedCornerShape(2.dp))
                 )
-            } else if (isRunning || loading) {
+            } else if (isEffectivelyActive || (loading && snapshot == null && agentProg == null)) {
                 LinearProgressIndicator(
                     color = colors.textPrimary,
                     trackColor = colors.bgSurface2,
@@ -5778,7 +6012,7 @@ private fun FloatingTaskProgressPopover(
                             }
                         }
                     }
-                } else {
+                } else if (workers.isEmpty() && fallbackPreviewWorkers.isEmpty()) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = colors.bgSurface2,
@@ -5788,7 +6022,7 @@ private fun FloatingTaskProgressPopover(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (isRunning) {
+                            if (isEffectivelyActive) {
                                 CircularProgressIndicator(
                                     strokeWidth = 2.dp,
                                     color = colors.textPrimary,
@@ -5806,7 +6040,7 @@ private fun FloatingTaskProgressPopover(
                             Spacer(Modifier.width(9.dp))
                             Text(
                                 text = humanizeTaskStep(agentProg?.currentStep, isZh)
-                                    ?: if (isRunning) tr("正在处理当前步骤…", "Processing current step…")
+                                    ?: if (isEffectivelyActive) tr("正在处理当前步骤…", "Processing current step…")
                                     else tr("点击下方按钮查看完整任务板", "Open full task board below"),
                                 color = colors.textPrimary,
                                 fontSize = 13.sp,
@@ -5817,41 +6051,483 @@ private fun FloatingTaskProgressPopover(
                     }
                 }
 
-                workers.take(2).forEach { w ->
+                if (workers.isNotEmpty()) {
+                    workers.take(3).forEach { w ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = colors.bgSurface2,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(if (w.stalled) colors.warning else colors.textPrimary)
+                                )
+                                Spacer(Modifier.width(9.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = humanizeTaskStep(w.title, isZh) ?: w.title,
+                                        color = colors.textPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val sec = (w.elapsedMs / 1000L).coerceAtLeast(0L)
+                                    Text(
+                                        text = if (w.stalled) {
+                                            tr("等待确认 · ${sec}秒", "Needs input · ${sec}s")
+                                        } else {
+                                            tr("${sec}秒 · ${w.toolCallCount} 次调用", "${sec}s · ${w.toolCallCount} calls")
+                                        },
+                                        color = if (w.stalled) colors.warning else colors.textMuted,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    fallbackPreviewWorkers.take(3).forEach { w ->
+                        val title = humanizeTaskStep(w.activity?.takeIf { it.isNotBlank() } ?: w.title, isZh)
+                            ?: tr("后台执行中", "Running in background")
+                        val elapsedSec = w.startedAtMs?.takeIf { it > 0L }?.let { ((now - it) / 1000L).coerceAtLeast(0L) }
+                        val meta = listOfNotNull(
+                            w.steps?.takeIf { it > 0 }?.let { tr("第 $it 步", "Step $it") },
+                            elapsedSec?.let { if (it >= 60L) tr("${it / 60L}分${it % 60L}秒", "${it / 60L}m ${it % 60L}s") else tr("${it}秒", "${it}s") }
+                        ).joinToString(" · ")
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = colors.bgSurface2,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.textPrimary)
+                                )
+                                Spacer(Modifier.width(9.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = title,
+                                        color = colors.textPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (meta.isNotEmpty()) {
+                                        Text(
+                                            text = meta,
+                                            color = colors.textMuted,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!compactActivityMode) {
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider(thickness = RokBotSize.divider, color = colors.border)
+                Spacer(Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
+                        onClick = { onNudge("status") },
+                        shape = CircleShape,
+                        color = colors.accent,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.NotificationsActive,
+                                contentDescription = tr("催看进度", "Ask update"),
+                                tint = colors.accentText,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        onClick = { onNudge("resume") },
+                        shape = CircleShape,
                         color = colors.bgSurface2,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = tr("继续推进", "Resume"),
+                                tint = colors.textPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        onClick = onOpenFullTaskProgress,
+                        shape = RoundedCornerShape(RokBotRadius.pill),
+                        color = colors.bgSurface2,
+                        modifier = Modifier.height(32.dp)
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(if (w.stalled) colors.warning else colors.textPrimary)
+                            Icon(
+                                imageVector = Icons.Rounded.ChecklistRtl,
+                                contentDescription = null,
+                                tint = colors.textPrimary,
+                                modifier = Modifier.size(15.dp)
                             )
-                            Spacer(Modifier.width(9.dp))
-                            Column(modifier = Modifier.weight(1f)) {
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = tr("任务详情", "Full view"),
+                                color = colors.textPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        text = if (progressRatio != null) "${(progressRatio * 100).roundToInt()}%"
+                        else if (isEffectivelyActive) tr("进行中", "Live")
+                        else "",
+                        color = colors.textMuted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            } else {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (progressRatio != null) "${(progressRatio * 100).roundToInt()}%"
+                        else if (isEffectivelyActive) tr("进行中", "Live")
+                        else "",
+                        color = colors.textMuted,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Surface(
+                        onClick = onOpenFullTaskProgress,
+                        shape = RoundedCornerShape(RokBotRadius.pill),
+                        color = colors.bgSurface2,
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ChecklistRtl,
+                                contentDescription = null,
+                                tint = colors.textPrimary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = tr("任务详情", "Details"),
+                                color = colors.textPrimary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FloatingActivityProgressPopover(
+    agent: AgentSummary,
+    isRunning: Boolean,
+    projection: SessionProjection?,
+    activeToolName: String?,
+    turnToolCount: Int,
+    actionBusy: String?,
+    onPlanDecision: (String) -> Unit,
+    onGoalAction: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RokBotPalette
+    val isZh = LocalIsChinese.current
+    val ap = agent.activeProgress
+    val nowMs = System.currentTimeMillis()
+
+    val subagents = remember(projection, ap) {
+        val fromProj = projection?.activeSubagents.orEmpty()
+        if (fromProj.isNotEmpty()) {
+            fromProj.take(8)
+        } else {
+            ap?.workersPreview.orEmpty()
+                .filter { it.kind != "job" }
+                .map { w ->
+                    SessionProjectionSubagent(
+                        id = w.id,
+                        prompt = w.title,
+                        status = "running",
+                        model = w.model,
+                        currentActivity = w.activity,
+                        stepsCompleted = w.steps,
+                        startedAtMs = w.startedAtMs
+                    )
+                }
+        }
+    }
+    val jobs = remember(projection, ap) {
+        val fromProj = projection?.backgroundJobs.orEmpty()
+        if (fromProj.isNotEmpty()) {
+            fromProj.filter { it.status == "running" }
+        } else {
+            ap?.workersPreview.orEmpty()
+                .filter { it.kind == "job" }
+                .map { w ->
+                    SessionProjectionBackgroundJob(
+                        jobId = w.id,
+                        command = w.title,
+                        status = "running",
+                        startedAtMs = w.startedAtMs
+                    )
+                }
+        }
+    }
+
+    val planStatus = projection?.plan?.status ?: ap?.planStatus
+    val planTitle = projection?.plan?.title?.takeIf { it.isNotBlank() } ?: ap?.planTitle
+    val goalStatus = projection?.goal?.status ?: ap?.goalStatus
+    val goalObjective = projection?.goal?.objective?.takeIf { it.isNotBlank() } ?: ap?.goalObjective
+    val goalRound = projection?.goal?.roundsCompleted ?: ap?.goalRound ?: 0
+    val goalMaxRounds = projection?.goal?.maxRounds ?: ap?.goalMaxRounds
+    val touchedFilesCount = projection?.workingState?.touchedFiles?.size ?: ap?.touchedFilesCount ?: 0
+    val lastVerificationPassed = projection?.workingState?.verifications?.lastOrNull()?.passed
+        ?: ap?.lastVerificationPassed
+
+    val hasMainStep = isRunning && (!activeToolName.isNullOrBlank() || ap?.liveStep != null)
+    val hasPlan = !planStatus.isNullOrBlank() && planStatus != "inactive"
+    val hasGoal = goalStatus in setOf("active", "paused", "blocked")
+    val hasAnySection = hasMainStep || subagents.isNotEmpty() || jobs.isNotEmpty() || hasPlan || hasGoal
+
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = colors.glassSurface,
+        border = BorderStroke(1.dp, colors.glassStroke),
+        shadowElevation = 0.dp,
+        tonalElevation = 0.dp,
+        modifier = modifier
+            .widthIn(min = 260.dp, max = 316.dp)
+            .rokBotSoftShadow(shapeRadiusDp = 18.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Header row matching Desktop BotActivityRow
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                CircularProgressIndicator(
+                    strokeWidth = 2.dp,
+                    color = colors.accent,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = tr("任务进展", "Task Progress"),
+                    color = colors.textPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            // Main thread live step
+            if (hasMainStep) {
+                val liveStep = ap?.liveStep
+                val stepIndex = liveStep?.stepIndex?.takeIf { it > 0 } ?: maxOf(1, turnToolCount)
+                val stepTitle = humanizeTaskStep(ap?.currentStep, isZh)
+                    ?: resolveSemanticActivity(activeToolName ?: liveStep?.toolName, null)?.let {
+                        if (isZh) it.labelZh else it.labelEn
+                    }?.trimEnd('…')
+                    ?: tr("执行中", "Running")
+                val stepDetail = liveStep?.detail?.takeIf { it.isNotBlank() }
+                val startedAt = liveStep?.startedAtMs?.takeIf { it > 0L }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.bgCard.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, colors.borderSubtle),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = tr("主线程 · 第 $stepIndex 步", "Main · Step $stepIndex"),
+                                color = colors.textMuted,
+                                fontSize = 10.5.sp
+                            )
+                            if (startedAt != null && nowMs >= startedAt) {
                                 Text(
-                                    text = "[${w.kind.ifBlank { "subagent" }}] ${w.title}",
+                                    text = "${(nowMs - startedAt) / 1000L}s",
+                                    color = colors.textMuted,
+                                    fontSize = 10.5.sp,
+                                    style = TextStyle(fontFeatureSettings = "tnum")
+                                )
+                            }
+                        }
+                        Text(
+                            text = stepTitle,
+                            color = colors.textPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (stepDetail != null) {
+                            Text(
+                                text = stepDetail,
+                                color = colors.textMuted,
+                                fontSize = 10.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Background tasks (subagents + background jobs)
+            if (subagents.isNotEmpty() || jobs.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = tr("后台任务", "Background Tasks"),
+                        color = colors.textMuted,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    subagents.forEach { sub ->
+                        val isSubRunning = sub.status.isNullOrBlank() || sub.status == "running"
+                        val dotColor = when {
+                            isSubRunning -> colors.accent
+                            sub.status == "done" -> colors.success
+                            else -> colors.textMuted
+                        }
+                        val subElapsedSec = sub.startedAtMs?.takeIf { it > 0L && nowMs >= it }
+                            ?.let { (nowMs - it) / 1000L }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = colors.bgCard.copy(alpha = 0.65f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .background(dotColor, CircleShape)
+                                    )
+                                    Text(
+                                        text = sub.prompt?.takeIf { it.isNotBlank() }?.take(60)
+                                            ?: tr("后台任务", "Background task"),
+                                        color = colors.textPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                sub.currentActivity?.takeIf { it.isNotBlank() }?.let { act ->
+                                    Text(
+                                        text = humanizeTaskStep(act, isZh) ?: act,
+                                        color = colors.textSecondary,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(start = 12.dp)
+                                    )
+                                }
+                                val metaParts = buildList {
+                                    sub.model?.takeIf { it.isNotBlank() }?.let { add(it) }
+                                    sub.stepsCompleted?.takeIf { it > 0 }?.let {
+                                        add(if (isZh) "$it 步" else "$it steps")
+                                    }
+                                    if (isSubRunning && subElapsedSec != null) {
+                                        add("${subElapsedSec}s")
+                                    }
+                                }
+                                if (metaParts.isNotEmpty()) {
+                                    Text(
+                                        text = metaParts.joinToString(" · "),
+                                        color = colors.textMuted,
+                                        fontSize = 10.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(start = 12.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    jobs.forEach { job ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = colors.bgCard.copy(alpha = 0.65f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .background(colors.accent, CircleShape)
+                                )
+                                Text(
+                                    text = job.command.orEmpty(),
                                     color = colors.textPrimary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 10.5.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
-                                )
-                                val sec = (w.elapsedMs / 1000L).coerceAtLeast(0L)
-                                Text(
-                                    text = if (w.stalled) {
-                                        tr("等待确认 · ${sec}秒", "Needs input · ${sec}s")
-                                    } else {
-                                        tr("${sec}秒 · ${w.toolCallCount} 次调用", "${sec}s · ${w.toolCallCount} calls")
-                                    },
-                                    color = if (w.stalled) colors.warning else colors.textMuted,
-                                    fontSize = 11.sp
                                 )
                             }
                         }
@@ -5859,80 +6535,152 @@ private fun FloatingTaskProgressPopover(
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
-            HorizontalDivider(thickness = RokBotSize.divider, color = colors.border)
-            Spacer(Modifier.height(10.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            // Plan compact card
+            if (hasPlan) {
                 Surface(
-                    onClick = { onNudge("status") },
-                    shape = CircleShape,
-                    color = colors.accent,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.NotificationsActive,
-                            contentDescription = tr("催看进度", "Ask update"),
-                            tint = colors.accentText,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-                Spacer(Modifier.width(8.dp))
-                Surface(
-                    onClick = { onNudge("resume") },
-                    shape = CircleShape,
-                    color = colors.bgSurface2,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = tr("继续推进", "Resume"),
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-                Spacer(Modifier.width(8.dp))
-                Surface(
-                    onClick = onOpenFullTaskProgress,
-                    shape = RoundedCornerShape(RokBotRadius.pill),
-                    color = colors.bgSurface2,
-                    modifier = Modifier.height(32.dp)
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.bgCard.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, colors.borderSubtle),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ChecklistRtl,
-                            contentDescription = null,
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(Modifier.width(5.dp))
                         Text(
-                            text = tr("任务详情", "Full view"),
+                            text = planTitle ?: tr("执行计划", "Plan"),
                             color = colors.textPrimary,
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (planStatus == "awaiting_approval") {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = colors.accent,
+                                modifier = Modifier.clickable(enabled = actionBusy != "plan-approve") {
+                                    onPlanDecision("approve")
+                                }
+                            ) {
+                                Text(
+                                    text = tr("批准", "Approve"),
+                                    color = Color.White,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = Color.Transparent,
+                                border = BorderStroke(1.dp, colors.borderSubtle),
+                                modifier = Modifier.clickable(enabled = actionBusy != "plan-reject") {
+                                    onPlanDecision("reject")
+                                }
+                            ) {
+                                Text(
+                                    text = tr("驳回", "Reject"),
+                                    color = colors.textSecondary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Goal compact card
+            if (hasGoal) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.bgCard.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, colors.borderSubtle),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val goalLabel = buildString {
+                            append(goalObjective ?: tr("长期目标", "Goal"))
+                            if (goalMaxRounds != null && goalMaxRounds > 0) {
+                                append("  $goalRound/$goalMaxRounds")
+                            }
+                        }
+                        Text(
+                            text = goalLabel,
+                            color = colors.textPrimary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        val isGoalActive = goalStatus == "active"
+                        val action = if (isGoalActive) "pause" else "resume"
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (isGoalActive) Color.Transparent else colors.accent.copy(alpha = 0.14f),
+                            border = if (isGoalActive) BorderStroke(1.dp, colors.borderSubtle) else null,
+                            modifier = Modifier.clickable(enabled = actionBusy != "goal-$action") {
+                                onGoalAction(action)
+                            }
+                        ) {
+                            Text(
+                                text = if (isGoalActive) tr("暂停", "Pause") else tr("恢复", "Resume"),
+                                color = if (isGoalActive) colors.textPrimary else colors.accent,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Fallback summary when no sections are active
+            if (!hasAnySection) {
+                Text(
+                    text = humanizeTaskStep(ap?.currentStep ?: ap?.title, isZh)
+                        ?: tr("正在处理中…", "Working on it…"),
+                    color = colors.textSecondary,
+                    fontSize = 12.sp
+                )
+            }
+
+            // Footer metadata (touched files & verification status)
+            if (touchedFilesCount > 0 || lastVerificationPassed != null) {
+                HorizontalDivider(color = colors.borderSubtle)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (touchedFilesCount > 0) {
+                        Text(
+                            text = if (isZh) "$touchedFilesCount 个改动文件" else "$touchedFilesCount file(s)",
+                            color = colors.textMuted,
+                            fontSize = 10.5.sp
+                        )
+                    }
+                    if (lastVerificationPassed != null) {
+                        Text(
+                            text = if (lastVerificationPassed) {
+                                if (isZh) "✓ 验证通过" else "✓ Verified"
+                            } else {
+                                if (isZh) "✕ 验证失败" else "✕ Check failed"
+                            },
+                            color = if (lastVerificationPassed) colors.success else colors.danger,
+                            fontSize = 10.5.sp,
                             fontWeight = FontWeight.Medium
                         )
                     }
                 }
-                Spacer(Modifier.weight(1f))
-                Text(
-                    text = if (progressRatio != null) "${(progressRatio * 100).roundToInt()}%"
-                    else if (isRunning) tr("进行中", "Live")
-                    else "",
-                    color = colors.textMuted,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
-                )
             }
         }
     }
@@ -5960,8 +6708,12 @@ private fun LivingBotActivityRow(
     expression: LivingBotExpression,
     semanticLabel: SemanticActivityLabel?,
     elapsedMs: Long,
+    activeBgWorkers: Int = 0,
+    isRunning: Boolean = false,
+    turnToolCount: Int = 0,
     isCovered: Boolean = false,
-    hapticsEnabled: Boolean
+    hapticsEnabled: Boolean,
+    onToggleActivityPopover: (() -> Unit)? = null
 ) {
     val colors = RokBotPalette
     val isZh = LocalIsChinese.current
@@ -5993,10 +6745,32 @@ private fun LivingBotActivityRow(
         }
     }
 
+    val bgActivityPhrase = remember(agent.activeProgress, activeBgWorkers, isRunning, isZh) {
+        if (!isRunning && activeBgWorkers > 0) {
+            val raw = agent.activeProgress?.workersPreview?.firstOrNull()?.activity?.takeIf { it.isNotBlank() }
+                ?: agent.activeProgress?.currentStep?.takeIf { it.isNotBlank() }
+            val humanized = humanizeTaskStep(raw, isZh)?.trim()?.trimEnd('…', '.')
+            if (!humanized.isNullOrBlank()) {
+                if (isZh && !humanized.startsWith("正在") && !humanized.startsWith("在")) "正在$humanized"
+                else humanized
+            } else null
+        } else null
+    }
     val phrase = when {
+        expression == LivingBotExpression.TURN_FAILED ->
+            if (isZh) "这一轮遇到了一点问题" else "Turn ran into an issue"
+        expression == LivingBotExpression.NEEDS_YOU ->
+            if (isZh) "等待你的确认…" else "Needs your input…"
+        expression == LivingBotExpression.TYPING ->
+            if (isZh) "正在输入回复…" else "Typing reply…"
+        !isRunning && activeBgWorkers > 0 ->
+            bgActivityPhrase?.let { if (it.endsWith("…")) it else "$it…" }
+                ?: if (isZh) "正在处理中…" else "Working on it…"
         semanticLabel != null && semanticLabel.isSpecificTool ->
             if (isZh) semanticLabel.labelZh else semanticLabel.labelEn
-        expression == LivingBotExpression.THINKING -> {
+        turnToolCount >= 2 ->
+            if (isZh) "正在推进第 $turnToolCount 步…" else "Working on step $turnToolCount…"
+        expression == LivingBotExpression.THINKING || expression == LivingBotExpression.SPAWNING -> {
             val zh = listOf("正在思考", "分析上下文", "权衡方案")
             val en = listOf("Thinking", "Analyzing context", "Reasoning")
             if (isZh) zh[phraseIndex % zh.size] else en[phraseIndex % en.size]
@@ -6062,6 +6836,14 @@ private fun LivingBotActivityRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {
+                if (hapticsEnabled) RokBotHaptics.emojiPop(view)
+                pokeTrigger += 1
+                onToggleActivityPopover?.invoke()
+            }
             .padding(top = 6.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -6070,13 +6852,6 @@ private fun LivingBotActivityRow(
                 .graphicsLayer {
                     scaleX = markScale.value
                     scaleY = markScale.value
-                }
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null
-                ) {
-                    if (hapticsEnabled) RokBotHaptics.emojiPop(view)
-                    pokeTrigger += 1
                 }
         ) {
             AgentAvatar(

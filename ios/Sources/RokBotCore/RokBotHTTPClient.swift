@@ -321,6 +321,45 @@ public actor RokBotHTTPClient {
         return AgentSummary(json: json)
     }
 
+    public func getSessionProjection(agentId: String) async -> SessionProjection? {
+        do {
+            let json = try await rpc("getSessionProjection", args: .object(["agentId": .string(agentId)]), timeout: 10)
+            return SessionProjection(json: json)
+        } catch {
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func resolvePlanMode(agentId: String, decision: String, feedback: String = "") async -> Bool {
+        var args: [String: JSONValue] = [
+            "agentId": .string(agentId),
+            "decision": .string(decision),
+        ]
+        if !feedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args["feedback"] = .string(feedback)
+        }
+        do {
+            _ = try await rpc("resolvePlanMode", args: .object(args), timeout: 12)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    @discardableResult
+    public func controlAgentGoal(agentId: String, action: String) async -> Bool {
+        do {
+            _ = try await rpc("controlAgentGoal", args: .object([
+                "agentId": .string(agentId),
+                "action": .string(action),
+            ]), timeout: 12)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     public func createAgent(name: String, title: String? = nil, description: String? = nil,
                             instructions: String? = nil,
                             avatarShape: String? = nil, avatarColor: String? = nil,
@@ -3361,6 +3400,199 @@ public actor RokBotHTTPClient {
         }
         guard let baseURL else { return nil }
         return URL(string: pathOrUrl, relativeTo: baseURL)?.absoluteURL
+    }
+
+    // MARK: - Memory v2 (/local/memory*)
+
+    public func getUserMemory() async throws -> BotMemoryDocument {
+        let json = try await getJSON("/local/memory")
+        return BotMemoryDocument(json: json)
+    }
+
+    public func putUserMemory(content: String) async throws -> BotMemoryDocument {
+        let json = try await sendJSON("PUT", path: "/local/memory", body: .object(["content": .string(content)]))
+        return BotMemoryDocument(json: json)
+    }
+
+    public func createMemoryItem(
+        scope: String = "agent",
+        agentId: String? = nil,
+        category: String = "fact",
+        content: String,
+        pinned: Bool = false
+    ) async throws -> BotMemoryItem {
+        var body: [String: JSONValue] = [
+            "scope": .string(scope),
+            "category": .string(category),
+            "content": .string(content),
+            "pinned": .bool(pinned),
+        ]
+        if scope == "agent", let agentId, !agentId.isEmpty {
+            body["agentId"] = .string(agentId)
+        }
+        let resp = try await sendJSON("POST", path: "/local/memory/items", body: .object(body))
+        guard let item = BotMemoryItem(json: resp["item"] ?? resp) else {
+            throw RokBotError.invalidResponse("Invalid memory item response")
+        }
+        return item
+    }
+
+    public func updateMemoryItem(
+        id: String,
+        category: String? = nil,
+        status: String? = nil,
+        content: String? = nil,
+        pinned: Bool? = nil
+    ) async throws -> BotMemoryItem {
+        var body: [String: JSONValue] = [:]
+        if let category { body["category"] = .string(category) }
+        if let status { body["status"] = .string(status) }
+        if let content { body["content"] = .string(content) }
+        if let pinned { body["pinned"] = .bool(pinned) }
+        let resp = try await sendJSON("PATCH", path: "/local/memory/items/\(urlEscaped(id))", body: .object(body))
+        guard let item = BotMemoryItem(json: resp["item"] ?? resp) else {
+            throw RokBotError.invalidResponse("Invalid memory item response")
+        }
+        return item
+    }
+
+    public func deleteMemoryItem(id: String) async throws {
+        _ = try await sendJSON("DELETE", path: "/local/memory/items/\(urlEscaped(id))", body: nil)
+    }
+
+    public func extractAgentMemoryNow(agentId: String) async throws -> MemoryExtractResult {
+        let resp = try await sendJSON("POST", path: "/local/agents/\(urlEscaped(agentId))/memory/extract", body: .object([:]))
+        return MemoryExtractResult(json: resp)
+    }
+
+    public func setAgentMemoryLearnEnabled(agentId: String, learnEnabled: Bool) async throws -> Bool {
+        let resp = try await sendJSON(
+            "PATCH",
+            path: "/local/agents/\(urlEscaped(agentId))/memory/settings",
+            body: .object(["learnEnabled": .bool(learnEnabled)])
+        )
+        return resp["learnEnabled"]?.bool ?? learnEnabled
+    }
+
+    public func runMemoryDream(agentId: String? = nil) async throws -> MemoryDreamResult {
+        var body: [String: JSONValue] = ["force": .bool(true)]
+        if let agentId, !agentId.isEmpty {
+            body["agentId"] = .string(agentId)
+        }
+        let resp = try await sendJSON("POST", path: "/local/memory/dream", body: .object(body))
+        return MemoryDreamResult(json: resp)
+    }
+
+    // MARK: - Vault Secrets (/local/secrets)
+
+    public func listVaultSecrets(scope: VaultSecretScope? = nil, agentId: String? = nil) async throws -> [VaultSecretItem] {
+        var params: [String] = []
+        if let scope {
+            params.append("scope=\(urlQueryValueEscaped(scope.rawValue))")
+        }
+        if let agentId {
+            let trimmed = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                params.append("agentId=\(urlQueryValueEscaped(trimmed))")
+            }
+        }
+        let q = params.isEmpty ? "" : "?\(params.joined(separator: "&"))"
+        let resp = try await getJSON("/local/secrets\(q)")
+        return (resp["secrets"]?.array ?? []).compactMap(VaultSecretItem.init(json:))
+    }
+
+    public func createVaultSecret(
+        name: String,
+        value: String,
+        scope: VaultSecretScope = .global,
+        agentId: String? = nil,
+        envVarName: String? = nil,
+        description: String = ""
+    ) async throws -> VaultSecretItem {
+        var body: [String: JSONValue] = [
+            "name": .string(name.trimmingCharacters(in: .whitespacesAndNewlines)),
+            "value": .string(value),
+            "scope": .string(scope.rawValue),
+        ]
+        if scope == .agent, let agentId {
+            let trimmed = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                body["agentId"] = .string(trimmed)
+            }
+        }
+        if let envVarName {
+            let trimmed = envVarName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                body["envVarName"] = .string(trimmed)
+            }
+        }
+        let trimmedDesc = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedDesc.isEmpty {
+            body["description"] = .string(trimmedDesc)
+        }
+        let resp = try await sendJSON("POST", path: "/local/secrets", body: .object(body))
+        guard let item = VaultSecretItem(json: resp["secret"] ?? resp) else {
+            throw RokBotError.invalidResponse("Invalid vault secret response")
+        }
+        return item
+    }
+
+    public func updateVaultSecret(
+        id: String,
+        name: String? = nil,
+        value: String? = nil,
+        scope: VaultSecretScope? = nil,
+        agentId: String? = nil,
+        clearAgentId: Bool = false,
+        envVarName: String? = nil,
+        clearEnvVarName: Bool = false,
+        description: String? = nil
+    ) async throws -> VaultSecretItem {
+        var body: [String: JSONValue] = [:]
+        if let name {
+            body["name"] = .string(name.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if let value, !value.isEmpty {
+            body["value"] = .string(value)
+        }
+        if let scope {
+            body["scope"] = .string(scope.rawValue)
+            if scope == .global {
+                body["agentId"] = .null
+            }
+        }
+        if clearAgentId {
+            body["agentId"] = .null
+        } else if let agentId {
+            let trimmed = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                body["agentId"] = .string(trimmed)
+            }
+        }
+        if clearEnvVarName {
+            body["envVarName"] = .null
+        } else if let envVarName {
+            let trimmed = envVarName.trimmingCharacters(in: .whitespacesAndNewlines)
+            body["envVarName"] = trimmed.isEmpty ? .null : .string(trimmed)
+        }
+        if let description {
+            body["description"] = .string(description)
+        }
+        let resp = try await sendJSON("PATCH", path: "/local/secrets/\(urlEscaped(id))", body: .object(body))
+        guard let item = VaultSecretItem(json: resp["secret"] ?? resp) else {
+            throw RokBotError.invalidResponse("Invalid vault secret response")
+        }
+        return item
+    }
+
+    public func revealVaultSecret(id: String) async throws -> VaultSecretRevealResult {
+        let resp = try await sendJSON("POST", path: "/local/secrets/\(urlEscaped(id))/reveal", body: .object([:]))
+        let secret = resp["secret"].flatMap(VaultSecretItem.init(json:))
+        return VaultSecretRevealResult(secret: secret, value: resp["value"]?.string ?? "")
+    }
+
+    public func deleteVaultSecret(id: String) async throws {
+        _ = try await sendJSON("DELETE", path: "/local/secrets/\(urlEscaped(id))", body: nil)
     }
 
     // MARK: - Helpers

@@ -766,6 +766,28 @@ fun resolveActivePluginDeepLink(
     return ResolvedPluginDeepLink(target = effectiveTarget, rule = rule)
 }
 
+private val BARE_PLUGIN_PATH_REGEX = Regex(
+    """/(?:plugins|plugin-ui)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=-]*[A-Za-z0-9/_~-])?|/local/plugins/[A-Za-z0-9._-]+/ui(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=-]*[A-Za-z0-9/_~-])?"""
+)
+
+private val PLUGIN_CONVERSATION_SEG_REGEX = Regex("""/c/([A-Za-z0-9_-]{6,})""")
+
+fun formatFriendlyPluginLinkLabel(
+    resolved: ResolvedPluginDeepLink,
+    rawUrl: String,
+    isZh: Boolean
+): String {
+    val base = resolved.rule.resolveTitle(isZh).ifBlank {
+        when (resolved.rule.pluginId) {
+            "agy-remote" -> if (isZh) "反重力远程" else "Antigravity Remote"
+            "coding-workbench" -> if (isZh) "编码工作台" else "Coding Workbench"
+            else -> resolved.rule.pluginId
+        }
+    }
+    val convId = PLUGIN_CONVERSATION_SEG_REGEX.find(rawUrl)?.groupValues?.getOrNull(1)
+    return if (!convId.isNullOrBlank()) "$base · ${convId.take(8)}" else base
+}
+
 /**
  * Pure JVM-testable URL builder for opening an in-app plugin WebView panel.
  * Completely generic across all plugins: preserves exact subpaths (e.g. `/c/<id>`) and query
@@ -1523,10 +1545,11 @@ fun SandRichInlineText(
         }
     }
 
+    val isZh = LocalIsChinese.current
     val built = remember(
         raw, textColor, linkColor, inlineCodeSize, mentionLookup, colors.isDark,
         findQuery, isActiveFindEntry, activeOccurrenceIndex, isUserBubble, includeFavicons,
-        activePluginDeepLinks
+        activePluginDeepLinks, isZh
     ) {
         val localMentions = LinkedHashMap<String, MentionTarget>()
         val localFavicons = LinkedHashMap<String, LinkFaviconTarget>()
@@ -1541,6 +1564,7 @@ fun SandRichInlineText(
             isUserBubble = isUserBubble,
             includeFavicons = includeFavicons,
             activePluginDeepLinks = activePluginDeepLinks,
+            isZh = isZh,
             outTargets = localMentions,
             outFavicons = localFavicons,
             outSkillIcons = localSkillIcons,
@@ -2294,6 +2318,7 @@ internal fun buildInlineAnnotatedString(
     isUserBubble: Boolean = false,
     includeFavicons: Boolean = false,
     activePluginDeepLinks: List<ActivePluginDeepLinkRule> = emptyList(),
+    isZh: Boolean = false,
     outTargets: MutableMap<String, MentionTarget>,
     outFavicons: MutableMap<String, LinkFaviconTarget> = LinkedHashMap(),
     outSkillIcons: MutableMap<String, SkillChipIconTarget> = LinkedHashMap(),
@@ -2312,6 +2337,7 @@ internal fun buildInlineAnnotatedString(
         isUserBubble = isUserBubble,
         includeFavicons = includeFavicons,
         activePluginDeepLinks = activePluginDeepLinks,
+        isZh = isZh,
         outTargets = outTargets,
         outFavicons = outFavicons,
         outSkillIcons = outSkillIcons,
@@ -2330,6 +2356,7 @@ internal fun buildInlineAnnotatedString(
     isUserBubble: Boolean = false,
     includeFavicons: Boolean = false,
     activePluginDeepLinks: List<ActivePluginDeepLinkRule> = emptyList(),
+    isZh: Boolean = false,
     outTargets: MutableMap<String, MentionTarget>,
     outFavicons: MutableMap<String, LinkFaviconTarget> = LinkedHashMap(),
     outSkillIcons: MutableMap<String, SkillChipIconTarget> = LinkedHashMap(),
@@ -2728,28 +2755,64 @@ internal fun buildInlineAnnotatedString(
             }
 
             // 4. Official 0.93x inline code (soft neutral pill, letterSpacing = 0)
+            //    When inline code wraps an active plugin-scoped route (e.g. `/plugins/agy-remote/c/<id>`),
+            //    render it as a clickable friendly link chip instead of dead gray monospace text.
             if (raw[i] == '`') {
                 val codeEnd = raw.indexOf('`', i + 1)
                 if (codeEnd in (i + 1) until end) {
                     flushPlain(i)
-                    val codeBg = if (isUserBubble) textColor.copy(alpha = 0.14f) else {
-                        if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFF000000).copy(alpha = 0.055f)
-                    }
-                    val codeFg = if (isUserBubble) textColor else {
-                        if (isDark) Color(0xFFD4D4D8) else Color(0xFF52525B)
-                    }
-                    withStyle(
-                        baseStyle.merge(
-                            SpanStyle(
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = inlineCodeSize,
-                                letterSpacing = 0.sp,
-                                color = codeFg,
-                                background = codeBg
+                    val codeText = raw.substring(i + 1, codeEnd)
+                    val trimmedCode = codeText.trim()
+                    val matchedPluginCode = if (allowLinksAndFavicons && isPluginScopedUrl(trimmedCode)) {
+                        resolveActivePluginDeepLink(trimmedCode, activePluginDeepLinks)
+                    } else null
+                    if (matchedPluginCode != null) {
+                        val friendlyLabel = formatFriendlyPluginLinkLabel(matchedPluginCode, trimmedCode, isZh)
+                        val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(classifyMarkdownLinkKind(trimmedCode), trimmedCode, friendlyLabel))
+                        if (includeFavicons) {
+                            val favKey = "link_fav_${faviconCounter++}"
+                            outFavicons[favKey] = LinkFaviconTarget(favKey, trimmedCode)
+                            appendInlineContent(id = favKey, alternateText = "\uFFFD")
+                            append('\u2060')
+                        }
+                        withLink(
+                            LinkAnnotation.Url(
+                                url = trimmedCode,
+                                styles = TextLinkStyles(
+                                    style = baseStyle.merge(
+                                        SpanStyle(
+                                            color = linkColor,
+                                            fontWeight = FontWeight.Medium,
+                                            textDecoration = TextDecoration.Underline
+                                        )
+                                    )
+                                ),
+                                linkInteractionListener = { onOpenUrl(trimmedCode) }
                             )
-                        )
-                    ) {
-                        append(raw.substring(i + 1, codeEnd))
+                        ) {
+                            append(friendlyLabel)
+                        }
+                        pop(metaIdx)
+                    } else {
+                        val codeBg = if (isUserBubble) textColor.copy(alpha = 0.14f) else {
+                            if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFF000000).copy(alpha = 0.055f)
+                        }
+                        val codeFg = if (isUserBubble) textColor else {
+                            if (isDark) Color(0xFFD4D4D8) else Color(0xFF52525B)
+                        }
+                        withStyle(
+                            baseStyle.merge(
+                                SpanStyle(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = inlineCodeSize,
+                                    letterSpacing = 0.sp,
+                                    color = codeFg,
+                                    background = codeBg
+                                )
+                            )
+                        ) {
+                            append(codeText)
+                        }
                     }
                     i = codeEnd + 1
                     continue
@@ -2882,6 +2945,50 @@ internal fun buildInlineAnnotatedString(
                         }
                         i = tokenMatch.range.last + 1
                         continue
+                    }
+                }
+            }
+
+            // 8. Bare relative plugin routes (e.g. /plugins/agy-remote/c/<id>) when plugin is enabled
+            if (allowLinksAndFavicons && activePluginDeepLinks.isNotEmpty() && raw[i] == '/') {
+                val prevCh = raw.getOrNull(i - 1)
+                val validBoundary = prevCh == null || prevCh.isWhitespace() || prevCh in "(:;，。；：、（）「」『』【】\"'"
+                if (validBoundary) {
+                    val pm = BARE_PLUGIN_PATH_REGEX.matchAt(raw, i)
+                    if (pm != null && pm.range.last < end) {
+                        val candidate = pm.value.trimEnd('.', ',', ';', ':', ')', '。', '，', '；', '：', '）')
+                        val matched = resolveActivePluginDeepLink(candidate, activePluginDeepLinks)
+                        if (matched != null) {
+                            flushPlain(i)
+                            val friendlyLabel = formatFriendlyPluginLinkLabel(matched, candidate, isZh)
+                            val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(classifyMarkdownLinkKind(candidate), candidate, friendlyLabel))
+                            if (includeFavicons) {
+                                val favKey = "link_fav_${faviconCounter++}"
+                                outFavicons[favKey] = LinkFaviconTarget(favKey, candidate)
+                                appendInlineContent(id = favKey, alternateText = "\uFFFD")
+                                append('\u2060')
+                            }
+                            withLink(
+                                LinkAnnotation.Url(
+                                    url = candidate,
+                                    styles = TextLinkStyles(
+                                        style = baseStyle.merge(
+                                            SpanStyle(
+                                                color = linkColor,
+                                                fontWeight = FontWeight.Medium,
+                                                textDecoration = TextDecoration.Underline
+                                            )
+                                        )
+                                    ),
+                                    linkInteractionListener = { onOpenUrl(candidate) }
+                                )
+                            ) {
+                                append(friendlyLabel)
+                            }
+                            pop(metaIdx)
+                            i += candidate.length
+                            continue
+                        }
                     }
                 }
             }

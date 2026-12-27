@@ -306,8 +306,19 @@ export const UsageStackedTrendChart: React.FC<UsageStackedTrendChartProps> = ({
         }
       }
     }
+    if (!Number.isFinite(clientX)) return null;
     const rect = svgRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0) return null;
+    if (rect.height > 0) {
+      const scale = Math.min(rect.width / svgW, rect.height / svgH);
+      if (scale > 0) {
+        const renderedW = svgW * scale;
+        const offsetX = (rect.width - renderedW) / 2;
+        const svgX = (clientX - rect.left - offsetX) / scale;
+        const idx = Math.floor(svgX / colW);
+        return Math.max(0, Math.min(visibleBuckets.length - 1, idx));
+      }
+    }
     const relX = Math.max(0, Math.min(rect.width - 1, clientX - rect.left));
     const idx = Math.floor((relX / rect.width) * visibleBuckets.length);
     return Math.max(0, Math.min(visibleBuckets.length - 1, idx));
@@ -317,6 +328,30 @@ export const UsageStackedTrendChart: React.FC<UsageStackedTrendChartProps> = ({
     activeBarIdx !== null && activeBarIdx >= 0 && activeBarIdx < visibleBuckets.length
       ? visibleBuckets[activeBarIdx]!
       : null;
+
+  const activeBucketLabel = activeBucket
+    ? (() => {
+        const raw = activeBucket.start ?? activeBucket.date ?? activeBucket.label ?? '';
+        if (unit === 'month') return raw.slice(0, 7);
+        if (unit === 'hour' || raw.includes('T')) return `${raw.slice(0, 10)} ${formatBucketTick(raw, unit)}`;
+        return raw.slice(0, 10);
+      })()
+    : '';
+  const activeBucketPrimaryText = activeBucket
+    ? mode === 'requests'
+      ? `${Number(activeBucket.requests ?? 0).toLocaleString()} ${bi('次', 'reqs', lang)}`
+      : `${Number(activeBucket.total ?? Number(activeBucket.input ?? 0) + Number(activeBucket.output ?? 0)).toLocaleString()} tok`
+    : '';
+  const activeBucketDetailText = activeBucket
+    ? [
+        `${bi('入', 'In', lang)} ${Number(activeBucket.input ?? 0).toLocaleString()}`,
+        `${bi('缓', 'Cache', lang)} ${Number(activeBucket.cached ?? 0).toLocaleString()}`,
+        `${bi('出', 'Out', lang)} ${Number(activeBucket.output ?? 0).toLocaleString()}`,
+        ...(Number(activeBucket.reasoning ?? 0) > 0
+          ? [`${bi('推', 'Reason', lang)} ${Number(activeBucket.reasoning ?? 0).toLocaleString()}`]
+          : []),
+      ].join(' · ')
+    : '';
 
   const labelStep =
     visibleBuckets.length > 16 ? 4 : visibleBuckets.length > 10 ? 2 : 1;
@@ -390,45 +425,52 @@ export const UsageStackedTrendChart: React.FC<UsageStackedTrendChartProps> = ({
         </div>
       </div>
 
-      {activeBucket && (
-        <div
-          data-testid={tooltipTestId}
-          className="px-2.5 py-1.5 rounded-[10px] bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border-subtle)] text-[11px] font-mono tabular-nums flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5"
-        >
-          <span className="font-semibold text-[var(--rok-text-primary)]">
-            {(() => {
-              const raw = activeBucket.start ?? activeBucket.date ?? activeBucket.label ?? '';
-              if (unit === 'month') return raw.slice(0, 7);
-              if (unit === 'hour' || raw.includes('T')) return `${raw.slice(0, 10)} ${formatBucketTick(raw, unit)}`;
-              return raw.slice(0, 10);
-            })()}
-          </span>
-          <span className="text-[var(--rok-text-primary)] font-bold">
-            {mode === 'requests'
-              ? `${Number(activeBucket.requests ?? 0).toLocaleString()} ${bi('次', 'reqs', lang)}`
-              : `${Number(activeBucket.total ?? Number(activeBucket.input ?? 0) + Number(activeBucket.output ?? 0)).toLocaleString()} tok`}
-          </span>
-          <span className="text-[var(--rok-text-muted)]">
-            {bi('入', 'In', lang)} {Number(activeBucket.input ?? 0).toLocaleString()} ·{' '}
-            {bi('缓', 'Cache', lang)} {Number(activeBucket.cached ?? 0).toLocaleString()} ·{' '}
-            {bi('出', 'Out', lang)} {Number(activeBucket.output ?? 0).toLocaleString()}
-            {Number(activeBucket.reasoning ?? 0) > 0
-              ? ` · ${bi('推', 'Reason', lang)} ${Number(activeBucket.reasoning ?? 0).toLocaleString()}`
-              : ''}
-          </span>
-        </div>
-      )}
-
       {visibleBuckets.length === 0 ? (
         <div className="py-7 text-center text-[12px] text-[var(--rok-text-muted)]">
           {bi('暂无趋势数据', 'No trend data yet', lang)}
         </div>
       ) : (
-        <svg
-          ref={svgRef}
-          data-testid={chartTestId}
-          viewBox={`0 0 ${svgW} ${svgH}`}
-          className={`w-full ${compact ? 'h-28' : 'h-36'} touch-none select-none cursor-crosshair`}
+        <>
+          <div
+            data-testid={`${tooltipTestId}-slot`}
+            className={`h-12 shrink-0 overflow-hidden px-2.5 rounded-[10px] border text-[11px] font-mono tabular-nums flex flex-col justify-center gap-0.5 transition-colors ${
+              activeBucket
+                ? 'bg-[var(--rok-bg-surface-2)] border-[var(--rok-border-subtle)]'
+                : 'bg-[var(--rok-bg-surface-2)]/55 border-[var(--rok-border-subtle)]/75'
+            }`}
+          >
+            {activeBucket ? (
+              <div
+                data-testid={tooltipTestId}
+                className="min-w-0 flex flex-col justify-center gap-0.5"
+              >
+                <div className="flex items-center justify-between gap-2 h-[18px] leading-[18px] min-w-0">
+                  <span className="font-semibold text-[var(--rok-text-primary)] truncate">
+                    {activeBucketLabel}
+                  </span>
+                  <span className="text-[var(--rok-text-primary)] font-bold shrink-0 whitespace-nowrap">
+                    {activeBucketPrimaryText}
+                  </span>
+                </div>
+                <div
+                  title={activeBucketDetailText}
+                  className="h-[18px] leading-[18px] text-[var(--rok-text-muted)] truncate whitespace-nowrap"
+                >
+                  {activeBucketDetailText}
+                </div>
+              </div>
+            ) : (
+              <div className="h-[18px] leading-[18px] font-sans text-[11px] text-[var(--rok-text-muted)] truncate select-none">
+                {bi('悬停或拖动下方柱状图查看各时段明细', 'Hover or drag bars below for bucket details', lang)}
+              </div>
+            )}
+          </div>
+
+          <svg
+            ref={svgRef}
+            data-testid={chartTestId}
+            viewBox={`0 0 ${svgW} ${svgH}`}
+            className={`w-full ${compact ? 'h-28' : 'h-36'} touch-none select-none cursor-crosshair`}
           onPointerDown={(e) => {
             setScrubbing(true);
             const idx = resolveBarIndexFromPointer(e.clientX, e.target);
@@ -523,6 +565,7 @@ export const UsageStackedTrendChart: React.FC<UsageStackedTrendChartProps> = ({
                     rx={4}
                     fill="var(--rok-bg-surface-2)"
                     opacity={0.7}
+                    pointerEvents="none"
                   />
                 )}
 
@@ -559,7 +602,7 @@ export const UsageStackedTrendChart: React.FC<UsageStackedTrendChartProps> = ({
                   })
                 )}
 
-                <rect x={i * colW} y={0} width={colW} height={baselineY + 2} fill="transparent" />
+                <rect x={i * colW} y={0} width={colW} height={svgH} fill="transparent" />
 
                 {showLabel && (
                   <text
@@ -569,6 +612,7 @@ export const UsageStackedTrendChart: React.FC<UsageStackedTrendChartProps> = ({
                     fontSize={compact ? '7.5' : '8.5'}
                     fill={isActive ? 'var(--rok-text-primary)' : 'var(--rok-text-muted)'}
                     fontWeight={isActive ? '700' : '400'}
+                    pointerEvents="none"
                   >
                     {tickText}
                   </text>
@@ -576,7 +620,8 @@ export const UsageStackedTrendChart: React.FC<UsageStackedTrendChartProps> = ({
               </g>
             );
           })}
-        </svg>
+          </svg>
+        </>
       )}
 
       {/* Colorful legend */}

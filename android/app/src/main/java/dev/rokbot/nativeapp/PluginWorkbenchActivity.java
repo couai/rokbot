@@ -353,6 +353,15 @@ public class PluginWorkbenchActivity extends Activity {
                 this, "refresh", "refresh_plugin_workbench_button", p, v -> loadWorkbench());
         bar.addView(mRefreshButton);
 
+        TextView externalBtn = UiChrome.makePillButton(this, t("浏览器", "Browser"), false, p, v -> openInExternalBrowser());
+        externalBtn.setContentDescription("open_workbench_external_button");
+        externalBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        externalBtn.setPadding(UiChrome.dp(this, 10), UiChrome.dp(this, 5), UiChrome.dp(this, 10), UiChrome.dp(this, 5));
+        LinearLayout.LayoutParams extLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        extLp.leftMargin = UiChrome.dp(this, 4);
+        bar.addView(externalBtn, extLp);
+
         mSheetContainer.addView(bar);
 
         View divider = new View(this);
@@ -383,6 +392,12 @@ public class PluginWorkbenchActivity extends Activity {
         ws.setJavaScriptCanOpenWindowsAutomatically(false);
         ws.setLoadWithOverviewMode(true);
         ws.setUseWideViewPort(true);
+        mWebView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
+            if (url == null || url.isEmpty()) return;
+            String safeMime = (mimeType != null && !mimeType.trim().isEmpty()) ? mimeType.trim() : "application/octet-stream";
+            String fileName = android.webkit.URLUtil.guessFileName(url, contentDisposition, safeMime);
+            new Thread(() -> saveDownloadToMediaStore(url, fileName, safeMime), "RokBotWbDownload").start();
+        });
         mWebView.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> filePathCallback, FileChooserParams fileChooserParams) {
@@ -640,6 +655,85 @@ public class PluginWorkbenchActivity extends Activity {
                     }
                 })
                 .start();
+    }
+
+    private void openInExternalBrowser() {
+        String gateway = Storage.getGatewayUrl(this);
+        if (gateway == null || gateway.trim().isEmpty()) return;
+        String base = gateway.trim().replaceAll("/+$", "");
+        String path = PluginModel.buildWorkbenchPath(mPluginId, mSessionId, mMachineId, p.dark, Localize.isChinese(this), false);
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(base + (path.startsWith("/") ? path : "/" + path)));
+            intent.putExtra(CanvasLinks.EXTRA_ALLOW_EXTERNAL, true);
+            startActivity(intent);
+        } catch (Throwable ignored) {}
+    }
+
+    private void saveDownloadToMediaStore(String url, String fileName, String mimeType) {
+        mMain.post(() -> android.widget.Toast.makeText(
+                this, t("开始下载 ", "Downloading ") + fileName, android.widget.Toast.LENGTH_SHORT).show());
+        java.net.HttpURLConnection conn = null;
+        try {
+            byte[] bytes;
+            if (url.startsWith("data:")) {
+                int comma = url.indexOf(',');
+                if (comma <= 5) throw new IllegalArgumentException("Invalid data URL");
+                String header = url.substring(5, comma);
+                String payload = url.substring(comma + 1);
+                if (header.toLowerCase(Locale.US).contains(";base64")) {
+                    bytes = android.util.Base64.decode(payload, android.util.Base64.DEFAULT);
+                } else {
+                    bytes = URLDecoder.decode(payload, "UTF-8").getBytes(StandardCharsets.UTF_8);
+                }
+            } else {
+                conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(60000);
+                if (conn.getResponseCode() < 200 || conn.getResponseCode() >= 300) {
+                    throw new IOException("HTTP " + conn.getResponseCode());
+                }
+                InputStream in = conn.getInputStream();
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) >= 0) out.write(buf, 0, n);
+                in.close();
+                bytes = out.toByteArray();
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                android.content.ContentValues values = new android.content.ContentValues();
+                values.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName);
+                values.put(android.provider.MediaStore.Downloads.MIME_TYPE, mimeType);
+                values.put(android.provider.MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);
+                values.put(android.provider.MediaStore.Downloads.IS_PENDING, 1);
+                Uri uri = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) throw new IOException("MediaStore insert failed");
+                OutputStream os = getContentResolver().openOutputStream(uri);
+                if (os != null) {
+                    os.write(bytes);
+                    os.flush();
+                    os.close();
+                }
+                values.clear();
+                values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0);
+                getContentResolver().update(uri, values, null, null);
+            } else {
+                java.io.File dir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS);
+                if (!dir.exists()) dir.mkdirs();
+                java.io.File f = new java.io.File(dir, fileName);
+                java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+                fos.write(bytes);
+                fos.flush();
+                fos.close();
+            }
+            mMain.post(() -> android.widget.Toast.makeText(
+                    this, t("已保存到下载目录：", "Saved to Downloads: ") + fileName, android.widget.Toast.LENGTH_SHORT).show());
+        } catch (Throwable err) {
+            mMain.post(() -> android.widget.Toast.makeText(
+                    this, t("下载失败", "Download failed"), android.widget.Toast.LENGTH_SHORT).show());
+        } finally {
+            if (conn != null) try { conn.disconnect(); } catch (Throwable ignored) {}
+        }
     }
 
     private void showMessage(String text) {

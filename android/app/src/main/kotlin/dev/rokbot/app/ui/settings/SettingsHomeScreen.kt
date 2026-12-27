@@ -28,8 +28,10 @@ import androidx.compose.ui.unit.sp
 import dev.rokbot.app.BuildConfig
 import dev.rokbot.app.NativeActivityLauncher
 import dev.rokbot.app.data.model.AutoReviewInstructions
+import dev.rokbot.app.data.model.BotMemoryEntry
 import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.ui.components.*
+import dev.rokbot.app.ui.detail.BotMarkdownEditorSheet
 import dev.rokbot.app.ui.pairing.PairingScreen
 import dev.rokbot.app.ui.plugins.PluginMarketplaceScreen
 import dev.rokbot.app.ui.theme.LocalIsChinese
@@ -106,6 +108,7 @@ fun SettingsHomeScreen(
     var showAccountSwitcher by remember { mutableStateOf(false) }
     var showAddAccountLogin by remember { mutableStateOf(false) }
     var showPluginMarketplace by remember { mutableStateOf(false) }
+    var showSharedMemorySheet by remember { mutableStateOf(false) }
     var showAboutSheet by remember { mutableStateOf(false) }
     var showOnboardingReplay by remember { mutableStateOf(false) }
 
@@ -483,9 +486,16 @@ fun SettingsHomeScreen(
             }
             InsetGroup(
                 highlighted = highlightedSection in setOf(
-                    "migrate", "timezone", "connection", "diagnostics", "updates", "about"
+                    "memory", "shared-memory", "migrate", "timezone", "connection", "diagnostics", "updates", "about"
                 )
             ) {
+                InsetNavRow(
+                    title = tr("长期记忆", "Memory"),
+                    subtitle = tr("共享用户画像、自动提炼条目与归档", "Shared user memory, extracted items & archive"),
+                    leadingIcon = Icons.Rounded.Psychology,
+                    onClick = { showSharedMemorySheet = true }
+                )
+                InsetDivider()
                 if (!isMember) {
                     InsetNavRow(
                         title = tr("数据与迁移", "Data & Migration"),
@@ -739,6 +749,110 @@ fun SettingsHomeScreen(
             onDismiss = {
                 showOnboardingReplay = false
                 repository.completeOnboarding()
+            }
+        )
+    }
+
+    if (showSharedMemorySheet) {
+        var content by remember { mutableStateOf("") }
+        var entries by remember { mutableStateOf<List<BotMemoryEntry>>(emptyList()) }
+        var loading by remember { mutableStateOf(true) }
+        var saving by remember { mutableStateOf(false) }
+        var dreaming by remember { mutableStateOf(false) }
+        var loadError by remember { mutableStateOf<String?>(null) }
+        var reloadNonce by remember { mutableIntStateOf(0) }
+
+        LaunchedEffect(reloadNonce) {
+            loading = true
+            loadError = null
+            runCatching { repository.api.getSharedUserMemory() }
+                .onSuccess { mem ->
+                    content = mem.resolvedContent
+                    entries = mem.allEntries
+                }
+                .onFailure { err ->
+                    loadError = err.message ?: if (isZh) "无法加载共享记忆" else "Couldn't load shared memory"
+                }
+            loading = false
+        }
+
+        BotMarkdownEditorSheet(
+            title = tr("共享长期记忆", "Shared Memory"),
+            subtitle = tr("跨 Bot 共享的用户画像与偏好", "Cross-Bot user profile & preferences"),
+            initialContent = content,
+            maxChars = 20_000,
+            placeholder = tr("记录跨 Bot 共享的用户偏好与长期事实…", "Record durable user facts shared across Bots…"),
+            loading = loading,
+            saving = saving,
+            loadError = loadError,
+            memoryEntries = entries,
+            dreaming = dreaming,
+            onRunDream = {
+                dreaming = true
+                scope.launch {
+                    runCatching { repository.api.runMemoryDream() }
+                        .onSuccess { res ->
+                            Toast.makeText(
+                                context,
+                                if (isZh) "Auto Dream 完成：合并 ${res.merged}，替代 ${res.superseded}，归档 ${res.archived}"
+                                else "Auto Dream: ${res.merged} merged, ${res.superseded} superseded, ${res.archived} archived",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            reloadNonce++
+                        }
+                        .onFailure {
+                            haptics.reject()
+                            Toast.makeText(context, if (isZh) "整理失败" else "Auto Dream failed", Toast.LENGTH_SHORT).show()
+                        }
+                    dreaming = false
+                }
+            },
+            onTogglePinEntry = { entry ->
+                scope.launch {
+                    runCatching { repository.api.updateMemoryItem(id = entry.id, pinned = !entry.pinned) }
+                        .onSuccess { updated -> entries = entries.map { if (it.id == updated.id) updated else it } }
+                        .onFailure { haptics.reject() }
+                }
+            },
+            onToggleArchiveEntry = { entry ->
+                val nextStatus = if (entry.status == "active") "archived" else "active"
+                scope.launch {
+                    runCatching { repository.api.updateMemoryItem(id = entry.id, status = nextStatus) }
+                        .onSuccess { updated -> entries = entries.map { if (it.id == updated.id) updated else it } }
+                        .onFailure { haptics.reject() }
+                }
+            },
+            onDeleteEntry = { entry ->
+                scope.launch {
+                    runCatching { repository.api.deleteMemoryItem(entry.id) }
+                        .onSuccess { entries = entries.filterNot { it.id == entry.id } }
+                        .onFailure { haptics.reject() }
+                }
+            },
+            onAddMemoryEntry = { category, text ->
+                scope.launch {
+                    runCatching { repository.api.createMemoryItem(scope = "user", category = category, content = text) }
+                        .onSuccess { created -> entries = listOf(created) + entries }
+                        .onFailure { haptics.reject() }
+                }
+            },
+            onReload = { reloadNonce++ },
+            onDismiss = { showSharedMemorySheet = false },
+            onSave = { nextContent ->
+                saving = true
+                scope.launch {
+                    runCatching { repository.api.updateSharedUserMemory(nextContent) }
+                        .onSuccess {
+                            content = nextContent
+                            saving = false
+                            Toast.makeText(context, if (isZh) "共享记忆已保存" else "Shared memory saved", Toast.LENGTH_SHORT).show()
+                        }
+                        .onFailure {
+                            saving = false
+                            haptics.reject()
+                            Toast.makeText(context, if (isZh) "保存失败" else "Save failed", Toast.LENGTH_SHORT).show()
+                        }
+                }
             }
         )
     }

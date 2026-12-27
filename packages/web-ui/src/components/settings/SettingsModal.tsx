@@ -4,6 +4,7 @@ import {
   BarChart3,
   Bell,
   Blocks,
+  Brain,
   Cpu,
   DatabaseBackup,
   Info,
@@ -46,6 +47,7 @@ import {
   UpdatesAboutSettingsPanel,
 } from './SettingsPanelsB';
 import { VaultSecretsPanel } from './VaultSecretsPanel';
+import { MemorySettingsPanel } from './MemorySettingsPanel';
 import { McpBridgeSettingsPanel } from './McpBridgeSettingsPanel';
 
 interface NavGroupItem {
@@ -211,6 +213,14 @@ const NAV_GROUPS: NavGroup[] = [
     zh: '系统与数据',
     en: 'System',
     items: [
+      {
+        id: 'memory',
+        zh: '长期记忆',
+        en: 'Memory',
+        subZh: '管理跨 Bot 共享的用户画像、自动提炼条目与归档记忆',
+        subEn: 'Manage shared user memory, auto-extracted entries & archive',
+        icon: Brain,
+      },
       {
         id: 'migrate',
         zh: '数据与迁移',
@@ -503,6 +513,7 @@ export const SettingsModal: React.FC = () => {
               {effectiveActive === 'suggestions' && <SuggestionsSettingsPanel />}
               {effectiveActive === 'proactive' && <ProactiveSettingsPanel />}
               {effectiveActive === 'computers' && <ComputersSettingsPanel />}
+              {effectiveActive === 'memory' && <MemorySettingsPanel />}
               {effectiveActive === 'migrate' && <MigrateSettingsPanel />}
               {effectiveActive === 'diagnostics' && <DiagnosticsSettingsPanel />}
               {(effectiveActive === 'updates' || effectiveActive === 'about') && <UpdatesAboutSettingsPanel />}

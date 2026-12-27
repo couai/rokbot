@@ -18,6 +18,17 @@ const MAX_HTML_BYTES = 256 * 1024;
 const MAX_FAVICON_BYTES = 192 * 1024;
 const MAX_IMAGE_BYTES = 512 * 1024;
 const MAX_REDIRECTS = 3;
+const GATE_TITLES = new Set([
+  '验证',
+  '安全验证',
+  '环境异常',
+  '人机验证',
+  '行为验证',
+  '请完成验证',
+  'just a moment...',
+  'attention required!',
+  'verify you are human',
+]);
 const USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 RokBotPreview/1.0';
 
@@ -202,7 +213,10 @@ async function fetchImageAsDataUrl(url: string, maxBytes: number): Promise<strin
   const rawMime = fetched.contentType.split(';')[0]?.trim() || '';
   let mime = rawMime;
   if (!mime.startsWith('image/')) {
-    // Infer common icon/image formats if server sends octet-stream
+    if (rawMime && rawMime !== 'application/octet-stream' && rawMime !== 'binary/octet-stream') {
+      return undefined;
+    }
+    // Infer common icon/image formats only when server omits content-type or sends octet-stream
     if (/\.ico(\?|$)/i.test(fetched.finalUrl)) mime = 'image/x-icon';
     else if (/\.png(\?|$)/i.test(fetched.finalUrl)) mime = 'image/png';
     else if (/\.jpe?g(\?|$)/i.test(fetched.finalUrl)) mime = 'image/jpeg';
@@ -213,6 +227,21 @@ async function fetchImageAsDataUrl(url: string, maxBytes: number): Promise<strin
   if (mime === 'image/svg+xml') {
     const text = fetched.buffer.toString('utf8');
     if (/<script\b/i.test(text)) return undefined;
+  } else {
+    const head = fetched.buffer
+      .subarray(0, 64)
+      .toString('utf8')
+      .replace(/^\uFEFF/, '')
+      .trimStart()
+      .toLowerCase();
+    if (
+      head.startsWith('<!doctype') ||
+      head.startsWith('<html') ||
+      head.startsWith('<svg') ||
+      head.startsWith('<?xml')
+    ) {
+      return undefined;
+    }
   }
   return `data:${mime};base64,${fetched.buffer.toString('base64')}`;
 }
@@ -272,6 +301,12 @@ export async function fetchDesktopLinkPreview(
     const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
     if (titleMatch?.[1]) {
       title = decodeHtmlEntities(titleMatch[1]).slice(0, 200);
+    }
+
+    if (title && GATE_TITLES.has(title.trim().toLowerCase())) {
+      const value = { ok: false, preview: null };
+      putCache(trimmed, value);
+      return value;
     }
 
     const metaTags = html.match(/<meta\b[^>]*>/gi) ?? [];

@@ -1857,7 +1857,11 @@ private fun RokBotNavHost(
                 navArgument("machineId") { type = NavType.StringType; defaultValue = "" },
                 navArgument("conversationId") { type = NavType.StringType; defaultValue = "" },
                 navArgument("prompt") { type = NavType.StringType; defaultValue = "" }
-            )
+            ),
+            enterTransition = { fadeIn(animationSpec = tween(150)) },
+            exitTransition = { fadeOut(animationSpec = tween(120)) },
+            popEnterTransition = { fadeIn(animationSpec = tween(120)) },
+            popExitTransition = { fadeOut(animationSpec = tween(150)) }
         ) { entry ->
             val tabId = Uri.decode(entry.arguments?.getString("tabId").orEmpty()).takeIf { it.isNotBlank() }
             val machineId = Uri.decode(entry.arguments?.getString("machineId").orEmpty()).takeIf { it.isNotBlank() }

@@ -1085,11 +1085,19 @@ object TranscriptNormalizer {
         return groups
     }
 
+    fun hasActiveBackgroundWork(agent: AgentSummary): Boolean {
+        val prog = agent.activeProgress ?: return false
+        val bgCount = ((prog.runningWorkers ?: 0) + (prog.runningJobs ?: 0)).coerceAtLeast(0)
+        if (bgCount > 0 || prog.workersPreview.isNotEmpty()) return true
+        return prog.phase.equals("working", ignoreCase = true) &&
+            (prog.lane.equals("worker", ignoreCase = true) || prog.kind.equals("workers", ignoreCase = true))
+    }
+
     fun classifyGroup(agent: AgentSummary): HomeGroupKey {
         if (agent.pendingAction != null || isAwaitingUserResponse(agent)) {
             return HomeGroupKey.PENDING
         }
-        if (agent.isRunning || agent.isComposingMessage) {
+        if (agent.isRunning || agent.isComposingMessage || hasActiveBackgroundWork(agent)) {
             return HomeGroupKey.RUNNING
         }
         val unreadByTime = (agent.lastMessageAt ?: 0L) > agent.lastViewedAt &&

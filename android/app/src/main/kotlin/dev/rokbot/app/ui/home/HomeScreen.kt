@@ -3657,7 +3657,7 @@ private fun HomeAgentRow(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
-                    } else if (groupKey == HomeGroupKey.RUNNING || agent.isRunning || agent.isComposingMessage) {
+                    } else if (groupKey == HomeGroupKey.RUNNING || agent.isRunning || agent.isComposingMessage || TranscriptNormalizer.hasActiveBackgroundWork(agent)) {
                         val preview = remember(
                             agent.id, agent.activeProgress, agent.lastMessagePreview, agent.isComposingMessage, isZh
                         ) {
@@ -3846,7 +3846,10 @@ private fun buildAgentPreview(
         }
     }
     if (groupKey == HomeGroupKey.RUNNING) {
-        val prog = agent.activeProgress?.currentStep ?: agent.activeProgress?.title
+        val prog = agent.activeProgress?.workersPreview?.firstOrNull()?.activity?.takeIf { it.isNotBlank() }
+            ?: agent.activeProgress?.currentStep?.takeIf { it.isNotBlank() }
+            ?: agent.activeProgress?.title?.takeIf { it.isNotBlank() }
+            ?: agent.activeProgress?.summary?.takeIf { it.isNotBlank() }
         if (!prog.isNullOrBlank()) return TranscriptNormalizer.stripMarkdownForPreview(prog)
         val streamingPreview = agent.lastMessagePreview?.let { TranscriptNormalizer.stripMarkdownForPreview(it) }
         if (!streamingPreview.isNullOrBlank()) return "$streamingPreview…"

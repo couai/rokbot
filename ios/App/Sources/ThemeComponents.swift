@@ -1912,6 +1912,14 @@ final class VoiceMemoPlaybackCoordinator {
         }
     }
 
+    func claimAutoPlayIfIdle(id: String) -> Bool {
+        guard autoAdvanceEnabled, activeMemoId == nil else {
+            return false
+        }
+        activeMemoId = id
+        return true
+    }
+
     func handleEnded(id: String) {
         let wasActive = activeMemoId == id
         if wasActive {
@@ -2337,6 +2345,8 @@ struct VoiceMemoPellet: View {
     @State private var isPlaying = false
     @State private var isLoading = false
     @State private var waitingForSynthesis = false
+    @State private var sawSynthesizing = false
+    @State private var suppressedAutoPlay = false
     @State private var pendingSeekAfterSynthesis: Double? = nil
     @State private var synthPulse = false
     @State private var autoExpandedForFailure = false
@@ -2482,6 +2492,9 @@ struct VoiceMemoPellet: View {
                 }
             }
         )
+        if isSynthesizing {
+            sawSynthesizing = true
+        }
         if isSynthesisFailed {
             let detail = att?.audioError?.trimmingCharacters(in: .whitespacesAndNewlines)
             loadError = (detail?.isEmpty == false) ? detail : L10n.t("语音合成失败", "Voice synthesis failed")
@@ -2534,17 +2547,30 @@ struct VoiceMemoPellet: View {
         .onChange(of: isPlaying) { _, playing in
             livePlayback.isPlaying = playing
         }
-        .onChange(of: att?.path) { _, _ in
-            guard hasAudioFile else { return }
+        .onChange(of: hasAudioFile) { _, ready in
+            guard ready else { return }
             if player == nil, let ms = att?.durationMs, ms > 0 {
                 duration = ms / 1000.0
             }
-            guard waitingForSynthesis else { return }
+            let wasSynthesizing = sawSynthesizing
+            sawSynthesizing = false
+            let wasSuppressed = suppressedAutoPlay
+            suppressedAutoPlay = false
+            let wasWaiting = waitingForSynthesis
+            let claimedAutoPlay =
+                !wasWaiting &&
+                !isUser &&
+                wasSynthesizing &&
+                !wasSuppressed &&
+                coordinator.claimAutoPlayIfIdle(id: memoId)
+            guard wasWaiting || claimedAutoPlay else { return }
             let queuedSeek = pendingSeekAfterSynthesis
             pendingSeekAfterSynthesis = nil
             waitingForSynthesis = false
             Task {
-                coordinator.activate(id: memoId)
+                if wasWaiting {
+                    coordinator.activate(id: memoId)
+                }
                 guard let p = await ensurePlayerLoaded() else {
                     coordinator.deactivate(id: memoId)
                     return
@@ -2563,17 +2589,21 @@ struct VoiceMemoPellet: View {
         }
         .onChange(of: att?.audioStatus) { _, _ in
             if isSynthesisFailed {
+                sawSynthesizing = false
+                suppressedAutoPlay = false
                 waitingForSynthesis = false
                 coordinator.deactivate(id: memoId)
                 let detail = att?.audioError?.trimmingCharacters(in: .whitespacesAndNewlines)
                 loadError = (detail?.isEmpty == false) ? detail : L10n.t("语音合成失败", "Voice synthesis failed")
             } else if isSynthesizing {
+                sawSynthesizing = true
                 loadError = nil
             }
             autoExpandTranscriptIfFailed()
         }
         .task(id: isSynthesizing) {
             if isSynthesizing {
+                sawSynthesizing = true
                 withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
                     synthPulse = true
                 }
@@ -3044,6 +3074,7 @@ struct VoiceMemoPellet: View {
 
     private func retrySynthesisAndPlay(entryId: String) async {
         loadError = nil
+        suppressedAutoPlay = false
         waitingForSynthesis = true
         coordinator.activate(id: memoId)
         do {
@@ -3058,10 +3089,12 @@ struct VoiceMemoPellet: View {
     private func togglePlayback() async {
         if isSynthesizing {
             if waitingForSynthesis {
+                suppressedAutoPlay = true
                 waitingForSynthesis = false
                 coordinator.deactivate(id: memoId)
             } else {
                 loadError = nil
+                suppressedAutoPlay = false
                 waitingForSynthesis = true
                 coordinator.activate(id: memoId)
             }
@@ -3096,6 +3129,7 @@ struct VoiceMemoPellet: View {
     private func seek(fraction: Double) async {
         if isSynthesizing {
             pendingSeekAfterSynthesis = fraction
+            suppressedAutoPlay = false
             waitingForSynthesis = true
             coordinator.activate(id: memoId)
             return

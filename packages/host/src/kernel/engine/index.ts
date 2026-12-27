@@ -22,6 +22,8 @@ export * from './working-state.js';
 export * from './goal-driver.js';
 export * from './verification-gate.js';
 export * from './memory-engine.js';
+export * from './memory-providers.js';
+export * from './memory-extractor.js';
 export * from './tool-timeout-policy.js';
 export * from './retry-policy.js';
 export * from './fs-guard.js';

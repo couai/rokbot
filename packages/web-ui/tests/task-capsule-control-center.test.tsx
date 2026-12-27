@@ -136,7 +136,7 @@ describe('TaskCapsule & computeActiveBackgroundTaskCount', () => {
         }}
       />,
     );
-    expect(screen.getByTestId('chat-task-capsule').textContent).toContain('后台子线程 · 主聊可用');
+    expect(screen.getByTestId('chat-task-capsule').textContent).toContain('正在处理 · 可继续聊');
 
     rerender(
       <Harness

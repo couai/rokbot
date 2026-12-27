@@ -1,15 +1,21 @@
 package dev.rokbot.app.ui.plugins
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
-import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -21,6 +27,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -32,6 +39,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalContext
@@ -56,6 +64,7 @@ import dev.rokbot.app.ui.theme.RokBotPalette
 import dev.rokbot.app.ui.theme.tr
 import dev.rokbot.design.tokens.RokBotRadius
 import dev.rokbot.nativeapp.Storage
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -93,15 +102,58 @@ fun PluginWorkbenchScreen(
     val mountedTabIds = remember { mutableStateListOf<String>() }
     val reloadCounters = remember { mutableStateMapOf<String, Int>() }
     val webViews = remember { mutableStateMapOf<String, WebView>() }
+    val canGoBackByTab = remember { mutableStateMapOf<String, Boolean>() }
+    val currentUrlByTab = remember { mutableStateMapOf<String, String>() }
 
     var agyMachines by remember { mutableStateOf<List<AgyMachineInfo>>(emptyList()) }
+    var agyMachinesReady by remember { mutableStateOf(false) }
     var selectedAgyMachineId by remember { mutableStateOf(initialMachineId.orEmpty()) }
     var showAgyMachineMenu by remember { mutableStateOf(false) }
     var wbMachines by remember { mutableStateOf<List<WorkbenchProxyMachineInfo>>(emptyList()) }
+    var wbMachinesReady by remember { mutableStateOf(false) }
     var selectedWbMachineId by remember { mutableStateOf(initialMachineId.orEmpty()) }
     var showWbMachineMenu by remember { mutableStateOf(false) }
     var caffeinateBusy by remember { mutableStateOf(false) }
     var portDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var webViewMountReady by remember { mutableStateOf(false) }
+    var pendingFileChooserCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+
+    val fileChooserLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val cb = pendingFileChooserCallback
+        pendingFileChooserCallback = null
+        if (cb == null) return@rememberLauncherForActivityResult
+        val uris = if (result.resultCode == Activity.RESULT_OK) {
+            val data = result.data
+            val clip = data?.clipData
+            when {
+                clip != null && clip.itemCount > 0 -> Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+                data?.data != null -> arrayOf(data.data!!)
+                else -> null
+            }
+        } else null
+        runCatching { cb.onReceiveValue(uris) }
+    }
+
+    LaunchedEffect(Unit) {
+        delay(180L)
+        webViewMountReady = true
+    }
+
+    val activeTabCanGoBack = activeTab?.let { canGoBackByTab[it.id] == true } == true
+
+    // Browser Back inside workbench instead of immediately popping back to Bot chat
+    BackHandler(enabled = true) {
+        val tab = activeTab
+        val wv = tab?.let { webViews[it.id] }
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack()
+            canGoBackByTab[tab.id] = wv.canGoBack()
+        } else {
+            onClose()
+        }
+    }
 
     val hasAgyTab = remember(tabs) { tabs.any { it.pluginId == "agy-remote" } }
     val hasWbTab = remember(tabs) { tabs.any { it.pluginId == "coding-workbench" } }
@@ -123,23 +175,38 @@ fun PluginWorkbenchScreen(
     }
 
     LaunchedEffect(hasAgyTab) {
-        if (!hasAgyTab) return@LaunchedEffect
-        val list = repository.api.listAgyMachines()
+        if (!hasAgyTab) {
+            agyMachinesReady = true
+            return@LaunchedEffect
+        }
+        val list = runCatching { repository.api.listAgyMachines() }.getOrDefault(emptyList())
         agyMachines = list
         if (selectedAgyMachineId.isBlank()) {
             selectedAgyMachineId = initialMachineId?.takeIf { it.isNotBlank() }
                 ?: list.firstOrNull()?.machineId.orEmpty()
         }
+        agyMachinesReady = true
     }
 
     LaunchedEffect(hasWbTab) {
-        if (!hasWbTab) return@LaunchedEffect
-        val list = repository.api.listWorkbenchProxyMachines()
+        if (!hasWbTab) {
+            wbMachinesReady = true
+            return@LaunchedEffect
+        }
+        val list = runCatching { repository.api.listWorkbenchProxyMachines() }.getOrDefault(emptyList())
         wbMachines = list
         if (selectedWbMachineId.isBlank()) {
             selectedWbMachineId = initialMachineId?.takeIf { it.isNotBlank() }
                 ?: list.firstOrNull()?.machineId.orEmpty()
         }
+        wbMachinesReady = true
+    }
+
+    // Safety cap so initial load never waits forever if machine API stalls
+    LaunchedEffect(Unit) {
+        delay(1200L)
+        agyMachinesReady = true
+        wbMachinesReady = true
     }
 
     LaunchedEffect(Unit) {
@@ -158,6 +225,8 @@ fun PluginWorkbenchScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            pendingFileChooserCallback?.let { runCatching { it.onReceiveValue(null) } }
+            pendingFileChooserCallback = null
             webViews.values.forEach { wv ->
                 runCatching {
                     wv.stopLoading()
@@ -411,6 +480,27 @@ fun PluginWorkbenchScreen(
                         Spacer(Modifier.weight(1f))
 
                         activeTab?.let { tab ->
+                            if (activeTabCanGoBack) {
+                                Surface(
+                                    onClick = {
+                                        haptics.tick()
+                                        webViews[tab.id]?.let { wv ->
+                                            if (wv.canGoBack()) {
+                                                wv.goBack()
+                                                canGoBackByTab[tab.id] = wv.canGoBack()
+                                            }
+                                        }
+                                    },
+                                    shape = CircleShape,
+                                    color = colors.bgPaper,
+                                    border = BorderStroke(1.dp, colors.border),
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, tr("后退", "Back"), tint = colors.textSecondary, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
                             Surface(
                                 onClick = {
                                     haptics.tick()
@@ -425,11 +515,15 @@ fun PluginWorkbenchScreen(
                                     Icon(Icons.Rounded.Refresh, tr("刷新", "Reload"), tint = colors.textSecondary, modifier = Modifier.size(16.dp))
                                 }
                             }
-                            if (tab.renderMode == "iframe") {
+                            if (tab.renderMode != "ports-grid") {
                                 Surface(
                                     onClick = {
                                         scope.launch {
-                                            val url = resolveTabUrl(tab) ?: return@launch
+                                            val currentUri = currentUrlByTab[tab.id]?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                                            val overridePath = currentUri?.encodedPath?.takeIf { path ->
+                                                path.startsWith("/plugins/") || path.startsWith("/plugin-ui/") || path.startsWith("/local/plugins/")
+                                            }
+                                            val url = resolveTabUrl(tab, overridePath = overridePath) ?: return@launch
                                             runCatching {
                                                 context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                                             }
@@ -523,13 +617,56 @@ fun PluginWorkbenchScreen(
                                             "coding-workbench" -> selectedWbMachineId.takeIf { it.isNotBlank() } ?: initialMachineId
                                             else -> initialMachineId
                                         }
+                                        val tabMachinesReady = when (tab.pluginId) {
+                                            "agy-remote" -> agyMachinesReady
+                                            "coding-workbench" -> wbMachinesReady
+                                            else -> true
+                                        }
                                         WorkbenchIframePane(
                                             tab = tab,
                                             nonce = nonce,
                                             machineId = tabMachine,
+                                            machinesReady = tabMachinesReady,
+                                            mountWebView = webViewMountReady,
                                             themeParam = themeParam,
                                             langParam = langParam,
+                                            gatewayUrlProvider = {
+                                                selectEffectiveHttpGatewayUrl(
+                                                    repository.api.currentGatewayUrl(),
+                                                    Storage.getGatewayUrl(context)
+                                                )
+                                            },
+                                            authTokenProvider = { Storage.getToken(context)?.takeIf { it.isNotBlank() } },
                                             webViews = webViews,
+                                            onNavigationStateChanged = { canBack, curUrl ->
+                                                canGoBackByTab[tab.id] = canBack
+                                                if (!curUrl.isNullOrBlank()) currentUrlByTab[tab.id] = curUrl
+                                            },
+                                            onShowFileChooser = { callback, acceptTypes ->
+                                                pendingFileChooserCallback?.let { runCatching { it.onReceiveValue(null) } }
+                                                pendingFileChooserCallback = callback
+                                                val mime = if (acceptTypes.size == 1 && acceptTypes[0].contains("/")) {
+                                                    acceptTypes[0]
+                                                } else "*/*"
+                                                val pickIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                                                    addCategory(Intent.CATEGORY_OPENABLE)
+                                                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                                                    type = mime
+                                                }
+                                                runCatching {
+                                                    fileChooserLauncher.launch(
+                                                        Intent.createChooser(
+                                                            pickIntent,
+                                                            if (isZh) "选择文件或图片" else "Choose files or images"
+                                                        )
+                                                    )
+                                                    true
+                                                }.getOrElse {
+                                                    pendingFileChooserCallback?.let { runCatching { it.onReceiveValue(null) } }
+                                                    pendingFileChooserCallback = null
+                                                    false
+                                                }
+                                            },
                                             resolveUrl = { resolveTabUrl(tab) },
                                             onOpenPlugins = {
                                                 onClose()
@@ -562,20 +699,38 @@ private fun WorkbenchIframePane(
     tab: PluginRuntimeWorkbenchTab,
     nonce: Int,
     machineId: String?,
+    machinesReady: Boolean,
+    mountWebView: Boolean,
     themeParam: String,
     langParam: String,
+    gatewayUrlProvider: () -> String?,
+    authTokenProvider: () -> String?,
     webViews: MutableMap<String, WebView>,
+    onNavigationStateChanged: (Boolean, String?) -> Unit,
+    onShowFileChooser: (ValueCallback<Array<Uri>>, Array<String>) -> Boolean,
     resolveUrl: suspend () -> String?,
     onOpenPlugins: () -> Unit
 ) {
     val colors = RokBotPalette
+    val isZh = LocalIsChinese.current
     var resolvedUrl by remember(tab.id) { mutableStateOf<String?>(null) }
     var loading by remember(tab.id) { mutableStateOf(true) }
+    var pageCommitted by remember(tab.id) { mutableStateOf(false) }
     var errorMsg by remember(tab.id) { mutableStateOf<String?>(null) }
-    val targetKey = "${tab.id}|${machineId.orEmpty()}|$nonce"
+    val targetKey = "${tab.id}|${machineId.orEmpty()}|$nonce|$machinesReady"
+    val webViewAlpha by animateFloatAsState(
+        targetValue = if (pageCommitted) 1f else 0f,
+        animationSpec = tween(durationMillis = 160),
+        label = "wb_webview_alpha"
+    )
 
     LaunchedEffect(targetKey) {
+        if (!machinesReady) {
+            loading = true
+            return@LaunchedEffect
+        }
         loading = true
+        pageCommitted = false
         errorMsg = null
         val url = runCatching { resolveUrl() }.getOrNull()
         if (url.isNullOrBlank()) {
@@ -589,7 +744,7 @@ private fun WorkbenchIframePane(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(colors.bgPaper)) {
+    Box(modifier = Modifier.fillMaxSize().background(colors.bgPaper).imePadding()) {
         if (errorMsg != null) {
             Column(
                 modifier = Modifier.align(Alignment.Center).padding(28.dp),
@@ -616,7 +771,7 @@ private fun WorkbenchIframePane(
             }
         } else {
             val url = resolvedUrl
-            if (url != null) {
+            if (url != null && mountWebView) {
                 AndroidView(
                     factory = { ctx ->
                         webViews.getOrPut(tab.id) {
@@ -625,24 +780,55 @@ private fun WorkbenchIframePane(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.MATCH_PARENT
                                 )
+                                setBackgroundColor(colors.bgPaper.toArgb())
                                 settings.javaScriptEnabled = true
                                 settings.domStorageEnabled = true
                                 settings.loadWithOverviewMode = true
                                 settings.useWideViewPort = true
+                                settings.allowContentAccess = true
+                                CookieManager.getInstance().setAcceptCookie(true)
                                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                                webChromeClient = WebChromeClient()
+                                WebViewDownloadHelper.attach(
+                                    context = ctx,
+                                    webView = this,
+                                    gatewayUrlProvider = gatewayUrlProvider,
+                                    authTokenProvider = authTokenProvider,
+                                    isZh = isZh
+                                )
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onShowFileChooser(
+                                        webView: WebView?,
+                                        filePathCallback: ValueCallback<Array<Uri>>?,
+                                        fileChooserParams: FileChooserParams?
+                                    ): Boolean {
+                                        val cb = filePathCallback ?: return false
+                                        return onShowFileChooser(cb, fileChooserParams?.acceptTypes ?: emptyArray())
+                                    }
+                                }
                                 webViewClient = object : WebViewClient() {
+                                    override fun onPageCommitVisible(view: WebView?, pageUrl: String?) {
+                                        pageCommitted = true
+                                        onNavigationStateChanged(view?.canGoBack() == true, pageUrl)
+                                    }
+
                                     override fun onPageFinished(view: WebView?, pageUrl: String?) {
                                         loading = false
+                                        pageCommitted = true
+                                        onNavigationStateChanged(view?.canGoBack() == true, pageUrl)
                                         val js = "window.postMessage({type:'rokbot:theme',theme:'$themeParam',lang:'$langParam'},'*');"
                                         view?.evaluateJavascript(js, null)
+                                        WebViewDownloadHelper.injectBlobInterceptor(view)
+                                    }
+
+                                    override fun doUpdateVisitedHistory(view: WebView?, pageUrl: String?, isReload: Boolean) {
+                                        onNavigationStateChanged(view?.canGoBack() == true, pageUrl)
                                     }
                                 }
                                 loadUrl(url)
                             }
                         }
                     },
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier.fillMaxSize().alpha(webViewAlpha)
                 )
             }
             if (loading) {

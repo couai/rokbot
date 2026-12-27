@@ -715,8 +715,8 @@ Click the **Workbench** button at the bottom of the sidebar to open the live \`A
         kind: 'message',
         role: 'user',
         content: isEn
-          ? '@Nova @Atlas @Forge Status check before tagging RokBot 2.0 (v0.1.31)?'
-          : '@Nova @Atlas @Forge 发布 RokBot 2.0（v0.1.31）前同步一下各自状态？',
+          ? '@Nova @Atlas @Forge Status check before tagging RokBot 0.3?'
+          : '@Nova @Atlas @Forge 发布 RokBot 0.3 前同步一下各自状态？',
         timestampMs: now - 95 * min,
       },
       {
@@ -1212,8 +1212,8 @@ Click the **Workbench** button at the bottom of the sidebar to open the live \`A
         finishedAtMs: now - 11 * hour + 760,
         durationMs: 760,
         summary: isEn
-          ? 'Processed deploy event for RokBot v0.1.31.'
-          : '已处理 RokBot v0.1.31 发版通知事件。',
+          ? 'Processed deploy event for RokBot 0.3.'
+          : '已处理 RokBot 0.3 发版通知事件。',
       },
     ],
     'auto-atlas-health': [
@@ -1391,9 +1391,9 @@ export function buildDemoUsageReport(
       reasoning: totalReasoning,
       total: totalTokens,
       cost: Number((totalTokens * 0.0000018).toFixed(4)),
-      cacheHitRate: 0.78,
+      cacheHitRate: 0.991,
       avgDurationMs: 340,
-      avgTtftMs: 180,
+      avgTtftMs: 300,
     },
     previousTotals: null,
     changes: null,
@@ -1600,4 +1600,205 @@ export function buildDemoUsageReport(
       ].filter((item) => !agentFilter || item.agentId === agentFilter),
     },
   } as unknown as UsageReportResponse;
+}
+
+/* ============================================================================
+ * RokBot 0.3 Interactive Scenario Fixtures (100% Fictional, Zero PII)
+ * ============================================================================ */
+
+export interface DemoIncomingCallFixture {
+  callId: string;
+  agentId: string;
+  agentNameZh: string;
+  agentNameEn: string;
+  agentTitleZh: string;
+  agentTitleEn: string;
+  avatarColor: string;
+  urgent: boolean;
+  reasonZh: string;
+  reasonEn: string;
+  botOpeningZh: string;
+  botOpeningEn: string;
+  userBargeInZh: string;
+  userBargeInEn: string;
+  zeroDroppedPillZh: string;
+  zeroDroppedPillEn: string;
+  workerId: string;
+  workerTitleZh: string;
+  workerTitleEn: string;
+  workerSummaryZh: string;
+  workerSummaryEn: string;
+}
+
+export const DEMO_INCOMING_CALL_030: DemoIncomingCallFixture = {
+  callId: 'call-demo-030-cody',
+  agentId: 'echo',
+  agentNameZh: '研发助手',
+  agentNameEn: 'Cody',
+  agentTitleZh: '发布值班与语音协同',
+  agentTitleEn: 'Release On-Call & Voice',
+  avatarColor: '#FB7185',
+  urgent: true,
+  reasonZh: '支付回调超时，要先暂停发布吗？',
+  reasonEn: 'Payment callback timed out — pause release?',
+  botOpeningZh: '支付回调 p99 升到 4.8s，我建议先暂停灰—',
+  botOpeningEn: 'Payment callback p99 spiked to 4.8s — I suggest pausing—',
+  userBargeInZh: '先别发，跑完回归测试再说',
+  userBargeInEn: 'Hold deploy — run regression tests first',
+  zeroDroppedPillZh: '前几个字不漏',
+  zeroDroppedPillEn: 'Zero dropped words',
+  workerId: '#VW-104',
+  workerTitleZh: '后台语音工单 #VW-104',
+  workerTitleEn: 'Background Voice Worker #VW-104',
+  workerSummaryZh: '已独立派发回归测试任务，主对话记录保持干净无刷屏。',
+  workerSummaryEn: 'Dispatched regression suite in an isolated worker — main chat stays clean.',
+};
+
+export interface DemoDualBrainStep {
+  labelZh: string;
+  labelEn: string;
+  progress: number;
+}
+
+export const DEMO_DUAL_BRAIN_030 = {
+  projectZh: '星云商城 v3.0',
+  projectEn: 'Nova Store v3.0',
+  progressChipZh: '进展如何',
+  progressChipEn: "How's it going?",
+  casualChipZh: '顺便帮我拟个发布会标题',
+  casualChipEn: 'Brainstorm a launch tagline',
+  routingBadgeZh: '191ms 分流',
+  routingBadgeEn: '191ms routing',
+  routingMs: 191,
+  steps: [
+    { labelZh: '正在编译商品与结算组件…', labelEn: 'Bundling catalog & checkout UI…', progress: 38 },
+    { labelZh: '正在校验支付回调路由…', labelEn: 'Verifying payment callback routes…', progress: 64 },
+    { labelZh: '正在生成多端发布产物包…', labelEn: 'Packaging cross-platform build…', progress: 86 },
+  ] as DemoDualBrainStep[],
+};
+
+export interface DemoTeachStep {
+  step: number;
+  titleZh: string;
+  titleEn: string;
+  detailZh: string;
+  detailEn: string;
+}
+
+export const DEMO_TEACH_030 = {
+  dashboardTitleZh: '星云商城 v3.0',
+  dashboardTitleEn: 'Nova Store v3.0',
+  filterLabelZh: '近 7 天',
+  filterLabelEn: 'Last 7 days',
+  exportLabelZh: '导出周报',
+  exportLabelEn: 'Export report',
+  narrationZh: '“点这筛近 7 天，再点导出周报”',
+  narrationEn: '"Filter last 7 days, then export weekly report"',
+  memoryRecallPct: '6.8%',
+  memoryRecallZh: '同屏记忆召回 · 第 2 帧转化率 6.8%',
+  memoryRecallEn: 'Screen Memory · Recalled 6.8% conversion from frame #2',
+  skillTitleZh: '星云商城周报导出',
+  skillTitleEn: 'Nova Store Weekly Report Export',
+  steps: [
+    {
+      step: 1,
+      titleZh: '打开数据看板',
+      titleEn: 'Open Store Dashboard',
+      detailZh: '定位到星云商城 v3.0 运营总览视图。',
+      detailEn: 'Navigate to the Nova Store v3.0 analytics overview.',
+    },
+    {
+      step: 2,
+      titleZh: '筛选近 7 天',
+      titleEn: 'Select Last 7 Days',
+      detailZh: '点击右上角时间筛选器，锁定最近 7 天窗口。',
+      detailEn: 'Click the top-right range pill to lock the 7-day window.',
+    },
+    {
+      step: 3,
+      titleZh: '导出周报 CSV',
+      titleEn: 'Export Weekly Report',
+      detailZh: '点击「导出周报」按钮并附带转化率摘要（6.8%）。',
+      detailEn: 'Click Export report and attach the conversion summary (6.8%).',
+    },
+  ] as DemoTeachStep[],
+};
+
+export interface DemoThreadContext {
+  id: 'main' | 'worker';
+  labelZh: string;
+  labelEn: string;
+  usedTokens: number;
+  windowTokens: number;
+  breakdown: {
+    system: number;
+    memory: number;
+    tools: number;
+    history: number;
+  };
+  noteZh: string;
+  noteEn: string;
+}
+
+export const DEMO_MULTI_THREAD_CONTEXT_030: Record<'main' | 'worker', DemoThreadContext> = {
+  main: {
+    id: 'main',
+    labelZh: '主线程',
+    labelEn: 'Main Thread',
+    usedTokens: 42_600,
+    windowTokens: 200_000,
+    breakdown: {
+      system: 9_800,
+      memory: 6_400,
+      tools: 7_200,
+      history: 19_200,
+    },
+    noteZh: '仅承载前台对话与意图分流，长任务日志已完全隔离。',
+    noteEn: 'Dedicated to instant frontdesk chat & routing; heavy tool logs stay isolated.',
+  },
+  worker: {
+    id: 'worker',
+    labelZh: '后台工作线程',
+    labelEn: 'Background Worker',
+    usedTokens: 96_400,
+    windowTokens: 200_000,
+    breakdown: {
+      system: 8_200,
+      memory: 4_800,
+      tools: 21_400,
+      history: 62_000,
+    },
+    noteZh: '运行星云商城 v3.0 构建与回归测试，可独立压缩不影响主线程。',
+    noteEn: 'Runs Nova Store v3.0 build & tests; compacts independently without touching Main.',
+  },
+};
+
+export const DEMO_USAGE_030 = {
+  cacheHitRatePct: 99.1,
+  ttftSeconds: 0.3,
+  roles: [
+    { key: 'main', labelZh: '主线程', labelEn: 'Main', pct: 54, color: '#2563EB' },
+    { key: 'worker', labelZh: '后台工作', labelEn: 'Worker', pct: 38, color: '#10B981' },
+    { key: 'routing', labelZh: '分流路由', labelEn: 'Routing', pct: 8, color: '#F97316' },
+  ] as const,
+};
+
+export function buildDualBrainProgressReply(
+  stepIdx: number,
+  lang: DemoLang,
+): string {
+  const step =
+    DEMO_DUAL_BRAIN_030.steps[stepIdx % DEMO_DUAL_BRAIN_030.steps.length] ??
+    DEMO_DUAL_BRAIN_030.steps[0]!;
+  if (lang === 'en') {
+    return `**[191ms routing]** **${DEMO_DUAL_BRAIN_030.projectEn}** is **${step.progress}%** done — ${step.labelEn} Your chat stays completely unblocked.`;
+  }
+  return `**[191ms 分流]** **${DEMO_DUAL_BRAIN_030.projectZh}** 当前进度 **${step.progress}%** —— ${step.labelZh} 主对话完全不堵塞，你可以随时继续聊。`;
+}
+
+export function buildDualBrainCasualReply(prompt: string, lang: DemoLang): string {
+  if (lang === 'en') {
+    return `**[191ms routing]** While **${DEMO_DUAL_BRAIN_030.projectEn}** keeps building in the background, here are 3 launch taglines for "${prompt.slice(0, 32)}":\n\n1. **Ship smarter, never wait.**\n2. **Two brains. Zero lag.**\n3. **Talk, draw, delegate — live.**`;
+  }
+  return `**[191ms 分流]** **${DEMO_DUAL_BRAIN_030.projectZh}** 仍在后台并行构建中，先给你 3 个标题备选（针对「${prompt.slice(0, 24)}」）：\n\n1. **双脑并行，秒回不堵塞**\n2. **边讲边画，看一遍就学会**\n3. **随叫随到，有事直接来电**`;
 }

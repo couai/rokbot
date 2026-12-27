@@ -45,6 +45,12 @@ import {
 } from '@rokbot/protocol';
 import { resolveAvatarColorHex } from '@/lib/avatar-shapes';
 import { bi, formatExactClock } from '@/lib/i18n';
+import {
+  clearLinkFaviconCacheForTesting,
+  getSafeOrigin,
+  seedOriginFavicon,
+  useVerifiedFavicon,
+} from '@/lib/link-favicon';
 import { resolveEffectiveTheme } from '@/lib/theme';
 import {
   appendThumbnailWidthParam,
@@ -203,6 +209,7 @@ export function isLoneLinksMessage(text: string, urls: readonly string[]): boole
 
 export function clearLinkPreviewCacheForTesting(): void {
   linkPreviewCache.clear();
+  clearLinkFaviconCacheForTesting();
 }
 
 /** Parses incoming ProseMirror `entry.richText` JSON blocks cleanly into markdown/text. */
@@ -496,17 +503,21 @@ const LinkPreviewCard: React.FC<{ url: string; fullWidth?: boolean; fallbackToCo
   );
   const [loading, setLoading] = useState(() => !linkPreviewCache.has(url));
   const [failed, setFailed] = useState(false);
-  const [faviconBroken, setFaviconBroken] = useState(false);
-  const [originFallbackBroken, setOriginFallbackBroken] = useState(false);
-  const [fallbackIconBroken, setFallbackIconBroken] = useState(false);
   const [retrySeq, setRetrySeq] = useState(0);
+  const origin = useMemo(() => getSafeOrigin(url), [url]);
+  const { src: resolvedFaviconSrc, reportError: handleCardFaviconError } = useVerifiedFavicon(
+    origin,
+    preview?.faviconDataUrl,
+    { enabled: Boolean(origin), probe: Boolean(origin) },
+  );
 
   useEffect(() => {
-    setFaviconBroken(false);
-    setOriginFallbackBroken(false);
-    setFallbackIconBroken(false);
     if (linkPreviewCache.has(url) && retrySeq === 0) {
-      setPreview(linkPreviewCache.get(url) ?? null);
+      const cached = linkPreviewCache.get(url) ?? null;
+      setPreview(cached);
+      if (origin && cached?.faviconDataUrl) {
+        seedOriginFavicon(origin, cached.faviconDataUrl);
+      }
       setLoading(false);
       return;
     }
@@ -518,6 +529,9 @@ const LinkPreviewCard: React.FC<{ url: string; fullWidth?: boolean; fallbackToCo
       .then((res) => {
         const p = res?.ok && res.preview ? res.preview : null;
         linkPreviewCache.set(url, p);
+        if (origin && p?.faviconDataUrl) {
+          seedOriginFavicon(origin, p.faviconDataUrl);
+        }
         if (!cancelled) {
           setPreview(p);
           setLoading(false);
@@ -532,7 +546,7 @@ const LinkPreviewCard: React.FC<{ url: string; fullWidth?: boolean; fallbackToCo
     return () => {
       cancelled = true;
     };
-  }, [url, retrySeq]);
+  }, [url, origin, retrySeq]);
 
   if (loading) {
     return (
@@ -552,17 +566,12 @@ const LinkPreviewCard: React.FC<{ url: string; fullWidth?: boolean; fallbackToCo
   if (failed || !preview || (!preview.title && !preview.description)) {
     if (!fallbackToCompactUrl) return null;
     let hostname = url;
-    let origin = '';
     try {
       const parsed = new URL(url);
       hostname = parsed.hostname.replace(/^www\./, '') || url;
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-        origin = parsed.origin;
-      }
     } catch {
       // keep raw url
     }
-    const fallbackIconSrc = preview?.faviconDataUrl || (!fallbackIconBroken && origin ? `${origin}/favicon.ico` : '');
     void lang;
     return (
       <a
@@ -573,11 +582,11 @@ const LinkPreviewCard: React.FC<{ url: string; fullWidth?: boolean; fallbackToCo
         className={`mt-2 ${fullWidth ? 'w-full' : 'max-w-md'} rounded-[16px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] px-3.5 py-2.5 flex items-center justify-between gap-2 text-[13px] no-underline hover:bg-[var(--rok-bg-surface-2)]/60 transition`}
       >
         <span className="inline-flex items-center gap-2 min-w-0">
-          {fallbackIconSrc && (
+          {resolvedFaviconSrc && (
             <img
-              src={fallbackIconSrc}
+              src={resolvedFaviconSrc}
               alt=""
-              onError={() => setFallbackIconBroken(true)}
+              onError={handleCardFaviconError}
               className="w-4 h-4 rounded-[4px] shrink-0 object-contain"
             />
           )}
@@ -587,27 +596,6 @@ const LinkPreviewCard: React.FC<{ url: string; fullWidth?: boolean; fallbackToCo
       </a>
     );
   }
-
-  let origin = '';
-  try {
-    const parsedOrigin = new URL(url);
-    if (parsedOrigin.protocol === 'http:' || parsedOrigin.protocol === 'https:') {
-      origin = parsedOrigin.origin;
-    }
-  } catch {
-    // keep empty
-  }
-  const hasPreviewFavicon = !faviconBroken && Boolean(preview.faviconDataUrl);
-  const resolvedFaviconSrc = hasPreviewFavicon
-    ? (preview.faviconDataUrl ?? '')
-    : (!originFallbackBroken && origin ? `${origin}/favicon.ico` : '');
-  const handleCardFaviconError = () => {
-    if (hasPreviewFavicon) {
-      setFaviconBroken(true);
-    } else {
-      setOriginFallbackBroken(true);
-    }
-  };
 
   // Full-width RichLinkCardFace when hero image exists
   if (preview.imageDataUrl) {
@@ -2322,9 +2310,16 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
   // Extract text content and attachments (supports legacy Host direct send-message images/files)
   let textContent = '';
   let isStreaming = false;
+  const rawEntryForVoiceMemo = entry as {
+    voice_memo?: boolean;
+    voiceMemo?: boolean;
+    message?: { voice_memo?: boolean; voiceMemo?: boolean };
+  };
   const isVoiceMemo = Boolean(
-    (entry as { voice_memo?: boolean; voiceMemo?: boolean }).voice_memo ??
-      (entry as { voiceMemo?: boolean }).voiceMemo,
+    rawEntryForVoiceMemo.voice_memo ??
+      rawEntryForVoiceMemo.voiceMemo ??
+      rawEntryForVoiceMemo.message?.voice_memo ??
+      rawEntryForVoiceMemo.message?.voiceMemo,
   );
   const attachments: ExtractedAttachment[] = useMemo(() => extractEntryAttachments(entry), [entry]);
 

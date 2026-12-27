@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Changelog · RokBot</title>
-  <meta name="description" content="Release history for native RokBot covering Desktop/Web/Host/Android v0.2.1, iOS v0.2.0 (Build 57), v0.2.0, v0.1.31, and earlier releases." />
+  <meta name="description" content="Release history for native RokBot covering Desktop/Web/Host/Android v0.3.0, iOS v0.2.0 (Build 58), v0.2.1, v0.2.0, and earlier releases." />
   <link rel="canonical" href="https://rokbot.cosfoc.com/en/changelog/" />
   <link rel="alternate" hreflang="zh-CN" href="https://rokbot.cosfoc.com/changelog/" />
   <link rel="alternate" hreflang="en" href="https://rokbot.cosfoc.com/en/changelog/" />
@@ -39,6 +39,18 @@
         <p>Release timeline for native RokBot across Android, iOS, Desktop, Web, and Host.</p>
       </div>
       <div class="cl-list">
+        <article class="cl-card">
+          <div class="cl-head">
+            <span class="cl-ver">Desktop / Web / Host / Android v0.3.0 · iOS v0.2.0 (Build 58)</span>
+            <span class="cl-date">2026-12-28</span>
+          </div>
+          <ul>
+            <li><strong>Dual-Brain Frontdesk Default-ON, Parallel Dispatch &amp; 99% KV Cache</strong>: Dual-brain orchestration (<code>dualBrainFrontdesk</code>) is now enabled by default and active immediately after upgrading (toggleable in Admin UI); dispatches heavy tasks to parallel non-blocking worker threads (1-call auto-end) with optional JEV worker routing and 4-way + NEW_TASK interjection (#427, #442, #449); eliminates cross-turn KV cache cliffs and adds multi-thread context windows with scoped compaction (#416, #419, #422, #431, #435, #440).</li>
+            <li><strong>Proactive Incoming Calls &amp; Voice Overhaul</strong>: Opt-in Bot-initiated voice calls with popups and background wake-up (#443); isolated voice workers (#434); Watch-Along screen memory and Teach-by-Demonstration recording (#438); streaming voice memo bubbles with auto-play on synthesis ready (#426, #451), barge-in ASR preservation (#441), and unified <code>/model</code> voice/media registry (#407).</li>
+            <li><strong>Memory v2, Vault, MCP Bridge &amp; Coding Workbench</strong>: Memory v2 auto-extraction, Auto Dream, pluggable external providers, and repeatable Vault secret editing (#447); unified MCP bridge, cross-tool handoff, and ACP workbench engine (#414, #430); <code>trycua cua-driver</code> background CUA (#411, #413).</li>
+            <li><strong>Widgets, Live Activities &amp; Core Fixes</strong>: Unified Task Capsule, Smart Widget, and Live Activity surfaces with style preview and <code>4×2</code> layout fix (#429, #444); keeps the living bottom-left Bot visible during background work without popover flicker (#433, #439, #450); fixes worker video/file delivery (#450), activity inbox unread badges (#446), favicon flicker (#452), chart hover jitter (#448), and Markdown table scrollbars (#409, #410).</li>
+          </ul>
+        </article>
         <article class="cl-card">
           <div class="cl-head">
             <span class="cl-ver">Desktop / Web / Host / Android v0.2.1 · iOS v0.2.0 (Build 57)</span>

@@ -245,6 +245,19 @@ internal object AudioBubbleCoordinator {
         return false
     }
 
+    fun claimAutoPlayIfIdle(memoKey: String): Boolean {
+        return synchronized(lock) {
+            if (!_autoAdvanceEnabled.value || activeKey != null || pendingAutoStartKey != null) {
+                false
+            } else {
+                activeKey = memoKey
+                _activeMemoKey.value = memoKey
+                _lastInteractedMemoKey.value = memoKey
+                true
+            }
+        }
+    }
+
     fun setAutoAdvanceEnabled(enabled: Boolean) {
         synchronized(lock) {
             _autoAdvanceEnabled.value = enabled
@@ -404,6 +417,7 @@ fun VoiceMemoPellet(
     repository: ChatRepository,
     modifier: Modifier = Modifier,
     entryId: String? = null,
+    isUser: Boolean = false,
     transcript: String? = ref.transcript,
     initialDurationMs: Long? = ref.resolvedDurationMs,
     peaks: List<Float>? = ref.peaks,
@@ -415,6 +429,7 @@ fun VoiceMemoPellet(
         repository = repository,
         modifier = modifier,
         entryId = entryId,
+        isUser = isUser,
         transcript = transcript,
         initialDurationMs = initialDurationMs,
         peaks = peaks,
@@ -429,6 +444,7 @@ fun AudioWaveformBubble(
     repository: ChatRepository,
     modifier: Modifier = Modifier,
     entryId: String? = null,
+    isUser: Boolean = false,
     transcript: String? = ref.transcript,
     initialDurationMs: Long? = ref.resolvedDurationMs,
     peaks: List<Float>? = ref.peaks,
@@ -467,6 +483,8 @@ fun AudioWaveformBubble(
     var loading by remember(ref.resolvedPath, transcript) { mutableStateOf(false) }
     var loadError by remember(ref.resolvedPath, transcript) { mutableStateOf<String?>(null) }
     var waitingForSynthesis by remember(stableBubbleKey) { mutableStateOf(false) }
+    var sawSynthesizing by remember(stableBubbleKey) { mutableStateOf(isSynthesizing) }
+    var suppressedAutoPlay by remember(stableBubbleKey) { mutableStateOf(false) }
     var pendingSeekBeforeReady by remember(stableBubbleKey) { mutableStateOf<Float?>(null) }
     var autoExpandedForFailure by remember(stableBubbleKey) { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(false) }
@@ -555,6 +573,7 @@ fun AudioWaveformBubble(
     fun retrySynthesisAndPlay() {
         val targetEntryId = entryId?.takeIf { it.isNotBlank() } ?: return
         loadError = null
+        suppressedAutoPlay = false
         waitingForSynthesis = true
         AudioBubbleCoordinator.activate(memoKey)
         scope.launch {
@@ -664,6 +683,7 @@ fun AudioWaveformBubble(
         }
         if (latestIsSynthesizing) {
             pendingSeekBeforeReady = clamped
+            suppressedAutoPlay = false
             waitingForSynthesis = true
             AudioBubbleCoordinator.activate(memoKey)
             return
@@ -715,17 +735,45 @@ fun AudioWaveformBubble(
         }
     }
 
-    LaunchedEffect(hasAudioSource, ref.resolvedPath, waitingForSynthesis) {
-        if (hasAudioSource && waitingForSynthesis) {
+    LaunchedEffect(hasAudioSource, ref.resolvedPath, isSynthesizing, isSynthesisFailed, waitingForSynthesis) {
+        if (isSynthesizing) {
+            sawSynthesizing = true
+            return@LaunchedEffect
+        }
+        if (isSynthesisFailed) {
+            sawSynthesizing = false
+            suppressedAutoPlay = false
+            return@LaunchedEffect
+        }
+        if (!hasAudioSource) return@LaunchedEffect
+
+        val wasSynthesizing = sawSynthesizing
+        sawSynthesizing = false
+        val wasSuppressed = suppressedAutoPlay
+        suppressedAutoPlay = false
+
+        val claimedAutoPlay = !waitingForSynthesis &&
+            !isUser &&
+            wasSynthesizing &&
+            !wasSuppressed &&
+            AudioBubbleCoordinator.claimAutoPlayIfIdle(memoKey)
+
+        if (waitingForSynthesis || claimedAutoPlay) {
             val queuedSeek = pendingSeekBeforeReady
             if (queuedSeek != null) {
                 pendingSeekFractionRef.value = queuedSeek
                 pendingSeekBeforeReady = null
             }
             loading = true
+            val wasWaiting = waitingForSynthesis
             waitingForSynthesis = false
-            AudioBubbleCoordinator.activate(memoKey)
+            if (wasWaiting) {
+                AudioBubbleCoordinator.activate(memoKey)
+            }
             loadOrSynthesizeAudio()
+            if (streamSpec == null) {
+                AudioBubbleCoordinator.pauseActive(memoKey)
+            }
         }
     }
 
@@ -882,10 +930,12 @@ fun AudioWaveformBubble(
                                 p.pause()
                                 AudioBubbleCoordinator.pauseActive(memoKey)
                             } else if (waitingForSynthesis) {
+                                suppressedAutoPlay = true
                                 waitingForSynthesis = false
                                 AudioBubbleCoordinator.pauseActive(memoKey)
                             } else if (isSynthesizing) {
                                 loadError = null
+                                suppressedAutoPlay = false
                                 waitingForSynthesis = true
                                 AudioBubbleCoordinator.activate(memoKey)
                             } else if (isSynthesisFailed && !entryId.isNullOrBlank()) {

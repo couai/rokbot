@@ -604,8 +604,13 @@ describe('Chat Redesign Cleanroom Parity', () => {
     fireEvent.submit(quickInput.closest('form')!);
     await waitFor(() => expect(sendPromptSpy).toHaveBeenCalled());
 
-    // VoiceMemo CJK segmentation + text-only TTS fallback pellet + 44 bars
+    // VoiceMemo CJK segmentation + pending audio pellet (never calls speechSynthesis) + 44 bars
     expect(segmentTranscriptWords('你好世界!')).toEqual(['你好', '世界', '!']);
+    const speakSpy = vi.fn();
+    Object.defineProperty(window, 'speechSynthesis', {
+      value: { speak: speakSpy, cancel: vi.fn() },
+      configurable: true,
+    });
     const { container: memoContainer } = render(
       <AudioWaveformBubble
         src=""
@@ -616,8 +621,14 @@ describe('Chat Redesign Cleanroom Parity', () => {
       />,
     );
     expect(screen.getByTestId('audio-waveform-bubble')).toHaveAttribute('data-pellet', 'true');
-    expect(screen.getByTestId('audio-waveform-bubble')).toHaveAttribute('data-tts-fallback', 'true');
+    expect(screen.getByTestId('audio-waveform-bubble')).toHaveAttribute('data-audio-pending', 'true');
+    expect(screen.getByTestId('audio-waveform-bubble')).not.toHaveAttribute('data-tts-fallback');
     expect(screen.queryByTestId('voice-memo-karaoke-toggle')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByTestId('audio-waveform-play-btn'));
+    expect(screen.getByTestId('audio-waveform-loading-spinner')).toBeInTheDocument();
+    expect(speakSpy).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByTestId('audio-waveform-play-btn'));
+    expect(screen.queryByTestId('audio-waveform-loading-spinner')).not.toBeInTheDocument();
     await userEvent.click(screen.getByTestId('waveform-scrub-track'));
     expect(screen.getByTestId('voice-memo-karaoke-view')).toHaveTextContent(
       'Spoken summary without file',

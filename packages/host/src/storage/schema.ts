@@ -983,12 +983,20 @@ export function openSqlite(dbPath: string): Database.Database {
       id TEXT PRIMARY KEY,
       scope TEXT NOT NULL CHECK (scope IN ('agent', 'user')),
       owner_id TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'fact',
+      status TEXT NOT NULL DEFAULT 'active',
       title TEXT NOT NULL DEFAULT '',
       content TEXT NOT NULL,
       tags_json TEXT NOT NULL DEFAULT '[]',
       importance REAL NOT NULL DEFAULT 1.0,
+      confidence REAL NOT NULL DEFAULT 1.0,
       pinned INTEGER NOT NULL DEFAULT 0,
       source TEXT NOT NULL DEFAULT 'manual',
+      evidence_count INTEGER NOT NULL DEFAULT 1,
+      superseded_by TEXT,
+      valid_at_ms INTEGER,
+      invalid_at_ms INTEGER,
+      source_entry_ids_json TEXT NOT NULL DEFAULT '[]',
       content_hash TEXT NOT NULL,
       created_at_ms INTEGER NOT NULL,
       updated_at_ms INTEGER NOT NULL,
@@ -996,6 +1004,16 @@ export function openSqlite(dbPath: string): Database.Database {
     );
     CREATE INDEX IF NOT EXISTS idx_memory_items_owner ON memory_items(scope, owner_id, updated_at_ms DESC);
     CREATE INDEX IF NOT EXISTS idx_memory_items_dedup ON memory_items(scope, owner_id, content_hash);
+
+    CREATE TABLE IF NOT EXISTS memory_extraction_cursors (
+      agent_id TEXT PRIMARY KEY,
+      last_extracted_seq INTEGER NOT NULL DEFAULT 0,
+      last_extracted_at_ms INTEGER NOT NULL DEFAULT 0,
+      last_dream_at_ms INTEGER NOT NULL DEFAULT 0,
+      items_since_dream INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      updated_at_ms INTEGER NOT NULL DEFAULT 0
+    );
 
     CREATE TABLE IF NOT EXISTS turn_file_snapshots (
       id TEXT PRIMARY KEY,
@@ -1078,6 +1096,19 @@ export function openSqlite(dbPath: string): Database.Database {
     `);
   } catch {
     // FTS5 unavailable in this SQLite build; HybridMemoryEngine falls back to bigram+substring scoring.
+  }
+  ensureColumn(db, 'memory_items', 'category', "TEXT NOT NULL DEFAULT 'fact'");
+  ensureColumn(db, 'memory_items', 'status', "TEXT NOT NULL DEFAULT 'active'");
+  ensureColumn(db, 'memory_items', 'confidence', 'REAL NOT NULL DEFAULT 1.0');
+  ensureColumn(db, 'memory_items', 'evidence_count', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'memory_items', 'superseded_by', 'TEXT');
+  ensureColumn(db, 'memory_items', 'valid_at_ms', 'INTEGER');
+  ensureColumn(db, 'memory_items', 'invalid_at_ms', 'INTEGER');
+  ensureColumn(db, 'memory_items', 'source_entry_ids_json', "TEXT NOT NULL DEFAULT '[]'");
+  try {
+    db.exec('CREATE INDEX IF NOT EXISTS idx_memory_items_status ON memory_items(scope, owner_id, status, updated_at_ms DESC)');
+  } catch {
+    // non-fatal
   }
   return db;
 }

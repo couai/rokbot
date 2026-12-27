@@ -58,6 +58,44 @@ internal fun isHttpGatewayUrl(url: String?): Boolean {
         clean.startsWith("https://", ignoreCase = true)
 }
 
+internal fun buildUpdateMemoryItemPayload(
+    category: String? = null,
+    status: String? = null,
+    title: String? = null,
+    content: String? = null,
+    pinned: Boolean? = null
+): JsonObject = buildJsonObject {
+    if (!category.isNullOrBlank()) put("category", category)
+    if (!status.isNullOrBlank()) put("status", status)
+    if (title != null) put("title", title)
+    if (content != null) put("content", content)
+    if (pinned != null) put("pinned", pinned)
+}
+
+internal fun buildUpdateVaultSecretPayload(
+    name: String? = null,
+    value: String? = null,
+    scope: String? = null,
+    agentId: String? = null,
+    envVarName: String? = null,
+    clearEnvVarName: Boolean = false,
+    description: String? = null
+): JsonObject = buildJsonObject {
+    if (name != null) put("name", name)
+    if (!value.isNullOrEmpty()) put("value", value)
+    if (scope != null) {
+        put("scope", scope)
+        if (scope == "global") put("agentId", JsonNull)
+    }
+    if (scope != "global" && agentId != null) put("agentId", agentId)
+    if (clearEnvVarName || (envVarName != null && envVarName.isBlank())) {
+        put("envVarName", JsonNull)
+    } else if (envVarName != null) {
+        put("envVarName", envVarName.trim())
+    }
+    if (description != null) put("description", description)
+}
+
 internal fun buildResolveApprovalRpc(
     agentId: String,
     entryId: String,
@@ -480,6 +518,47 @@ class HostApiService(
         HostEventDecoder.decodeAgentSummaryLenient(elem)
             ?: throw HostHttpException(502, "Invalid agent response for $id")
     }
+
+    suspend fun getSessionProjection(agentId: String): SessionProjection? = withContext(Dispatchers.IO) {
+        runCatching {
+            val raw = rpcRaw("getSessionProjection", buildJsonObject { put("agentId", agentId) })
+            val elem = json.parseToJsonElement(raw)
+            val env = runCatching { json.decodeFromJsonElement<SessionProjectionEnvelope>(elem) }.getOrNull()
+            if (env?.projection != null) return@runCatching env.projection
+            val obj = elem as? JsonObject ?: return@runCatching null
+            val projElem = obj["projection"] ?: obj
+            runCatching { json.decodeFromJsonElement<SessionProjection>(projElem) }.getOrNull()
+        }.getOrNull()
+    }
+
+    suspend fun resolvePlanMode(agentId: String, decision: String, feedback: String = ""): Boolean =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                rpcRaw(
+                    "resolvePlanMode",
+                    buildJsonObject {
+                        put("agentId", agentId)
+                        put("decision", decision)
+                        if (feedback.isNotBlank()) put("feedback", feedback)
+                    }
+                )
+                true
+            }.getOrDefault(false)
+        }
+
+    suspend fun controlAgentGoal(agentId: String, action: String): Boolean =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                rpcRaw(
+                    "controlAgentGoal",
+                    buildJsonObject {
+                        put("agentId", agentId)
+                        put("action", action)
+                    }
+                )
+                true
+            }.getOrDefault(false)
+        }
 
     suspend fun createAgent(
         name: String,
@@ -1905,11 +1984,7 @@ class HostApiService(
                     content = target["content"]?.str ?: target["text"]?.str ?: target["profile"]?.str.orEmpty()
                 )
             }
-        return if (decoded.content.isBlank() && decoded.profile.isBlank() && decoded.allEntries.isNotEmpty()) {
-            decoded.copy(content = decoded.resolvedContent)
-        } else {
-            decoded
-        }
+        return decoded.copy(content = decoded.content.ifBlank { decoded.profile })
     }
 
     private suspend fun fallbackMemoryFromContext(agentId: String): BotMemoryResponse {
@@ -1953,6 +2028,93 @@ class HostApiService(
         val target = (elem as? JsonObject)?.let { it["memory"] as? JsonObject ?: it }
         return target?.let { runCatching { json.decodeFromJsonElement<BotMemoryResponse>(it) }.getOrNull() }
             ?: BotMemoryResponse(agentId = agentId, content = content, updatedAtMs = System.currentTimeMillis())
+    }
+
+    suspend fun getSharedUserMemory(): BotMemoryResponse {
+        val raw = getRaw("/local/memory")
+        val elem = runCatching { json.parseToJsonElement(raw) }.getOrNull() ?: return BotMemoryResponse()
+        val obj = elem as? JsonObject ?: return BotMemoryResponse(content = elem.str.orEmpty())
+        val target = obj["memory"] as? JsonObject ?: obj
+        val decoded = runCatching { json.decodeFromJsonElement<BotMemoryResponse>(target) }
+            .getOrElse { BotMemoryResponse(content = target["content"]?.str ?: target["profile"]?.str.orEmpty()) }
+        return decoded.copy(content = decoded.content.ifBlank { decoded.profile })
+    }
+
+    suspend fun updateSharedUserMemory(content: String): BotMemoryResponse {
+        val body = buildJsonObject { put("content", content) }
+        val raw = requestRaw("PUT", "/local/memory", body.toString(), 20L)
+        val elem = runCatching { json.parseToJsonElement(raw) }.getOrNull()
+        val target = (elem as? JsonObject)?.let { it["memory"] as? JsonObject ?: it }
+        return target?.let { runCatching { json.decodeFromJsonElement<BotMemoryResponse>(it) }.getOrNull() }
+            ?: BotMemoryResponse(content = content, updatedAtMs = System.currentTimeMillis())
+    }
+
+    suspend fun createMemoryItem(
+        scope: String = "agent",
+        agentId: String? = null,
+        category: String = "fact",
+        content: String,
+        title: String? = null,
+        pinned: Boolean = false
+    ): BotMemoryEntry {
+        val body = buildJsonObject {
+            put("scope", scope)
+            if (scope == "agent" && !agentId.isNullOrBlank()) put("agentId", agentId)
+            put("category", category)
+            put("content", content)
+            if (!title.isNullOrBlank()) put("title", title)
+            put("pinned", pinned)
+        }
+        val raw = requestRaw("POST", "/local/memory/items", body.toString(), 20L)
+        val obj = runCatching { json.parseToJsonElement(raw) }.getOrNull() as? JsonObject
+        val target = obj?.get("item") as? JsonObject ?: obj
+        return target?.let { runCatching { json.decodeFromJsonElement<BotMemoryEntry>(it) }.getOrNull() }
+            ?: throw HostHttpException(500, "Invalid memory item response")
+    }
+
+    suspend fun updateMemoryItem(
+        id: String,
+        category: String? = null,
+        status: String? = null,
+        title: String? = null,
+        content: String? = null,
+        pinned: Boolean? = null
+    ): BotMemoryEntry {
+        val body = buildUpdateMemoryItemPayload(category, status, title, content, pinned)
+        val raw = requestRaw("PATCH", "/local/memory/items/${encodeSegment(id)}", body.toString(), 20L)
+        val obj = runCatching { json.parseToJsonElement(raw) }.getOrNull() as? JsonObject
+        val target = obj?.get("item") as? JsonObject ?: obj
+        return target?.let { runCatching { json.decodeFromJsonElement<BotMemoryEntry>(it) }.getOrNull() }
+            ?: throw HostHttpException(500, "Invalid memory item response")
+    }
+
+    suspend fun deleteMemoryItem(id: String) {
+        requestRaw("DELETE", "/local/memory/items/${encodeSegment(id)}", null, 20L)
+    }
+
+    suspend fun extractAgentMemory(agentId: String): MemoryExtractResponse {
+        val raw = requestRaw("POST", "/local/agents/${encodeSegment(agentId)}/memory/extract", "{}", 45L)
+        val obj = runCatching { json.parseToJsonElement(raw) }.getOrNull()
+        return obj?.let { runCatching { json.decodeFromJsonElement<MemoryExtractResponse>(it) }.getOrNull() }
+            ?: MemoryExtractResponse(ok = true)
+    }
+
+    suspend fun setAgentMemoryLearnEnabled(agentId: String, enabled: Boolean): Boolean {
+        val body = buildJsonObject { put("learnEnabled", enabled) }
+        val raw = requestRaw("PATCH", "/local/agents/${encodeSegment(agentId)}/memory/settings", body.toString(), 20L)
+        val obj = runCatching { json.parseToJsonElement(raw) }.getOrNull() as? JsonObject
+        return obj?.get("learnEnabled")?.jsonPrimitive?.booleanOrNull ?: enabled
+    }
+
+    suspend fun runMemoryDream(agentId: String? = null): MemoryDreamResponse {
+        val body = buildJsonObject {
+            put("force", true)
+            if (!agentId.isNullOrBlank()) put("agentId", agentId)
+        }
+        val raw = requestRaw("POST", "/local/memory/dream", body.toString(), 60L)
+        val obj = runCatching { json.parseToJsonElement(raw) }.getOrNull()
+        return obj?.let { runCatching { json.decodeFromJsonElement<MemoryDreamResponse>(it) }.getOrNull() }
+            ?: MemoryDreamResponse(ok = true)
     }
 
     suspend fun getAgentExchange(
@@ -4461,19 +4623,21 @@ class HostApiService(
         scope: String? = null,
         agentId: String? = null,
         envVarName: String? = null,
+        clearEnvVarName: Boolean = false,
         description: String? = null
     ): VaultSecretItem {
         val raw = requestRaw(
             "PATCH",
             "/local/secrets/${encodeSegment(secretId)}",
-            buildJsonObject {
-                if (name != null) put("name", name)
-                if (!value.isNullOrEmpty()) put("value", value)
-                if (scope != null) put("scope", scope)
-                if (agentId != null) put("agentId", agentId)
-                if (envVarName != null) put("envVarName", envVarName)
-                if (description != null) put("description", description)
-            }.toString(),
+            buildUpdateVaultSecretPayload(
+                name = name,
+                value = value,
+                scope = scope,
+                agentId = agentId,
+                envVarName = envVarName,
+                clearEnvVarName = clearEnvVarName,
+                description = description
+            ).toString(),
             20L
         )
         val obj = json.parseToJsonElement(raw).jsonObject

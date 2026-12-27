@@ -719,11 +719,12 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
 
   const apBgObj =
     activeProgress && typeof activeProgress === 'object'
-      ? (activeProgress as { runningWorkers?: unknown; runningJobs?: unknown })
+      ? (activeProgress as { runningWorkers?: unknown; runningJobs?: unknown; workersPreview?: unknown })
       : null;
   const hasActiveBackgroundWork =
     (typeof apBgObj?.runningWorkers === 'number' && Number.isFinite(apBgObj.runningWorkers) && apBgObj.runningWorkers > 0) ||
-    (typeof apBgObj?.runningJobs === 'number' && Number.isFinite(apBgObj.runningJobs) && apBgObj.runningJobs > 0);
+    (typeof apBgObj?.runningJobs === 'number' && Number.isFinite(apBgObj.runningJobs) && apBgObj.runningJobs > 0) ||
+    (Array.isArray(apBgObj?.workersPreview) && apBgObj.workersPreview.length > 0);
   const effectiveIsRunning = isRunning || hasOptimisticSending || inferredRunning;
   const includeActivityRow =
     !hasFailedSend &&

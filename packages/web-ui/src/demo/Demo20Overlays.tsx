@@ -155,7 +155,7 @@ export const Demo20Overlays: React.FC<Demo20OverlaysProps> = ({ bridgeController
             {
               id: 'cl-2',
               role: 'assistant',
-              text: 'Yes — Live Vision sees the v2 Canvas with Gemini 3.1 Pro highlighted at 1.2M tokens.',
+              text: 'Yes — Live Vision sees the Canvas with Gemini 3.1 Pro highlighted at 1.2M tokens.',
             },
           ]
         : [
@@ -163,7 +163,7 @@ export const Demo20Overlays: React.FC<Demo20OverlaysProps> = ({ bridgeController
             {
               id: 'cl-2',
               role: 'assistant',
-              text: '看到了，实时看屏显示 v2 画布已高亮 Gemini 3.1 Pro（1.2M Token，缓存命中 79%）。',
+              text: '看到了，实时看屏显示画布已高亮 Gemini 3.1 Pro（1.2M Token，缓存命中 99.1%）。',
             },
           ],
     [],
@@ -437,7 +437,7 @@ export const Demo20Overlays: React.FC<Demo20OverlaysProps> = ({ bridgeController
                 >
                   <span className="flex items-center gap-2">
                     <Search className="w-3.5 h-3.5 text-[var(--rok-text-secondary)]" />
-                    <span>{isEn ? 'Settings 2.0' : '设置与全局快搜'}</span>
+                    <span>{isEn ? 'Settings & Search' : '设置与全局快搜'}</span>
                   </span>
                   <kbd className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)] font-mono">
                     ⌘K

@@ -1338,9 +1338,12 @@ private fun BotMemorySheet(
 
     var content by remember(agentId) { mutableStateOf("") }
     var entries by remember(agentId) { mutableStateOf<List<dev.rokbot.app.data.model.BotMemoryEntry>>(emptyList()) }
+    var learnEnabled by remember(agentId) { mutableStateOf(true) }
     var readOnly by remember(agentId) { mutableStateOf(false) }
     var loading by remember(agentId) { mutableStateOf(true) }
     var saving by remember(agentId) { mutableStateOf(false) }
+    var extracting by remember(agentId) { mutableStateOf(false) }
+    var dreaming by remember(agentId) { mutableStateOf(false) }
     var loadError by remember(agentId) { mutableStateOf<String?>(null) }
     var reloadNonce by remember { mutableIntStateOf(0) }
 
@@ -1351,6 +1354,7 @@ private fun BotMemorySheet(
             .onSuccess { mem ->
                 content = mem.resolvedContent
                 entries = mem.allEntries
+                learnEnabled = mem.learnEnabled
                 readOnly = mem.readOnly
             }
             .onFailure { err ->
@@ -1379,6 +1383,96 @@ private fun BotMemorySheet(
         } else null,
         loadError = loadError,
         memoryEntries = entries,
+        learnEnabled = learnEnabled,
+        onToggleLearnEnabled = { next ->
+            learnEnabled = next
+            scope.launch {
+                runCatching { repository.api.setAgentMemoryLearnEnabled(agentId, next) }
+                    .onSuccess { learnEnabled = it }
+                    .onFailure {
+                        learnEnabled = !next
+                        haptics.reject()
+                        context.detailToast(if (isZh) "切换自动学习失败" else "Failed to toggle auto-learn")
+                    }
+            }
+        },
+        extracting = extracting,
+        onExtractNow = {
+            extracting = true
+            scope.launch {
+                runCatching { repository.api.extractAgentMemory(agentId) }
+                    .onSuccess { res ->
+                        context.detailToast(
+                            if (isZh) "提炼完成：+${res.added}，替代 ${res.superseded}，巩固 ${res.reinforced}"
+                            else "Extracted: +${res.added}, ${res.superseded} superseded, ${res.reinforced} reinforced"
+                        )
+                        reloadNonce++
+                    }
+                    .onFailure { err ->
+                        haptics.reject()
+                        context.detailToast(err.detailMessage(if (isZh) "记忆提炼失败" else "Extraction failed"))
+                    }
+                extracting = false
+            }
+        },
+        dreaming = dreaming,
+        onRunDream = {
+            dreaming = true
+            scope.launch {
+                runCatching { repository.api.runMemoryDream(agentId) }
+                    .onSuccess { res ->
+                        context.detailToast(
+                            if (isZh) "Auto Dream 完成：合并 ${res.merged}，替代 ${res.superseded}，归档 ${res.archived}"
+                            else "Auto Dream: ${res.merged} merged, ${res.superseded} superseded, ${res.archived} archived"
+                        )
+                        reloadNonce++
+                    }
+                    .onFailure { err ->
+                        haptics.reject()
+                        context.detailToast(err.detailMessage(if (isZh) "整理失败" else "Auto Dream failed"))
+                    }
+                dreaming = false
+            }
+        },
+        onTogglePinEntry = { entry ->
+            scope.launch {
+                runCatching { repository.api.updateMemoryItem(id = entry.id, pinned = !entry.pinned) }
+                    .onSuccess { updated -> entries = entries.map { if (it.id == updated.id) updated else it } }
+                    .onFailure { haptics.reject() }
+            }
+        },
+        onToggleArchiveEntry = { entry ->
+            val nextStatus = if (entry.status == "active") "archived" else "active"
+            scope.launch {
+                runCatching { repository.api.updateMemoryItem(id = entry.id, status = nextStatus) }
+                    .onSuccess { updated -> entries = entries.map { if (it.id == updated.id) updated else it } }
+                    .onFailure { haptics.reject() }
+            }
+        },
+        onDeleteEntry = { entry ->
+            scope.launch {
+                runCatching { repository.api.deleteMemoryItem(entry.id) }
+                    .onSuccess { entries = entries.filterNot { it.id == entry.id } }
+                    .onFailure { haptics.reject() }
+            }
+        },
+        onAddMemoryEntry = { category, text ->
+            scope.launch {
+                runCatching {
+                    repository.api.createMemoryItem(
+                        scope = "agent",
+                        agentId = agentId,
+                        category = category,
+                        content = text
+                    )
+                }
+                    .onSuccess { created -> entries = listOf(created) + entries }
+                    .onFailure { err ->
+                        haptics.reject()
+                        context.detailToast(err.detailMessage(if (isZh) "添加失败" else "Add failed"))
+                    }
+            }
+        },
         onReload = { reloadNonce++ },
         onDismiss = onDismiss,
         onSave = { nextContent ->

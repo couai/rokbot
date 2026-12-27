@@ -67,6 +67,36 @@ describe('Round 24 host-native deep parity contracts', () => {
     expect(scrubSecrets('stdout leaked sk-agent-override-8888 and sk-global-999999!', resolved.plaintexts)).toBe(
       'stdout leaked [REDACTED_SECRET] and [REDACTED_SECRET]!',
     );
+
+    // Repeatable edit #1: update metadata & clear envVarName while keeping secret value intact
+    const upd1 = await client.updateSecret(gRes.secret.id, {
+      name: 'GLOBAL_API_KEY_RENAMED',
+      description: 'Updated desc',
+      envVarName: null,
+    });
+    expect(upd1.secret.name).toBe('GLOBAL_API_KEY_RENAMED');
+    expect(upd1.secret.description).toBe('Updated desc');
+    expect(upd1.secret.envVarName).toBeNull();
+    expect((await client.revealSecret(gRes.secret.id)).value).toBe('sk-global-999999');
+
+    // Repeatable edit #2: rotate value & reassign envVarName
+    const upd2 = await client.updateSecret(gRes.secret.id, {
+      value: 'sk-global-rotated-7777',
+      envVarName: 'ROTATED_SERVICE_KEY',
+    });
+    expect(upd2.secret.envVarName).toBe('ROTATED_SERVICE_KEY');
+    expect((await client.revealSecret(gRes.secret.id)).value).toBe('sk-global-rotated-7777');
+    expect(getDecryptedEnvForAgent(server.db, userId, 'main').env.ROTATED_SERVICE_KEY).toBe('sk-global-rotated-7777');
+
+    // Validation guards on PATCH
+    await expect(client.updateSecret(gRes.secret.id, { scope: 'agent', agentId: null })).rejects.toThrow(/400|agentId/i);
+    await expect(client.updateSecret(gRes.secret.id, { envVarName: 'bad-env-name!' })).rejects.toThrow(/400|envVarName/i);
+    await client.createSecret({
+      name: 'OTHER_KEY',
+      value: 'sk-other-1111',
+      scope: 'global',
+    });
+    await expect(client.updateSecret(gRes.secret.id, { name: 'OTHER_KEY' })).rejects.toThrow(/409|already exists/i);
   });
 
   it('supports skill expectedVersion 409 guard, diff, ProposeSkillUpdate review approve/reject', async () => {

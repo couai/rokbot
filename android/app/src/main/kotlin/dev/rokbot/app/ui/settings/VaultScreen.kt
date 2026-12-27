@@ -5,10 +5,13 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
@@ -289,25 +292,31 @@ fun VaultScreen(
 
     if (creatingSecret || editingSecret != null) {
         val current = editingSecret
-        var name by remember(current) { mutableStateOf(current?.name.orEmpty()) }
-        var value by remember(current) { mutableStateOf("") }
-        var showValue by remember(current) { mutableStateOf(false) }
-        var scopeVal by remember(current, initialAgentId) {
+        val selectableBots = remember(homeState.agents) { homeState.agents.filter { !it.isGroup } }
+        var name by remember(current?.id, current?.updatedAtMs, creatingSecret) { mutableStateOf(current?.name.orEmpty()) }
+        var value by remember(current?.id, current?.updatedAtMs, creatingSecret) { mutableStateOf("") }
+        var showValue by remember(current?.id, current?.updatedAtMs, creatingSecret) { mutableStateOf(false) }
+        var loadingCurrentValue by remember(current?.id, current?.updatedAtMs, creatingSecret) { mutableStateOf(false) }
+        var scopeVal by remember(current?.id, current?.updatedAtMs, creatingSecret, initialAgentId) {
             mutableStateOf(current?.scope ?: if (!initialAgentId.isNullOrBlank()) "agent" else "global")
         }
-        var targetAgentId by remember(current, initialAgentId) {
-            mutableStateOf(current?.agentId ?: initialAgentId ?: homeState.agents.firstOrNull { !it.isGroup }?.id.orEmpty())
+        var targetAgentId by remember(current?.id, current?.updatedAtMs, creatingSecret, initialAgentId) {
+            mutableStateOf(current?.agentId ?: initialAgentId ?: selectableBots.firstOrNull()?.id.orEmpty())
         }
-        var envVarName by remember(current) { mutableStateOf(current?.envVarName.orEmpty()) }
-        var description by remember(current) { mutableStateOf(current?.description.orEmpty()) }
-        var saving by remember { mutableStateOf(false) }
+        var botDropdownExpanded by remember(current?.id, current?.updatedAtMs, creatingSecret) { mutableStateOf(false) }
+        var envVarName by remember(current?.id, current?.updatedAtMs, creatingSecret) { mutableStateOf(current?.envVarName.orEmpty()) }
+        var description by remember(current?.id, current?.updatedAtMs, creatingSecret) { mutableStateOf(current?.description.orEmpty()) }
+        var saving by remember(current?.id, current?.updatedAtMs, creatingSecret) { mutableStateOf(false) }
 
         AlertDialog(
             onDismissRequest = { if (!saving) { creatingSecret = false; editingSecret = null } },
             containerColor = colors.bgCard,
-            title = { Text(if (current == null) tr("新增密钥", "New Secret") else tr("更新密钥", "Update Secret"), color = colors.textPrimary) },
+            title = { Text(if (current == null) tr("新增密钥", "New Secret") else tr("编辑密钥", "Edit Secret"), color = colors.textPrimary) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     OutlinedTextField(
                         value = name,
                         onValueChange = { name = it },
@@ -333,20 +342,99 @@ fun VaultScreen(
                         },
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (current != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(
+                                enabled = !loadingCurrentValue && !saving,
+                                onClick = {
+                                    val cached = ephemeralRevealed[current.id]
+                                    if (cached != null) {
+                                        value = cached
+                                        showValue = true
+                                    } else {
+                                        loadingCurrentValue = true
+                                        scope.launch {
+                                            runCatching { repository.api.revealVaultSecret(current.id) }
+                                                .onSuccess { plain ->
+                                                    ephemeralRevealed[current.id] = plain
+                                                    value = plain
+                                                    showValue = true
+                                                }
+                                                .onFailure { err ->
+                                                    Toast.makeText(context, err.message ?: "Reveal failed", Toast.LENGTH_SHORT).show()
+                                                }
+                                            loadingCurrentValue = false
+                                        }
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = if (loadingCurrentValue) (if (isZh) "载入中…" else "Loading…")
+                                    else (if (isZh) "载入当前值" else "Load current value"),
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
                     RokBotSegmentedTabs(
                         items = listOf("global", "agent"),
                         selectedIndex = if (scopeVal == "agent") 1 else 0,
-                        onSelect = { scopeVal = if (it == 1) "agent" else "global" },
+                        onSelect = {
+                            scopeVal = if (it == 1) "agent" else "global"
+                            if (scopeVal == "agent" && targetAgentId.isBlank()) {
+                                targetAgentId = selectableBots.firstOrNull()?.id.orEmpty()
+                            }
+                        },
                         labelProvider = { if (it == "agent") (if (isZh) "指定 Bot" else "Agent") else (if (isZh) "全局" else "Global") }
                     )
                     if (scopeVal == "agent") {
-                        OutlinedTextField(
-                            value = targetAgentId,
-                            onValueChange = { targetAgentId = it },
-                            label = { Text(tr("Bot ID *", "Agent ID *")) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                        if (selectableBots.isNotEmpty()) {
+                            val selectedBotName = selectableBots.find { it.id == targetAgentId }?.name ?: targetAgentId
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                OutlinedTextField(
+                                    value = selectedBotName,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    label = { Text(tr("指定 Bot *", "Target Bot *")) },
+                                    trailingIcon = {
+                                        Icon(Icons.Rounded.ArrowDropDown, contentDescription = null)
+                                    },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .clickable { botDropdownExpanded = true }
+                                )
+                                DropdownMenu(
+                                    expanded = botDropdownExpanded,
+                                    onDismissRequest = { botDropdownExpanded = false }
+                                ) {
+                                    selectableBots.forEach { bot ->
+                                        DropdownMenuItem(
+                                            text = { Text(bot.name) },
+                                            onClick = {
+                                                targetAgentId = bot.id
+                                                botDropdownExpanded = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            OutlinedTextField(
+                                value = targetAgentId,
+                                onValueChange = { targetAgentId = it },
+                                label = { Text(tr("Bot ID *", "Agent ID *")) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                     }
                     OutlinedTextField(
                         value = envVarName,
@@ -370,6 +458,7 @@ fun VaultScreen(
                     onClick = {
                         saving = true
                         scope.launch {
+                            val trimmedEnv = envVarName.trim()
                             runCatching {
                                 if (current == null) {
                                     repository.api.createVaultSecret(
@@ -377,7 +466,7 @@ fun VaultScreen(
                                         value = value,
                                         scope = scopeVal,
                                         agentId = targetAgentId.trim().takeIf { scopeVal == "agent" },
-                                        envVarName = envVarName.trim().takeIf { it.isNotEmpty() },
+                                        envVarName = trimmedEnv.takeIf { it.isNotEmpty() },
                                         description = description.trim()
                                     )
                                 } else {
@@ -387,13 +476,20 @@ fun VaultScreen(
                                         value = value.takeIf { it.isNotEmpty() },
                                         scope = scopeVal,
                                         agentId = targetAgentId.trim().takeIf { scopeVal == "agent" },
-                                        envVarName = envVarName.trim().takeIf { it.isNotEmpty() },
+                                        envVarName = trimmedEnv,
+                                        clearEnvVarName = trimmedEnv.isEmpty(),
                                         description = description.trim()
                                     )
                                 }
                             }.onSuccess {
                                 haptics.confirm()
                                 current?.let { ephemeralRevealed.remove(it.id) }
+                                val toastText = if (current == null) {
+                                    if (isZh) "已保存密钥" else "Saved secret"
+                                } else {
+                                    if (isZh) "已更新密钥" else "Updated secret"
+                                }
+                                Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
                                 creatingSecret = false
                                 editingSecret = null
                                 reload()

@@ -152,6 +152,13 @@ describe('prompt cache stability', () => {
       forceDemoLlm: !baseUrl,
     });
     const admin = server.auth.setupFirstRun({ username: 'admin', password: 'password123' });
+    // Disable background Memory v2 auto-extraction/pre-compaction flush so mockLlm.bodies
+    // strictly records the conversation, subagent, and warm-compaction LLM calls under test.
+    server.db.saveMemoryConfig({
+      enabled: false,
+      preCompactionFlush: false,
+      autoDreamEnabled: false,
+    });
     if (baseUrl) {
       server.db.saveModelConfig({
         providers: [
@@ -619,6 +626,9 @@ describe('prompt cache stability', () => {
     cleanups.push(mockLlm.close);
 
     const { server, admin } = await makeHostWithMockLlm(mockLlm.url);
+    // In dual-brain mode the frontdesk uses slim tools while forked subagents run with worker tools;
+    // disable dualBrainFrontdesk here to verify single-brain forked tool-list inheritance parity.
+    server.db.setHostSettings(admin.id, 'admin', { dualBrainFrontdesk: false });
 
     // Turn 1: establishes frozen system baseline.
     server.db.appendTranscriptEntry('main', {

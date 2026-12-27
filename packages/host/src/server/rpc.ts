@@ -649,6 +649,16 @@ export class RpcRouter {
           ...(!unread ? { lastViewedAtMs: safeViewedAt } : {}),
         })!;
         this.deps.bus.publish('agent-upserted', { activeAgentId: id, agent: this.deps.db.toAgentSummary(updated, slim) }, { ownerUserId: updated.ownerUserId, agentId: id });
+        if (!unread) {
+          const readAct = this.deps.db.markAgentActivityRead(auth.user.id, id);
+          if (readAct > 0) {
+            this.deps.bus.publish(
+              'activity-inbox',
+              { action: 'updated', agentId: id },
+              { ownerUserId: auth.user.id, agentId: id },
+            );
+          }
+        }
         return null;
       }
 
@@ -702,6 +712,14 @@ export class RpcRouter {
           { activeAgentId: id, agent: this.deps.db.toAgentSummary(updated, slim) },
           { ownerUserId: updated.ownerUserId, agentId: id },
         );
+        const readAct = this.deps.db.markAgentActivityRead(auth.user.id, id);
+        if (readAct > 0) {
+          this.deps.bus.publish(
+            'activity-inbox',
+            { action: 'updated', agentId: id },
+            { ownerUserId: auth.user.id, agentId: id },
+          );
+        }
         return null;
       }
 
@@ -725,6 +743,14 @@ export class RpcRouter {
             { ownerUserId: updated.ownerUserId, agentId: id },
           );
         }
+        const readAct = this.deps.db.markAgentActivityRead(auth.user.id, id);
+        if (readAct > 0) {
+          this.deps.bus.publish(
+            'activity-inbox',
+            { action: 'updated', agentId: id },
+            { ownerUserId: auth.user.id, agentId: id },
+          );
+        }
         return null;
       }
 
@@ -745,6 +771,14 @@ export class RpcRouter {
         });
         tx();
         this.deps.bus.publishAgentsSnapshot(auth.user.id);
+        const readAct = this.deps.db.markActivityRead(auth.user.id);
+        if (readAct > 0) {
+          this.deps.bus.publish(
+            'activity-inbox',
+            { action: 'read-all' },
+            { ownerUserId: auth.user.id },
+          );
+        }
         return { ok: true, cleared };
       }
 
@@ -762,6 +796,14 @@ export class RpcRouter {
             'agent-upserted',
             { activeAgentId: id, agent: this.deps.db.toAgentSummary(updated, slim) },
             { ownerUserId: updated.ownerUserId, agentId: id },
+          );
+        }
+        const readAct = this.deps.db.markAgentActivityRead(auth.user.id, id);
+        if (readAct > 0) {
+          this.deps.bus.publish(
+            'activity-inbox',
+            { action: 'updated', agentId: id },
+            { ownerUserId: auth.user.id, agentId: id },
           );
         }
         return null;

@@ -395,16 +395,16 @@ export function formatSemanticToolStep(
 
   // Workers, subagents, background jobs
   if (/^(?:dispatchworkertask|spawn_subagent|task|runworkflow|runralphloop)$/.test(lower)) {
-    return isZh ? '调度后台子线程' : 'Dispatching background worker';
+    return isZh ? '开始处理' : 'Starting task';
   }
   if (/^(?:checkworkerstatus|await_subagent|list_subagents|listbackgroundjobs|readbackgroundjob)$/.test(lower)) {
-    return isZh ? '查看后台任务进度' : 'Checking background progress';
+    return isZh ? '查看处理进度' : 'Checking progress';
   }
   if (/^(?:messageworker|steer_subagent|wake_parent)$/.test(lower)) {
-    return isZh ? '向子线程发送指令' : 'Messaging worker';
+    return isZh ? '补充处理要求' : 'Updating task';
   }
   if (/^(?:cancelworker|stop_subagent|stopbackgroundjob)$/.test(lower)) {
-    return isZh ? '停止后台任务' : 'Stopping background task';
+    return isZh ? '停止当前处理' : 'Stopping task';
   }
 
   // Media & voice

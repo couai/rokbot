@@ -192,7 +192,7 @@ export const TaskCapsule: React.FC<TaskCapsuleProps> = ({
       return bi('需要你介入', 'Attention needed', lang);
     }
     if (totalBg > 0 && !isRunning) {
-      return bi(`后台子线程 · 主聊可用 (${totalBg})`, `Background · Chat ready (${totalBg})`, lang);
+      return bi(`正在处理 · 可继续聊 (${totalBg})`, `Working · Chat ready (${totalBg})`, lang);
     }
     if (totalBg > 0 && isRunning) {
       return bi(`主聊 + 后台协同 (${totalBg})`, `Main + ${totalBg} bg`, lang);
@@ -313,7 +313,7 @@ export const TaskCapsule: React.FC<TaskCapsuleProps> = ({
               {lane && (
                 <span className="px-2 py-0.5 rounded-full bg-[var(--rok-blue-accent)]/12 text-[var(--rok-blue-accent)] font-medium">
                   {lane === 'worker'
-                    ? bi('后台子线程 · 主聊可用', 'Background · Chat ready', lang)
+                    ? bi('正在处理 · 可继续聊', 'Working · Chat ready', lang)
                     : lane === 'hybrid'
                       ? bi('主聊 + 后台协同', 'Main + Background', lang)
                       : bi('主聊实时执行', 'Main thread', lang)}

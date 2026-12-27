@@ -31,6 +31,7 @@ ${ADMIN_UI_PAGES_OPS_JS}
         items: [
           { id: 'models', label: t('模型与路由', 'Models & Routing'), icon: 'models' },
           { id: 'media', label: t('语音与媒体', 'Voice & Media'), icon: 'media' },
+          { id: 'memory', label: t('长期记忆', 'Memory'), icon: 'memory' },
           { id: 'connectors', label: t('扩展与工具', 'Extensions & Tools'), icon: 'connectors' }
         ]
       },
@@ -67,6 +68,7 @@ ${ADMIN_UI_PAGES_OPS_JS}
     if (state.page === 'bots') return renderBotsPage();
     if (state.page === 'models') return renderModelsPage();
     if (state.page === 'media') return renderMediaPage();
+    if (state.page === 'memory') return renderMemoryPage();
     if (state.page === 'connectors') return renderConnectorsPage();
     if (state.page === 'plugins') return renderPluginsPage();
     if (state.page === 'webhooks') return renderWebhooksPage();
@@ -86,6 +88,7 @@ ${ADMIN_UI_PAGES_OPS_JS}
     else if (state.page === 'bots') bindBotsEvents();
     else if (state.page === 'models') bindModelEvents();
     else if (state.page === 'media') bindMediaEvents();
+    else if (state.page === 'memory') bindMemoryEvents();
     else if (state.page === 'connectors') bindConnectorEvents();
     else if (state.page === 'plugins') bindPluginsEvents();
     else if (state.page === 'webhooks') bindWebhooksEvents();
@@ -107,6 +110,7 @@ ${ADMIN_UI_PAGES_OPS_JS}
       else if (target === 'bots') await loadBots();
       else if (target === 'models') await loadModels();
       else if (target === 'media') await loadMedia();
+      else if (target === 'memory') await loadMemory();
       else if (target === 'connectors') await loadConnectors();
       else if (target === 'plugins') await loadPlugins();
       else if (target === 'webhooks') await loadWebhooks();

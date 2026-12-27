@@ -161,14 +161,15 @@ enum MarkdownInlineAttributedBuilder {
                 mathAttr.foregroundColor = p.textPrimary
                 combined.append(mathAttr)
             } else {
+                let processed = linkifyPluginPaths(in: seg.text, isChinese: L10n.isChinese)
                 var attr: AttributedString
                 if let parsed = try? AttributedString(
-                    markdown: seg.text,
+                    markdown: processed,
                     options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
                 ) {
                     attr = parsed
                 } else {
-                    attr = AttributedString(seg.text)
+                    attr = AttributedString(processed)
                 }
                 for run in attr.runs {
                     if run.inlinePresentationIntent?.contains(.code) == true {
@@ -204,6 +205,74 @@ enum MarkdownInlineAttributedBuilder {
             cache.setObject(AttributedBox(combined), forKey: cacheKey)
         }
         return combined
+    }
+
+    private static let pluginPathRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"`(/(?:plugins|plugin-ui)/[A-Za-z0-9._-]+(?:/[^\s`]+)?|/local/plugins/[A-Za-z0-9._-]+/ui(?:/[^\s`]+)?)`|(?<![A-Za-z0-9_/\(\[`])(/(?:plugins|plugin-ui)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=-]*[A-Za-z0-9/_~-])?|/local/plugins/[A-Za-z0-9._-]+/ui(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=-]*[A-Za-z0-9/_~-])?)"#
+    )
+
+    private static let pluginConvRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"/c/([A-Za-z0-9_-]{6,})"#
+    )
+
+    static func formatFriendlyPluginLabel(for rawPath: String, isChinese: Bool) -> String {
+        let segs = rawPath.split(separator: "/").map(String.init)
+        let pluginId: String = {
+            if segs.count >= 2 && (segs[0] == "plugins" || segs[0] == "plugin-ui") { return segs[1] }
+            if segs.count >= 4 && segs[0] == "local" && segs[1] == "plugins" && segs[3] == "ui" { return segs[2] }
+            return "plugin"
+        }()
+        let base: String = {
+            switch pluginId {
+            case "agy-remote": return isChinese ? "反重力远程" : "Antigravity Remote"
+            case "coding-workbench": return isChinese ? "编码工作台" : "Coding Workbench"
+            default: return pluginId
+            }
+        }()
+        if let convRegex = pluginConvRegex,
+           let m = convRegex.firstMatch(in: rawPath, range: NSRange(rawPath.startIndex..., in: rawPath)),
+           let r = Range(m.range(at: 1), in: rawPath) {
+            return "\(base) · \(String(rawPath[r].prefix(8)))"
+        }
+        return base
+    }
+
+    static func linkifyPluginPaths(in text: String, isChinese: Bool) -> String {
+        guard text.contains("/plugins/") || text.contains("/plugin-ui/") || text.contains("/local/plugins/"),
+              let regex = pluginPathRegex else {
+            return text
+        }
+        let nsRange = NSRange(text.startIndex..., in: text)
+        let matches = regex.matches(in: text, range: nsRange)
+        if matches.isEmpty { return text }
+        var out = text
+        for m in matches.reversed() {
+            let pathRange = m.range(at: 1).location != NSNotFound ? m.range(at: 1) : m.range(at: 2)
+            guard let fullR = Range(m.range, in: out),
+                  let pathR = Range(pathRange, in: out) else { continue }
+            // Skip if already the URL destination of a markdown link `](`
+            if fullR.lowerBound > out.startIndex {
+                let prev = out[out.index(before: fullR.lowerBound)]
+                if prev == "(" || prev == "[" { continue }
+            }
+            let rawMatched = String(out[pathR])
+            let trailingSet = CharacterSet(charactersIn: ".,;:)。，；：）")
+            var cleanEnd = rawMatched.endIndex
+            while cleanEnd > rawMatched.startIndex {
+                let prev = rawMatched.index(before: cleanEnd)
+                if rawMatched[prev].unicodeScalars.allSatisfy({ trailingSet.contains($0) }) {
+                    cleanEnd = prev
+                } else {
+                    break
+                }
+            }
+            let rawPath = String(rawMatched[..<cleanEnd])
+            let trailing = m.range(at: 1).location != NSNotFound ? "" : String(rawMatched[cleanEnd...])
+            guard !rawPath.isEmpty else { continue }
+            let label = formatFriendlyPluginLabel(for: rawPath, isChinese: isChinese)
+            out.replaceSubrange(fullR, with: "[\(label)](\(rawPath))\(trailing)")
+        }
+        return out
     }
 
     private static let bareUrlDetector: NSDataDetector? = try? NSDataDetector(
@@ -304,6 +373,13 @@ struct MarkdownRenderer: View {
             }
             if let scheme = url.scheme?.lowercased(),
                scheme == "rokbot" || scheme == "rokbot-local",
+               let onOpenDeepLink {
+                RokBotHaptics.lightClick()
+                onOpenDeepLink(url)
+                return .handled
+            }
+            if url.scheme == nil,
+               (url.path.hasPrefix("/plugins/") || url.path.hasPrefix("/plugin-ui/") || url.path.hasPrefix("/local/plugins/")),
                let onOpenDeepLink {
                 RokBotHaptics.lightClick()
                 onOpenDeepLink(url)
