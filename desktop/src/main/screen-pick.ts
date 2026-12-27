@@ -242,6 +242,13 @@ export class ScreenPickController {
     return this.active;
   }
 
+  async inspectPointAt(pt: { x: number; y: number }): Promise<ScreenPickTarget | null> {
+    if (this.deps.inspectPoint) {
+      return await this.deps.inspectPoint(pt).catch(() => null);
+    }
+    return await this.defaultInspectPoint(pt).catch(() => null);
+  }
+
   getState(): ScreenPickOverlayState {
     return {
       active: this.active,

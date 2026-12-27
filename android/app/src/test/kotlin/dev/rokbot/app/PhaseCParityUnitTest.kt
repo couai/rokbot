@@ -9,6 +9,7 @@ import dev.rokbot.app.ui.chat.VOICE_SHEET_EXIT_MS
 import dev.rokbot.app.ui.chat.VOICE_VAD_SILENCE_MS
 import dev.rokbot.app.ui.chat.VoiceAudioFocusState
 import dev.rokbot.app.ui.chat.VoiceAudioQueueGate
+import dev.rokbot.app.ui.chat.VoiceCancelledResponseTracker
 import dev.rokbot.app.ui.chat.VoiceCallActivity
 import dev.rokbot.app.ui.chat.VoiceCallPhase
 import dev.rokbot.app.ui.chat.VoiceCallSessionController
@@ -370,5 +371,27 @@ class PhaseCParityUnitTest {
         assertEquals(0L, calculateAudioTrackDrainWaitMs(writtenFrames = 2400, playbackHeadFrames = 3000, sampleRate = 24_000))
         assertEquals(100L, calculateAudioTrackDrainWaitMs(writtenFrames = 4800, playbackHeadFrames = 2400, sampleRate = 24_000))
         assertEquals(1_500L, calculateAudioTrackDrainWaitMs(writtenFrames = 200_000, playbackHeadFrames = 0, sampleRate = 24_000))
+    }
+
+    @Test
+    fun voiceCancelledResponseTracker_ignoresStaleCancelledAndUnnamedEventsUntilNewResponse() {
+        val tracker = VoiceCancelledResponseTracker()
+        assertFalse(tracker.shouldIgnore(responseId = null, itemId = null))
+        assertFalse(tracker.shouldIgnore(responseId = "resp-1", itemId = "item-1"))
+
+        tracker.markCancelled(responseId = "resp-1", itemId = "item-1")
+        assertTrue(tracker.shouldIgnore(responseId = "resp-1", itemId = "item-other"))
+        assertTrue(tracker.shouldIgnore(responseId = "resp-other", itemId = "item-1"))
+        assertTrue(tracker.shouldIgnore(responseId = null, itemId = null))
+        assertFalse(tracker.shouldIgnore(responseId = "resp-2", itemId = "item-2"))
+
+        tracker.onResponseCreated(responseId = "resp-2")
+        assertTrue(tracker.shouldIgnore(responseId = "resp-1", itemId = "item-other"))
+        assertTrue(tracker.shouldIgnore(responseId = "resp-other", itemId = "item-1"))
+        assertFalse(tracker.shouldIgnore(responseId = null, itemId = null))
+        assertFalse(tracker.shouldIgnore(responseId = "resp-2", itemId = "item-2"))
+
+        tracker.reset()
+        assertFalse(tracker.shouldIgnore(responseId = "resp-1", itemId = "item-1"))
     }
 }

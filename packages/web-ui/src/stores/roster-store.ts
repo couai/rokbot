@@ -86,7 +86,18 @@ export function classifyAgentGroup(agent: AgentSummary): RosterGroupKey {
   if (agent.pendingAction != null || agent.awaitingUserResponse != null) {
     return 'pending';
   }
-  if (agent.isRunning || agent.isComposingMessage) {
+  const ap =
+    agent.activeProgress && typeof agent.activeProgress === 'object'
+      ? (agent.activeProgress as { runningWorkers?: unknown; runningJobs?: unknown })
+      : null;
+  const activeBg =
+    (typeof ap?.runningWorkers === 'number' && Number.isFinite(ap.runningWorkers) && ap.runningWorkers > 0
+      ? ap.runningWorkers
+      : 0) +
+    (typeof ap?.runningJobs === 'number' && Number.isFinite(ap.runningJobs) && ap.runningJobs > 0
+      ? ap.runningJobs
+      : 0);
+  if (agent.isRunning || agent.isComposingMessage || activeBg > 0) {
     return 'running';
   }
   const lastMsgAt = agent.lastMessageAt ?? 0;

@@ -293,6 +293,7 @@ interface TranscriptListProps {
   isRunning?: boolean;
   isComposingMessage?: boolean;
   needsUser?: boolean;
+  activeProgress?: unknown;
   isGroup: boolean;
   isActive?: boolean;
   compact?: boolean;
@@ -300,6 +301,7 @@ interface TranscriptListProps {
   onOpenToolDrawer: (call: ToolCallTranscriptEntry, result?: ToolResultTranscriptEntry) => void;
   onOpenDetailTab?: (tab: RightPanelTab) => void;
   onToolStepsChange?: (steps: Array<{ call: ToolCallTranscriptEntry; result?: ToolResultTranscriptEntry }>) => void;
+  onQuickAction?: (text: string) => void;
 }
 
 export const TranscriptList: React.FC<TranscriptListProps> = ({
@@ -315,6 +317,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   isRunning = false,
   isComposingMessage = false,
   needsUser = false,
+  activeProgress,
   isGroup,
   isActive = true,
   compact = false,
@@ -322,6 +325,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   onOpenToolDrawer,
   onOpenDetailTab,
   onToolStepsChange,
+  onQuickAction,
 }) => {
   const lang = useSessionStore((s) => s.lang);
   const hostSettings = useSessionStore((s) => s.hostSettings);
@@ -425,7 +429,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   // Pair tool-call + tool-result for secondary Run Inspector, keep stream clean
   // (surface screenshots only), and collapse consecutive inter-bot runs.
   const { transcriptRows, allImages, toolSteps } = useMemo(() => {
-    const visible = entries.filter((e) => {
+    const rawVisible = entries.filter((e) => {
       if (!isEntryRenderable(e)) return false;
       if (!streamingRepliesEnabled) {
         const rec = e as { role?: string; isStreaming?: boolean; streaming?: boolean };
@@ -439,6 +443,104 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
       }
       return true;
     });
+
+    // Suppress already-persisted phantom "[Voice note]: ..." text echo rows that directly follow
+    // an assistant voice-memo bubble with the matching transcript (without mutating DB rows).
+    const voiceEchoPrefixRe =
+      /^\[(?:voice\s*note|voice\s*memo|语音|语音条|语音消息)\]\s*[:：]\s*/i;
+    const stripProsody = (s: string): string =>
+      s
+        .replace(/\[[\u4e00-\u9fff]{1,8}\]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const unwrapVoiceEcho = (s: string): string => {
+      let out = s.replace(/\s+/g, ' ').trim();
+      let prev = '';
+      while (out && out !== prev) {
+        prev = out;
+        out = out.replace(voiceEchoPrefixRe, '').trim();
+      }
+      if (out.length >= 2) {
+        const pairs: ReadonlyArray<[string, string]> = [
+          ['"', '"'],
+          ["'", "'"],
+          ['\u201c', '\u201d'],
+          ['\u300c', '\u300d'],
+        ];
+        for (const [open, close] of pairs) {
+          if (out.startsWith(open) && out.endsWith(close)) {
+            out = out.slice(open.length, out.length - close.length).trim();
+            break;
+          }
+        }
+      }
+      return out.replace(/\s+/g, ' ').trim();
+    };
+    const visible: TolerantTranscriptEntry[] = [];
+    let lastVoiceTranscript: string | null = null;
+    for (const e of rawVisible) {
+      if (e.kind === 'message') {
+        const role = (e as { role?: string }).role;
+        if (role === 'user') {
+          lastVoiceTranscript = null;
+        }
+        visible.push(e);
+        continue;
+      }
+      if (e.kind === 'send-message') {
+        const sm = e as {
+          streaming?: boolean;
+          voice_memo?: boolean;
+          voiceMemo?: boolean;
+          message?: {
+            type?: string;
+            voice_memo?: boolean;
+            voiceMemo?: boolean;
+            content?: unknown;
+            text?: unknown;
+            attachments?: Array<{ kind?: string; transcript?: string }>;
+          };
+        };
+        const atts = Array.isArray(sm.message?.attachments) ? sm.message!.attachments : [];
+        const isVoice =
+          Boolean(sm.voice_memo || sm.voiceMemo || sm.message?.voice_memo || sm.message?.voiceMemo) ||
+          sm.message?.type === 'voice';
+        if (isVoice) {
+          const transcript = atts
+            .map((a) => (typeof a?.transcript === 'string' ? a.transcript.replace(/\s+/g, ' ').trim() : ''))
+            .find((t) => t.length > 0);
+          lastVoiceTranscript = transcript || null;
+          visible.push(e);
+          continue;
+        }
+        if (!sm.streaming && atts.length === 0 && lastVoiceTranscript) {
+          const rawText =
+            typeof sm.message?.content === 'string'
+              ? sm.message.content
+              : typeof sm.message?.text === 'string'
+                ? sm.message.text
+                : '';
+          const trimmed = rawText.trim();
+          if (voiceEchoPrefixRe.test(trimmed)) {
+            const unwrapped = unwrapVoiceEcho(trimmed);
+            const prevUnwrapped = unwrapVoiceEcho(lastVoiceTranscript);
+            const matches =
+              !unwrapped ||
+              unwrapped === lastVoiceTranscript ||
+              unwrapped === prevUnwrapped ||
+              (stripProsody(unwrapped).length > 0 &&
+                stripProsody(unwrapped) === stripProsody(prevUnwrapped));
+            if (matches) {
+              continue;
+            }
+          }
+          if (trimmed) {
+            lastVoiceTranscript = null;
+          }
+        }
+      }
+      visible.push(e);
+    }
     const resultMap = new Map<string, ToolResultTranscriptEntry>();
     for (const e of visible) {
       if (e.kind === 'tool-result') {
@@ -615,11 +717,18 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   const hasTurnError =
     !isRunning && !inferredRunning && lastEntry?.kind === 'turn-ended' && (lastEntry as { status?: string }).status === 'error';
 
+  const apBgObj =
+    activeProgress && typeof activeProgress === 'object'
+      ? (activeProgress as { runningWorkers?: unknown; runningJobs?: unknown })
+      : null;
+  const hasActiveBackgroundWork =
+    (typeof apBgObj?.runningWorkers === 'number' && Number.isFinite(apBgObj.runningWorkers) && apBgObj.runningWorkers > 0) ||
+    (typeof apBgObj?.runningJobs === 'number' && Number.isFinite(apBgObj.runningJobs) && apBgObj.runningJobs > 0);
   const effectiveIsRunning = isRunning || hasOptimisticSending || inferredRunning;
   const includeActivityRow =
     !hasFailedSend &&
     !hasStreamingEntry &&
-    (effectiveIsRunning || isComposingMessage || needsUser || hasTurnError);
+    (effectiveIsRunning || isComposingMessage || needsUser || hasTurnError || hasActiveBackgroundWork);
 
   const wasActivityVisibleRef = useRef(includeActivityRow);
   const showActivityRow = includeActivityRow;
@@ -1829,9 +1938,12 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
                   isRunning={effectiveIsRunning}
                   isComposingMessage={isComposingMessage}
                   needsUser={needsUser}
+                  activeProgress={activeProgress}
+                  onOpenDetailTab={onOpenDetailTab}
                   hasFailedSend={hasFailedSend}
                   streamingRepliesEnabled={streamingRepliesEnabled}
                   lang={lang}
+                  onQuickAction={onQuickAction}
                 />
               );
             }

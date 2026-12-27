@@ -84,31 +84,43 @@ export const READ_ONLY_CONCURRENT_TOOLS: ReadonlySet<string> = new Set([
   'box_list_files',
   'box_read_file',
   'box_screenshot',
-  'library_list',
-  'ListTrackedTasks',
-  'list_routines',
-  'list_subagents',
-  'web_search',
-  'web_fetch',
-  'demo_calculator',
-  'read_memory',
-  'search_memory',
-  'get_current_model',
-  'list_library_docs',
-  'read_library_doc',
-  'box_screen_info',
-  'box_list_windows',
+  'box_glob',
+  'box_grep',
   'box_browser_snapshot',
+  'library_list',
+  'ListAttachments',
+  'RecallMemory',
+  'ListTrackedTasks',
+  'ListRoutines',
+  'InspectRoutineSchedule',
+  'WebSearch',
+  'WebFetch',
+  'demo_calculator',
   'ListAgents',
   'ListGroupBots',
   'ReadGroupChat',
   'ListNotes',
   'ReadNote',
   'SearchNotes',
-  'InspectRoutineSchedule',
+  'notes_list',
   'HostSystemInfo',
-  'box_glob',
-  'box_grep',
+  'ListPlugins',
+  'list_subagents',
+  'CheckWorkerStatus',
+  'vault_list_secrets',
+  'vault_get_secret_meta',
+  'canvas_read',
+  'canvas_list',
+  'doc_extract_text',
+  'search_transcripts',
+  'oasis_browse',
+  'computer_observe',
+  'computer_displays',
+  'computer_permissions',
+  'ReadSpilledOutput',
+  'ToolSearch',
+  'ListBackgroundJobs',
+  'ReadBackgroundJob',
 ]);
 
 interface TrackedToolCall {
@@ -227,7 +239,7 @@ export async function executeToolBatch<TResult>(
     step?: ToolStep;
   },
 ): Promise<ToolBatchResult<TResult>> {
-  const maxConcurrency = Math.max(1, opts.maxConcurrency ?? 4);
+  const maxConcurrency = Math.max(1, opts.maxConcurrency ?? 8);
   const readOnlySet = opts.readOnlySet ?? READ_ONLY_CONCURRENT_TOOLS;
   const canRunConcurrently = (tc: ToolCall) =>
     opts.isConcurrentSafe ? opts.isConcurrentSafe(tc) : readOnlySet.has(tc.name);
@@ -320,18 +332,27 @@ interface PrefetchQueueItem {
 export class StreamingToolPrefetcher<TResult> {
   private readonly maxConcurrency: number;
   private readonly readOnlySet: ReadonlySet<string>;
+  private readonly isReadOnlyFn?: (tc: ToolCall) => boolean;
   private readonly entries = new Map<string, Promise<TResult>>();
   private readonly queue: PrefetchQueueItem[] = [];
   private active = 0;
   private disposed = false;
 
-  constructor(opts: { maxConcurrency?: number; readOnlySet?: ReadonlySet<string> } = {}) {
-    this.maxConcurrency = Math.max(1, opts.maxConcurrency ?? 4);
+  constructor(
+    opts: {
+      maxConcurrency?: number;
+      readOnlySet?: ReadonlySet<string>;
+      isReadOnly?: (tc: ToolCall) => boolean;
+    } = {},
+  ) {
+    this.maxConcurrency = Math.max(1, opts.maxConcurrency ?? 8);
     this.readOnlySet = opts.readOnlySet ?? READ_ONLY_CONCURRENT_TOOLS;
+    this.isReadOnlyFn = opts.isReadOnly;
   }
 
   maybePrefetch(tc: ToolCall, canPrefetch: boolean, execute: () => Promise<TResult>): boolean {
-    if (this.disposed || !canPrefetch || !this.readOnlySet.has(tc.name) || this.entries.has(tc.id)) {
+    const readOnly = this.isReadOnlyFn ? this.isReadOnlyFn(tc) : this.readOnlySet.has(tc.name);
+    if (this.disposed || !canPrefetch || !readOnly || this.entries.has(tc.id)) {
       return false;
     }
 

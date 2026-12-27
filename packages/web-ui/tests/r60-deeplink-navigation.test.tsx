@@ -143,6 +143,6 @@ describe('R60 desktop deep-link navigation & overlay dismissal', () => {
 
     expect(useUiStore.getState().lightbox).toBeNull();
     expect(useUiStore.getState().computerModal).toBeNull();
-    expect(openSettings).toHaveBeenCalledWith('connectors');
+    expect(openSettings).toHaveBeenCalledWith('plugins');
   });
 });

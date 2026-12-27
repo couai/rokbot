@@ -6,6 +6,7 @@ import path from 'node:path';
 import { sha256Hex, uuid } from '../util/ids.js';
 import type { BoxdExecRequest, BoxdExecResult, BoxdFork } from './client.js';
 import { BoxdError } from './client.js';
+import { classifyShellCommandSafety, resolveHostSandboxMode, wrapCommandWithOsSandbox } from './os-sandbox.js';
 import {
   clearHostGuiCapabilityCache,
   createHostOsDriver,
@@ -19,7 +20,7 @@ export { clearHostGuiCapabilityCache, detectHostGuiCapabilities, type HostGuiCap
 
 export interface BoxClientLike {
   health(authenticated?: boolean, timeoutMs?: number): Promise<Record<string, unknown>>;
-  exec(req: BoxdExecRequest): Promise<BoxdExecResult>;
+  exec(req: BoxdExecRequest, signal?: AbortSignal): Promise<BoxdExecResult>;
   execStream(req: BoxdExecRequest, signal?: AbortSignal): AsyncIterable<Record<string, unknown>>;
   cancelExec(id: string, signal?: 'TERM' | 'KILL'): Promise<{ ok: boolean }>;
   statFile(filePath: string, hash?: boolean): Promise<Record<string, unknown>>;
@@ -83,7 +84,7 @@ export interface HostLocalBoxConfig {
 
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
 const MAX_OUTPUT_BYTES_LIMIT = 16 * 1024 * 1024;
-const DEFAULT_TIMEOUT_MS = 120_000;
+export const DEFAULT_TIMEOUT_MS = 45_000;
 const MAX_TIMEOUT_MS_LIMIT = 3_600_000;
 const MAX_CHUNK_BYTES = 8 * 1024 * 1024;
 
@@ -378,11 +379,27 @@ export class HostLocalBoxClient implements BoxClientLike {
     };
   }
 
-  async exec(req: BoxdExecRequest): Promise<BoxdExecResult> {
+  async exec(req: BoxdExecRequest, signal?: AbortSignal): Promise<BoxdExecResult> {
     const id = req.id?.trim() || `hexec-${uuid().slice(0, 12)}`;
     const started = Date.now();
     const timeoutMs = Math.max(100, Math.min(MAX_TIMEOUT_MS_LIMIT, req.timeoutMs ?? DEFAULT_TIMEOUT_MS));
     const maxOutputBytes = Math.max(1024, Math.min(MAX_OUTPUT_BYTES_LIMIT, req.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES));
+
+    if (signal?.aborted) {
+      return {
+        id,
+        stdout: '',
+        stderr: 'Command aborted before launch',
+        stdoutBase64: false,
+        stderrBase64: false,
+        exitCode: -1,
+        signal: null,
+        timedOut: false,
+        cancelled: true,
+        truncated: false,
+        durationMs: Date.now() - started,
+      };
+    }
 
     let cwd = this.cfg.workspaceRoot;
     if (req.cwd && req.cwd.trim()) {
@@ -418,6 +435,22 @@ export class HostLocalBoxClient implements BoxClientLike {
       cmd = '/bin/sh';
       args = ['-c', String(req.cmd ?? '')];
     }
+
+    const effectiveSandbox =
+      req.sandbox ??
+      (resolveHostSandboxMode() === 'off' &&
+      process.env.ROKBOT_HOST_SANDBOX_AUTO_READONLY === '1' &&
+      !Array.isArray(req.cmd) &&
+      classifyShellCommandSafety(String(req.cmd ?? '')).readOnly
+        ? 'read-only'
+        : undefined);
+    const wrapped = wrapCommandWithOsSandbox(cmd, args, {
+      mode: effectiveSandbox,
+      workspaceRoot: this.cfg.workspaceRoot,
+      allowedRoots: this.allowedRoots,
+    });
+    cmd = wrapped.cmd;
+    args = wrapped.args;
 
     return await new Promise<BoxdExecResult>((resolve) => {
       let stdoutBytes = 0;
@@ -458,11 +491,25 @@ export class HostLocalBoxClient implements BoxClientLike {
       this.runningExecs.set(id, child);
       (child as ChildProcess & { __rokbotCancelled?: boolean }).__rokbotCancelled = false;
 
-      const finish = (exitCode: number | null, signal: NodeJS.Signals | null, errText?: string) => {
+      const onExternalAbort = () => {
+        if (settled) return;
+        (child as ChildProcess & { __rokbotCancelled?: boolean }).__rokbotCancelled = true;
+        killProcessGroup(child, 'SIGTERM');
+        if (!killTimer) {
+          killTimer = setTimeout(() => killProcessGroup(child, 'SIGKILL'), 2000);
+          killTimer.unref?.();
+        }
+      };
+      if (signal) {
+        signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+
+      const finish = (exitCode: number | null, signalName: NodeJS.Signals | null, errText?: string) => {
         if (settled) return;
         settled = true;
         clearTimeout(timeoutTimer);
         if (killTimer) clearTimeout(killTimer);
+        if (signal) signal.removeEventListener('abort', onExternalAbort);
         this.runningExecs.delete(id);
         cancelled = Boolean((child as ChildProcess & { __rokbotCancelled?: boolean }).__rokbotCancelled);
         if (errText && stderrBytes === 0) {
@@ -477,7 +524,7 @@ export class HostLocalBoxClient implements BoxClientLike {
           stdoutBase64: outEnc.isBase64,
           stderrBase64: errEnc.isBase64,
           exitCode: exitCode ?? -1,
-          signal: signal ? String(signal) : null,
+          signal: signalName ? String(signalName) : null,
           timedOut,
           cancelled,
           truncated,
@@ -567,6 +614,14 @@ export class HostLocalBoxClient implements BoxClientLike {
       cmd = '/bin/sh';
       args = ['-c', String(req.cmd ?? '')];
     }
+
+    const wrappedStream = wrapCommandWithOsSandbox(cmd, args, {
+      mode: req.sandbox,
+      workspaceRoot: this.cfg.workspaceRoot,
+      allowedRoots: this.allowedRoots,
+    });
+    cmd = wrappedStream.cmd;
+    args = wrappedStream.args;
 
     const queue: Record<string, unknown>[] = [];
     let notify: (() => void) | null = null;

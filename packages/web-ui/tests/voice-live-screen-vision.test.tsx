@@ -1,0 +1,178 @@
+import React from 'react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { VoiceCallOverlay } from '@/components/chat/VoiceCallOverlay';
+import { api } from '@/transport';
+import { DESKTOP_BRIDGE_VERSION } from '@/transport/desktop-bridge';
+import { useChatStore } from '@/stores/chat-store';
+import { useRosterStore } from '@/stores/roster-store';
+import { useSessionStore } from '@/stores/session-store';
+import { useUiStore } from '@/stores/ui-store';
+
+class FakeWebSocket {
+  static OPEN = 1;
+  static CLOSED = 3;
+  static instances: FakeWebSocket[] = [];
+  readyState = 1;
+  sent: Array<Record<string, unknown>> = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: ((ev: { code?: number; reason?: string }) => void) | null = null;
+
+  constructor(_url: string, _protocols?: string[]) {
+    FakeWebSocket.instances.push(this);
+    queueMicrotask(() => {
+      this.onopen?.();
+    });
+  }
+
+  send(raw: string) {
+    this.sent.push(JSON.parse(raw) as Record<string, unknown>);
+  }
+
+  close() {
+    this.readyState = 3;
+    this.onclose?.({ code: 1000, reason: 'closed' });
+  }
+
+  emitServer(payload: Record<string, unknown>) {
+    this.onmessage?.({ data: JSON.stringify(payload) });
+  }
+}
+
+describe('VoiceCallOverlay live screen vision pull & clear', () => {
+  const origWs = globalThis.WebSocket;
+
+  beforeEach(() => {
+    FakeWebSocket.instances = [];
+    (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket =
+      FakeWebSocket as unknown as typeof WebSocket;
+
+    vi.spyOn(api, 'createVoiceSession').mockResolvedValue({
+      callId: 'vcall-test-1',
+      clientSecret: 'secret-1',
+      websocketUrl: 'ws://127.0.0.1:18990/local/voice/realtime',
+      model: 'gpt-4o-realtime-preview',
+      voice: { id: 'alloy', voiceId: 'alloy', speed: 1.0 },
+      transferTargets: [],
+      handoffGreeting: 'Hi',
+      expiresAtUnixSeconds: Math.floor(Date.now() / 1000) + 60,
+    } as never);
+    vi.spyOn(api, 'getVoiceOptions').mockResolvedValue({
+      voices: [{ id: 'alloy', name: 'Alloy' }],
+      defaults: { voiceId: 'alloy', speed: 1.0 },
+    } as never);
+
+    useSessionStore.setState({
+      lang: 'zh',
+      hostId: 'host-1',
+      modelSummary: null,
+    } as never);
+
+    useRosterStore.setState({
+      agents: [{ id: 'bot-1', name: 'Alpha', isGroup: false, status: 'idle' }] as never,
+      selectedAgentId: 'bot-1',
+      upsertAgent: vi.fn(),
+    } as never);
+
+    useChatStore.setState({
+      refreshTail: vi.fn().mockResolvedValue(undefined),
+      upsertOptimisticVoiceReceipt: vi.fn(),
+    } as never);
+
+    useUiStore.setState({
+      voiceCallAgentId: 'bot-1',
+      voiceCallMinimized: false,
+      pushToast: vi.fn(),
+      setVoiceCallAgentId: vi.fn(),
+      setVoiceCallFeedback: vi.fn(),
+    } as never);
+  });
+
+  afterEach(() => {
+    (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket = origWs;
+    delete (window as unknown as { rokbotDesktop?: unknown }).rokbotDesktop;
+    vi.restoreAllMocks();
+  });
+
+  it('sends screenFramePull capability, responds to voice.request_screen_frame with requestId, and clears on disable', async () => {
+    let captureCount = 0;
+    const captureScreenFrame = vi.fn(async () => {
+      captureCount += 1;
+      return {
+        ok: true,
+        images: [`data:image/jpeg;base64,${btoa(`frame-${captureCount}`)}`],
+        note: `app: "App${captureCount}"`,
+        frameCount: captureCount,
+        capturedAtMs: Date.now(),
+      };
+    });
+    const resetVisionSession = vi.fn().mockResolvedValue(undefined);
+
+    (window as unknown as { rokbotDesktop?: unknown }).rokbotDesktop = {
+      version: DESKTOP_BRIDGE_VERSION,
+      platform: 'darwin',
+      voice: {
+        captureScreenFrame,
+        resetVisionSession,
+      },
+    };
+
+    render(<VoiceCallOverlay />);
+
+    await waitFor(() => {
+      expect(FakeWebSocket.instances).toHaveLength(1);
+    });
+    const ws = FakeWebSocket.instances[0]!;
+
+    await waitFor(() => {
+      expect(ws.sent.some((m) => m.type === 'session.update')).toBe(true);
+    });
+    const initUpdate = ws.sent.find((m) => m.type === 'session.update') as {
+      session?: { screenVisionEnabled?: boolean; screenFramePull?: boolean };
+    };
+    expect(initUpdate.session?.screenFramePull).toBe(true);
+    expect(initUpdate.session?.screenVisionEnabled).toBe(false);
+
+    // Toggle live screen vision ON
+    const visionBtn = await screen.findByTestId('voice-call-vision-btn');
+    fireEvent.click(visionBtn);
+
+    await waitFor(() => {
+      expect(captureScreenFrame).toHaveBeenCalledTimes(1);
+      expect(ws.sent.some((m) => m.type === 'input_image.update')).toBe(true);
+    });
+
+    // Server initiates on-demand pull for a fresh frame
+    await act(async () => {
+      ws.emitServer({
+        type: 'voice.request_screen_frame',
+        requestId: 'vpull-abc',
+        force: true,
+        reason: 'FRESH_SCREEN_QA',
+      });
+    });
+
+    await waitFor(() => {
+      const pullReply = ws.sent.find(
+        (m) => m.type === 'input_image.update' && m.requestId === 'vpull-abc',
+      );
+      expect(pullReply).toBeTruthy();
+      expect(pullReply?.note).toBe('app: "App2"');
+      expect(String(pullReply?.image ?? '')).toContain(btoa('frame-2'));
+    });
+
+    // Toggle live screen vision OFF -> sends session.update(false) + input_image.clear
+    fireEvent.click(visionBtn);
+    await waitFor(() => {
+      expect(ws.sent.some((m) => m.type === 'input_image.clear')).toBe(true);
+      const offUpdate = [...ws.sent]
+        .reverse()
+        .find((m) => m.type === 'session.update') as {
+        session?: { screenVisionEnabled?: boolean };
+      };
+      expect(offUpdate?.session?.screenVisionEnabled).toBe(false);
+    });
+  });
+});

@@ -34,7 +34,7 @@ import type { ConnectorsManager } from '../connectors/manager.js';
 import type { OAuthPkceManager } from '../connectors/oauth.js';
 import { handleConnectorRoutes } from '../connectors/routes.js';
 import { getPluginEngine } from '../plugins/engine.js';
-import { ProactiveEngine } from '../kernel/proactive.js';
+import { ProactiveEngine, resolveEffectiveProactiveCallEnabled } from '../kernel/proactive.js';
 import type { AgyRuntimeContext } from '../plugins/agy-remote.js';
 import type { CodingWorkbenchRuntimeContext } from '../plugins/coding-workbench-remote.js';
 import { handlePluginRoutes } from '../plugins/routes.js';
@@ -220,6 +220,7 @@ const DEFAULT_PROACTIVE_DEFAULTS = {
   enabled: true,
   mode: 'full' as 'off' | 'task_only' | 'full',
   personaAdapt: true,
+  proactiveCallEnabled: false,
   quietHours: { enabled: true, start: '22:30', end: '08:00' },
   maxDailyPerBot: 3,
   minIntervalMinutes: 60,
@@ -520,6 +521,10 @@ function readProactiveBotRow(
     enabled: Boolean(row.enabled),
     mode,
     styleOverride: typeof row.style_override === 'string' ? row.style_override : 'auto',
+    proactiveCallMode:
+      row.proactive_call_mode === 'on' || row.proactive_call_mode === 'off'
+        ? (row.proactive_call_mode as 'on' | 'off')
+        : ('inherit' as const),
     cooldownMinutes,
     ...(degradation ? { degradation } : {}),
     quietHours: {
@@ -561,6 +566,12 @@ function upsertProactiveBotRow(db: HostDatabase, agentId: string, patch: Record<
     ['auto', 'executive', 'companion', 'coach', 'researcher', 'concise'].includes(patch.styleOverride)
       ? patch.styleOverride
       : (cur?.styleOverride ?? 'auto');
+  const proactiveCallMode: 'inherit' | 'on' | 'off' =
+    patch.proactiveCallMode === 'inherit' || patch.proactiveCallMode === 'on' || patch.proactiveCallMode === 'off'
+      ? patch.proactiveCallMode
+      : typeof patch.proactiveCallEnabled === 'boolean'
+        ? (patch.proactiveCallEnabled ? 'on' : 'off')
+        : (cur?.proactiveCallMode ?? 'inherit');
   const cooldownMinutes =
     typeof patch.cooldownMinutes === 'number' && Number.isFinite(patch.cooldownMinutes)
       ? Math.max(0, Math.round(patch.cooldownMinutes))
@@ -599,13 +610,14 @@ function upsertProactiveBotRow(db: HostDatabase, agentId: string, patch: Record<
   db.db
     .prepare(
       `INSERT INTO proactive_configs (
-         agent_id, enabled, mode, style_override, cooldown_minutes, quiet_hours_mode, quiet_hours_start,
+         agent_id, enabled, mode, style_override, proactive_call_mode, cooldown_minutes, quiet_hours_mode, quiet_hours_start,
          quiet_hours_end, time_zone, custom_hint, topics_json, max_daily_messages, updated_at_ms
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(agent_id) DO UPDATE SET
          enabled = excluded.enabled,
          mode = excluded.mode,
          style_override = excluded.style_override,
+         proactive_call_mode = excluded.proactive_call_mode,
          cooldown_minutes = excluded.cooldown_minutes,
          quiet_hours_mode = excluded.quiet_hours_mode,
          quiet_hours_start = excluded.quiet_hours_start,
@@ -621,6 +633,7 @@ function upsertProactiveBotRow(db: HostDatabase, agentId: string, patch: Record<
       enabled ? 1 : 0,
       mode,
       styleOverride,
+      proactiveCallMode,
       cooldownMinutes,
       quietHoursMode,
       quietHoursStart,
@@ -1076,22 +1089,71 @@ export async function handleLocalRoute(
     return true;
   }
 
-  const ctxMatch = /^\/local\/context\/([^/]+)(\/compact)?$/.exec(pathname);
+  const ctxWorkerMatch = /^\/local\/context\/([^/]+)\/workers\/(?:([^/]+)\/)?(compact|reset)$/.exec(pathname);
+  if (ctxWorkerMatch && method === 'POST') {
+    const agentId = decodeURIComponent(ctxWorkerMatch[1]!);
+    const subagentId = ctxWorkerMatch[2] ? decodeURIComponent(ctxWorkerMatch[2]) : undefined;
+    const action = ctxWorkerMatch[3]!;
+    deps.auth.assertAgentAccess(auth, agentId);
+    if (action === 'compact') {
+      if (!subagentId) {
+        sendJson(res, 200, await deps.kernel.compactAllWorkers(agentId));
+        return true;
+      }
+      sendJson(res, 200, await deps.kernel.compactWorkerContext(agentId, subagentId));
+      return true;
+    }
+    sendJson(res, 200, deps.kernel.resetWorkerContext(agentId, subagentId));
+    return true;
+  }
+
+  const ctxMatch = /^\/local\/context\/([^/]+)(\/compact|\/slim)?$/.exec(pathname);
   if (ctxMatch) {
     const agentId = decodeURIComponent(ctxMatch[1]!);
     if (ctxMatch[2] === '/compact' && method === 'POST') {
-      const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
+      const body = (await readJson(req, 32 * 1024).catch(() => ({}))) as Record<string, unknown>;
       deps.auth.assertAgentAccess(auth, agentId);
-      sendJson(res, 200, await deps.kernel.compactContext(agentId, body.force !== false));
+      const rawScope = typeof body.scope === 'string' ? body.scope : 'main';
+      const scope = rawScope === 'workers' || rawScope === 'all' ? rawScope : 'main';
+      sendJson(
+        res,
+        200,
+        await deps.kernel.compactScopedContext(agentId, scope, {
+          force: body.force !== false,
+          ...(typeof body.resetIdleWorkers === 'boolean' ? { resetIdleWorkers: body.resetIdleWorkers } : {}),
+        }),
+      );
+      return true;
+    }
+    if (ctxMatch[2] === '/slim' && method === 'POST') {
+      const body = (await readJson(req, 32 * 1024).catch(() => ({}))) as Record<string, unknown>;
+      deps.auth.assertAgentAccess(auth, agentId);
+      sendJson(
+        res,
+        200,
+        await deps.kernel.slimLegacyContext(agentId, {
+          ...(typeof body.keepRecentMessages === 'number'
+            ? { keepRecentMessages: body.keepRecentMessages }
+            : {}),
+          ...(typeof body.archiveToSubagentHistory === 'boolean'
+            ? { archiveToSubagentHistory: body.archiveToSubagentHistory }
+            : {}),
+        }),
+      );
       return true;
     }
     if (!ctxMatch[2] && method === 'GET') {
       const includeItems = url.searchParams.get('includeItems') === '1';
       const category = url.searchParams.get('category') ?? 'all';
+      const workerId = url.searchParams.get('workerId') ?? undefined;
       sendJson(
         res,
         200,
-        deps.rpc.internalLocalApplicationRpc('rokbot.context.inspect', { agentId, includeItems, category }, auth),
+        deps.rpc.internalLocalApplicationRpc(
+          'rokbot.context.inspect',
+          { agentId, includeItems, category, ...(workerId ? { workerId } : {}) },
+          auth,
+        ),
       );
       return true;
     }
@@ -1585,6 +1647,9 @@ export async function handleLocalRoute(
       if (entry && isEntryDeletable(entry)) allowedIds.push(id);
     }
     const deletedIds = deps.db.deleteTranscriptEntries(agentId, allowedIds);
+    if (deletedIds.length > 0) {
+      deps.kernel.invalidateSentPrefixState(agentId);
+    }
     const remainingCount = deps.db.countTranscriptEntries(agentId);
     const updatedRec = deps.db.recomputeLastActivityAt(agentId) ?? rec;
 
@@ -2313,7 +2378,7 @@ export async function handleLocalRoute(
     const to = url.searchParams.get('to') ?? undefined;
     const scope = url.searchParams.get('scope') ?? undefined;
     const filters: Record<string, string> = {};
-    for (const k of ['model', 'provider', 'profile', 'kind', 'agent', 'user', 'status']) {
+    for (const k of ['model', 'provider', 'profile', 'kind', 'role', 'subagentId', 'agent', 'user', 'status']) {
       const v = url.searchParams.get(k);
       if (v) filters[k] = v;
     }
@@ -2365,6 +2430,7 @@ export async function handleLocalRoute(
         'cacheHitRate',
         'outputTokensPerSec',
         'totalTokensPerSec',
+        'subagentId',
       ];
       const lines = [headers.join(',')];
       for (const r of report.requests.items) {
@@ -2821,7 +2887,7 @@ export async function handleLocalRoute(
   /* ------------------------- 57-63. Audio & Voice ------------------------- */
   if (pathname === '/local/audio/transcriptions' && method === 'POST') {
     const contentType = String(req.headers['content-type'] ?? '');
-    let lang = 'en';
+    let lang = '';
     let audioBuf: Buffer | null = null;
     let mimeType = 'audio/wav';
     let filename = 'recording.wav';
@@ -2846,7 +2912,7 @@ export async function handleLocalRoute(
       }
     } else {
       const body = (await readJson(req, 26 * 1024 * 1024)) as Record<string, unknown>;
-      lang = typeof body.language === 'string' && body.language.trim() ? body.language.trim() : 'en';
+      lang = typeof body.language === 'string' && body.language.trim() ? body.language.trim() : '';
       const b64 =
         typeof body.audioBase64 === 'string'
           ? body.audioBase64
@@ -2869,17 +2935,23 @@ export async function handleLocalRoute(
         audio: audioBuf,
         mimeType,
         filename,
-        language: lang,
+        language: lang || undefined,
         fetchImpl: deps.fetchImpl,
       });
       if (stt) {
-        sendJson(res, 200, { ok: true, text: stt.text, language: stt.language ?? lang, provider: stt.provider });
+        const resolvedLang = stt.language ?? (lang || undefined);
+        sendJson(res, 200, {
+          ok: true,
+          text: stt.text,
+          ...(resolvedLang ? { language: resolvedLang } : {}),
+          provider: stt.provider,
+        });
         return true;
       }
     }
 
     if (deps.kernel?.isDemoLlmMode() || process.env.ROKBOT_ALLOW_DEMO_STT === '1') {
-      sendJson(res, 200, { text: 'Transcribed audio sample.', duration: 1.2, language: lang });
+      sendJson(res, 200, { text: 'Transcribed audio sample.', duration: 1.2, language: lang || 'en' });
       return true;
     }
     sendJson(res, 503, {
@@ -2953,6 +3025,10 @@ export async function handleLocalRoute(
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const agentId = String(body.agentId ?? '');
     deps.auth.assertAgentAccess(auth, agentId);
+    const incomingCallId =
+      typeof body.incomingCallId === 'string' && body.incomingCallId.trim()
+        ? body.incomingCallId.trim()
+        : undefined;
     const sess = deps.voice.createSession({
       agentId,
       userId: auth.user.id,
@@ -2960,8 +3036,39 @@ export async function handleLocalRoute(
       audioProcessing: typeof body.audioProcessing === 'string' ? body.audioProcessing : 'native-aec-v1',
       voice: body.voice,
       origin,
+      incomingCallId,
     });
     sendJson(res, 200, sess);
+    return true;
+  }
+
+  if (pathname === '/local/voice/incoming' && method === 'GET') {
+    sendJson(res, 200, { ok: true, call: deps.voice.getActiveIncomingCallForUser(auth.user.id) });
+    return true;
+  }
+
+  const incRespMatch = /^\/local\/voice\/incoming\/([^/]+)\/respond$/.exec(pathname);
+  if (incRespMatch && method === 'POST') {
+    const callId = decodeURIComponent(incRespMatch[1]!);
+    const body = (await readJson(req, 8 * 1024)) as Record<string, unknown>;
+    const action = body.action === 'accept' || body.action === 'decline' ? body.action : null;
+    if (!action) throw badRequest('action must be "accept" or "decline"');
+    const result = deps.voice.respondToIncomingCall({
+      callId,
+      userId: auth.user.id,
+      action,
+      deviceId: auth.device?.id ?? null,
+    });
+    if (!result.ok) {
+      throw new HttpError(result.status, result.error);
+    }
+    sendJson(res, 200, {
+      ok: true,
+      callId: result.call.callId,
+      status: result.call.status,
+      alreadyResolved: result.alreadyResolved,
+      call: result.call,
+    });
     return true;
   }
 
@@ -3003,6 +3110,25 @@ export async function handleLocalRoute(
       callId: typeof body.callId === 'string' ? body.callId : undefined,
     });
     sendJson(res, 200, replay);
+    return true;
+  }
+
+  if (pathname === '/local/voice/memo/retry' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'voice');
+    const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+    const agentId = typeof body.agentId === 'string' ? body.agentId.trim() : '';
+    const entryId = typeof body.entryId === 'string' ? body.entryId.trim() : '';
+    if (!agentId || !entryId) {
+      sendJson(res, 400, { ok: false, error: 'agentId and entryId are required' });
+      return true;
+    }
+    deps.auth.assertAgentAccess(auth, agentId);
+    const result = deps.kernel.tools.retryVoiceMemoSynthesis(agentId, entryId, auth.user.id);
+    if (!result.ok) {
+      sendJson(res, result.statusCode ?? 400, { ok: false, error: result.error ?? 'Retry failed' });
+      return true;
+    }
+    sendJson(res, 200, { ok: true, status: result.status, entry: result.entry });
     return true;
   }
 
@@ -3142,6 +3268,7 @@ export async function handleLocalRoute(
         'enabled',
         'mode',
         'personaAdapt',
+        'proactiveCallEnabled',
         'quietHours',
         'maxDailyPerBot',
         'minIntervalMinutes',
@@ -3166,6 +3293,7 @@ export async function handleLocalRoute(
             ? { mode: mapCanonicalProactiveMode(dPatch.mode) === 'inherit' ? defaults.mode : (mapCanonicalProactiveMode(dPatch.mode) as 'off' | 'task_only' | 'full') }
             : {}),
           ...(typeof dPatch.personaAdapt === 'boolean' ? { personaAdapt: dPatch.personaAdapt } : {}),
+          ...(typeof dPatch.proactiveCallEnabled === 'boolean' ? { proactiveCallEnabled: dPatch.proactiveCallEnabled } : {}),
           ...(dPatch.quietHours && typeof dPatch.quietHours === 'object'
             ? {
                 quietHours: {
@@ -3231,6 +3359,7 @@ export async function handleLocalRoute(
           enabled: botCfg.enabled,
           mode: botCfg.mode,
           styleOverride: botCfg.styleOverride,
+          proactiveCallMode: botCfg.proactiveCallMode,
           quietHours: botCfg.quietHours,
           customHint: botCfg.customHint,
           maxDailyMessages: botCfg.maxDailyMessages,
@@ -3242,6 +3371,13 @@ export async function handleLocalRoute(
       const persona = inferPersonaArchetype(ag, botCfg?.styleOverride !== 'auto' ? botCfg?.styleOverride : undefined);
       const effectiveMode =
         !defaults.enabled ? 'off' : !botCfg || botCfg.mode === 'inherit' ? defaults.mode : botCfg.mode;
+      const effectiveProactiveCallEnabled = ag.isGroup
+        ? false
+        : botCfg?.proactiveCallMode === 'on'
+          ? true
+          : botCfg?.proactiveCallMode === 'off'
+            ? false
+            : Boolean(defaults.proactiveCallEnabled);
       const effectiveMaxDaily = botCfg ? botCfg.maxDailyMessages : defaults.maxDailyPerBot;
       const qhEnabled =
         botCfg?.quietHours.mode === 'off'
@@ -3276,6 +3412,7 @@ export async function handleLocalRoute(
         persona,
         effective: {
           mode: effectiveMode,
+          proactiveCallEnabled: effectiveProactiveCallEnabled,
           maxDaily: effectiveMaxDaily,
           quietHours: { enabled: qhEnabled, start: qhStart, end: qhEnd },
         },
@@ -3851,7 +3988,7 @@ export async function handleLocalRoute(
     }
   }
 
-  const agentSubMatch = /^\/local\/agents\/([^/]+)(\/model|\/voice-model|\/memory|\/tool-permissions|\/voice-nudge|\/draft|\/proactive(?:\/test)?)?$/.exec(pathname);
+  const agentSubMatch = /^\/local\/agents\/([^/]+)(\/model|\/voice-model|\/memory|\/tool-permissions|\/voice-nudge|\/proactive-call|\/draft|\/proactive(?:\/test)?)?$/.exec(pathname);
   if (agentSubMatch) {
     const agentId = decodeURIComponent(agentSubMatch[1]!);
     const sub = agentSubMatch[2] ?? '';
@@ -4171,6 +4308,35 @@ export async function handleLocalRoute(
       return true;
     }
 
+    if (sub === '/proactive-call' && method === 'POST') {
+      if (rec.isGroup) {
+        throw badRequest('Proactive voice calls are only supported for individual bots');
+      }
+      const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+      const isTest = body.test === true;
+      if (!isTest && !resolveEffectiveProactiveCallEnabled(deps.db, agentId, auth.user.id)) {
+        throw new HttpError(403, 'Proactive Bot calls are disabled in settings');
+      }
+      const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined;
+      const openingLine =
+        typeof body.openingLine === 'string' && body.openingLine.trim()
+          ? body.openingLine.trim()
+          : undefined;
+      const urgent = body.urgent === true;
+      const result = deps.voice.initiateIncomingCall({
+        agentId,
+        userId: auth.user.id,
+        reason: reason ?? (isTest ? `${rec.name} 正在向你发起测试通话` : undefined),
+        openingLine: openingLine ?? (isTest ? `你好，我是 ${rec.name}，这是一次主动来电测试，有什么我可以帮你的吗？` : undefined),
+        urgent,
+      });
+      if (!result.ok) {
+        throw new HttpError(result.status, result.error);
+      }
+      sendJson(res, 200, { ok: true, call: result.call });
+      return true;
+    }
+
     if (sub === '/proactive') {
       if (method === 'GET') {
         const cfg = readProactiveBotRow(deps.db, agentId);
@@ -4181,6 +4347,7 @@ export async function handleLocalRoute(
             enabled: false,
             mode: 'inherit',
             styleOverride: 'auto',
+            proactiveCallMode: 'inherit',
             cooldownMinutes: 60,
             quietHours: { mode: 'inherit', enabled: true },
             customHint: '',

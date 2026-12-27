@@ -570,8 +570,8 @@ export const PluginMarketplacePanel: React.FC = () => {
             </div>
             <p className="text-[12px] text-[var(--rok-text-muted)] mt-0.5">
               {bi(
-                '支持实时主题变量、声明式 UI 插槽、斜杠命令与自定义插件清单。MCP 与 OAuth 请在连接应用中心管理。',
-                'Live CSS theme tokens, declarative UI slots, slash commands & custom manifests. Manage MCP/OAuth in Connectors.',
+                '支持实时主题变量、声明式 UI 插槽、斜杠命令与自定义插件清单。MCP 与 OAuth 请在左侧「连接应用」中管理。',
+                'Live CSS theme tokens, declarative UI slots, slash commands & custom manifests. Manage MCP/OAuth in Connected Apps.',
                 lang,
               )}
             </p>

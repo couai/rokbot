@@ -63,6 +63,7 @@ export const ProactiveBotConfigSchema = z
     enabled: z.boolean().default(false),
     mode: ProactiveModeSchema.default('inherit'),
     styleOverride: z.enum(['auto', 'executive', 'companion', 'coach', 'researcher', 'concise']).default('auto').optional(),
+    proactiveCallMode: z.enum(['inherit', 'on', 'off']).default('inherit').optional(),
     cooldownMinutes: z.number().int().nonnegative().default(60),
     quietHoursStart: z.string().optional(),
     quietHoursEnd: z.string().optional(),
@@ -120,14 +121,68 @@ export const TaskActivityItemSchema = z.object({
 }).passthrough();
 export type TaskActivityItem = z.infer<typeof TaskActivityItemSchema>;
 
+export const ActiveProgressKindSchema = z.enum([
+  'needs_you',
+  'goal',
+  'plan',
+  'workers',
+  'live_step',
+  'tasks',
+  'idle',
+]);
+export type ActiveProgressKind = z.infer<typeof ActiveProgressKindSchema>;
+
+export const ActiveProgressLaneSchema = z.enum(['main', 'worker', 'hybrid']);
+export type ActiveProgressLane = z.infer<typeof ActiveProgressLaneSchema>;
+
+export const ActiveProgressLiveStepSchema = z
+  .object({
+    stepIndex: z.number().int().nonnegative(),
+    toolName: z.string().optional(),
+    detail: z.string().optional(),
+    startedAtMs: z.number().nonnegative(),
+  })
+  .passthrough();
+export type ActiveProgressLiveStep = z.infer<typeof ActiveProgressLiveStepSchema>;
+
+export const ActiveProgressWorkerPreviewSchema = z
+  .object({
+    id: z.string().min(1),
+    title: z.string(),
+    activity: z.string().optional(),
+    model: z.string().optional(),
+    steps: z.number().int().nonnegative().optional(),
+    startedAtMs: z.number().nonnegative().optional(),
+    kind: z.enum(['subagent', 'job']).optional(),
+  })
+  .passthrough();
+export type ActiveProgressWorkerPreview = z.infer<typeof ActiveProgressWorkerPreviewSchema>;
+
 export const ActiveProgressSummarySchema = z.object({
+  title: z.string().optional(),
   summary: z.string(),
+  currentStep: z.string().optional(),
   phase: z.enum(['idle', 'waiting', 'working', 'blocked']),
+  kind: ActiveProgressKindSchema.optional(),
+  lane: ActiveProgressLaneSchema.optional(),
+  workerModel: z.string().optional(),
   done: z.number().int().nonnegative(),
   total: z.number().int().nonnegative(),
   open: z.number().int().nonnegative(),
   blocked: z.number().int().nonnegative(),
   runningWorkers: z.number().int().nonnegative(),
+  runningJobs: z.number().int().nonnegative().optional(),
+  pendingApprovals: z.number().int().nonnegative().optional(),
+  planStatus: z.string().optional(),
+  planTitle: z.string().optional(),
+  goalStatus: z.string().optional(),
+  goalObjective: z.string().optional(),
+  goalRound: z.number().int().nonnegative().optional(),
+  goalMaxRounds: z.number().int().nonnegative().optional(),
+  touchedFilesCount: z.number().int().nonnegative().optional(),
+  lastVerificationPassed: z.boolean().nullable().optional(),
+  liveStep: ActiveProgressLiveStepSchema.optional(),
+  workersPreview: z.array(ActiveProgressWorkerPreviewSchema).optional(),
 }).passthrough();
 export type ActiveProgressSummary = z.infer<typeof ActiveProgressSummarySchema>;
 

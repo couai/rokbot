@@ -51,6 +51,24 @@ export async function syncWindowsAutoStartRegistry(enabled: boolean, exePath: st
   }
 }
 
+export function appendChromiumFeatureSwitch(
+  commandLine: { getSwitchValue(name: string): string; appendSwitch(name: string, value?: string): void },
+  switchName: 'enable-features' | 'disable-features',
+  feature: string,
+): void {
+  const target = feature.trim();
+  if (!target) return;
+  const existingRaw = commandLine.getSwitchValue(switchName) ?? '';
+  const features = existingRaw
+    .split(',')
+    .map((f) => f.trim())
+    .filter(Boolean);
+  if (!features.includes(target)) {
+    features.push(target);
+  }
+  commandLine.appendSwitch(switchName, features.join(','));
+}
+
 export const DEFAULT_RUNTIME_PREFERENCES: DesktopRuntimePreferences = {
   spellCheckEnabled: true,
   hardwareAccelerationEnabled: true,

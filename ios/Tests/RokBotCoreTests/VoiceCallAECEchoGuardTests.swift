@@ -115,4 +115,68 @@ struct VoiceCallAECEchoGuardTests {
         #expect(engine.pendingMP3QueueCountForTesting == 0)
         #expect(engine.scheduledAudioBytesForTesting == 0)
     }
+
+    @MainActor
+    @Test("Speakerphone barge-in flushes buffered pre-roll PCM together with the trigger frame")
+    func speakerphoneBargeInFlushesPreRollPCM() {
+        let engine = VoiceCallEngine(http: RokBotHTTPClient())
+        var events: [[String: Any]] = []
+        engine.onOutboundEventForTesting = { events.append($0) }
+        engine.applyOutputRoute(speaker: true)
+        engine.setCallIdentityForTesting(agentId: "bot-1", callId: "call-1", state: .botSpeaking)
+
+        let frame1 = Data([0x11, 0x00, 0x22, 0x00, 0x33, 0x00, 0x44, 0x00])
+        let frame2 = Data([0x55, 0x00, 0x66, 0x00, 0x77, 0x00, 0x88, 0x00])
+        #expect(engine.handleCapturedMicAudio(rms: 0.42, pcmData: frame1, nowMs: 1_000) == false)
+        #expect(engine.handleCapturedMicAudio(rms: 0.45, pcmData: frame2, nowMs: 1_400) == true)
+
+        let appendEvent = events.first { ($0["type"] as? String) == "input_audio_buffer.append" }
+        let b64 = appendEvent?["audio"] as? String ?? ""
+        let decoded = Data(base64Encoded: b64) ?? Data()
+        #expect(decoded == frame1 + frame2)
+        #expect(engine.hasUncommittedSpeech == true)
+        #expect(engine.state == .userSpeaking)
+    }
+
+    @MainActor
+    @Test("Stale in-flight audio/done after interruptAssistant are ignored and keep mic upload active")
+    func staleCancelledEventsIgnoredAfterBargeIn() {
+        let engine = VoiceCallEngine(http: RokBotHTTPClient())
+        var events: [[String: Any]] = []
+        engine.onOutboundEventForTesting = { events.append($0) }
+        engine.applyOutputRoute(speaker: true)
+        engine.mp3PlaybackFactoryForTesting = { _ in true }
+
+        let pcmB64 = Data(repeating: 0x05, count: 16).base64EncodedString()
+        let mp3B64 = Data([0x49, 0x44, 0x33, 0x01]).base64EncodedString()
+
+        engine.handleServerJSON(#"{"type":"response.created","response":{"id":"resp-1"}}"#)
+        engine.handleServerJSON(#"{"type":"response.output_item.added","item":{"id":"item-1"}}"#)
+        engine.handleServerJSON(#"{"type":"response.audio.delta","response_id":"resp-1","item_id":"item-1","delta":"\#(pcmB64)"}"#)
+        #expect(engine.state == .botSpeaking)
+
+        // User actively barges in
+        #expect(engine.handleCapturedMicAudio(rms: 0.42, pcmData: makeDummyPCM16Data(), nowMs: 1_000) == false)
+        #expect(engine.handleCapturedMicAudio(rms: 0.45, pcmData: makeDummyPCM16Data(), nowMs: 1_400) == true)
+        #expect(engine.state == .userSpeaking)
+
+        // Stale in-flight events arrive from cancelled response (named + unnamed)
+        engine.handleServerJSON(#"{"type":"response.audio.delta","response_id":"resp-1","item_id":"item-1","delta":"\#(pcmB64)"}"#)
+        engine.handleServerJSON(#"{"type":"response.audio.mp3","response_id":"resp-1","item_id":"item-1","audio":"\#(mp3B64)"}"#)
+        engine.handleServerJSON(#"{"type":"response.audio.delta","delta":"\#(pcmB64)"}"#)
+        engine.handleServerJSON(#"{"type":"response.done","response":{"id":"resp-1"}}"#)
+
+        #expect(engine.state == .userSpeaking)
+        #expect(engine.activeMP3DataForTesting == nil)
+        #expect(!events.contains { ($0["type"] as? String) == "response.playback.done" })
+
+        // Mic continues uploading cleanly
+        let uploadedNext = engine.handleCapturedMicAudio(rms: 0.25, pcmData: makeDummyPCM16Data(), nowMs: 1_500)
+        #expect(uploadedNext == true)
+
+        // ASR transcript is recorded
+        engine.handleServerJSON(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"u-1","transcript":"停一下"}"#)
+        #expect(engine.userTranscript == "停一下")
+        #expect(engine.recordedTurns.contains { $0.speaker == "user" && $0.text == "停一下" })
+    }
 }

@@ -582,10 +582,7 @@ export function extractTranscriptEntryPreview(
     extractTextFromRawContent(rec.title);
 
   const normalized = rawText.replace(/\s+/g, ' ').trim();
-  if (normalized) {
-    const text = normalized.length > 160 ? `${normalized.slice(0, 159)}…` : normalized;
-    return { text, lastEntry: { kind: 'text', text }, isUser, authorId };
-  }
+  const truncatePreview = (s: string): string => (s.length > 160 ? `${s.slice(0, 159)}…` : s);
 
   const attachments = extractEntryAttachments(entry);
   if (attachments.length > 0) {
@@ -595,12 +592,26 @@ export function extractTranscriptEntryPreview(
       countMap.set(kind, (countMap.get(kind) ?? 0) + 1);
     }
     const kinds = Array.from(countMap.entries()).map(([kind, count]) => ({ kind, count }));
+    const firstTranscript =
+      attachments
+        .map((att) => (typeof att.transcript === 'string' ? att.transcript.replace(/\s+/g, ' ').trim() : ''))
+        .find((t) => t.length > 0) ?? '';
+    const fallbackName =
+      entry.kind === 'user-attachment' && attachments[0]?.name
+        ? attachments[0].name.replace(/\s+/g, ' ').trim()
+        : '';
+    const previewCandidate = normalized || firstTranscript || fallbackName;
     return {
-      text: '',
+      text: previewCandidate ? truncatePreview(previewCandidate) : '',
       lastEntry: { kind: 'attachment', count: attachments.length, kinds },
       isUser,
       authorId,
     };
+  }
+
+  if (normalized) {
+    const text = truncatePreview(normalized);
+    return { text, lastEntry: { kind: 'text', text }, isUser, authorId };
   }
 
   return null;

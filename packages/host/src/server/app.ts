@@ -27,7 +27,7 @@ import { ModelRouter } from '../kernel/router.js';
 import { AutomationScheduler, verifyWebhookBearer, verifyWebhookHmac } from '../kernel/scheduler.js';
 import { TeachRecordingService } from '../kernel/teach.js';
 import { DEFAULT_MAX_RESUME_ATTEMPTS, recoverInterruptedRuns } from '../kernel/turn-continuity.js';
-import { HostDatabase } from '../storage/db.js';
+import { HostDatabase, type CompactionArchiveRestoreReport } from '../storage/db.js';
 import { runCheckpointAndVacuum, runIntegrityCheck } from '../storage/maintenance.js';
 import {
   badRequest,
@@ -63,6 +63,7 @@ import {
 } from './attachments.js';
 import { renderCanvasShellHtml, renderSandboxedCanvasFrame } from './canvas-compiler.js';
 import { handleExtRoutes } from './ext-routes.js';
+import { RokBotMcpServer } from '../mcp/server.js';
 import { clearExternalServiceConfigCache } from './external-services.js';
 import { handlePluginRoutes } from '../plugins/routes.js';
 import {
@@ -142,9 +143,9 @@ function isHashedStaticAsset(relPath: string, ext: string): boolean {
 const CORS_COMMON_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Methods': 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS',
   'Access-Control-Allow-Headers':
-    'Authorization, Content-Type, Range, If-Range, Last-Event-ID, x-rokbot-foreground, x-rokbot-client, x-rokbot-admin-password, x-sand-slim-avatars, x-rokbot-web, x-rokbot-csrf',
+    'Authorization, Content-Type, Range, If-Range, Last-Event-ID, x-rokbot-foreground, x-rokbot-client, x-rokbot-admin-password, x-sand-slim-avatars, x-rokbot-web, x-rokbot-csrf, Mcp-Session-Id, MCP-Protocol-Version, X-RokBot-MCP-Token',
   'Access-Control-Expose-Headers':
-    'Accept-Ranges, Content-Range, Content-Length, Content-Disposition, Content-Type, x-rokbot-speedtest-bytes, x-rokbot-route',
+    'Accept-Ranges, Content-Range, Content-Length, Content-Disposition, Content-Type, x-rokbot-speedtest-bytes, x-rokbot-route, Mcp-Session-Id',
 };
 
 export interface HostServerOptions {
@@ -241,6 +242,7 @@ export class HostServer {
   }>;
   readonly agyBridge: AgyRemoteEventBridge;
   readonly workbenchBridge: CodingWorkbenchEventBridge;
+  readonly mcp: RokBotMcpServer;
   readonly rpc: RpcRouter;
   readonly httpServer: http.Server;
 
@@ -438,10 +440,11 @@ export class HostServer {
       const turnReply = this.db.getLatestVisibleBotReplyAfterSeq(agentId, beforeSeq);
       return turnReply?.preview ? turnReply.preview.replace(/\s+/g, ' ').slice(0, 240) : undefined;
     });
-    this.voice = new VoiceGateway(this.db, this.bus, this.kernel, opts.fetchImpl);
+    this.voice = new VoiceGateway(this.db, this.bus, this.kernel, opts.fetchImpl, this.push);
     this.kernel.setVoiceMainThreadNoticeHandler((notice) => this.voice.notifyMainThreadEvent(notice));
     this.kernel.tools.setHooks({
       transferVoiceCallFn: (p) => this.voice.transferCallForAgent(p),
+      initiateIncomingCallFn: (p) => this.voice.initiateIncomingCall(p),
     });
     this.vnc = new VncProxy(this.boxManager, this.db);
     this.teach = new TeachRecordingService(this.db, this.bus, this.boxManager);
@@ -525,7 +528,66 @@ export class HostServer {
       };
     });
     const pluginEngine = getPluginEngine(this.db, { bus: this.bus });
-    this.workbenchRuntime = createCodingWorkbenchRuntimeContext(opts.dataDir);
+    this.mcp = new RokBotMcpServer({
+      db: this.db,
+      bus: this.bus,
+      kernel: this.kernel,
+      attachments: this.attachments,
+      push: this.push,
+      hostVersion: HOST_VERSION,
+      getConnectedMachines: () => {
+        const out: Array<{
+          kind: 'agy-remote' | 'coding-workbench';
+          machineId: string;
+          label: string;
+          hubOnline: boolean;
+          platform?: string;
+        }> = [];
+        for (const s of this.agyRuntime.tunnelHub.listSessions()) {
+          out.push({
+            kind: 'agy-remote',
+            machineId: s.info.machineId,
+            label: s.info.label,
+            hubOnline: Boolean(s.info.hubOnline),
+            platform: s.info.platform,
+          });
+        }
+        for (const s of this.workbenchRuntime.tunnelHub.listSessions()) {
+          out.push({
+            kind: 'coding-workbench',
+            machineId: s.info.machineId,
+            label: s.info.label,
+            hubOnline: Boolean(s.info.hubOnline),
+            platform: s.info.platform,
+          });
+        }
+        return out;
+      },
+    });
+    this.kernel.setMcpQuestionResolutionHook((askId, resolution) => {
+      this.mcp.store.resolveQuestion(askId, resolution);
+    });
+    pluginEngine.attachMcpStore(this.mcp.store);
+    let cachedHostAcpToken: string | null = null;
+    this.workbenchRuntime = createCodingWorkbenchRuntimeContext(opts.dataDir, {
+      getMcpInjectionConfig: async () => {
+        if (!this.actualPort) return null;
+        if (!cachedHostAcpToken) {
+          const admin = this.db.getFirstAdminUser();
+          if (!admin) return null;
+          const created = this.mcp.store.createToken(admin.id, {
+            name: 'Host Coding Workbench (ACP Auto-Inject)',
+            clientKind: 'acp',
+          });
+          cachedHostAcpToken = created.token;
+        }
+        return {
+          url: `http://127.0.0.1:${this.actualPort}/mcp`,
+          token: cachedHostAcpToken,
+          name: 'rokbot',
+        };
+      },
+    });
     pluginEngine.attachAgyRuntime(this.agyRuntime);
     pluginEngine.attachWorkbenchRuntime(this.workbenchRuntime);
     pluginEngine.attachTriggerEngine(this.pluginTriggers);
@@ -755,6 +817,30 @@ export class HostServer {
     };
   }
 
+  /** Makes chat history that older auto-compaction checkpoints hid visible again; see HostDatabase. */
+  private restoreCompactionArchivedEntries(): void {
+    let report: CompactionArchiveRestoreReport;
+    try {
+      report = this.db.restoreCompactionArchivedEntries();
+    } catch (err) {
+      console.warn(
+        `[rokbot-host] Could not restore entries hidden by old compaction checkpoints: ${(err as Error)?.message ?? err}`,
+      );
+      return;
+    }
+    if (report.restoredEntries > 0) {
+      console.log(
+        `[rokbot-host] Restored ${report.restoredEntries} entries hidden by old compaction checkpoints` +
+          (report.keptSupersededEntries > 0 ? ` (${report.keptSupersededEntries} superseded entries left hidden)` : ''),
+      );
+    }
+    if (report.ambiguousAgents.length > 0) {
+      console.warn(
+        `[rokbot-host] Left ${report.ambiguousAgents.length} conversation(s) untouched: hidden entries below a compaction boundary could not be attributed unambiguously (${report.ambiguousAgents.slice(0, 5).join(', ')}${report.ambiguousAgents.length > 5 ? ', …' : ''})`,
+      );
+    }
+  }
+
   async start(startScheduler = true): Promise<void> {
     const integrity = runIntegrityCheck(this.db.db);
     if (!integrity.ok) {
@@ -764,6 +850,9 @@ export class HostServer {
         detail: { messages: integrity.messages },
       });
     }
+    this.restoreCompactionArchivedEntries();
+    // Settles approval cards that expired while the Host was down and keeps watching the rest.
+    this.kernel.approvalExpiry.start();
     const maxBindAttempts = process.env.ROKBOT_HANDOFF_WAIT_PID ? 60 : 1;
     let lastBindErr: unknown = null;
     for (let attempt = 0; attempt < maxBindAttempts; attempt++) {
@@ -834,6 +923,7 @@ export class HostServer {
       });
       this.kernel.setAutoOnboardingEnabled(true);
       this.kernel.backgroundWatchdog.start();
+      this.kernel.idleCompaction.start();
       this.scheduler.start();
       this.kernel.proactive.start();
       this.updates.start();
@@ -865,7 +955,8 @@ export class HostServer {
     this.scheduler.stop();
     this.kernel.proactive.stop();
     this.kernel.backgroundWatchdog.stop();
-    this.connectors.stopWatching();
+    this.teach.disposeAll();
+    this.connectors.close();
     this.updates.stop();
     this.agyBridge.stop();
     this.workbenchBridge.stop();
@@ -873,6 +964,7 @@ export class HostServer {
     this.modelOAuth.close();
     unregisterExternalOAuthResolver(this.db.dataDir);
     unregisterExternalAdminMediaResolver(this.db.dataDir);
+    this.workbenchRuntime.tunnelHub.closeAll();
     this.agyRuntime.tunnelHub.closeAll();
     this.agyRuntime.tailcatForwarder.closeAll();
     await this.workbenchRuntime.localProxy?.stop();
@@ -1862,6 +1954,12 @@ export class HostServer {
         return;
       }
 
+      /* ---------------------- 6.0 Unified RokBot MCP Server (/mcp) ---------------------- */
+      if (pathname === '/mcp' || pathname === '/mcp/') {
+        await this.mcp.handleMcpHttp(req, res, url);
+        return;
+      }
+
       /* ---------------------- 6a. Generic Plugin Reverse Proxies (/plugins/<id>/*) ---------------------- */
       if (pathname.startsWith('/plugins/')) {
         let optionalAuth = null;
@@ -2118,9 +2216,14 @@ export class HostServer {
       }
 
       if (pathname.startsWith('/local/')) {
+        if (pathname === '/local/mcp' || pathname.startsWith('/local/mcp/')) {
+          const handledMcp = await this.mcp.handleLocalMcpRoutes(req, res, url, auth, publicOrigin);
+          if (handledMcp) return;
+        }
         if (
           pathname.startsWith('/local/audio/') ||
           pathname === '/local/voice/session' ||
+          pathname === '/local/voice/memo/retry' ||
           pathname === '/local/avatar/generate'
         ) {
           this.rateLimiter.consumeOrThrow(

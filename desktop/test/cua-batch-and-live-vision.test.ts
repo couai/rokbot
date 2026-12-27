@@ -212,6 +212,86 @@ describe('Batch 1: LiveScreenVisionController', () => {
     imgByte = 250;
     expect((await ctrl.captureTurnFrame({ callId: 'c1' })).skippedReason).toBe('budget_exhausted');
   });
+
+  it('re-emits note on Window A -> Window B -> Window A and honors force over unchanged, budget, and in_flight', async () => {
+    let clock = 1000;
+    let imgByte = 10;
+    let currentWindow = { appName: 'Safari', title: 'Page A' };
+    let resolveDelayed: (() => void) | null = null;
+    let captureCalls = 0;
+
+    const ctrl = new LiveScreenVisionController({
+      now: () => clock,
+      minIntervalMs: 1000,
+      maxFramesPerCall: 2,
+      captureScreen: async () => {
+        captureCalls += 1;
+        const shotByte = imgByte;
+        if (resolveDelayed) {
+          const wait = new Promise<void>((r) => {
+            const done = resolveDelayed!;
+            resolveDelayed = null;
+            setTimeout(() => {
+              done();
+              r();
+            }, 25);
+          });
+          await wait;
+        }
+        return {
+          base64: makeSolidBase64(shotByte),
+          mimeType: 'image/jpeg',
+          width: 1280,
+          height: 720,
+        };
+      },
+      readContext: async () => currentWindow,
+    });
+
+    // Window A
+    const rA1 = await ctrl.captureTurnFrame({ callId: 'c2' });
+    expect(rA1.images).toHaveLength(1);
+    expect(rA1.note).toContain('Page A');
+
+    // Window B (same pixels, different window)
+    clock += 1500;
+    currentWindow = { appName: 'Code', title: 'Page B' };
+    const rB = await ctrl.captureTurnFrame({ callId: 'c2' });
+    expect(rB.note).toContain('Page B');
+
+    // Back to Window A (same pixels -> MUST re-emit Page A note, not suppress forever!)
+    clock += 1500;
+    currentWindow = { appName: 'Safari', title: 'Page A' };
+    const rA2 = await ctrl.captureTurnFrame({ callId: 'c2' });
+    expect(rA2.note).toContain('Page A');
+
+    // Force bypasses rate limit, unchanged check, and frame budget
+    clock += 100;
+    imgByte = 20;
+    await ctrl.captureTurnFrame({ callId: 'c2', force: true }); // frameCount = 2 (reaches maxFramesPerCall)
+    clock += 50;
+    const rForced = await ctrl.captureTurnFrame({ callId: 'c2', force: true });
+    expect(rForced.images).toHaveLength(1);
+    expect(rForced.note).toContain('Page A');
+    expect(rForced.skippedReason).toBeUndefined();
+
+    // Force during an in-flight non-forced capture waits instead of returning in_flight
+    ctrl.reset('c3');
+    clock += 2000;
+    imgByte = 77;
+    let firstDone = false;
+    resolveDelayed = () => {
+      firstDone = true;
+    };
+    const pNonForced = ctrl.captureTurnFrame({ callId: 'c3', force: false });
+    const pForced = ctrl.captureTurnFrame({ callId: 'c3', force: true });
+    const [res1, res2] = await Promise.all([pNonForced, pForced]);
+    expect(firstDone).toBe(true);
+    expect(res1.images).toHaveLength(1);
+    expect(res2.images).toHaveLength(1);
+    expect(res2.skippedReason).toBeUndefined();
+    expect(captureCalls).toBeGreaterThanOrEqual(6);
+  });
 });
 
 describe('Batch 1: AttachmentStagingManager', () => {

@@ -449,4 +449,64 @@ struct M3bModelAndUXTests {
         #expect(reconnecting?.latencyMs == nil)
         #expect(reconnecting?.errorMessage == "Socket reset")
     }
+
+    @Test("TranscriptNormaliser parses voice memo audioStatus and audioError without path")
+    func voiceMemoAudioStatusParsing() throws {
+        let synthData = Data("""
+        {
+          "kind": "send-message",
+          "id": "voice-synth-1",
+          "timestampMs": 1000,
+          "voice_memo": true,
+          "message": {
+            "type": "voice",
+            "voice_memo": true,
+            "content": "",
+            "attachments": [
+              {
+                "kind": "audio",
+                "fileName": "voice-synth-1.mp3",
+                "mimeType": "audio/mpeg",
+                "durationMs": 2600,
+                "transcript": "Synthesizing audio",
+                "audioStatus": "synthesizing"
+              }
+            ]
+          }
+        }
+        """.utf8)
+        let synthEntry = try #require(TranscriptNormaliser.normalise(try JSONValue.decode(synthData)))
+        #expect(synthEntry.voiceMemo == true)
+        #expect(synthEntry.attachments.count == 1)
+        #expect(synthEntry.attachments[0].path == nil)
+        #expect(synthEntry.attachments[0].audioStatus == "synthesizing")
+        #expect(synthEntry.attachments[0].audioError == nil)
+
+        let failData = Data("""
+        {
+          "kind": "send-message",
+          "id": "voice-fail-1",
+          "timestampMs": 2000,
+          "voice_memo": true,
+          "message": {
+            "type": "voice",
+            "voice_memo": true,
+            "content": "",
+            "attachments": [
+              {
+                "kind": "audio",
+                "fileName": "voice-fail-1.mp3",
+                "mimeType": "audio/mpeg",
+                "transcript": "Failed audio",
+                "audio_status": "failed",
+                "audio_error": "HTTP 401"
+              }
+            ]
+          }
+        }
+        """.utf8)
+        let failEntry = try #require(TranscriptNormaliser.normalise(try JSONValue.decode(failData)))
+        #expect(failEntry.attachments[0].audioStatus == "failed")
+        #expect(failEntry.attachments[0].audioError == "HTTP 401")
+    }
 }

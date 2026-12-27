@@ -54,8 +54,8 @@ describe('buildChatHistory turn ordering (#333)', () => {
       timestampMs: baseTs,
     });
 
-    // 110 tool-call + tool-result pairs = 220 entries, pushing user-initial past the 200-entry active window.
-    for (let i = 0; i < 110; i++) {
+    // 320 tool-call + tool-result pairs = 640 entries, pushing user-initial past the 600-entry active window.
+    for (let i = 0; i < 320; i++) {
       const callId = `call_${i}`;
       server.db.appendTranscriptEntry('main', {
         kind: 'tool-call',
@@ -80,14 +80,14 @@ describe('buildChatHistory turn ordering (#333)', () => {
       kind: 'send-message',
       id: 'reply-done',
       message: { type: 'text', content: 'Diagnostic sweep complete.' },
-      timestampMs: baseTs + 200,
+      timestampMs: baseTs + 700,
     });
     server.db.appendTranscriptEntry('main', {
       kind: 'message',
       id: 'user-followup',
       role: 'user',
       content: 'Now summarize the findings',
-      timestampMs: baseTs + 300,
+      timestampMs: baseTs + 800,
     });
 
     const msgs = buildHistory('main', speaker, { role: 'parent', userId: adminUserId });

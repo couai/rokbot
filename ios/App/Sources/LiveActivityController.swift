@@ -108,6 +108,10 @@ final class LiveActivityController {
                 }
             }
             Task { await endActivity(id: "approval:\(action.agentId)", immediate: true) }
+        case .skipActiveStep:
+            Task {
+                try? await session.http.cancelActiveTool(agentId: action.agentId)
+            }
         }
     }
 
@@ -196,30 +200,55 @@ final class LiveActivityController {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
         for agent in session.home.agents {
-            let isRunning = agent.isRunning || agent.isComposingMessage
+            let prog = agent.activeProgress
+            let workers = max(0, (prog?.runningWorkers ?? 0) + (prog?.runningJobs ?? 0))
+            let goalActive = prog?.goalStatus == "active"
+            let mainRunning = agent.isRunning || agent.isComposingMessage
+            let isRunning = mainRunning || workers > 0 || goalActive
             if isRunning {
                 runningIds.insert(agent.id)
                 let startedMs = runStartMsByAgent[agent.id] ?? nowMs
                 runStartMsByAgent[agent.id] = startedMs
 
-                let prog = agent.activeProgress
                 let total = prog?.total ?? 0
                 let done = prog?.done ?? 0
-                let workers = max(0, prog?.open ?? 0)
                 let rawPhase = (prog?.phase ?? "").lowercased()
                 let phase: RokBotLiveActivityPhase = workers > 0
                     ? .subagents
-                    : (rawPhase.contains("tool") || rawPhase.contains("exec") ? .tool : .thinking)
+                    : (rawPhase.contains("tool") || rawPhase.contains("exec") || prog?.kind == "live_step" ? .tool : .thinking)
                 let shortText = RokBotLiveActivityFormatter.runShortText(
                     phase: phase,
                     done: total > 0 ? done : nil,
                     total: total > 0 ? total : nil,
                     runningWorkers: workers,
+                    goalRound: prog?.goalRound,
+                    goalMaxRounds: prog?.goalMaxRounds,
                     isChinese: L10n.isChinese
                 )
                 let headline = [prog?.currentStep, prog?.summary, prog?.title]
                     .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .first { !$0.isEmpty } ?? L10n.t("正在处理中…", "Working…")
+                let resolvedLane = prog?.lane ?? (mainRunning && workers > 0 ? "hybrid" : (workers > 0 ? "worker" : "main"))
+                let badgeLabel: String = {
+                    if workers > 0 && !mainRunning {
+                        return L10n.t("后台执行 · 主聊可用", "Background · Chat ready")
+                    }
+                    if workers > 0 && mainRunning {
+                        return L10n.t("主聊 + 后台协同", "Main + Background")
+                    }
+                    if let maxR = prog?.goalMaxRounds, maxR > 0, goalActive {
+                        return L10n.t("目标 \(prog?.goalRound ?? 0)/\(maxR)", "Goal \(prog?.goalRound ?? 0)/\(maxR)")
+                    }
+                    if prog?.liveStepIndex != nil {
+                        return L10n.t("实时执行", "Live step")
+                    }
+                    return L10n.t("进行中", "In progress")
+                }()
+                let captionText: String? = workers > 0
+                    ? (mainRunning
+                        ? L10n.t("\(workers) 个后台任务协同", "\(workers) background task(s)")
+                        : L10n.t("主聊可用 · \(workers) 个后台任务", "Chat ready · \(workers) bg task(s)"))
+                    : (prog?.goalMaxRounds.map { $0 > 0 ? L10n.t("目标轮次 \(prog?.goalRound ?? 0)/\($0)", "Round \(prog?.goalRound ?? 0)/\($0)") : nil } ?? nil)
 
                 let attrs = RokBotActivityAttributes(
                     activityId: "run:\(agent.id)",
@@ -233,16 +262,20 @@ final class LiveActivityController {
                     phase: phase,
                     shortText: shortText,
                     headline: headline,
-                    caption: workers > 0 ? L10n.t("\(workers) 个子任务并行", "\(workers) workers active") : nil,
+                    caption: captionText,
                     progress: total > 0 ? RokBotLiveActivityProgress(done: done, total: total) : nil,
                     runningWorkers: workers > 0 ? workers : nil,
+                    lane: resolvedLane,
+                    badgeLabel: badgeLabel,
+                    workerModel: prog?.workerModel,
+                    canSkipStep: mainRunning && prog?.liveStepIndex != nil,
                     startedAtMs: startedMs,
                     updatedAtMs: nowMs,
                     deepLink: RokBotLiveActivityFormatter.deepLink(for: agent.id)
                 )
 
                 let staleDate = isBackgroundTransition ? Date().addingTimeInterval(180) : nil
-                let showNow = isBackgroundTransition || total > 0 || workers > 0 || knownActivityIds.contains("run:\(agent.id)")
+                let showNow = isBackgroundTransition || total > 0 || workers > 0 || goalActive || knownActivityIds.contains("run:\(agent.id)")
                 if showNow {
                     pendingStartTasks.removeValue(forKey: agent.id)?.cancel()
                     Task { await upsertActivity(id: "run:\(agent.id)", attributes: attrs, state: state, staleDate: staleDate) }
@@ -256,14 +289,33 @@ final class LiveActivityController {
                 }
             }
 
-            let needsApproval = agent.pendingAction != nil || agent.awaitingUserResponse
+            let needsApproval =
+                agent.pendingAction != nil ||
+                agent.awaitingUserResponse ||
+                prog?.planStatus == "awaiting_approval" ||
+                (prog?.pendingApprovals ?? 0) > 0 ||
+                prog?.goalStatus == "blocked"
             let isViewingThisAgent = session.activeChatAgentId == agent.id && UIApplication.shared.applicationState == .active
             if needsApproval && !isViewingThisAgent {
                 let aid = "approval:\(agent.id)"
                 approvalIds.insert(aid)
-                let summary = [agent.awaitingSummary, agent.pendingAction?.kind.rawValue]
-                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .first { !$0.isEmpty } ?? L10n.t("高危操作等待确认", "Approval required")
+                let summary: String = {
+                    if prog?.planStatus == "awaiting_approval" {
+                        if let t = prog?.planTitle, !t.isEmpty { return L10n.t("计划待确认：\(t)", "Review plan: \(t)") }
+                        return L10n.t("计划等待确认", "Plan awaiting approval")
+                    }
+                    if prog?.goalStatus == "blocked" {
+                        return prog?.currentStep ?? prog?.goalObjective ?? L10n.t("目标受阻等待介入", "Goal blocked")
+                    }
+                    return [agent.awaitingSummary, prog?.currentStep, agent.pendingAction?.kind.rawValue]
+                        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .first { !$0.isEmpty } ?? L10n.t("高危操作等待确认", "Approval required")
+                }()
+                let approvalBadge = prog?.planStatus == "awaiting_approval"
+                    ? L10n.t("计划待确认", "Review plan")
+                    : prog?.goalStatus == "blocked"
+                        ? L10n.t("目标受阻", "Goal blocked")
+                        : L10n.t("待审批", "Review")
                 let attrs = RokBotActivityAttributes(
                     activityId: aid,
                     agentId: agent.id,
@@ -274,12 +326,14 @@ final class LiveActivityController {
                 let state = RokBotLiveActivityContentState(
                     kind: .approval,
                     phase: .waitingApproval,
-                    shortText: L10n.t("待审批", "Review"),
+                    shortText: approvalBadge,
                     headline: summary,
-                    caption: L10n.t("高危操作等待确认", "Action needs confirmation"),
+                    caption: approvalBadge,
+                    lane: prog?.lane,
+                    badgeLabel: approvalBadge,
                     pendingApproval: RokBotLiveActivityApproval(
                         entryId: agent.pendingAction?.entryId ?? agent.id,
-                        toolName: agent.pendingAction?.kind.rawValue ?? "approval",
+                        toolName: agent.pendingAction?.kind.rawValue ?? (prog?.planStatus == "awaiting_approval" ? "plan" : "approval"),
                         summary: summary
                     ),
                     startedAtMs: Int64((agent.pendingAction?.since ?? (Double(nowMs) / 1000.0)) * 1000.0),

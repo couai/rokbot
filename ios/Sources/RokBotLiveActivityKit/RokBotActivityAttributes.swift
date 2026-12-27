@@ -74,6 +74,10 @@ public struct RokBotLiveActivityContentState: Codable, Hashable, Sendable {
     public var caption: String?
     public var progress: RokBotLiveActivityProgress?
     public var runningWorkers: Int?
+    public var lane: String?
+    public var badgeLabel: String?
+    public var workerModel: String?
+    public var canSkipStep: Bool?
     public var pendingApproval: RokBotLiveActivityApproval?
     public var startedAtMs: Int64
     public var updatedAtMs: Int64
@@ -88,6 +92,10 @@ public struct RokBotLiveActivityContentState: Codable, Hashable, Sendable {
         caption: String? = nil,
         progress: RokBotLiveActivityProgress? = nil,
         runningWorkers: Int? = nil,
+        lane: String? = nil,
+        badgeLabel: String? = nil,
+        workerModel: String? = nil,
+        canSkipStep: Bool? = nil,
         pendingApproval: RokBotLiveActivityApproval? = nil,
         startedAtMs: Int64,
         updatedAtMs: Int64,
@@ -101,6 +109,10 @@ public struct RokBotLiveActivityContentState: Codable, Hashable, Sendable {
         self.caption = caption.map { String($0.prefix(200)) }
         self.progress = progress
         self.runningWorkers = runningWorkers
+        self.lane = lane
+        self.badgeLabel = badgeLabel.map { String($0.prefix(40)) }
+        self.workerModel = workerModel.map { String($0.prefix(80)) }
+        self.canSkipStep = canSkipStep
         self.pendingApproval = pendingApproval
         self.startedAtMs = max(0, startedAtMs)
         self.updatedAtMs = max(0, updatedAtMs)
@@ -123,6 +135,7 @@ public enum RokBotLiveActivityPendingActionKind: String, Codable, Sendable, Equa
     case toggleMute = "toggle_mute"
     case endCall = "end_call"
     case rejectApproval = "reject_approval"
+    case skipActiveStep = "skip_active_step"
 }
 
 public struct RokBotLiveActivityPendingAction: Codable, Sendable, Equatable {
@@ -204,15 +217,21 @@ public enum RokBotLiveActivityFormatter {
         done: Int?,
         total: Int?,
         runningWorkers: Int,
+        goalRound: Int? = nil,
+        goalMaxRounds: Int? = nil,
         isChinese: Bool = true
     ) -> String {
         if phase == .done { return isChinese ? "已完成" : "Done" }
         if phase == .error { return isChinese ? "出错" : "Error" }
+        if phase == .waitingApproval { return isChinese ? "待确认" : "Review" }
         if let total, total > 0 {
             return truncateShortText("\(max(0, done ?? 0))/\(total)")
         }
+        if let goalMaxRounds, goalMaxRounds > 0 {
+            return truncateShortText("\(max(0, goalRound ?? 0))/\(goalMaxRounds)")
+        }
         if runningWorkers > 0 {
-            return truncateShortText(isChinese ? "\(runningWorkers)任务" : "\(runningWorkers) jobs")
+            return truncateShortText(isChinese ? "\(runningWorkers)后台" : "\(runningWorkers) bg")
         }
         return isChinese ? "运行中" : "Live"
     }

@@ -39,10 +39,12 @@ import java.util.concurrent.TimeUnit;
 public class ProactiveSettingsActivity extends Activity {
     public static final String EXTRA_AGENT_ID = "agentId";
     public static final String EXTRA_AGENT_NAME = "agentName";
+    public static final String EXTRA_DEBUG_PREVIEW = "debugPreview";
 
     private static final List<String> MODE_KEYS = Arrays.asList("inherit", "full", "task_only", "off");
     private static final List<String> GLOBAL_MODE_KEYS = Arrays.asList("full", "task_only", "off");
     private static final List<String> STYLE_KEYS = Arrays.asList("auto", "executive", "companion", "coach", "researcher", "concise");
+    private static final List<String> CALL_MODE_KEYS = Arrays.asList("inherit", "on", "off");
     private static final List<String> QUIET_MODE_KEYS = Arrays.asList("inherit", "custom", "off");
 
     private String mAgentId = "";
@@ -141,6 +143,28 @@ public class ProactiveSettingsActivity extends Activity {
     }
 
     private void reload() {
+        if (dev.rokbot.app.BuildConfig.DEBUG
+                && getIntent() != null
+                && getIntent().getBooleanExtra(EXTRA_DEBUG_PREVIEW, false)) {
+            TaskProgressModel.ProactiveDefaults defs = new TaskProgressModel.ProactiveDefaults(
+                    true, "full", true, false, true, "22:30", "08:00", 3, 60, 120, 5, 2);
+            java.util.List<TaskProgressModel.BotProactiveConfig> sampleBots = Arrays.asList(
+                    new TaskProgressModel.BotProactiveConfig(
+                            "nova", "Nova", "inherit", "auto", "inherit", false, "",
+                            "inherit", "22:30", "08:00",
+                            new TaskProgressModel.PersonaProfile("executive", "执行助理", "Executive Assistant", "", ""),
+                            1, 3, 0, false, false),
+                    new TaskProgressModel.BotProactiveConfig(
+                            "atlas", "Atlas", "task_only", "auto", "inherit", false, "",
+                            "inherit", "22:30", "08:00",
+                            new TaskProgressModel.PersonaProfile("researcher", "研究情报员", "Research Analyst", "", ""),
+                            0, 3, 0, false, false));
+            mBundle = new TaskProgressModel.ProactiveSettingsBundle(new JSONObject(), defs, sampleBots);
+            mHistory = Collections.emptyList();
+            mStatusLine.setText("");
+            render();
+            return;
+        }
         if (mLoading) return;
         mLoading = true;
         final int gen = ++mLoadGen;
@@ -337,6 +361,18 @@ public class ProactiveSettingsActivity extends Activity {
         styleField.setSelection(Math.max(0, STYLE_KEYS.indexOf(curStyle)));
         cfgCard.addView(styleField);
 
+        cfgCard.addView(UiChrome.makeSectionLabel(this, zh ? "主动语音来电" : "Proactive Voice Calls", p));
+        ChoiceField callModeField = new ChoiceField(this);
+        callModeField.setTitle(zh ? "选择主动来电策略" : "Select Call Rule");
+        java.util.List<String> callModeLabels = new java.util.ArrayList<>();
+        for (String k : CALL_MODE_KEYS) {
+            callModeLabels.add(TaskProgressModel.proactiveCallModeLabel(k, mBundle.defaults.proactiveCallEnabled, zh));
+        }
+        callModeField.setOptions(callModeLabels);
+        String curCallMode = bot != null ? bot.proactiveCallMode : "inherit";
+        callModeField.setSelection(Math.max(0, CALL_MODE_KEYS.indexOf(curCallMode)));
+        cfgCard.addView(callModeField);
+
         cfgCard.addView(UiChrome.makeSectionLabel(this, zh ? "免打扰时段" : "Quiet Hours Override", p));
         ChoiceField quietField = new ChoiceField(this);
         quietField.setTitle(zh ? "选择免打扰策略" : "Select Quiet Hours Rule");
@@ -390,11 +426,12 @@ public class ProactiveSettingsActivity extends Activity {
         TextView saveBtn = UiChrome.makePillButton(this, zh ? "保存设置" : "Save", false, p, v -> {
             String mode = MODE_KEYS.get(Math.max(0, modeField.getSelectedItemPosition()));
             String style = STYLE_KEYS.get(Math.max(0, styleField.getSelectedItemPosition()));
+            String callMode = CALL_MODE_KEYS.get(Math.max(0, callModeField.getSelectedItemPosition()));
             String qMode = QUIET_MODE_KEYS.get(Math.max(0, quietField.getSelectedItemPosition()));
             String qStartVal = bqStart.getText() != null ? bqStart.getText().toString().trim() : mBundle.defaults.quietStart;
             String qEndVal = bqEnd.getText() != null ? bqEnd.getText().toString().trim() : mBundle.defaults.quietEnd;
             String hint = hintInput.getText() != null ? hintInput.getText().toString().trim() : "";
-            savePerBot(mode, style, qMode, qStartVal, qEndVal, hint);
+            savePerBot(mode, style, callMode, qMode, qStartVal, qEndVal, hint);
         });
         TextView testBtn = UiChrome.makePillButton(this, zh ? "立即测试互动" : "Test Check-in", true, p, v -> {
             String hint = hintInput.getText() != null ? hintInput.getText().toString().trim() : "";
@@ -406,6 +443,25 @@ public class ProactiveSettingsActivity extends Activity {
         btns.addView(saveBtn, gap);
         btns.addView(testBtn, gap2);
         cfgCard.addView(btns, blp);
+
+        TextView callTestBtn = UiChrome.makePillButton(this, zh ? "测试来电弹窗" : "Test Incoming Call Popup", false, p, v -> {
+            Toast.makeText(this, zh ? "正在发起测试来电…" : "Starting test call…", Toast.LENGTH_SHORT).show();
+            new Thread(() -> {
+                try {
+                    HostApiClient.triggerProactiveCall(
+                            this,
+                            mAgentId,
+                            zh ? "这是一次主动语音来电测试" : "This is a test proactive voice call",
+                            true);
+                } catch (Throwable err) {
+                    mMain.post(() -> Toast.makeText(this, err.getMessage(), Toast.LENGTH_SHORT).show());
+                }
+            }).start();
+        });
+        LinearLayout.LayoutParams ctlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ctlp.topMargin = UiChrome.dp(this, 8);
+        cfgCard.addView(callTestBtn, ctlp);
         mBody.addView(cfgCard, cardLp);
     }
 
@@ -462,6 +518,12 @@ public class ProactiveSettingsActivity extends Activity {
                 zh ? "非阻塞主动互动将在夜间静默延后" : "Pause non-blocking check-ins during quiet hours",
                 d.quietEnabled, p);
         switchGroup.addView(UiChrome.makeRowDivider(this, p));
+        UiChrome.RokBotSwitchView callSw = makeSwitchRow(switchGroup,
+                zh ? "允许 Bot 主动打电话" : "Allow Proactive Bot Calls",
+                zh ? "默认关闭；开启后 Bot 遇到紧急阻塞或重要确认时会弹出电话弹窗"
+                        : "Off by default; allow Bots to ring you with an incoming call popup",
+                d.proactiveCallEnabled, p);
+        switchGroup.addView(UiChrome.makeRowDivider(this, p));
         UiChrome.RokBotSwitchView capsuleSw = makeSwitchRow(switchGroup,
                 zh ? "显示顶部任务进度胶囊" : "Show Task Progress Capsule",
                 zh ? "默认关闭；开启后在聊天顶栏显示悬浮任务胶囊，关闭后仍可从 Bot 详情查看任务"
@@ -515,6 +577,7 @@ public class ProactiveSettingsActivity extends Activity {
                 if (defs == null) defs = new JSONObject();
                 defs.put("enabled", enabledSw.isChecked());
                 defs.put("personaAdapt", adaptSw.isChecked());
+                defs.put("proactiveCallEnabled", callSw.isChecked());
                 defs.put("mode", GLOBAL_MODE_KEYS.get(Math.max(0, modeField.getSelectedItemPosition())));
                 JSONObject qh = new JSONObject();
                 qh.put("enabled", quietSw.isChecked());
@@ -606,7 +669,7 @@ public class ProactiveSettingsActivity extends Activity {
         }
     }
 
-    private void savePerBot(String mode, String style, String qMode, String qStart, String qEnd, String hint) {
+    private void savePerBot(String mode, String style, String callMode, String qMode, String qStart, String qEnd, String hint) {
         try {
             JSONObject raw = new JSONObject(mBundle.rawSettings.toString());
             JSONObject bots = raw.optJSONObject("bots");
@@ -615,6 +678,7 @@ public class ProactiveSettingsActivity extends Activity {
             if (entry == null) entry = new JSONObject();
             entry.put("mode", mode);
             entry.put("styleOverride", style);
+            entry.put("proactiveCallMode", callMode);
             entry.put("customHint", hint);
             if ("inherit".equals(qMode)) {
                 entry.remove("quietHours");

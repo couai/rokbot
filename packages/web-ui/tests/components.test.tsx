@@ -800,15 +800,22 @@ describe('UI components', () => {
     expect(screen.getByTestId('transcript-list')).toBeInTheDocument();
     expect(screen.getByTestId('composer-input')).toBeInTheDocument();
 
-    // Open Call Settings drawer
+    // Expanded modal shows conversation inline without needing a separate transcript button
+    expect(screen.queryByTestId('voice-call-transcript-btn')).not.toBeInTheDocument();
+
+    // Open Call Settings drawer (hero shrinks cleanly while settings are open)
     await userEvent.click(screen.getByTestId('voice-call-settings-btn'));
     expect(screen.getByTestId('voice-call-settings-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('voice-call-hero')).toHaveAttribute('data-compact', 'true');
     expect(screen.getByTestId('voice-pill-auto')).toHaveTextContent('自动 (按 Bot 匹配)');
     await userEvent.click(screen.getByTestId('voice-speed-reset-btn'));
     expect(prefSpy).toHaveBeenCalled();
 
-    // Open Live Transcript & send text over active Voice WebSocket
-    await userEvent.click(screen.getByTestId('voice-call-transcript-btn'));
+    // Close Call Settings -> hero expands back until conversation content arrives
+    await userEvent.click(screen.getByTestId('voice-call-settings-btn'));
+    expect(screen.getByTestId('voice-call-hero')).toHaveAttribute('data-compact', 'false');
+
+    // Send text over active Voice WebSocket -> hero collapses & message appears inline directly
     await userEvent.type(screen.getByTestId('voice-call-send-input'), '发版进度如何');
     await userEvent.click(screen.getByTestId('voice-call-send-btn'));
     await waitFor(() => {
@@ -816,6 +823,13 @@ describe('UI components', () => {
         sentFrames.some((f) => f.includes('conversation.item.create') && f.includes('发版进度如何')),
       ).toBe(true);
     });
+    expect(screen.getByTestId('voice-call-hero')).toHaveAttribute('data-compact', 'true');
+    expect(screen.getByTestId('voice-call-transcript-panel')).toHaveTextContent('发版进度如何');
+
+    // Minimized floating island still retains the transcript drawer toggle button
+    await userEvent.click(screen.getByTestId('voice-call-minimize-btn'));
+    expect(screen.getByTestId('voice-call-island')).toBeInTheDocument();
+    expect(screen.getByTestId('voice-call-transcript-btn')).toBeInTheDocument();
 
     (globalThis as unknown as { WebSocket: unknown }).WebSocket = origWs;
     optsSpy.mockRestore();
@@ -966,6 +980,7 @@ describe('UI components', () => {
     expect(screen.getByTestId('settings-nav-models')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-autoreview')).toBeInTheDocument();
     expect(screen.getByTestId('settings-group-models-safety').querySelector('[data-testid="settings-nav-vault"]')).toBeInTheDocument();
+    expect(screen.getByTestId('settings-nav-plugins')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-connectors')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-diagnostics')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-updates')).toBeInTheDocument();
@@ -1388,6 +1403,7 @@ describe('UI components', () => {
     expect(screen.getByTestId('settings-nav-account')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-models')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-autoreview')).toBeInTheDocument();
+    expect(screen.getByTestId('settings-nav-plugins')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-connectors')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-diagnostics')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-updates')).toBeInTheDocument();

@@ -32,6 +32,15 @@ export const WidgetDeckProgressSchema = z.object({
   done: z.number().int().nonnegative(),
   total: z.number().int().nonnegative(),
   currentStep: z.string().nullable().optional(),
+  kind: z.enum(['needs_you', 'goal', 'plan', 'workers', 'live_step', 'tasks', 'idle']).optional(),
+  lane: z.enum(['main', 'worker', 'hybrid']).optional(),
+  runningWorkers: z.number().int().nonnegative().optional(),
+  runningJobs: z.number().int().nonnegative().optional(),
+  workerModel: z.string().optional(),
+  startedAtMs: z.number().nonnegative().optional(),
+  planStatus: z.string().optional(),
+  goalRound: z.number().int().nonnegative().optional(),
+  goalMaxRounds: z.number().int().nonnegative().optional(),
 });
 export type WidgetDeckProgress = z.infer<typeof WidgetDeckProgressSchema>;
 

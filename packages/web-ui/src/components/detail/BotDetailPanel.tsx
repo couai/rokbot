@@ -311,6 +311,10 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
   );
   const [contextLoading, setContextLoading] = useState(false);
   const [compacting, setCompacting] = useState(false);
+  const [slimming, setSlimming] = useState(false);
+  const [busyWorkerId, setBusyWorkerId] = useState<string | null>(null);
+  const [selectedWorkerId, setSelectedWorkerId] = useState<string | null>(null);
+  const [compactMenuOpen, setCompactMenuOpen] = useState(false);
   const [usageReport, setUsageReport] = useState<UsageReportResponse | null>(() =>
     agentId && !isGroup
       ? (getBotDetailCacheValue<UsageReportResponse | null>(
@@ -332,6 +336,8 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
   useEffect(() => {
     setLocalSubView(null);
     setMemberAddOpen(false);
+    setSelectedWorkerId(null);
+    setCompactMenuOpen(false);
     useUiStore.setState((s) => (s.rightPanelTab === 'computer' ? { rightPanelTab: 'detail' } : s));
   }, [selectedAgentId]);
 
@@ -374,13 +380,23 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
   }, [editOpen, agentId, isGroup]);
 
   const loadContext = useCallback(
-    (force = false) => {
+    (force = false, workerId?: string | null) => {
       if (!agentId || isGroup) {
         setContextDetail(null);
         setContextLoading(false);
         return;
       }
+      const targetWorkerId = workerId === undefined ? selectedWorkerId : workerId;
       const key = detailCacheKeys.contextDetail(agentId);
+      if (targetWorkerId) {
+        setContextLoading(true);
+        void api
+          .getContextDetail(agentId, true, targetWorkerId)
+          .then((res) => setContextDetail(res))
+          .catch(() => undefined)
+          .finally(() => setContextLoading(false));
+        return;
+      }
       const cached = getBotDetailCacheValue<ContextOverviewItem | null>(key);
       if (cached !== undefined) {
         setContextDetail(cached);
@@ -395,7 +411,7 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
         })
         .finally(() => setContextLoading(false));
     },
-    [agentId, isGroup],
+    [agentId, isGroup, selectedWorkerId],
   );
 
   useEffect(() => {
@@ -973,17 +989,86 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
     }
   };
 
-  const handleCompactContext = async () => {
+  const handleCompactContext = async (scope?: 'main' | 'workers' | 'all') => {
     setCompacting(true);
+    setCompactMenuOpen(false);
     try {
-      await api.compactContext(agent.id, true);
-      pushToast(bi('上下文已压缩', 'Context compacted', lang), 'success');
+      if (scope) {
+        await api.compactContext(agent.id, true, scope, scope === 'all' ? true : undefined);
+      } else {
+        await api.compactContext(agent.id, true);
+      }
+      pushToast(
+        scope === 'workers'
+          ? bi('全部子线程已压缩', 'All workers compacted', lang)
+          : scope === 'all'
+            ? bi('主线程已压缩并清理空闲子线程', 'Main compacted and idle workers reset', lang)
+            : bi('上下文已压缩', 'Context compacted', lang),
+        'success',
+      );
+      if (scope === 'all') {
+        setSelectedWorkerId(null);
+      }
       invalidateBotDetailCacheKey(detailCacheKeys.contextDetail(agent.id));
-      loadContext(true);
+      loadContext(true, scope === 'all' ? null : selectedWorkerId);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : bi('压缩失败', 'Compact failed', lang), 'danger');
     } finally {
       setCompacting(false);
+    }
+  };
+
+  const handleSlimContext = async () => {
+    setSlimming(true);
+    try {
+      const res = await api.slimContext(agent.id);
+      const saved = Number(res?.savedTokens ?? 0);
+      const slimmed = Boolean(res?.slimmed);
+      pushToast(
+        slimmed
+          ? bi(`已瘦身旧工具上下文（节省 ${formatTokenShort(saved)} tokens）`, `Slimmed tool history (saved ${formatTokenShort(saved)} tokens)`, lang)
+          : bi('当前上下文已足够精简，无需拆分', 'Context is already slim', lang),
+        'success',
+      );
+      invalidateBotDetailCacheKey(detailCacheKeys.contextDetail(agent.id));
+      loadContext(true);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : bi('瘦身失败', 'Slim failed', lang), 'danger');
+    } finally {
+      setSlimming(false);
+    }
+  };
+
+  const handleCompactWorker = async (subagentId: string) => {
+    setBusyWorkerId(subagentId);
+    try {
+      const res = await api.compactWorkerContext(agent.id, subagentId);
+      pushToast(
+        res?.compacted
+          ? bi('子线程上下文已压缩', 'Worker context compacted', lang)
+          : bi('子线程消息较短，无需压缩', 'Worker history is too short to compact', lang),
+        'success',
+      );
+      invalidateBotDetailCacheKey(detailCacheKeys.contextDetail(agent.id));
+      loadContext(true);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : bi('子线程压缩失败', 'Worker compact failed', lang), 'danger');
+    } finally {
+      setBusyWorkerId(null);
+    }
+  };
+
+  const handleResetWorker = async (subagentId: string) => {
+    setBusyWorkerId(subagentId);
+    try {
+      await api.resetWorkerContext(agent.id, subagentId);
+      pushToast(bi('子线程上下文已重置', 'Worker context reset', lang), 'success');
+      invalidateBotDetailCacheKey(detailCacheKeys.contextDetail(agent.id));
+      loadContext(true);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : bi('重置失败', 'Reset failed', lang), 'danger');
+    } finally {
+      setBusyWorkerId(null);
     }
   };
 
@@ -1395,6 +1480,12 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
                   >
                     {(() => {
                       const entries = normalizeContextBreakdown(contextDetail?.breakdown);
+                      const workerList = contextDetail?.workers ?? [];
+                      const agg = contextDetail?.aggregate;
+                      const maxWorkerPct =
+                        agg?.maxWorkerUsagePercent ??
+                        (workerList.length > 0 ? Math.max(...workerList.map((w) => w.usagePercent)) : 0);
+                      const overallPct = Math.max(ctxPct, maxWorkerPct);
                       const usedTrackPct =
                         ctxUsed > 0 ? Math.min(100, Math.max(1, (ctxUsed / Math.max(1, ctxTotal)) * 100)) : 0;
                       if (usedTrackPct <= 0) return null;
@@ -1411,29 +1502,64 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
                                 className="h-full min-w-[2px]"
                                 style={{
                                   flex: `${Math.max(1, Number(v))} 1 0%`,
-                                  backgroundColor: resolveContextCategoryStyle(k, idx).solid,
+                                  backgroundColor:
+                                    overallPct >= 90 && ctxPct < 90
+                                      ? contextHealthColor(overallPct)
+                                      : resolveContextCategoryStyle(k, idx).solid,
                                 }}
                               />
                             ))
                           ) : (
                             <div
                               className="w-full h-full rounded-full"
-                              style={{ backgroundColor: contextHealthColor(ctxPct) }}
+                              style={{ backgroundColor: contextHealthColor(overallPct) }}
                             />
                           )}
                         </div>
                       );
                     })()}
                   </div>
-                  {contextDetail?.compaction?.entryCount !== undefined && (
-                    <div className="text-[11px] text-[var(--rok-text-muted)]">
-                      {bi(
-                        `共 ${contextDetail.compaction.entryCount} 条会话记录 · 点击查看构成`,
-                        `${contextDetail.compaction.entryCount} entries · Tap for breakdown`,
-                        lang,
-                      )}
-                    </div>
-                  )}
+                  {(() => {
+                    const workerList = contextDetail?.workers ?? [];
+                    const workerCount = contextDetail?.aggregate?.workerCount ?? workerList.length;
+                    const maxWorkerPct =
+                      contextDetail?.aggregate?.maxWorkerUsagePercent ??
+                      (workerList.length > 0 ? Math.max(...workerList.map((w) => w.usagePercent)) : 0);
+                    if (workerCount > 0) {
+                      return (
+                        <div
+                          data-testid="detail-context-worker-badge"
+                          className="flex items-center justify-between gap-2 text-[11px]"
+                        >
+                          <span
+                            className="font-medium tabular-nums"
+                            style={{ color: contextHealthColor(maxWorkerPct) }}
+                          >
+                            {bi(
+                              `+${workerCount} 子线程 · 最高 ${maxWorkerPct}%`,
+                              `+${workerCount} workers · max ${maxWorkerPct}%`,
+                              lang,
+                            )}
+                          </span>
+                          <span className="text-[var(--rok-text-muted)] shrink-0">
+                            {bi('点击查看构成', 'Tap for breakdown', lang)}
+                          </span>
+                        </div>
+                      );
+                    }
+                    if (contextDetail?.compaction?.entryCount !== undefined) {
+                      return (
+                        <div className="text-[11px] text-[var(--rok-text-muted)]">
+                          {bi(
+                            `共 ${contextDetail.compaction.entryCount} 条会话记录 · 点击查看构成`,
+                            `${contextDetail.compaction.entryCount} entries · Tap for breakdown`,
+                            lang,
+                          )}
+                        </div>
+                      );
+                    }
+                    return null;
+                  })()}
                 </button>
               </section>
             )}
@@ -2129,52 +2255,218 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
 
         {/* Drill-down: Detailed Context Window Inspector (Magpie colorful Treemap / Grid) */}
         {!isSubTabActive && localSubView === 'context' && (() => {
-          const breakdownEntries = normalizeContextBreakdown(contextDetail?.breakdown);
-          const displayEntryCount = contextDetail?.compaction?.entryCount || chatEntriesCount;
-          const breakdownTotal = Math.max(1, ctxTotal, breakdownEntries.reduce((acc, [, v]) => acc + Number(v), 0));
+          const workerList = contextDetail?.workers ?? [];
+          const activeWorker = selectedWorkerId
+            ? workerList.find((w) => w.subagentId === selectedWorkerId) ?? null
+            : null;
+          const displayUsed = activeWorker ? activeWorker.usedTokens : ctxUsed;
+          const displayTotal = activeWorker ? Math.max(1, activeWorker.contextWindowTokens) : ctxTotal;
+          const displayPct = activeWorker
+            ? activeWorker.usagePercent
+            : ctxPct;
+          const breakdownEntries = normalizeContextBreakdown(
+            activeWorker ? activeWorker.breakdown : contextDetail?.breakdown,
+          );
+          const displayEntryCount = activeWorker
+            ? activeWorker.messageCount
+            : contextDetail?.compaction?.entryCount || chatEntriesCount;
+          const breakdownTotal = Math.max(
+            1,
+            displayTotal,
+            breakdownEntries.reduce((acc, [, v]) => acc + Number(v), 0),
+          );
           const lastCompactedAtRaw = contextDetail?.compaction?.lastCompactedAtMs;
           const lastCompactedAt =
             typeof lastCompactedAtRaw === 'number' && Number.isFinite(lastCompactedAtRaw)
               ? lastCompactedAtRaw
               : null;
-          const remainingTokens = Math.max(0, ctxTotal - ctxUsed);
-          const thresholdTokens =
-            typeof contextDetail?.compaction?.thresholdTokens === 'number'
+          const remainingTokens = Math.max(0, displayTotal - displayUsed);
+          const thresholdTokens = activeWorker
+            ? Math.round(displayTotal * ((contextDetail?.compaction?.workerPolicy?.stepThresholdPercent ?? 78) / 100))
+            : typeof contextDetail?.compaction?.thresholdTokens === 'number'
               ? contextDetail.compaction.thresholdTokens
               : activeProfile?.summaryThresholdTokens ?? null;
+          const agg = contextDetail?.aggregate;
+          const workerPolicy = contextDetail?.compaction?.workerPolicy;
+          const activeWorkerCachePct = activeWorker
+            ? Math.round((activeWorker.promptCache?.hitRatio ?? 0) * 100)
+            : 0;
+          const explorerItems = activeWorker ? (contextDetail?.workerItems ?? []) : [];
 
           return (
             <div data-testid="detail-context-subview" className="space-y-3">
+              {workerList.length > 0 && (
+                <>
+                  <div
+                    data-testid="context-aggregate-bar"
+                    className="px-3 py-2 rounded-[12px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                  >
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 tabular-nums">
+                      <span className="font-semibold text-[var(--rok-text-primary)]">
+                        {bi(`主 ${agg?.mainUsagePercent ?? ctxPct}%`, `Main ${agg?.mainUsagePercent ?? ctxPct}%`, lang)}
+                      </span>
+                      <span className="text-[var(--rok-text-muted)]">·</span>
+                      <span className="text-[var(--rok-text-secondary)]">
+                        {bi(
+                          `子线程 ${agg?.workerCount ?? workerList.length}（运行 ${agg?.activeWorkerCount ?? workerList.filter((w) => w.status === 'running').length}）`,
+                          `${agg?.workerCount ?? workerList.length} workers (${agg?.activeWorkerCount ?? workerList.filter((w) => w.status === 'running').length} active)`,
+                          lang,
+                        )}
+                      </span>
+                      <span className="text-[var(--rok-text-muted)]">·</span>
+                      <span
+                        className="font-semibold"
+                        style={{
+                          color: contextHealthColor(
+                            agg?.maxUsagePercent ?? Math.max(ctxPct, ...workerList.map((w) => w.usagePercent)),
+                          ),
+                        }}
+                      >
+                        {bi(
+                          `最高 ${agg?.maxUsagePercent ?? Math.max(ctxPct, ...workerList.map((w) => w.usagePercent))}%`,
+                          `Max ${agg?.maxUsagePercent ?? Math.max(ctxPct, ...workerList.map((w) => w.usagePercent))}%`,
+                          lang,
+                        )}
+                      </span>
+                    </div>
+                    <span className="font-mono text-[10.5px] text-[var(--rok-text-muted)] tabular-nums">
+                      {bi('累计', 'Total', lang)}{' '}
+                      {formatTokenShort(
+                        agg?.totalUsedTokens ?? ctxUsed + workerList.reduce((s, w) => s + w.usedTokens, 0),
+                      )}
+                    </span>
+                  </div>
+
+                  <div
+                    data-testid="context-thread-switcher"
+                    className="flex items-center gap-1.5 overflow-x-auto rok-no-scrollbar pb-0.5"
+                  >
+                    <button
+                      type="button"
+                      data-testid="context-thread-tab-main"
+                      onClick={() => {
+                        setSelectedWorkerId(null);
+                        loadContext(false, null);
+                      }}
+                      className={`h-7 px-2.5 rounded-full text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition border ${
+                        !selectedWorkerId
+                          ? 'bg-[var(--rok-accent)] text-[var(--rok-accent-text)] border-transparent'
+                          : 'bg-[var(--rok-bg-card)] text-[var(--rok-text-secondary)] border-[var(--rok-border-subtle)] hover:text-[var(--rok-text-primary)]'
+                      }`}
+                    >
+                      {bi(`主线程 ${ctxPct}%`, `Main ${ctxPct}%`, lang)}
+                    </button>
+                    {workerList.map((w) => {
+                      const active = selectedWorkerId === w.subagentId;
+                      const shortName = (w.promptPreview || w.subagentType).slice(0, 14);
+                      return (
+                        <button
+                          key={w.subagentId}
+                          type="button"
+                          data-testid={`context-thread-tab-${w.subagentId}`}
+                          onClick={() => {
+                            setSelectedWorkerId(w.subagentId);
+                            loadContext(true, w.subagentId);
+                          }}
+                          className={`h-7 px-2.5 rounded-full text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition border inline-flex items-center gap-1 ${
+                            active
+                              ? 'bg-[var(--rok-accent)] text-[var(--rok-accent-text)] border-transparent'
+                              : 'bg-[var(--rok-bg-card)] text-[var(--rok-text-secondary)] border-[var(--rok-border-subtle)] hover:text-[var(--rok-text-primary)]'
+                          }`}
+                        >
+                          <span className="truncate max-w-[110px]">{shortName}</span>
+                          {w.isSticky && (
+                            <span className={`text-[9.5px] px-1 rounded-full ${active ? 'bg-white/20' : 'bg-[var(--rok-accent)]/15 text-[var(--rok-accent)]'}`}>
+                              Sticky
+                            </span>
+                          )}
+                          <span className="font-mono tabular-nums opacity-90">{w.usagePercent}%</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+
               <div className="p-3.5 rounded-[14px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-3">
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <div className="text-[11.5px] text-[var(--rok-text-muted)]">{bi('已占用上下文', 'Used Context', lang)}</div>
+                    <div className="text-[11.5px] text-[var(--rok-text-muted)]">
+                      {activeWorker
+                        ? bi('子线程已占用上下文', 'Worker Used Context', lang)
+                        : bi('已占用上下文', 'Used Context', lang)}
+                    </div>
                     <div
                       className="text-[20px] font-bold font-mono tabular-nums mt-0.5"
-                      style={{ color: contextHealthColor(ctxPct) }}
+                      style={{ color: contextHealthColor(displayPct) }}
                     >
-                      {ctxPct}%
+                      {displayPct}%
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 relative">
                     <button
                       type="button"
-                      onClick={() => loadContext(true)}
+                      onClick={() => loadContext(true, selectedWorkerId)}
                       disabled={contextLoading}
                       className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                     >
                       <RefreshCw className={`w-3 h-3 ${contextLoading ? 'animate-spin' : ''}`} />
                       <span>{bi('刷新', 'Refresh', lang)}</span>
                     </button>
-                    <button
-                      type="button"
-                      data-testid="detail-context-compact-now-btn"
-                      disabled={compacting}
-                      onClick={() => void handleCompactContext()}
-                      className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11px] font-semibold cursor-pointer disabled:opacity-50"
-                    >
-                      {compacting ? bi('压缩中…', 'Compacting…', lang) : bi('立即压缩', 'Compact', lang)}
-                    </button>
+                    {workerList.length > 0 ? (
+                      <div className="relative">
+                        <button
+                          type="button"
+                          data-testid="compact-scope-menu-btn"
+                          disabled={compacting}
+                          onClick={() => setCompactMenuOpen((v) => !v)}
+                          className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          {compacting ? bi('压缩中…', 'Compacting…', lang) : bi('压缩 ▾', 'Compact ▾', lang)}
+                        </button>
+                        {compactMenuOpen && (
+                          <div
+                            data-testid="compact-scope-menu"
+                            className="absolute right-0 mt-1 w-48 rounded-[12px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] shadow-lg py-1 z-20 text-[11.5px]"
+                          >
+                            <button
+                              type="button"
+                              data-testid="compact-scope-main"
+                              onClick={() => void handleCompactContext('main')}
+                              className="w-full px-3 py-1.5 text-left hover:bg-[var(--rok-bg-surface-2)] cursor-pointer"
+                            >
+                              {bi('仅压缩主线程', 'Compact main only', lang)}
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="compact-scope-workers"
+                              onClick={() => void handleCompactContext('workers')}
+                              className="w-full px-3 py-1.5 text-left hover:bg-[var(--rok-bg-surface-2)] cursor-pointer"
+                            >
+                              {bi('仅压缩子线程', 'Compact workers only', lang)}
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="compact-scope-all"
+                              onClick={() => void handleCompactContext('all')}
+                              className="w-full px-3 py-1.5 text-left text-[var(--rok-danger)] hover:bg-[var(--rok-bg-surface-2)] cursor-pointer"
+                            >
+                              {bi('压缩主线程并清理空闲子线程', 'Compact main & reset idle workers', lang)}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid="detail-context-compact-now-btn"
+                        disabled={compacting}
+                        onClick={() => void handleCompactContext()}
+                        className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        {compacting ? bi('压缩中…', 'Compacting…', lang) : bi('立即压缩', 'Compact', lang)}
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -2209,37 +2501,101 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
 
                 <ContextWindowVisualizer
                   breakdownEntries={breakdownEntries}
-                  usedTokens={ctxUsed}
-                  totalTokens={ctxTotal}
+                  usedTokens={displayUsed}
+                  totalTokens={displayTotal}
                   thresholdTokens={thresholdTokens}
                   mode={contextChartMode}
                   lang={lang}
                 />
 
                 <div className="grid grid-cols-3 gap-2 pt-0.5 text-[11.5px]">
-                  <div className="p-2 rounded-[10px] bg-[var(--rok-bg-surface-2)]/60" title={ctxUsed.toLocaleString()}>
+                  <div className="p-2 rounded-[10px] bg-[var(--rok-bg-surface-2)]/60" title={displayUsed.toLocaleString()}>
                     <div className="text-[10.5px] text-[var(--rok-text-muted)]">{bi('已用', 'Used', lang)}</div>
-                    <div className="font-mono font-semibold tabular-nums mt-0.5">{formatTokenShort(ctxUsed)}</div>
+                    <div className="font-mono font-semibold tabular-nums mt-0.5">{formatTokenShort(displayUsed)}</div>
                   </div>
                   <div className="p-2 rounded-[10px] bg-[var(--rok-bg-surface-2)]/60" title={remainingTokens.toLocaleString()}>
                     <div className="text-[10.5px] text-[var(--rok-text-muted)]">{bi('剩余', 'Remaining', lang)}</div>
                     <div className="font-mono font-semibold tabular-nums mt-0.5">{formatTokenShort(remainingTokens)}</div>
                   </div>
-                  <div className="p-2 rounded-[10px] bg-[var(--rok-bg-surface-2)]/60" title={ctxTotal.toLocaleString()}>
+                  <div className="p-2 rounded-[10px] bg-[var(--rok-bg-surface-2)]/60" title={displayTotal.toLocaleString()}>
                     <div className="text-[10.5px] text-[var(--rok-text-muted)]">{bi('上限', 'Window', lang)}</div>
-                    <div className="font-mono font-semibold tabular-nums mt-0.5">{formatTokenShort(ctxTotal)}</div>
+                    <div className="font-mono font-semibold tabular-nums mt-0.5">{formatTokenShort(displayTotal)}</div>
                   </div>
                 </div>
 
-                <div className="text-[11px] text-[var(--rok-text-muted)] flex items-center justify-between pt-1 border-t border-[var(--rok-border-subtle)]">
-                  <span>{bi(`消息记录：${displayEntryCount} 条`, `Entries: ${displayEntryCount}`, lang)}</span>
-                  <span>
-                    {lastCompactedAt
-                      ? bi(`上次压缩：${new Date(lastCompactedAt).toLocaleDateString()}`, `Compacted: ${new Date(lastCompactedAt).toLocaleDateString()}`, lang)
-                      : bi('尚未压缩过', 'Never compacted', lang)}
-                  </span>
-                </div>
+                {activeWorker ? (
+                  <div className="text-[11px] text-[var(--rok-text-muted)] flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--rok-border-subtle)] tabular-nums">
+                    <span>
+                      {bi(`消息：${displayEntryCount} 条 · ${activeWorker.stepsCompleted} 步`, `Messages: ${displayEntryCount} · ${activeWorker.stepsCompleted} steps`, lang)}
+                    </span>
+                    <span>
+                      {activeWorkerCachePct > 0 ? `Cache ${activeWorkerCachePct}%` : bi('暂无缓存命中', 'No cache hits', lang)}
+                      {activeWorker.usageTotals
+                        ? ` · ${bi('累计', 'Total', lang)} ${formatTokenShort(activeWorker.usageTotals.totalTokens)}${
+                            activeWorker.usageTotals.costUsd != null && activeWorker.usageTotals.costUsd > 0
+                              ? ` ($${activeWorker.usageTotals.costUsd.toFixed(activeWorker.usageTotals.costUsd >= 1 ? 2 : 4)})`
+                              : ''
+                          }`
+                        : ''}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-[var(--rok-text-muted)] flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--rok-border-subtle)]">
+                    <span>{bi(`消息记录：${displayEntryCount} 条`, `Entries: ${displayEntryCount}`, lang)}</span>
+                    <span>
+                      {lastCompactedAt
+                        ? bi(`上次压缩：${new Date(lastCompactedAt).toLocaleDateString()}`, `Compacted: ${new Date(lastCompactedAt).toLocaleDateString()}`, lang)
+                        : bi('尚未压缩过', 'Never compacted', lang)}
+                    </span>
+                  </div>
+                )}
+
+                {workerPolicy && !activeWorker && (
+                  <div
+                    data-testid="context-worker-policy"
+                    className="text-[10.5px] text-[var(--rok-text-muted)] bg-[var(--rok-bg-surface-2)]/50 rounded-[8px] px-2.5 py-1.5"
+                  >
+                    {bi(
+                      `子线程策略：${workerPolicy.resumeThresholdPercent}% 续接 / ${workerPolicy.stepThresholdPercent}% 步前自动压缩 · ${workerPolicy.idleCompactionEnabled ? '闲置自动压缩' : ''}${workerPolicy.overflowRetryEnabled ? ' · 溢出自动压缩重试' : ''}`,
+                      `Worker policy: ${workerPolicy.resumeThresholdPercent}% resume / ${workerPolicy.stepThresholdPercent}% step compact${workerPolicy.idleCompactionEnabled ? ' · idle compact' : ''}${workerPolicy.overflowRetryEnabled ? ' · overflow retry' : ''}`,
+                      lang,
+                    )}
+                  </div>
+                )}
               </div>
+
+              {activeWorker && explorerItems.length > 0 && (
+                <div
+                  data-testid="context-worker-items-card"
+                  className="p-3.5 rounded-[14px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-2"
+                >
+                  <div className="text-[12px] font-semibold text-[var(--rok-text-secondary)]">
+                    {bi('子线程上下文条目', 'Worker Context Items', lang)}
+                  </div>
+                  <div className="space-y-1.5 max-h-[220px] overflow-y-auto pr-1">
+                    {explorerItems.slice(0, 30).map((it, idx) => (
+                      <div
+                        key={it.id || `${idx}`}
+                        className="p-2 rounded-[8px] bg-[var(--rok-bg-surface-2)]/60 text-[11px] flex items-start justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-medium text-[var(--rok-text-primary)] truncate">
+                            {it.label || it.category || 'item'}
+                          </div>
+                          {it.preview && (
+                            <div className="text-[10.5px] text-[var(--rok-text-muted)] line-clamp-2 mt-0.5">
+                              {it.preview}
+                            </div>
+                          )}
+                        </div>
+                        <span className="font-mono text-[10.5px] text-[var(--rok-text-muted)] shrink-0 tabular-nums">
+                          {formatTokenShort(it.tokens)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {breakdownEntries.length > 0 && (
                 <div className="p-3.5 rounded-[14px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-2.5">
@@ -2272,6 +2628,135 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
                               style={{
                                 width: `${Math.max(2, sharePct)}%`,
                                 backgroundColor: style.solid,
+                              }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {contextDetail?.legacyToolBloat && contextDetail.legacyToolBloat.toolEntries > 0 && (
+                <div
+                  data-testid="detail-context-slim-card"
+                  className="p-3.5 rounded-[14px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] flex items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <div className="text-[12.5px] font-semibold text-[var(--rok-text-primary)]">
+                      {bi('旧工具上下文瘦身', 'Slim Tool History', lang)}
+                    </div>
+                    <div className="text-[11px] text-[var(--rok-text-muted)] mt-0.5 tabular-nums">
+                      {bi(
+                        `历史工具记录 ${contextDetail.legacyToolBloat.toolEntries} 条（占比 ${contextDetail.legacyToolBloat.toolSharePercent}%）· 仅归档模型上下文，不删聊天展示`,
+                        `${contextDetail.legacyToolBloat.toolEntries} tool entries (${contextDetail.legacyToolBloat.toolSharePercent}% share) · keeps visual chat history intact`,
+                        lang,
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="detail-context-slim-btn"
+                    disabled={slimming}
+                    onClick={() => void handleSlimContext()}
+                    className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-ripple)] text-[11px] font-semibold cursor-pointer shrink-0 disabled:opacity-50"
+                  >
+                    {slimming ? bi('瘦身中…', 'Slimming…', lang) : bi('瘦身旧上下文', 'Slim Tool History', lang)}
+                  </button>
+                </div>
+              )}
+
+              {(contextDetail?.workers?.length ?? 0) > 0 && (
+                <div
+                  data-testid="detail-worker-contexts-card"
+                  className="p-3.5 rounded-[14px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-[12px] font-semibold text-[var(--rok-text-secondary)]">
+                      {bi('工作子线程上下文', 'Worker Contexts', lang)}
+                    </div>
+                    <span className="text-[10.5px] font-mono text-[var(--rok-text-muted)] tabular-nums">
+                      {contextDetail!.workers!.length}
+                    </span>
+                  </div>
+                  <div className="space-y-2.5">
+                    {contextDetail!.workers!.map((w) => {
+                      const isBusy = busyWorkerId === w.subagentId;
+                      const cachePct = Math.round((w.promptCache?.hitRatio ?? 0) * 100);
+                      const canCompact = w.status !== 'running' && w.status !== 'archived';
+                      return (
+                        <div
+                          key={w.subagentId}
+                          data-testid={`worker-context-row-${w.subagentId}`}
+                          className="p-2.5 rounded-[10px] bg-[var(--rok-bg-surface-2)]/60 space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className={`w-2 h-2 rounded-full shrink-0 ${
+                                  w.status === 'running'
+                                    ? 'bg-[var(--rok-success)] animate-pulse'
+                                    : w.status === 'error'
+                                      ? 'bg-[var(--rok-danger)]'
+                                      : 'bg-[var(--rok-text-muted)]/60'
+                                }`}
+                              />
+                              <span className="text-[11.5px] font-medium truncate text-[var(--rok-text-primary)]">
+                                {w.promptPreview || w.subagentType}
+                              </span>
+                              {w.isSticky && (
+                                <span
+                                  data-testid={`worker-sticky-badge-${w.subagentId}`}
+                                  className="px-1.5 py-0.5 rounded-full bg-[var(--rok-accent)]/15 text-[var(--rok-accent)] text-[10px] font-semibold shrink-0"
+                                >
+                                  Sticky
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                data-testid={`worker-compact-btn-${w.subagentId}`}
+                                disabled={!canCompact || isBusy}
+                                onClick={() => void handleCompactWorker(w.subagentId)}
+                                className="h-6 px-2 rounded-full border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] text-[10.5px] font-medium cursor-pointer disabled:opacity-40"
+                              >
+                                {bi('压缩', 'Compact', lang)}
+                              </button>
+                              <button
+                                type="button"
+                                data-testid={`worker-reset-btn-${w.subagentId}`}
+                                disabled={isBusy}
+                                onClick={() => void handleResetWorker(w.subagentId)}
+                                className="h-6 px-2 rounded-full border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] text-[10.5px] font-medium text-[var(--rok-text-secondary)] cursor-pointer disabled:opacity-40"
+                              >
+                                {bi('重置', 'Reset', lang)}
+                              </button>
+                            </div>
+                          </div>
+                          <div className="flex items-center justify-between text-[10.5px] text-[var(--rok-text-muted)] font-mono gap-2">
+                            <span className="truncate">
+                              {w.model || w.subagentType} · {bi(`${w.stepsCompleted} 步`, `${w.stepsCompleted} steps`, lang)}
+                              {cachePct > 0 ? ` · cache ${cachePct}%` : ''}
+                              {w.usageTotals
+                                ? ` · ${formatTokenShort(w.usageTotals.totalTokens)}${
+                                    w.usageTotals.costUsd != null && w.usageTotals.costUsd > 0
+                                      ? ` ($${w.usageTotals.costUsd.toFixed(w.usageTotals.costUsd >= 1 ? 2 : 4)})`
+                                      : ''
+                                  }`
+                                : ''}
+                            </span>
+                            <span className="tabular-nums shrink-0">
+                              {formatTokenShort(w.usedTokens)} / {formatTokenShort(w.contextWindowTokens)} ({w.usagePercent}%)
+                            </span>
+                          </div>
+                          <div className="h-1 rounded-full bg-[var(--rok-bg-card)] overflow-hidden">
+                            <div
+                              className="h-full rounded-full"
+                              style={{
+                                width: `${Math.min(100, Math.max(w.usedTokens > 0 ? 2 : 0, w.usagePercent))}%`,
+                                backgroundColor: contextHealthColor(w.usagePercent),
                               }}
                             />
                           </div>
@@ -2432,6 +2917,46 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
                     </button>
                   );
                 })}
+              </div>
+
+              <div className="pt-2 border-t border-[var(--rok-border-subtle)] space-y-2">
+                <div className="text-[12px] font-semibold text-[var(--rok-text-primary)]">
+                  {bi('主动语音来电', 'Proactive voice calls', lang)}
+                </div>
+                <div className="flex flex-wrap gap-1 p-1 rounded-[12px] bg-[var(--rok-bg-surface-2)]">
+                  {(
+                    [
+                      { id: 'inherit', zh: '跟随全局', en: 'Inherit' },
+                      { id: 'on', zh: '允许来电', en: 'Allow' },
+                      { id: 'off', zh: '关闭', en: 'Off' },
+                    ] as const
+                  ).map((opt) => {
+                    const curCallMode = String(proactiveCfg.proactiveCallMode ?? 'inherit');
+                    const active = curCallMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() =>
+                          void api
+                            .updateBotProactive(agent.id, { ...proactiveCfg, proactiveCallMode: opt.id })
+                            .then((res) => {
+                              const cfg = (res as { config?: Record<string, unknown> }).config ?? res;
+                              setProactiveCfg(cfg && typeof cfg === 'object' ? cfg : { ...proactiveCfg, proactiveCallMode: opt.id });
+                            })
+                            .catch(() => setProactiveCfg({ ...proactiveCfg, proactiveCallMode: opt.id }))
+                        }
+                        className={`flex-1 h-7 px-2 rounded-[9px] text-[11px] font-semibold cursor-pointer transition ${
+                          active
+                            ? 'bg-[var(--rok-bg-card)] text-[var(--rok-text-primary)] shadow-xs'
+                            : 'text-[var(--rok-text-muted)] hover:text-[var(--rok-text-primary)]'
+                        }`}
+                      >
+                        {bi(opt.zh, opt.en, lang)}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               <button

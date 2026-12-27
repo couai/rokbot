@@ -92,6 +92,16 @@ internal data class UsageAgentRow(
     val requests: Long
 )
 
+internal data class UsageRoleBreakdown(
+    val role: String,
+    val labelZh: String,
+    val labelEn: String,
+    val share: Double,
+    val total: Long,
+    val cacheHitRate: Double?,
+    val avgDurationMs: Double?
+)
+
 internal data class UsageReportState(
     val tokens: Long = 0L,
     val inputTokens: Long = 0L,
@@ -106,6 +116,7 @@ internal data class UsageReportState(
     val usedLegacyFallback: Boolean = false,
     val models: List<UsageSeries> = emptyList(),
     val kinds: List<UsageSeries> = emptyList(),
+    val roleBreakdown: List<UsageRoleBreakdown> = emptyList(),
     val buckets: List<UsageBucket> = emptyList(),
     val agents: List<UsageAgentRow> = emptyList()
 )
@@ -420,6 +431,38 @@ fun UsageScreen(
                         }
                     }
 
+                    // Role-separated breakdown cards
+                    if (data.roleBreakdown.isNotEmpty()) {
+                        item {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = tr("按执行角色拆分对比", "By Execution Role"),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.textSecondary
+                                )
+                                data.roleBreakdown.chunked(2).forEach { pair ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        pair.forEach { rb ->
+                                            val hitText = rb.cacheHitRate?.let { "${Math.round(it * 100)}%" } ?: "—"
+                                            UsageKpiCard(
+                                                label = "${if (isZh) rb.labelZh else rb.labelEn} (${Math.round(rb.share * 100)}%)",
+                                                value = "${formatCompactCount(rb.total, isZh)} · $hitText",
+                                                deltaPct = null,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                        if (pair.size == 1) {
+                                            Spacer(modifier = Modifier.weight(1f))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Mode selector + interactive chart
                     item {
                         val modes = listOf(
@@ -489,7 +532,7 @@ fun UsageScreen(
                                             )
                                             Spacer(Modifier.width(8.dp))
                                             Text(
-                                                text = row.label,
+                                                text = if (chartMode == "kind") formatUsageKindLabel(row.key, isZh) else row.label,
                                                 color = colors.textPrimary,
                                                 fontSize = 14.sp,
                                                 fontWeight = FontWeight.Medium,
@@ -890,6 +933,19 @@ internal fun parseUsageReportJson(
     )
     val buckets = parseBucketList(root["buckets"] ?: root["daily"] ?: root["points"])
     val agents = parseAgentRows(dimsObj?.get("agent") ?: root["byAgent"] ?: root["agents"])
+    val roleBreakdown = (root["roleBreakdown"] as? JsonArray)?.mapNotNull { el ->
+        val obj = el.asObjOrNull() ?: return@mapNotNull null
+        val role = obj.stringOf("role") ?: return@mapNotNull null
+        UsageRoleBreakdown(
+            role = role,
+            labelZh = obj.stringOf("labelZh") ?: role,
+            labelEn = obj.stringOf("labelEn") ?: role,
+            share = obj.doubleOf("share") ?: 0.0,
+            total = obj.longOf("total", "totalTokens") ?: 0L,
+            cacheHitRate = obj.doubleOf("cacheHitRate"),
+            avgDurationMs = obj.doubleOf("avgDurationMs")
+        )
+    } ?: emptyList()
 
     return UsageReportState(
         tokens = tokens,
@@ -905,9 +961,27 @@ internal fun parseUsageReportJson(
         usedLegacyFallback = usedLegacyFallback,
         models = models,
         kinds = kinds,
+        roleBreakdown = roleBreakdown,
         buckets = buckets,
         agents = agents
     )
+}
+
+private fun formatUsageKindLabel(key: String, isZh: Boolean): String = when (key.lowercase(Locale.ROOT)) {
+    "chat", "message" -> if (isZh) "主线程对话" else "Main Chat"
+    "voice", "voice-call", "voice_call" -> if (isZh) "语音" else "Voice"
+    "subagent", "worker" -> if (isZh) "工作子线程" else "Worker"
+    "decision", "classifier", "routing" -> if (isZh) "智能决策" else "Decision"
+    "sidecar" -> if (isZh) "旁路快回复" else "Quick Sidecar"
+    "suggestions", "suggestion" -> if (isZh) "输入建议" else "Suggestions"
+    "compaction", "compact", "summary" -> if (isZh) "压缩摘要" else "Compaction"
+    "automation", "routine", "cron" -> if (isZh) "定时任务" else "Routine"
+    "proactive" -> if (isZh) "主动互动" else "Proactive"
+    "memory" -> if (isZh) "记忆" else "Memory"
+    "title" -> if (isZh) "标题" else "Title"
+    "image" -> if (isZh) "图像" else "Image"
+    "review" -> if (isZh) "自动审查" else "Auto Review"
+    else -> key
 }
 
 private fun parseSeriesList(elem: JsonElement?, defaultLabel: String): List<UsageSeries> {

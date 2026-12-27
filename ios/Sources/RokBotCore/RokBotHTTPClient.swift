@@ -721,6 +721,10 @@ public actor RokBotHTTPClient {
         _ = try await rpc("interruptAgentRun", args: .object(["id": .string(id)]))
     }
 
+    public func cancelActiveTool(agentId: String) async throws {
+        _ = try await rpc("cancelActiveTool", args: .object(["agentId": .string(agentId)]))
+    }
+
     public func startFreshConversation(id: String) async throws {
         _ = try await rpc("startFreshConversation", args: .object(["id": .string(id)]))
     }
@@ -1984,17 +1988,80 @@ public actor RokBotHTTPClient {
         return QuickConnectResponse(json: json)
     }
 
-    public func getContextInspection(agentId: String, includeItems: Bool = false) async throws -> JSONValue {
+    public func getContextInspection(
+        agentId: String,
+        includeItems: Bool = false,
+        workerId: String? = nil
+    ) async throws -> JSONValue {
         let q = includeItems ? "1" : "0"
-        return try await getJSON("/local/context/\(urlEscaped(agentId))?includeItems=\(q)&category=all")
+        var path = "/local/context/\(urlEscaped(agentId))?includeItems=\(q)&category=all"
+        if let workerId, !workerId.isEmpty {
+            path += "&workerId=\(urlEscaped(workerId))"
+        }
+        return try await getJSON(path)
     }
 
-    public func compactContext(agentId: String, force: Bool = true) async throws -> JSONValue {
-        try await sendJSON(
+    public func compactContext(
+        agentId: String,
+        force: Bool = true,
+        scope: String? = nil,
+        resetIdleWorkers: Bool? = nil
+    ) async throws -> JSONValue {
+        var body: [String: JSONValue] = ["force": .bool(force)]
+        if let scope, !scope.isEmpty {
+            body["scope"] = .string(scope)
+        }
+        if let resetIdleWorkers {
+            body["resetIdleWorkers"] = .bool(resetIdleWorkers)
+        }
+        return try await sendJSON(
             "POST",
             path: "/local/context/\(urlEscaped(agentId))/compact",
-            body: .object(["force": .bool(force)]),
+            body: .object(body),
             timeout: 300
+        )
+    }
+
+    public func slimContext(agentId: String, keepRecentMessages: Int? = nil) async throws -> JSONValue {
+        var payload: [String: JSONValue] = [:]
+        if let keepRecentMessages {
+            payload["keepRecentMessages"] = .number(Double(keepRecentMessages))
+        }
+        return try await sendJSON(
+            "POST",
+            path: "/local/context/\(urlEscaped(agentId))/slim",
+            body: .object(payload),
+            timeout: 300
+        )
+    }
+
+    public func compactWorkerContext(agentId: String, subagentId: String? = nil) async throws -> JSONValue {
+        let path: String
+        if let subagentId, !subagentId.isEmpty {
+            path = "/local/context/\(urlEscaped(agentId))/workers/\(urlEscaped(subagentId))/compact"
+        } else {
+            path = "/local/context/\(urlEscaped(agentId))/workers/compact"
+        }
+        return try await sendJSON(
+            "POST",
+            path: path,
+            body: .object([:]),
+            timeout: 180
+        )
+    }
+
+    public func resetWorkerContext(agentId: String, subagentId: String? = nil) async throws -> JSONValue {
+        let path: String
+        if let subagentId, !subagentId.isEmpty {
+            path = "/local/context/\(urlEscaped(agentId))/workers/\(urlEscaped(subagentId))/reset"
+        } else {
+            path = "/local/context/\(urlEscaped(agentId))/workers/reset"
+        }
+        return try await sendJSON(
+            "POST",
+            path: path,
+            body: .object([:]),
+            timeout: 60
         )
     }
 
@@ -3011,11 +3078,12 @@ public actor RokBotHTTPClient {
     public func createVoiceSession(
         agentId: String,
         voiceId: String? = nil,
-        speed: Double? = nil
+        speed: Double? = nil,
+        incomingCallId: String? = nil
     ) async throws -> JSONValue {
         var body: [String: JSONValue] = [
             "agentId": .string(agentId),
-            "audioProcessing": .string("legacy"),
+            "audioProcessing": .string("native-aec-v1"),
         ]
         let cleanVoiceId = voiceId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let validVoiceId = (cleanVoiceId?.isEmpty == false) ? cleanVoiceId : nil
@@ -3026,7 +3094,49 @@ public actor RokBotHTTPClient {
             if let validSpeed { voiceObj["speed"] = .number(validSpeed) }
             body["voice"] = .object(voiceObj)
         }
+        if let incomingCallId, !incomingCallId.isEmpty {
+            body["incomingCallId"] = .string(incomingCallId)
+        }
         return try await sendJSON("POST", path: "/local/voice/session", body: .object(body))
+    }
+
+    public func getActiveIncomingCall() async throws -> IncomingVoiceCall? {
+        let json = try await getJSON("/local/voice/incoming")
+        guard let callObj = json["call"], callObj.object != nil else { return nil }
+        return IncomingVoiceCall(json: callObj)
+    }
+
+    @discardableResult
+    public func respondIncomingCall(callId: String, action: String) async throws -> JSONValue {
+        try await sendJSON(
+            "POST",
+            path: "/local/voice/incoming/\(urlEscaped(callId))/respond",
+            body: .object(["action": .string(action)]),
+            timeout: 15
+        )
+    }
+
+    @discardableResult
+    public func triggerProactiveCall(
+        agentId: String,
+        reason: String? = nil,
+        openingLine: String? = nil,
+        urgent: Bool = false,
+        test: Bool = false
+    ) async throws -> JSONValue {
+        var body: [String: JSONValue] = ["test": .bool(test), "urgent": .bool(urgent)]
+        if let reason, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            body["reason"] = .string(reason.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if let openingLine, !openingLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            body["openingLine"] = .string(openingLine.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return try await sendJSON(
+            "POST",
+            path: "/local/agents/\(urlEscaped(agentId))/proactive-call",
+            body: .object(body),
+            timeout: 20
+        )
     }
 
     public func getVoiceOptions() async throws -> JSONValue { try await getJSON("/local/voice/options") }
@@ -3083,6 +3193,18 @@ public actor RokBotHTTPClient {
         }
         let json = try await sendJSON("POST", path: "/local/voice/replay", body: .object(body), timeout: 60)
         return VoiceReplayResponse(json: json)
+    }
+
+    public func retryVoiceMemo(agentId: String, entryId: String) async throws {
+        _ = try await sendJSON(
+            "POST",
+            path: "/local/voice/memo/retry",
+            body: .object([
+                "agentId": .string(agentId),
+                "entryId": .string(entryId),
+            ]),
+            timeout: 30
+        )
     }
 
     public func recordVoiceCall(

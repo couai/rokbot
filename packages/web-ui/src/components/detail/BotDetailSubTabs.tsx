@@ -2529,6 +2529,7 @@ export const ContextSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
   const pushToast = useUiStore((s) => s.pushToast);
   const [ctx, setCtx] = useState<ContextOverviewItem | null>(null);
   const [compacting, setCompacting] = useState(false);
+  const [slimming, setSlimming] = useState(false);
 
   const [memoryContent, setMemoryContent] = useState('');
   const [savedMemoryContent, setSavedMemoryContent] = useState('');
@@ -2592,6 +2593,24 @@ export const ContextSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
       pushToast(err instanceof Error ? err.message : 'Compact failed', 'danger');
     } finally {
       setCompacting(false);
+    }
+  };
+
+  const handleSlim = async () => {
+    setSlimming(true);
+    try {
+      const res = await api.slimContext(agentId);
+      pushToast(
+        res?.slimmed
+          ? bi('旧工具上下文已瘦身归档', 'Tool history slimmed & archived', lang)
+          : bi('当前上下文已足够精简', 'Context is already slim', lang),
+        'success',
+      );
+      load();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Slim failed', 'danger');
+    } finally {
+      setSlimming(false);
     }
   };
 
@@ -2676,19 +2695,40 @@ export const ContextSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
           <div className="text-[13px] font-semibold text-[var(--rok-text-primary)]">
             {bi('上下文窗口明细', 'Context Window Inspector', lang)}
           </div>
-          <div className="text-[11.5px] font-mono text-[var(--rok-text-muted)] mt-0.5 tabular-nums">
-            {used.toLocaleString()} / {total.toLocaleString()} ({pct}%)
+          <div className="text-[11.5px] font-mono text-[var(--rok-text-muted)] mt-0.5 tabular-nums flex items-center gap-2 flex-wrap">
+            <span>{used.toLocaleString()} / {total.toLocaleString()} ({pct}%)</span>
+            {(ctx?.workers?.length ?? 0) > 0 && (
+              <span
+                data-testid="detail-worker-count-pill"
+                className="px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[10.5px] font-sans text-[var(--rok-text-secondary)]"
+              >
+                {bi(`活跃/历史子线程: ${ctx!.workers!.length}`, `Workers: ${ctx!.workers!.length}`, lang)}
+              </span>
+            )}
           </div>
         </div>
-        <button
-          type="button"
-          data-testid="detail-compact-btn"
-          disabled={compacting}
-          onClick={() => void handleCompact()}
-          className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-ripple)] text-[11.5px] font-semibold cursor-pointer shrink-0 disabled:opacity-50"
-        >
-          {compacting ? bi('压缩中…', 'Compacting…', lang) : bi('压缩上下文', 'Compact', lang)}
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {ctx?.legacyToolBloat?.recommendSlim && (
+            <button
+              type="button"
+              data-testid="detail-slim-btn"
+              disabled={slimming}
+              onClick={() => void handleSlim()}
+              className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-ripple)] text-[11.5px] font-semibold cursor-pointer shrink-0 disabled:opacity-50"
+            >
+              {slimming ? bi('瘦身中…', 'Slimming…', lang) : bi('瘦身旧工具', 'Slim tools', lang)}
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="detail-compact-btn"
+            disabled={compacting}
+            onClick={() => void handleCompact()}
+            className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-ripple)] text-[11.5px] font-semibold cursor-pointer shrink-0 disabled:opacity-50"
+          >
+            {compacting ? bi('压缩中…', 'Compacting…', lang) : bi('压缩上下文', 'Compact', lang)}
+          </button>
+        </div>
       </div>
     </div>
   );

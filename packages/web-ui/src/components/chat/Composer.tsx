@@ -28,6 +28,12 @@ import {
 } from 'lucide-react';
 import type { AgentSummary, SuggestionsResponse } from '@rokbot/protocol';
 import { bi } from '@/lib/i18n';
+import {
+  acquireMicStream,
+  createBoostedDictationRecorderStream,
+  readMicPreferences,
+} from '@/lib/mic-capture';
+import { isMicPermissionDeniedError } from '@/lib/voice-audio';
 import { prewarmAudioContext } from '@/lib/voice-diagnostics';
 import {
   COMPOSER_FOCUS_EVENT,
@@ -37,6 +43,7 @@ import {
 } from '@/lib/desktop-focus';
 import { EMOJI_CATALOG } from '@/lib/reactions';
 import { generateNonce, useChatStore } from '@/stores/chat-store';
+import { TeachRecorderPanel } from './TeachRecorderPanel';
 import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
@@ -250,6 +257,26 @@ export function writeSuggestionsDismissedAt(
   }
 }
 
+export function buildRunningSuggestionChips(
+  lang: import('@/lib/i18n').Lang,
+  _opts?: { activeToolName?: string; elapsedSec?: number },
+): SuggestionChipItem[] {
+  if (lang === 'zh') {
+    return [
+      { kind: 'phrase', text: '进展如何' },
+      { kind: 'phrase', text: '换个快办法' },
+      { kind: 'phrase', text: '先给目前结论' },
+      { kind: 'phrase', text: '停一下' },
+    ];
+  }
+  return [
+    { kind: 'phrase', text: 'Progress update' },
+    { kind: 'phrase', text: 'Try a faster way' },
+    { kind: 'phrase', text: 'Share current findings' },
+    { kind: 'phrase', text: 'Stop' },
+  ];
+}
+
 function buildSuggestionChips(
   res: SuggestionsResponse,
   recentSentTexts: Set<string>,
@@ -417,6 +444,8 @@ export const Composer: React.FC<ComposerProps> = ({
   const imageInputRef = useRef<HTMLInputElement>(null);
   const completionAbortRef = useRef<AbortController | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const dictationBoostCleanupRef = useRef<(() => void) | null>(null);
+  const dictationBoostPausedRef = useRef<{ current: boolean } | null>(null);
   const dictationCancelledRef = useRef(false);
   const dictationAutoSendRef = useRef(false);
   const dictationSessionIdRef = useRef(0);
@@ -442,6 +471,7 @@ export const Composer: React.FC<ComposerProps> = ({
   });
 
   const [attachOpen, setAttachOpen] = useState(false);
+  const [teachPanelOpen, setTeachPanelOpen] = useState(false);
 
   useEffect(() => {
     onAttachOpenChange?.(attachOpen);
@@ -502,6 +532,9 @@ export const Composer: React.FC<ComposerProps> = ({
   const [suggestionsShimmerVisible, setSuggestionsShimmerVisible] = useState(false);
   const [suggestionsDismissed, setSuggestionsDismissed] = useState(false);
   const [suggestionsSuppressed, setSuggestionsSuppressed] = useState(false);
+  const [runningChipsDismissed, setRunningChipsDismissed] = useState(false);
+  const [steerAckText, setSteerAckText] = useState<string | null>(null);
+  const steerAckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suppressNextFocusRestoreRef = useRef(false);
   const [dragOverComposer, setDragOverComposer] = useState(false);
   const { runtime: pluginRuntime } = usePluginRuntime(agent.id);
@@ -520,10 +553,23 @@ export const Composer: React.FC<ComposerProps> = ({
     recordRecentSent(agent.id, draft.text);
     setGhostCompletion('');
     setDismissedGhostForText(null);
+    if (isRunning && draft.text.trim().length > 0) {
+      setSteerAckText(bi('已收到，将在下一步处理', 'Received — applying next step', lang));
+      if (steerAckTimerRef.current) clearTimeout(steerAckTimerRef.current);
+      steerAckTimerRef.current = setTimeout(() => {
+        setSteerAckText(null);
+      }, 3500);
+    }
     onBeforeSend?.();
     void sendMessage(agent.id);
     onSent?.();
-  }, [canSend, agent.id, draft.text, sendMessage, onBeforeSend, onSent]);
+  }, [canSend, agent.id, draft.text, isRunning, lang, sendMessage, onBeforeSend, onSent]);
+
+  useEffect(() => {
+    return () => {
+      if (steerAckTimerRef.current) clearTimeout(steerAckTimerRef.current);
+    };
+  }, []);
 
   const acceptGhostCompletion = useCallback(() => {
     if (!ghostCompletion) return;
@@ -746,7 +792,12 @@ export const Composer: React.FC<ComposerProps> = ({
   useEffect(() => {
     const wasRunning = wasRunningRef.current;
     wasRunningRef.current = isRunning;
+    if (!wasRunning && isRunning) {
+      setRunningChipsDismissed(false);
+      return;
+    }
     if (!wasRunning || isRunning) return;
+    setSteerAckText(null);
 
     const cancelledRef = { current: false };
     const timer = setTimeout(() => {
@@ -1280,6 +1331,10 @@ export const Composer: React.FC<ComposerProps> = ({
     setDraftText(agent.id, dictationBaseDraftRef.current);
     if (recorderRef.current && recorderRef.current.state !== 'inactive') {
       recorderRef.current.stop();
+    } else {
+      dictationBoostCleanupRef.current?.();
+      dictationBoostCleanupRef.current = null;
+      dictationBoostPausedRef.current = null;
     }
   };
 
@@ -1289,10 +1344,12 @@ export const Composer: React.FC<ComposerProps> = ({
     if (dictationPaused) {
       rec.resume?.();
       dictationPausedRef.current = false;
+      if (dictationBoostPausedRef.current) dictationBoostPausedRef.current.current = false;
       setDictationPaused(false);
     } else {
       rec.pause?.();
       dictationPausedRef.current = true;
+      if (dictationBoostPausedRef.current) dictationBoostPausedRef.current.current = true;
       setDictationPaused(true);
     }
   };
@@ -1317,22 +1374,43 @@ export const Composer: React.FC<ComposerProps> = ({
     dictationLastPartialBytesRef.current = 0;
     dictationLastPartialTextRef.current = '';
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
+      const micPref = readMicPreferences();
+      const rawStream = await acquireMicStream('dictation', micPref);
+      if (dictationCancelledRef.current || sessionId !== dictationSessionIdRef.current) {
+        rawStream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      const boosted = createBoostedDictationRecorderStream(rawStream, micPref);
+      dictationBoostCleanupRef.current = boosted.cleanup;
+      dictationBoostPausedRef.current = boosted.isPausedRef;
+
+      let recorder: MediaRecorder;
+      const canProbeMime = typeof MediaRecorder.isTypeSupported === 'function';
+      if (canProbeMime && MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) {
+        try {
+          recorder = new MediaRecorder(boosted.stream, {
+            mimeType: 'audio/webm;codecs=opus',
+            audioBitsPerSecond: 64_000,
+          });
+        } catch {
+          recorder = new MediaRecorder(boosted.stream);
+        }
+      } else {
+        recorder = new MediaRecorder(boosted.stream);
+      }
       const chunks: Blob[] = [];
 
-      let audioCtx: AudioContext | null = null;
       let rafId = 0;
-      if (typeof AudioContext !== 'undefined') {
+      const analyser = boosted.analyser;
+      if (analyser) {
         try {
-          audioCtx = new AudioContext();
-          const source = audioCtx.createMediaStreamSource(stream);
-          const analyser = audioCtx.createAnalyser();
-          analyser.fftSize = 64;
-          source.connect(analyser);
-          const bins = new Uint8Array(analyser.frequencyBinCount);
+          const bins = new Uint8Array(analyser.frequencyBinCount || 32);
           const tick = () => {
-            analyser.getByteFrequencyData(bins);
+            if (typeof analyser.getByteFrequencyData === 'function') {
+              analyser.getByteFrequencyData(bins);
+            } else if (typeof analyser.getByteTimeDomainData === 'function') {
+              analyser.getByteTimeDomainData(bins);
+            }
             const bars = Array.from({ length: 16 }, (_, i) => {
               const v = bins[i % bins.length] ?? 0;
               return Math.max(0.18, Math.min(1, v / 180));
@@ -1390,8 +1468,12 @@ export const Composer: React.FC<ComposerProps> = ({
       };
       recorder.onstop = async () => {
         if (rafId) cancelAnimationFrame(rafId);
-        void audioCtx?.close().catch(() => undefined);
-        stream.getTracks().forEach((t) => t.stop());
+        boosted.cleanup();
+        if (dictationBoostCleanupRef.current === boosted.cleanup) {
+          dictationBoostCleanupRef.current = null;
+          dictationBoostPausedRef.current = null;
+        }
+        rawStream.getTracks().forEach((t) => t.stop());
         if (dictationCancelledRef.current || sessionId !== dictationSessionIdRef.current) {
           dictationCancelledRef.current = false;
           return;
@@ -1425,8 +1507,13 @@ export const Composer: React.FC<ComposerProps> = ({
         recorder.start();
       }
       setDictating(true);
-    } catch {
-      const msg = bi('无法访问麦克风', 'Microphone permission denied', lang);
+    } catch (err) {
+      dictationBoostCleanupRef.current?.();
+      dictationBoostCleanupRef.current = null;
+      dictationBoostPausedRef.current = null;
+      const msg = isMicPermissionDeniedError(err)
+        ? bi('无法访问麦克风', 'Microphone permission denied', lang)
+        : bi('麦克风不可用，请检查输入设备', 'Microphone unavailable, check input device', lang);
       setDictationError(msg);
       pushToast(msg, 'danger');
     }
@@ -1462,16 +1549,36 @@ export const Composer: React.FC<ComposerProps> = ({
     });
   }, [draft.text, mentionQuery, slashQuery, emojiQuery, suggestions]);
 
-  const showSuggestionsBar =
+  const runningControlChips = useMemo(
+    () => (isRunning ? buildRunningSuggestionChips(lang) : []),
+    [isRunning, lang],
+  );
+
+  const showRunningChipsBar =
     !compact &&
     composerFocused &&
-    !suggestionsDismissed &&
-    !suggestionsSuppressed &&
+    isRunning &&
+    !runningChipsDismissed &&
+    draft.text.trim().length === 0 &&
+    localMatchedSuggestions.length === 0 &&
     mentionCandidates.length === 0 &&
     slashCandidates.length === 0 &&
     emojiCandidates.length === 0 &&
-    ((draft.text.trim().length === 0 && suggestionsShimmerVisible && suggestions.length === 0) ||
-      localMatchedSuggestions.length > 0);
+    runningControlChips.length > 0;
+
+  const displayedSuggestions = showRunningChipsBar ? runningControlChips : localMatchedSuggestions;
+
+  const showSuggestionsBar =
+    showRunningChipsBar ||
+    (!compact &&
+      composerFocused &&
+      !suggestionsDismissed &&
+      !suggestionsSuppressed &&
+      mentionCandidates.length === 0 &&
+      slashCandidates.length === 0 &&
+      emojiCandidates.length === 0 &&
+      ((draft.text.trim().length === 0 && suggestionsShimmerVisible && suggestions.length === 0) ||
+        localMatchedSuggestions.length > 0));
 
   useEffect(() => {
     setComposerSuggestionsVisible(showSuggestionsBar);
@@ -1619,11 +1726,19 @@ export const Composer: React.FC<ComposerProps> = ({
       }`}
     >
       {/* Zero-jitter floating overlays anchored above composer (position: absolute; bottom: 100%) */}
-      {(showSuggestionsBar || mentionCandidates.length > 0 || slashCandidates.length > 0 || emojiCandidates.length > 0) && (
+      {(steerAckText || showSuggestionsBar || mentionCandidates.length > 0 || slashCandidates.length > 0 || emojiCandidates.length > 0) && (
         <div
           style={{ position: 'absolute', bottom: '100%' }}
           className="left-4 right-4 sm:left-6 sm:right-6 pb-2 z-30 flex flex-col gap-2 pointer-events-none"
         >
+          {steerAckText && (
+            <div
+              data-testid="composer-steer-ack"
+              className="pointer-events-none self-start rounded-full border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)]/95 px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--rok-text-secondary)] shadow-xs"
+            >
+              {steerAckText}
+            </div>
+          )}
           {/* Suggestions bar (desktop wheel/drag/chevron horizontal scroll + monochrome pills) */}
           {showSuggestionsBar && (
             <div
@@ -1689,12 +1804,12 @@ export const Composer: React.FC<ComposerProps> = ({
                 }}
                 className="flex-1 min-w-0 flex flex-nowrap items-center gap-1.5 overflow-x-auto rok-no-scrollbar py-0.5 scroll-smooth select-none"
               >
-                {suggestionsShimmerVisible && suggestions.length === 0 ? (
+                {!showRunningChipsBar && suggestionsShimmerVisible && suggestions.length === 0 ? (
                   [1, 2, 3].map((k) => (
                     <div key={k} className="h-[26px] w-24 rounded-full rok-shimmer shrink-0" />
                   ))
                 ) : (
-                  localMatchedSuggestions.map((chip, idx) => {
+                  displayedSuggestions.map((chip, idx) => {
                     const isPhrase = chip.kind === 'phrase';
                     return (
                       <button
@@ -1708,15 +1823,17 @@ export const Composer: React.FC<ComposerProps> = ({
                             e.preventDefault();
                             return;
                           }
-                          const shownTexts = suggestions.map((s) => s.text);
-                          void api
-                            .sendSuggestionFeedback({
-                              agentId: agent.id,
-                              action: 'tap',
-                              text: chip.text,
-                              shown: shownTexts,
-                            })
-                            .catch(() => undefined);
+                          if (!showRunningChipsBar) {
+                            const shownTexts = suggestions.map((s) => s.text);
+                            void api
+                              .sendSuggestionFeedback({
+                                agentId: agent.id,
+                                action: 'tap',
+                                text: chip.text,
+                                shown: shownTexts,
+                              })
+                              .catch(() => undefined);
+                          }
                           if (e.shiftKey || e.altKey || hasUploading) {
                             setDraftText(agent.id, chip.text);
                             textareaRef.current?.focus({ preventScroll: true });
@@ -1725,8 +1842,16 @@ export const Composer: React.FC<ComposerProps> = ({
                           recordRecentSent(agent.id, chip.text);
                           setGhostCompletion('');
                           setDismissedGhostForText(null);
-                          setSuggestions((prev) => prev.filter((s) => s.text !== chip.text));
-                          setSuggestionsSuppressed(true);
+                          if (!showRunningChipsBar) {
+                            setSuggestions((prev) => prev.filter((s) => s.text !== chip.text));
+                            setSuggestionsSuppressed(true);
+                          } else {
+                            setSteerAckText(bi('已收到，将在下一步处理', 'Received — applying next step', lang));
+                            if (steerAckTimerRef.current) clearTimeout(steerAckTimerRef.current);
+                            steerAckTimerRef.current = setTimeout(() => {
+                              setSteerAckText(null);
+                            }, 3500);
+                          }
                           suppressNextFocusRestoreRef.current = true;
                           setDraftText(agent.id, chip.text);
                           void sendMessage(agent.id);
@@ -1776,6 +1901,10 @@ export const Composer: React.FC<ComposerProps> = ({
                 data-testid="suggestions-dismiss-btn"
                 aria-label={bi('收起建议', 'Dismiss suggestions', lang)}
                 onClick={() => {
+                  if (showRunningChipsBar) {
+                    setRunningChipsDismissed(true);
+                    return;
+                  }
                   setSuggestionsDismissed(true);
                   writeSuggestionsDismissedAt(hostId, agent.id, Date.now());
                   void api
@@ -2067,6 +2196,36 @@ export const Composer: React.FC<ComposerProps> = ({
         className="mb-1.5"
       />
 
+      {/* Teach-by-Demonstration recorder panel */}
+      {teachPanelOpen && (
+        <TeachRecorderPanel
+          agent={agent}
+          onClose={() => setTeachPanelOpen(false)}
+          onRunSkill={(skillTitle) => {
+            void api
+              .sendPrompt({
+                agentId: agent.id,
+                prompt: bi(
+                  `请按刚学会的技能「${skillTitle}」执行一遍。`,
+                  `Please run the newly learned skill "${skillTitle}".`,
+                  lang,
+                ),
+                clientNonce: generateNonce(),
+              })
+              .catch(() => undefined);
+          }}
+          onSendDraftToChat={(skillTitle, skillContent) => {
+            const msg = bi(
+              `帮我微调刚录屏学会的技能「${skillTitle}」：\n\n${skillContent}`,
+              `Help me refine the recorded skill "${skillTitle}":\n\n${skillContent}`,
+              lang,
+            );
+            setDraftText(agent.id, msg);
+            textareaRef.current?.focus({ preventScroll: true });
+          }}
+        />
+      )}
+
       {/* Unified Sand frosted composer glass box (inline quote + staged attachments + input row) */}
       <div className="relative flex flex-col rounded-[24px] rok-glass bg-[var(--rok-bg-card)]/95 border border-[var(--rok-glass-stroke)] shadow-[var(--rok-shadow-composer)] rok-squircle">
         {/* Compact borderless inline Quote strip inside composer */}
@@ -2293,9 +2452,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 data-testid="composer-teach-task-btn"
                 onClick={() => {
                   setAttachOpen(false);
-                  const starter = bi('教它做一项任务：', 'Teach it a task: ', lang);
-                  setDraftText(agent.id, draft.text ? `${draft.text}\n${starter}` : starter);
-                  textareaRef.current?.focus({ preventScroll: true });
+                  setTeachPanelOpen(true);
                 }}
                 className="w-full px-2.5 py-2 rounded-[10px] flex items-center gap-2.5 hover:bg-[#1c1c1c0d] dark:hover:bg-white/10 text-left cursor-pointer transition"
               >

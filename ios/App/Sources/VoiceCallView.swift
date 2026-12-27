@@ -303,10 +303,12 @@ struct VoiceCallView: View {
                 selectedSpeed = snapSpeed(engine.selectedSpeed)
             }
             if engine.state == .idle || engine.state == .ended || engine.activeAgentId != agentId {
+                let incomingId = session.consumePendingIncomingCallId()
                 await engine.startCall(
                     agentId: agentId,
                     voiceId: selectedVoiceId.isEmpty ? nil : selectedVoiceId,
-                    speed: selectedSpeed
+                    speed: selectedSpeed,
+                    incomingCallId: incomingId
                 )
             }
         }

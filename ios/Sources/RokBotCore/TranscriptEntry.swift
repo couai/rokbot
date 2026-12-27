@@ -172,6 +172,8 @@ public struct AttachmentRef: Sendable, Hashable, Codable, Identifiable {
     public var transcript: String?
     public var durationMs: Double?
     public var peaks: [Double]?
+    public var audioStatus: String?
+    public var audioError: String?
 
     public init(
         kind: String,
@@ -184,7 +186,9 @@ public struct AttachmentRef: Sendable, Hashable, Codable, Identifiable {
         dataUrl: String? = nil,
         transcript: String? = nil,
         durationMs: Double? = nil,
-        peaks: [Double]? = nil
+        peaks: [Double]? = nil,
+        audioStatus: String? = nil,
+        audioError: String? = nil
     ) {
         self.kind = kind
         self.path = path
@@ -197,6 +201,8 @@ public struct AttachmentRef: Sendable, Hashable, Codable, Identifiable {
         self.transcript = transcript
         self.durationMs = durationMs
         self.peaks = peaks
+        self.audioStatus = audioStatus
+        self.audioError = audioError
     }
 }
 
@@ -1112,7 +1118,9 @@ public enum TranscriptNormaliser {
                         dataUrl: item["dataUrl"]?.text,
                         transcript: item["transcript"]?.text ?? item["transcription"]?.text,
                         durationMs: item["durationMs"]?.double ?? item["duration_ms"]?.double,
-                        peaks: item["peaks"]?.array?.compactMap(\.double)
+                        peaks: item["peaks"]?.array?.compactMap(\.double),
+                        audioStatus: item["audioStatus"]?.text ?? item["audio_status"]?.text,
+                        audioError: item["audioError"]?.text ?? item["audio_error"]?.text
                     ))
                 }
             }

@@ -335,9 +335,35 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
   /* ========================== 2. USAGE REPORT PAGE ========================== */
   function ensureUsageState() {
     if (!state.usageRange) state.usageRange = '7d';
-    if (!state.usageFilters) state.usageFilters = { agentId: '', model: '', providerId: '', status: '' };
+    if (!state.usageFilters) state.usageFilters = { agentId: '', model: '', providerId: '', kind: '', role: '', status: '' };
     if (state.usageOffset == null) state.usageOffset = 0;
     if (!state.usageLimit) state.usageLimit = 25;
+  }
+
+  function adminKindLabel(kind) {
+    var k = String(kind || 'chat').toLowerCase();
+    var map = {
+      chat: ['主线程对话', 'Main Chat'],
+      subagent: ['工作子线程', 'Workers'],
+      worker: ['工作子线程', 'Workers'],
+      decision: ['智能决策', 'Decision'],
+      classifier: ['智能决策', 'Decision'],
+      routing: ['智能决策', 'Decision'],
+      sidecar: ['旁路快回复', 'Quick Sidecar'],
+      compaction: ['压缩摘要', 'Compaction'],
+      compact: ['压缩摘要', 'Compaction'],
+      summary: ['压缩摘要', 'Compaction'],
+      memory: ['记忆', 'Memory'],
+      voice: ['语音', 'Voice'],
+      'voice-call': ['语音', 'Voice'],
+      review: ['自动审查', 'Auto Review'],
+      suggestions: ['输入建议', 'Suggestions'],
+      proactive: ['主动互动', 'Proactive'],
+      automation: ['例行任务', 'Routine'],
+      title: ['标题', 'Title']
+    };
+    var hit = map[k];
+    return hit ? t(hit[0], hit[1]) : (kind || t('其他', 'Other'));
   }
 
   async function loadUsage() {
@@ -349,6 +375,8 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
     if (f.agentId) qs += '&agentId=' + encodeURIComponent(f.agentId);
     if (f.model) qs += '&model=' + encodeURIComponent(f.model);
     if (f.providerId) qs += '&providerId=' + encodeURIComponent(f.providerId);
+    if (f.kind) qs += '&kind=' + encodeURIComponent(f.kind);
+    if (f.role) qs += '&role=' + encodeURIComponent(f.role);
     if (f.status) qs += '&status=' + encodeURIComponent(f.status);
 
     var res = await Promise.all([
@@ -422,6 +450,38 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
     };
     var byModel = rep.byModel || rep.models || [];
     var csvUrl = '/admin/api/usage/export.csv?range=' + encodeURIComponent(state.usageRange);
+    if (f.agentId) csvUrl += '&agentId=' + encodeURIComponent(f.agentId);
+    if (f.model) csvUrl += '&model=' + encodeURIComponent(f.model);
+    if (f.providerId) csvUrl += '&providerId=' + encodeURIComponent(f.providerId);
+    if (f.kind) csvUrl += '&kind=' + encodeURIComponent(f.kind);
+    if (f.role) csvUrl += '&role=' + encodeURIComponent(f.role);
+    if (f.status) csvUrl += '&status=' + encodeURIComponent(f.status);
+    var kindSet = { chat: true, subagent: true, decision: true, sidecar: true, compaction: true, summary: true, voice: true, review: true };
+    (facets.kinds || facets.kind || []).forEach(function (k) { var v = typeof k === 'string' ? k : (k && (k.key || k.id || k.value)); if (v) kindSet[v] = true; });
+    var roleBreakdown = Array.isArray(rep.roleBreakdown) ? rep.roleBreakdown : [];
+    var roleCardsHtml = roleBreakdown.length > 0
+      ? '<div class="grid-4" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-bottom:14px">' +
+        roleBreakdown.map(function (rb) {
+          var isActive = f.role === rb.role;
+          var rTok = Number(rb.total || 0);
+          var rShare = Math.round(Number(rb.share || 0) * 100);
+          var rIn = Number(rb.input || 0);
+          var rCached = Number(rb.cached || 0);
+          var rCacheTxt = rb.cacheHitRate != null
+            ? (Math.round(Number(rb.cacheHitRate) * 100) + '%')
+            : (rIn > 0 ? (Math.round((rCached / rIn) * 100) + '%') : '—');
+          var rLatTxt = rb.avgDurationMs != null ? (Math.round(Number(rb.avgDurationMs)) + 'ms') : '—';
+          return '<button type="button" class="kpi-card" data-usage-role="' + esc(rb.role) + '" style="text-align:left;cursor:pointer;' + (isActive ? 'border-color:var(--accent);box-shadow:0 0 0 1px var(--accent);' : '') + '">' +
+            '<div class="row" style="justify-content:space-between;align-items:center">' +
+              '<span class="kpi-label">' + esc(t(rb.labelZh || rb.role, rb.labelEn || rb.role)) + '</span>' +
+              '<span class="badge">' + rShare + '%</span>' +
+            '</div>' +
+            '<div class="kpi-value" style="font-size:18px;margin-top:4px">' + esc(fmtTokenShort(rTok)) + ' <span style="font-size:11px;font-weight:500;color:var(--text-muted)">' + esc(fmtCostUsd(rb.cost)) + '</span></div>' +
+            '<div style="font-size:11px;color:var(--text-muted);margin-top:4px">' + esc(t('缓存 ', 'Cache ')) + esc(rCacheTxt) + ' · ' + esc(t('耗时 ', 'Lat ')) + esc(rLatTxt) + ' · ' + esc(String(rb.requests || 0)) + ' req</div>' +
+          '</button>';
+        }).join('') +
+        '</div>'
+      : '';
 
     var fmtTokenShort = function (n) {
       var v = Number(n || 0);
@@ -488,6 +548,7 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
         '<tr>' +
         '<td style="white-space:nowrap;font-size:12px">' + esc(fmtTime(r.createdAtMs || r.atMs)) + '</td>' +
         '<td class="mono" style="font-size:12px">' + esc(r.agentId || '-') + '</td>' +
+        '<td style="white-space:nowrap;font-size:12px"><span class="badge">' + esc(adminKindLabel(r.kind)) + '</span>' + (r.subagentId ? '<div class="mono" style="font-size:10px;color:var(--text-muted);margin-top:2px">' + esc(String(r.subagentId).slice(0, 12)) + '</div>' : '') + '</td>' +
         '<td class="mono" style="font-size:12px">' + esc(r.model || '-') + '</td>' +
         '<td style="font-size:12px">' + esc(r.providerId || '-') + '</td>' +
         '<td class="mono" title="' + esc(rIn.toLocaleString() + ' tokens') + '">' + esc(fmtTokenShort(rIn)) + '</td>' +
@@ -530,6 +591,9 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
       '<select class="select" id="usageFilterProvider" style="max-width:160px"><option value="">' + esc(t('全部服务商', 'All Providers')) + '</option>' +
       Object.keys(provSet).map(function (pid) { return '<option value="' + esc(pid) + '"' + (f.providerId === pid ? ' selected' : '') + '>' + esc(typeof provSet[pid] === 'string' ? provSet[pid] : pid) + '</option>'; }).join('') +
       '</select>' +
+      '<select class="select" id="usageFilterKind" style="max-width:140px"><option value="">' + esc(t('全部场景', 'All Scenes')) + '</option>' +
+      Object.keys(kindSet).map(function (k) { return '<option value="' + esc(k) + '"' + (f.kind === k ? ' selected' : '') + '>' + esc(adminKindLabel(k)) + '</option>'; }).join('') +
+      '</select>' +
       '<select class="select" id="usageFilterStatus" style="max-width:128px">' +
       '<option value=""' + (!f.status ? ' selected' : '') + '>' + esc(t('全部状态', 'All Status')) + '</option>' +
       '<option value="ok"' + (f.status === 'ok' ? ' selected' : '') + '>' + esc(t('成功', 'OK')) + '</option>' +
@@ -548,6 +612,8 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
       '<div class="kpi-card"><div class="kpi-label">' + esc(t('平均耗时', 'Avg Latency')) + '</div><div class="kpi-value">' + esc(fmtDurationMs(avgDur)) + '</div></div>' +
       '</div>' +
 
+      roleCardsHtml +
+
       '<div class="grid-2" style="margin-bottom:14px">' +
       '<div class="card"><div style="font-size:13.5px;font-weight:600;margin-bottom:10px">' + esc(t('Token 消耗趋势', 'Token Usage Trend')) + '</div>' + renderStackedBarChart(chartObj) + '</div>' +
       '<div class="card"><div style="font-size:13.5px;font-weight:600;margin-bottom:10px">' + esc(t('模型占比分布', 'Model Share')) + '</div>' + renderModelShareBars(byModel) + '</div>' +
@@ -563,10 +629,10 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
       '</div>' +
       '</div>' +
       '<div class="table-wrap"><table><thead><tr>' +
-      '<th>' + esc(t('时间', 'Time')) + '</th><th>Bot</th><th>' + esc(t('模型', 'Model')) + '</th><th>' + esc(t('服务商', 'Provider')) + '</th>' +
+      '<th>' + esc(t('时间', 'Time')) + '</th><th>Bot</th><th>' + esc(t('场景', 'Scene')) + '</th><th>' + esc(t('模型', 'Model')) + '</th><th>' + esc(t('服务商', 'Provider')) + '</th>' +
       '<th>Input</th><th>Output</th><th>' + esc(t('缓存命中率', 'Cache Hit')) + '</th><th>' + esc(t('费用', 'Cost')) + '</th><th>' + esc(t('首字延迟', 'TTFT')) + '</th><th>' + esc(t('Token 速度', 'Speed')) + '</th><th>' + esc(t('耗时', 'Latency')) + '</th><th>' + esc(t('状态', 'Status')) + '</th>' +
       '</tr></thead><tbody>' +
-      (rowsHtml || '<tr><td colspan="12" style="color:var(--text-muted);text-align:center;padding:24px">' + esc(t('当前筛选条件下暂无用量记录', 'No usage records for the current filter')) + '</td></tr>') +
+      (rowsHtml || '<tr><td colspan="13" style="color:var(--text-muted);text-align:center;padding:24px">' + esc(t('当前筛选条件下暂无用量记录', 'No usage records for the current filter')) + '</td></tr>') +
       '</tbody></table></div>' +
       '</div>' +
       '</section>'
@@ -594,11 +660,22 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
     bindFilter('usageFilterBot', 'agentId');
     bindFilter('usageFilterModel', 'model');
     bindFilter('usageFilterProvider', 'providerId');
+    bindFilter('usageFilterKind', 'kind');
     bindFilter('usageFilterStatus', 'status');
+
+    var roleBtns = document.querySelectorAll('[data-usage-role]');
+    for (var ri = 0; ri < roleBtns.length; ri++) {
+      roleBtns[ri].onclick = function () {
+        var rKey = this.getAttribute('data-usage-role') || '';
+        state.usageFilters.role = state.usageFilters.role === rKey ? '' : rKey;
+        state.usageOffset = 0;
+        if (typeof loadPageData === 'function') loadPageData('usage');
+      };
+    }
 
     var resetBtn = document.getElementById('usageResetFiltersBtn');
     if (resetBtn) resetBtn.onclick = function () {
-      state.usageFilters = { agentId: '', model: '', providerId: '', status: '' };
+      state.usageFilters = { agentId: '', model: '', providerId: '', kind: '', role: '', status: '' };
       state.usageOffset = 0;
       if (typeof loadPageData === 'function') loadPageData('usage');
     };

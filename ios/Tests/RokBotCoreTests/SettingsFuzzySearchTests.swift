@@ -63,5 +63,11 @@ struct SettingsFuzzySearchTests {
 
         // Negative noise test
         #expect(SearchScoring.rankSettings(query: "zzz-no-hit-xyz", isAdmin: true, isZh: true).isEmpty)
+
+        // Widget style settings searchable in Chinese and English
+        let widgetZh = SearchScoring.rankSettings(query: "小卡片", isAdmin: false, isZh: true)
+        #expect(widgetZh.contains { $0.id == "appearance.widgetStyle" && $0.destination == .widgetStyle })
+        let widgetEn = SearchScoring.rankSettings(query: "widget", isAdmin: false, isZh: false)
+        #expect(widgetEn.contains { $0.id == "appearance.widgetStyle" && $0.destination == .widgetStyle })
     }
 }

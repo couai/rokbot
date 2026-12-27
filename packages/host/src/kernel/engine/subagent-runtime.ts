@@ -33,6 +33,8 @@ export interface SubagentRecord {
   result?: string;
   error?: string;
   background: boolean;
+  origin?: 'chat' | 'voice';
+  voiceCallId?: string;
 }
 
 export interface SubagentOutcome {
@@ -59,6 +61,8 @@ export interface SubagentRegisterParams {
   prompt: string;
   model?: string;
   background: boolean;
+  origin?: 'chat' | 'voice';
+  voiceCallId?: string;
 }
 
 export type SubagentExecutor = (ctx: SubagentExecutionContext) => Promise<{
@@ -99,6 +103,8 @@ export class SubagentRuntime {
       startedAtMs,
       stepsCompleted: 0,
       background: params.background,
+      ...(params.origin ? { origin: params.origin } : {}),
+      ...(params.voiceCallId ? { voiceCallId: params.voiceCallId } : {}),
     };
 
     this.registry.set(id, record);

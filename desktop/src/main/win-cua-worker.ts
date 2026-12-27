@@ -11,8 +11,10 @@ interface PendingCall {
 
 const WINDOWS_WORKER_BOOTSTRAP = `
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[Console]::OutputEncoding = $utf8NoBom
+[Console]::InputEncoding = $utf8NoBom
+$OutputEncoding = $utf8NoBom
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
 $rbCode = @'
 using System;
@@ -297,7 +299,7 @@ export class WindowsCuaWorkerClient {
       this.stdoutBuf += chunk;
       let nl = this.stdoutBuf.indexOf('\n');
       while (nl !== -1) {
-        const line = this.stdoutBuf.slice(0, nl).trim();
+        const line = this.stdoutBuf.slice(0, nl).replace(/^\uFEFF/, '').trim();
         this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
         nl = this.stdoutBuf.indexOf('\n');
         if (!line) continue;

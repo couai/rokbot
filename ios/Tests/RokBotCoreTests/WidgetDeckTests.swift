@@ -174,6 +174,12 @@ struct WidgetDeckTests {
 
         let voice = RokBotDeepLink.parse(URL(string: "rokbot-local://agent/nova?voice=1&from=widget")!)
         #expect(voice == .agentVoice(id: "nova"))
+
+        let incoming = RokBotDeepLink.parse(URL(string: "rokbot-local://agent/nova?incomingCallId=inc-1")!)
+        #expect(incoming == .incomingCall(agentId: "nova", callId: "inc-1", autoAccept: false))
+
+        let accept = RokBotDeepLink.parse(URL(string: "rokbot-local://agent/nova?voice=1&incomingCallId=inc-1&callAction=accept")!)
+        #expect(accept == .incomingCall(agentId: "nova", callId: "inc-1", autoAccept: true))
     }
 
     @Test("Shared store round-trips snapshot cleanly")
@@ -222,5 +228,87 @@ struct WidgetDeckTests {
             context: "audio"
         )
         #expect(snap.context == "audio")
+    }
+
+    @Test("Decodes extended AgentActiveProgress and WidgetDeckProgress fields")
+    func decodesExtendedProgressFields() throws {
+        let raw = """
+        {
+          "kind": "workers",
+          "lane": "worker",
+          "workerModel": "gemini-2.5-pro",
+          "runningWorkers": 1,
+          "runningJobs": 2,
+          "pendingApprovals": 0,
+          "planStatus": "awaiting_approval",
+          "planTitle": "Ship v2",
+          "goalStatus": "active",
+          "goalRound": 3,
+          "goalMaxRounds": 10,
+          "touchedFilesCount": 4,
+          "lastVerificationPassed": true,
+          "liveStep": { "stepIndex": 5, "toolName": "box_exec", "detail": "pnpm test", "startedAtMs": 1766700000000 }
+        }
+        """
+        let json = try JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8))
+        let ap = try #require(AgentActiveProgress(json: json))
+        #expect(ap.kind == "workers")
+        #expect(ap.lane == "worker")
+        #expect(ap.workerModel == "gemini-2.5-pro")
+        #expect(ap.runningWorkers == 1)
+        #expect(ap.runningJobs == 2)
+        #expect(ap.planStatus == "awaiting_approval")
+        #expect(ap.goalRound == 3)
+        #expect(ap.goalMaxRounds == 10)
+        #expect(ap.touchedFilesCount == 4)
+        #expect(ap.lastVerificationPassed == true)
+        #expect(ap.liveStepIndex == 5)
+        #expect(ap.liveStepToolName == "box_exec")
+    }
+
+    @Test("WidgetStyleConfig persists in shared store and resolves all palettes")
+    func widgetStyleConfigAndPalette() {
+        let suite = "dev.rokbot.tests.widgetstyle.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        #expect(WidgetDeckSharedStore.loadStyle(suiteName: suite) == .default)
+
+        let custom = WidgetStyleConfig(
+            surfaceStyle: .tinted,
+            colorMode: .dark,
+            density: .compact,
+            showVoiceButton: false,
+            showPreview: false,
+            autoRotate: false
+        )
+        WidgetDeckSharedStore.saveStyle(custom, suiteName: suite)
+        #expect(WidgetDeckSharedStore.loadStyle(suiteName: suite) == custom)
+
+        let minLight = WidgetStylePalette.resolve(style: .default, heroColorKey: "blue", isSystemDark: false)
+        #expect(minLight.isDark == false)
+        #expect(minLight.cardBgHex == "#FFFFFF")
+
+        let forcedDark = WidgetStylePalette.resolve(
+            style: WidgetStyleConfig(surfaceStyle: .monochrome, colorMode: .dark),
+            heroColorKey: "blue",
+            isSystemDark: false
+        )
+        #expect(forcedDark.isDark == true)
+        #expect(forcedDark.cardBgHex == "#0B0B0D")
+
+        let forcedLight = WidgetStylePalette.resolve(
+            style: WidgetStyleConfig(surfaceStyle: .monochrome, colorMode: .light),
+            heroColorKey: "blue",
+            isSystemDark: true
+        )
+        #expect(forcedLight.isDark == false)
+        #expect(forcedLight.cardBgHex == "#F7F6F2")
+
+        let tinted = WidgetStylePalette.resolve(
+            style: WidgetStyleConfig(surfaceStyle: .tinted),
+            heroColorKey: "purple",
+            isSystemDark: false
+        )
+        #expect(tinted.cardBgHex != "#FFFFFF")
     }
 }

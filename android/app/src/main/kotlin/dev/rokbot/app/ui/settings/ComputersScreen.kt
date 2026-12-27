@@ -1,6 +1,10 @@
 package dev.rokbot.app.ui.settings
 
+import android.graphics.BitmapFactory
+import android.util.Base64
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -11,11 +15,16 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import dev.rokbot.app.data.model.BoxDiskPressure
 import dev.rokbot.app.data.model.ComputersListResponse
 import dev.rokbot.app.data.model.CuaDriverStatus
@@ -29,9 +38,13 @@ import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.RokBotPalette
 import dev.rokbot.app.ui.theme.tr
 import dev.rokbot.design.tokens.RokBotRadius
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.util.Locale
 
 @Composable
@@ -49,6 +62,19 @@ fun ComputersScreen(
     var computersRes by remember { mutableStateOf(ComputersListResponse()) }
     var cuaStatus by remember { mutableStateOf<CuaDriverStatus?>(null) }
     var busyNodeId by remember { mutableStateOf<String?>(null) }
+    var permBusyNodeId by remember { mutableStateOf<String?>(null) }
+    var screenshotsByNodeId by remember { mutableStateOf<Map<String, ImageBitmap>>(emptyMap()) }
+    var previewBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    var statusNotice by remember { mutableStateOf<String?>(null) }
+    val homeState by repository.homeState.collectAsState()
+    val hostSettings = homeState.hostSettings
+    val isAdmin = homeState.profile.role?.equals("admin", ignoreCase = true) == true
+
+    fun permLabel(mode: String): String = when (mode) {
+        "always" -> if (isZh) "始终允许" else "Always"
+        "never" -> if (isZh) "从不允许" else "Never"
+        else -> if (isZh) "每次询问" else "Ask"
+    }
 
     suspend fun refresh() {
         loading = true
@@ -116,6 +142,27 @@ fun ComputersScreen(
                 computersRes.diskPressure?.let { pressure ->
                     item {
                         DiskPressurePillCard(pressure = pressure, isZh = isZh)
+                    }
+                }
+
+                statusNotice?.let { notice ->
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(RokBotRadius.pill),
+                            color = colors.bgPaper,
+                            border = BorderStroke(0.8.dp, colors.border),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(notice, color = colors.textSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                TextButton(onClick = { statusNotice = null }) {
+                                    Text(tr("关闭", "Dismiss"), fontSize = 11.sp)
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -244,18 +291,92 @@ fun ComputersScreen(
                                             )
                                         }
                                     }
-                                    if (node.connected && !node.id.startsWith("boxd")) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(start = 46.dp, end = 14.dp, bottom = 10.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
+                                    val isBoxd = node.id == "boxd-primary" || node.id.startsWith("boxd")
+                                    val currentPerm = hostSettings.localToolPermissionByMachineId[node.id]
+                                        ?: node.localToolPermission
+                                        ?: hostSettings.localToolPermission
+                                    val canEditPerm = isAdmin || (!isBoxd && node.id != "local-virtual" && node.id != "host-local")
+                                    var permMenuExpanded by remember(node.id) { mutableStateOf(false) }
+
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 46.dp, end = 14.dp, bottom = 10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box {
+                                            OutlinedButton(
+                                                onClick = { permMenuExpanded = true },
+                                                enabled = canEditPerm && permBusyNodeId != node.id,
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.height(30.dp)
+                                            ) {
+                                                Text(permLabel(currentPerm), fontSize = 11.5.sp)
+                                                Icon(Icons.Rounded.ArrowDropDown, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            }
+                                            DropdownMenu(
+                                                expanded = permMenuExpanded,
+                                                onDismissRequest = { permMenuExpanded = false }
+                                            ) {
+                                                listOf("ask", "always", "never").forEach { mode ->
+                                                    DropdownMenuItem(
+                                                        text = { Text(permLabel(mode)) },
+                                                        onClick = {
+                                                            permMenuExpanded = false
+                                                            permBusyNodeId = node.id
+                                                            scope.launch {
+                                                                runCatching {
+                                                                    repository.updateHostSettingsPatch(buildJsonObject {
+                                                                        put("localToolPermission", mode)
+                                                                        put("localToolPermissionMachineId", node.id)
+                                                                    })
+                                                                }.onSuccess {
+                                                                    computersRes = computersRes.copy(
+                                                                        computers = computersRes.computers.map { item ->
+                                                                            if (item.id == node.id) item.copy(localToolPermission = mode) else item
+                                                                        }
+                                                                    )
+                                                                    statusNotice = if (isZh) {
+                                                                        "${node.label.ifBlank { node.id }} 执行权限已设为「${permLabel(mode)}」"
+                                                                    } else {
+                                                                        "${node.label.ifBlank { node.id }} permission set to ${permLabel(mode)}"
+                                                                    }
+                                                                }.onFailure { err ->
+                                                                    statusNotice = err.message ?: (if (isZh) "更新权限失败" else "Failed to update permission")
+                                                                }
+                                                                permBusyNodeId = null
+                                                            }
+                                                        }
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        if (node.connected && !isBoxd) {
                                             OutlinedButton(
                                                 onClick = {
                                                     busyNodeId = node.id
                                                     scope.launch {
-                                                        repository.api.testComputerObserve(node.id)
+                                                        val res = repository.api.captureComputerScreenshot(node.id)
+                                                        if (!res.ok) {
+                                                            statusNotice = res.error ?: (if (isZh) "截屏失败" else "Screenshot failed")
+                                                        } else if (!res.screenshotBase64.isNullOrBlank()) {
+                                                            val decoded = withContext(Dispatchers.Default) {
+                                                                runCatching {
+                                                                    val bytes = Base64.decode(res.screenshotBase64, Base64.DEFAULT)
+                                                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                                                                }.getOrNull()
+                                                            }
+                                                            if (decoded != null) {
+                                                                screenshotsByNodeId = screenshotsByNodeId + (node.id to decoded)
+                                                                statusNotice = if (isZh) "已获取屏幕截图" else "Screenshot captured"
+                                                            } else {
+                                                                statusNotice = if (isZh) "截图解码失败" else "Failed to decode screenshot"
+                                                            }
+                                                        } else {
+                                                            statusNotice = if (isZh) "未返回屏幕截图" else "No screenshot returned"
+                                                        }
                                                         busyNodeId = null
                                                     }
                                                 },
@@ -263,7 +384,9 @@ fun ComputersScreen(
                                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                                                 modifier = Modifier.height(30.dp)
                                             ) {
-                                                Text(tr("观测屏幕", "Observe"), fontSize = 11.5.sp)
+                                                Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(14.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(tr("截屏", "Screenshot"), fontSize = 11.5.sp)
                                             }
                                             OutlinedButton(
                                                 onClick = {
@@ -281,6 +404,44 @@ fun ComputersScreen(
                                             ) {
                                                 Text(tr("急停", "Stop"), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                                             }
+                                        }
+                                    }
+
+                                    screenshotsByNodeId[node.id]?.let { shotBmp ->
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 46.dp, end = 14.dp, bottom = 12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = tr("屏幕截图", "Screenshot"),
+                                                    color = colors.textMuted,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                IconButton(
+                                                    onClick = { screenshotsByNodeId = screenshotsByNodeId - node.id },
+                                                    modifier = Modifier.size(24.dp)
+                                                ) {
+                                                    Icon(Icons.Rounded.Close, contentDescription = tr("关闭截图", "Close screenshot"), tint = colors.textMuted, modifier = Modifier.size(16.dp))
+                                                }
+                                            }
+                                            Image(
+                                                bitmap = shotBmp,
+                                                contentDescription = "${node.label} screenshot",
+                                                contentScale = ContentScale.Fit,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(max = 190.dp)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .clickable { previewBitmap = shotBmp }
+                                            )
                                         }
                                     }
                                     if (idx < computersRes.computers.lastIndex) InsetDivider()
@@ -339,6 +500,34 @@ fun ComputersScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    previewBitmap?.let { bmp ->
+        Dialog(onDismissRequest = { previewBitmap = null }) {
+            Surface(
+                shape = RoundedCornerShape(RokBotRadius.card),
+                color = colors.bgPaper,
+                border = BorderStroke(0.8.dp, colors.border)
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text(tr("屏幕截图", "Screenshot"), color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                        IconButton(onClick = { previewBitmap = null }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Rounded.Close, contentDescription = tr("关闭", "Close"), tint = colors.textSecondary)
+                        }
+                    }
+                    Image(
+                        bitmap = bmp,
+                        contentDescription = tr("屏幕截图", "Screenshot"),
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 520.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                    )
                 }
             }
         }

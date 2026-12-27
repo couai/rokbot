@@ -633,6 +633,61 @@ object TranscriptNormalizer {
         val text: String
     )
 
+    enum class PreviewMediaKind {
+        VOICE,
+        VOICE_CALL,
+        IMAGE,
+        VIDEO,
+        FILE;
+
+        companion object {
+            fun fromAttachmentKind(raw: String?): PreviewMediaKind = when (raw?.lowercase()) {
+                "audio", "voice", "voice-memo", "voice_memo" -> VOICE
+                "voice-call", "voice_call" -> VOICE_CALL
+                "image", "photo" -> IMAGE
+                "video" -> VIDEO
+                else -> FILE
+            }
+        }
+    }
+
+    data class ParsedRichPreview(
+        val mediaKind: PreviewMediaKind? = null,
+        val mediaCount: Int? = null,
+        val toneTags: List<String> = emptyList(),
+        val body: String = ""
+    )
+
+    private const val PREVIEW_PROSODY_WORDS =
+        "whisper|whispering|soft|softly|gentle|gently|happy|cheerful|excited|laugh|laughing|chuckle|chuckling|giggle|sigh|sighing|sad|angry|calm|serious|nervous|surprised|sarcastic|playful|tired|warm|warmly|pause|break|gasp|sob|yawn|hum|singing"
+
+    private val PREVIEW_BR_REGEX = Regex("<br\\s*/?>", RegexOption.IGNORE_CASE)
+    private val PREVIEW_VOICE_CALL_PREFIX_REGEX = Regex(
+        "^\\[(?:voice\\s*call(?:\\s*receipt)?|语音通话)(?:\\s*[:：]\\s*([^\\]]+))?]\\s*[:：]?\\s*",
+        RegexOption.IGNORE_CASE
+    )
+    private val PREVIEW_VOICE_PREFIX_REGEX = Regex(
+        "^\\[(?:voice\\s*note|voice\\s*memo|voice|audio|语音|语音条|语音消息)](?:\\s*[×x]\\s*(\\d+))?\\s*[:：]?\\s*",
+        RegexOption.IGNORE_CASE
+    )
+    private val PREVIEW_IMAGE_PREFIX_REGEX = Regex(
+        "^\\[(?:image|photo|图片)](?:\\s*[×x]\\s*(\\d+))?\\s*[:：]?\\s*",
+        RegexOption.IGNORE_CASE
+    )
+    private val PREVIEW_VIDEO_PREFIX_REGEX = Regex(
+        "^\\[(?:video|视频)](?:\\s*[×x]\\s*(\\d+))?\\s*[:：]?\\s*",
+        RegexOption.IGNORE_CASE
+    )
+    private val PREVIEW_FILE_PREFIX_REGEX = Regex(
+        "^\\[(?:file|attachment|文件|附件)](?:\\s*[×x]\\s*(\\d+))?\\s*[:：]?\\s*",
+        RegexOption.IGNORE_CASE
+    )
+    private val PREVIEW_LEADING_TONE_REGEX = Regex(
+        "^(?:\\[([\\u4e00-\\u9fff]{1,6})](?!\\()|\\[($PREVIEW_PROSODY_WORDS)](?!\\()|\\(($PREVIEW_PROSODY_WORDS)\\))\\s*",
+        RegexOption.IGNORE_CASE
+    )
+    private val PREVIEW_TRUNCATED_LINK_REGEX = Regex("\\[([^\\]]+)]\\([^)\\n]*$")
+
     private val PREVIEW_FENCED_BLOCK_REGEX = Regex("```[\\s\\S]*?```")
     private val PREVIEW_FENCE_MARKER_REGEX = Regex("```[^\\n]*\\n?|```")
     private val PREVIEW_FENCE_OPEN_REGEX = Regex("```[^\\n]*\\n?")
@@ -675,12 +730,14 @@ object TranscriptNormalizer {
         val noThink = stripThinkingTags(raw)
         if (noThink.isBlank()) return ""
         var text = noThink
+            .replace(PREVIEW_BR_REGEX, " ")
             .replace(PREVIEW_FENCED_BLOCK_REGEX) { match ->
                 match.value.replace(PREVIEW_FENCE_MARKER_REGEX, " ")
             }
             .replace(PREVIEW_FENCE_OPEN_REGEX, " ")
             .replace(PREVIEW_IMAGE_REGEX, "$1")
             .replace(PREVIEW_LINK_REGEX, "$1")
+            .replace(PREVIEW_TRUNCATED_LINK_REGEX, "$1")
             .replace(PREVIEW_BLOCK_PREFIX_REGEX, "")
             .replace(PREVIEW_MULTI_SPACE_REGEX, " ")
             .trim()
@@ -732,6 +789,99 @@ object TranscriptNormalizer {
             out.add(RichPreviewToken(RichPreviewSpanKind.TEXT, clean.substring(last)))
         }
         return out
+    }
+
+    private fun stripLeadingMediaPrefix(raw: String): Triple<PreviewMediaKind?, Int?, String> {
+        val trimmed = raw.trimStart()
+        PREVIEW_VOICE_CALL_PREFIX_REGEX.find(trimmed)?.let { m ->
+            val inner = m.groupValues.getOrNull(1)?.trim().orEmpty()
+            val trailing = trimmed.substring(m.range.last + 1).trimStart()
+            val rest = if (inner.isNotEmpty() && trailing.isNotEmpty()) "$inner $trailing" else inner.ifEmpty { trailing }
+            return Triple(PreviewMediaKind.VOICE_CALL, null, rest)
+        }
+        val specs = listOf(
+            PREVIEW_VOICE_PREFIX_REGEX to PreviewMediaKind.VOICE,
+            PREVIEW_IMAGE_PREFIX_REGEX to PreviewMediaKind.IMAGE,
+            PREVIEW_VIDEO_PREFIX_REGEX to PreviewMediaKind.VIDEO,
+            PREVIEW_FILE_PREFIX_REGEX to PreviewMediaKind.FILE
+        )
+        for ((rx, kind) in specs) {
+            rx.find(trimmed)?.let { m ->
+                val count = m.groupValues.getOrNull(1)?.toIntOrNull()?.takeIf { it > 1 }
+                val rest = trimmed.substring(m.range.last + 1).trimStart()
+                return Triple(kind, count, rest)
+            }
+        }
+        return Triple(null, null, raw)
+    }
+
+    private fun extractLeadingToneTags(raw: String, max: Int = 2): Pair<List<String>, String> {
+        val tags = ArrayList<String>()
+        var rest = raw.trimStart()
+        while (tags.size < max && rest.isNotEmpty()) {
+            val m = PREVIEW_LEADING_TONE_REGEX.find(rest) ?: break
+            val label = (1..3).firstNotNullOfOrNull { idx -> m.groupValues.getOrNull(idx)?.trim()?.takeIf { it.isNotEmpty() } }
+                ?: break
+            tags.add(label)
+            rest = rest.substring(m.range.last + 1).trimStart()
+        }
+        return tags to rest
+    }
+
+    /** Parses a raw single-line snippet into structured media badge, leading prosody tags, and normalized body. */
+    fun parseRichPreviewText(raw: String): ParsedRichPreview {
+        val (kind, count, stripped) = stripLeadingMediaPrefix(raw)
+        val noThink = stripThinkingTags(stripped).replace(PREVIEW_BR_REGEX, " ").trimStart()
+        val (tones, rest) = extractLeadingToneTags(noThink)
+        return ParsedRichPreview(
+            mediaKind = kind,
+            mediaCount = count,
+            toneTags = tones,
+            body = normalizeInlineRichPreview(rest)
+        )
+    }
+
+    /** Parses an agent's sidebar preview cleanly across attachment captions, voice notes, and text messages. */
+    fun parseRichPreview(
+        agent: AgentSummary,
+        groupKey: HomeGroupKey,
+        @Suppress("UNUSED_PARAMETER") allAgents: List<AgentSummary>,
+        isZh: Boolean
+    ): ParsedRichPreview {
+        if (groupKey == HomeGroupKey.PENDING) {
+            val label = when (agent.pendingAction?.kind) {
+                "approval" -> if (isZh) "需要你审批操作" else "Approval required"
+                "question" -> if (isZh) "等待你回答问题" else "Waiting for your answer"
+                else -> if (isZh) "需要你的确认" else "Needs your attention"
+            }
+            return ParsedRichPreview(body = label)
+        }
+        val le = agent.lastEntry
+        if (le != null) {
+            if (le.kind == "attachment") {
+                val count = le.count ?: 1
+                val firstKind = le.kinds.firstOrNull()?.kind ?: "file"
+                val mediaKind = PreviewMediaKind.fromAttachmentKind(firstKind)
+                val rawPrev = agent.lastMessagePreview?.trim().orEmpty()
+                val (_, _, stripped) = stripLeadingMediaPrefix(rawPrev)
+                val noThink = stripThinkingTags(stripped).replace(PREVIEW_BR_REGEX, " ").trimStart()
+                val (tones, rest) = extractLeadingToneTags(noThink)
+                return ParsedRichPreview(
+                    mediaKind = mediaKind,
+                    mediaCount = if (count > 1) count else null,
+                    toneTags = tones,
+                    body = normalizeInlineRichPreview(rest)
+                )
+            }
+            if (le.kind == "text" && !le.text.isNullOrBlank()) {
+                return parseRichPreviewText(le.text)
+            }
+        }
+        val raw = agent.lastMessagePreview?.takeIf { it.isNotBlank() }
+            ?: agent.title.takeIf { it.isNotBlank() }
+            ?: agent.description.takeIf { it.isNotBlank() }
+            ?: (if (isZh) "开始对话" else "Start a conversation")
+        return parseRichPreviewText(raw)
     }
 
     /** Strips raw Markdown syntax for clean single-line previews in Home rows and Search snippets. */

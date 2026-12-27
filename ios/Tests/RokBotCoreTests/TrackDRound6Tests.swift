@@ -213,5 +213,38 @@ struct TrackDRound6Tests {
         #expect(truncatedBold.normalizedRichPreviewMarkdown == "**杭州今天阴有雨**")
         let danglingTrailing = "杭州天气 **"
         #expect(danglingTrailing.normalizedRichPreviewMarkdown == "杭州天气")
+        let truncatedLink = "<think>hmm</think>看这里<br>[文档](https://example.com/lo"
+        #expect(truncatedLink.normalizedRichPreviewMarkdown == "看这里 文档")
+    }
+
+    @Test("Rich preview parser extracts voice/media badges, prosody tone tags, and preserves transcripts")
+    func parsedRichPreview() {
+        let voiceEcho = PreviewRichParser.parse("[Voice note]: [轻快]第二条来了，听听看")
+        #expect(voiceEcho.mediaKind == .voice)
+        #expect(voiceEcho.toneTags == ["轻快"])
+        #expect(voiceEcho.body == "第二条来了，听听看")
+
+        let whisper = PreviewRichParser.parse("[小声呢喃] 对不起嘛……刚才是我")
+        #expect(whisper.mediaKind == nil)
+        #expect(whisper.toneTags == ["小声呢喃"])
+        #expect(whisper.body == "对不起嘛……刚才是我")
+
+        var voiceAgent = AgentSummary(id: "v1", name: "VoiceBot")
+        voiceAgent.lastEntryAttachmentCount = 1
+        voiceAgent.lastEntryAttachmentKind = "audio"
+        voiceAgent.lastMessagePreview = "[轻快]第二条来了"
+        let voiceParsed = voiceAgent.parsedRichPreview
+        #expect(voiceParsed.mediaKind == .voice)
+        #expect(voiceParsed.toneTags == ["轻快"])
+        #expect(voiceParsed.body == "第二条来了")
+
+        var imgAgent = AgentSummary(id: "i1", name: "PhotoBot")
+        imgAgent.lastEntryAttachmentCount = 3
+        imgAgent.lastEntryAttachmentKind = "image"
+        imgAgent.lastMessagePreview = "7 张实机配图"
+        let imgParsed = imgAgent.parsedRichPreview
+        #expect(imgParsed.mediaKind == .image)
+        #expect(imgParsed.mediaCount == 3)
+        #expect(imgParsed.body == "7 张实机配图")
     }
 }

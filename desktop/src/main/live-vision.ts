@@ -30,13 +30,15 @@ export interface LiveScreenVisionOptions {
   byteDiffThreshold?: number;
   changedRatioThreshold?: number;
   fingerprintSamples?: number;
+  noteRefreshMs?: number;
   now?: () => number;
 }
 
 export const DEFAULT_LIVE_VISION_MIN_INTERVAL_MS = 1000;
-export const DEFAULT_LIVE_VISION_MAX_FRAMES = 60;
+export const DEFAULT_LIVE_VISION_MAX_FRAMES = 3600;
 export const DEFAULT_LIVE_VISION_BYTE_THRESHOLD = 8;
 export const DEFAULT_LIVE_VISION_CHANGED_RATIO = 0.005;
+export const DEFAULT_LIVE_VISION_NOTE_REFRESH_MS = 30_000;
 
 /**
  * Samples decoded image bytes into a fixed-length fingerprint for fast frame-diff deduplication.
@@ -111,6 +113,7 @@ export class LiveScreenVisionController {
   private readonly byteDiffThreshold: number;
   private readonly changedRatioThreshold: number;
   private readonly fingerprintSamples: number;
+  private readonly noteRefreshMs: number;
   private readonly now: () => number;
 
   private activeCallId: string | null = null;
@@ -118,8 +121,10 @@ export class LiveScreenVisionController {
   private lastCaptureAtMs: number | null = null;
   private lastFingerprint: Uint8Array | null = null;
   private lastRawLen: number | null = null;
-  private deliveredNotes = new Set<string>();
+  private lastDeliveredNote: string | null = null;
+  private lastDeliveredNoteAtMs: number | null = null;
   private inFlight = false;
+  private inFlightPromise: Promise<LiveVisionFrameResponse> | null = null;
   private epoch = 0;
 
   constructor(opts: LiveScreenVisionOptions) {
@@ -130,6 +135,7 @@ export class LiveScreenVisionController {
     this.byteDiffThreshold = opts.byteDiffThreshold ?? DEFAULT_LIVE_VISION_BYTE_THRESHOLD;
     this.changedRatioThreshold = opts.changedRatioThreshold ?? DEFAULT_LIVE_VISION_CHANGED_RATIO;
     this.fingerprintSamples = Math.max(64, opts.fingerprintSamples ?? 1024);
+    this.noteRefreshMs = Math.max(1000, opts.noteRefreshMs ?? DEFAULT_LIVE_VISION_NOTE_REFRESH_MS);
     this.now = opts.now ?? (() => Date.now());
   }
 
@@ -140,7 +146,9 @@ export class LiveScreenVisionController {
     this.lastCaptureAtMs = null;
     this.lastFingerprint = null;
     this.lastRawLen = null;
-    this.deliveredNotes.clear();
+    this.lastDeliveredNote = null;
+    this.lastDeliveredNoteAtMs = null;
+    this.inFlightPromise = null;
   }
 
   getFrameCount(): number {
@@ -158,82 +166,123 @@ export class LiveScreenVisionController {
     }
     const ts = this.now();
     if (this.inFlight) {
-      return { ok: true, images: [], skippedReason: 'in_flight', frameCount: this.frameCount, capturedAtMs: ts };
+      if (!params.force) {
+        return { ok: true, images: [], skippedReason: 'in_flight', frameCount: this.frameCount, capturedAtMs: ts };
+      }
+      const pending = this.inFlightPromise;
+      const waitEpoch = this.epoch;
+      if (pending) {
+        const res = await pending.catch(() => null);
+        if (waitEpoch !== this.epoch) {
+          return { ok: true, images: [], skippedReason: 'capture_failed', frameCount: this.frameCount, capturedAtMs: this.now() };
+        }
+        if (
+          res &&
+          res.ok &&
+          res.images.length > 0 &&
+          this.now() - res.capturedAtMs <= 250 &&
+          (params.includeContext === false || res.note !== undefined)
+        ) {
+          return res;
+        }
+      }
+      if (this.inFlight) {
+        return { ok: true, images: [], skippedReason: 'in_flight', frameCount: this.frameCount, capturedAtMs: this.now() };
+      }
     }
+    const reqTs = this.now();
     if (!params.force && this.frameCount >= this.maxFramesPerCall) {
-      return { ok: true, images: [], skippedReason: 'budget_exhausted', frameCount: this.frameCount, capturedAtMs: ts };
+      return { ok: true, images: [], skippedReason: 'budget_exhausted', frameCount: this.frameCount, capturedAtMs: reqTs };
     }
     if (
       !params.force &&
       this.lastCaptureAtMs !== null &&
-      ts - this.lastCaptureAtMs < this.minIntervalMs
+      reqTs - this.lastCaptureAtMs < this.minIntervalMs
     ) {
-      return { ok: true, images: [], skippedReason: 'rate_limited', frameCount: this.frameCount, capturedAtMs: ts };
+      return { ok: true, images: [], skippedReason: 'rate_limited', frameCount: this.frameCount, capturedAtMs: reqTs };
     }
 
     const myEpoch = this.epoch;
     this.inFlight = true;
-    try {
-      const [shot, ctx] = await Promise.all([
-        this.captureScreenFn(),
-        params.includeContext !== false && this.readContextFn
-          ? this.readContextFn().catch(() => null)
-          : Promise.resolve(null),
-      ]);
-      if (myEpoch !== this.epoch) {
-        return { ok: true, images: [], skippedReason: 'capture_failed', frameCount: this.frameCount, capturedAtMs: ts };
-      }
-
-      const formattedNote = formatLiveVisionContextNote(ctx);
-      const isNewNote = Boolean(formattedNote && !this.deliveredNotes.has(formattedNote));
-
-      if (!shot || !shot.base64) {
-        if (isNewNote) {
-          this.deliveredNotes.add(formattedNote);
-          return { ok: true, images: [], note: formattedNote, frameCount: this.frameCount, capturedAtMs: ts };
+    let workPromise: Promise<LiveVisionFrameResponse> | null = null;
+    workPromise = (async (): Promise<LiveVisionFrameResponse> => {
+      try {
+        const [shot, ctx] = await Promise.all([
+          this.captureScreenFn(),
+          params.includeContext !== false && this.readContextFn
+            ? this.readContextFn().catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        if (myEpoch !== this.epoch) {
+          return { ok: true, images: [], skippedReason: 'capture_failed', frameCount: this.frameCount, capturedAtMs: reqTs };
         }
-        return { ok: false, images: [], skippedReason: 'capture_failed', frameCount: this.frameCount, capturedAtMs: ts };
-      }
 
-      const rawBytes = Buffer.from(shot.base64, 'base64');
-      const fp = computeFrameFingerprint(rawBytes, this.fingerprintSamples);
-      const sizeDelta =
-        this.lastRawLen === null || this.lastRawLen === 0
-          ? 1
-          : Math.abs(rawBytes.length - this.lastRawLen) / this.lastRawLen;
-      const frameChanged =
-        params.force ||
-        sizeDelta > 0.015 ||
-        hasSignificantFrameChange(this.lastFingerprint, fp, this.byteDiffThreshold, this.changedRatioThreshold);
+        const formattedNote = formatLiveVisionContextNote(ctx);
+        const noteChanged = Boolean(
+          formattedNote &&
+            (params.force ||
+              formattedNote !== this.lastDeliveredNote ||
+              this.lastDeliveredNoteAtMs === null ||
+              reqTs - this.lastDeliveredNoteAtMs >= this.noteRefreshMs),
+        );
 
-      if (!frameChanged && !isNewNote) {
-        this.lastCaptureAtMs = ts;
-        return { ok: true, images: [], skippedReason: 'unchanged', frameCount: this.frameCount, capturedAtMs: ts };
-      }
+        if (!shot || !shot.base64) {
+          if (noteChanged) {
+            this.lastDeliveredNote = formattedNote;
+            this.lastDeliveredNoteAtMs = reqTs;
+            return { ok: true, images: [], note: formattedNote, frameCount: this.frameCount, capturedAtMs: reqTs };
+          }
+          return { ok: false, images: [], skippedReason: 'capture_failed', frameCount: this.frameCount, capturedAtMs: reqTs };
+        }
 
-      const images: string[] = [];
-      if (frameChanged) {
-        this.frameCount += 1;
-        this.lastCaptureAtMs = ts;
-        this.lastFingerprint = fp;
-        this.lastRawLen = rawBytes.length;
-        images.push(`data:${shot.mimeType};base64,${shot.base64}`);
-      }
-      if (isNewNote) {
-        this.deliveredNotes.add(formattedNote);
-      }
+        const rawBytes = Buffer.from(shot.base64, 'base64');
+        const fp = computeFrameFingerprint(rawBytes, this.fingerprintSamples);
+        const sizeDelta =
+          this.lastRawLen === null || this.lastRawLen === 0
+            ? 1
+            : Math.abs(rawBytes.length - this.lastRawLen) / this.lastRawLen;
+        const frameChanged = Boolean(
+          params.force ||
+            sizeDelta > 0.015 ||
+            hasSignificantFrameChange(this.lastFingerprint, fp, this.byteDiffThreshold, this.changedRatioThreshold),
+        );
 
-      return {
-        ok: true,
-        images,
-        ...(isNewNote ? { note: formattedNote } : {}),
-        frameCount: this.frameCount,
-        capturedAtMs: ts,
-      };
-    } catch {
-      return { ok: false, images: [], skippedReason: 'capture_failed', frameCount: this.frameCount, capturedAtMs: ts };
-    } finally {
-      this.inFlight = false;
-    }
+        if (!frameChanged && !noteChanged) {
+          this.lastCaptureAtMs = reqTs;
+          return { ok: true, images: [], skippedReason: 'unchanged', frameCount: this.frameCount, capturedAtMs: reqTs };
+        }
+
+        const images: string[] = [];
+        if (frameChanged) {
+          this.frameCount += 1;
+          this.lastCaptureAtMs = reqTs;
+          this.lastFingerprint = fp;
+          this.lastRawLen = rawBytes.length;
+          images.push(`data:${shot.mimeType};base64,${shot.base64}`);
+        }
+        const shouldAttachNote = Boolean(formattedNote && (frameChanged || noteChanged));
+        if (shouldAttachNote) {
+          this.lastDeliveredNote = formattedNote;
+          this.lastDeliveredNoteAtMs = reqTs;
+        }
+
+        return {
+          ok: true,
+          images,
+          ...(shouldAttachNote ? { note: formattedNote } : {}),
+          frameCount: this.frameCount,
+          capturedAtMs: reqTs,
+        };
+      } catch {
+        return { ok: false, images: [], skippedReason: 'capture_failed', frameCount: this.frameCount, capturedAtMs: reqTs };
+      } finally {
+        this.inFlight = false;
+        if (this.inFlightPromise === workPromise) {
+          this.inFlightPromise = null;
+        }
+      }
+    })();
+    this.inFlightPromise = workPromise;
+    return await workPromise;
   }
 }

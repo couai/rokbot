@@ -1,9 +1,14 @@
 package dev.rokbot.app
 
+import dev.rokbot.app.data.model.TranscriptEntry
 import dev.rokbot.app.ui.chat.buildTranscriptSeekSpans
 import dev.rokbot.app.ui.chat.resolveActiveSeekSpanIndex
 import dev.rokbot.app.ui.chat.resolveSeekSpanIndexForCharOffset
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -78,5 +83,55 @@ class VoiceMemoSeekTest {
         assertEquals(spans.lastIndex, resolveActiveSeekSpanIndex(spans, 1f))
         assertEquals(spans.lastIndex, resolveActiveSeekSpanIndex(spans, 1.5f))
         assertEquals(1, resolveActiveSeekSpanIndex(spans, spans[1].startFraction + 0.01f))
+    }
+
+    @Test
+    fun allAttachments_parsesAudioStatusAndErrorWithoutPath() {
+        val synthEntry = TranscriptEntry(
+            kind = "send-message",
+            id = "voice-synth-1",
+            voiceMemo = true,
+            message = buildJsonObject {
+                put("type", "voice")
+                put("voice_memo", true)
+                put("attachments", buildJsonArray {
+                    add(buildJsonObject {
+                        put("kind", "audio")
+                        put("fileName", "voice-synth-1.mp3")
+                        put("mimeType", "audio/mpeg")
+                        put("durationMs", 2500L)
+                        put("transcript", "Synthesizing")
+                        put("audioStatus", "synthesizing")
+                    })
+                })
+            }
+        )
+        val synthAtt = synthEntry.allAttachments().single()
+        assertNull(synthAtt.resolvedPath)
+        assertEquals("synthesizing", synthAtt.resolvedAudioStatus)
+        assertNull(synthAtt.resolvedAudioError)
+
+        val failEntry = TranscriptEntry(
+            kind = "send-message",
+            id = "voice-fail-1",
+            voiceMemo = true,
+            message = buildJsonObject {
+                put("type", "voice")
+                put("voice_memo", true)
+                put("attachments", buildJsonArray {
+                    add(buildJsonObject {
+                        put("kind", "audio")
+                        put("fileName", "voice-fail-1.mp3")
+                        put("transcript", "Failed")
+                        put("audio_status", "FAILED")
+                        put("audio_error", "HTTP 401")
+                    })
+                })
+            }
+        )
+        val failAtt = failEntry.allAttachments().single()
+        assertNull(failAtt.resolvedPath)
+        assertEquals("failed", failAtt.resolvedAudioStatus)
+        assertEquals("HTTP 401", failAtt.resolvedAudioError)
     }
 }

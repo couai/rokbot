@@ -47,6 +47,9 @@ public class BotContextActivity extends Activity {
     private LinearLayout mBody;
     private boolean mLoading = false;
     private boolean mCompacting = false;
+    private boolean mSlimming = false;
+    private String mBusyWorkerId = null;
+    private String mSelectedWorkerId = null;
     private volatile boolean mDestroyed = false;
     private final Handler mMain = new Handler(Looper.getMainLooper());
 
@@ -119,7 +122,7 @@ public class BotContextActivity extends Activity {
 
         new Thread(() -> {
             try {
-                JSONObject res = HostApiClient.getAgentContext(this, mAgentId, true);
+                JSONObject res = HostApiClient.getAgentContext(this, mAgentId, true, mSelectedWorkerId);
                 BotContextModel.ContextSnapshot snap = BotContextModel.parseSnapshot(res);
                 if (mDestroyed) return;
                 mMain.post(() -> {
@@ -163,20 +166,168 @@ public class BotContextActivity extends Activity {
         UiChrome.Palette p = UiChrome.palette(this);
         boolean zh = Localize.isChinese(this);
 
+        BotContextModel.WorkerSnapshot activeWorker = null;
+        if (mSelectedWorkerId != null && snap.workers != null) {
+            for (BotContextModel.WorkerSnapshot w : snap.workers) {
+                if (mSelectedWorkerId.equals(w.subagentId)) {
+                    activeWorker = w;
+                    break;
+                }
+            }
+            if (activeWorker == null) {
+                mSelectedWorkerId = null;
+            }
+        }
+        BotContextModel.ContextSnapshot displaySnap = activeWorker != null ? workerDisplaySnapshot(snap, activeWorker) : snap;
+
+        if (snap.workers != null && !snap.workers.isEmpty()) {
+            mBody.addView(buildAggregateAndSwitcher(snap, p, zh));
+            addGap(mBody, 12);
+        }
+
         // 1. Magpie-style Context Window Card
-        mBody.addView(buildSummaryCard(snap, p, zh));
+        mBody.addView(buildSummaryCard(displaySnap, activeWorker, p, zh));
         addGap(mBody, 12);
 
         // 2. Backend Compaction Threshold + Manual Force Compact Card
         mBody.addView(buildCompactionCard(snap, p, zh));
         addGap(mBody, 12);
 
+        // 2.5. Legacy Tool Context Slimming Card
+        if (activeWorker == null && snap.legacyToolBloat != null && snap.legacyToolBloat.toolEntries > 0) {
+            mBody.addView(buildLegacySlimCard(snap.legacyToolBloat, p, zh));
+            addGap(mBody, 12);
+        }
+
+        // 2.6. Worker Sub-Thread Contexts Card
+        if (snap.workers != null && !snap.workers.isEmpty()) {
+            mBody.addView(buildWorkerContextsCard(snap.workers, p, zh));
+            addGap(mBody, 12);
+        }
+
         // 3. Context Content Explorer ("内容")
-        mBody.addView(buildContentExplorerCard(snap, p, zh));
+        mBody.addView(buildContentExplorerCard(displaySnap, p, zh));
         addGap(mBody, 20);
     }
 
-    private LinearLayout buildSummaryCard(BotContextModel.ContextSnapshot snap, UiChrome.Palette p, boolean zh) {
+    private BotContextModel.ContextSnapshot workerDisplaySnapshot(BotContextModel.ContextSnapshot base, BotContextModel.WorkerSnapshot w) {
+        BotContextModel.PromptCacheInfo pc = new BotContextModel.PromptCacheInfo(
+                w.cacheReadTokens > 0L || w.cacheHitRatio > 0.0,
+                Math.max(0.0, Math.min(100.0, w.cacheHitRatio * 100.0)),
+                w.cacheReadTokens,
+                0L,
+                0L);
+        BotContextModel.BreakdownInfo bd = w.breakdown != null ? w.breakdown : base.breakdown;
+        List<BotContextModel.ContextItem> items = (w.subagentId.equals(base.selectedWorkerId) && base.workerItems != null)
+                ? base.workerItems
+                : java.util.Collections.emptyList();
+        return new BotContextModel.ContextSnapshot(
+                base.ok, base.agentId, base.agentName, base.isRunning, w.inFlight,
+                w.source, base.observedAt, w.model.isEmpty() ? base.model : w.model,
+                base.reportedModel, base.providerName, base.apiFormat,
+                w.usedTokens, w.contextWindowTokens, w.usagePercent, w.remainingTokens,
+                -1L, w.health, pc, base.compaction, bd, items,
+                null, base.stickyWorkerId, base.workers, base.aggregate, base.selectedWorkerId, base.workerItems);
+    }
+
+    private LinearLayout buildAggregateAndSwitcher(BotContextModel.ContextSnapshot snap, UiChrome.Palette p, boolean zh) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+
+        BotContextModel.AggregateInfo agg = snap.aggregate;
+        int mainPct = (int) Math.round(agg != null ? agg.mainUsagePercent : snap.usagePercent);
+        int wCount = agg != null ? agg.workerCount : snap.workers.size();
+        int activeCount = agg != null ? agg.activeWorkerCount : 0;
+        double maxPctVal = agg != null ? agg.maxUsagePercent : snap.usagePercent;
+        long totalUsed = agg != null ? agg.totalUsedTokens : snap.usedTokens;
+        if (agg == null) {
+            for (BotContextModel.WorkerSnapshot w : snap.workers) {
+                if ("running".equals(w.status)) activeCount++;
+                if (w.usagePercent > maxPctVal) maxPctVal = w.usagePercent;
+                totalUsed += w.usedTokens;
+            }
+        }
+        int maxPct = (int) Math.round(maxPctVal);
+
+        LinearLayout aggBar = new LinearLayout(this);
+        aggBar.setOrientation(LinearLayout.HORIZONTAL);
+        aggBar.setGravity(Gravity.CENTER_VERTICAL);
+        aggBar.setPadding(UiChrome.dp(this, 12), UiChrome.dp(this, 8), UiChrome.dp(this, 12), UiChrome.dp(this, 8));
+        aggBar.setBackground(UiChrome.roundRect(p.bgCard, UiChrome.dp(this, 12), p.border, Math.max(1, UiChrome.dp(this, 0.8f))));
+        aggBar.setContentDescription("context_aggregate_bar");
+
+        TextView aggLeft = new TextView(this);
+        aggLeft.setText(zh
+                ? ("主 " + mainPct + "% · 子线程 " + wCount + "（运行 " + activeCount + "）· 最高 " + maxPct + "%")
+                : ("Main " + mainPct + "% · " + wCount + " workers (" + activeCount + " active) · Max " + maxPct + "%"));
+        aggLeft.setTextColor(maxPct >= 90 ? p.danger : (maxPct >= 75 ? p.warning : p.textSecondary));
+        aggLeft.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        aggLeft.setTypeface(Typeface.DEFAULT_BOLD);
+        aggLeft.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        aggBar.addView(aggLeft);
+
+        TextView aggRight = new TextView(this);
+        aggRight.setText(BotContextModel.formatTokens(totalUsed));
+        aggRight.setTextColor(p.textMuted);
+        aggRight.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        aggBar.addView(aggRight);
+        wrap.addView(aggBar);
+
+        addGap(wrap, 8);
+
+        HorizontalScrollView scroller = new HorizontalScrollView(this);
+        scroller.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+
+        boolean mainActive = mSelectedWorkerId == null;
+        TextView mainChip = makeThreadChip(
+                zh ? ("主线程 " + mainPct + "%") : ("Main " + mainPct + "%"),
+                mainActive, p, v -> {
+                    if (mSelectedWorkerId != null) {
+                        mSelectedWorkerId = null;
+                        render();
+                    }
+                });
+        row.addView(mainChip);
+
+        for (BotContextModel.WorkerSnapshot w : snap.workers) {
+            final String wid = w.subagentId;
+            boolean active = wid.equals(mSelectedWorkerId);
+            String labelBase = w.promptPreview.isEmpty() ? w.subagentType : w.promptPreview;
+            if (labelBase.length() > 12) labelBase = labelBase.substring(0, 12);
+            String label = labelBase + (w.isSticky ? " · Sticky" : "") + " " + Math.round(w.usagePercent) + "%";
+            TextView wChip = makeThreadChip(label, active, p, v -> {
+                if (!wid.equals(mSelectedWorkerId)) {
+                    mSelectedWorkerId = wid;
+                    render();
+                    reload();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.leftMargin = UiChrome.dp(this, 8);
+            row.addView(wChip, lp);
+        }
+
+        scroller.addView(row);
+        wrap.addView(scroller);
+        return wrap;
+    }
+
+    private TextView makeThreadChip(String text, boolean active, UiChrome.Palette p, View.OnClickListener listener) {
+        TextView chip = new TextView(this);
+        chip.setText(text);
+        chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        chip.setTypeface(Typeface.DEFAULT_BOLD);
+        chip.setTextColor(active ? p.accentText : p.textPrimary);
+        chip.setSingleLine(true);
+        chip.setPadding(UiChrome.dp(this, 12), UiChrome.dp(this, 6), UiChrome.dp(this, 12), UiChrome.dp(this, 6));
+        chip.setBackground(UiChrome.roundRect(active ? p.accent : p.bgCard, UiChrome.dp(this, 999), active ? 0 : p.border, active ? 0 : Math.max(1, UiChrome.dp(this, 0.8f))));
+        chip.setOnClickListener(listener);
+        return chip;
+    }
+
+    private LinearLayout buildSummaryCard(BotContextModel.ContextSnapshot snap, BotContextModel.WorkerSnapshot activeWorker, UiChrome.Palette p, boolean zh) {
         LinearLayout card = UiChrome.makeCard(this, p);
 
         // Top meta row: Model + Source badge
@@ -207,7 +358,9 @@ public class BotContextActivity extends Activity {
         labelRow.setOrientation(LinearLayout.HORIZONTAL);
         labelRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView usedLabel = new TextView(this);
-        usedLabel.setText(Localize.t(this, "已用上下文", "Used Context"));
+        usedLabel.setText(activeWorker == null
+                ? Localize.t(this, "已用上下文", "Used Context")
+                : Localize.t(this, "子线程已用上下文", "Worker Used Context"));
         usedLabel.setTextColor(p.textSecondary);
         usedLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         labelRow.addView(usedLabel);
@@ -222,6 +375,19 @@ public class BotContextActivity extends Activity {
         else if ("unknown".equals(snap.health)) healthColor = p.textMuted;
         labelRow.addView(makeBadge(BotContextModel.healthLabel(snap.health, zh), healthColor, p));
         card.addView(labelRow);
+
+        if (activeWorker != null && activeWorker.usageTotals != null) {
+            BotContextModel.WorkerUsageTotals ut = activeWorker.usageTotals;
+            String costStr = ut.costUsd != null ? String.format(Locale.US, " · $%.4f", ut.costUsd) : "";
+            TextView utTv = new TextView(this);
+            utTv.setText(zh
+                    ? ("累计消耗 " + BotContextModel.formatTokens(ut.total) + " tokens（" + ut.requests + " 次）" + costStr)
+                    : ("Total " + BotContextModel.formatTokens(ut.total) + " tokens (" + ut.requests + " req)" + costStr));
+            utTv.setTextColor(p.textMuted);
+            utTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            utTv.setPadding(0, UiChrome.dp(this, 4), 0, 0);
+            card.addView(utTv);
+        }
 
         // Hero numbers: 64.9K / 1M token
         LinearLayout heroRow = new LinearLayout(this);
@@ -435,6 +601,22 @@ public class BotContextActivity extends Activity {
             card.addView(lastTv);
         }
 
+        if (comp.workerPolicy != null) {
+            BotContextModel.WorkerPolicyInfo wp = comp.workerPolicy;
+            TextView wpTv = new TextView(this);
+            wpTv.setText(zh
+                    ? ("子线程策略：" + Math.round(wp.resumeThresholdPercent) + "% 续接 / " + Math.round(wp.stepThresholdPercent) + "% 步前自动压缩"
+                            + (wp.idleCompactionEnabled ? " · 闲置自动压缩" : "")
+                            + (wp.overflowRetryEnabled ? " · 溢出自动重试" : ""))
+                    : ("Worker policy: " + Math.round(wp.resumeThresholdPercent) + "% resume / " + Math.round(wp.stepThresholdPercent) + "% step compact"
+                            + (wp.idleCompactionEnabled ? " · idle compact" : "")
+                            + (wp.overflowRetryEnabled ? " · overflow retry" : "")));
+            wpTv.setTextColor(p.textMuted);
+            wpTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            wpTv.setPadding(0, UiChrome.dp(this, 4), 0, 0);
+            card.addView(wpTv);
+        }
+
         addGap(card, 12);
 
         TextView forceCompactBtn = UiChrome.makePillButton(
@@ -577,6 +759,23 @@ public class BotContextActivity extends Activity {
 
     private void confirmForceCompact(BotContextModel.ContextSnapshot snap) {
         if (mCompacting) return;
+        if (snap.workers != null && !snap.workers.isEmpty()) {
+            String[] items = new String[] {
+                    Localize.t(this, "仅压缩主线程", "Compact main only"),
+                    Localize.t(this, "仅压缩子线程", "Compact workers only"),
+                    Localize.t(this, "压缩主线程并清理空闲子线程", "Compact main & reset idle workers")
+            };
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle(Localize.t(this, "选择压缩范围", "Choose Compaction Scope"))
+                    .setItems(items, (dialog, which) -> {
+                        if (which == 0) executeForceCompact("main", null);
+                        else if (which == 1) executeForceCompact("workers", null);
+                        else if (which == 2) executeForceCompact("all", Boolean.TRUE);
+                    })
+                    .setNegativeButton(Localize.t(this, "取消", "Cancel"), null)
+                    .show();
+            return;
+        }
         String msg = snap.isRunning
                 ? Localize.t(this,
                         "当前 Bot 正在执行任务。强制压缩将立即中断当前任务并生成上下文摘要（原始对话记录会保留，会消耗少量模型 Token）。确定继续吗？",
@@ -591,10 +790,10 @@ public class BotContextActivity extends Activity {
                 msg,
                 Localize.t(this, "立即压缩", "Compact Now"),
                 true,
-                this::executeForceCompact);
+                () -> executeForceCompact(null, null));
     }
 
-    private void executeForceCompact() {
+    private void executeForceCompact(String scope, Boolean resetIdleWorkers) {
         if (mCompacting || mAgentId.isEmpty()) return;
         mCompacting = true;
         render();
@@ -602,14 +801,19 @@ public class BotContextActivity extends Activity {
 
         new Thread(() -> {
             try {
-                JSONObject res = HostApiClient.compactAgentContext(this, mAgentId, true);
+                JSONObject res = HostApiClient.compactAgentContext(this, mAgentId, true, scope, resetIdleWorkers);
                 BotProfileCardBridge.invalidateCache();
                 if (mDestroyed) return;
                 mMain.post(() -> {
                     if (mDestroyed) return;
                     mCompacting = false;
                     String msg = UiChrome.jsonStr(res, "message");
-                    if (msg.isEmpty()) msg = Localize.t(this, "上下文已压缩", "Context compacted");
+                    if (msg.isEmpty()) {
+                        if ("workers".equals(scope)) msg = Localize.t(this, "全部子线程已压缩", "All workers compacted");
+                        else if ("all".equals(scope)) msg = Localize.t(this, "主线程已压缩并清理空闲子线程", "Main compacted & idle workers reset");
+                        else msg = Localize.t(this, "上下文已压缩", "Context compacted");
+                    }
+                    if ("all".equals(scope)) mSelectedWorkerId = null;
                     Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
                     JSONObject freshSnap = res != null ? res.optJSONObject("snapshot") : null;
                     if (freshSnap != null) {
@@ -721,6 +925,241 @@ public class BotContextActivity extends Activity {
         int bg = (color & 0x00FFFFFF) | (p.dark ? 0x2A000000 : 0x18000000);
         tv.setBackground(UiChrome.roundRect(bg, UiChrome.dp(this, 10), 0, 0));
         return tv;
+    }
+
+    private LinearLayout buildLegacySlimCard(BotContextModel.LegacyToolBloat bloat, UiChrome.Palette p, boolean zh) {
+        LinearLayout card = UiChrome.makeCard(this, p);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        info.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView title = new TextView(this);
+        title.setText(Localize.t(this, "旧工具上下文瘦身", "Slim Tool History"));
+        title.setTextColor(p.textPrimary);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        info.addView(title);
+
+        TextView sub = new TextView(this);
+        sub.setText(zh
+                ? ("历史工具记录 " + bloat.toolEntries + " 条（占比 " + Math.round(bloat.toolSharePercent) + "%）· 仅归档模型上下文，保留聊天记录")
+                : (bloat.toolEntries + " tool entries (" + Math.round(bloat.toolSharePercent) + "% share) · keeps visual chat intact"));
+        sub.setTextColor(p.textMuted);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        sub.setPadding(0, UiChrome.dp(this, 3), UiChrome.dp(this, 8), 0);
+        info.addView(sub);
+        row.addView(info);
+
+        TextView slimBtn = UiChrome.makePillButton(
+                this,
+                mSlimming ? Localize.t(this, "瘦身中…", "Slimming…") : Localize.t(this, "瘦身旧上下文", "Slim"),
+                false,
+                p,
+                v -> executeSlimContext());
+        slimBtn.setEnabled(!mSlimming);
+        if (mSlimming) slimBtn.setAlpha(0.55f);
+        row.addView(slimBtn);
+        card.addView(row);
+        return card;
+    }
+
+    private LinearLayout buildWorkerContextsCard(List<BotContextModel.WorkerSnapshot> workers, UiChrome.Palette p, boolean zh) {
+        LinearLayout card = UiChrome.makeCard(this, p);
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(this);
+        title.setText(Localize.t(this, "工作子线程上下文", "Worker Contexts"));
+        title.setTextColor(p.textPrimary);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(title);
+
+        TextView cnt = new TextView(this);
+        cnt.setText(String.valueOf(workers.size()));
+        cnt.setTextColor(p.textMuted);
+        cnt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        header.addView(cnt);
+        card.addView(header);
+
+        for (BotContextModel.WorkerSnapshot w : workers) {
+            addGap(card, 8);
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(UiChrome.dp(this, 10), UiChrome.dp(this, 10), UiChrome.dp(this, 10), UiChrome.dp(this, 10));
+            box.setBackground(UiChrome.roundRect(p.bgSurface2, UiChrome.dp(this, 10), p.border, Math.max(1, UiChrome.dp(this, 0.5f))));
+
+            LinearLayout top = new LinearLayout(this);
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+
+            View dot = new View(this);
+            int dotColor = "running".equals(w.status) ? p.success : ("error".equals(w.status) ? p.danger : p.textMuted);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(UiChrome.dp(this, 7), UiChrome.dp(this, 7));
+            dlp.rightMargin = UiChrome.dp(this, 6);
+            GradientDrawable gd = new GradientDrawable();
+            gd.setShape(GradientDrawable.OVAL);
+            gd.setColor(dotColor);
+            dot.setBackground(gd);
+            top.addView(dot, dlp);
+
+            TextView nameTv = new TextView(this);
+            nameTv.setText(w.promptPreview.isEmpty() ? w.subagentType : w.promptPreview);
+            nameTv.setTextColor(p.textPrimary);
+            nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            nameTv.setSingleLine(true);
+            nameTv.setEllipsize(TextUtils.TruncateAt.END);
+            nameTv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            top.addView(nameTv);
+
+            if (w.isSticky) {
+                TextView sticky = makeBadge("Sticky", p.blueAccent, p);
+                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                slp.leftMargin = UiChrome.dp(this, 6);
+                top.addView(sticky, slp);
+            }
+            box.addView(top);
+
+            int cachePct = (int) Math.round(w.cacheHitRatio * 100.0);
+            String utSuffix = "";
+            if (w.usageTotals != null) {
+                String costPart = w.usageTotals.costUsd != null
+                        ? String.format(Locale.US, " ($%.4f)", w.usageTotals.costUsd) : "";
+                utSuffix = " · " + BotContextModel.formatTokens(w.usageTotals.total) + costPart;
+            }
+            String metaStr = (w.model.isEmpty() ? w.subagentType : w.model)
+                    + " · " + (zh ? (w.stepsCompleted + " 步") : (w.stepsCompleted + " steps"))
+                    + (cachePct > 0 ? (" · cache " + cachePct + "%") : "")
+                    + utSuffix
+                    + " · " + BotContextModel.formatTokens(w.usedTokens) + "/" + BotContextModel.formatTokens(w.contextWindowTokens)
+                    + " (" + Math.round(w.usagePercent) + "%)";
+            TextView metaTv = new TextView(this);
+            metaTv.setText(metaStr);
+            metaTv.setTextColor(p.textMuted);
+            metaTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            metaTv.setPadding(0, UiChrome.dp(this, 4), 0, UiChrome.dp(this, 4));
+            box.addView(metaTv);
+
+            RokBotProgressBar bar = new RokBotProgressBar(this);
+            bar.setProgressFraction((float) Math.min(1.0, Math.max(0.0, w.usagePercent / 100.0)));
+            bar.setFillColor(w.usagePercent >= 90 ? p.danger : (w.usagePercent >= 75 ? p.warning : p.success));
+            bar.setTrackColor(p.bgCard);
+            box.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, UiChrome.dp(this, 4)));
+
+            LinearLayout actions = new LinearLayout(this);
+            actions.setOrientation(LinearLayout.HORIZONTAL);
+            actions.setGravity(Gravity.END);
+            actions.setPadding(0, UiChrome.dp(this, 8), 0, 0);
+
+            boolean isBusy = w.subagentId.equals(mBusyWorkerId);
+            boolean canCompact = !"running".equals(w.status) && !"archived".equals(w.status);
+            TextView cmpBtn = UiChrome.makePillButton(this, Localize.t(this, "压缩", "Compact"), false, p, v -> executeCompactWorker(w.subagentId));
+            cmpBtn.setEnabled(canCompact && !isBusy && mBusyWorkerId == null);
+            if (!cmpBtn.isEnabled()) cmpBtn.setAlpha(0.45f);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            clp.rightMargin = UiChrome.dp(this, 8);
+            actions.addView(cmpBtn, clp);
+
+            TextView rstBtn = UiChrome.makePillButton(this, Localize.t(this, "重置", "Reset"), false, p, v -> executeResetWorker(w.subagentId));
+            rstBtn.setEnabled(!isBusy && mBusyWorkerId == null);
+            if (!rstBtn.isEnabled()) rstBtn.setAlpha(0.45f);
+            actions.addView(rstBtn);
+
+            box.addView(actions);
+            card.addView(box);
+        }
+        return card;
+    }
+
+    private void executeSlimContext() {
+        if (mSlimming) return;
+        mSlimming = true;
+        render();
+        new Thread(() -> {
+            try {
+                JSONObject res = HostApiClient.slimAgentContext(this, mAgentId);
+                JSONObject snapJson = res.optJSONObject("snapshot");
+                BotContextModel.ContextSnapshot next = snapJson != null ? BotContextModel.parseSnapshot(snapJson) : null;
+                boolean slimmed = res.optBoolean("slimmed", false);
+                if (mDestroyed) return;
+                mMain.post(() -> {
+                    if (mDestroyed) return;
+                    mSlimming = false;
+                    Toast.makeText(this, slimmed ? Localize.t(this, "旧工具上下文已瘦身归档", "Tool history slimmed") : Localize.t(this, "当前上下文已足够精简", "Context is already slim"), Toast.LENGTH_SHORT).show();
+                    if (next != null) { mSnapshot = next; render(); } else reload();
+                });
+            } catch (Throwable err) {
+                if (mDestroyed) return;
+                mMain.post(() -> {
+                    if (mDestroyed) return;
+                    mSlimming = false;
+                    Toast.makeText(this, Localize.t(this, "瘦身失败: ", "Slim failed: ") + err.getMessage(), Toast.LENGTH_SHORT).show();
+                    render();
+                });
+            }
+        }, "BotContextSlim").start();
+    }
+
+    private void executeCompactWorker(String subagentId) {
+        if (mBusyWorkerId != null) return;
+        mBusyWorkerId = subagentId;
+        render();
+        new Thread(() -> {
+            try {
+                JSONObject res = HostApiClient.compactWorkerContext(this, mAgentId, subagentId);
+                JSONObject snapJson = res.optJSONObject("snapshot");
+                BotContextModel.ContextSnapshot next = snapJson != null ? BotContextModel.parseSnapshot(snapJson) : null;
+                boolean compacted = res.optBoolean("compacted", false);
+                if (mDestroyed) return;
+                mMain.post(() -> {
+                    if (mDestroyed) return;
+                    mBusyWorkerId = null;
+                    Toast.makeText(this, compacted ? Localize.t(this, "子线程上下文已压缩", "Worker context compacted") : Localize.t(this, "子线程消息较短，无需压缩", "Worker history too short"), Toast.LENGTH_SHORT).show();
+                    if (next != null) { mSnapshot = next; render(); } else reload();
+                });
+            } catch (Throwable err) {
+                if (mDestroyed) return;
+                mMain.post(() -> {
+                    if (mDestroyed) return;
+                    mBusyWorkerId = null;
+                    Toast.makeText(this, Localize.t(this, "子线程压缩失败: ", "Worker compact failed: ") + err.getMessage(), Toast.LENGTH_SHORT).show();
+                    render();
+                });
+            }
+        }, "WorkerContextCompact").start();
+    }
+
+    private void executeResetWorker(String subagentId) {
+        if (mBusyWorkerId != null) return;
+        mBusyWorkerId = subagentId;
+        render();
+        new Thread(() -> {
+            try {
+                JSONObject res = HostApiClient.resetWorkerContext(this, mAgentId, subagentId);
+                JSONObject snapJson = res.optJSONObject("snapshot");
+                BotContextModel.ContextSnapshot next = snapJson != null ? BotContextModel.parseSnapshot(snapJson) : null;
+                if (mDestroyed) return;
+                mMain.post(() -> {
+                    if (mDestroyed) return;
+                    mBusyWorkerId = null;
+                    Toast.makeText(this, Localize.t(this, "子线程上下文已重置", "Worker context reset"), Toast.LENGTH_SHORT).show();
+                    if (next != null) { mSnapshot = next; render(); } else reload();
+                });
+            } catch (Throwable err) {
+                if (mDestroyed) return;
+                mMain.post(() -> {
+                    if (mDestroyed) return;
+                    mBusyWorkerId = null;
+                    Toast.makeText(this, Localize.t(this, "重置失败: ", "Reset failed: ") + err.getMessage(), Toast.LENGTH_SHORT).show();
+                    render();
+                });
+            }
+        }, "WorkerContextReset").start();
     }
 
     private static int categoryColor(String category) {

@@ -217,6 +217,64 @@ internal class VoiceAudioQueueGate {
     fun shouldPlay(chunkGeneration: Long): Boolean = chunkGeneration == gen.get()
 }
 
+/** Tracks cancelled response/item IDs after barge-in so stale in-flight audio/done frames are ignored. */
+internal class VoiceCancelledResponseTracker(private val maxIds: Int = 32) {
+    private val cancelledResponseIds = LinkedHashSet<String>()
+    private val cancelledItemIds = LinkedHashSet<String>()
+    private var awaitingNewResponse: Boolean = false
+
+    @Synchronized
+    fun markCancelled(responseId: String?, itemId: String?) {
+        val cleanResp = responseId?.trim().orEmpty()
+        if (cleanResp.isNotEmpty()) {
+            cancelledResponseIds.remove(cleanResp)
+            cancelledResponseIds.add(cleanResp)
+            while (cancelledResponseIds.size > maxIds) {
+                val it = cancelledResponseIds.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
+            }
+        }
+        val cleanItem = itemId?.trim().orEmpty()
+        if (cleanItem.isNotEmpty()) {
+            cancelledItemIds.remove(cleanItem)
+            cancelledItemIds.add(cleanItem)
+            while (cancelledItemIds.size > maxIds) {
+                val it = cancelledItemIds.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
+            }
+        }
+        awaitingNewResponse = true
+    }
+
+    @Synchronized
+    fun onResponseCreated(responseId: String?) {
+        awaitingNewResponse = false
+    }
+
+    @Synchronized
+    fun shouldIgnore(responseId: String?, itemId: String?): Boolean {
+        val cleanResp = responseId?.trim().orEmpty()
+        if (cleanResp.isNotEmpty() && cancelledResponseIds.contains(cleanResp)) return true
+        val cleanItem = itemId?.trim().orEmpty()
+        if (cleanItem.isNotEmpty() && cancelledItemIds.contains(cleanItem)) return true
+        if (awaitingNewResponse && cleanResp.isEmpty() && cleanItem.isEmpty()) return true
+        return false
+    }
+
+    @Synchronized
+    fun reset() {
+        cancelledResponseIds.clear()
+        cancelledItemIds.clear()
+        awaitingNewResponse = false
+    }
+}
+
 /** Computes exact millisecond playback offset from 24kHz mono PCM16 byte count. */
 fun computePlayedAudioMs(
     playedAudioBytes: Long,
@@ -536,6 +594,8 @@ class VoiceCallSessionController {
         private set
     var activeCallId by mutableStateOf<String?>(null)
         private set
+    var pendingIncomingCallId by mutableStateOf<String?>(null)
+        private set
     var allAgents by mutableStateOf<List<AgentSummary>>(emptyList())
         private set
     var gatewayUrl by mutableStateOf<String?>(null)
@@ -577,10 +637,14 @@ class VoiceCallSessionController {
         agent: AgentSummary,
         agents: List<AgentSummary>,
         gateway: String?,
-        callId: String? = null
+        callId: String? = null,
+        incomingCallId: String? = null
     ) {
         allAgents = agents
         gatewayUrl = gateway
+        if (!incomingCallId.isNullOrBlank()) {
+            pendingIncomingCallId = incomingCallId
+        }
         val current = activeAgent
         if (current != null && current.id == agent.id && phase != VoiceCallPhase.ENDING) {
             if (activeCallId.isNullOrBlank()) {
@@ -597,6 +661,12 @@ class VoiceCallSessionController {
         isMuted = false
         sessionKey += 1
         isSheetVisible = true
+    }
+
+    fun consumePendingIncomingCallId(): String? {
+        val id = pendingIncomingCallId
+        pendingIncomingCallId = null
+        return id
     }
 
     fun minimizeSheet() {
@@ -1161,6 +1231,7 @@ private fun VoiceCallSessionContent(
     val mediaPlayerRef = remember { mutableStateOf<MediaPlayer?>(null) }
     val mp3PlaybackJobRef = remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     val audioQueueGate = remember { VoiceAudioQueueGate() }
+    val cancelledResponseTracker = remember { VoiceCancelledResponseTracker() }
     val audioChunkQueue = remember { Channel<QueuedVoiceAudioChunk>(Channel.UNLIMITED) }
     val pcmChunkQueue = remember { Channel<Pair<Long, ByteArray>>(Channel.UNLIMITED) }
     val responseDoneForCurrentIdRef = remember { mutableStateOf(false) }
@@ -1238,6 +1309,24 @@ private fun VoiceCallSessionContent(
         }
     }
 
+    fun commitPendingAssistantTranscriptIfNeeded() {
+        val replyText = transcriptLine.trim()
+        if (replyText.isNotBlank()) {
+            val last = liveTurns.lastOrNull()
+            if (last == null || last.role != "assistant" || last.text.trim() != replyText) {
+                liveTurns.add(
+                    LiveVoiceTurn(
+                        id = "a-${System.currentTimeMillis()}-${liveTurns.size}",
+                        role = "assistant",
+                        text = replyText,
+                        timestampMs = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+        transcriptLine = ""
+    }
+
     fun performBargeIn(webSocket: WebSocket?) {
         // Capture item ID and playedMs BEFORE stopActivePlayback() clears them!
         val truncation = computeBargeInTruncation(
@@ -1245,6 +1334,12 @@ private fun VoiceCallSessionContent(
             playedAudioBytes = playedAudioBytesRef.longValue,
             sampleRateHz = VOICE_SAMPLE_RATE_HZ
         )
+        cancelledResponseTracker.markCancelled(
+            responseId = currentResponseIdRef.value,
+            itemId = currentResponseItemIdRef.value
+        )
+        commitPendingAssistantTranscriptIfNeeded()
+        responseDoneForCurrentIdRef.value = false
         stopActivePlayback()
         if (webSocket != null) {
             runCatching {
@@ -1393,24 +1488,6 @@ private fun VoiceCallSessionContent(
             activity = VoiceCallActivity.AGENT_THINKING
         }
         return okCreate && okResp
-    }
-
-    fun commitPendingAssistantTranscriptIfNeeded() {
-        val replyText = transcriptLine.trim()
-        if (replyText.isNotBlank()) {
-            val last = liveTurns.lastOrNull()
-            if (last == null || last.role != "assistant" || last.text.trim() != replyText) {
-                liveTurns.add(
-                    LiveVoiceTurn(
-                        id = "a-${System.currentTimeMillis()}-${liveTurns.size}",
-                        role = "assistant",
-                        text = replyText,
-                        timestampMs = System.currentTimeMillis()
-                    )
-                )
-            }
-        }
-        transcriptLine = ""
     }
 
     fun sendPlaybackDoneIfNeeded(webSocket: WebSocket?) {
@@ -1935,7 +2012,8 @@ private fun VoiceCallSessionContent(
                     delay(1000L * reconnectAttempt)
                 }
                 if (userEndedCall) return@launch
-                val session = repository.createVoiceSessionWithPreference(agent.id)
+                val pendingInc = controller.consumePendingIncomingCallId()
+                val session = repository.createVoiceSessionWithPreference(agent.id, incomingCallId = pendingInc)
                 val baseGateway = repository.api.resolveGatewayUrl()?.trimEnd('/').orEmpty()
                 val wsUrl = when {
                     session.websocketUrl.startsWith("ws://") || session.websocketUrl.startsWith("wss://") -> session.websocketUrl
@@ -2010,6 +2088,7 @@ private fun VoiceCallSessionContent(
                                         activity = VoiceCallActivity.CALLER_SPEAKING
                                     }
                                     "input_audio_buffer.speech_stopped" -> {
+                                        vadRef.reset()
                                         hasUncommittedSpeech = false
                                         activity = VoiceCallActivity.AGENT_THINKING
                                     }
@@ -2017,8 +2096,8 @@ private fun VoiceCallSessionContent(
                                         val trText = obj["transcript"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
                                         if (trText.isNotBlank()) {
                                             userSubtitleLine = trText
-                                            val lastUser = liveTurns.lastOrNull { it.role == "user" }
-                                            if (lastUser == null || lastUser.text != trText) {
+                                            val lastTurn = liveTurns.lastOrNull()
+                                            if (lastTurn == null || lastTurn.role != "user" || lastTurn.text != trText) {
                                                 liveTurns.add(
                                                     LiveVoiceTurn(
                                                         id = "u-${System.currentTimeMillis()}-${liveTurns.size}",
@@ -2034,6 +2113,7 @@ private fun VoiceCallSessionContent(
                                     "response.created" -> {
                                         commitPendingAssistantTranscriptIfNeeded()
                                         val respId = obj["response"]?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull
+                                        cancelledResponseTracker.onResponseCreated(respId)
                                         currentResponseIdRef.value = respId
                                         receivedMp3RespIdRef.value = null
                                         receivedAudioRespIdRef.value = null
@@ -2043,18 +2123,27 @@ private fun VoiceCallSessionContent(
                                         activity = VoiceCallActivity.AGENT_THINKING
                                     }
                                     "response.output_item.added" -> {
+                                        val respId = obj["response_id"]?.jsonPrimitive?.contentOrNull
                                         val itemObj = obj["item"] as? JsonObject
                                         val id = itemObj?.get("id")?.jsonPrimitive?.contentOrNull
+                                            ?: obj["item_id"]?.jsonPrimitive?.contentOrNull
+                                        if (cancelledResponseTracker.shouldIgnore(respId, id)) return@launch
                                         if (!id.isNullOrBlank()) {
                                             currentResponseItemIdRef.value = id
                                         }
                                     }
                                     "response.audio_transcript.delta", "response.output_audio_transcript.delta", "response.text.delta", "response.output_text.delta" -> {
+                                        val respId = obj["response_id"]?.jsonPrimitive?.contentOrNull
+                                        val itemId = obj["item_id"]?.jsonPrimitive?.contentOrNull
+                                        if (cancelledResponseTracker.shouldIgnore(respId, itemId)) return@launch
                                         activity = VoiceCallActivity.AGENT_SPEAKING
                                         val delta = obj["delta"]?.jsonPrimitive?.contentOrNull.orEmpty()
                                         transcriptLine += delta
                                     }
                                     "response.audio_transcript.done", "response.output_audio_transcript.done", "response.text.done", "response.output_text.done" -> {
+                                        val respId = obj["response_id"]?.jsonPrimitive?.contentOrNull
+                                        val itemId = obj["item_id"]?.jsonPrimitive?.contentOrNull
+                                        if (cancelledResponseTracker.shouldIgnore(respId, itemId)) return@launch
                                         if (transcriptLine.isBlank()) {
                                             val finalChunk = (
                                                 obj["transcript"]?.jsonPrimitive?.contentOrNull
@@ -2067,6 +2156,8 @@ private fun VoiceCallSessionContent(
                                     }
                                     "response.audio.mp3" -> {
                                         val respId = obj["response_id"]?.jsonPrimitive?.contentOrNull
+                                        val itemId = obj["item_id"]?.jsonPrimitive?.contentOrNull
+                                        if (cancelledResponseTracker.shouldIgnore(respId, itemId)) return@launch
                                         val b64 = obj["audio"]?.jsonPrimitive?.contentOrNull
                                         val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull ?: "audio/mpeg"
                                         if (!b64.isNullOrBlank()) {
@@ -2080,10 +2171,11 @@ private fun VoiceCallSessionContent(
                                     }
                                     "response.audio.delta", "response.output_audio.delta" -> {
                                         val respId = obj["response_id"]?.jsonPrimitive?.contentOrNull
+                                        val itemId = obj["item_id"]?.jsonPrimitive?.contentOrNull
+                                        if (cancelledResponseTracker.shouldIgnore(respId, itemId)) return@launch
                                         if (respId != null && respId == receivedMp3RespIdRef.value) {
                                             return@launch
                                         }
-                                        val itemId = obj["item_id"]?.jsonPrimitive?.contentOrNull
                                         if (!itemId.isNullOrBlank()) currentResponseItemIdRef.value = itemId
                                         val b64 = obj["delta"]?.jsonPrimitive?.contentOrNull ?: obj["audio"]?.jsonPrimitive?.contentOrNull ?: return@launch
                                         val pcm = Base64.decode(b64, Base64.DEFAULT)
@@ -2095,7 +2187,10 @@ private fun VoiceCallSessionContent(
                                     }
                                     "response.done" -> {
                                         val respId = obj["response"]?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull
+                                            ?: obj["response_id"]?.jsonPrimitive?.contentOrNull
                                             ?: currentResponseIdRef.value
+                                        val itemId = obj["item_id"]?.jsonPrimitive?.contentOrNull
+                                        if (cancelledResponseTracker.shouldIgnore(respId, itemId)) return@launch
                                         responseDoneForCurrentIdRef.value = true
                                         val replyText = transcriptLine.trim()
                                         commitPendingAssistantTranscriptIfNeeded()
@@ -2158,9 +2253,17 @@ private fun VoiceCallSessionContent(
                                         }
                                     }
                                     "response.cancelled" -> {
+                                        val respId = obj["response"]?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull
+                                            ?: obj["response_id"]?.jsonPrimitive?.contentOrNull
+                                        val itemId = obj["item_id"]?.jsonPrimitive?.contentOrNull
+                                        cancelledResponseTracker.markCancelled(respId, itemId)
                                         commitPendingAssistantTranscriptIfNeeded()
                                         speakerRmsLevel = 0f
-                                        if (mediaPlayerRef.value == null && mp3PlaybackJobRef.value?.isActive != true && pcmChunkQueue.isEmpty) {
+                                        if (activity != VoiceCallActivity.CALLER_SPEAKING &&
+                                            mediaPlayerRef.value == null &&
+                                            mp3PlaybackJobRef.value?.isActive != true &&
+                                            pcmChunkQueue.isEmpty
+                                        ) {
                                             activity = VoiceCallActivity.QUIET
                                         }
                                     }
@@ -2263,6 +2366,7 @@ private fun VoiceCallSessionContent(
         onDispose {
             wsJob.cancel()
             audioQueueGate.advanceGeneration()
+            cancelledResponseTracker.reset()
             while (audioChunkQueue.tryReceive().isSuccess) {}
             while (pcmChunkQueue.tryReceive().isSuccess) {}
             audioQueueConsumerJob.cancel()

@@ -1,0 +1,406 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import type { ToolSpillStore } from './tool-spill.js';
+
+export interface PersistentShellState {
+  cwd?: string;
+  env: Record<string, string>;
+  updatedAtMs: number;
+}
+
+const CWD_START = '__ROKBOT_CWD_START__';
+const CWD_END = '__ROKBOT_CWD_END__';
+const ENV_START = '__ROKBOT_ENV_START__';
+const ENV_END = '__ROKBOT_ENV_END__';
+
+const IGNORED_ENV_KEYS = new Set([
+  'PWD',
+  'OLDPWD',
+  'SHLVL',
+  '_',
+  'LS_COLORS',
+  'TERM',
+  'TERM_PROGRAM',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+]);
+
+export class PersistentShellTracker {
+  private readonly sessions = new Map<string, PersistentShellState>();
+
+  private key(agentId: string, sessionId: string): string {
+    return `${agentId}\0${sessionId}`;
+  }
+
+  get(agentId: string, sessionId: string): PersistentShellState | undefined {
+    return this.sessions.get(this.key(agentId, sessionId));
+  }
+
+  reset(agentId: string, sessionId: string): void {
+    this.sessions.delete(this.key(agentId, sessionId));
+  }
+
+  clearForAgent(agentId: string): void {
+    const prefix = `${agentId}\0`;
+    for (const k of this.sessions.keys()) {
+      if (k.startsWith(prefix)) this.sessions.delete(k);
+    }
+  }
+
+  wrapCommand(agentId: string, sessionId: string, command: string): { wrappedCommand: string; cwd?: string; env: Record<string, string> } {
+    const state = this.sessions.get(this.key(agentId, sessionId));
+    const env = state?.env ? { ...state.env } : {};
+    const wrappedCommand = [
+      command,
+      '__rokbot_ec=$?',
+      `printf '\\n${CWD_START}%s${CWD_END}\\n' "$PWD"`,
+      `printf '${ENV_START}\\n'`,
+      `env`,
+      `printf '${ENV_END}\\n'`,
+      'exit $__rokbot_ec',
+    ].join('\n');
+    return {
+      wrappedCommand,
+      ...(state?.cwd ? { cwd: state.cwd } : {}),
+      env,
+    };
+  }
+
+  consumeResult(
+    agentId: string,
+    sessionId: string,
+    stdout: string,
+    opts?: { resetOnError?: boolean; exitCode?: number; baseEnv?: Record<string, string> },
+  ): { cleanStdout: string; cwd?: string; envCount: number } {
+    let clean = stdout;
+    let nextCwd: string | undefined;
+    const cwdRe = new RegExp(`\\n?${CWD_START}([\\s\\S]*?)${CWD_END}\\n?`);
+    const cwdMatch = cwdRe.exec(clean);
+    if (cwdMatch) {
+      nextCwd = cwdMatch[1]?.trim() || undefined;
+      clean = clean.replace(cwdMatch[0], '');
+    }
+
+    const nextEnv: Record<string, string> = {};
+    const envRe = new RegExp(`${ENV_START}\\n([\\s\\S]*?)${ENV_END}\\n?`);
+    const envMatch = envRe.exec(clean);
+    if (envMatch) {
+      const body = envMatch[1] ?? '';
+      clean = clean.replace(envMatch[0], '');
+      const baseEnv = opts?.baseEnv ?? {};
+      for (const line of body.split('\n')) {
+        const eq = line.indexOf('=');
+        if (eq <= 0) continue;
+        const k = line.slice(0, eq);
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) || IGNORED_ENV_KEYS.has(k)) continue;
+        if (k.startsWith('__ROKBOT_')) continue;
+        const v = line.slice(eq + 1);
+        if (Object.prototype.hasOwnProperty.call(baseEnv, k) && baseEnv[k] === v) continue;
+        if (v.length <= 2048) nextEnv[k] = v;
+      }
+    }
+
+    if (opts?.resetOnError && opts.exitCode !== undefined && opts.exitCode !== 0) {
+      this.reset(agentId, sessionId);
+      return { cleanStdout: clean, envCount: 0 };
+    }
+
+    const prev = this.sessions.get(this.key(agentId, sessionId));
+    const mergedCwd = nextCwd ?? prev?.cwd;
+    const mergedEnv = envMatch ? nextEnv : prev?.env ?? {};
+    this.sessions.set(this.key(agentId, sessionId), {
+      ...(mergedCwd ? { cwd: mergedCwd } : {}),
+      env: mergedEnv,
+      updatedAtMs: Date.now(),
+    });
+    return {
+      cleanStdout: clean,
+      ...(mergedCwd ? { cwd: mergedCwd } : {}),
+      envCount: Object.keys(mergedEnv).length,
+    };
+  }
+}
+
+export type BackgroundJobStatus = 'running' | 'completed' | 'failed' | 'killed' | 'timed_out';
+
+export interface BackgroundJobSnapshot {
+  jobId: string;
+  agentId: string;
+  command: string;
+  cwd?: string;
+  status: BackgroundJobStatus;
+  pid?: number;
+  exitCode: number | null;
+  startedAtMs: number;
+  endedAtMs?: number;
+  outputBytes: number;
+  spillId?: string;
+}
+
+interface InternalJob {
+  snapshot: BackgroundJobSnapshot;
+  proc: ChildProcess;
+  outputChunks: string[];
+  bufferedChars: number;
+  allOutputForSpill: string;
+  spilled: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+const MAX_BUFFERED_CHARS = 128_000;
+const MAX_RETAINED_FINISHED_JOBS = 60;
+const DEFAULT_JOB_TIMEOUT_MS = 30 * 60_000;
+
+export class BackgroundJobManager {
+  private readonly jobs = new Map<string, InternalJob>();
+  private readonly onJobExited?: (job: BackgroundJobSnapshot) => void;
+  private readonly spillStore?: ToolSpillStore;
+
+  constructor(opts: { onJobExited?: (job: BackgroundJobSnapshot) => void; spillStore?: ToolSpillStore } = {}) {
+    this.onJobExited = opts.onJobExited;
+    this.spillStore = opts.spillStore;
+  }
+
+  startJob(params: {
+    agentId: string;
+    command: string;
+    cwd?: string;
+    env?: Record<string, string>;
+    timeoutMs?: number;
+  }): BackgroundJobSnapshot {
+    const jobId = `job-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
+    const timeoutMs = Math.max(1_000, Math.min(2 * 60 * 60_000, params.timeoutMs ?? DEFAULT_JOB_TIMEOUT_MS));
+    const startedAtMs = Date.now();
+    const proc = spawn('/bin/sh', ['-c', params.command], {
+      cwd: params.cwd || process.cwd(),
+      env: { ...process.env, ...(params.env ?? {}) },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const snapshot: BackgroundJobSnapshot = {
+      jobId,
+      agentId: params.agentId,
+      command: params.command.slice(0, 500),
+      ...(params.cwd ? { cwd: params.cwd } : {}),
+      status: 'running',
+      ...(proc.pid ? { pid: proc.pid } : {}),
+      exitCode: null,
+      startedAtMs,
+      outputBytes: 0,
+    };
+
+    const internal: InternalJob = {
+      snapshot,
+      proc,
+      outputChunks: [],
+      bufferedChars: 0,
+      allOutputForSpill: '',
+      spilled: false,
+    };
+
+    const appendOutput = (chunk: Buffer, prefix?: string) => {
+      const text = chunk.toString('utf8');
+      const piece = prefix ? `${prefix}${text}` : text;
+      internal.snapshot.outputBytes += Buffer.byteLength(piece, 'utf8');
+      internal.outputChunks.push(piece);
+      internal.bufferedChars += piece.length;
+      if (this.spillStore && internal.allOutputForSpill.length < 4 * 1024 * 1024) {
+        internal.allOutputForSpill += piece;
+      }
+      while (internal.bufferedChars > MAX_BUFFERED_CHARS && internal.outputChunks.length > 1) {
+        const dropped = internal.outputChunks.shift()!;
+        internal.bufferedChars -= dropped.length;
+        internal.spilled = true;
+      }
+    };
+
+    proc.stdout?.on('data', (d: Buffer) => appendOutput(d));
+    proc.stderr?.on('data', (d: Buffer) => appendOutput(d, ''));
+
+    const finalize = (status: BackgroundJobStatus, code: number | null) => {
+      if (internal.snapshot.status !== 'running') return;
+      if (internal.timer) {
+        clearTimeout(internal.timer);
+        internal.timer = undefined;
+      }
+      internal.snapshot.status = status;
+      internal.snapshot.exitCode = code;
+      internal.snapshot.endedAtMs = Date.now();
+      if (this.spillStore && (internal.spilled || internal.allOutputForSpill.length > 32_768)) {
+        try {
+          const rec = this.spillStore.save(
+            internal.snapshot.agentId,
+            `bg:${internal.snapshot.jobId}`,
+            internal.allOutputForSpill || internal.outputChunks.join(''),
+          );
+          internal.snapshot.spillId = rec.spillId;
+        } catch {
+          // best effort
+        }
+      }
+      this.pruneFinished();
+      try {
+        this.onJobExited?.({ ...internal.snapshot });
+      } catch {
+        // non-fatal
+      }
+    };
+
+    proc.once('error', (err) => {
+      appendOutput(Buffer.from(`\n[spawn error] ${err.message}\n`, 'utf8'));
+      finalize('failed', -1);
+    });
+    proc.once('close', (code) => {
+      if (internal.snapshot.status !== 'running') return;
+      finalize(code === 0 ? 'completed' : 'failed', code ?? -1);
+    });
+
+    internal.timer = setTimeout(() => {
+      if (internal.snapshot.status !== 'running') return;
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      const killTimer = setTimeout(() => {
+        try {
+          if (internal.snapshot.status === 'running') proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }, 2_000);
+      killTimer.unref?.();
+      finalize('timed_out', -1);
+    }, timeoutMs);
+    internal.timer.unref?.();
+
+    this.jobs.set(jobId, internal);
+    return { ...snapshot };
+  }
+
+  listJobs(agentId?: string): BackgroundJobSnapshot[] {
+    const out: BackgroundJobSnapshot[] = [];
+    for (const job of this.jobs.values()) {
+      if (agentId && job.snapshot.agentId !== agentId) continue;
+      out.push({ ...job.snapshot });
+    }
+    return out.sort((a, b) => b.startedAtMs - a.startedAtMs);
+  }
+
+  readJob(
+    agentId: string,
+    jobId: string,
+    opts: { tailLines?: number; offset?: number; limit?: number; grep?: string } = {},
+  ): { ok: boolean; job?: BackgroundJobSnapshot; output?: string; totalLines?: number; truncated?: boolean; error?: string } {
+    const job = this.jobs.get(jobId);
+    if (!job || job.snapshot.agentId !== agentId) {
+      return { ok: false, error: `Background job not found: ${jobId}` };
+    }
+    const raw = job.outputChunks.join('');
+    const lines = raw.split('\n');
+    const totalLines = lines.length;
+
+    if (opts.grep && opts.grep.trim()) {
+      const needle = opts.grep.trim().toLowerCase();
+      const matched = lines
+        .map((line, i) => (line.toLowerCase().includes(needle) ? `${i + 1}: ${line}` : null))
+        .filter((v): v is string => v !== null);
+      const max = Math.max(1, Math.min(300, opts.limit ?? 100));
+      return {
+        ok: true,
+        job: { ...job.snapshot },
+        output: matched.slice(0, max).join('\n'),
+        totalLines,
+        truncated: matched.length > max,
+      };
+    }
+
+    if (opts.offset !== undefined) {
+      const start = Math.max(0, Math.floor(opts.offset) - 1);
+      const count = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 200)));
+      const slice = lines.slice(start, start + count);
+      return {
+        ok: true,
+        job: { ...job.snapshot },
+        output: slice.join('\n'),
+        totalLines,
+        truncated: start + count < totalLines,
+      };
+    }
+
+    const tail = Math.max(1, Math.min(500, Math.floor(opts.tailLines ?? 120)));
+    const slice = lines.slice(-tail);
+    return {
+      ok: true,
+      job: { ...job.snapshot },
+      output: slice.join('\n'),
+      totalLines,
+      truncated: totalLines > tail || job.spilled,
+    };
+  }
+
+  stopJob(agentId: string, jobId: string): { ok: boolean; job?: BackgroundJobSnapshot; error?: string } {
+    const job = this.jobs.get(jobId);
+    if (!job || job.snapshot.agentId !== agentId) {
+      return { ok: false, error: `Background job not found: ${jobId}` };
+    }
+    if (job.snapshot.status !== 'running') {
+      return { ok: true, job: { ...job.snapshot } };
+    }
+    try {
+      job.proc.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    const forceTimer = setTimeout(() => {
+      try {
+        job.proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }, 1_500);
+    forceTimer.unref?.();
+    if (job.timer) {
+      clearTimeout(job.timer);
+      job.timer = undefined;
+    }
+    job.snapshot.status = 'killed';
+    job.snapshot.endedAtMs = Date.now();
+    try {
+      this.onJobExited?.({ ...job.snapshot });
+    } catch {
+      // non-fatal
+    }
+    return { ok: true, job: { ...job.snapshot } };
+  }
+
+  shutdownAll(): void {
+    for (const job of this.jobs.values()) {
+      if (job.timer) {
+        clearTimeout(job.timer);
+        job.timer = undefined;
+      }
+      if (job.snapshot.status === 'running') {
+        try {
+          job.proc.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        job.snapshot.status = 'killed';
+        job.snapshot.endedAtMs = Date.now();
+      }
+    }
+  }
+
+  private pruneFinished(): void {
+    const finished = [...this.jobs.values()]
+      .filter((j) => j.snapshot.status !== 'running')
+      .sort((a, b) => (a.snapshot.endedAtMs ?? 0) - (b.snapshot.endedAtMs ?? 0));
+    const excess = finished.length - MAX_RETAINED_FINISHED_JOBS;
+    for (let i = 0; i < excess; i++) {
+      this.jobs.delete(finished[i]!.snapshot.jobId);
+    }
+  }
+}

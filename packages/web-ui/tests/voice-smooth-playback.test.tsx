@@ -285,4 +285,96 @@ describe('VoiceCallOverlay gapless Web Audio scheduling', () => {
     });
     expect(sentFrames.some((f) => f.type === 'response.playback.done' && f.item_id === 'item-p1')).toBe(true);
   });
+
+  it('ignores stale cancelled response audio/done frames after barge-in, preserves caller-speaking, and renders barge-in ASR text', async () => {
+    const synthSpy = vi.spyOn(api, 'synthesizeSpeech').mockResolvedValue({ audio: 'SUQzAw==', mimeType: 'audio/mpeg' });
+    const startedSources: Array<{ stopped: boolean }> = [];
+
+    class BargeAudioCtx {
+      sampleRate = 24000;
+      state = 'running';
+      currentTime = 3.0;
+      destination = {};
+      close = vi.fn().mockResolvedValue(undefined);
+      createAnalyser = vi.fn(() => ({
+        fftSize: 256,
+        frequencyBinCount: 128,
+        connect: vi.fn(),
+        getByteTimeDomainData: vi.fn((arr: Uint8Array) => arr.fill(128)),
+      }));
+      decodeAudioData = vi.fn(() => Promise.resolve({ duration: 0.5 } as unknown as AudioBuffer));
+      createBuffer = vi.fn((_ch: number, len: number, sr: number) => ({
+        duration: len / sr,
+        copyToChannel: vi.fn(),
+      }));
+      createBufferSource = vi.fn(() => {
+        const entry = { stopped: false };
+        return {
+          buffer: null as unknown as { duration: number },
+          onended: null as (() => void) | null,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          start: vi.fn(() => {
+            startedSources.push(entry);
+          }),
+          stop: vi.fn(() => {
+            entry.stopped = true;
+          }),
+        };
+      });
+    }
+    (window as unknown as { AudioContext: unknown }).AudioContext = BargeAudioCtx;
+
+    const pcm = new Int16Array(2400).fill(1200);
+    const bytes = new Uint8Array(pcm.buffer);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]!);
+    const pcmB64 = btoa(bin);
+
+    const { getByTestId } = render(<VoiceCallOverlay />);
+    await waitFor(() => expect(wsInstance?.onmessage).toBeTruthy());
+
+    act(() => {
+      wsInstance!.onmessage!({ data: JSON.stringify({ type: 'response.created', response: { id: 'resp-cancel-1' } }) });
+      wsInstance!.onmessage!({ data: JSON.stringify({ type: 'response.output_item.added', item: { id: 'item-cancel-1' } }) });
+      wsInstance!.onmessage!({ data: JSON.stringify({ type: 'response.audio_transcript.delta', response_id: 'resp-cancel-1', item_id: 'item-cancel-1', delta: '正在播放的旧回复。' }) });
+      wsInstance!.onmessage!({ data: JSON.stringify({ type: 'response.audio.delta', response_id: 'resp-cancel-1', item_id: 'item-cancel-1', delta: pcmB64 }) });
+    });
+    expect(startedSources).toHaveLength(1);
+
+    // Trigger barge-in
+    act(() => {
+      wsInstance!.onmessage!({ data: JSON.stringify({ type: 'input_audio_buffer.speech_started' }) });
+    });
+    expect(startedSources[0]!.stopped).toBe(true);
+    expect(getByTestId('voice-call-level-bar').getAttribute('data-activity')).toBe('caller-speaking');
+
+    // Late in-flight frames from the cancelled response arrive (including unnamed audio + response.done)
+    await act(async () => {
+      wsInstance!.onmessage!({ data: JSON.stringify({ type: 'response.cancelled', response_id: 'resp-cancel-1', item_id: 'item-cancel-1' }) });
+      wsInstance!.onmessage!({ data: JSON.stringify({ type: 'response.audio.delta', response_id: 'resp-cancel-1', item_id: 'item-cancel-1', delta: pcmB64 }) });
+      wsInstance!.onmessage!({ data: JSON.stringify({ type: 'response.audio.mp3', response_id: 'resp-cancel-1', item_id: 'item-cancel-1', audio: 'SUQzAw==' }) });
+      wsInstance!.onmessage!({ data: JSON.stringify({ type: 'response.audio.delta', delta: pcmB64 }) });
+      wsInstance!.onmessage!({ data: JSON.stringify({ type: 'response.done', response: { id: 'resp-cancel-1', status: 'completed' } }) });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+
+    // Stale audio/done MUST NOT restart playback, emit response.playback.done, call synthesizeSpeech, or clobber caller-speaking
+    expect(startedSources).toHaveLength(1);
+    expect(sentFrames.some((f) => f.type === 'response.playback.done')).toBe(false);
+    expect(synthSpy).not.toHaveBeenCalled();
+    expect(getByTestId('voice-call-level-bar').getAttribute('data-activity')).toBe('caller-speaking');
+
+    // Barge-in ASR transcript arrives and renders cleanly in the live transcript
+    act(() => {
+      wsInstance!.onmessage!({
+        data: JSON.stringify({
+          type: 'conversation.item.input_audio_transcription.completed',
+          item_id: 'user-barge-1',
+          transcript: '停一下换个话题',
+        }),
+      });
+    });
+    expect(getByTestId('voice-call-rolling-caption').textContent).toContain('停一下换个话题');
+  });
 });

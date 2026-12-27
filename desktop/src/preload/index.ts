@@ -15,6 +15,9 @@ import {
   type DesktopRuntimePreferences,
   type DesktopStagedAttachmentResult,
   type DesktopSwipeDirection,
+  type DesktopTeachAnnotateState,
+  type DesktopTeachAnnotateSubmitPayload,
+  type DesktopTeachBarState,
   type DesktopUpdateInfo,
   type FloatingApprovalResolvePayload,
   type FloatingApprovalState,
@@ -25,6 +28,7 @@ import {
   type ScreenPickItem,
   type ScreenPickOverlayState,
   type SoundName,
+  type TeachBarAction,
   type Unsub,
   type WindowStateSnapshot,
 } from '../shared/desktop-bridge.js';
@@ -87,6 +91,10 @@ const screenPickVoicePickedListeners = new Set<(item: ScreenPickItem) => void>()
 const screenPickTabSwitchListeners = new Set<(delta: 1 | -1) => void>();
 const floatingApprovalStateListeners = new Set<(state: FloatingApprovalState) => void>();
 const floatingApprovalResolvedListeners = new Set<(payload: FloatingApprovalResolvePayload) => void>();
+const teachBarStateListeners = new Set<(state: DesktopTeachBarState) => void>();
+const teachBarActionListeners = new Set<(action: TeachBarAction) => void>();
+const teachAnnotateStateListeners = new Set<(state: DesktopTeachAnnotateState) => void>();
+const teachAnnotateSubmittedListeners = new Set<(payload: DesktopTeachAnnotateSubmitPayload) => void>();
 const downloadEventListeners = new Set<(e: DesktopDownloadEvent) => void>();
 
 // Play notification sounds (built-in WAV base64 or custom audio data URL) in the renderer context.
@@ -250,6 +258,22 @@ ipcRenderer.on(IPC.FLOATING_APPROVAL_STATE_CHANGED, (_event, state: FloatingAppr
 
 ipcRenderer.on(IPC.FLOATING_APPROVAL_RESOLVED, (_event, payload: FloatingApprovalResolvePayload) => {
   for (const cb of floatingApprovalResolvedListeners) cb(payload);
+});
+
+ipcRenderer.on(IPC.TEACH_BAR_STATE_CHANGED, (_event, state: DesktopTeachBarState) => {
+  for (const cb of teachBarStateListeners) cb(state);
+});
+
+ipcRenderer.on(IPC.TEACH_BAR_ACTION_EVENT, (_event, action: TeachBarAction) => {
+  for (const cb of teachBarActionListeners) cb(action);
+});
+
+ipcRenderer.on(IPC.TEACH_ANNOTATE_STATE_CHANGED, (_event, state: DesktopTeachAnnotateState) => {
+  for (const cb of teachAnnotateStateListeners) cb(state);
+});
+
+ipcRenderer.on(IPC.TEACH_ANNOTATE_SUBMITTED, (_event, payload: DesktopTeachAnnotateSubmitPayload) => {
+  for (const cb of teachAnnotateSubmittedListeners) cb(payload);
 });
 
 ipcRenderer.on(IPC.FILES_DOWNLOAD_EVENT, (_event, payload: DesktopDownloadEvent) => {
@@ -645,6 +669,30 @@ const bridge: RokBotDesktopBridge = {
     resetVisionSession: (callId) => ipcRenderer.invoke(IPC.VOICE_RESET_VISION_SESSION, callId),
   },
 
+  teach: {
+    captureStepFrame: (params) => ipcRenderer.invoke(IPC.TEACH_CAPTURE_STEP_FRAME, params),
+    resetSession: (sessionId) => ipcRenderer.invoke(IPC.TEACH_RESET_SESSION, sessionId),
+    getBarState: () => ipcRenderer.invoke(IPC.TEACH_BAR_GET),
+    showBar: (state) => ipcRenderer.invoke(IPC.TEACH_BAR_SHOW, state),
+    updateBar: (patch) => ipcRenderer.invoke(IPC.TEACH_BAR_UPDATE, patch),
+    hideBar: () => ipcRenderer.invoke(IPC.TEACH_BAR_HIDE),
+    setBarInteractive: (interactive) => ipcRenderer.invoke(IPC.TEACH_BAR_SET_INTERACTIVE, Boolean(interactive)),
+    dragBarStart: () => ipcRenderer.invoke(IPC.TEACH_BAR_DRAG_START),
+    dragBarMove: () => {
+      ipcRenderer.send(IPC.TEACH_BAR_DRAG_MOVE);
+    },
+    dragBarEnd: () => ipcRenderer.invoke(IPC.TEACH_BAR_DRAG_END),
+    sendBarAction: (action) => ipcRenderer.invoke(IPC.TEACH_BAR_ACTION, action),
+    onBarStateChanged: (cb) => addListener(teachBarStateListeners, cb),
+    onBarAction: (cb) => addListener(teachBarActionListeners, cb),
+    getAnnotateState: () => ipcRenderer.invoke(IPC.TEACH_ANNOTATE_GET),
+    openAnnotate: (state) => ipcRenderer.invoke(IPC.TEACH_ANNOTATE_OPEN, state),
+    closeAnnotate: () => ipcRenderer.invoke(IPC.TEACH_ANNOTATE_CLOSE),
+    submitAnnotation: (payload) => ipcRenderer.invoke(IPC.TEACH_ANNOTATE_SUBMIT, payload),
+    onAnnotateStateChanged: (cb) => addListener(teachAnnotateStateListeners, cb),
+    onAnnotationSubmitted: (cb) => addListener(teachAnnotateSubmittedListeners, cb),
+  },
+
   spotlight: {
     getPrefs: () => ipcRenderer.invoke(IPC.SPOTLIGHT_GET_PREFS),
     setPrefs: (patch) => ipcRenderer.invoke(IPC.SPOTLIGHT_SET_PREFS, patch),
@@ -732,6 +780,12 @@ const bridge: RokBotDesktopBridge = {
   tailcat: {
     status: () => ipcRenderer.invoke(IPC.TAILCAT_STATUS),
     setEnabled: (enabled) => ipcRenderer.invoke(IPC.TAILCAT_SET_ENABLED, enabled),
+  },
+
+  mcpBridge: {
+    detectClients: () => ipcRenderer.invoke(IPC.MCP_BRIDGE_DETECT),
+    installClient: (opts) => ipcRenderer.invoke(IPC.MCP_BRIDGE_INSTALL, opts),
+    uninstallClient: (toolId) => ipcRenderer.invoke(IPC.MCP_BRIDGE_UNINSTALL, { toolId }),
   },
 
   canvas: {

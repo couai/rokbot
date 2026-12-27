@@ -18,6 +18,8 @@ export interface ExtractedAttachment {
   peaks?: number[];
   posterUrl?: string;
   html?: string;
+  audioStatus?: 'synthesizing' | 'ready' | 'failed';
+  audioError?: string;
 }
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|jfif|webp|gif|svg|heic|heif|avif|bmp)(\?.*)?$/i;
@@ -174,6 +176,13 @@ function parseAttachmentObject(
   const kind = inferAttachmentKind(tentativeName || resolvedPath || resolvedUrl || '', rawMime, rawExplicitKind);
   const name = derivedName ?? (kind === 'image' ? 'image.png' : 'attachment');
 
+  const rawAudioStatus = (asNonEmptyString(obj.audioStatus) ?? asNonEmptyString(obj.audio_status))?.toLowerCase();
+  const audioStatus: ExtractedAttachment['audioStatus'] =
+    rawAudioStatus === 'synthesizing' || rawAudioStatus === 'ready' || rawAudioStatus === 'failed'
+      ? rawAudioStatus
+      : undefined;
+  const audioError = asNonEmptyString(obj.audioError) ?? asNonEmptyString(obj.audio_error);
+
   return {
     kind,
     ...(resolvedPath ? { path: resolvedPath } : {}),
@@ -188,6 +197,8 @@ function parseAttachmentObject(
     peaks: readPeaks(obj.peaks),
     posterUrl: asNonEmptyString(obj.posterUrl) ?? asNonEmptyString(obj.thumbnailUrl),
     html: asNonEmptyString(obj.html),
+    ...(audioStatus ? { audioStatus } : {}),
+    ...(audioError ? { audioError } : {}),
   };
 }
 

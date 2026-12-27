@@ -9,6 +9,8 @@ import { useUiStore, type SettingsAnchor } from '@/stores/ui-store';
 import type { AgentSummary } from '@rokbot/protocol';
 import { DesktopMountShell } from '@/components/workspace/DesktopMountShell';
 import { CallBarShell } from '@/components/workspace/CallBarShell';
+import { TeachBarShell } from '@/components/workspace/TeachBarShell';
+import { TeachAnnotateShell } from '@/components/workspace/TeachAnnotateShell';
 import { CuaIndicatorShell } from '@/components/workspace/CuaIndicatorShell';
 import { ScreenPickOverlayShell } from '@/components/workspace/ScreenPickOverlayShell';
 import { FloatingApprovalShell } from '@/components/workspace/FloatingApprovalShell';
@@ -374,6 +376,10 @@ export const App: React.FC = () => {
     searchParams?.get('desktopMount') === '1' || boot?.windowRole === 'desktop-mount';
   const isCallBarShell =
     searchParams?.get('callBar') === '1' || boot?.windowRole === 'call-bar';
+  const isTeachBarShell =
+    searchParams?.get('teachBar') === '1' || boot?.windowRole === 'teach-bar';
+  const isTeachAnnotateShell =
+    searchParams?.get('teachAnnotate') === '1' || boot?.windowRole === 'teach-annotate';
   const isCuaIndicatorShell =
     searchParams?.get('cuaIndicator') === '1' || boot?.windowRole === 'cua-indicator';
   const isScreenPickOverlayShell =
@@ -381,7 +387,7 @@ export const App: React.FC = () => {
   const isFloatingApprovalShell =
     searchParams?.get('floatingApproval') === '1' || boot?.windowRole === 'floating-approval';
   const isTransparentShell =
-    isDesktopMountShell || isCallBarShell || isSpotlightShell || isCuaIndicatorShell || isScreenPickOverlayShell || isFloatingApprovalShell;
+    isDesktopMountShell || isCallBarShell || isTeachBarShell || isTeachAnnotateShell || isSpotlightShell || isCuaIndicatorShell || isScreenPickOverlayShell || isFloatingApprovalShell;
   const isPopoutShell =
     searchParams?.get('popout') === '1' || boot?.windowRole === 'popout';
   const popoutAgentId =
@@ -416,7 +422,7 @@ export const App: React.FC = () => {
     );
   }
 
-  if ((route === 'login' || !authenticated) && (isDesktopMountShell || isCallBarShell || isCuaIndicatorShell || isScreenPickOverlayShell || isFloatingApprovalShell)) {
+  if ((route === 'login' || !authenticated) && (isDesktopMountShell || isCallBarShell || isTeachBarShell || isTeachAnnotateShell || isCuaIndicatorShell || isScreenPickOverlayShell || isFloatingApprovalShell)) {
     return null;
   }
 
@@ -424,6 +430,10 @@ export const App: React.FC = () => {
     <>
       {route === 'login' || !authenticated ? (
         <LoginPage />
+      ) : isTeachAnnotateShell ? (
+        <TeachAnnotateShell />
+      ) : isTeachBarShell ? (
+        <TeachBarShell />
       ) : isScreenPickOverlayShell ? (
         <ScreenPickOverlayShell />
       ) : isFloatingApprovalShell ? (

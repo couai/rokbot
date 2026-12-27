@@ -329,10 +329,14 @@ describe('Phase E: Original Host Parity, Prompt Assembler, Silent Tool Approval 
     const mockLlm = await makeMockOpenAiChatServer((body) => {
       capturedToolNames = (body.tools ?? []).map((t) => t.function?.name ?? '').filter(Boolean);
       const sys = body.messages.find((m) => m.role === 'system');
+      const lastUser = [...body.messages].reverse().find((m) => m.role === 'user');
+      const isCompactionCall =
+        (sys && typeof sys.content === 'string' && sys.content.includes('Summarize the conversation')) ||
+        (lastUser && typeof lastUser.content === 'string' && lastUser.content.includes('Summarize the conversation'));
+      if (isCompactionCall) {
+        return { text: 'Structured summary: User asked about memory and project status.' };
+      }
       if (sys && typeof sys.content === 'string') {
-        if (sys.content.includes('Summarize the conversation')) {
-          return { text: 'Structured summary: User asked about memory and project status.' };
-        }
         capturedSystemPrompt = sys.content;
       }
       return { text: 'All systems nominal.' };

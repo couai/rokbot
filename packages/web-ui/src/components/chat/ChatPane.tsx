@@ -53,6 +53,7 @@ import { Composer } from './Composer';
 import { downloadImagesAsZip, downloadImagesDirectly } from './LightboxModal';
 import { ToolDetailDrawer, RunInspectorDrawer, type RunInspectorStep } from './ToolDetailDrawer';
 import { TranscriptList } from './TranscriptList';
+import { TaskCapsule } from './TaskCapsule';
 import {
   HiddenCallButton,
   VoiceCallFeedbackSheet,
@@ -80,15 +81,32 @@ export function computeActiveBackgroundTaskCount(agent: {
     toCount(agent.activeBackgroundTasks),
     toCount(ap?.activeBackgroundTasks),
     toCount(ap?.runningWorkers),
+    toCount(ap?.runningJobs),
   );
+  const pendingApprovals = toCount(ap?.pendingApprovals);
+  const planStatus = typeof ap?.planStatus === 'string' ? ap.planStatus : '';
+  const goalStatus = typeof ap?.goalStatus === 'string' ? ap.goalStatus : '';
+  const hasLiveStep = Boolean(isRunning && ap?.liveStep && typeof ap.liveStep === 'object');
+  const needsAttention =
+    pendingApprovals > 0 || planStatus === 'awaiting_approval' || goalStatus === 'blocked';
+  const hasActiveGoal = goalStatus === 'active';
   const open = toCount(ap?.open);
   const blocked = toCount(ap?.blocked);
   const total = toCount(ap?.total);
   const done = toCount(ap?.done);
   const openTracked = Math.max(open + blocked, total > done ? total - done : 0);
 
+  if (needsAttention) {
+    return Math.max(1, pendingApprovals, explicitRunning);
+  }
   if (explicitRunning > 0) {
     return Math.max(explicitRunning, isRunning ? openTracked : 0);
+  }
+  if (hasActiveGoal) {
+    return Math.max(1, openTracked);
+  }
+  if (hasLiveStep) {
+    return Math.max(1, openTracked);
   }
   if (isRunning && openTracked > 0) {
     return openTracked;
@@ -854,70 +872,15 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
             </button>
             )}
 
-            {/* Floating Task Progress Capsule: strictly gated to real background/scheduled tasks (activeBackgroundTasks > 0) */}
+            {/* Unified Task Progress Capsule & Control Center */}
             {activeBackgroundTasks > 0 && (
-              <div ref={capsuleContainerRef} className="relative hidden sm:block">
-                <button
-                  type="button"
-                  data-testid="chat-task-capsule"
-                  aria-expanded={capsuleOpen}
-                  onClick={() => setCapsuleOpen((o) => !o)}
-                  className="h-9 px-3 rounded-full rok-header-pill flex items-center gap-2 text-[12px] hover:bg-[var(--rok-bg-card)] transition cursor-pointer max-w-[230px]"
-                >
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--rok-blue-accent)] shrink-0" />
-                  <span className="flex flex-col items-start min-w-0 leading-tight">
-                    <span className="truncate max-w-[160px] font-medium text-[var(--rok-text-primary)]">
-                      {(agent.activeProgress as { title?: string; summary?: string } | null | undefined)?.title ||
-                        (agent.activeProgress as { summary?: string } | null | undefined)?.summary ||
-                        bi('正在运行中…', 'Running…', lang)}
-                    </span>
-                    <span className="text-[10px] text-[var(--rok-text-muted)] flex items-center gap-1">
-                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--rok-success)] inline-block" />
-                      <span>
-                        {(() => {
-                          const ap = agent.activeProgress as { total?: number; open?: number; done?: number } | null | undefined;
-                          const total = Number(ap?.total ?? 0);
-                          const open = Number(ap?.open ?? 0);
-                          const done = Number(ap?.done ?? 0);
-                          return total > 0 && open > 0
-                            ? bi(`推进中 · ${done}/${total}`, `In progress · ${done}/${total}`, lang)
-                            : bi('推进中', 'In progress', lang);
-                        })()}
-                      </span>
-                    </span>
-                  </span>
-                </button>
-
-                {capsuleOpen && (
-                  <div
-                    data-testid="chat-task-capsule-popover"
-                    className="rok-pop-glass rok-pop-spring absolute left-0 top-11 w-72 rounded-[18px] shadow-[var(--rok-shadow-popover)] p-3.5 z-40 space-y-2.5"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold flex items-center gap-1.5">
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--rok-blue-accent)]" />
-                        {bi('任务实时进度', 'Live Task Progress', lang)}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCapsuleOpen(false);
-                          void useChatStore.getState().interruptRun(agent.id);
-                        }}
-                        className="h-6 px-2.5 rounded-full bg-[var(--rok-danger)]/15 text-[var(--rok-danger)] text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
-                      >
-                        <Square className="w-2.5 h-2.5 fill-current" />
-                        <span>{bi('停止', 'Stop', lang)}</span>
-                      </button>
-                    </div>
-                    <p className="text-[12.5px] text-[var(--rok-text-secondary)] m-0">
-                      {(agent.activeProgress as { title?: string; summary?: string } | null | undefined)?.title ||
-                        (agent.activeProgress as { summary?: string } | null | undefined)?.summary ||
-                        bi('正在处理当前请求并推进子步骤…', 'Executing active run steps…', lang)}
-                    </p>
-                  </div>
-                )}
-              </div>
+              <TaskCapsule
+                agent={agent}
+                lang={lang}
+                capsuleOpen={capsuleOpen}
+                setCapsuleOpen={setCapsuleOpen}
+                containerRef={capsuleContainerRef}
+              />
             )}
 
             {/* Live CUA Emergency Stop badge shown only for long-running CUA tasks owned by this bot */}
@@ -1373,12 +1336,20 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
                 isRunning={Boolean(paneAgent.isRunning)}
                 isComposingMessage={Boolean(paneAgent.isComposingMessage)}
                 needsUser={Boolean(paneAgent.pendingAction || paneAgent.awaitingUserResponse)}
+                activeProgress={paneAgent.activeProgress}
                 isGroup={paneAgent.isGroup}
                 isActive={isActivePane}
                 highlightQuery={isActivePane && findOpen ? findQuery.trim() : ''}
                 onOpenToolDrawer={handleOpenToolDrawer}
                 onToolStepsChange={isActivePane ? setToolSteps : undefined}
                 onOpenDetailTab={handleOpenDetailOrComputerTab}
+                onQuickAction={(text) => {
+                  void api.sendPrompt({
+                    agentId: paneAgent.id,
+                    clientNonce: generateNonce(),
+                    prompt: text,
+                  });
+                }}
               />
             </div>
           );

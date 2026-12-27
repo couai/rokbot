@@ -473,6 +473,7 @@ describe('Host hardening, voice adapters, and Bot tool parity', () => {
     try {
       const vn = await server.kernel.tools.execute('main', adminUserId, 'SendVoiceNote', { text: '测试语速继承' });
       expect(vn.isError).toBeFalsy();
+      await server.kernel.tools.waitForVoiceSynthesis('main', (vn.output as { entryId?: string }).entryId);
       expect(sentBody.speed).toBe(1.35);
       expect(sentBody.voice).toBe('my-voice-99');
       expect((vn.output as { note?: string }).note).toContain('End the turn silently');

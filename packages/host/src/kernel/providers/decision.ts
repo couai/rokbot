@@ -33,6 +33,13 @@ export interface DecisionRequest {
   metadata?: Record<string, unknown>;
 }
 
+export interface DecisionUsage {
+  input: number;
+  output: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+}
+
 export interface DecisionResult {
   label: string | null;
   rawLabel?: string;
@@ -41,6 +48,7 @@ export interface DecisionResult {
   providerKind: DecisionProviderKind;
   model: string;
   latencyMs: number;
+  usage?: DecisionUsage;
   raw?: unknown;
 }
 
@@ -49,6 +57,30 @@ export interface DecisionProvider {
   readonly kind: DecisionProviderKind;
   readonly model: string;
   decide(req: DecisionRequest): Promise<DecisionResult>;
+}
+
+function extractDecisionUsage(json: unknown): DecisionUsage | undefined {
+  if (!json || typeof json !== 'object') return undefined;
+  const obj = json as Record<string, unknown>;
+  const u = (obj.usage ?? obj.usageMetadata) as Record<string, unknown> | undefined;
+  if (!u || typeof u !== 'object') return undefined;
+  const num = (v: unknown): number =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+  const input = num(u.input_tokens ?? u.prompt_tokens ?? u.promptTokenCount);
+  const output = num(u.output_tokens ?? u.completion_tokens ?? u.candidatesTokenCount);
+  const cacheRead = num(
+    u.cache_read_input_tokens ??
+      u.cached_tokens ??
+      (u.prompt_tokens_details as Record<string, unknown> | undefined)?.cached_tokens,
+  );
+  const cacheWrite = num(u.cache_creation_input_tokens);
+  if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0) return undefined;
+  return {
+    input,
+    output,
+    ...(cacheRead > 0 ? { cacheRead } : {}),
+    ...(cacheWrite > 0 ? { cacheWrite } : {}),
+  };
 }
 
 function escapeRegExp(s: string): string {
@@ -561,6 +593,7 @@ export function createGoogleDecisionProvider(
         const json = (await resp.json()) as unknown;
         const extracted = extractDecisionsApiTextAndScore(json, req.candidates);
         const label = matchDecisionLabel(extracted.text, req.candidates);
+        const usage = extractDecisionUsage(json);
         return {
           label,
           ...(extracted.text ? { rawLabel: extracted.text } : {}),
@@ -568,6 +601,7 @@ export function createGoogleDecisionProvider(
           providerKind: 'google-decision',
           model: cfg.model,
           latencyMs: Date.now() - startMs,
+          ...(usage ? { usage } : {}),
           raw: json,
         };
       } finally {
@@ -635,6 +669,7 @@ export function createOpenAiDecisionProvider(
         const json = (await resp.json()) as unknown;
         const extracted = extractDecisionsApiTextAndScore(json, req.candidates);
         const label = matchDecisionLabel(extracted.text, req.candidates);
+        const usage = extractDecisionUsage(json);
         return {
           label,
           ...(extracted.text ? { rawLabel: extracted.text } : {}),
@@ -642,6 +677,7 @@ export function createOpenAiDecisionProvider(
           providerKind: 'openai-decision',
           model: cfg.model,
           latencyMs: Date.now() - startMs,
+          ...(usage ? { usage } : {}),
           raw: json,
         };
       } finally {
@@ -705,6 +741,7 @@ export function createSystemOneDecisionProvider(
         const json = (await resp.json()) as unknown;
         const extracted = extractDecisionsApiTextAndScore(json, req.candidates);
         const label = matchDecisionLabel(extracted.text, req.candidates);
+        const usage = extractDecisionUsage(json);
         return {
           label,
           ...(extracted.text ? { rawLabel: extracted.text } : {}),
@@ -712,6 +749,7 @@ export function createSystemOneDecisionProvider(
           providerKind: 'systemone-decision',
           model: cfg.model,
           latencyMs: Date.now() - startMs,
+          ...(usage ? { usage } : {}),
           raw: json,
         };
       } finally {
@@ -930,6 +968,7 @@ export function createChatClassifierDecisionProvider(cfg: {
       try {
         const sysText = buildClassifierSystemInstruction(req.instruction, req.candidates);
         let reply = '';
+        let usage: DecisionUsage | undefined;
         for await (const event of cfg.provider.stream({
           model: cfg.model,
           messages: [
@@ -941,6 +980,14 @@ export function createChatClassifierDecisionProvider(cfg: {
           signal,
         })) {
           if (event.type === 'text') reply += event.delta;
+          else if (event.type === 'usage') {
+            usage = {
+              input: (usage?.input ?? 0) + event.usage.input,
+              output: (usage?.output ?? 0) + event.usage.output,
+              ...(event.usage.cacheRead ? { cacheRead: (usage?.cacheRead ?? 0) + event.usage.cacheRead } : {}),
+              ...(event.usage.cacheWrite ? { cacheWrite: (usage?.cacheWrite ?? 0) + event.usage.cacheWrite } : {}),
+            };
+          }
         }
         const label = matchDecisionLabel(reply, req.candidates);
         return {
@@ -949,6 +996,7 @@ export function createChatClassifierDecisionProvider(cfg: {
           providerKind: 'chat-classifier',
           model: cfg.model,
           latencyMs: Date.now() - startMs,
+          ...(usage ? { usage } : {}),
         };
       } finally {
         cleanup();

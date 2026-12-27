@@ -1,7 +1,9 @@
+import path from 'node:path';
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { EventBus } from '../events/bus.js';
 import type { HostDatabase } from '../storage/db.js';
 import { uuid } from '../util/ids.js';
+import { atomicWriteJsonSync } from './engine/atomic-fs.js';
 
 /**
  * Restart-safe tracking of interrupted turns and background work, plus startup recovery.
@@ -18,6 +20,7 @@ export const DEFAULT_MAX_RESUME_ATTEMPTS = 3;
 export const DEFAULT_STALE_MS = 48 * 60 * 60_000;
 
 export type PendingWorkKind = 'turn' | 'subagent' | 'shell';
+export type WorkSideEffectClass = 'read-only' | 'mutating' | 'unknown';
 
 export interface PendingWorkEntry {
   agentId: string;
@@ -33,6 +36,10 @@ export interface PendingWorkEntry {
   speakerIds?: string[];
   status: 'running' | 'settled';
   hostBootId: string;
+  /** Optional runner instance identifier for orphan detection across crashes/workers. */
+  runnerId?: string;
+  /** Classification controlling auto-redispatch vs verify-first recovery. */
+  sideEffectClass?: WorkSideEffectClass;
   markedAtMs: number;
   startedAtMs: number;
   lastProgressAtMs: number;
@@ -43,6 +50,24 @@ export interface PendingWorkEntry {
   interruptedReason?: string;
   stallNotices?: number;
   nextStallNoticeAtMs?: number;
+}
+
+const MUTATING_ACTIVITY_RE =
+  /\b(?:box_write_file|box_edit_file|box_apply_patch|box_mkdir|box_exec|await_shell|DeleteNote|DeleteAgent|DeleteSkill|DeleteRoutine|WriteNote|UpdateMemory|PostToGroupChat|SendToUser|send_file|box_send_file|plugin_fire_webhook)\b/i;
+const READ_ONLY_ACTIVITY_RE =
+  /\b(?:box_read_file|box_glob|box_grep|box_list_files|WebSearch|WebFetch|RecallMemory|ListNotes|ReadNote|SearchNotes|ListAgents|ListTrackedTasks|ListAttachments|ReadSpilledOutput|doc_extract_text)\b/i;
+
+export function classifyWorkSideEffect(entry: Pick<PendingWorkEntry, 'sideEffectClass' | 'lastActivity' | 'toolCallCount'>): WorkSideEffectClass {
+  if (entry.sideEffectClass) return entry.sideEffectClass;
+  const act = entry.lastActivity ?? '';
+  if (MUTATING_ACTIVITY_RE.test(act)) return 'mutating';
+  if (READ_ONLY_ACTIVITY_RE.test(act) && (entry.toolCallCount ?? 0) >= 0) return 'read-only';
+  if ((entry.toolCallCount ?? 0) === 0) return 'read-only';
+  return 'unknown';
+}
+
+export function isAutoRedispatchRecommended(entry: PendingWorkEntry): boolean {
+  return classifyWorkSideEffect(entry) === 'read-only';
 }
 
 interface PendingWorkFileState {
@@ -126,15 +151,23 @@ export function describeInterruptedWork(
 export class PendingWorkLedger {
   public readonly bootId: string;
   private readonly entries = new Map<string, PendingWorkEntry>();
+  private readonly mirrorPath: string | null;
   private previousHeartbeatAtMs?: number;
   private heartbeatAtMs?: number;
   public shuttingDown = false;
 
   constructor(
-    private readonly db: Pick<HostDatabase, 'getJsonScope' | 'setJsonScope'>,
+    private readonly db: Pick<HostDatabase, 'getJsonScope' | 'setJsonScope'> & { dataDir?: string },
     bootId = uuid(),
+    opts?: { mirrorPath?: string | null },
   ) {
     this.bootId = bootId;
+    this.mirrorPath =
+      opts?.mirrorPath !== undefined
+        ? opts.mirrorPath
+        : db.dataDir
+          ? path.join(db.dataDir, 'pending-work-handoff.json')
+          : null;
     try {
       const saved = db.getJsonScope<PendingWorkFileState>(PENDING_WORK_SCOPE, {
         version: 1,
@@ -153,16 +186,27 @@ export class PendingWorkLedger {
     }
   }
 
+  getMirrorPath(): string | null {
+    return this.mirrorPath;
+  }
+
   private flush(): void {
+    const payload: PendingWorkFileState = {
+      version: 1,
+      ...(this.heartbeatAtMs ? { heartbeatAtMs: this.heartbeatAtMs } : {}),
+      pending: [...this.entries.values()],
+    };
     try {
-      const payload: PendingWorkFileState = {
-        version: 1,
-        ...(this.heartbeatAtMs ? { heartbeatAtMs: this.heartbeatAtMs } : {}),
-        pending: [...this.entries.values()],
-      };
       this.db.setJsonScope(PENDING_WORK_SCOPE, payload);
     } catch {
       // ignore persistence failure when DB is closing
+    }
+    if (this.mirrorPath) {
+      try {
+        atomicWriteJsonSync(this.mirrorPath, payload);
+      } catch {
+        // best-effort atomic mirror flush
+      }
     }
   }
 
@@ -191,6 +235,8 @@ export class PendingWorkLedger {
       role?: 'parent' | 'automation' | 'subagent';
       resumeAttempts?: number;
       speakerIds?: string[];
+      runnerId?: string;
+      sideEffectClass?: WorkSideEffectClass;
     } = {},
   ): string {
     const key = workKey(agentId, 'turn', workId);
@@ -204,6 +250,8 @@ export class PendingWorkLedger {
       ...(opts.userId ? { userId: opts.userId } : {}),
       ...(opts.role ? { role: opts.role } : {}),
       ...(opts.speakerIds ? { speakerIds: opts.speakerIds } : {}),
+      ...(opts.runnerId ? { runnerId: opts.runnerId } : {}),
+      sideEffectClass: opts.sideEffectClass ?? 'read-only',
       resumeAttempts: opts.resumeAttempts ?? 0,
       status: 'running',
       hostBootId: this.bootId,
@@ -227,19 +275,50 @@ export class PendingWorkLedger {
 
   updateTurnProgress(
     key: string,
-    update: { lastActivity?: string; toolCallCount?: number },
+    update: { lastActivity?: string; toolCallCount?: number; sideEffectClass?: WorkSideEffectClass },
     now = Date.now(),
   ): void {
     const entry = this.entries.get(key);
     if (!entry) return;
+    const derivedClass =
+      update.sideEffectClass ??
+      (update.lastActivity && MUTATING_ACTIVITY_RE.test(update.lastActivity)
+        ? 'mutating'
+        : entry.sideEffectClass);
     this.entries.set(key, {
       ...entry,
       lastProgressAtMs: now,
       lastSeenAtMs: now,
+      ...(derivedClass ? { sideEffectClass: derivedClass } : {}),
       ...(update.lastActivity !== undefined ? { lastActivity: clip(update.lastActivity, 600) } : {}),
       ...(update.toolCallCount !== undefined ? { toolCallCount: update.toolCallCount } : {}),
     });
     this.flush();
+  }
+
+  /** Detect live entries whose `runnerId` is no longer present in `activeRunnerIds`. */
+  detectOrphanedEntries(activeRunnerIds: ReadonlySet<string>): Array<{
+    entry: PendingWorkEntry;
+    sideEffectClass: WorkSideEffectClass;
+    autoRedispatchRecommended: boolean;
+  }> {
+    const orphans: Array<{
+      entry: PendingWorkEntry;
+      sideEffectClass: WorkSideEffectClass;
+      autoRedispatchRecommended: boolean;
+    }> = [];
+    for (const entry of this.entries.values()) {
+      if (entry.status !== 'running') continue;
+      if (!entry.runnerId) continue;
+      if (activeRunnerIds.has(entry.runnerId)) continue;
+      const sideEffectClass = classifyWorkSideEffect(entry);
+      orphans.push({
+        entry: { ...entry },
+        sideEffectClass,
+        autoRedispatchRecommended: sideEffectClass === 'read-only',
+      });
+    }
+    return orphans;
   }
 
   endTurn(key: string, opts: { interrupted?: boolean; reason?: string; now?: number } = {}): void {
@@ -316,11 +395,15 @@ export class PendingWorkLedger {
     entry: PendingWorkEntry;
     noticeType: 'interrupted' | 'stale';
     atMs: number;
+    sideEffectClass: WorkSideEffectClass;
+    autoRedispatchRecommended: boolean;
   }> {
     const results: Array<{
       entry: PendingWorkEntry;
       noticeType: 'interrupted' | 'stale';
       atMs: number;
+      sideEffectClass: WorkSideEffectClass;
+      autoRedispatchRecommended: boolean;
     }> = [];
     let changed = false;
     for (const [key, entry] of [...this.entries.entries()]) {
@@ -329,7 +412,14 @@ export class PendingWorkLedger {
       changed = true;
       const atMs = entry.interruptedAtMs ?? entry.lastSeenAtMs ?? this.previousHeartbeatAtMs ?? now;
       const isStale = now - (entry.markedAtMs || entry.startedAtMs || 0) > staleMs;
-      results.push({ entry, noticeType: isStale ? 'stale' : 'interrupted', atMs });
+      const sideEffectClass = classifyWorkSideEffect(entry);
+      results.push({
+        entry,
+        noticeType: isStale ? 'stale' : 'interrupted',
+        atMs,
+        sideEffectClass,
+        autoRedispatchRecommended: !isStale && sideEffectClass === 'read-only',
+      });
     }
     if (changed) this.flush();
     return results;
@@ -405,6 +495,63 @@ export class BackgroundWorkWatchdog {
  * `tool-call` rows, and optionally resumes interrupted turns/tasks persisted in
  * `PendingWorkLedger` after a crash or restart.
  */
+function recoverStaleVoiceSyntheses(db: HostDatabase, bus: EventBus): void {
+  const rows = db.db
+    .prepare(
+      `SELECT agent_id, payload_json
+       FROM transcript_entries
+       WHERE kind = 'send-message' AND payload_json LIKE '%"synthesizing"%'`,
+    )
+    .all() as Array<{ agent_id: string; payload_json: string }>;
+
+  for (const row of rows) {
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const msg =
+      parsed.message && typeof parsed.message === 'object' && !Array.isArray(parsed.message)
+        ? (parsed.message as Record<string, unknown>)
+        : null;
+    if (!parsed.voice_memo && !msg?.voice_memo) continue;
+    const rawAtts = Array.isArray(msg?.attachments) ? (msg.attachments as Record<string, unknown>[]) : null;
+    if (!rawAtts || rawAtts.length === 0) continue;
+
+    let changed = false;
+    const nextAtts = rawAtts.map((att) => {
+      if (!att || typeof att !== 'object') return att;
+      const hasPath = typeof att.path === 'string' && att.path.trim().length > 0;
+      if (att.audioStatus === 'synthesizing' && !hasPath) {
+        changed = true;
+        return {
+          ...att,
+          audioStatus: 'failed',
+          audioError: 'Voice synthesis was interrupted by host restart.',
+        };
+      }
+      return att;
+    });
+    if (!changed || !msg) continue;
+
+    const nextEntry = {
+      ...parsed,
+      message: {
+        ...msg,
+        attachments: nextAtts,
+      },
+    } as unknown as TolerantTranscriptEntry;
+    const updated = db.updateTranscriptEntry(row.agent_id, nextEntry);
+    const agent = db.getAgentRecord(row.agent_id);
+    bus.publish(
+      'transcript',
+      { type: 'updated', agentId: row.agent_id, activeAgentId: row.agent_id, entry: updated },
+      { ownerUserId: agent?.ownerUserId, agentId: row.agent_id },
+    );
+  }
+}
+
 export function recoverInterruptedRuns(
   db: HostDatabase,
   bus: EventBus,
@@ -422,6 +569,7 @@ export function recoverInterruptedRuns(
     staleMs?: number;
   } = {},
 ): number {
+  recoverStaleVoiceSyntheses(db, bus);
   const agents = db.listAllAgentRecords();
   const recoveredAgentIds = new Set<string>();
   const now = Date.now();

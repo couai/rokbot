@@ -12,6 +12,8 @@
  */
 
 import { createHash } from 'node:crypto';
+import type { ChatMessage, ToolSpec } from '../providers/types.js';
+import { truncateUtf16Safe } from '../../util/text-safe.js';
 
 export const STRUCTURED_SUMMARY_SYSTEM_PROMPT = [
   'Summarize the conversation below into a lossless, structured 7-section handoff note so work can continue seamlessly without losing any exact details.',
@@ -60,11 +62,17 @@ export interface BackgroundSummaryCandidate {
   createdAtMs: number;
 }
 
+export interface WarmCompactionPrefix {
+  messages: ChatMessage[];
+  tools?: ToolSpec[];
+}
+
 export type StreamSummaryFn = (params: {
   agentId: string;
   systemPrompt: string;
   transcriptText: string;
   signal: AbortSignal;
+  warmPrefix?: WarmCompactionPrefix;
 }) => Promise<string>;
 
 export function computeEntriesPrefixHash(entries: SummarizableEntry[]): string {
@@ -83,11 +91,11 @@ export function formatEntriesForSummary(
   const lines: string[] = [];
   for (const e of entries.slice(-120)) {
     if (e.kind === 'message' && typeof e.content === 'string' && e.content.trim()) {
-      lines.push(`${e.role ?? 'user'}: ${e.content.slice(0, 600)}`);
+      lines.push(`${e.role ?? 'user'}: ${truncateUtf16Safe(e.content, 600)}`);
     } else if (e.kind === 'send-message') {
       const txt = e.message?.content ?? e.message?.text;
       if (typeof txt === 'string' && txt.trim()) {
-        lines.push(`assistant: ${txt.slice(0, 600)}`);
+        lines.push(`assistant: ${truncateUtf16Safe(txt, 600)}`);
       }
     } else if (e.kind === 'render-card') {
       const label = e.cardType || e.title || 'card';
@@ -96,13 +104,13 @@ export function formatEntriesForSummary(
       lines.push(`tool-call: ${e.name}`);
     } else if (e.kind === 'tool-result' && e.output !== undefined) {
       const raw = typeof e.output === 'string' ? e.output : JSON.stringify(e.output);
-      const compact = raw.replace(/\s+/g, ' ').trim().slice(0, 360);
+      const compact = truncateUtf16Safe(raw.replace(/\s+/g, ' ').trim(), 360);
       if (compact) {
         lines.push(`tool-result${e.isError ? ' [ERROR]' : ''}: ${compact}`);
       }
     }
   }
-  return lines.join('\n').slice(0, maxChars);
+  return truncateUtf16Safe(lines.join('\n'), maxChars);
 }
 
 export function buildExtractiveFallbackSummary(
@@ -117,10 +125,10 @@ export function buildExtractiveFallbackSummary(
   for (const e of entries) {
     if (e.kind === 'message' && typeof e.content === 'string') {
       const txt = e.content.replace(/\s+/g, ' ').trim();
-      if (txt) highlights.push(`- ${e.role ?? 'msg'}: ${txt.slice(0, 140)}`);
+      if (txt) highlights.push(`- ${e.role ?? 'msg'}: ${truncateUtf16Safe(txt, 140)}`);
     } else if (e.kind === 'send-message') {
       const txt = String(e.message?.content ?? e.message?.text ?? '').replace(/\s+/g, ' ').trim();
-      if (txt) highlights.push(`- assistant: ${txt.slice(0, 140)}`);
+      if (txt) highlights.push(`- assistant: ${truncateUtf16Safe(txt, 140)}`);
     }
     if (highlights.length >= 24) break;
   }
@@ -146,6 +154,7 @@ export class SummarizationOrchestrator {
     summaryThresholdTokens: number;
     streamSummaryFn: StreamSummaryFn;
     timeoutMs?: number;
+    warmPrefix?: WarmCompactionPrefix;
   }): boolean {
     if (params.summaryThresholdTokens <= 0) return false;
     const triggerAt = Math.floor(params.summaryThresholdTokens * BACKGROUND_SUMMARY_THRESHOLD_RATIO);
@@ -182,6 +191,7 @@ export class SummarizationOrchestrator {
         systemPrompt: STRUCTURED_SUMMARY_SYSTEM_PROMPT,
         transcriptText,
         signal: controller.signal,
+        ...(params.warmPrefix ? { warmPrefix: params.warmPrefix } : {}),
       })
       .then((raw) => {
         const current = this.inFlightByAgent.get(params.agentId);
@@ -238,6 +248,7 @@ export class SummarizationOrchestrator {
     streamSummaryFn?: StreamSummaryFn;
     timeoutMs?: number;
     fallbackSummary?: string;
+    warmPrefix?: WarmCompactionPrefix;
     onPersisted?: (summary: string, source: 'background_cache' | 'llm' | 'fallback') => void;
   }): Promise<{ summary: string; source: 'background_cache' | 'llm' | 'fallback'; isSummary: true }> {
     const prefixHash = computeEntriesPrefixHash(params.entries);
@@ -257,6 +268,7 @@ export class SummarizationOrchestrator {
             systemPrompt: STRUCTURED_SUMMARY_SYSTEM_PROMPT,
             transcriptText,
             signal: timeoutSignal,
+            ...(params.warmPrefix ? { warmPrefix: params.warmPrefix } : {}),
           });
           const trimmed = raw.trim();
           if (trimmed) {

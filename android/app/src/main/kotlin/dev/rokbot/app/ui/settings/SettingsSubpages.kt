@@ -121,7 +121,8 @@ enum class SettingsSubpageRoute(val route: String) {
     INPUT_SUGGESTIONS("input_suggestions"),
     ACCOUNT_PROFILE("account_profile"),
     MODELS("models"),
-    DIAGNOSTICS("diagnostics")
+    DIAGNOSTICS("diagnostics"),
+    WIDGET_STYLE("widget_style")
 }
 
 internal fun friendlySoundLabel(soundKey: String, isZh: Boolean): String {
@@ -181,7 +182,7 @@ internal fun friendlyLanguageLabel(langKey: String): String {
 }
 
 @Composable
-private fun SubpageScaffold(
+internal fun SubpageScaffold(
     title: String,
     onBack: () -> Unit,
     trailingAction: (@Composable RowScope.() -> Unit)? = null,

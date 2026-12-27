@@ -748,6 +748,8 @@ export const CodingWorkbenchView: React.FC<CodingWorkbenchViewProps> = ({
                   options={[
                     { value: 'codex', label: 'Codex' },
                     { value: 'claude', label: 'Claude Code' },
+                    { value: 'agy', label: 'Antigravity (ACP)' },
+                    { value: 'acp', label: 'ACP Agent' },
                   ]}
                   onChange={(val) => setComposerEngine(val as WorkbenchEngineId)}
                   className="rounded-[7px]"
@@ -757,7 +759,14 @@ export const CodingWorkbenchView: React.FC<CodingWorkbenchViewProps> = ({
                     id: m.id,
                     name: m.name || m.id,
                     providerId: composerEngine,
-                    providerName: composerEngine === 'codex' ? 'Codex CLI' : 'Claude Code',
+                    providerName:
+                      composerEngine === 'codex'
+                        ? 'Codex CLI'
+                        : composerEngine === 'claude'
+                          ? 'Claude Code'
+                          : composerEngine === 'agy'
+                            ? 'Antigravity (ACP)'
+                            : 'ACP Agent',
                     model: m.id,
                     authType: 'none' as const,
                   }))}

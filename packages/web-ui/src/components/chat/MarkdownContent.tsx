@@ -1111,7 +1111,8 @@ function mapAnchorToSettingsSection(anchor?: string): SettingsAnchor {
   }
   if (a.includes('cua') || a.includes('computer-control') || a.includes('native-cua')) return 'computer-control';
   if (a.includes('computer') || a.includes('remote-desktop') || a.includes('local-execution')) return 'computers';
-  if (a.includes('connector') || a.includes('connected-apps') || a.includes('plugin')) return 'connectors';
+  if (a.includes('plugin')) return 'plugins';
+  if (a.includes('connector') || a.includes('connected-app') || a.includes('mcp')) return 'connectors';
   if (a.includes('review') || a.includes('permission')) return 'autoreview';
   if (a.includes('vault') || a.includes('secret')) return 'vault';
   if (a.includes('notification') || a.includes('sound')) return 'notifications';
@@ -2439,6 +2440,80 @@ const MarkdownBlockRenderer: React.FC<{
 });
 MarkdownBlockRenderer.displayName = 'MarkdownBlockRenderer';
 
+/**
+ * Escapes CommonMark link-reference-definition-shaped lines whose "destination" is not a
+ * URL/path/anchor/angle-bracket (e.g. `[Voice note]: [轻快]第二条来了，…` or `[标签]: 中文正文`),
+ * as long as the label is not referenced elsewhere as a reference link (`][label]` / `[label][]`).
+ * Leaves fenced code blocks untouched.
+ */
+export function escapeNonUrlLinkReferenceDefinitions(markdown: string): string {
+  if (!markdown || !markdown.includes(']:')) return markdown;
+  const lines = markdown.split('\n');
+  const urlLikeDestRe = /^(?:<[^>]+>|[a-z][a-z0-9+.-]*:\/\/|mailto:|tel:|\/|\.\.?\/|#)/i;
+  const refDefRe = /^( {0,3})\[([^\]\n]+)\]:([ \t]+)(\S.*)$/;
+
+  const candidateLabels = new Set<string>();
+  let inFence = false;
+  let fenceMarker = '';
+  let fenceLen = 0;
+  const updateFence = (trimmed: string): boolean => {
+    if (!inFence) {
+      const openFence = /^(```+|~~~+)/.exec(trimmed);
+      if (openFence) {
+        const marker = openFence[1]![0]!;
+        const info = trimmed.slice(openFence[1]!.length);
+        if (marker !== '`' || !info.includes('`')) {
+          inFence = true;
+          fenceMarker = marker;
+          fenceLen = openFence[1]!.length;
+          return true;
+        }
+      }
+      return false;
+    }
+    const closeRe = fenceMarker === '`' ? /^(`+)\s*$/ : /^(~+)\s*$/;
+    const closeMatch = closeRe.exec(trimmed);
+    if (closeMatch && closeMatch[1]!.length >= fenceLen) {
+      inFence = false;
+      fenceMarker = '';
+      fenceLen = 0;
+    }
+    return true;
+  };
+
+  for (const line of lines) {
+    if (updateFence(line.trim())) continue;
+    const m = refDefRe.exec(line);
+    if (!m) continue;
+    const dest = m[4]!.trimStart();
+    const firstToken = dest.split(/\s+/)[0] ?? '';
+    if (!urlLikeDestRe.test(firstToken)) {
+      candidateLabels.add(m[2]!.trim().toLowerCase());
+    }
+  }
+  if (candidateLabels.size === 0) return markdown;
+
+  const lowerFull = markdown.toLowerCase();
+  const isLabelReferenced = (labelLower: string): boolean =>
+    lowerFull.includes(`][${labelLower}]`) || lowerFull.includes(`[${labelLower}][]`);
+
+  inFence = false;
+  fenceMarker = '';
+  fenceLen = 0;
+  return lines
+    .map((line) => {
+      if (updateFence(line.trim())) return line;
+      const m = refDefRe.exec(line);
+      if (!m) return line;
+      const dest = m[4]!.trimStart();
+      const firstToken = dest.split(/\s+/)[0] ?? '';
+      if (urlLikeDestRe.test(firstToken)) return line;
+      if (isLabelReferenced(m[2]!.trim().toLowerCase())) return line;
+      return `${m[1]}\\[${m[2]}\\]:${m[3]}${m[4]}`;
+    })
+    .join('\n');
+}
+
 const MarkdownContentInner: React.FC<{
   content: string;
   streaming?: boolean;
@@ -2476,7 +2551,7 @@ const MarkdownContentInner: React.FC<{
     [content, streaming],
   );
   const normalized = useMemo(
-    () => normalizeStreamingMarkdown(body, streaming),
+    () => escapeNonUrlLinkReferenceDefinitions(normalizeStreamingMarkdown(body, streaming)),
     [body, streaming],
   );
   const splitBlocks = useMemo(

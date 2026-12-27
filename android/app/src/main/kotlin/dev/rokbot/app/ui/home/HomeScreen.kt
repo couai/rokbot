@@ -3674,30 +3674,100 @@ private fun HomeAgentRow(
                         val lastAuthorName = remember(lastAuthorId, allAgents) {
                             if (lastAuthorId != null) allAgents.find { it.id == lastAuthorId }?.name else null
                         }
-                        val rawPreview = remember(
+                        val parsedPreview = remember(
                             agent.id, groupKey, agent.pendingAction, agent.lastMessagePreview,
-                            agent.lastEntry, agent.title, agent.description, lastAuthorName, isZh
+                            agent.lastEntry, agent.title, agent.description, isZh
                         ) {
-                            buildAgentPreview(agent, groupKey, allAgents, isZh, preserveInlineMarkdown = true)
+                            TranscriptNormalizer.parseRichPreview(agent, groupKey, allAgents, isZh)
                         }
                         val baseColor = if (groupKey == HomeGroupKey.PENDING) colors.warning else colors.textSecondary
-                        val richPreview = remember(rawPreview, baseColor, colors.textPrimary, colors.bgSurface2) {
+                        val richPreview = remember(parsedPreview.body, baseColor, colors.textPrimary, colors.bgSurface2) {
                             buildRichPreviewAnnotatedString(
-                                raw = rawPreview,
+                                raw = parsedPreview.body,
                                 baseColor = baseColor,
                                 strongColor = colors.textPrimary,
                                 codeBg = colors.bgSurface2,
                                 alreadyNormalized = true
                             )
                         }
-                        Text(
-                            text = richPreview,
-                            color = baseColor,
-                            fontSize = RokBotType.listPreviewSize,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                             modifier = Modifier.weight(1f)
-                        )
+                        ) {
+                            if (!lastAuthorName.isNullOrBlank()) {
+                                Text(
+                                    text = "$lastAuthorName:",
+                                    color = baseColor,
+                                    fontSize = RokBotType.listPreviewSize,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            parsedPreview.mediaKind?.let { mk ->
+                                val (icon, label) = when (mk) {
+                                    TranscriptNormalizer.PreviewMediaKind.VOICE ->
+                                        Icons.Rounded.GraphicEq to (if (isZh) "语音" else "Voice")
+                                    TranscriptNormalizer.PreviewMediaKind.VOICE_CALL ->
+                                        Icons.Rounded.Phone to (if (isZh) "通话" else "Call")
+                                    TranscriptNormalizer.PreviewMediaKind.IMAGE ->
+                                        Icons.Rounded.Image to (if (isZh) "图片" else "Photo")
+                                    TranscriptNormalizer.PreviewMediaKind.VIDEO ->
+                                        Icons.Rounded.Videocam to (if (isZh) "视频" else "Video")
+                                    TranscriptNormalizer.PreviewMediaKind.FILE ->
+                                        Icons.Rounded.AttachFile to (if (isZh) "文件" else "File")
+                                }
+                                val badgeText = if ((parsedPreview.mediaCount ?: 1) > 1) "$label ×${parsedPreview.mediaCount}" else label
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(colors.bgSurface2)
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = icon,
+                                        contentDescription = null,
+                                        tint = colors.textPrimary,
+                                        modifier = Modifier.size(11.dp)
+                                    )
+                                    Text(
+                                        text = badgeText,
+                                        color = colors.textPrimary,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            parsedPreview.toneTags.forEach { tone ->
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(colors.bgSurface2.copy(alpha = 0.75f))
+                                        .padding(horizontal = 4.5.dp, vertical = 0.5.dp)
+                                ) {
+                                    Text(
+                                        text = tone,
+                                        color = colors.textSecondary,
+                                        fontSize = 10.5.sp,
+                                        fontStyle = FontStyle.Italic,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            if (parsedPreview.body.isNotEmpty()) {
+                                Text(
+                                    text = richPreview,
+                                    color = baseColor,
+                                    fontSize = RokBotType.listPreviewSize,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
                     }
 
                     if (outboxCount > 0) {

@@ -490,6 +490,8 @@ export const UsageRequestItemSchema = z.object({
   id: z.string(),
   at: z.string(),
   kind: z.string().nullable(),
+  role: z.string().nullable().optional(),
+  subagentId: z.string().nullable().optional(),
   model: z.string().nullable(),
   agentId: z.string().nullable(),
   agent: z.string().nullable(),
@@ -519,6 +521,14 @@ export const UsageRequestItemSchema = z.object({
 });
 export type UsageRequestItem = z.infer<typeof UsageRequestItemSchema>;
 
+export const UsageRoleBreakdownItemSchema = UsageTotalsSchema.extend({
+  role: z.string(),
+  labelZh: z.string(),
+  labelEn: z.string(),
+  share: z.number(),
+});
+export type UsageRoleBreakdownItem = z.infer<typeof UsageRoleBreakdownItemSchema>;
+
 export const UsageReportResponseSchema = z.object({
   version: z.literal(2),
   timeZone: z.string(),
@@ -541,6 +551,7 @@ export const UsageReportResponseSchema = z.object({
   series: z.array(z.string()),
   buckets: z.array(UsageBucketSchema),
   dimensions: z.record(UsageDimensionSchema, z.array(UsageBreakdownItemSchema)),
+  roleBreakdown: z.array(UsageRoleBreakdownItemSchema).optional(),
   options: z.record(z.string(), z.array(UsageFilterOptionSchema)),
   recorded: z.object({
     rows: z.number().int().nonnegative(),

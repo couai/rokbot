@@ -279,6 +279,7 @@ export const HostSettingsSchema = z.object({
   localToolPermission: LocalToolPermissionSchema.optional(),
   localToolPermissionByMachineId: z.record(z.string(), LocalToolPermissionSchema).optional(),
   highRiskCommandApprovalEnabled: z.boolean().optional(),
+  dualBrainFrontdesk: z.boolean().optional(),
   webauthnProxyEnabled: z.boolean().optional(),
   pinnedAgentIds: z.array(z.string()).optional(),
   sidebarSections: z.array(SidebarSectionSchema).optional(),

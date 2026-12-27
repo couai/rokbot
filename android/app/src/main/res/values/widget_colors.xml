@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="rokbot_widget_card_bg">#FFFFFFFF</color>
+    <color name="rokbot_widget_tile_bg">#FFF2F2F7</color>
     <color name="rokbot_widget_text_primary">#FF141414</color>
     <color name="rokbot_widget_text_secondary">#FF6E6E73</color>
+    <color name="rokbot_widget_text_muted">#FF8E8E93</color>
+    <color name="rokbot_widget_running">#FF16A34A</color>
+    <color name="rokbot_widget_unread">#FF2563EB</color>
 </resources>

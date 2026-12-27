@@ -40,6 +40,7 @@ import {
 } from './model-catalog.js';
 import type { MagpiePluginHost } from './magpie-plugin-host.js';
 import { OAuthTransientError, type ModelOAuthManager } from './oauth-providers.js';
+import { mergeProviderHeaders, resolveCommonProviderDefaultHeaders } from './provider-catalog.js';
 import { isTransientNetworkError } from '../util/fetch-retry.js';
 import { createCursorChatFetch, fetchCursorModels } from './providers/cursor-adapter.js';
 import { DemoLlmProvider } from './providers/demo.js';
@@ -63,7 +64,13 @@ import {
 } from './providers/model-policy.js';
 import { joinUrl } from './providers/sse-lines.js';
 import {
-  createProviderAdaptationState,
+  computeRetryBackoffMs,
+  isRetryableRateLimitOrOverload,
+  resolveMaxRetryAfterMs,
+  resolveMaxTransientRetries,
+  resolveRetryBudget,
+} from './engine/retry-policy.js';
+import { createProviderAdaptationState,
   ProviderError,
   type FetchLike,
   type LlmProvider,
@@ -152,14 +159,15 @@ export function resolveActiveProviderCredentials(provCfg: ModelProvider): {
   if (isOR || isOpenRouterBaseUrl(baseUrl)) {
     baseUrl = normalizeOpenRouterBaseUrl(baseUrl);
   }
-  const mergedHeaders: Record<string, string> = {};
+  const catalogDefaults = resolveCommonProviderDefaultHeaders(baseUrl, [
+    provCfg.baseUrl,
+    provCfg.extraEndpoints?.openai,
+  ]);
   if (isOR || isOpenRouterBaseUrl(baseUrl)) {
-    mergedHeaders['HTTP-Referer'] = 'https://rokbot.dev';
-    mergedHeaders['X-Title'] = 'RokBot';
+    catalogDefaults['HTTP-Referer'] ??= 'https://rokbot.dev';
+    catalogDefaults['X-Title'] ??= 'RokBot';
   }
-  if (provCfg.headers) {
-    Object.assign(mergedHeaders, provCfg.headers);
-  }
+  const mergedHeaders = mergeProviderHeaders(catalogDefaults, provCfg.headers);
   return {
     ...(apiKey ? { apiKey } : {}),
     apiFormat,
@@ -370,6 +378,71 @@ export class ModelRouter {
       return { mode: 'global-voice', route: globalVoice, hasDedicatedRoute: true };
     }
     return { mode: 'bot-default', route: null, hasDedicatedRoute: false };
+  }
+
+  /**
+   * Resolve the first enabled, non-demo, vision-capable candidate for read-only
+   * voice live-screen inspection when the active voice call model is text-only.
+   */
+  resolveVisionFallbackCandidate(agentId: string): ResolvedCandidate | null {
+    const scenarios: Array<ScenarioKey | undefined> = ['computerUse', 'subagent', undefined];
+    for (const sc of scenarios) {
+      const cands = this.resolveCandidates(agentId, sc);
+      for (const cand of cands) {
+        if (
+          cand.supportsVision === true &&
+          cand.providerId !== 'prov-demo' &&
+          cand.providerConfig?.enabled !== false &&
+          cand.providerConfig?.baseUrl !== 'demo://local'
+        ) {
+          return cand;
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Resolve the first enabled, non-demo, vision-capable candidate for background
+   * watch-along screen observation. Prefers the voice route when multimodal.
+   */
+  resolveVisionObserverCandidate(agentId: string): ResolvedCandidate | null {
+    const scenarios: Array<ScenarioKey | undefined> = ['voiceCall', 'subagent', 'computerUse', undefined];
+    for (const sc of scenarios) {
+      const cands = this.resolveCandidates(agentId, sc);
+      for (const cand of cands) {
+        if (
+          cand.supportsVision === true &&
+          cand.providerId !== 'prov-demo' &&
+          cand.providerConfig?.enabled !== false &&
+          cand.providerConfig?.baseUrl !== 'demo://local'
+        ) {
+          return cand;
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Resolve the first enabled, non-demo text candidate for compacting watch-along
+   * scene logs into chapter summaries.
+   */
+  resolveFastTextSummaryCandidate(agentId: string): ResolvedCandidate | null {
+    const scenarios: Array<ScenarioKey | undefined> = ['summarization', 'voiceCall', 'subagent', undefined];
+    for (const sc of scenarios) {
+      const cands = this.resolveCandidates(agentId, sc);
+      for (const cand of cands) {
+        if (
+          cand.providerId !== 'prov-demo' &&
+          cand.providerConfig?.enabled !== false &&
+          cand.providerConfig?.baseUrl !== 'demo://local'
+        ) {
+          return cand;
+        }
+      }
+    }
+    return null;
   }
 
   isDemoForAgent(agentId: string, scenario?: ScenarioKey): boolean {
@@ -1538,6 +1611,7 @@ export class ModelRouter {
         ok: Boolean(label),
         label,
         latencyMs: res.latencyMs,
+        ...(res.usage ? { usage: res.usage } : {}),
       });
       if (label === 'simple' || label === 'medium' || label === 'complex') {
         const tierCfg = ar.tiers[label];
@@ -1561,6 +1635,86 @@ export class ModelRouter {
         });
       }
       // Fail-safe: adaptive classification errors/timeouts always fall back to base route.
+    }
+    return base;
+  }
+
+  /**
+   * Worker-only adaptive routing: keeps the main conversation thread pinned for KV cache
+   * and persona stability, while choosing a cost/capability tier when launching background
+   * or delegated worker sub-threads via an optional decision model (e.g. JEV).
+   */
+  async resolveWorkerAdaptiveRouteSnapshot(
+    agentId: string,
+    promptText: string,
+    opts?: { baseScenario?: ScenarioKey; signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<TurnRouteSnapshot & { adaptiveTier?: AdaptiveTier }> {
+    const base = this.snapshotRoute(agentId, opts?.baseScenario);
+    if (this.isDemoForced() || !promptText.trim()) {
+      return base;
+    }
+    const { config } = this.db.getModelConfigRow();
+    if (opts?.baseScenario === 'computerUse' && config.scenarioRoutes?.computerUse?.profileId) {
+      return base;
+    }
+    const ar = config.adaptiveRouting;
+    if (!ar?.enabled || !ar.classifierModel?.trim() || !ar.tiers) {
+      return base;
+    }
+    const hasValidTier = (['simple', 'medium', 'complex'] as const).some((tier) => {
+      const pid = ar.tiers?.[tier]?.profileId;
+      return Boolean(pid && config.profiles.some((p) => p.id === pid));
+    });
+    if (!hasValidTier) return base;
+
+    let gate: { provider: DecisionProvider; providerId: string; model: string } | null = null;
+    try {
+      gate = await this.resolveDecisionProvider({
+        providerId: ar.classifierProviderId,
+        modelId: ar.classifierModel,
+      });
+      if (!gate) return base;
+      const res = await gate.provider.decide({
+        instruction:
+          'Classify the delegated worker task difficulty into exactly one label: simple (quick lookup, single read, trivial edit), medium (standard coding/research/writing/analysis), or complex (multi-step debugging, architecture, deep reasoning). Reply with only the label.',
+        input: promptText.slice(0, 4000),
+        candidates: ['simple', 'medium', 'complex'],
+        timeoutMs: opts?.timeoutMs ?? 600,
+        signal: opts?.signal,
+      });
+      const label = res.label;
+      this.recordDecisionLog({
+        agentId,
+        scenario: 'workerAdaptiveRouting',
+        providerId: gate.providerId,
+        model: gate.model,
+        ok: Boolean(label),
+        label,
+        latencyMs: res.latencyMs,
+        ...(res.usage ? { usage: res.usage } : {}),
+      });
+      if (label === 'simple' || label === 'medium' || label === 'complex') {
+        const tierCfg = ar.tiers[label];
+        if (tierCfg?.profileId && config.profiles.some((p) => p.id === tierCfg.profileId)) {
+          const orderedItems = [
+            { profileId: tierCfg.profileId, effort: tierCfg.effort || 'default' },
+            ...base.orderedItems.filter((item) => item.profileId !== tierCfg.profileId),
+          ];
+          return { ...base, orderedItems, adaptiveTier: label };
+        }
+      }
+    } catch (err) {
+      if (gate) {
+        this.recordDecisionLog({
+          agentId,
+          scenario: 'workerAdaptiveRouting',
+          providerId: gate.providerId,
+          model: gate.model,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      // Fail-safe: worker adaptive classification errors/timeouts always fall back to base route.
     }
     return base;
   }
@@ -2041,25 +2195,34 @@ export class ModelRouter {
             continue attemptLoop;
           }
 
-          // Transient TLS / socket disconnect / stream reset or last-resort 5xx auto-retry before surfacing error
+          // Transient TLS / socket disconnect / stream reset or last-resort 429/5xx auto-retry before surfacing error
           if (!emittedVisibleOutput && !req.signal?.aborted) {
+            const isQuotaErrLocal = isQuotaExhaustedError({ status, code, message: errMsg });
             const isTransientNetwork = err instanceof ProviderError && err.retryable && status === null;
-            const isTransientLastResort5xx =
+            const isTransientLastResort =
               err instanceof ProviderError &&
-              err.retryable &&
-              (status === 502 || status === 503 || status === 504 || status === 529) &&
+              isRetryableRateLimitOrOverload({
+                status,
+                code,
+                retryable: err.retryable,
+                isQuotaErr: isQuotaErrLocal,
+              }) &&
               i + 1 >= candidates.length;
+            const budget = resolveRetryBudget(scenario, req.retryBudget);
             const maxTransientRetries = isTransientNetwork
               ? retryDelays.length
-              : isTransientLastResort5xx
-                ? Math.min(1, retryDelays.length)
+              : isTransientLastResort
+                ? resolveMaxTransientRetries(budget)
                 : 0;
             if (transientRetries < maxTransientRetries) {
-              const baseDelay = retryDelays[transientRetries] ?? 500;
-              const delayMs =
-                isTransientLastResort5xx && retryAfter !== undefined && Number.isFinite(retryAfter) && retryAfter > 0
-                  ? Math.min(retryAfter, 2000)
-                  : baseDelay;
+              const delayMs = isTransientLastResort
+                ? computeRetryBackoffMs({
+                    attempt: transientRetries,
+                    retryAfterMs: retryAfter,
+                    maxRetryAfterMs: resolveMaxRetryAfterMs(budget),
+                    budget,
+                  })
+                : (retryDelays[transientRetries] ?? 500);
               transientRetries += 1;
               await sleepAbortable(delayMs, req.signal);
               if (!req.signal?.aborted) {
@@ -2117,9 +2280,11 @@ export class ModelRouter {
             status === 403 ||
             status === 404;
           if (!emittedVisibleOutput && canFallback && i + 1 < candidates.length && !req.signal?.aborted) {
-            const backoffMs = Math.min(250, 30 * 2 ** i);
-            await new Promise((r) => setTimeout(r, backoffMs));
-            break attemptLoop;
+            const backoffMs = Math.min(150, 30 * 2 ** i);
+            await sleepAbortable(backoffMs, req.signal);
+            if (!req.signal?.aborted) {
+              break attemptLoop;
+            }
           }
           throw lastError;
         }
@@ -2154,12 +2319,14 @@ export class ModelRouter {
 
   recordDecisionLog(entry: {
     agentId: string;
+    userId?: string;
     scenario: string;
     providerId: string;
     model: string;
     ok: boolean;
     label?: string | null;
     latencyMs?: number;
+    usage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
     error?: string;
   }): void {
     this.recordLog({
@@ -2175,6 +2342,32 @@ export class ModelRouter {
       ...(entry.latencyMs !== undefined ? { latencyMs: entry.latencyMs } : {}),
       ...(entry.error ? { error: entry.error } : {}),
     });
+    if (this.db.db.open) {
+      try {
+        const resolvedUserId =
+          entry.userId ??
+          this.db.getAgentRecord(entry.agentId)?.ownerUserId ??
+          this.db.getFirstAdminUser()?.id;
+        if (resolvedUserId) {
+          this.db.recordUsage({
+            userId: resolvedUserId,
+            agentId: entry.agentId,
+            providerId: entry.providerId,
+            profileId: `${entry.providerId}/${entry.model}`,
+            model: entry.model,
+            kind: 'decision',
+            status: entry.ok ? 'ok' : 'error',
+            input: entry.usage?.input ?? 0,
+            output: entry.usage?.output ?? 0,
+            cacheRead: entry.usage?.cacheRead ?? 0,
+            cacheWrite: entry.usage?.cacheWrite ?? 0,
+            ...(entry.latencyMs !== undefined ? { latencyMs: Math.max(1, Math.round(entry.latencyMs)) } : {}),
+          });
+        }
+      } catch {
+        // Best-effort usage ledger recording: never fail decision routing on DB edge cases.
+      }
+    }
   }
 
   getRoutingLog(): RoutingLogEntry[] {
@@ -2292,13 +2485,15 @@ export class ModelRouter {
         };
       }
     }
-    const extraOrHeaders = isOpenRouterBaseUrl(baseUrl)
-      ? { 'HTTP-Referer': 'https://rokbot.dev', 'X-Title': 'RokBot' }
-      : undefined;
-    const baseCredHeaders =
-      savedProvActiveCred?.headers || extraOrHeaders
-        ? { ...(extraOrHeaders ?? {}), ...(savedProvActiveCred?.headers ?? {}) }
-        : savedProvider?.headers;
+    const extraDefaultHeaders = resolveCommonProviderDefaultHeaders(baseUrl);
+    if (isOpenRouterBaseUrl(baseUrl)) {
+      extraDefaultHeaders['HTTP-Referer'] ??= 'https://rokbot.dev';
+      extraDefaultHeaders['X-Title'] ??= 'RokBot';
+    }
+    const baseCredHeaders = mergeProviderHeaders(
+      extraDefaultHeaders,
+      savedProvActiveCred?.headers ?? savedProvider?.headers,
+    );
     const isMagpieTest =
       isOAuth &&
       Boolean(savedProvider?.oauthProviderId?.startsWith('magpie:')) &&
@@ -3005,7 +3200,10 @@ export class ModelRouter {
         if (isCodexBackend && tok) {
           return buildCodexOAuthHeaders(tok, chatgptAccountId);
         }
-        const headers: Record<string, string> = { Accept: 'application/json' };
+        const headers: Record<string, string> = {
+          Accept: 'application/json',
+          ...mergeProviderHeaders(resolveCommonProviderDefaultHeaders(baseUrl), provider?.headers),
+        };
         if (apiFormat === 'anthropic') {
           headers['anthropic-version'] = '2023-06-01';
           if (isOAuth) {

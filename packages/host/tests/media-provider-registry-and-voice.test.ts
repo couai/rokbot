@@ -796,4 +796,136 @@ describe('generic voice/media provider registry, provider-agnostic candidates & 
       expect(() => new vm.Script(m[1] || '', { filename: `admin-unified-script-${idx}.js` })).not.toThrow();
     }
   });
+
+  it('(9) OpenRouter fish-audio/s3-pro:free omits placeholder voice & default speed, preserves /audio/speech on Admin PUT, retries 400/404/422 & 429, and decodes JSON base64 audio', async () => {
+    // 9a. UI renders conn.endpoint before conn.baseUrl so saving never clobbers /audio/speech
+    expect(ADMIN_HTML).toContain('id="mcTtsUrl" value="\' + esc(conn.endpoint || conn.baseUrl || \'\')');
+    expect(ADMIN_HTML).toContain('id="mcSttUrl" value="\' + esc(conn.endpoint || conn.baseUrl || \'\')');
+
+    // 9b. Placeholder voices ('default' / 'alloy' / 'nova') & speed: 1 are omitted from request body
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fakeMp3 = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x02, 0x03, 0x04]);
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      calls.push({
+        url,
+        body: typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {},
+      });
+      return new Response(fakeMp3, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } });
+    };
+
+    const bareOrCfg = {
+      version: 1,
+      enabled: true,
+      tts: {
+        enabled: true,
+        provider: 'openrouter',
+        endpoint: 'https://openrouter.ai/api/v1',
+        model: 'fish-audio/s3-pro:free',
+        apiKey: 'sk-or-test',
+        voice: 'alloy',
+        speed: 1.0,
+      },
+    };
+    for (const v of [undefined, 'default', 'alloy', 'nova']) {
+      const r = await synthesizeSpeechDirect(bareOrCfg, { text: '你好 OpenRouter', voice: v, fetchImpl: mockFetch });
+      expect(r.ok).toBe(true);
+    }
+    expect(calls).toHaveLength(4);
+    for (const c of calls) {
+      expect(c.url).toBe('https://openrouter.ai/api/v1/audio/speech');
+      expect(c.body).toEqual({
+        model: 'fish-audio/s3-pro:free',
+        input: '你好 OpenRouter',
+        response_format: 'mp3',
+      });
+      expect(c.body.voice).toBeUndefined();
+      expect(c.body.speed).toBeUndefined();
+    }
+
+    // 9c. Retry strips rejected speed & voice on 400/404/422, retries 429, and decodes JSON base64 { audio, media_type }
+    const retryCalls: Array<Record<string, unknown>> = [];
+    let attempt = 0;
+    const retryFetch: typeof fetch = async (_input, init) => {
+      const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+      retryCalls.push(body);
+      attempt += 1;
+      if (attempt === 1) return new Response('rate limit', { status: 429, headers: { 'retry-after': '0' } });
+      if (attempt === 2) return new Response('speed unsupported', { status: 422 });
+      if (attempt === 3) return new Response('voice not found', { status: 404 });
+      return new Response(
+        JSON.stringify({ audio: fakeMp3.toString('base64'), media_type: 'audio/mpeg' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+    const retryRes = await synthesizeSpeechDirect(
+      {
+        version: 1,
+        enabled: true,
+        tts: {
+          enabled: true,
+          provider: 'openrouter',
+          endpoint: 'https://openrouter.ai/api/v1/audio/speech',
+          model: 'fish-audio/s3-pro:free',
+          apiKey: 'sk-or-test',
+          speed: 1.25,
+        },
+      },
+      { text: '测试自动回退', voice: 'bad-custom-voice-id', fetchImpl: retryFetch },
+    );
+    expect(retryRes.ok).toBe(true);
+    if (retryRes.ok) {
+      expect(retryRes.contentType).toBe('audio/mpeg');
+      expect(retryRes.buffer.equals(fakeMp3)).toBe(true);
+    }
+    expect(retryCalls).toHaveLength(4);
+    expect(retryCalls[0]).toMatchObject({ voice: 'bad-custom-voice-id', speed: 1.25 });
+    expect(retryCalls[1]).toMatchObject({ voice: 'bad-custom-voice-id', speed: 1.25 });
+    expect(retryCalls[2]).toMatchObject({ voice: 'bad-custom-voice-id' });
+    expect(retryCalls[2]?.speed).toBeUndefined();
+    expect(retryCalls[3]?.voice).toBeUndefined();
+    expect(retryCalls[3]?.speed).toBeUndefined();
+
+    // 9d. Admin PUT /media-config with bare endpoint preserves /audio/speech and clears stale 'alloy'
+    const ctx = await setupHost(mockFetch);
+    const modelResp = await ctx.adminJson('GET', '/model');
+    const cfg = modelResp.json.config as { providers: Array<Record<string, unknown>> };
+    await ctx.adminJson('PUT', '/model', {
+      ...cfg,
+      providers: [
+        ...cfg.providers,
+        {
+          id: 'prov-openrouter-free',
+          name: 'OpenRouter',
+          apiFormat: 'openai',
+          baseUrl: 'https://openrouter.ai/api/v1',
+          apiKey: 'sk-or-live',
+        },
+      ],
+    });
+    await ctx.adminJson('PUT', '/media-config', {
+      tts: {
+        enabled: true,
+        providerId: 'prov-openrouter-free',
+        model: 'fish-audio/s3-pro:free',
+        endpoint: 'https://openrouter.ai/api/v1',
+      },
+    });
+    const liveVoice = readVoiceConfig(ctx.tmpDir);
+    expect(liveVoice?.tts?.endpoint).toBe('https://openrouter.ai/api/v1/audio/speech');
+    expect(liveVoice?.tts?.voice).toBe('');
+    expect(liveVoice?.tts?.referenceId).toBeUndefined();
+
+    // Saving a second time with bare base URL still keeps /audio/speech
+    await ctx.adminJson('PUT', '/media-config', {
+      tts: {
+        enabled: true,
+        providerId: 'prov-openrouter-free',
+        model: 'fish-audio/s3-pro:free',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        endpoint: 'https://openrouter.ai/api/v1',
+      },
+    });
+    expect(readVoiceConfig(ctx.tmpDir)?.tts?.endpoint).toBe('https://openrouter.ai/api/v1/audio/speech');
+  });
 });

@@ -22,6 +22,9 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
     }
 
     static let customSoundStoredFileName = "rokbot-custom-sound.wav"
+    nonisolated static let incomingCallCategoryId = "ROKBOT_INCOMING_CALL"
+    nonisolated static let incomingCallAcceptActionId = "ROKBOT_CALL_ACCEPT"
+    nonisolated static let incomingCallDeclineActionId = "ROKBOT_CALL_DECLINE"
 
     private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
     private(set) var apnsDeviceTokenHex: String?
@@ -244,6 +247,35 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
         }
     }
 
+    func registerNotificationCategories() {
+        let acceptAction = UNNotificationAction(
+            identifier: Self.incomingCallAcceptActionId,
+            title: L10n.t("接听", "Accept"),
+            options: [.foreground]
+        )
+        let declineAction = UNNotificationAction(
+            identifier: Self.incomingCallDeclineActionId,
+            title: L10n.t("挂断", "Decline"),
+            options: [.destructive]
+        )
+        let incomingCategory = UNNotificationCategory(
+            identifier: Self.incomingCallCategoryId,
+            actions: [acceptAction, declineAction],
+            intentIdentifiers: [],
+            options: []
+        )
+        UNUserNotificationCenter.current().setNotificationCategories([incomingCategory])
+    }
+
+    func cancelIncomingCallNotification(callId: String) {
+        let trimmed = callId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let identifier = "rokbot-incoming-call-\(trimmed)"
+        let center = UNUserNotificationCenter.current()
+        center.removeDeliveredNotifications(withIdentifiers: [identifier])
+        center.removePendingNotificationRequests(withIdentifiers: [identifier])
+    }
+
     nonisolated private static func fetchAuthorizationStatus() async -> UNAuthorizationStatus {
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         return settings.authorizationStatus
@@ -323,17 +355,33 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
         content.body = body.isEmpty ? L10n.t("你有一条新消息", "You have a new message") : body
         content.sound = resolvedNotificationSound()
         let resolvedLink = (deepLink?.isEmpty == false ? deepLink! : "rokbot-local://agent/\(agentId)")
-        content.userInfo = [
+        let isIncomingCall = type.lowercased() == "incoming-call"
+        let extractedCallId: String? = {
+            guard isIncomingCall,
+                  let comps = URLComponents(string: resolvedLink),
+                  let val = comps.queryItems?.first(where: { $0.name.lowercased() == "incomingcallid" })?.value,
+                  !val.isEmpty else {
+                return isIncomingCall ? dedupId : nil
+            }
+            return val
+        }()
+        var userInfo: [AnyHashable: Any] = [
             "agentId": agentId,
             "type": type,
             "deepLink": resolvedLink
         ]
+        if let extractedCallId {
+            userInfo["callId"] = extractedCallId
+            content.categoryIdentifier = Self.incomingCallCategoryId
+        }
+        content.userInfo = userInfo
         if #available(iOS 15.0, *) {
-            content.interruptionLevel = type == "attention" ? .timeSensitive : .active
+            content.interruptionLevel = (type == "attention" || isIncomingCall) ? .timeSensitive : .active
         }
 
+        let requestIdentifier = extractedCallId.map { "rokbot-incoming-call-\($0)" } ?? "rokbot-\(dedupId)"
         let request = UNNotificationRequest(
-            identifier: "rokbot-\(dedupId)",
+            identifier: requestIdentifier,
             content: content,
             trigger: UNTimeIntervalNotificationTrigger(timeInterval: 0.1, repeats: false)
         )
@@ -345,6 +393,15 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
+        let info = notification.request.content.userInfo
+        let type = (info["type"] as? String)?.lowercased()
+        if type == "incoming-call" {
+            let isActive = UIApplication.shared.applicationState == .active
+            if isActive {
+                completionHandler([])
+                return
+            }
+        }
         if notification.request.content.sound == nil {
             completionHandler([.banner, .list, .badge])
         } else {
@@ -360,13 +417,55 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
         let info = response.notification.request.content.userInfo
         let agentId = info["agentId"] as? String
         let deepLink = info["deepLink"] as? String
+        let type = (info["type"] as? String)?.lowercased()
+        let callIdFromInfo = (info["callId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let callIdFromLink = deepLink.flatMap { URLComponents(string: $0)?.queryItems?.first(where: { $0.name.lowercased() == "incomingcallid" })?.value }
+        let callId = (callIdFromInfo?.isEmpty == false ? callIdFromInfo : nil) ?? callIdFromLink
+
+        if response.actionIdentifier == Self.incomingCallDeclineActionId, let callId, !callId.isEmpty {
+            Task { @MainActor in
+                self.cancelIncomingCallNotification(callId: callId)
+                _ = try? await self.weakSession?.http.respondIncomingCall(callId: callId, action: "decline")
+            }
+            completionHandler()
+            return
+        }
+
+        if response.actionIdentifier == Self.incomingCallAcceptActionId,
+           let agentId, !agentId.isEmpty,
+           let callId, !callId.isEmpty {
+            let acceptLink = "rokbot-local://agent/\(agentId)?voice=1&incomingCallId=\(callId)&callAction=accept"
+            Task { @MainActor in
+                self.cancelIncomingCallNotification(callId: callId)
+                NotificationCenter.default.post(
+                    name: .rokBotOpenDeepLinkFromNotification,
+                    object: nil,
+                    userInfo: ["deepLink": acceptLink]
+                )
+            }
+            completionHandler()
+            return
+        }
+
         let lowerLink = deepLink?.lowercased() ?? ""
+        let isIncomingCallLink = type == "incoming-call" || lowerLink.contains("incomingcallid=")
         let isPluginLink =
             lowerLink.hasPrefix("rokbot://plugins/") ||
             lowerLink.hasPrefix("rokbot-local://plugins/") ||
             agentId?.lowercased() == "agy-remote" ||
             agentId?.lowercased() == "coding-workbench"
-        if isPluginLink {
+        if isIncomingCallLink, let deepLink, !deepLink.isEmpty {
+            Task { @MainActor in
+                if let callId, !callId.isEmpty {
+                    self.cancelIncomingCallNotification(callId: callId)
+                }
+                NotificationCenter.default.post(
+                    name: .rokBotOpenDeepLinkFromNotification,
+                    object: nil,
+                    userInfo: ["deepLink": deepLink]
+                )
+            }
+        } else if isPluginLink {
             let fallbackPlugin = agentId?.lowercased() == "coding-workbench" ? "coding-workbench" : "agy-remote"
             let targetLink = (deepLink?.isEmpty == false) ? deepLink! : "rokbot://plugins/\(fallbackPlugin)"
             Task { @MainActor in

@@ -216,11 +216,12 @@ describe('voice frontdesk architecture & dedicated voice call model routing', ()
     expect(mock.calls).toHaveLength(1);
     const call = mock.calls[0]!;
     expect(call.model).toBe('voice-fast-chat');
-    // Only lightweight voice orchestration tools are exposed (never heavy computer/box tools)
+    // Only lightweight isolated voice worker tools are exposed (never heavy computer/box tools)
     const toolNames = getToolNames(call);
-    expect(toolNames).toContain('DispatchToMainThread');
-    expect(toolNames).toContain('CheckMainThreadStatus');
-    expect(toolNames).toContain('CancelMainThreadTask');
+    expect(toolNames).toContain('RunVoiceTask');
+    expect(toolNames).toContain('SteerVoiceTask');
+    expect(toolNames).toContain('CheckVoiceTaskStatus');
+    expect(toolNames).toContain('CancelVoiceTask');
     expect(toolNames).not.toContain('HostSystemInfo');
     expect(toolNames).not.toContain('box_exec');
     // Tool history must be stripped in voice frontdesk mode
@@ -230,7 +231,7 @@ describe('voice frontdesk architecture & dedicated voice call model routing', ()
     const serialized = JSON.stringify(call.messages);
     expect(serialized).toContain('oolong');
     expect(serialized).toContain('Hi, how can I help?');
-    expect(serialized).toContain('[Main thread live status]');
+    expect(serialized).toContain('[Voice call live status]');
 
     // Usage recorded under kind='voice' with the voiceCall model
     const usageRows = server.db.db
@@ -270,7 +271,7 @@ describe('voice frontdesk architecture & dedicated voice call model routing', ()
     // High effort inherited from main chat route is downgraded for low-latency voice turns
     expect(call.reasoning_effort).toBe('low');
     const toolNames = getToolNames(call);
-    expect(toolNames).toContain('DispatchToMainThread');
+    expect(toolNames).toContain('RunVoiceTask');
     expect(toolNames).not.toContain('HostSystemInfo');
   });
 
@@ -420,14 +421,16 @@ describe('voice frontdesk architecture & dedicated voice call model routing', ()
     const mergedToolUsers = nonSys.find(
       (m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('Check disk space'),
     );
-    expect(mergedToolUsers?.content).toContain('Check disk space\n\nAnd check memory too');
+    expect(String(mergedToolUsers?.content ?? '')).toMatch(
+      /Check disk space(?:\n\n\[Local time: [^\]]+\])?\n\nAnd check memory too/,
+    );
     const finalUser = nonSys[nonSys.length - 1]!;
     expect(finalUser.role).toBe('user');
     expect(String(finalUser.content)).toContain('First call user turn\n\nSecond call user turn\n\n[Voice call');
     expect(String(finalUser.content)).toContain('Final caller question');
   });
 
-  it('dispatches action requests asynchronously to main thread via DispatchToMainThread with live screen attachment', async () => {
+  it('runs action requests in an isolated voice worker via RunVoiceTask with zero main-chat pollution', async () => {
     let voiceCalls = 0;
     const mock = await startMockOpenAi((body, _idx, res) => {
       if (body.model === 'voice-fast-chat') {
@@ -435,18 +438,20 @@ describe('voice frontdesk architecture & dedicated voice call model routing', ()
           voiceCalls++;
           writeSseToolCall(res, {
             id: 'call_dispatch_1',
-            name: 'DispatchToMainThread',
+            name: 'RunVoiceTask',
             arguments: { task: '打开 MBP 上的 Safari 检查当前网页', includeLiveScreen: true },
           });
           return;
         }
-        writeSseReply(res, '好的，我已经在后台帮你派发操作任务了。');
+        writeSseReply(res, '好，我这就帮你打开 Safari。');
         return;
       }
-      writeSseReply(res, '主线程已收到并执行完毕。');
+      writeSseReply(res, 'Safari 已经打开了。');
     });
 
     const { server, admin } = createServerAndAdmin();
+    const notices: Array<{ agentId: string; userId: string; kind: string; summary: string; origin?: string }> = [];
+    server.kernel.setVoiceMainThreadNoticeHandler((n) => notices.push(n));
     server.db.saveModelConfig(
       {
         version: 1,
@@ -476,36 +481,35 @@ describe('voice frontdesk architecture & dedicated voice call model routing', ()
     );
 
     expect(res.ok).toBe(true);
-    expect(res.dispatchedToMainThread).toBe(true);
-    expect(res.text).toContain('后台');
+    expect(res.dispatchedVoiceTask).toBe(true);
+    expect(res.voiceWorkerId).toBeTruthy();
+    expect(res.dispatchedToMainThread).toBeUndefined();
+    expect(res.text).toContain('Safari');
 
-    await server.kernel.drainAgent('main');
+    // Wait for isolated voice worker to finish
+    await new Promise((r) => setTimeout(r, 150));
     const tail = server.db.getTranscriptTail('main', undefined, 20).entries;
-    expect(tail.some((e) => e.kind === 'user-attachment')).toBe(true);
+    expect(tail.some((e) => e.kind === 'user-attachment')).toBe(false);
     expect(
-      tail.some(
-        (e) =>
-          e.kind === 'message' &&
-          (e as { role?: string; content?: string }).role === 'user' &&
-          String((e as { content?: string }).content).includes('打开 MBP 上的 Safari'),
-      ),
-    ).toBe(true);
+      tail.some((e) => String((e as { content?: string }).content ?? '').includes('[语音通话派单]')),
+    ).toBe(false);
     expect(mock.calls.some((c) => c.model === 'primary-heavy-model')).toBe(true);
+    expect(notices.some((n) => n.kind === 'task-completed' && n.origin === 'voice')).toBe(true);
   });
 
-  it('handles CancelMainThreadTask and injects [Main thread live status] including pending approvals', async () => {
+  it('handles CancelVoiceTask and injects [Voice call live status] including pending approvals', async () => {
     let voiceCalls = 0;
     const mock = await startMockOpenAi((_body, _idx, res) => {
       if (voiceCalls === 0) {
         voiceCalls++;
         writeSseToolCall(res, {
           id: 'call_cancel_1',
-          name: 'CancelMainThreadTask',
+          name: 'CancelVoiceTask',
           arguments: { reason: 'user asked to stop' },
         });
         return;
       }
-      writeSseReply(res, '已为你停止后台任务。');
+      writeSseReply(res, '已为你停止。');
     });
 
     const { server, admin } = createServerAndAdmin();
@@ -535,7 +539,7 @@ describe('voice frontdesk architecture & dedicated voice call model routing', ()
     expect(res.ok).toBe(true);
     expect(res.text).toContain('停止');
     const firstPrompt = String(mock.calls[0]?.messages.at(-1)?.content ?? '');
-    expect(firstPrompt).toContain('[Main thread live status]');
+    expect(firstPrompt).toContain('[Voice call live status]');
     expect(firstPrompt).toContain('waiting for user approval (cua_click)');
   });
 

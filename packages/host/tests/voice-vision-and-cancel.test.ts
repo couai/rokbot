@@ -179,4 +179,195 @@ describe('Batch 1: Voice live screen vision & task cancellation', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('replaces vision snapshot atomically, clears on input_image.clear, and pulls fresh frame on demand', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-voice-atomic-'));
+    try {
+      const db = new HostDatabase(dir);
+      const bus = new EventBus(db);
+      const { userId, agentId } = seedUserAndAgent(db, 'u-3', 'a-echo', 'Echo');
+
+      const seenSnapshots: Array<{ images: string[]; note?: string; seq?: number }> = [];
+      const streamVoiceTurn = vi.fn(async (
+        _agentId: string,
+        _userId: string,
+        _text: string,
+        onDelta: (d: string) => void,
+        _signal?: AbortSignal,
+        _priorTurns?: unknown,
+        visionCtx?: {
+          images?: Array<{ mimeType: string; base64: string }>;
+          note?: string;
+          seq?: number;
+          requestFreshFrame?: (reason: string) => Promise<{
+            images?: Array<{ mimeType: string; base64: string }>;
+            note?: string;
+            seq?: number;
+          } | undefined>;
+        },
+      ) => {
+        if (visionCtx?.requestFreshFrame) {
+          const fresh = await visionCtx.requestFreshFrame('FRESH_SCREEN_QA');
+          if (fresh) {
+            seenSnapshots.push({
+              images: (fresh.images ?? []).map((i) => i.base64),
+              note: fresh.note,
+              seq: fresh.seq,
+            });
+          }
+        } else {
+          seenSnapshots.push({
+            images: (visionCtx?.images ?? []).map((i) => i.base64),
+            note: visionCtx?.note,
+            seq: visionCtx?.seq,
+          });
+        }
+        onDelta('Updated screen.');
+        return { text: 'Updated screen.', ok: true };
+      });
+
+      const voice = new VoiceGateway(db, bus, {
+        isDemoLlmMode: () => false,
+        streamVoiceTurn,
+      } as never);
+
+      const mint = voice.createSession({
+        agentId,
+        userId,
+        deviceId: 'dev-3',
+        origin: 'http://127.0.0.1:18990',
+      });
+      const ws = connectMockWs(voice, mint.clientSecret, 'dev-3');
+
+      const imgA = Buffer.from('frame-app-A').toString('base64');
+      const imgB = Buffer.from('frame-app-B').toString('base64');
+      const imgC = Buffer.from('frame-app-C').toString('base64');
+
+      // Enable screen vision + pull support
+      ws.emit(
+        'message',
+        Buffer.from(
+          JSON.stringify({
+            type: 'session.update',
+            session: { screenVisionEnabled: true, screenFramePull: true },
+          }),
+        ),
+      );
+
+      // Frame A with note A
+      ws.emit(
+        'message',
+        Buffer.from(
+          JSON.stringify({
+            type: 'input_image.update',
+            image: `data:image/jpeg;base64,${imgA}`,
+            note: 'app: "AppA"',
+          }),
+        ),
+      );
+      // Frame B WITHOUT note -> must atomically drop Frame A and AppA note
+      ws.emit(
+        'message',
+        Buffer.from(
+          JSON.stringify({
+            type: 'input_image.update',
+            image: `data:image/jpeg;base64,${imgB}`,
+          }),
+        ),
+      );
+
+      const accepted = ws.sent.filter((m) => m.type === 'input_image.accepted');
+      expect(accepted[accepted.length - 1]?.bufferedCount).toBe(1);
+      expect(accepted[accepted.length - 1]?.hasNote).toBe(false);
+
+      // Force Frame B to appear stale so requestFreshFrame triggers voice.request_screen_frame
+      vi.useFakeTimers();
+      vi.advanceTimersByTime(2_000);
+
+      // Respond to server pull automatically with Frame C
+      const origSend = ws.send.bind(ws);
+      ws.send = (raw: string) => {
+        origSend(raw);
+        const parsed = JSON.parse(raw) as { type?: string; requestId?: string };
+        if (parsed.type === 'voice.request_screen_frame' && parsed.requestId) {
+          queueMicrotask(() => {
+            ws.emit(
+              'message',
+              Buffer.from(
+                JSON.stringify({
+                  type: 'input_image.update',
+                  requestId: parsed.requestId,
+                  image: `data:image/jpeg;base64,${imgC}`,
+                  note: 'app: "AppC"',
+                }),
+              ),
+            );
+          });
+        }
+      };
+
+      ws.emit(
+        'message',
+        Buffer.from(
+          JSON.stringify({
+            type: 'conversation.item.create',
+            item: { id: 'txt-1', role: 'user', content: [{ type: 'input_text', text: '现在屏幕是什么' }] },
+          }),
+        ),
+      );
+
+      await vi.waitFor(() => {
+        expect(streamVoiceTurn).toHaveBeenCalledTimes(1);
+      });
+      vi.useRealTimers();
+
+      expect(ws.sent.some((m) => m.type === 'voice.request_screen_frame')).toBe(true);
+      expect(seenSnapshots).toHaveLength(1);
+      expect(seenSnapshots[0]?.images).toEqual([imgC]);
+      expect(seenSnapshots[0]?.note).toBe('app: "AppC"');
+
+      // input_image.clear resets buffered snapshot completely
+      ws.emit('message', Buffer.from(JSON.stringify({ type: 'input_image.clear' })));
+      expect(ws.sent.some((m) => m.type === 'input_image.cleared')).toBe(true);
+
+      // session.update({ screenVisionEnabled: false }) also clears buffered snapshot
+      ws.emit(
+        'message',
+        Buffer.from(
+          JSON.stringify({
+            type: 'input_image.update',
+            image: `data:image/jpeg;base64,${imgA}`,
+            note: 'app: "AppA"',
+          }),
+        ),
+      );
+      ws.emit(
+        'message',
+        Buffer.from(
+          JSON.stringify({
+            type: 'session.update',
+            session: { screenVisionEnabled: false },
+          }),
+        ),
+      );
+      ws.emit(
+        'message',
+        Buffer.from(
+          JSON.stringify({
+            type: 'conversation.item.create',
+            item: { id: 'txt-2', role: 'user', content: [{ type: 'input_text', text: '晚安' }] },
+          }),
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      expect(streamVoiceTurn).toHaveBeenCalledTimes(2);
+      expect(streamVoiceTurn.mock.calls[1]?.[6]).toBeUndefined();
+
+      ws.close();
+      db.close();
+    } finally {
+      vi.useRealTimers();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

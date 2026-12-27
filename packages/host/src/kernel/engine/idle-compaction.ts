@@ -1,0 +1,125 @@
+/**
+ * Idle auto-compaction scheduler (parity with legacy `host/runtime/auto-compaction.mjs`).
+ * Compacts quiet conversations during idle windows instead of stalling the user's next turn.
+ */
+
+export interface IdleCompactionConfig {
+  idleMs: number;
+  minGrowthTokens: number;
+  capPercent: number;
+  failureCooldownMs: number;
+  pollIntervalMs: number;
+}
+
+export const DEFAULT_AUTO_COMPACTION_CONFIG: IdleCompactionConfig = {
+  idleMs: 5 * 60_000,
+  minGrowthTokens: 1_000,
+  capPercent: 90,
+  failureCooldownMs: 60_000,
+  pollIntervalMs: 30_000,
+};
+
+interface TrackedAgentState {
+  lastActivityAtMs: number;
+  estimatedTokens: number;
+  lastCompactedTokens: number;
+  lastFailureAtMs: number;
+  inFlight: boolean;
+}
+
+export class IdleCompactionScheduler {
+  private readonly cfg: IdleCompactionConfig;
+  private readonly states = new Map<string, TrackedAgentState>();
+  private timer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(
+    private readonly handlers: {
+      isRunning: (agentId: string) => boolean;
+      getContextWindowTokens: (agentId: string) => number;
+      compactAgent: (agentId: string, estimatedTokens: number) => Promise<boolean>;
+    },
+    config: Partial<IdleCompactionConfig> = {},
+  ) {
+    this.cfg = { ...DEFAULT_AUTO_COMPACTION_CONFIG, ...config };
+  }
+
+  markActivity(agentId: string, estimatedTokens: number, now = Date.now()): void {
+    const prev = this.states.get(agentId);
+    this.states.set(agentId, {
+      lastActivityAtMs: now,
+      estimatedTokens: Math.max(0, Math.floor(estimatedTokens)),
+      lastCompactedTokens: prev?.lastCompactedTokens ?? 0,
+      lastFailureAtMs: prev?.lastFailureAtMs ?? 0,
+      inFlight: prev?.inFlight ?? false,
+    });
+  }
+
+  recordCompacted(agentId: string, remainingTokens = 0): void {
+    const prev = this.states.get(agentId);
+    if (!prev) return;
+    prev.lastCompactedTokens = Math.max(0, Math.floor(remainingTokens));
+    prev.estimatedTokens = Math.max(0, Math.floor(remainingTokens));
+  }
+
+  shouldCompactAgent(
+    agentId: string,
+    opts: { isRunning?: boolean; contextWindowTokens?: number; now?: number } = {},
+  ): boolean {
+    const st = this.states.get(agentId);
+    if (!st || st.inFlight) return false;
+    const now = opts.now ?? Date.now();
+    if (opts.isRunning ?? this.handlers.isRunning(agentId)) return false;
+    if (now - st.lastActivityAtMs < this.cfg.idleMs) return false;
+    if (st.lastFailureAtMs > 0 && now - st.lastFailureAtMs < this.cfg.failureCooldownMs) {
+      return false;
+    }
+    const windowTokens = Math.max(
+      1_000,
+      opts.contextWindowTokens ?? this.handlers.getContextWindowTokens(agentId),
+    );
+    const pct = (st.estimatedTokens / windowTokens) * 100;
+    const grewEnough = st.estimatedTokens - st.lastCompactedTokens >= this.cfg.minGrowthTokens;
+    return pct >= this.cfg.capPercent || (grewEnough && pct >= 55);
+  }
+
+  async tick(now = Date.now()): Promise<string[]> {
+    const triggered: string[] = [];
+    for (const [agentId, st] of this.states.entries()) {
+      if (!this.shouldCompactAgent(agentId, { now })) continue;
+      st.inFlight = true;
+      triggered.push(agentId);
+      const tokens = st.estimatedTokens;
+      try {
+        const ok = await this.handlers.compactAgent(agentId, tokens);
+        if (ok) {
+          st.lastCompactedTokens = 0;
+          st.estimatedTokens = 0;
+          st.lastFailureAtMs = 0;
+        } else {
+          st.lastFailureAtMs = Date.now();
+        }
+      } catch {
+        st.lastFailureAtMs = Date.now();
+      } finally {
+        st.inFlight = false;
+      }
+    }
+    return triggered;
+  }
+
+  start(): void {
+    if (this.timer) return;
+    if (process.env.ROKBOT_IDLE_COMPACTION === '0') return;
+    this.timer = setInterval(() => {
+      void this.tick();
+    }, this.cfg.pollIntervalMs);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+}

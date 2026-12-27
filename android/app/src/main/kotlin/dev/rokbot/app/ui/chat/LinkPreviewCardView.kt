@@ -8,6 +8,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -25,10 +26,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
@@ -234,6 +237,7 @@ fun LinkPreviewCardView(
         }
         if (data != null) {
             LinkPreviewCache.putSuccess(url, data)
+            InlineFaviconCache.seedFromDataUrl(data.canonicalUrl.ifBlank { data.url.ifBlank { url } }, data.faviconDataUrl)
             loadState = LinkPreviewLoadState.Loaded(data)
         } else {
             LinkPreviewCache.putFailure(url)
@@ -319,7 +323,7 @@ private fun RichLinkCardFace(
     val colors = RokBotPalette
     val haptics = rememberRokBotHaptics()
     val heroModel = rememberDataUrlCoilModel(data.imageDataUrl)
-    val faviconModel = rememberDataUrlCoilModel(data.faviconDataUrl)
+    val pageUrl = data.canonicalUrl.ifBlank { data.url.ifBlank { fallbackHost } }
     val siteLabel = data.siteName.ifBlank { data.hostname.ifBlank { fallbackHost } }
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
@@ -385,23 +389,14 @@ private fun RichLinkCardFace(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (faviconModel != null) {
-                        AsyncImage(
-                            model = faviconModel,
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .size(14.dp)
-                                .clip(RoundedCornerShape(3.dp))
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Public,
-                            contentDescription = null,
-                            tint = colors.textMuted,
-                            modifier = Modifier.size(13.dp)
-                        )
-                    }
+                    LinkCardFavicon(
+                        faviconDataUrl = data.faviconDataUrl,
+                        pageUrl = pageUrl,
+                        iconSize = 14.dp,
+                        cornerRadius = 3.dp,
+                        fallbackTint = colors.textMuted,
+                        fallbackIconSize = 13.dp
+                    )
                     Text(
                         text = siteLabel,
                         color = colors.textSecondary,
@@ -426,7 +421,7 @@ private fun LinkCardFace(
 ) {
     val colors = RokBotPalette
     val haptics = rememberRokBotHaptics()
-    val faviconModel = rememberDataUrlCoilModel(data.faviconDataUrl)
+    val pageUrl = data.canonicalUrl.ifBlank { data.url.ifBlank { fallbackHost } }
     val siteLabel = data.siteName.ifBlank { data.hostname.ifBlank { fallbackHost } }
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
@@ -473,23 +468,14 @@ private fun LinkCardFace(
                     .background(colors.bgSurface2),
                 contentAlignment = Alignment.Center
             ) {
-                if (faviconModel != null) {
-                    AsyncImage(
-                        model = faviconModel,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(RoundedCornerShape(8.dp))
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Rounded.Public,
-                        contentDescription = null,
-                        tint = colors.textMuted,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
+                LinkCardFavicon(
+                    faviconDataUrl = data.faviconDataUrl,
+                    pageUrl = pageUrl,
+                    iconSize = 44.dp,
+                    cornerRadius = 8.dp,
+                    fallbackTint = colors.textMuted,
+                    fallbackIconSize = 20.dp
+                )
             }
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
@@ -607,6 +593,83 @@ private fun LinkCompactUrlFallbackFace(
                 contentDescription = null,
                 tint = colors.textMuted,
                 modifier = Modifier.size(16.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun LinkCardFavicon(
+    faviconDataUrl: String?,
+    pageUrl: String,
+    iconSize: Dp,
+    cornerRadius: Dp,
+    fallbackTint: Color,
+    fallbackIconSize: Dp
+) {
+    val decodedBitmap = remember(faviconDataUrl) {
+        FaviconDecoder.decodeDataUrlToBitmap(faviconDataUrl)?.asImageBitmap()
+    }
+    val isRemoteUrl = remember(faviconDataUrl) {
+        val raw = faviconDataUrl?.trim().orEmpty()
+        raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)
+    }
+    var remoteFailed by remember(faviconDataUrl) { mutableStateOf(false) }
+
+    val origin = remember(pageUrl) {
+        runCatching {
+            val u = Uri.parse(pageUrl)
+            val sch = u.scheme?.lowercase().orEmpty()
+            if ((sch == "http" || sch == "https") && !u.authority.isNullOrBlank()) "$sch://${u.authority}" else ""
+        }.getOrDefault("")
+    }
+    var cachedFallback by remember(origin) { mutableStateOf(InlineFaviconCache.peek(origin)) }
+    val needFallback = decodedBitmap == null && (!isRemoteUrl || remoteFailed)
+    LaunchedEffect(needFallback, origin, pageUrl) {
+        if (needFallback && origin.isNotBlank() && cachedFallback == null) {
+            cachedFallback = InlineFaviconCache.fetch(origin, pageUrl, null)
+        }
+    }
+
+    val shape = RoundedCornerShape(cornerRadius)
+    when {
+        decodedBitmap != null -> {
+            Image(
+                bitmap = decodedBitmap,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(iconSize)
+                    .clip(shape)
+            )
+        }
+        isRemoteUrl && !remoteFailed -> {
+            AsyncImage(
+                model = faviconDataUrl,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                onError = { remoteFailed = true },
+                modifier = Modifier
+                    .size(iconSize)
+                    .clip(shape)
+            )
+        }
+        cachedFallback != null -> {
+            Image(
+                bitmap = cachedFallback!!,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(iconSize)
+                    .clip(shape)
+            )
+        }
+        else -> {
+            Icon(
+                imageVector = Icons.Rounded.Public,
+                contentDescription = null,
+                tint = fallbackTint,
+                modifier = Modifier.size(fallbackIconSize)
             )
         }
     }

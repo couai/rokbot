@@ -341,6 +341,15 @@ public final class SettingsViewModel {
         }
     }
 
+    public func setComputerLocalToolPermission(computerId: String, mode: String) async throws {
+        let updated = try await http.setHostSettings([
+            "localToolPermission": .string(mode),
+            "localToolPermissionMachineId": .string(computerId),
+        ])
+        hostSettings = updated
+        await loadComputers()
+    }
+
     public func setHighRiskCommandApprovalEnabled(_ enabled: Bool) async {
         if let updated = try? await http.setHostSettings(["highRiskCommandApprovalEnabled": .bool(enabled)]) {
             hostSettings = updated

@@ -147,15 +147,17 @@ object LiveActivityModels {
         isZh: Boolean = true
     ): LiveActivitySnapshot? {
         val prog = agent.activeProgress
-        val runningWorkers = prog?.runningWorkers ?: 0
-        val running = agent.isRunning || agent.isComposingMessage || runningWorkers > 0
+        val runningWorkers = ((prog?.runningWorkers ?: 0) + (prog?.runningJobs ?: 0)).coerceAtLeast(0)
+        val goalActive = prog?.goalStatus == "active"
+        val mainRunning = agent.isRunning || agent.isComposingMessage
+        val running = mainRunning || runningWorkers > 0 || goalActive
         if (!running) return null
         val displayName = agent.name.ifBlank { agent.id }
         return buildRunSnapshot(
             agentId = agent.id,
             agentName = displayName,
             progress = prog,
-            isRunning = true,
+            isRunning = mainRunning,
             startedAtMs = existingStartedAtMs ?: nowMs,
             nowMs = nowMs,
             isZh = isZh,
@@ -175,18 +177,23 @@ object LiveActivityModels {
         avatarShape: String? = null,
         avatarColor: String? = null
     ): LiveActivitySnapshot {
-        val workers = (progress?.runningWorkers ?: 0).coerceAtLeast(0)
+        val workers = ((progress?.runningWorkers ?: 0) + (progress?.runningJobs ?: 0)).coerceAtLeast(0)
+        val goalActive = progress?.goalStatus == "active"
+        val goalMax = progress?.goalMaxRounds?.takeIf { it > 0 }
+        val goalRound = (progress?.goalRound ?: 0).coerceAtLeast(0)
         val total = progress?.total?.takeIf { it > 0 }
         val done = progress?.done?.coerceAtLeast(0)
         val rawPhase = (progress?.phase ?: progress?.status).orEmpty().lowercase()
 
         val phase = when {
-            !isRunning && workers == 0 -> {
+            !isRunning && workers == 0 && !goalActive -> {
                 if (rawPhase.contains("error") || rawPhase.contains("fail")) LiveActivityPhase.ERROR
                 else LiveActivityPhase.DONE
             }
+            progress?.planStatus == "awaiting_approval" || (progress?.pendingApprovals ?: 0) > 0 ->
+                LiveActivityPhase.WAITING_APPROVAL
             workers > 0 -> LiveActivityPhase.SUBAGENTS
-            rawPhase.contains("tool") || rawPhase.contains("exec") || rawPhase.contains("cmd") || rawPhase.contains("command") ->
+            rawPhase.contains("tool") || rawPhase.contains("exec") || rawPhase.contains("cmd") || rawPhase.contains("command") || progress?.kind == "live_step" ->
                 LiveActivityPhase.TOOL
             else -> LiveActivityPhase.THINKING
         }
@@ -194,9 +201,11 @@ object LiveActivityModels {
         val shortText = when (phase) {
             LiveActivityPhase.DONE -> if (isZh) "已完成" else "Done"
             LiveActivityPhase.ERROR -> if (isZh) "出错" else "Error"
+            LiveActivityPhase.WAITING_APPROVAL -> if (isZh) "待确认" else "Review"
             else -> when {
                 total != null -> truncateShortText("${done ?: 0}/$total")
-                workers > 0 -> truncateShortText(if (isZh) "${workers}任务" else "${workers} jobs")
+                goalMax != null && goalActive -> truncateShortText("$goalRound/$goalMax")
+                workers > 0 -> truncateShortText(if (isZh) "${workers}后台" else "${workers} bg")
                 else -> if (isZh) "运行中" else "Live"
             }
         }
@@ -211,18 +220,24 @@ object LiveActivityModels {
             ?: when (phase) {
                 LiveActivityPhase.DONE -> if (isZh) "任务已完成" else "Task completed"
                 LiveActivityPhase.ERROR -> if (isZh) "任务执行出错" else "Task failed"
+                LiveActivityPhase.WAITING_APPROVAL -> if (isZh) "等待你的确认" else "Waiting for approval"
                 else -> if (isZh) "正在处理中…" else "Working…"
             }
 
-        val caption = if (workers > 0 && phase != LiveActivityPhase.DONE) {
-            if (isZh) "$workers 个子任务并行" else "$workers workers active"
-        } else {
-            null
+        val caption = when {
+            phase == LiveActivityPhase.DONE -> null
+            workers > 0 && !isRunning ->
+                if (isZh) "后台执行 · 主聊可用" else "Background · Chat ready"
+            workers > 0 && isRunning ->
+                if (isZh) "主聊 + 后台协同 ($workers)" else "Main + $workers background"
+            goalMax != null && goalActive ->
+                if (isZh) "目标轮次 $goalRound/$goalMax" else "Goal round $goalRound/$goalMax"
+            else -> null
         }
 
         return LiveActivitySnapshot(
             activityId = "run:$agentId",
-            kind = LiveActivityKind.AGENT_RUN,
+            kind = if (phase == LiveActivityPhase.WAITING_APPROVAL) LiveActivityKind.APPROVAL else LiveActivityKind.AGENT_RUN,
             agentId = agentId,
             agentName = agentName.ifBlank { agentId },
             avatarShape = avatarShape,
@@ -237,7 +252,7 @@ object LiveActivityModels {
             startedAtMs = startedAtMs.coerceAtLeast(0L),
             updatedAtMs = nowMs.coerceAtLeast(0L),
             deepLink = buildDeepLink(agentId),
-            dismissAfterMs = if (!isRunning && workers == 0) DONE_GRACE_MS else null
+            dismissAfterMs = if (!isRunning && workers == 0 && !goalActive) DONE_GRACE_MS else null
         )
     }
 

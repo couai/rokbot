@@ -157,6 +157,8 @@ public final class TaskProgressModel {
         public final String name;
         public final String mode;
         public final String styleOverride;
+        public final String proactiveCallMode;
+        public final boolean effectiveProactiveCallEnabled;
         public final String customHint;
         public final String quietMode;
         public final String quietStart;
@@ -171,7 +173,7 @@ public final class TaskProgressModel {
         public BotProactiveConfig(String agentId, String name, String mode, String styleOverride, String customHint,
                                   PersonaProfile persona, int dailySentCount, int maxDaily, int unansweredCount,
                                   boolean inQuietHours, boolean backedOff) {
-            this(agentId, name, mode, styleOverride, customHint, "inherit", "22:30", "08:00",
+            this(agentId, name, mode, styleOverride, "inherit", false, customHint, "inherit", "22:30", "08:00",
                     persona, dailySentCount, maxDaily, unansweredCount, inQuietHours, backedOff);
         }
 
@@ -179,10 +181,21 @@ public final class TaskProgressModel {
                                   String quietMode, String quietStart, String quietEnd,
                                   PersonaProfile persona, int dailySentCount, int maxDaily, int unansweredCount,
                                   boolean inQuietHours, boolean backedOff) {
+            this(agentId, name, mode, styleOverride, "inherit", false, customHint, quietMode, quietStart, quietEnd,
+                    persona, dailySentCount, maxDaily, unansweredCount, inQuietHours, backedOff);
+        }
+
+        public BotProactiveConfig(String agentId, String name, String mode, String styleOverride,
+                                  String proactiveCallMode, boolean effectiveProactiveCallEnabled,
+                                  String customHint, String quietMode, String quietStart, String quietEnd,
+                                  PersonaProfile persona, int dailySentCount, int maxDaily, int unansweredCount,
+                                  boolean inQuietHours, boolean backedOff) {
             this.agentId = agentId;
             this.name = name;
             this.mode = mode;
             this.styleOverride = styleOverride;
+            this.proactiveCallMode = proactiveCallMode != null && !proactiveCallMode.isEmpty() ? proactiveCallMode : "inherit";
+            this.effectiveProactiveCallEnabled = effectiveProactiveCallEnabled;
             this.customHint = customHint;
             this.quietMode = quietMode;
             this.quietStart = quietStart;
@@ -200,6 +213,7 @@ public final class TaskProgressModel {
         public final boolean enabled;
         public final String mode;
         public final boolean personaAdapt;
+        public final boolean proactiveCallEnabled;
         public final boolean quietEnabled;
         public final String quietStart;
         public final String quietEnd;
@@ -213,9 +227,19 @@ public final class TaskProgressModel {
                                  boolean quietEnabled, String quietStart, String quietEnd,
                                  int maxDailyPerBot, int minIntervalMinutes, int checkInIntervalMinutes,
                                  int milestoneReportMinutes, int backoffAfterUnanswered) {
+            this(enabled, mode, personaAdapt, false, quietEnabled, quietStart, quietEnd,
+                    maxDailyPerBot, minIntervalMinutes, checkInIntervalMinutes,
+                    milestoneReportMinutes, backoffAfterUnanswered);
+        }
+
+        public ProactiveDefaults(boolean enabled, String mode, boolean personaAdapt, boolean proactiveCallEnabled,
+                                 boolean quietEnabled, String quietStart, String quietEnd,
+                                 int maxDailyPerBot, int minIntervalMinutes, int checkInIntervalMinutes,
+                                 int milestoneReportMinutes, int backoffAfterUnanswered) {
             this.enabled = enabled;
             this.mode = mode;
             this.personaAdapt = personaAdapt;
+            this.proactiveCallEnabled = proactiveCallEnabled;
             this.quietEnabled = quietEnabled;
             this.quietStart = quietStart;
             this.quietEnd = quietEnd;
@@ -385,6 +409,7 @@ public final class TaskProgressModel {
                 d.optBoolean("enabled", true),
                 s(d, "mode", "full"),
                 d.optBoolean("personaAdapt", true),
+                d.optBoolean("proactiveCallEnabled", false),
                 q.optBoolean("enabled", true),
                 s(q, "start", "22:30"),
                 s(q, "end", "08:00"),
@@ -418,11 +443,17 @@ public final class TaskProgressModel {
                 String quietMode = bq == null ? "inherit" : (bq.optBoolean("enabled", true) ? "custom" : "off");
                 String quietStart = s(bq, "start", defaults.quietStart);
                 String quietEnd = s(bq, "end", defaults.quietEnd);
+                String callMode = s(cfg, "proactiveCallMode", "inherit");
+                boolean effCall = eff != null && eff.has("proactiveCallEnabled")
+                        ? eff.optBoolean("proactiveCallEnabled", false)
+                        : ("on".equals(callMode) || (!"off".equals(callMode) && defaults.proactiveCallEnabled));
                 bots.add(new BotProactiveConfig(
                         id,
                         s(b, "name", id),
                         s(cfg, "mode", "inherit"),
                         s(cfg, "styleOverride", "auto"),
+                        callMode,
+                        effCall,
                         s(cfg, "customHint", ""),
                         quietMode,
                         quietStart,
@@ -495,6 +526,15 @@ public final class TaskProgressModel {
         if ("off".equals(mode)) return zh ? "关闭" : "Off";
         if ("task_only".equals(mode)) return zh ? "仅任务节点汇报" : "Task Milestones Only";
         return zh ? "完整主动互动" : "Full Proactive";
+    }
+
+    public static String proactiveCallModeLabel(String mode, boolean globalEnabled, boolean zh) {
+        if ("on".equals(mode)) return zh ? "允许来电" : "Allow calls";
+        if ("off".equals(mode)) return zh ? "关闭" : "Off";
+        if (zh) {
+            return "跟随全局（" + (globalEnabled ? "开启" : "关闭") + "）";
+        }
+        return "Follow global (" + (globalEnabled ? "On" : "Off") + ")";
     }
 
     public static String quietModeLabel(String mode, String globalRange, boolean zh) {

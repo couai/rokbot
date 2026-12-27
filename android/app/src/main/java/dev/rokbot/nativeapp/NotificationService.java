@@ -1,14 +1,20 @@
 package dev.rokbot.nativeapp;
 
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import androidx.core.app.NotificationCompat;
+import androidx.core.app.Person;
 import androidx.core.content.FileProvider;
+import androidx.core.graphics.drawable.IconCompat;
+import dev.rokbot.app.R;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -20,6 +26,7 @@ import android.graphics.PorterDuffXfermode;
 import android.graphics.RectF;
 import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
+import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
@@ -40,6 +47,20 @@ public class NotificationService extends Service {
     public static final String CHANNEL_ATTENTION = "attention";
     public static final String CHANNEL_CONNECTION = "connection";
     public static final String CHANNEL_VOICE_CALL = "voice_call_v2";
+    public static final String CHANNEL_INCOMING_CALL = "incoming_call_v1";
+    public static final int ID_INCOMING_CALL = 9004;
+    public static final String ACTION_DECLINE_INCOMING_CALL = "dev.rokbot.nativeapp.DECLINE_INCOMING_CALL";
+    public static final String EXTRA_CALL_ID = "incoming_call_id";
+    public static final String EXTRA_AGENT_ID = "incoming_call_agent_id";
+    public static final String EXTRA_AGENT_NAME = "incoming_call_agent_name";
+    public static final String EXTRA_AGENT_TITLE = "incoming_call_agent_title";
+    public static final String EXTRA_REASON = "incoming_call_reason";
+    public static final String EXTRA_URGENT = "incoming_call_urgent";
+    public static final String EXTRA_EXPIRES_AT_MS = "incoming_call_expires_at_ms";
+    public static final String EXTRA_AVATAR_COLOR = "incoming_call_avatar_color";
+    public static final String EXTRA_AVATAR_SHAPE = "incoming_call_avatar_shape";
+    public static final String EXTRA_AVATAR_STYLE = "incoming_call_avatar_style";
+    public static final String EXTRA_AVATAR_URL = "incoming_call_avatar_url";
     private static final String PREF_PLAY_SOUND = "play_notification_sound";
     private static final String PREF_SOUND_KEY = "notification_sound_key";
     public static final String PREF_CUSTOM_SOUND_PATH = "custom_notification_sound_path";
@@ -291,10 +312,60 @@ public class NotificationService extends Service {
             voiceCallChannel.setShowBadge(false);
             voiceCallChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
 
+            NotificationChannel incomingCallChannel = new NotificationChannel(
+                CHANNEL_INCOMING_CALL,
+                Localize.t(context, "RokBot 语音来电", "RokBot Incoming Calls"),
+                NotificationManager.IMPORTANCE_HIGH);
+            incomingCallChannel.setDescription(Localize.t(context, "Bot 主动发起的语音来电提醒", "Proactive incoming voice calls from your Bots"));
+            Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+            AudioAttributes ringAttrs = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build();
+            if (ringtoneUri != null) {
+                incomingCallChannel.setSound(ringtoneUri, ringAttrs);
+            }
+            incomingCallChannel.enableVibration(true);
+            incomingCallChannel.setVibrationPattern(new long[]{0, 500, 1000});
+            incomingCallChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            try { incomingCallChannel.setBypassDnd(true); } catch (Throwable ignored) {}
+
             nm.createNotificationChannel(msgChannel);
             nm.createNotificationChannel(attentionChannel);
             nm.createNotificationChannel(svcChannel);
             nm.createNotificationChannel(voiceCallChannel);
+            nm.createNotificationChannel(incomingCallChannel);
+        }
+    }
+
+    public static void cancelIncomingCallNotification(Context context) {
+        if (context == null) return;
+        try {
+            NotificationManager nm = context.getSystemService(NotificationManager.class);
+            if (nm != null) nm.cancel(ID_INCOMING_CALL);
+        } catch (Throwable ignored) {}
+    }
+
+    public static class IncomingCallActionReceiver extends BroadcastReceiver {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null || !ACTION_DECLINE_INCOMING_CALL.equals(intent.getAction())) return;
+            final String callId = intent.getStringExtra(EXTRA_CALL_ID);
+            final Context appCtx = context.getApplicationContext();
+            cancelIncomingCallNotification(appCtx);
+            if (callId == null || callId.trim().isEmpty()) return;
+            final PendingResult pending = goAsync();
+            ExecutorService exec = Executors.newSingleThreadExecutor();
+            exec.execute(() -> {
+                try {
+                    HostApiClient.respondIncomingCall(appCtx, callId.trim(), "decline");
+                } catch (Throwable t) {
+                    Log.w(TAG, "Failed to decline incoming call " + callId + ": " + t.getMessage());
+                } finally {
+                    pending.finish();
+                    exec.shutdown();
+                }
+            });
         }
     }
 
@@ -529,6 +600,29 @@ public class NotificationService extends Service {
 
     public static void deliverIncoming(Context context, String deviceId, JSONObject item, String explicitId, boolean updateCursor) {
         if (item == null) return;
+        String type = UiChrome.jsonStr(item, "type");
+        if ("incoming-call".equalsIgnoreCase(type)) {
+            String action = UiChrome.jsonStr(item, "action", "ringing");
+            if (!"ringing".equalsIgnoreCase(action)) {
+                cancelIncomingCallNotification(context);
+                return;
+            }
+            boolean isScreenInteractive = true;
+            boolean isLocked = false;
+            try {
+                PowerManager pm = context.getSystemService(PowerManager.class);
+                if (pm != null) isScreenInteractive = pm.isInteractive();
+            } catch (Throwable ignored) {}
+            try {
+                KeyguardManager km = context.getSystemService(KeyguardManager.class);
+                if (km != null) isLocked = km.isKeyguardLocked();
+            } catch (Throwable ignored) {}
+            if (AppContextHolder.isForeground() && isScreenInteractive && !isLocked) {
+                return;
+            }
+            showIncomingCallNotification(context, item);
+            return;
+        }
         String itemId = (explicitId != null && !explicitId.isEmpty())
             ? explicitId
             : item.optString("notificationId", item.optString("id", ""));
@@ -537,7 +631,6 @@ public class NotificationService extends Service {
         if (!Storage.acceptNotification(context, deviceId, itemId, updateCursor)) {
             return;
         }
-        String type = UiChrome.jsonStr(item, "type");
         if ("update".equalsIgnoreCase(type)) {
             AppUpdater.onUpdatePushReceived(context, item);
             if (!AppContextHolder.isForeground()) {
@@ -562,6 +655,128 @@ public class NotificationService extends Service {
         }
         if (!viewing || isTest) {
             showNotification(context, item);
+        }
+    }
+
+    public static void showIncomingCallNotification(Context context, JSONObject item) {
+        createChannels(context);
+        String callId = UiChrome.jsonStr(item, "callId");
+        String agentId = UiChrome.jsonStr(item, "agentId", "agent-default");
+        if (agentId.isEmpty()) agentId = "agent-default";
+        if (callId.isEmpty()) callId = "inc-" + System.currentTimeMillis();
+
+        String agentName = UiChrome.jsonStr(item, "agentName");
+        if (agentName.isEmpty()) agentName = UiChrome.jsonStr(item, "title", "RokBot");
+        if (agentName.isEmpty()) agentName = "RokBot";
+        String agentTitle = UiChrome.jsonStr(item, "agentTitle");
+        String reason = UiChrome.jsonStr(item, "reason");
+        if (reason.isEmpty()) reason = UiChrome.jsonStr(item, "body");
+        if (reason.isEmpty()) reason = Localize.t(context, "正在向你发起语音来电", "Incoming voice call");
+        boolean urgent = item.optBoolean("urgent", false);
+        long expiresAtMs = item.optLong("expiresAtMs", 0L);
+        String avatarColor = UiChrome.jsonStr(item, "avatarColor", "#3B82F6");
+        String avatarShape = UiChrome.jsonStr(item, "avatarShape", "orb");
+        String avatarStyle = UiChrome.jsonStr(item, "avatarStyle", "");
+        String avatarUrl = item.isNull("avatarUrl") ? "" : UiChrome.jsonStr(item, "avatarUrl", "");
+
+        String encodedAgent = Uri.encode(agentId);
+        String encodedCall = Uri.encode(callId);
+
+        Intent fullScreenIntent = new Intent(Intent.ACTION_VIEW,
+            Uri.parse("rokbot-local://agent/" + encodedAgent + "?incomingCallId=" + encodedCall));
+        fullScreenIntent.setPackage(context.getPackageName());
+        fullScreenIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        fullScreenIntent.putExtra(EXTRA_CALL_ID, callId);
+        fullScreenIntent.putExtra(EXTRA_AGENT_ID, agentId);
+        fullScreenIntent.putExtra(EXTRA_AGENT_NAME, agentName);
+        fullScreenIntent.putExtra(EXTRA_AGENT_TITLE, agentTitle);
+        fullScreenIntent.putExtra(EXTRA_REASON, reason);
+        fullScreenIntent.putExtra(EXTRA_URGENT, urgent);
+        fullScreenIntent.putExtra(EXTRA_EXPIRES_AT_MS, expiresAtMs);
+        fullScreenIntent.putExtra(EXTRA_AVATAR_COLOR, avatarColor);
+        fullScreenIntent.putExtra(EXTRA_AVATAR_SHAPE, avatarShape);
+        fullScreenIntent.putExtra(EXTRA_AVATAR_STYLE, avatarStyle);
+        fullScreenIntent.putExtra(EXTRA_AVATAR_URL, avatarUrl);
+
+        PendingIntent fullScreenPi = PendingIntent.getActivity(
+            context, ID_INCOMING_CALL, fullScreenIntent,
+            PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+        );
+
+        Intent answerIntent = new Intent(Intent.ACTION_VIEW,
+            Uri.parse("rokbot-local://agent/" + encodedAgent + "?voice=1&incomingCallId=" + encodedCall + "&callAction=accept"));
+        answerIntent.setPackage(context.getPackageName());
+        answerIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        answerIntent.putExtra(EXTRA_CALL_ID, callId);
+        answerIntent.putExtra(EXTRA_AGENT_ID, agentId);
+        answerIntent.putExtra(EXTRA_AGENT_NAME, agentName);
+        answerIntent.putExtra(EXTRA_AGENT_TITLE, agentTitle);
+        answerIntent.putExtra(EXTRA_REASON, reason);
+        answerIntent.putExtra(EXTRA_URGENT, urgent);
+        answerIntent.putExtra(EXTRA_EXPIRES_AT_MS, expiresAtMs);
+        answerIntent.putExtra(EXTRA_AVATAR_COLOR, avatarColor);
+        answerIntent.putExtra(EXTRA_AVATAR_SHAPE, avatarShape);
+        answerIntent.putExtra(EXTRA_AVATAR_STYLE, avatarStyle);
+        answerIntent.putExtra(EXTRA_AVATAR_URL, avatarUrl);
+
+        PendingIntent answerPi = PendingIntent.getActivity(
+            context, ID_INCOMING_CALL + 1, answerIntent,
+            PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+        );
+
+        Intent declineIntent = new Intent(context, IncomingCallActionReceiver.class);
+        declineIntent.setAction(ACTION_DECLINE_INCOMING_CALL);
+        declineIntent.putExtra(EXTRA_CALL_ID, callId);
+        PendingIntent declinePi = PendingIntent.getBroadcast(
+            context, ID_INCOMING_CALL + 2, declineIntent,
+            PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+        );
+
+        Person.Builder callerBuilder = new Person.Builder()
+            .setName(agentName)
+            .setImportant(true);
+        try {
+            int size = Math.max(96, context.getResources().getDimensionPixelSize(android.R.dimen.notification_large_icon_width));
+            Bitmap bmp = RokBotAvatars.renderForAgent(context, agentId, avatarShape, avatarColor, agentName, size);
+            if (bmp != null) {
+                callerBuilder.setIcon(IconCompat.createWithBitmap(bmp));
+            }
+        } catch (Throwable ignored) {}
+        Person caller = callerBuilder.build();
+
+        long remainingMs = 45_000L;
+        if (expiresAtMs > 0L) {
+            long diff = expiresAtMs - System.currentTimeMillis();
+            remainingMs = Math.max(5_000L, Math.min(120_000L, diff));
+        }
+
+        NotificationCompat.CallStyle callStyle = NotificationCompat.CallStyle.forIncomingCall(caller, declinePi, answerPi)
+            .setIsVideo(false);
+
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_INCOMING_CALL)
+            .setSmallIcon(R.drawable.ic_rokbot_status)
+            .setContentTitle(agentName)
+            .setContentText(reason)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(true)
+            .setAutoCancel(true)
+            .setTimeoutAfter(remainingMs)
+            .setContentIntent(fullScreenPi)
+            .setFullScreenIntent(fullScreenPi, true)
+            .setStyle(callStyle);
+
+        Notification notif = builder.build();
+        notif.flags |= Notification.FLAG_INSISTENT;
+
+        try {
+            NotificationManager nm = context.getSystemService(NotificationManager.class);
+            if (nm != null) nm.notify(ID_INCOMING_CALL, notif);
+        } catch (SecurityException se) {
+            Log.w(TAG, "POST_NOTIFICATIONS permission missing for incoming call");
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to post incoming call notification: " + t.getMessage());
         }
     }
 

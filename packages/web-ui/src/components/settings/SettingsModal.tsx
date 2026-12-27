@@ -12,6 +12,7 @@ import {
   MousePointer,
   Palette,
   PictureInPicture2,
+  Plug,
   Radio,
   ShieldCheck,
   Sparkles,
@@ -39,11 +40,13 @@ import {
   DiagnosticsSettingsPanel,
   MigrateSettingsPanel,
   NativeComputerControlSettingsPanel,
+  PluginsSettingsPanel,
   ProactiveSettingsPanel,
   SuggestionsSettingsPanel,
   UpdatesAboutSettingsPanel,
 } from './SettingsPanelsB';
 import { VaultSecretsPanel } from './VaultSecretsPanel';
+import { McpBridgeSettingsPanel } from './McpBridgeSettingsPanel';
 
 interface NavGroupItem {
   id: SettingsAnchor;
@@ -162,12 +165,28 @@ const NAV_GROUPS: NavGroup[] = [
     en: 'Extensions',
     items: [
       {
-        id: 'connectors',
-        zh: '插件与连接器',
-        en: 'Plugins & Connectors',
-        subZh: '管理插件市场、已安装扩展与 MCP / OAuth 连接器',
-        subEn: 'Manage marketplace plugins, extensions, and MCP / OAuth connectors',
+        id: 'plugins',
+        zh: '插件',
+        en: 'Plugins',
+        subZh: '浏览与管理插件市场、主题扩展、UI 插槽与自定义插件',
+        subEn: 'Browse and manage marketplace plugins, themes, UI slots & custom studio',
         icon: Blocks,
+      },
+      {
+        id: 'connectors',
+        zh: '连接应用',
+        en: 'Connected Apps',
+        subZh: '管理外部 MCP 服务、OAuth 应用授权、Bot 工具权限与网关',
+        subEn: 'Manage external MCP servers, OAuth apps, Bot tool permissions & gateways',
+        icon: Plug,
+      },
+      {
+        id: 'mcp-bridge',
+        zh: 'MCP 与编程工具',
+        en: 'MCP & Coding Bridge',
+        subZh: '一键联结 Antigravity、Claude Code、Codex、Cursor 等编程工具与上下文交接',
+        subEn: 'Connect Antigravity, Claude Code, Codex, Cursor & more via unified MCP + ACP bridge',
+        icon: Terminal,
       },
       {
         id: 'computer-control',
@@ -230,7 +249,7 @@ function resolveNavItem(active: SettingsAnchor): NavGroupItem {
 }
 
 const MEMBER_HIDDEN_ALWAYS = new Set<SettingsAnchor>(['models', 'autoreview', 'migrate', 'diagnostics']);
-const MEMBER_HIDDEN_WEB_ONLY = new Set<SettingsAnchor>(['connectors', 'computer-control', 'coding-workbench', 'computers']);
+const MEMBER_HIDDEN_WEB_ONLY = new Set<SettingsAnchor>(['plugins', 'connectors', 'computer-control', 'coding-workbench', 'computers']);
 
 function getVisibleNavGroups(
   isMember: boolean,
@@ -348,6 +367,13 @@ export const SettingsModal: React.FC = () => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (
+          useUiStore.getState().lightbox ||
+          document.querySelector('[data-testid="connector-auth-modal"]') ||
+          document.querySelector('[data-testid="plugin-studio-modal"]')
+        ) {
+          return;
+        }
         e.preventDefault();
         closeSettings();
       }
@@ -470,7 +496,9 @@ export const SettingsModal: React.FC = () => {
                   <VaultSecretsPanel />
                 </div>
               )}
+              {effectiveActive === 'plugins' && <PluginsSettingsPanel />}
               {effectiveActive === 'connectors' && <ConnectorsSettingsPanel />}
+              {effectiveActive === 'mcp-bridge' && <McpBridgeSettingsPanel />}
               {effectiveActive === 'computer-control' && <NativeComputerControlSettingsPanel />}
               {effectiveActive === 'suggestions' && <SuggestionsSettingsPanel />}
               {effectiveActive === 'proactive' && <ProactiveSettingsPanel />}

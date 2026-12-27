@@ -2131,6 +2131,7 @@ private fun SearchSettingResultRow(
         "account" -> Icons.Rounded.Person
         "switch_account" -> Icons.Rounded.SwitchAccount
         "palette" -> Icons.Rounded.Palette
+        "widgets" -> Icons.Rounded.Widgets
         "language" -> Icons.Rounded.Language
         "haptics" -> Icons.Rounded.Vibration
         "sparkles" -> Icons.Rounded.AutoAwesome

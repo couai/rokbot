@@ -736,6 +736,9 @@ export interface AudioWaveformBubbleProps {
   cacheKey?: string;
   sortOrder?: number;
   lang?: import('@/lib/i18n').Lang;
+  audioStatus?: 'synthesizing' | 'ready' | 'failed';
+  audioError?: string;
+  onRetrySynthesis?: () => Promise<void> | void;
   onOpenTranscript?: () => void;
   onRequestTranscript?: () => Promise<VoiceMemoTranscriptResult>;
   onDownload?: () => void;
@@ -752,6 +755,9 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   cacheKey,
   sortOrder,
   lang = 'zh',
+  audioStatus,
+  audioError: audioErrorProp,
+  onRetrySynthesis,
   onOpenTranscript,
   onRequestTranscript,
   onDownload,
@@ -764,6 +770,9 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   );
   const [playing, setPlaying] = useState(false);
   const [audioError, setAudioError] = useState(false);
+  const [waitingForAudio, setWaitingForAudio] = useState(false);
+  const [retryingSynthesis, setRetryingSynthesis] = useState(false);
+  const [synthesisRetryError, setSynthesisRetryError] = useState<string | null>(null);
   const [hasInteracted, setHasInteracted] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const isScrubbingRef = useRef(false);
@@ -780,12 +789,18 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
     if (cached) return { state: 'ready', text: cached };
     return { state: 'loading', text: '' };
   };
-  const [inlineTranscriptOpen, setInlineTranscriptOpen] = useState(false);
+  const initialInlineState = resolveInitialInlineState();
+  const autoExpandedFailedRef = useRef(
+    Boolean(voiceMemo && !src && audioStatus === 'failed' && initialInlineState.text.length > 0),
+  );
+  const [inlineTranscriptOpen, setInlineTranscriptOpen] = useState(
+    () => Boolean(voiceMemo && !src && audioStatus === 'failed' && initialInlineState.text.length > 0),
+  );
   const [inlineTranscriptState, setInlineTranscriptState] = useState<VoiceMemoTranscriptState>(
-    () => resolveInitialInlineState().state,
+    () => initialInlineState.state,
   );
   const [inlineTranscriptText, setInlineTranscriptText] = useState<string>(
-    () => resolveInitialInlineState().text,
+    () => initialInlineState.text,
   );
   const [inlineTranscriptError, setInlineTranscriptError] = useState<string | undefined>(undefined);
   const [transcriptReloadNonce, setTranscriptReloadNonce] = useState(0);
@@ -812,6 +827,7 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   useEffect(() => {
     if (lastCacheKeyRef.current !== resolvedCacheKey) {
       lastCacheKeyRef.current = resolvedCacheKey;
+      autoExpandedFailedRef.current = false;
       const next = resolveInitialInlineState();
       setInlineTranscriptState(next.state);
       setInlineTranscriptText(next.text);
@@ -878,7 +894,17 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
       : (transcript?.trim() ?? '');
   transcriptRef.current = resolvedTranscript || transcript;
 
+  const isSynthesizing = Boolean(voiceMemo && !src && audioStatus === 'synthesizing');
+  const isSynthesisFailed = Boolean(voiceMemo && !src && audioStatus === 'failed');
+  const isSynthesizingRef = useRef(isSynthesizing);
+  isSynthesizingRef.current = isSynthesizing;
+  const isSynthesisFailedRef = useRef(isSynthesisFailed);
+  isSynthesisFailedRef.current = isSynthesisFailed;
+  const waitingForAudioRef = useRef(waitingForAudio);
+  waitingForAudioRef.current = waitingForAudio;
+
   const pauseInstance = useCallback(() => {
+    setWaitingForAudio(false);
     const el = audioRef.current;
     if (el && !el.paused) {
       el.pause();
@@ -893,6 +919,14 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   const startInstance = useCallback(() => {
     const curSrc = srcRef.current;
     const curTranscript = transcriptRef.current;
+    if (isSynthesizingRef.current) {
+      setHasInteracted(true);
+      setWaitingForAudio(true);
+      return;
+    }
+    if (isSynthesisFailedRef.current) {
+      return;
+    }
     const isTts = Boolean(voiceMemo && !curSrc && curTranscript && curTranscript.trim().length > 0);
     setHasInteracted(true);
     if (isTts && curTranscript) {
@@ -953,10 +987,61 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   }, [src]);
 
   useEffect(() => {
+    if (isSynthesisFailed && resolvedTranscript && !autoExpandedFailedRef.current) {
+      autoExpandedFailedRef.current = true;
+      setInlineTranscriptOpen(true);
+    } else if (!isSynthesisFailed) {
+      autoExpandedFailedRef.current = false;
+    }
+  }, [isSynthesisFailed, resolvedTranscript]);
+
+  useEffect(() => {
     if (durationMs && Number.isFinite(durationMs) && durationMs > 0) {
-      setDuration((prev) => (prev > 0 ? prev : durationMs / 1000));
+      const el = audioRef.current;
+      const hasLoadedMediaDuration = Boolean(el && Number.isFinite(el.duration) && el.duration > 0);
+      if (!hasLoadedMediaDuration) {
+        setDuration(durationMs / 1000);
+      }
     }
   }, [durationMs]);
+
+  useEffect(() => {
+    if (isSynthesisFailed) {
+      if (waitingForAudio) {
+        setWaitingForAudio(false);
+        audioPlaybackCoordinator.deactivate(instanceId);
+      }
+      return;
+    }
+    if (src && waitingForAudio) {
+      const el = audioRef.current;
+      if (!el) return;
+      setAudioError(false);
+      setSynthesisRetryError(null);
+      const total = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+      if (pendingSeekRatioRef.current !== null && total > 0) {
+        const target = Math.min(total, Math.max(0, pendingSeekRatioRef.current * total));
+        el.currentTime = target;
+        setCurrentTime(target);
+        pendingSeekRatioRef.current = null;
+      }
+      el.playbackRate = speedRef.current;
+      audioPlaybackCoordinator.activate(instanceId);
+      void el
+        .play()
+        .then(() => {
+          setWaitingForAudio(false);
+        })
+        .catch((err) => {
+          setWaitingForAudio(false);
+          if (!(err instanceof DOMException && err.name === 'NotAllowedError')) {
+            setAudioError(true);
+          }
+          setPlaying(false);
+          audioPlaybackCoordinator.deactivate(instanceId);
+        });
+    }
+  }, [src, waitingForAudio, isSynthesisFailed, instanceId]);
 
   useEffect(() => {
     return () => {
@@ -967,8 +1052,10 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   }, [ttsPlaying]);
 
   const resolvedBars = useMemo(() => resampleWaveformBars(peaks, 44), [peaks]);
-  const isTextOnlyTts = Boolean(voiceMemo && !src && resolvedTranscript.length > 0);
-  const canPlay = Boolean(src || isTextOnlyTts);
+  const isTextOnlyTts = Boolean(
+    voiceMemo && !src && !isSynthesizing && !isSynthesisFailed && resolvedTranscript.length > 0,
+  );
+  const canPlay = Boolean(src || isSynthesizing || (isSynthesisFailed && onRetrySynthesis) || isTextOnlyTts);
   const effectivePlaying = playing || ttsPlaying;
   const estimatedFallbackSec = useMemo(
     () => estimateSpokenDurationMs(resolvedTranscript) / 1000,
@@ -976,7 +1063,45 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   );
   const effectiveDuration = duration > 0 ? duration : estimatedFallbackSec;
 
+  const handleRetrySynthesis = async (autoPlayAfter: boolean) => {
+    if (!onRetrySynthesis || retryingSynthesis) return;
+    setRetryingSynthesis(true);
+    setSynthesisRetryError(null);
+    setAudioError(false);
+    if (autoPlayAfter) {
+      setHasInteracted(true);
+      setWaitingForAudio(true);
+      audioPlaybackCoordinator.activate(instanceId);
+    }
+    try {
+      await onRetrySynthesis();
+    } catch (err) {
+      setWaitingForAudio(false);
+      audioPlaybackCoordinator.deactivate(instanceId);
+      setSynthesisRetryError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRetryingSynthesis(false);
+    }
+  };
+
   const togglePlay = () => {
+    if (isSynthesizing) {
+      if (waitingForAudio) {
+        setWaitingForAudio(false);
+        audioPlaybackCoordinator.deactivate(instanceId);
+      } else {
+        setHasInteracted(true);
+        setWaitingForAudio(true);
+        audioPlaybackCoordinator.activate(instanceId);
+      }
+      return;
+    }
+    if (isSynthesisFailed) {
+      if (onRetrySynthesis) {
+        void handleRetrySynthesis(true);
+      }
+      return;
+    }
     if (isTextOnlyTts && resolvedTranscript) {
       if (ttsPlaying) {
         if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -1054,6 +1179,23 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
     if (typeof window !== 'undefined' && window.getSelection()?.toString()) return;
     if (clickDetail && clickDetail >= 2) return;
     const clamped = Math.min(1, Math.max(0, tok.startFraction));
+    if (isSynthesizing) {
+      pendingSeekRatioRef.current = clamped;
+      setHasInteracted(true);
+      if (effectiveDuration > 0) {
+        setCurrentTime(clamped * effectiveDuration);
+      }
+      setWaitingForAudio(true);
+      audioPlaybackCoordinator.activate(instanceId);
+      return;
+    }
+    if (isSynthesisFailed) {
+      if (onRetrySynthesis) {
+        pendingSeekRatioRef.current = clamped;
+        void handleRetrySynthesis(true);
+      }
+      return;
+    }
     if (isTextOnlyTts && resolvedTranscript) {
       const slice = resolvedTranscript.slice(tok.charStart).trim() || resolvedTranscript;
       setHasInteracted(true);
@@ -1153,7 +1295,11 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   if (voiceMemo) {
     const remainingSec =
       effectiveDuration > 0 ? Math.max(0, effectiveDuration - displayTimeSec) : 0;
-    const countdownText = formatMediaClock(remainingSec);
+    const countdownText = isSynthesizing
+      ? bi('合成中…', 'Generating…', lang)
+      : isSynthesisFailed
+        ? '--:--'
+        : formatMediaClock(remainingSec);
     const speedHighlighted = speed > 1;
     const showAutoAdvanceChip =
       effectivePlaying ||
@@ -1166,6 +1312,9 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
         data-voice-memo="true"
         data-pellet="true"
         data-tts-fallback={isTextOnlyTts ? 'true' : undefined}
+        data-audio-status={audioStatus}
+        data-synthesizing={isSynthesizing ? 'true' : undefined}
+        data-waiting-for-audio={waitingForAudio ? 'true' : undefined}
         className="flex flex-col gap-1 min-w-[260px] max-w-[360px]"
       >
         {src && (
@@ -1226,15 +1375,33 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
             data-testid="audio-waveform-play-btn"
             onClick={togglePlay}
             disabled={!canPlay}
-            aria-label={effectivePlaying ? 'Pause' : 'Play'}
+            aria-label={
+              waitingForAudio || retryingSynthesis
+                ? bi('正在合成语音，点击取消播放', 'Synthesizing audio, click to cancel', lang)
+                : effectivePlaying
+                  ? 'Pause'
+                  : 'Play'
+            }
             className="w-[38px] h-[38px] rounded-full bg-transparent hover:bg-black/5 dark:hover:bg-white/10 active:opacity-75 flex items-center justify-center shrink-0 cursor-pointer transition disabled:opacity-40 disabled:cursor-default"
           >
-            {effectivePlaying ? <Pause className="w-[18px] h-[18px]" /> : <Play className="w-[18px] h-[18px] ml-0.5" />}
+            {waitingForAudio || retryingSynthesis ? (
+              <Loader2 data-testid="audio-waveform-loading-spinner" className="w-[18px] h-[18px] animate-spin" />
+            ) : effectivePlaying ? (
+              <Pause className="w-[18px] h-[18px]" />
+            ) : (
+              <Play className="w-[18px] h-[18px] ml-0.5" />
+            )}
           </button>
 
           <div
-            className={`flex-1 min-w-0 overflow-hidden ${handleWaveformTap ? 'cursor-pointer' : ''}`}
-            title={bi('点击展开/收起语音文字，左右拖动调节进度', 'Click for transcript, drag to scrub', lang)}
+            className={`flex-1 min-w-0 overflow-hidden ${handleWaveformTap ? 'cursor-pointer' : ''} ${
+              isSynthesizing ? 'animate-pulse' : ''
+            }`}
+            title={
+              isSynthesizing
+                ? bi('语音正在合成，点按查看文字', 'Synthesizing audio, click for transcript', lang)
+                : bi('点击展开/收起语音文字，左右拖动调节进度', 'Click for transcript, drag to scrub', lang)
+            }
           >
             <WaveformScrubBars
               progress={displayProgress}
@@ -1277,7 +1444,11 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
             </button>
             <span
               data-testid="audio-waveform-timer"
-              className="text-[11.5px] font-mono tabular-nums text-[var(--rok-text-muted)] leading-tight"
+              className={`whitespace-nowrap text-[var(--rok-text-muted)] leading-tight ${
+                isSynthesizing
+                  ? 'text-[10.5px] font-sans'
+                  : 'text-[11.5px] font-mono tabular-nums'
+              }`}
             >
               {countdownText}
             </span>
@@ -1443,26 +1614,43 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
           </div>
         )}
 
-        {audioError && (
+        {(audioError || isSynthesisFailed || synthesisRetryError) && (
           <div
             data-testid="voice-memo-error-row"
-            onClick={retryAudioLoad}
+            onClick={
+              isSynthesisFailed || synthesisRetryError
+                ? onRetrySynthesis
+                  ? () => void handleRetrySynthesis(true)
+                  : undefined
+                : retryAudioLoad
+            }
+            title={audioErrorProp || synthesisRetryError || undefined}
             className="flex items-center gap-1.5 px-2.5 text-[11.5px] text-[var(--rok-danger)] cursor-pointer"
           >
             <AlertCircle className="w-[13px] h-[13px] shrink-0" />
-            <span className="truncate">{bi('音频加载失败', 'Audio playback failed', lang)}</span>
-            <button
-              type="button"
-              data-testid="voice-memo-retry-btn"
-              onClick={(e) => {
-                e.stopPropagation();
-                retryAudioLoad();
-              }}
-              className="inline-flex items-center gap-1 font-semibold cursor-pointer shrink-0"
-            >
-              <RefreshCw className="w-[13px] h-[13px]" />
-              <span>{bi('重试', 'Retry', lang)}</span>
-            </button>
+            <span className="truncate">
+              {isSynthesisFailed || synthesisRetryError
+                ? bi('语音合成失败', 'Voice synthesis failed', lang)
+                : bi('音频加载失败', 'Audio playback failed', lang)}
+            </span>
+            {((isSynthesisFailed || synthesisRetryError) ? Boolean(onRetrySynthesis) : true) && (
+              <button
+                type="button"
+                data-testid="voice-memo-retry-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (isSynthesisFailed || synthesisRetryError) {
+                    void handleRetrySynthesis(true);
+                  } else {
+                    retryAudioLoad();
+                  }
+                }}
+                className="inline-flex items-center gap-1 font-semibold cursor-pointer shrink-0"
+              >
+                <RefreshCw className="w-[13px] h-[13px]" />
+                <span>{bi('重试', 'Retry', lang)}</span>
+              </button>
+            )}
           </div>
         )}
       </div>

@@ -8,6 +8,9 @@ struct RokBotProactiveSettingsView: View {
     var agentName: String? = nil
     let session: AppSessionViewModel
     var onOpenModels: (() -> Void)? = nil
+    #if DEBUG
+    var debugPreviewBundle: ProactiveSettingsBundle? = nil
+    #endif
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
@@ -23,6 +26,7 @@ struct RokBotProactiveSettingsView: View {
     // Global draft fields
     @State private var gEnabled = true
     @State private var gPersonaAdapt = true
+    @State private var gProactiveCallEnabled = false
     @State private var gQuietEnabled = true
     @State private var gMode = "full"
     @State private var gQuietStart = "22:30"
@@ -32,6 +36,7 @@ struct RokBotProactiveSettingsView: View {
     // Per-Bot draft fields
     @State private var bMode = "inherit"
     @State private var bStyle = "auto"
+    @State private var bProactiveCallMode = "inherit"
     @State private var bQuietMode = "inherit"
     @State private var bQuietStart = "22:30"
     @State private var bQuietEnd = "08:00"
@@ -160,6 +165,13 @@ struct RokBotProactiveSettingsView: View {
                 title: L10n.t("夜间免打扰时段", "Enable Quiet Hours"),
                 subtitle: L10n.t("非阻塞主动互动将在夜间静默延后", "Pause non-blocking check-ins during quiet hours"),
                 isOn: $gQuietEnabled,
+                palette: p
+            )
+            RokBotDivider()
+            toggleRow(
+                title: L10n.t("允许 Bot 主动打电话", "Allow Proactive Bot Calls"),
+                subtitle: L10n.t("默认关闭；开启后 Bot 遇到紧急阻塞或重要确认时会弹出电话弹窗", "Off by default; allow Bots to ring you with an incoming call popup"),
+                isOn: $gProactiveCallEnabled,
                 palette: p
             )
             RokBotDivider()
@@ -320,6 +332,13 @@ struct RokBotProactiveSettingsView: View {
 
         RokBotCardGroup {
             toggleRow(
+                title: L10n.t("允许 Bot 主动打电话", "Allow Proactive Bot Calls"),
+                subtitle: L10n.t("默认关闭；开启后 Bot 遇到紧急阻塞或重要确认时会弹出电话弹窗", "Off by default; allow Bots to ring you with an incoming call popup"),
+                isOn: $gProactiveCallEnabled,
+                palette: p
+            )
+            RokBotDivider()
+            toggleRow(
                 title: L10n.t("显示顶部任务进度胶囊", "Show Task Progress Capsule"),
                 subtitle: L10n.t("默认关闭；开启后在聊天顶栏显示悬浮任务胶囊，关闭后仍可从 Bot 详情查看任务", "Off by default; show floating task capsule in chat header; tasks remain accessible in Bot Details"),
                 isOn: $showTaskCapsule,
@@ -343,6 +362,21 @@ struct RokBotProactiveSettingsView: View {
                     selection: $bStyle,
                     options: ProactiveModelsParser.styleKeys.map {
                         RokBotDropdownOption(value: $0, label: ProactiveModelsParser.archetypeLabel($0, isZh: isZh))
+                    }
+                )
+
+                RokBotDropdownSelect(
+                    title: L10n.t("主动语音来电", "Proactive Voice Calls"),
+                    selection: $bProactiveCallMode,
+                    options: ProactiveModelsParser.callModeKeys.map {
+                        RokBotDropdownOption(
+                            value: $0,
+                            label: ProactiveModelsParser.proactiveCallModeLabel(
+                                $0,
+                                globalEnabled: bundle.defaults.proactiveCallEnabled,
+                                isZh: isZh
+                            )
+                        )
                     }
                 )
 
@@ -406,6 +440,23 @@ struct RokBotProactiveSettingsView: View {
                     .buttonStyle(.plain)
                     .disabled(isTesting)
                 }
+
+                Button {
+                    RokBotHaptics.tick()
+                    Task { await triggerCallTest(agentId: agentId) }
+                } label: {
+                    Label(
+                        L10n.t("测试来电弹窗", "Test Incoming Call Popup"),
+                        systemImage: "phone.arrow.down.left.fill"
+                    )
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(p.textPrimary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+                    .background(p.bgSurface2)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
             }
             .padding(16)
         }
@@ -455,17 +506,26 @@ struct RokBotProactiveSettingsView: View {
     // MARK: - Components
 
     private func toggleRow(title: String, subtitle: String, isOn: Binding<Bool>, palette p: RokBotPalette) -> some View {
-        Toggle(isOn: isOn) {
+        HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.system(size: 15))
                     .foregroundStyle(p.textPrimary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(subtitle)
                     .font(.system(size: 12))
                     .foregroundStyle(p.textSecondary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(RokBotMonochromeToggleStyle())
+                .accessibilityLabel(title)
         }
-        .toggleStyle(RokBotMonochromeToggleStyle())
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
     }
@@ -486,6 +546,7 @@ struct RokBotProactiveSettingsView: View {
     private func hydrateDrafts(from b: ProactiveSettingsBundle) {
         gEnabled = b.defaults.enabled
         gPersonaAdapt = b.defaults.personaAdapt
+        gProactiveCallEnabled = b.defaults.proactiveCallEnabled
         gQuietEnabled = b.defaults.quietEnabled
         gMode = b.defaults.mode
         gQuietStart = b.defaults.quietStart
@@ -495,6 +556,7 @@ struct RokBotProactiveSettingsView: View {
         if let agentId, let bot = b.bots.first(where: { $0.agentId == agentId }) {
             bMode = bot.mode
             bStyle = bot.styleOverride
+            bProactiveCallMode = bot.proactiveCallMode
             bQuietMode = bot.quietMode
             bQuietStart = bot.quietStart
             bQuietEnd = bot.quietEnd
@@ -506,6 +568,16 @@ struct RokBotProactiveSettingsView: View {
     }
 
     private func reload() async {
+        #if DEBUG
+        if let preview = debugPreviewBundle {
+            bundle = preview
+            history = []
+            hydrateDrafts(from: preview)
+            statusLine = ""
+            errorMessage = nil
+            return
+        }
+        #endif
         guard !isLoading else { return }
         isLoading = true
         errorMessage = nil
@@ -536,6 +608,7 @@ struct RokBotProactiveSettingsView: View {
             bundle: current,
             enabled: gEnabled,
             personaAdapt: gPersonaAdapt,
+            proactiveCallEnabled: gProactiveCallEnabled,
             mode: gMode,
             quietEnabled: gQuietEnabled,
             quietStart: gQuietStart,
@@ -566,6 +639,7 @@ struct RokBotProactiveSettingsView: View {
             agentId: agentId,
             mode: bMode,
             styleOverride: bStyle,
+            proactiveCallMode: bProactiveCallMode,
             quietMode: bQuietMode,
             quietStart: bQuietStart,
             quietEnd: bQuietEnd,
@@ -601,6 +675,21 @@ struct RokBotProactiveSettingsView: View {
             RokBotHaptics.confirm()
             session.showToast(msg)
             await reload()
+        } catch {
+            RokBotHaptics.reject()
+            session.showToast(error.localizedDescription)
+        }
+    }
+
+    private func triggerCallTest(agentId: String) async {
+        do {
+            _ = try await session.http.triggerProactiveCall(
+                agentId: agentId,
+                reason: L10n.t("这是一次主动语音来电测试", "This is a test proactive voice call"),
+                test: true
+            )
+            RokBotHaptics.confirm()
+            session.showToast(L10n.t("正在发起测试来电…", "Starting test call…"))
         } catch {
             RokBotHaptics.reject()
             session.showToast(error.localizedDescription)

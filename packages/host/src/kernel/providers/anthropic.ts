@@ -9,6 +9,7 @@
  */
 
 import { isOpenRouterBaseUrl } from '../model-catalog.js';
+import { canonicalizeJson } from './canonical-json.js';
 import { isReplayRejectedError } from './model-errors.js';
 import { claudeTraits, explicitEffort, supportedClaudeEffort } from './model-policy.js';
 import {
@@ -67,17 +68,6 @@ interface PendingThinkingBlock {
   thinking: string;
   signature: string;
   redacted?: boolean;
-}
-
-function canonicalizeJson(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalizeJson);
-  if (!value || typeof value !== 'object') return value;
-  const src = value as Record<string, unknown>;
-  const sorted: Record<string, unknown> = {};
-  for (const key of Object.keys(src).sort()) {
-    if (src[key] !== undefined) sorted[key] = canonicalizeJson(src[key]);
-  }
-  return sorted;
 }
 
 function resolveCacheControl(req: StreamRequest): { type: 'ephemeral'; ttl?: '1h' } | null {

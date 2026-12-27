@@ -47,6 +47,7 @@ final class RokBotAppDelegate: NSObject, UIApplicationDelegate {
         Self.shared = self
         NativeTailcatBootstrap.register()
         UNUserNotificationCenter.current().delegate = LocalNotificationManager.shared
+        LocalNotificationManager.shared.registerNotificationCategories()
         #if canImport(BackgroundTasks)
         BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.widgetRefreshTaskId, using: nil) { task in
             guard let refreshTask = task as? BGAppRefreshTask else {
@@ -103,9 +104,13 @@ final class RokBotAppDelegate: NSObject, UIApplicationDelegate {
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
         let session = boundSession
+        let isIncomingCall = (userInfo["type"] as? String)?.lowercased() == "incoming-call"
         Task { @MainActor in
             let updated: Bool
             if let session {
+                if isIncomingCall {
+                    await session.refreshActiveIncomingCall()
+                }
                 updated = await session.refreshWidgetDeckInBackground()
             } else {
                 updated = await WidgetDeckBackgroundRefresher.performStandaloneRefresh()
@@ -122,6 +127,9 @@ final class RokBotAppDelegate: NSObject, UIApplicationDelegate {
 struct RokBotApp: App {
     @UIApplicationDelegateAdaptor(RokBotAppDelegate.self) private var appDelegate
     @State private var session = AppSessionViewModel()
+    #if DEBUG
+    @State private var showDebugProactiveSettings = false
+    #endif
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
@@ -146,7 +154,30 @@ struct RokBotApp: App {
                 .environment(\.locale, effectiveLocale)
                 .environment(\.layoutDirection, layoutDirection)
                 .onOpenURL { url in
-                    #if DEBUG && canImport(ActivityKit)
+                    #if DEBUG
+                    if url.scheme == "rokbot-local",
+                       url.host == "debug",
+                       url.path == "/incoming-call" {
+                        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                        let name = items.first(where: { $0.name == "name" })?.value
+                        let reason = items.first(where: { $0.name == "reason" })?.value
+                        let agentId = items.first(where: { $0.name == "agentId" })?.value
+                        let urgent = items.first(where: { $0.name == "urgent" })?.value == "1"
+                        session.presentDebugIncomingCall(
+                            agentId: agentId,
+                            agentName: name,
+                            reason: reason,
+                            urgent: urgent
+                        )
+                        return
+                    }
+                    if url.scheme == "rokbot-local",
+                       url.host == "debug",
+                       url.path == "/proactive-settings" {
+                        showDebugProactiveSettings = true
+                        return
+                    }
+                    #if canImport(ActivityKit)
                     if url.scheme == "rokbot-local",
                        url.host == "debug",
                        url.path == "/live-activity" {
@@ -157,6 +188,7 @@ struct RokBotApp: App {
                         LiveActivityController.shared.triggerDebugPreview(mode: mode)
                         return
                     }
+                    #endif
                     #endif
                     session.handleDeepLink(url)
                 }
@@ -172,6 +204,63 @@ struct RokBotApp: App {
                         appDelegate.scheduleNextWidgetBackgroundRefresh()
                     }
                 }
+                #if DEBUG
+                .sheet(isPresented: $showDebugProactiveSettings) {
+                    NavigationStack {
+                        RokBotProactiveSettingsView(
+                            session: session,
+                            debugPreviewBundle: ProactiveSettingsBundle(
+                                rawSettings: .object([:]),
+                                defaults: ProactiveDefaults(
+                                    enabled: true,
+                                    mode: "full",
+                                    personaAdapt: true,
+                                    proactiveCallEnabled: false,
+                                    quietEnabled: true,
+                                    quietStart: "22:30",
+                                    quietEnd: "08:00",
+                                    maxDailyPerBot: 3
+                                ),
+                                bots: [
+                                    BotProactiveConfig(
+                                        agentId: "nova",
+                                        name: "Nova",
+                                        mode: "inherit",
+                                        styleOverride: "auto",
+                                        proactiveCallMode: "inherit",
+                                        effectiveProactiveCallEnabled: false,
+                                        persona: ProactivePersonaProfile(
+                                            archetype: "executive",
+                                            labelZh: "执行助理",
+                                            labelEn: "Executive Assistant"
+                                        ),
+                                        dailySentCount: 1,
+                                        maxDaily: 3
+                                    ),
+                                    BotProactiveConfig(
+                                        agentId: "atlas",
+                                        name: "Atlas",
+                                        mode: "task_only",
+                                        styleOverride: "auto",
+                                        proactiveCallMode: "inherit",
+                                        effectiveProactiveCallEnabled: false,
+                                        persona: ProactivePersonaProfile(
+                                            archetype: "researcher",
+                                            labelZh: "研究情报员",
+                                            labelEn: "Research Analyst"
+                                        ),
+                                        dailySentCount: 0,
+                                        maxDaily: 3
+                                    ),
+                                ]
+                            )
+                        )
+                    }
+                    .preferredColorScheme(session.appearance.colorScheme)
+                    .environment(\.locale, effectiveLocale)
+                    .environment(\.layoutDirection, layoutDirection)
+                }
+                #endif
         }
     }
 }
@@ -298,6 +387,11 @@ private struct RootContentView: View {
             VoiceCallOverlayHost(session: session)
                 .zIndex(40)
 
+            if !session.isSettingsPresented {
+                IncomingCallOverlayHost(session: session)
+                    .zIndex(90)
+            }
+
             if session.isAutoPairing {
                 ZStack {
                     p.bgPaper.opacity(0.88).ignoresSafeArea()
@@ -388,6 +482,9 @@ private struct RootContentView: View {
                 #if canImport(ActivityKit)
                 LiveActivityController.shared.handleIncomingNotification(notif, session: session)
                 #endif
+            }
+            session.onCancelIncomingCallNotification = { callId in
+                LocalNotificationManager.shared.cancelIncomingCallNotification(callId: callId)
             }
             if session.isPaired {
                 Task { await LocalNotificationManager.shared.requestAuthorizationIfNeeded() }

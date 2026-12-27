@@ -333,16 +333,22 @@ function resolveSingleConnectionFromModelProvider(
     prov.extraEndpoints && typeof prov.extraEndpoints[extraEpKey] === 'string'
       ? prov.extraEndpoints[extraEpKey]!.trim()
       : '';
+  const normIncomingBase = typeof incomingSec.baseUrl === 'string' ? incomingSec.baseUrl.trim().replace(/\/+$/, '') : '';
+  const normExistingBase = String(existingSec.baseUrl || '').trim().replace(/\/+$/, '');
+  const normIncomingEp = typeof incomingSec.endpoint === 'string' ? incomingSec.endpoint.trim().replace(/\/+$/, '') : '';
+  const normExistingEp = String(existingSec.endpoint || '').trim().replace(/\/+$/, '');
   const explicitBaseOverride =
     !providerChanged &&
-    typeof incomingSec.baseUrl === 'string' &&
-    incomingSec.baseUrl.trim() !== '' &&
-    incomingSec.baseUrl.trim() !== String(existingSec.baseUrl || '').trim();
+    normIncomingBase !== '' &&
+    normIncomingBase !== normExistingBase;
+  const incomingEpIsBareBase =
+    normIncomingEp !== '' &&
+    (normIncomingEp === cleanBase || normIncomingEp === normExistingBase || normIncomingEp === normIncomingBase);
   const explicitEpOverride =
     !providerChanged &&
-    typeof incomingSec.endpoint === 'string' &&
-    incomingSec.endpoint.trim() !== '' &&
-    incomingSec.endpoint.trim() !== String(existingSec.endpoint || '').trim();
+    normIncomingEp !== '' &&
+    normIncomingEp !== normExistingEp &&
+    !incomingEpIsBareBase;
 
   merged.providerId = prov.id;
   merged.providerName = prov.name;
@@ -395,9 +401,23 @@ function resolveSingleConnectionFromModelProvider(
         merged.url = explicitProvEndpoint;
         merged.baseUrl = explicitProvEndpoint;
       }
+    } else if (kind === 'tts' || kind === 'stt') {
+      const normalizedCustomEp = deriveMediaEndpointForProvider(kind, providerKind, normIncomingEp).endpoint;
+      if (normalizedCustomEp) {
+        merged.endpoint = normalizedCustomEp;
+      }
     }
     if (kind === 'tts' && provDesc?.tts?.clearRedundantVoice && typeof merged.voice === 'string' && merged.voice.trim()) {
       merged.referenceId = merged.voice.trim();
+    }
+    if (kind === 'tts' && providerChanged && provDesc?.tts?.defaultVoice === '') {
+      const incVoice = typeof incomingSec.voice === 'string' ? incomingSec.voice.trim().toLowerCase() : '';
+      const incRef = typeof incomingSec.referenceId === 'string' ? incomingSec.referenceId.trim().toLowerCase() : '';
+      const isPlaceholderVoice = (v: string) => v === '' || v === 'alloy' || v === 'default';
+      if (isPlaceholderVoice(incVoice) && isPlaceholderVoice(incRef)) {
+        merged.voice = '';
+        delete merged.referenceId;
+      }
     }
   }
 
@@ -758,16 +778,25 @@ function toTtsEntry(tts: Record<string, unknown>): NonNullable<VoiceFileConfig['
   const provider = typeof tts.provider === 'string' ? tts.provider.trim().toLowerCase() : '';
   const providerId = typeof tts.providerId === 'string' ? tts.providerId.trim() : '';
   const oauthAccountId = typeof tts.oauthAccountId === 'string' ? tts.oauthAccountId.trim() : '';
-  const endpoint =
+  const rawEndpoint =
     (typeof tts.endpoint === 'string' && tts.endpoint.trim()) ||
     (typeof tts.baseUrl === 'string' && tts.baseUrl.trim()) ||
     '';
   const apiKey = typeof tts.apiKey === 'string' ? tts.apiKey.trim() : '';
-  if (provider === 'host-native' && !providerId && !endpoint && !oauthAccountId) {
+  if (provider === 'host-native' && !providerId && !rawEndpoint && !oauthAccountId) {
     return null;
   }
-  if (!endpoint && !oauthAccountId && !providerId) {
+  if (!rawEndpoint && !oauthAccountId && !providerId) {
     return null;
+  }
+
+  let endpoint = rawEndpoint;
+  const isOpenRouterTts = provider === 'openrouter' || /openrouter\.ai/i.test(rawEndpoint);
+  if (rawEndpoint && isOpenRouterTts && !/\/(?:audio\/speech|tts|text-to-speech)\/?$/i.test(rawEndpoint)) {
+    const cleanEp = rawEndpoint.replace(/\/+$/, '');
+    endpoint = /^https?:\/\/(?:www\.)?openrouter\.ai$/i.test(cleanEp)
+      ? 'https://openrouter.ai/api/v1/audio/speech'
+      : deriveMediaEndpointForProvider('tts', 'openrouter', cleanEp).endpoint;
   }
 
   let referenceId = typeof tts.referenceId === 'string' ? tts.referenceId.trim() : '';

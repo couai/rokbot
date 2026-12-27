@@ -209,6 +209,141 @@ export interface InlineRichSegment {
   text: string;
 }
 
+export type RichPreviewDisplaySegmentKind = InlineRichSegmentKind | 'tag';
+
+export interface RichPreviewDisplaySegment {
+  kind: RichPreviewDisplaySegmentKind;
+  text: string;
+}
+
+export type PreviewMediaKind = 'voice' | 'voice-call' | 'image' | 'video' | 'file';
+
+export interface PreviewMediaBadge {
+  kind: PreviewMediaKind;
+  count?: number;
+}
+
+export interface ParsedSidebarPreview {
+  mediaBadge?: PreviewMediaBadge;
+  toneTags: string[];
+  text: string;
+}
+
+const PREVIEW_PROSODY_WORDS =
+  'whisper|whispering|soft|softly|gentle|gently|happy|cheerful|excited|laugh|laughing|chuckle|chuckling|giggle|sigh|sighing|sad|angry|calm|serious|nervous|surprised|sarcastic|playful|tired|warm|warmly|pause|break|gasp|sob|yawn|hum|singing';
+
+const LEADING_VOICE_PREFIX_RE =
+  /^\[(?:voice\s*note|voice\s*memo|voice|audio|语音|语音条|语音消息)\](?:\s*[×x]\s*(\d+))?\s*[:：]?\s*/i;
+const LEADING_VOICE_CALL_PREFIX_RE =
+  /^\[(?:voice\s*call(?:\s*receipt)?|语音通话)(?:\s*[:：]\s*([^\]]+))?\]\s*[:：]?\s*/i;
+const LEADING_IMAGE_PREFIX_RE =
+  /^\[(?:image|photo|图片)\](?:\s*[×x]\s*(\d+))?\s*[:：]?\s*/i;
+const LEADING_VIDEO_PREFIX_RE =
+  /^\[(?:video|视频)\](?:\s*[×x]\s*(\d+))?\s*[:：]?\s*/i;
+const LEADING_FILE_PREFIX_RE =
+  /^\[(?:file|attachment|文件|附件)\](?:\s*[×x]\s*(\d+))?\s*[:：]?\s*/i;
+
+const LEADING_TONE_TAG_RE = new RegExp(
+  `^(?:\\[([\\u4e00-\\u9fff]{1,6})\\](?!\\()|\\[(${PREVIEW_PROSODY_WORDS})\\](?!\\()|\\((${PREVIEW_PROSODY_WORDS})\\))\\s*`,
+  'i',
+);
+
+const INLINE_TONE_TAG_RE = new RegExp(
+  `\\[([\\u4e00-\\u9fff]{1,6})\\](?!\\()|\\[(${PREVIEW_PROSODY_WORDS})\\](?!\\()|\\((${PREVIEW_PROSODY_WORDS})\\)`,
+  'gi',
+);
+
+function mapRawAttachmentKindToPreview(rawKind: string | undefined): PreviewMediaKind {
+  const k = (rawKind ?? '').toLowerCase();
+  if (k === 'audio' || k === 'voice' || k === 'voice-memo' || k === 'voice_memo') return 'voice';
+  if (k === 'voice-call' || k === 'voice_call') return 'voice-call';
+  if (k === 'image' || k === 'photo') return 'image';
+  if (k === 'video') return 'video';
+  return 'file';
+}
+
+function parseLeadingMediaPrefix(raw: string): { badge?: PreviewMediaBadge; rest: string } {
+  const trimmed = raw.trimStart();
+  let m: RegExpExecArray | null;
+
+  if ((m = LEADING_VOICE_CALL_PREFIX_RE.exec(trimmed))) {
+    const innerSummary = m[1]?.trim() ?? '';
+    const trailing = trimmed.slice(m[0].length).trimStart();
+    const rest = innerSummary && trailing ? `${innerSummary} ${trailing}` : innerSummary || trailing;
+    return { badge: { kind: 'voice-call' }, rest };
+  }
+  if ((m = LEADING_VOICE_PREFIX_RE.exec(trimmed))) {
+    const count = m[1] ? Number(m[1]) : undefined;
+    return {
+      badge: { kind: 'voice', ...(count && count > 1 ? { count } : {}) },
+      rest: trimmed.slice(m[0].length),
+    };
+  }
+  if ((m = LEADING_IMAGE_PREFIX_RE.exec(trimmed))) {
+    const count = m[1] ? Number(m[1]) : undefined;
+    return {
+      badge: { kind: 'image', ...(count && count > 1 ? { count } : {}) },
+      rest: trimmed.slice(m[0].length),
+    };
+  }
+  if ((m = LEADING_VIDEO_PREFIX_RE.exec(trimmed))) {
+    const count = m[1] ? Number(m[1]) : undefined;
+    return {
+      badge: { kind: 'video', ...(count && count > 1 ? { count } : {}) },
+      rest: trimmed.slice(m[0].length),
+    };
+  }
+  if ((m = LEADING_FILE_PREFIX_RE.exec(trimmed))) {
+    const count = m[1] ? Number(m[1]) : undefined;
+    return {
+      badge: { kind: 'file', ...(count && count > 1 ? { count } : {}) },
+      rest: trimmed.slice(m[0].length),
+    };
+  }
+  return { rest: raw };
+}
+
+function extractLeadingToneTags(raw: string, max = 2): { toneTags: string[]; rest: string } {
+  const toneTags: string[] = [];
+  let rest = raw.trimStart();
+  while (toneTags.length < max) {
+    const m = LEADING_TONE_TAG_RE.exec(rest);
+    if (!m) break;
+    const tag = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+    if (!tag) break;
+    toneTags.push(tag);
+    rest = rest.slice(m[0].length).trimStart();
+  }
+  return { toneTags, rest };
+}
+
+function balanceSingleAsterisk(input: string): string {
+  // Ignore pairs belonging to ** or *** tokens; only balance standalone single * delimiters.
+  const positions: number[] = [];
+  for (let i = 0; i < input.length; i += 1) {
+    if (input[i] !== '*') continue;
+    const prev = input[i - 1];
+    const next = input[i + 1];
+    if (prev === '*' || next === '*') continue;
+    positions.push(i);
+  }
+  if (positions.length % 2 !== 1) return input;
+  const lastIdx = positions[positions.length - 1]!;
+  const prevChar = input[lastIdx - 1];
+  const nextChar = input[lastIdx + 1];
+  // Avoid mangling arithmetic like `2 * 3`
+  if ((!prevChar || /\s/.test(prevChar)) && (!nextChar || /\s/.test(nextChar))) {
+    return input;
+  }
+  if (lastIdx === input.length - 1) {
+    return input.slice(0, -1).trimEnd();
+  }
+  if ((!prevChar || /\s/.test(prevChar)) && nextChar && !/\s/.test(nextChar)) {
+    return `${input}*`;
+  }
+  return input;
+}
+
 /**
  * Normalizes block-level Markdown & truncated markers for single-line Bot list previews
  * while preserving inline formatting (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`).
@@ -216,11 +351,17 @@ export interface InlineRichSegment {
 export function normalizeInlineRichPreview(raw: string | null | undefined): string {
   if (!raw) return '';
   let text = raw
+    .replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, ' ')
+    .replace(/<br\s*\/?>/gi, ' ')
     .replace(/```[\s\S]*?```/g, (block) => block.replace(/```[^\n]*\n?|```/g, ' '))
     .replace(/```[^\n]*\n?/g, ' ')
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)\n]*$/g, '$1')
+    .replace(/(^|\n)\s*\|?(?:\s*:?-+:?\s*\|)+\s*(?=\n|$)/g, ' ')
+    .replace(/\s+\|\s+/g, ' ')
     .replace(/(^|\n)\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)/g, '$1')
+    .replace(/\*\*\*([^*\n]+?)\*\*\*/g, '**$1**')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -239,6 +380,7 @@ export function normalizeInlineRichPreview(raw: string | null | undefined): stri
   text = balanceToken(text, '**');
   text = balanceToken(text, '__');
   text = balanceToken(text, '~~');
+  text = balanceSingleAsterisk(text);
   return text.trim();
 }
 
@@ -247,7 +389,8 @@ export function parseInlineRichSegments(raw: string | null | undefined): InlineR
   const clean = normalizeInlineRichPreview(raw);
   if (!clean) return [];
   const out: InlineRichSegment[] = [];
-  const re = /(`[^`\n]+`|\*\*[^*\n]+?\*\*|__[^_\n]+?__|~~[^~\n]+?~~|\*[^*\n]+?\*)/g;
+  const re =
+    /(`[^`\n]+`|\*\*[^*\n]+?\*\*|__[^_\n]+?__|~~[^~\n]+?~~|\*[^*\n]+?\*|(?<!\w)_[^_\n]+?_(?!\w))/g;
   let last = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(clean)) !== null) {
@@ -264,7 +407,10 @@ export function parseInlineRichSegments(raw: string | null | undefined): InlineR
       out.push({ kind: 'bold', text: token.slice(2, -2) });
     } else if (token.startsWith('~~') && token.endsWith('~~')) {
       out.push({ kind: 'strike', text: token.slice(2, -2) });
-    } else if (token.startsWith('*') && token.endsWith('*')) {
+    } else if (
+      (token.startsWith('*') && token.endsWith('*')) ||
+      (token.startsWith('_') && token.endsWith('_'))
+    ) {
       out.push({ kind: 'italic', text: token.slice(1, -1) });
     } else {
       out.push({ kind: 'text', text: token });
@@ -277,14 +423,103 @@ export function parseInlineRichSegments(raw: string | null | undefined): InlineR
   return out;
 }
 
-/** Strips common Markdown delimiters from message previews for crisp single/multi-line snippets. */
+/** Splits inline rich segments further by turning mid-sentence TTS prosody tags into subtle `tag` pills. */
+export function parseRichPreviewDisplaySegments(raw: string | null | undefined): RichPreviewDisplaySegment[] {
+  const base = parseInlineRichSegments(raw);
+  if (base.length === 0) return [];
+  const out: RichPreviewDisplaySegment[] = [];
+  for (const seg of base) {
+    if (seg.kind !== 'text') {
+      out.push(seg);
+      continue;
+    }
+    INLINE_TONE_TAG_RE.lastIndex = 0;
+    let last = 0;
+    let m: RegExpExecArray | null;
+    while ((m = INLINE_TONE_TAG_RE.exec(seg.text)) !== null) {
+      if (m.index > last) {
+        out.push({ kind: 'text', text: seg.text.slice(last, m.index) });
+      }
+      const label = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+      if (label) {
+        out.push({ kind: 'tag', text: label });
+      } else {
+        out.push({ kind: 'text', text: m[0] });
+      }
+      last = m.index + m[0].length;
+    }
+    if (last < seg.text.length) {
+      out.push({ kind: 'text', text: seg.text.slice(last) });
+    }
+  }
+  return out;
+}
+
+/**
+ * Parses a conversation-list preview into structured media badge, leading TTS prosody tags,
+ * and normalized inline-markdown body text.
+ */
+export function parseSidebarRichPreview(input: {
+  text?: string | null;
+  lastEntry?:
+    | { kind: 'text'; text: string }
+    | { kind: 'attachment'; count: number; kinds: Array<{ kind: string; count: number }> }
+    | null;
+  lastMessagePreview?: string | null;
+}): ParsedSidebarPreview {
+  let mediaBadge: PreviewMediaBadge | undefined;
+  let candidate = '';
+
+  if (input.lastEntry?.kind === 'attachment') {
+    const firstKind = input.lastEntry.kinds[0]?.kind;
+    const count = input.lastEntry.count;
+    mediaBadge = {
+      kind: mapRawAttachmentKindToPreview(firstKind),
+      ...(count > 1 ? { count } : {}),
+    };
+    const rawPreview = (input.lastMessagePreview ?? input.text ?? '').trim();
+    if (rawPreview) {
+      const stripped = parseLeadingMediaPrefix(rawPreview);
+      candidate = stripped.rest.trim();
+    }
+  } else {
+    const raw =
+      (input.lastEntry?.kind === 'text' ? input.lastEntry.text : undefined) ??
+      input.text ??
+      input.lastMessagePreview ??
+      '';
+    const stripped = parseLeadingMediaPrefix(raw);
+    if (stripped.badge) {
+      mediaBadge = stripped.badge;
+    }
+    candidate = stripped.rest;
+  }
+
+  const normalizedPre = candidate.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, ' ').trimStart();
+  const { toneTags, rest } = extractLeadingToneTags(normalizedPre, 2);
+  const text = normalizeInlineRichPreview(rest);
+
+  return {
+    ...(mediaBadge ? { mediaBadge } : {}),
+    toneTags,
+    text,
+  };
+}
+
+/** Strips common Markdown delimiters, think tags, and raw voice/prosody brackets for plain-text snippets. */
 export function stripMarkdownForPreview(raw: string | null | undefined): string {
   if (!raw) return '';
-  return raw
+  const cleaned = raw
+    .replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, ' ')
+    .replace(/<br\s*\/?>/gi, ' ')
     .replace(/```[\s\S]*?```/g, (block) => block.replace(/```[^\n]*\n?|```/g, ' '))
     .replace(/`([^`]*)`/g, '$1')
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)\n]*$/g, '$1');
+  const mediaStripped = parseLeadingMediaPrefix(cleaned).rest;
+  return mediaStripped
+    .replace(INLINE_TONE_TAG_RE, ' ')
     .replace(/(^|\s)[>#*-]+(?=\s)/g, '$1')
     .replace(/(\*\*|__|\*|~~)/g, '')
     .replace(/\s+/g, ' ')

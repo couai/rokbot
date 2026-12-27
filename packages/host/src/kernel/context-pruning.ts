@@ -1,5 +1,6 @@
 import type { ChatMessage } from './providers/types.js';
 import { getToolHints } from './engine/tool-hints.js';
+import { sliceEndUtf16Safe, truncateUtf16Safe } from '../util/text-safe.js';
 
 /**
  * Context-window budget estimation and KV-cache-preserving historical tool-output pruning.
@@ -69,7 +70,7 @@ export function pruneToolMessagesForWindow(
   const out = messages.map((m, idx) => {
     if (idx < cutoff && m.role === 'tool' && m.content.length > maxOldChars) {
       prunedCount += 1;
-      const head = m.content.slice(0, Math.floor(maxOldChars * 0.7));
+      const head = truncateUtf16Safe(m.content, Math.floor(maxOldChars * 0.7));
       return {
         ...m,
         content: `${head}\n...[pruned old tool output (${m.content.length} chars) to preserve context budget]`,
@@ -114,8 +115,8 @@ function formatOmittedToolResult(text: string, previewChars: number): string {
   const origKb = (text.length / 1024).toFixed(1);
   const headChars = Math.max(0, Math.round(previewChars * (2 / 3)));
   const tailChars = Math.max(0, previewChars - headChars);
-  const head = headChars > 0 ? text.slice(0, headChars) : '';
-  const tail = tailChars > 0 ? text.slice(-tailChars) : '';
+  const head = headChars > 0 ? truncateUtf16Safe(text, headChars) : '';
+  const tail = tailChars > 0 ? sliceEndUtf16Safe(text, tailChars) : '';
   const marker = `${OMITTED_TOOL_RESULT_MARKER} (${origKb} KB -> ${previewChars} chars) to reduce context size; re-run the tool if needed.]`;
   return `${head}\n...\n${marker}\n...\n${tail}`;
 }
@@ -158,6 +159,9 @@ export interface PruneHistoricalToolResultsOptions {
   minKeep?: number;
   batchSize?: number;
   previewChars?: number;
+  maxContextTokens?: number;
+  phase2ActivateRatio?: number;
+  onEvictOversized?: (msg: Extract<ChatMessage, { role: 'tool' }>, index: number) => string | undefined;
 }
 
 /**
@@ -202,6 +206,21 @@ export function pruneHistoricalToolResults(
       : messages;
 
   // Phase 2: General oversized tool outputs (> maxChars).
+  if (
+    typeof options.maxContextTokens === 'number' &&
+    Number.isFinite(options.maxContextTokens) &&
+    options.maxContextTokens > 0
+  ) {
+    const activateRatio =
+      typeof options.phase2ActivateRatio === 'number' &&
+      Number.isFinite(options.phase2ActivateRatio) &&
+      options.phase2ActivateRatio > 0
+        ? Math.min(1, options.phase2ActivateRatio)
+        : 0.55;
+    if (estimateMessagesTokens(afterPageState) < Math.floor(options.maxContextTokens * activateRatio)) {
+      return afterPageState;
+    }
+  }
   const maxChars = Math.max(100, options.maxChars ?? DEFAULT_MAX_CHARS);
   const minKeep = Math.max(1, options.minKeep ?? DEFAULT_KEEP_MIN);
   const batchSize = Math.max(1, options.batchSize ?? DEFAULT_PRUNE_BATCH);
@@ -221,9 +240,16 @@ export function pruneHistoricalToolResults(
   );
   if (evictedLarge.size === 0) return afterPageState;
 
-  return afterPageState.map((m, idx) =>
-    evictedLarge.has(idx) && m.role === 'tool'
-      ? { ...m, content: formatOmittedToolResult(m.content, previewChars) }
-      : m,
-  );
+  return afterPageState.map((m, idx) => {
+    if (!evictedLarge.has(idx) || m.role !== 'tool') return m;
+    if (options.onEvictOversized && !m.content.includes('spillId="')) {
+      try {
+        const custom = options.onEvictOversized(m, idx);
+        if (custom) return { ...m, content: custom };
+      } catch {
+        // fall back to inline preview
+      }
+    }
+    return { ...m, content: formatOmittedToolResult(m.content, previewChars) };
+  });
 }

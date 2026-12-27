@@ -14,7 +14,12 @@ import {
 } from '@rokbot/protocol';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { EventBus } from '../events/bus.js';
-import { resolveLocalToolPermission, type HostDatabase } from '../storage/db.js';
+import {
+  isValidMachinePermissionKey,
+  resolveLocalToolPermission,
+  sanitizeLocalToolPermissionMap,
+  type HostDatabase,
+} from '../storage/db.js';
 import { assertSafeFetchUrl, type DnsLookupFn } from '../util/ssrf.js';
 import { HttpError } from '../util/http.js';
 import { uuid } from '../util/ids.js';
@@ -29,6 +34,7 @@ import {
 } from './native-executors.js';
 import type { OAuthPkceManager } from './oauth.js';
 import { ConnectorPluginRegistry } from './plugin-registry.js';
+import { StdioMcpPool, type StdioMcpServerConfig } from './stdio-pool.js';
 
 function safeJson<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== 'string' || !raw) return fallback;
@@ -71,6 +77,7 @@ export class ConnectorsManager {
   private readonly fetchImpl: FetchLike;
   private readonly lookupFn?: DnsLookupFn;
   private readonly mcpSessions = new Map<string, string>();
+  readonly stdioPool: StdioMcpPool;
   readonly pluginRegistry: ConnectorPluginRegistry;
   private bus?: EventBus;
   private oauth?: OAuthPkceManager;
@@ -90,6 +97,11 @@ export class ConnectorsManager {
     this.fetchImpl = opts.fetchImpl ?? (globalThis.fetch as FetchLike);
     this.lookupFn = opts.lookupFn;
     this.bus = opts.bus;
+    this.stdioPool = new StdioMcpPool({
+      onToolsListChanged: (connectorId) => {
+        void this.refreshToolsOnListChanged(connectorId);
+      },
+    });
     this.pluginRegistry = new ConnectorPluginRegistry(this.db, {
       fetchImpl: this.fetchImpl,
       lookupFn: this.lookupFn,
@@ -862,7 +874,7 @@ export class ConnectorsManager {
     endpointUrl: string,
     method: string,
     params: Record<string, unknown> = {},
-    opts?: { accountId?: string; userId?: string; overrideToken?: string; retriedAuth?: boolean },
+    opts?: { accountId?: string; userId?: string; overrideToken?: string; retriedAuth?: boolean; signal?: AbortSignal },
   ): Promise<unknown> {
     const connRow = this.db.db
       .prepare('SELECT owner_user_id FROM connectors WHERE id = ?')
@@ -902,6 +914,7 @@ export class ConnectorsManager {
       method: 'POST',
       headers,
       body,
+      ...(opts?.signal ? { signal: opts.signal } : {}),
     });
 
     const respSession = resp.headers.get('mcp-session-id');
@@ -1265,11 +1278,139 @@ export class ConnectorsManager {
     return null;
   }
 
+  private getStdioConfig(conn: ExtendedInstalledConnector): StdioMcpServerConfig | null {
+    const command = typeof conn.config.command === 'string' ? conn.config.command.trim() : '';
+    if (!command) return null;
+    const args = Array.isArray(conn.config.args) ? conn.config.args.map(String) : undefined;
+    const cwd = typeof conn.config.cwd === 'string' && conn.config.cwd.trim() ? conn.config.cwd.trim() : undefined;
+    const envRaw = conn.config.env;
+    const env =
+      envRaw && typeof envRaw === 'object' && !Array.isArray(envRaw)
+        ? Object.fromEntries(Object.entries(envRaw as Record<string, unknown>).map(([k, v]) => [k, String(v ?? '')]))
+        : undefined;
+    return { command, args, cwd, env };
+  }
+
+  private async mcpRequest(
+    conn: ExtendedInstalledConnector,
+    method: string,
+    params: Record<string, unknown> = {},
+    opts?: { accountId?: string; userId?: string; overrideToken?: string; signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<unknown> {
+    if (conn.kind === 'stdio') {
+      const cfg = this.getStdioConfig(conn);
+      if (!cfg) throw new Error(`Stdio MCP connector "${conn.id}" is missing config.command`);
+      return this.stdioPool.request(conn.id, cfg, method, params, {
+        signal: opts?.signal,
+        timeoutMs: opts?.timeoutMs,
+      });
+    }
+    const url = conn.url ?? '';
+    if (!url) throw new Error(`MCP connector "${conn.id}" has no endpoint URL`);
+    return this.mcpJsonRpc(conn.id, url, method, params, {
+      accountId: opts?.accountId,
+      userId: opts?.userId,
+      overrideToken: opts?.overrideToken,
+      signal: opts?.signal,
+    });
+  }
+
+  async refreshToolsOnListChanged(connectorId: string): Promise<number> {
+    const conn = this.getConnector(connectorId);
+    if (!conn || !conn.enabled) return 0;
+    try {
+      const res = (await this.mcpRequest(conn, 'tools/list', {})) as { tools?: Array<Record<string, unknown>> } | null;
+      const tools = Array.isArray(res?.tools) ? res.tools : [];
+      if (tools.length === 0) return 0;
+      const mapped: ConnectorToolDef[] = tools
+        .filter((t) => typeof t?.name === 'string' && t.name)
+        .map((t) => ({
+          name: String(t.name),
+          description: typeof t.description === 'string' ? t.description : '',
+          enabled: true,
+          inputSchema:
+            t.inputSchema && typeof t.inputSchema === 'object'
+              ? (t.inputSchema as Record<string, unknown>)
+              : { type: 'object', properties: {} },
+          ...(t.annotations && typeof t.annotations === 'object' && (t.annotations as { readOnlyHint?: unknown }).readOnlyHint === true
+            ? { readOnlyHint: true }
+            : {}),
+        }));
+      if (mapped.length > 0) {
+        this.db.db
+          .prepare('UPDATE connectors SET tools_json = ?, updated_at_ms = ? WHERE id = ?')
+          .run(JSON.stringify(mapped), Date.now(), connectorId);
+        this.emitConnectorsChanged({ type: 'tools-list-changed', connectorId, count: mapped.length });
+      }
+      return mapped.length;
+    } catch {
+      return 0;
+    }
+  }
+
+  async listResources(
+    connectorId: string,
+    caller?: { userId?: string; role?: 'admin' | 'member' },
+    signal?: AbortSignal,
+  ): Promise<{ output: unknown; isError?: boolean }> {
+    const conn = this.getConnector(connectorId);
+    if (!conn || !conn.enabled) return { output: { error: `Connector unavailable: ${connectorId}` }, isError: true };
+    if (caller?.userId && (caller.role ?? 'admin') !== 'admin' && conn.kind === 'stdio') {
+      return { output: { error: `Access denied: stdio connector ${connectorId} requires admin` }, isError: true };
+    }
+    try {
+      return { output: await this.mcpRequest(conn, 'resources/list', {}, { signal }) };
+    } catch (err) {
+      return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
+    }
+  }
+
+  async readResource(
+    connectorId: string,
+    uri: string,
+    caller?: { userId?: string; role?: 'admin' | 'member' },
+    signal?: AbortSignal,
+  ): Promise<{ output: unknown; isError?: boolean }> {
+    const conn = this.getConnector(connectorId);
+    if (!conn || !conn.enabled) return { output: { error: `Connector unavailable: ${connectorId}` }, isError: true };
+    if (caller?.userId && (caller.role ?? 'admin') !== 'admin' && conn.kind === 'stdio') {
+      return { output: { error: `Access denied: stdio connector ${connectorId} requires admin` }, isError: true };
+    }
+    try {
+      return { output: await this.mcpRequest(conn, 'resources/read', { uri }, { signal }) };
+    } catch (err) {
+      return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
+    }
+  }
+
+  async listPrompts(
+    connectorId: string,
+    caller?: { userId?: string; role?: 'admin' | 'member' },
+    signal?: AbortSignal,
+  ): Promise<{ output: unknown; isError?: boolean }> {
+    const conn = this.getConnector(connectorId);
+    if (!conn || !conn.enabled) return { output: { error: `Connector unavailable: ${connectorId}` }, isError: true };
+    if (caller?.userId && (caller.role ?? 'admin') !== 'admin' && conn.kind === 'stdio') {
+      return { output: { error: `Access denied: stdio connector ${connectorId} requires admin` }, isError: true };
+    }
+    try {
+      return { output: await this.mcpRequest(conn, 'prompts/list', {}, { signal }) };
+    } catch (err) {
+      return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
+    }
+  }
+
+  close(): void {
+    this.stopWatching();
+    this.stdioPool.shutdownAll();
+  }
+
   async executeTool(
     connectorId: string,
     toolName: string,
     args: Record<string, unknown>,
     caller?: { userId?: string; role?: 'admin' | 'member' },
+    signal?: AbortSignal,
   ): Promise<{
     output: unknown;
     isError?: boolean;
@@ -1314,13 +1455,23 @@ export class ConnectorsManager {
       }
     }
 
+    // 1b. Persistent stdio MCP server
+    if (conn.kind === 'stdio') {
+      try {
+        const result = await this.mcpRequest(conn, 'tools/call', { name: toolName, arguments: args }, { signal });
+        return { output: result };
+      } catch (err) {
+        return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
+      }
+    }
+
     // 2. Direct custom/remote HTTP/SSE MCP
     if (conn.url && (conn.kind === 'mcp-http' || conn.kind === 'mcp-sse' || conn.kind === 'mcp' || conn.kind === 'custom')) {
       try {
         const result = await this.mcpJsonRpc(conn.id, conn.url, 'tools/call', {
           name: toolName,
           arguments: args,
-        });
+        }, { signal });
         return { output: result };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1391,6 +1542,7 @@ export class ConnectorsManager {
               accountId: activeAcct?.id,
               userId: caller?.userId,
               overrideToken: token,
+              signal,
             },
           );
           return { output: result };
@@ -1924,7 +2076,22 @@ export class ConnectorsManager {
       }
     }
 
-    // 5. Bot defaultLevel or host default
+    // 5. Explicit per-computer permission, else Bot defaultLevel or host default
+    const cleanComputerId = typeof computerId === 'string' ? computerId.trim() : '';
+    const byMachine = sanitizeLocalToolPermissionMap(settings.localToolPermissionByMachineId);
+    const explicitMachinePerm =
+      isValidMachinePermissionKey(cleanComputerId) &&
+      Object.prototype.hasOwnProperty.call(byMachine, cleanComputerId)
+        ? byMachine[cleanComputerId]
+        : undefined;
+    if (explicitMachinePerm) {
+      const mapped: ToolPermissionLevel =
+        explicitMachinePerm === 'always' ? 'allow' : explicitMachinePerm === 'never' ? 'deny' : 'ask';
+      const reason = `Per-computer permission (${cleanComputerId}: ${mapped})`;
+      this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: mapped, reason });
+      return { decision: mapped, ruleId: null, reason };
+    }
+
     const hasBotRow = Boolean(
       this.db.db.prepare('SELECT agent_id FROM bot_tool_permissions WHERE agent_id = ?').get(agentId),
     );

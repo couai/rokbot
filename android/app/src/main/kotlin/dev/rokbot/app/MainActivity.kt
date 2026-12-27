@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -47,6 +48,7 @@ import androidx.lifecycle.lifecycleScope
 import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.ui.chat.AgentExchangeScreen
 import dev.rokbot.app.ui.chat.ChatScreen
+import dev.rokbot.app.ui.chat.IncomingCallOverlayHost
 import dev.rokbot.app.ui.chat.LocalActivePluginDeepLinks
 import dev.rokbot.app.ui.chat.LocalInAppLinkHandler
 import dev.rokbot.app.ui.chat.LocalVoiceCallController
@@ -510,11 +512,71 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
+    internal fun setLockScreenCallWake(enabled: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(enabled)
+            setTurnScreenOn(enabled)
+        } else {
+            @Suppress("DEPRECATION")
+            val flags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            if (enabled) {
+                window.addFlags(flags)
+            } else {
+                window.clearFlags(flags)
+            }
+        }
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
-        val data = intent?.data ?: return
+        val data = intent?.data
+        val extraCallId = intent?.getStringExtra(NotificationService.EXTRA_CALL_ID)?.takeIf { it.isNotBlank() }
+        val uriCallId = data?.getQueryParameter("incomingCallId")?.takeIf { it.isNotBlank() }
+        if (extraCallId != null || uriCallId != null) {
+            NotificationService.cancelIncomingCallNotification(this)
+            setLockScreenCallWake(true)
+            val callAction = data?.getQueryParameter("callAction")
+            if (callAction != "accept" && extraCallId != null) {
+                val now = System.currentTimeMillis()
+                repository.presentIncomingCallFromIntent(
+                    dev.rokbot.app.data.model.IncomingVoiceCallEvent(
+                        callId = extraCallId,
+                        agentId = intent.getStringExtra(NotificationService.EXTRA_AGENT_ID).orEmpty().ifBlank { "agent-default" },
+                        agentName = intent.getStringExtra(NotificationService.EXTRA_AGENT_NAME),
+                        agentTitle = intent.getStringExtra(NotificationService.EXTRA_AGENT_TITLE),
+                        avatarColor = intent.getStringExtra(NotificationService.EXTRA_AVATAR_COLOR),
+                        avatarShape = intent.getStringExtra(NotificationService.EXTRA_AVATAR_SHAPE),
+                        avatarStyle = intent.getStringExtra(NotificationService.EXTRA_AVATAR_STYLE)?.takeIf { it.isNotBlank() },
+                        avatarUrl = intent.getStringExtra(NotificationService.EXTRA_AVATAR_URL)?.takeIf { it.isNotBlank() },
+                        reason = intent.getStringExtra(NotificationService.EXTRA_REASON),
+                        urgent = intent.getBooleanExtra(NotificationService.EXTRA_URGENT, false),
+                        createdAtMs = now,
+                        expiresAtMs = intent.getLongExtra(NotificationService.EXTRA_EXPIRES_AT_MS, now + 45_000L)
+                    )
+                )
+            }
+        }
+        if (data == null) return
         if (BuildConfig.DEBUG && data.scheme == "rokbot-local" && data.host == "debug" && data.path == "/live-activity") {
             val mode = data.getQueryParameter("mode") ?: "all"
             dev.rokbot.app.live.LiveActivityManager.triggerDebugPreview(this, mode)
+            return
+        }
+        if (BuildConfig.DEBUG && data.scheme == "rokbot-local" && data.host == "debug" && data.path == "/incoming-call") {
+            repository.showDebugIncomingCall(
+                agentId = data.getQueryParameter("agentId"),
+                agentName = data.getQueryParameter("name"),
+                reason = data.getQueryParameter("reason"),
+                urgent = data.getQueryParameter("urgent") == "1"
+            )
+            return
+        }
+        if (BuildConfig.DEBUG && data.scheme == "rokbot-local" && data.host == "debug" && data.path == "/proactive-settings") {
+            startActivity(
+                Intent(this, dev.rokbot.nativeapp.ProactiveSettingsActivity::class.java).apply {
+                    putExtra(dev.rokbot.nativeapp.ProactiveSettingsActivity.EXTRA_DEBUG_PREVIEW, true)
+                }
+            )
             return
         }
         pendingDeepLink.value = data
@@ -682,7 +744,30 @@ class MainActivity : ComponentActivity() {
                 }
                 navController.navigate("chat/${Uri.encode(agentId)}")
                 val startVoice = uri.getQueryParameter("voice") == "1" || parsed.getQueryParameter("voice") == "1"
-                if (startVoice && voiceCallController != null) {
+                val incomingCallId = (uri.getQueryParameter("incomingCallId") ?: parsed.getQueryParameter("incomingCallId"))?.takeIf { it.isNotBlank() }
+                val callAction = (uri.getQueryParameter("callAction") ?: parsed.getQueryParameter("callAction"))?.lowercase()
+                if (incomingCallId != null) {
+                    NotificationService.cancelIncomingCallNotification(this)
+                    if (callAction == "accept" || startVoice) {
+                        val agents = repository.homeState.value.agents
+                        val target = agents.find { it.id == agentId }
+                            ?: dev.rokbot.app.data.model.AgentSummary(id = agentId, name = agentId)
+                        repository.acceptIncomingCallById(incomingCallId)
+                        if (!target.isGroup && voiceCallController != null) {
+                            voiceCallController.startOrExpandCall(
+                                agent = target,
+                                agents = agents,
+                                gateway = gatewayUrl,
+                                callId = incomingCallId,
+                                incomingCallId = incomingCallId
+                            )
+                        }
+                    } else {
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            repository.refreshActiveIncomingCall()
+                        }
+                    }
+                } else if (startVoice && voiceCallController != null) {
                     val agents = repository.homeState.value.agents
                     val target = agents.find { it.id == agentId }
                         ?: dev.rokbot.app.data.model.AgentSummary(id = agentId, name = agentId)
@@ -717,6 +802,11 @@ class MainActivity : ComponentActivity() {
                 "appearance", "theme" -> {
                     navController.navigate("settings?anchor=$anchor")
                     navController.navigate("settings/sub/${SettingsSubpageRoute.APPEARANCE.route}")
+                    return
+                }
+                "widget", "widgets", "widget-style" -> {
+                    navController.navigate("settings?anchor=widget-style")
+                    navController.navigate("settings/sub/${SettingsSubpageRoute.WIDGET_STYLE.route}")
                     return
                 }
                 "language" -> {
@@ -1469,6 +1559,10 @@ private fun RokBotNavHost(
                         onBack = buttonOrSystemBack,
                         onOpenPairing = { navController.navigate("pairing?host=&username=&password=") }
                     )
+                    SettingsSubpageRoute.WIDGET_STYLE.route -> WidgetStyleSubpage(
+                        repository = repository,
+                        onBack = buttonOrSystemBack
+                    )
                 }
             }
         }
@@ -1809,6 +1903,19 @@ private fun RokBotNavHost(
                 !currentRoutePattern.startsWith("chat/"),
             modifier = Modifier.zIndex(50f)
         )
+
+        val navContext = LocalContext.current
+        val activeIncoming by repository.activeIncomingCall.collectAsState()
+        LaunchedEffect(activeIncoming != null) {
+            (navContext as? MainActivity)?.setLockScreenCallWake(activeIncoming != null)
+        }
+
+        IncomingCallOverlayHost(
+            repository = repository,
+            voiceCallController = voiceCallController,
+            gatewayUrl = gatewayUrl,
+            modifier = Modifier.zIndex(80f)
+        )
     }
 }
 
@@ -1864,6 +1971,7 @@ private fun UnderlyingRoutePreview(
                 SettingsSubpageRoute.ACCOUNT_PROFILE.route -> AccountProfileSubpage(repository = repository, onBack = {})
                 SettingsSubpageRoute.MODELS.route -> ModelSettingsSubpage(repository = repository, onBack = {})
                 SettingsSubpageRoute.DIAGNOSTICS.route -> DiagnosticsSubpage(repository = repository, onBack = {}, onOpenPairing = {})
+                SettingsSubpageRoute.WIDGET_STYLE.route -> WidgetStyleSubpage(repository = repository, onBack = {})
             }
         }
         routePattern.startsWith("agent-exchange/") -> {

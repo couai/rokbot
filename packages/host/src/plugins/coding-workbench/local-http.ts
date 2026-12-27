@@ -1,5 +1,6 @@
 import http from 'node:http';
 import { CodingWorkbenchService } from './index.js';
+import type { AcpMcpInjectionConfig } from './acp-client.js';
 import type { WorkbenchApprovalDecision, WorkbenchEngineId, WorkbenchPermissionMode } from './types.js';
 import { buildWorkbenchUiHtml } from './workbench-ui-html.js';
 
@@ -54,17 +55,24 @@ export class HostLocalWorkbenchProxy {
   private startPromise: Promise<string> | null = null;
   private readonly sseClients = new Set<http.ServerResponse>();
 
-  constructor(dataDir: string) {
-    this.service = new CodingWorkbenchService(dataDir, (event) => {
-      const payload = `data: ${JSON.stringify(event)}\n\n`;
-      for (const client of [...this.sseClients]) {
-        try {
-          client.write(payload);
-        } catch {
-          this.sseClients.delete(client);
+  constructor(
+    dataDir: string,
+    opts?: { getMcpInjectionConfig?: () => Promise<AcpMcpInjectionConfig | null> },
+  ) {
+    this.service = new CodingWorkbenchService(
+      dataDir,
+      (event) => {
+        const payload = `data: ${JSON.stringify(event)}\n\n`;
+        for (const client of [...this.sseClients]) {
+          try {
+            client.write(payload);
+          } catch {
+            this.sseClients.delete(client);
+          }
         }
-      }
-    });
+      },
+      { getMcpInjectionConfig: opts?.getMcpInjectionConfig },
+    );
   }
 
   get port(): number {
@@ -77,16 +85,18 @@ export class HostLocalWorkbenchProxy {
   }
 
   async getSummary(): Promise<{
-    engines: { codex: boolean; claude: boolean };
+    engines: { codex: boolean; claude: boolean; agy: boolean; acp: boolean };
     runningCount: number;
     waitingCount: number;
   }> {
     const snap = await this.service.getSnapshot();
     const codex = snap.engines.some((e) => e.id === 'codex' && e.available);
     const claude = snap.engines.some((e) => e.id === 'claude' && e.available);
+    const agy = snap.engines.some((e) => e.id === 'agy' && e.available);
+    const acp = snap.engines.some((e) => e.id === 'acp' && e.available);
     const runningCount = snap.threads.filter((t) => t.status === 'running').length;
     const waitingCount = snap.threads.filter((t) => t.status === 'awaiting_approval').length;
-    return { engines: { codex, claude }, runningCount, waitingCount };
+    return { engines: { codex, claude, agy, acp }, runningCount, waitingCount };
   }
 
   async hasAnyEngine(): Promise<boolean> {
@@ -266,7 +276,10 @@ export class HostLocalWorkbenchProxy {
       const thread = await this.service.createThread({
         projectId: String(body.projectId ?? ''),
         title: typeof body.title === 'string' ? body.title : undefined,
-        engine: body.engine === 'claude' ? 'claude' : 'codex',
+        engine:
+          body.engine === 'claude' || body.engine === 'agy' || body.engine === 'acp'
+            ? (body.engine as WorkbenchEngineId)
+            : 'codex',
         model: typeof body.model === 'string' ? body.model : undefined,
         effort: typeof body.effort === 'string' ? body.effort : undefined,
         permissionMode: typeof body.permissionMode === 'string' ? (body.permissionMode as WorkbenchPermissionMode) : undefined,
@@ -285,7 +298,10 @@ export class HostLocalWorkbenchProxy {
         await this.service.sendTurn({
           threadId,
           prompt: String(body.prompt ?? ''),
-          engine: body.engine === 'claude' || body.engine === 'codex' ? (body.engine as WorkbenchEngineId) : undefined,
+          engine:
+            body.engine === 'claude' || body.engine === 'codex' || body.engine === 'agy' || body.engine === 'acp'
+              ? (body.engine as WorkbenchEngineId)
+              : undefined,
           model: typeof body.model === 'string' ? body.model : undefined,
           effort: typeof body.effort === 'string' ? body.effort : undefined,
           permissionMode: typeof body.permissionMode === 'string' ? (body.permissionMode as WorkbenchPermissionMode) : undefined,

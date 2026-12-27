@@ -248,7 +248,7 @@ export interface DesktopBootSnapshot {
     openAtLogin: boolean;
   };
   activeAccountId?: string | null;
-  windowRole?: 'main' | 'popout' | 'spotlight' | 'desktop-mount' | 'call-bar' | 'workbench-popout' | 'cua-indicator' | 'screen-pick-overlay' | 'floating-approval';
+  windowRole?: 'main' | 'popout' | 'spotlight' | 'desktop-mount' | 'call-bar' | 'workbench-popout' | 'cua-indicator' | 'screen-pick-overlay' | 'floating-approval' | 'teach-bar' | 'teach-annotate';
   popoutAgentId?: string | null;
   popoutWorkbenchTabId?: string | null;
   popoutWorkbenchTitle?: string | null;
@@ -610,6 +610,79 @@ export interface DesktopUpdaterBridge {
   onStateChanged(cb: (state: DesktopUpdateInfo) => void): Unsub;
 }
 
+export type TeachBarAction =
+  | 'stop'
+  | 'cancel'
+  | 'toggle-mic'
+  | 'open-annotate'
+  | 'pick-element'
+  | 'capture-step';
+
+export interface DesktopTeachCursorMeta {
+  x: number;
+  y: number;
+  nx: number;
+  ny: number;
+  displayWidth: number;
+  displayHeight: number;
+  appName?: string;
+  windowTitle?: string;
+  element?: {
+    role?: string;
+    roleDescription?: string;
+    label?: string;
+    value?: string;
+    url?: string;
+  };
+}
+
+export interface DesktopTeachStepFrame {
+  ok: boolean;
+  imageDataUrl?: string;
+  mimeType?: 'image/jpeg' | 'image/png';
+  note?: string;
+  cursor?: DesktopTeachCursorMeta;
+  skippedReason?: 'in_flight' | 'rate_limited' | 'unchanged' | 'capture_failed';
+  frameCount: number;
+  capturedAtMs: number;
+}
+
+export interface DesktopTeachBarState {
+  visible: boolean;
+  agentId?: string;
+  agentName?: string;
+  title?: string;
+  elapsedSec?: number;
+  framesCount?: number;
+  annotationsCount?: number;
+  narrationsCount?: number;
+  micEnabled?: boolean;
+  cursor?: DesktopTeachCursorMeta | null;
+}
+
+export interface DesktopTeachAnnotationStroke {
+  tool: 'pen' | 'arrow' | 'rect';
+  color?: string;
+  label?: string;
+  points: Array<{ x: number; y: number }>;
+}
+
+export interface DesktopTeachAnnotateState {
+  visible: boolean;
+  agentId?: string;
+  agentName?: string;
+  title?: string;
+}
+
+export interface DesktopTeachAnnotateSubmitPayload {
+  strokes: DesktopTeachAnnotationStroke[];
+  caption?: string;
+  baseImageDataUrl?: string;
+  cursor?: DesktopTeachCursorMeta;
+  note?: string;
+  capturedAtMs?: number;
+}
+
 export interface RokBotDesktopBridge {
   readonly version: typeof DESKTOP_BRIDGE_VERSION;
   readonly platform: DesktopPlatform;
@@ -864,6 +937,33 @@ export interface RokBotDesktopBridge {
     resetVisionSession(callId?: string): Promise<void>;
   };
 
+  teach?: {
+    captureStepFrame(params?: {
+      sessionId?: string;
+      trigger?: string;
+      force?: boolean;
+      inspectCursor?: boolean;
+    }): Promise<DesktopTeachStepFrame>;
+    resetSession(sessionId?: string): Promise<void>;
+    getBarState(): Promise<DesktopTeachBarState>;
+    showBar(state: Partial<DesktopTeachBarState>): Promise<DesktopTeachBarState>;
+    updateBar(patch: Partial<DesktopTeachBarState>): Promise<DesktopTeachBarState>;
+    hideBar(): Promise<void>;
+    setBarInteractive(interactive: boolean): Promise<void>;
+    dragBarStart(): Promise<void>;
+    dragBarMove(): void;
+    dragBarEnd(): Promise<void>;
+    sendBarAction(action: TeachBarAction): Promise<void>;
+    onBarStateChanged(cb: (state: DesktopTeachBarState) => void): Unsub;
+    onBarAction(cb: (action: TeachBarAction) => void): Unsub;
+    getAnnotateState(): Promise<DesktopTeachAnnotateState>;
+    openAnnotate(state?: Partial<DesktopTeachAnnotateState>): Promise<DesktopTeachAnnotateState>;
+    closeAnnotate(): Promise<void>;
+    submitAnnotation(payload: DesktopTeachAnnotateSubmitPayload): Promise<void>;
+    onAnnotateStateChanged(cb: (state: DesktopTeachAnnotateState) => void): Unsub;
+    onAnnotationSubmitted(cb: (payload: DesktopTeachAnnotateSubmitPayload) => void): Unsub;
+  };
+
   spotlight?: {
     getPrefs(): Promise<DesktopSpotlightPrefs>;
     setPrefs(patch: {
@@ -931,6 +1031,17 @@ export interface RokBotDesktopBridge {
     setEnabled(enabled: boolean): Promise<DesktopTailcatStatus>;
   };
 
+  mcpBridge?: {
+    detectClients(): Promise<DesktopMcpClientInfo[]>;
+    installClient(opts: {
+      toolId: string;
+      mcpUrl: string;
+      token: string;
+      mode?: 'http' | 'stdio';
+    }): Promise<{ ok: true; toolId: string; configPath: string; mode: 'http' | 'stdio'; clients: DesktopMcpClientInfo[] }>;
+    uninstallClient(toolId: string): Promise<{ ok: true; toolId: string; removed: boolean; configPath: string; clients: DesktopMcpClientInfo[] }>;
+  };
+
   canvas: {
     /** e.g. `rokbot-canvas://<agentId>/<canvasId>` */
     urlFor(agentId: string, canvasId: string): string;
@@ -944,7 +1055,19 @@ declare global {
   }
 }
 
-export type WorkbenchEngineId = 'codex' | 'claude';
+export interface DesktopMcpClientInfo {
+  id: string;
+  name: string;
+  description: { zh: string; en: string };
+  detected: boolean;
+  installed: boolean;
+  configPath: string;
+  mode: 'http' | 'stdio' | null;
+  endpointUrl: string | null;
+  cliCommand?: string;
+}
+
+export type WorkbenchEngineId = 'codex' | 'claude' | 'agy' | 'acp';
 export type WorkbenchPermissionMode = 'default' | 'acceptEdits' | 'plan' | 'fullAccess';
 export type WorkbenchApprovalDecision = 'accept' | 'acceptForSession' | 'decline';
 

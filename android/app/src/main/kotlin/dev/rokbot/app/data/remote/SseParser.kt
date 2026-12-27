@@ -130,6 +130,22 @@ sealed interface HostEvent {
         val reason: String?,
         val label: String?
     ) : HostEvent
+    data class IncomingVoiceCall(
+        val action: String,
+        val callId: String,
+        val agentId: String,
+        val agentName: String?,
+        val agentTitle: String?,
+        val avatarColor: String?,
+        val avatarShape: String?,
+        val avatarStyle: String?,
+        val avatarUrl: String?,
+        val reason: String?,
+        val openingLine: String?,
+        val urgent: Boolean,
+        val createdAtMs: Long,
+        val expiresAtMs: Long
+    ) : HostEvent
     data class InvalidateChannel(val channel: String, val agentId: String?) : HostEvent
     data class VoiceTransferred(
         val callId: String,
@@ -311,6 +327,29 @@ object HostEventDecoder {
                 val reason = obj["reason"]?.jsonPrimitive?.contentOrNull
                 val label = obj["label"]?.jsonPrimitive?.contentOrNull
                 HostEvent.VoiceCallNudge(agentId, callId, reason, label)
+            }
+            "incoming-call" -> {
+                val obj = payload as? JsonObject ?: return null
+                val action = obj["action"]?.jsonPrimitive?.contentOrNull ?: return null
+                val callId = obj["callId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+                val agentId = obj["agentId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+                val nowMs = System.currentTimeMillis()
+                HostEvent.IncomingVoiceCall(
+                    action = action,
+                    callId = callId,
+                    agentId = agentId,
+                    agentName = obj["agentName"]?.jsonPrimitive?.contentOrNull,
+                    agentTitle = obj["agentTitle"]?.jsonPrimitive?.contentOrNull,
+                    avatarColor = obj["avatarColor"]?.jsonPrimitive?.contentOrNull,
+                    avatarShape = obj["avatarShape"]?.jsonPrimitive?.contentOrNull,
+                    avatarStyle = obj["avatarStyle"]?.jsonPrimitive?.contentOrNull,
+                    avatarUrl = obj["avatarUrl"]?.jsonPrimitive?.contentOrNull,
+                    reason = obj["reason"]?.jsonPrimitive?.contentOrNull,
+                    openingLine = obj["openingLine"]?.jsonPrimitive?.contentOrNull,
+                    urgent = obj["urgent"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    createdAtMs = obj["createdAtMs"]?.jsonPrimitive?.longOrNull ?: nowMs,
+                    expiresAtMs = obj["expiresAtMs"]?.jsonPrimitive?.longOrNull ?: (nowMs + 45_000L)
+                )
             }
             "forever-box", "automations", "workflows", "outline", "todos", "mcp-servers", "mcp-auth", "tray", "skills-review", "main-agent" -> {
                 val obj = payload as? JsonObject

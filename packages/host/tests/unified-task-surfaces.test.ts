@@ -1,0 +1,346 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  ActiveProgressSummarySchema,
+  APNS_LIVE_ACTIVITY_MAX_BYTES,
+  buildRunLiveActivitySnapshot,
+  LiveActivitySnapshotSchema,
+  WidgetDeckResponseSchema,
+} from '@rokbot/protocol';
+import {
+  formatSemanticToolStep,
+  summarizeToolDetail,
+} from '../src/kernel/engine/turn-steer.js';
+import { buildWidgetDeck } from '../src/kernel/widget-deck.js';
+import { buildApnsLiveActivityPayload } from '../src/notifications/live-activity.js';
+import { createHostServer, type HostServer } from '../src/server/app.js';
+
+const cleanupItems: Array<{ server?: HostServer; dir?: string }> = [];
+
+afterEach(async () => {
+  while (cleanupItems.length > 0) {
+    const item = cleanupItems.pop()!;
+    if (item.server) await item.server.stop();
+    if (item.dir) fs.rmSync(item.dir, { recursive: true, force: true });
+  }
+});
+
+async function startTestHost() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-unified-surfaces-'));
+  const server = createHostServer({
+    dataDir: dir,
+    port: 0,
+    forceDemoLlm: true,
+    keepaliveMs: 1000,
+  });
+  const user = server.auth.setupFirstRun({
+    username: 'admin',
+    displayName: 'Owner',
+    password: 'admin-password-1',
+  });
+  await server.start(false);
+  const login = server.auth.login(
+    {
+      deviceName: 'Mac',
+      platform: 'desktop',
+      clientDeviceId: 'desktop-unified-1',
+      username: 'admin',
+      password: 'admin-password-1',
+    },
+    server.url,
+  );
+  cleanupItems.push({ server, dir });
+  return { server, userId: user.id, role: user.role, token: login.token };
+}
+
+async function rpc(server: HostServer, token: string, method: string, args: Record<string, unknown>) {
+  const res = await fetch(`${server.url}/api/${method}`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(args),
+  });
+  const body = await res.json();
+  return { status: res.status, body };
+}
+
+describe('Unified Task Capsule, Smart Widget, and Live Activity', () => {
+  it('formats semantic tool steps in zh/en, unwraps bash -lc, handles computer_window ops, and never leaks raw IDs', () => {
+    expect(formatSemanticToolStep('box_exec', 'pnpm test', 'zh')).toBe('运行测试 · pnpm test');
+    expect(formatSemanticToolStep('box_exec', 'pnpm test', 'en')).toBe('Running tests · pnpm test');
+    expect(formatSemanticToolStep('box_edit_file', '/workspace/src/app.ts', 'zh')).toBe('修改代码 · app.ts');
+    expect(formatSemanticToolStep('SendVoiceNote', 'hello', 'zh')).toBe('合成语音 · hello');
+
+    // Unwrap computer_window local_exec with bash -lc
+    const detail = summarizeToolDetail('computer_window', {
+      operation: 'local_exec',
+      command: 'bash',
+      args: ['-lc', 'ego-browser click --ref e1'],
+    });
+    expect(detail).toContain('ego-browser');
+    const remoteBrowser = formatSemanticToolStep('computer_window', detail, 'zh', {
+      operation: 'local_exec',
+      command: 'bash',
+      args: ['-lc', 'ego-browser click --ref e1'],
+    });
+    expect(remoteBrowser).toBe('在远程电脑操作浏览器采集页面');
+    expect(remoteBrowser).not.toContain('computer_window');
+    expect(remoteBrowser).not.toContain('bash');
+
+    // Bare bash produces empty detail and never leaks `bash`
+    expect(summarizeToolDetail('computer_window', { operation: 'local_exec', command: 'bash' })).toBe('');
+    expect(formatSemanticToolStep('computer_window', 'bash', 'zh', { operation: 'local_exec', command: 'bash' })).toBe('在远程电脑执行命令');
+    expect(formatSemanticToolStep('computer_window', '', 'zh', { operation: 'launch_app', appName: 'Safari' })).toBe('打开应用 · Safari');
+    expect(formatSemanticToolStep('computer_window', '', 'zh', { operation: 'focus', title: 'Terminal' })).toBe('切换窗口 · Terminal');
+    expect(formatSemanticToolStep('computer_window', '', 'zh', { operation: 'list' })).toBe('查看桌面窗口');
+    expect(formatSemanticToolStep('computer_window', '', 'zh', { operation: 'clipboard_read' })).toBe('读写剪贴板');
+
+    // Unknown snake_case tool never leaks raw ID
+    expect(formatSemanticToolStep('some_future_internal_tool', '', 'zh')).toBe('执行操作');
+    expect(formatSemanticToolStep('some_future_internal_tool', '', 'en')).toBe('Running action');
+
+    const scrubbed = formatSemanticToolStep('box_exec', 'curl -H "Bearer secret-token-123"', 'zh');
+    expect(scrubbed).not.toContain('secret-token-123');
+  });
+
+  it('recomputes activeProgress with priority needs_you > workers > goal > plan > live_step > tasks > null', async () => {
+    const { server, token } = await startTestHost();
+    const { body: created } = await rpc(server, token, 'createAgent', { name: 'Atlas' });
+    const agentId = (created as { agent: { id: string } }).agent.id;
+
+    // 1. Idle bot has null activeProgress
+    expect(server.db.recomputeActiveProgress(agentId)).toBeNull();
+
+    // 2. Open checklist task -> kind: 'tasks'
+    server.db.mutateAgentTask(agentId, { op: 'create', title: 'Audit logs', status: 'in_progress' });
+    const tasksAp = server.db.recomputeActiveProgress(agentId) as Record<string, unknown>;
+    expect(ActiveProgressSummarySchema.parse(tasksAp).kind).toBe('tasks');
+
+    // 3. Working state metadata surfaces touchedFilesCount & lastVerificationPassed
+    server.kernel.workingState.recordTouchedFile(agentId, 'src/a.ts');
+    server.kernel.workingState.recordVerification(agentId, 'pnpm test', true, 'ok');
+    const wsAp = server.db.recomputeActiveProgress(agentId) as Record<string, unknown>;
+    expect(wsAp.touchedFilesCount).toBe(1);
+    expect(wsAp.lastVerificationPassed).toBe(true);
+
+    // 4. Plan planning -> still open task or plan; active goal beats plan
+    server.kernel.planMode.enter(agentId, { title: 'Refactor auth', content: 'step 1' });
+    server.db.upsertAgentGoal({
+      agentId,
+      objective: 'Ship v2',
+      acceptanceCriteria: 'all green',
+      status: 'active',
+      mode: 'same_session',
+      roundsCompleted: 2,
+      maxRounds: 10,
+      tokensUsed: 100,
+      maxTokenBudget: null,
+      consecutiveNoProgress: 0,
+      consecutiveErrors: 0,
+      lastProgressFingerprint: '',
+      lastHandoff: '',
+      blockCode: null,
+      blockReason: null,
+      version: 1,
+      updatedAtMs: Date.now(),
+    });
+    const goalAp = server.db.recomputeActiveProgress(agentId) as Record<string, unknown>;
+    expect(goalAp.kind).toBe('goal');
+    expect(goalAp.goalRound).toBe(2);
+    expect(goalAp.goalMaxRounds).toBe(10);
+
+    // 5. Background worker beats goal -> kind: 'workers', lane: 'worker' when main idle
+    server.db.getLiveWorkersForAgent = (id) =>
+      id === agentId
+        ? [
+            {
+              kind: 'subagent',
+              workId: 'sub-1',
+              title: 'Index codebase',
+              status: 'running',
+              elapsedMs: 4200,
+              toolCallCount: 3,
+              lastActivity: 'Searching',
+              stalled: false,
+              model: 'gemini-2.5-pro',
+            },
+          ]
+        : [];
+    const workerAp = server.db.recomputeActiveProgress(agentId) as Record<string, unknown>;
+    expect(workerAp.kind).toBe('workers');
+    expect(workerAp.lane).toBe('worker');
+    expect(workerAp.workerModel).toBe('gemini-2.5-pro');
+    expect(Array.isArray(workerAp.workersPreview)).toBe(true);
+    expect((workerAp.workersPreview as Array<{ id: string; model?: string; activity?: string }>)[0]?.id).toBe('sub-1');
+    expect((workerAp.workersPreview as Array<{ id: string; model?: string }>)[0]?.model).toBe('gemini-2.5-pro');
+
+    // 6. Plan awaiting approval beats workers -> kind: 'needs_you', phase: 'blocked'
+    server.kernel.planMode.submit(agentId, { title: 'Refactor auth', content: 'ready' });
+    const needsAp = server.db.recomputeActiveProgress(agentId) as Record<string, unknown>;
+    expect(needsAp.kind).toBe('needs_you');
+    expect(needsAp.phase).toBe('blocked');
+    expect(needsAp.planStatus).toBe('awaiting_approval');
+
+    // 7. Stale liveStep is stripped when !isRunning
+    server.db.updateAgentFields(agentId, {
+      isRunning: false,
+      activeProgress: {
+        ...needsAp,
+        liveStep: { stepIndex: 3, toolName: 'box_exec', startedAtMs: Date.now() - 5000 },
+      },
+    });
+    const summary = server.db.toAgentSummary(server.db.getAgentRecord(agentId)!, true);
+    expect((summary.activeProgress as Record<string, unknown>)?.liveStep).toBeUndefined();
+  });
+
+  it('promotes plan awaiting_approval to attention and idle-main + worker bot to running in Widget Deck', async () => {
+    const { server, userId, role, token } = await startTestHost();
+    const { body: pCreated } = await rpc(server, token, 'createAgent', { name: 'Planner' });
+    const { body: wCreated } = await rpc(server, token, 'createAgent', { name: 'Worker' });
+    const plannerId = (pCreated as { agent: { id: string } }).agent.id;
+    const workerId = (wCreated as { agent: { id: string } }).agent.id;
+
+    server.kernel.planMode.submit(plannerId, { title: 'Deploy plan', content: 'details' });
+    server.db.recomputeActiveProgress(plannerId);
+
+    server.db.getLiveWorkersForAgent = (id) =>
+      id === workerId
+        ? [
+            {
+              kind: 'subagent',
+              workId: 'sub-w',
+              title: 'Run benchmark',
+              status: 'running',
+              elapsedMs: 1200,
+              toolCallCount: 1,
+              lastActivity: 'Benchmarking',
+              stalled: false,
+              model: 'claude-sonnet',
+            },
+          ]
+        : [];
+    server.db.recomputeActiveProgress(workerId);
+
+    const deck = buildWidgetDeck(server.db, { userId, role, nowMs: Date.now() });
+    const parsed = WidgetDeckResponseSchema.parse(deck);
+    const plannerItem = parsed.items.find((i) => i.agentId === plannerId)!;
+    const workerItem = parsed.items.find((i) => i.agentId === workerId)!;
+
+    expect(plannerItem.tier).toBe('attention');
+    expect(plannerItem.reasonLabelZh).toBe('计划待确认');
+    expect(workerItem.tier).toBe('running');
+    expect(workerItem.reasonLabelZh).toBe('后台 1 · 主聊可用');
+    expect(workerItem.progress?.lane).toBe('worker');
+    expect(workerItem.progress?.workerModel).toBe('claude-sonnet');
+  });
+
+  it('forwards lane, badgeLabel, workerModel, canSkipStep inside APNs 4KB payload', () => {
+    const snap = buildRunLiveActivitySnapshot({
+      agentId: 'atlas',
+      agentName: 'Atlas',
+      summary: '修改代码 · app.ts',
+      phase: 'subagents',
+      runningWorkers: 1,
+      runningJobs: 1,
+      lane: 'worker',
+      workerModel: 'gemini-2.5-pro',
+      canSkipStep: false,
+      isRunning: false,
+      startedAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_005_000,
+    });
+    const parsed = LiveActivitySnapshotSchema.parse(snap);
+    expect(parsed.runningWorkers).toBe(2);
+    expect(parsed.lane).toBe('worker');
+    expect(parsed.badgeLabel).toBe('后台执行 · 主聊可用');
+    expect(parsed.workerModel).toBe('gemini-2.5-pro');
+    expect(parsed.canSkipStep).toBe(false);
+
+    const payload = buildApnsLiveActivityPayload({ event: 'update', snapshot: parsed, nowSec: 1700000005 });
+    const state = payload.aps['content-state'] as Record<string, unknown>;
+    expect(state.lane).toBe('worker');
+    expect(state.badgeLabel).toBe('后台执行 · 主聊可用');
+    expect(state.workerModel).toBe('gemini-2.5-pro');
+    expect(state.canSkipStep).toBe(false);
+    expect(Buffer.byteLength(JSON.stringify(payload), 'utf8')).toBeLessThanOrEqual(
+      APNS_LIVE_ACTIVITY_MAX_BYTES,
+    );
+  });
+
+  it('exposes getSessionProjection, cancelActiveTool, stopBackgroundJob, resolvePlanMode, controlAgentGoal RPCs', async () => {
+    const { server, token } = await startTestHost();
+    const { body: created } = await rpc(server, token, 'createAgent', { name: 'OpsBot' });
+    const agentId = (created as { agent: { id: string } }).agent.id;
+
+    // Seed plan & goal
+    server.kernel.planMode.submit(agentId, { title: 'Migration plan', content: 'alter tables' });
+    server.db.upsertAgentGoal({
+      agentId,
+      objective: 'Zero downtime',
+      acceptanceCriteria: 'ok',
+      status: 'active',
+      mode: 'same_session',
+      roundsCompleted: 1,
+      maxRounds: 8,
+      tokensUsed: 0,
+      maxTokenBudget: null,
+      consecutiveNoProgress: 0,
+      consecutiveErrors: 0,
+      lastProgressFingerprint: '',
+      lastHandoff: '',
+      blockCode: null,
+      blockReason: null,
+      version: 1,
+      updatedAtMs: Date.now(),
+    });
+
+    const projRes = await rpc(server, token, 'getSessionProjection', { agentId });
+    expect(projRes.status).toBe(200);
+    expect((projRes.body as { ok: boolean; projection: { plan: { status: string }; goal: { status: string } } }).projection.plan.status).toBe('awaiting_approval');
+    expect((projRes.body as { projection: { goal: { status: string } } }).projection.goal.status).toBe('active');
+
+    const skipRes = await rpc(server, token, 'cancelActiveTool', { agentId });
+    expect(skipRes.status).toBe(200);
+    expect((skipRes.body as { ok: boolean; cancelled: boolean }).ok).toBe(true);
+
+    const stopJobRes = await rpc(server, token, 'stopBackgroundJob', { agentId, jobId: 'missing-job' });
+    expect(stopJobRes.status).toBe(200);
+    expect((stopJobRes.body as { ok: boolean }).ok).toBe(false);
+
+    const stopSubRes = await rpc(server, token, 'stopSubagent', { agentId, subagentId: 'missing-sub' });
+    expect(stopSubRes.status).toBe(200);
+    expect((stopSubRes.body as { ok: boolean; stopped: boolean }).ok).toBe(true);
+    expect((stopSubRes.body as { stopped: boolean }).stopped).toBe(false);
+
+    const unauthStopSub = await fetch(`${server.url}/api/stopSubagent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentId, subagentId: 'missing-sub' }),
+    });
+    expect(unauthStopSub.status).toBe(401);
+
+    const pauseRes = await rpc(server, token, 'controlAgentGoal', { agentId, action: 'pause' });
+    expect(pauseRes.status).toBe(200);
+    expect((pauseRes.body as { goal: { status: string } }).goal.status).toBe('paused');
+
+    const resumeRes = await rpc(server, token, 'controlAgentGoal', { agentId, action: 'resume' });
+    expect(resumeRes.status).toBe(200);
+    expect((resumeRes.body as { goal: { status: string } }).goal.status).toBe('active');
+
+    const rejectRes = await rpc(server, token, 'resolvePlanMode', { agentId, decision: 'reject', feedback: 'add rollback' });
+    expect(rejectRes.status).toBe(200);
+    expect((rejectRes.body as { plan: { status: string } }).plan.status).toBe('rejected');
+
+    // Unauthenticated call denied
+    const unauth = await fetch(`${server.url}/api/getSessionProjection`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentId }),
+    });
+    expect(unauth.status).toBe(401);
+  });
+});

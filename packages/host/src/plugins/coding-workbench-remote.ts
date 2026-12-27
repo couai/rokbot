@@ -17,6 +17,7 @@ import {
 import type { PluginEngine } from './engine.js';
 import type { PluginTriggerEngine } from './triggers.js';
 import { HostLocalWorkbenchProxy } from './coding-workbench/local-http.js';
+import type { AcpMcpInjectionConfig } from './coding-workbench/acp-client.js';
 
 export const CODING_WORKBENCH_PLUGIN_ID = 'coding-workbench';
 export const CODING_WORKBENCH_MOUNT_PREFIX = '/plugins/coding-workbench';
@@ -40,7 +41,7 @@ export interface WorkbenchProxyMachineInfo {
   hubPort: number | null;
   runningCount: number;
   waitingCount: number;
-  engines: { codex?: boolean; claude?: boolean };
+  engines: { codex?: boolean; claude?: boolean; agy?: boolean; acp?: boolean };
   lanUrl: string | null;
   transport: 'tunnel' | 'direct' | 'local-hub';
   isHostLocal?: boolean;
@@ -62,8 +63,13 @@ export type WorkbenchResolvedTarget =
       label: string;
     };
 
-export function createCodingWorkbenchRuntimeContext(dataDir?: string): CodingWorkbenchRuntimeContext {
-  const localProxy = dataDir ? new HostLocalWorkbenchProxy(dataDir) : undefined;
+export function createCodingWorkbenchRuntimeContext(
+  dataDir?: string,
+  opts?: { getMcpInjectionConfig?: () => Promise<AcpMcpInjectionConfig | null> },
+): CodingWorkbenchRuntimeContext {
+  const localProxy = dataDir
+    ? new HostLocalWorkbenchProxy(dataDir, { getMcpInjectionConfig: opts?.getMcpInjectionConfig })
+    : undefined;
   return {
     tunnelHub: new AgyTunnelHub(),
     localProxy,
@@ -391,7 +397,7 @@ export async function fetchWorkbenchHealth(
   transport: 'tunnel' | 'direct' | 'local-hub' | null;
   machineId: string | null;
   label: string | null;
-  engines: { codex?: boolean; claude?: boolean };
+  engines: { codex?: boolean; claude?: boolean; agy?: boolean; acp?: boolean };
   runningCount: number;
   waitingCount: number;
   engineDetails: Array<Record<string, unknown>>;

@@ -45,14 +45,16 @@ describe('Admin /admin/api/tenant-settings persistence across global defaults & 
     expect(body1.userTimeZone).toBe('Asia/Shanghai');
     expect(body1.timeZone).toBe('Asia/Shanghai');
     expect(body1.suggestions?.enabled).toBe(true);
+    expect(body1.dualBrainFrontdesk).toBe(false);
 
-    // 2. PUT updates global userTimeZone, localToolPermission, global notifications, and suggestions scope
+    // 2. PUT updates global userTimeZone, localToolPermission, global notifications, suggestions scope, and dualBrainFrontdesk
     const putRes = await fetch(`${server.url}/admin/api/tenant-settings`, {
       method: 'PUT',
       headers,
       body: JSON.stringify({
         timeZone: 'Asia/Tokyo',
         localToolPermission: 'always',
+        dualBrainFrontdesk: true,
         notifications: { isEnabled: false, frequency: 'action-needed' },
         suggestions: { enabled: false, aiEnabled: false },
       }),
@@ -62,6 +64,7 @@ describe('Admin /admin/api/tenant-settings persistence across global defaults & 
     expect(saved.userTimeZone).toBe('Asia/Tokyo');
     expect(saved.timeZone).toBe('Asia/Tokyo');
     expect(saved.localToolPermission).toBe('always');
+    expect(saved.dualBrainFrontdesk).toBe(true);
     expect(saved.notifications).toMatchObject({ isEnabled: false, frequency: 'action-needed' });
     expect(saved.suggestions).toMatchObject({ enabled: false, aiEnabled: false });
 
@@ -72,16 +75,34 @@ describe('Admin /admin/api/tenant-settings persistence across global defaults & 
     expect(memberSettings.userTimeZone).toBe('Asia/Tokyo');
     expect(memberSettings.localToolPermission).toBe('always');
     expect(memberSettings.notifications).toMatchObject({ isEnabled: false, frequency: 'action-needed' });
+    expect(server.kernel.isDualBrainFrontdeskEnabled(admin.id)).toBe(true);
+    expect(server.kernel.isDualBrainFrontdeskEnabled(member.id)).toBe(true);
 
-    // 4. Suggestions scope in host_settings was updated directly (what /local/suggestions reads)
+    // 4. Non-boolean dualBrainFrontdesk is rejected with 400
+    const badRes = await fetch(`${server.url}/admin/api/tenant-settings`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ dualBrainFrontdesk: 'yes' }),
+    });
+    expect(badRes.status).toBe(400);
+
+    // 5. Suggestions scope in host_settings was updated directly (what /local/suggestions reads)
     const sugScope = server.db.getJsonScope<Record<string, any>>('suggestions', {});
     expect(sugScope.enabled).toBe(false);
     expect(sugScope.aiEnabled).toBe(false);
 
-    // 5. No dead `timeZone` key left inside global scope
+    // 6. No dead `timeZone` key left inside global scope; dualBrainFrontdesk stored globally
     const globalRaw = server.db.getJsonScope<Record<string, any>>('global', {});
     expect(globalRaw.userTimeZone).toBe('Asia/Tokyo');
+    expect(globalRaw.dualBrainFrontdesk).toBe(true);
     expect(globalRaw.timeZone).toBeUndefined();
     expect(globalRaw.suggestions).toBeUndefined();
+
+    // 7. Admin UI HTML exposes both dualBrainFrontdesk and adaptiveRouting switches
+    const adminHtml = await (await fetch(`${server.url}/admin/`)).text();
+    expect(adminHtml).toContain('dualBrainFrontdeskCard');
+    expect(adminHtml).toContain('dualBrainFrontdeskToggle');
+    expect(adminHtml).toContain('tsDualBrainFrontdesk');
+    expect(adminHtml).toContain('adaptiveRoutingCard');
   });
 });

@@ -38,6 +38,8 @@ import {
   type UserProfile,
 } from '../schemas/common.js';
 import {
+  ActiveIncomingCallResponseSchema,
+  type ActiveIncomingCallResponse,
   AutomationRunsPageSchema,
   type AutomationRunsPage,
   AutomationSummarySchema,
@@ -1013,6 +1015,35 @@ export class HostHttpClient {
     return this.request('GET', '/local/voice/status', {
       ...options,
       schema: VoiceStatusResponseSchema,
+    });
+  }
+
+  getActiveIncomingCall(options?: RequestOptions): Promise<ActiveIncomingCallResponse> {
+    return this.request('GET', '/local/voice/incoming', {
+      ...options,
+      schema: ActiveIncomingCallResponseSchema,
+    });
+  }
+
+  respondIncomingCall(
+    callId: string,
+    action: 'accept' | 'decline',
+    options?: RequestOptions,
+  ): Promise<{ ok: boolean; callId: string; status: string }> {
+    return this.request('POST', `/local/voice/incoming/${encodeURIComponent(callId)}/respond`, {
+      ...options,
+      body: { action },
+    });
+  }
+
+  triggerProactiveCall(
+    agentId: string,
+    body: { reason?: string; openingLine?: string; urgent?: boolean; test?: boolean } = {},
+    options?: RequestOptions,
+  ): Promise<unknown> {
+    return this.request('POST', `/local/agents/${encodeURIComponent(agentId)}/proactive-call`, {
+      ...options,
+      body,
     });
   }
 

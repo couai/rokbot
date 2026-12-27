@@ -781,9 +781,7 @@ describe('Wave 21B 1:1 Desktop Shell, Sidebar, Cmd-K Search, Floating Chat Heade
     expect(screen.getByTestId('composer-attach-media-btn')).toHaveTextContent('照片或视频');
     expect(screen.getByTestId('composer-teach-task-btn')).toHaveTextContent('教它做一项任务');
     await userEvent.click(screen.getByTestId('composer-teach-task-btn'));
-    expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toContain(
-      '教它做一项任务：',
-    );
+    expect(screen.getByTestId('teach-recorder-panel')).toBeInTheDocument();
   });
 });
 

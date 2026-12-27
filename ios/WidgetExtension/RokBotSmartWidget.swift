@@ -7,6 +7,7 @@ import WidgetKit
 struct RokBotSmartWidgetEntry: TimelineEntry {
     let date: Date
     let snapshot: WidgetDeckSnapshot
+    let style: WidgetStyleConfig
     let hero: WidgetDeckItem?
     let quickJump: [WidgetDeckItem]
     let wallItems: [WidgetDeckItem]
@@ -15,6 +16,7 @@ struct RokBotSmartWidgetEntry: TimelineEntry {
     static func make(
         date: Date,
         snapshot: WidgetDeckSnapshot,
+        style: WidgetStyleConfig = .default,
         rotationOffset: Int = 0
     ) -> RokBotSmartWidgetEntry {
         let all = snapshot.items
@@ -22,6 +24,7 @@ struct RokBotSmartWidgetEntry: TimelineEntry {
             return RokBotSmartWidgetEntry(
                 date: date,
                 snapshot: snapshot,
+                style: style,
                 hero: nil,
                 quickJump: [],
                 wallItems: [],
@@ -29,8 +32,8 @@ struct RokBotSmartWidgetEntry: TimelineEntry {
             )
         }
 
-        // Never rotate away from an urgent P0 attention hero.
-        let lockHero = all[0].tier == .attention
+        // Never rotate away from an urgent P0 attention hero or when auto-rotation is disabled.
+        let lockHero = all[0].tier == .attention || !style.autoRotate
         let effectiveOffset = lockHero ? 0 : (rotationOffset % all.count)
         let rotated = Array(all[effectiveOffset...]) + Array(all[..<effectiveOffset])
         let hero = rotated.first
@@ -42,6 +45,7 @@ struct RokBotSmartWidgetEntry: TimelineEntry {
         return RokBotSmartWidgetEntry(
             date: date,
             snapshot: snapshot,
+            style: style,
             hero: hero,
             quickJump: quickJump,
             wallItems: wallItems,
@@ -138,34 +142,37 @@ struct RokBotSmartWidgetProvider: TimelineProvider {
     }
 
     func getSnapshot(in context: Context, completion: @escaping (RokBotSmartWidgetEntry) -> Void) {
+        let style = WidgetDeckSharedStore.loadStyle()
         if context.isPreview {
-            completion(.placeholder)
+            let ph = RokBotSmartWidgetEntry.placeholder
+            completion(.make(date: Date(), snapshot: ph.snapshot, style: style))
             return
         }
         let snap = WidgetDeckSharedStore.load() ?? .unpaired()
-        completion(.make(date: Date(), snapshot: snap))
+        completion(.make(date: Date(), snapshot: snap, style: style))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<RokBotSmartWidgetEntry>) -> Void) {
         let now = Date()
         let snap = WidgetDeckSharedStore.load() ?? .unpaired(now: now)
+        let style = WidgetDeckSharedStore.loadStyle()
 
         guard snap.isPaired, !snap.items.isEmpty else {
-            let entry = RokBotSmartWidgetEntry.make(date: now, snapshot: snap)
+            let entry = RokBotSmartWidgetEntry.make(date: now, snapshot: snap, style: style)
             let nextReload = Calendar.current.date(byAdding: .minute, value: 30, to: now) ?? now.addingTimeInterval(1800)
             completion(Timeline(entries: [entry], policy: .after(nextReload)))
             return
         }
 
         // Build gentle smart rotation entries without burning background reload budget.
-        let lockHero = snap.items[0].tier == .attention
+        let lockHero = snap.items[0].tier == .attention || !style.autoRotate
         let rotatableCount = lockHero ? 1 : min(3, snap.items.count)
         let stepSec = TimeInterval(max(180, min(1800, snap.suggestedRefreshSec)))
 
         var entries: [RokBotSmartWidgetEntry] = []
         for idx in 0..<rotatableCount {
             let entryDate = now.addingTimeInterval(Double(idx) * stepSec)
-            entries.append(.make(date: entryDate, snapshot: snap, rotationOffset: idx))
+            entries.append(.make(date: entryDate, snapshot: snap, style: style, rotationOffset: idx))
         }
         let nextReload = now.addingTimeInterval(Double(rotatableCount) * stepSec)
         completion(Timeline(entries: entries, policy: .after(nextReload)))
@@ -207,29 +214,21 @@ private struct RokBotSmartWidgetEntryView: View {
         Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true
     }
 
-    private var bgSurface: Color {
-        scheme == .dark ? Color(hex: "#1E1E22") : Color(hex: "#FFFFFF")
+    private var palette: WidgetStyleHexPalette {
+        WidgetStylePalette.resolve(
+            style: entry.style,
+            heroColorKey: entry.hero?.avatarColor,
+            isSystemDark: scheme == .dark
+        )
     }
 
-    private var surfaceSecondary: Color {
-        scheme == .dark ? Color(hex: "#2C2C32") : Color(hex: "#F2F2F7")
-    }
-
-    private var textPrimary: Color {
-        scheme == .dark ? Color(hex: "#F5F5F7") : Color(hex: "#141414")
-    }
-
-    private var textSecondary: Color {
-        scheme == .dark ? Color(hex: "#A1A1AA") : Color(hex: "#6E6E73")
-    }
-
-    private var textMuted: Color {
-        scheme == .dark ? Color(hex: "#71717A") : Color(hex: "#8E8E93")
-    }
-
-    private var hairline: Color {
-        scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.07)
-    }
+    private var effectiveDark: Bool { palette.isDark }
+    private var bgSurface: Color { Color(hex: palette.cardBgHex) }
+    private var surfaceSecondary: Color { Color(hex: palette.tileBgHex) }
+    private var textPrimary: Color { Color(hex: palette.textPrimaryHex) }
+    private var textSecondary: Color { Color(hex: palette.textSecondaryHex) }
+    private var textMuted: Color { Color(hex: palette.textMutedHex) }
+    private var hairline: Color { Color(hex: palette.hairlineHex).opacity(palette.hairlineAlpha) }
 
     var body: some View {
         Group {
@@ -257,24 +256,25 @@ private struct RokBotSmartWidgetEntryView: View {
 
     @ViewBuilder
     private func mediumPlan1View(hero: WidgetDeckItem, quickJump: [WidgetDeckItem]) -> some View {
+        let isCompact = entry.style.isCompact
         VStack(alignment: .leading, spacing: 0) {
-            // Top Hero Zone (~65% height)
-            HStack(alignment: .top, spacing: 12) {
+            // Top Hero Zone
+            HStack(alignment: .top, spacing: isCompact ? 10 : 12) {
                 Link(destination: hero.chatURL ?? URL(string: "rokbot-local://home")!) {
-                    HStack(alignment: .center, spacing: 12) {
+                    HStack(alignment: .center, spacing: isCompact ? 10 : 12) {
                         WidgetOrganicAvatarView(
                             shapeKey: hero.avatarShape,
                             colorKey: hero.avatarColor,
                             statusKind: hero.statusKind,
-                            size: 46,
+                            size: isCompact ? 40 : 46,
                             ringColor: bgSurface,
-                            isDark: scheme == .dark
+                            isDark: effectiveDark
                         )
 
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: isCompact ? 2 : 4) {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Text(hero.name)
-                                    .font(.system(size: 16, weight: .semibold))
+                                    .font(.system(size: isCompact ? 15 : 16, weight: .semibold))
                                     .foregroundStyle(textPrimary)
                                     .lineLimit(1)
 
@@ -282,14 +282,26 @@ private struct RokBotSmartWidgetEntryView: View {
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundStyle(reasonTextColor(hero.statusKind))
                                     .lineLimit(1)
+
+                                if let p = hero.progress, (p.total > 0 || (p.runningWorkers ?? 0) + (p.runningJobs ?? 0) > 0) {
+                                    let bgTotal = (p.runningWorkers ?? 0) + (p.runningJobs ?? 0)
+                                    Text(p.total > 0 ? "\(p.done)/\(p.total)" : (isZh ? "\(bgTotal) 后台" : "\(bgTotal) bg"))
+                                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(textSecondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(surfaceSecondary, in: Capsule())
+                                }
                             }
 
-                            Text(hero.preview)
-                                .font(.system(size: 13.5, weight: .regular))
-                                .foregroundStyle(textSecondary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
+                            if entry.style.showPreview {
+                                Text(hero.preview)
+                                    .font(.system(size: isCompact ? 12.5 : 13.5, weight: .regular))
+                                    .foregroundStyle(textSecondary)
+                                    .lineLimit(isCompact ? 1 : 2)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -297,12 +309,12 @@ private struct RokBotSmartWidgetEntryView: View {
                 }
 
                 // Optional single minimalist circular voice button (non-group only)
-                if let voiceURL = hero.voiceURL {
+                if entry.style.showVoiceButton, let voiceURL = hero.voiceURL {
                     Link(destination: voiceURL) {
                         Image(systemName: "mic.fill")
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(textPrimary)
-                            .frame(width: 32, height: 32)
+                            .frame(width: isCompact ? 30 : 32, height: isCompact ? 30 : 32)
                             .background(surfaceSecondary)
                             .clipShape(Circle())
                     }
@@ -315,10 +327,10 @@ private struct RokBotSmartWidgetEntryView: View {
                 Rectangle()
                     .fill(hairline)
                     .frame(height: 0.5)
-                    .padding(.vertical, 10)
+                    .padding(.vertical, isCompact ? 7 : 10)
 
                 // Bottom 3 Direct Quick-Jump Bots (1-tap straight into chat)
-                HStack(spacing: 8) {
+                HStack(spacing: isCompact ? 6 : 8) {
                     ForEach(quickJump.prefix(3)) { item in
                         Link(destination: item.chatURL ?? URL(string: "rokbot-local://home")!) {
                             HStack(spacing: 6) {
@@ -326,12 +338,12 @@ private struct RokBotSmartWidgetEntryView: View {
                                     shapeKey: item.avatarShape,
                                     colorKey: item.avatarColor,
                                     statusKind: item.statusKind,
-                                    size: 22,
+                                    size: isCompact ? 20 : 22,
                                     ringColor: bgSurface,
-                                    isDark: scheme == .dark
+                                    isDark: effectiveDark
                                 )
                                 Text(item.name)
-                                    .font(.system(size: 12.5, weight: .medium))
+                                    .font(.system(size: isCompact ? 12 : 12.5, weight: .medium))
                                     .foregroundStyle(textPrimary)
                                     .lineLimit(1)
                             }
@@ -341,8 +353,8 @@ private struct RokBotSmartWidgetEntryView: View {
                 }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+        .padding(.horizontal, isCompact ? 12 : 16)
+        .padding(.vertical, isCompact ? 10 : 14)
         .widgetURL(hero.chatURL ?? URL(string: "rokbot-local://home"))
     }
 
@@ -350,11 +362,13 @@ private struct RokBotSmartWidgetEntryView: View {
 
     @ViewBuilder
     private func smallWallView(items: [WidgetDeckItem], leadHero: WidgetDeckItem) -> some View {
+        let isCompact = entry.style.isCompact
+        let gap: CGFloat = isCompact ? 6 : 8
         let topRow = Array(items.prefix(2))
         let bottomRow = Array(items.dropFirst(2).prefix(2))
 
-        VStack(spacing: 10) {
-            HStack(spacing: 8) {
+        VStack(spacing: gap) {
+            HStack(spacing: gap) {
                 ForEach(topRow) { item in
                     smallWallCell(item)
                 }
@@ -363,7 +377,7 @@ private struct RokBotSmartWidgetEntryView: View {
                 }
             }
             if !bottomRow.isEmpty {
-                HStack(spacing: 8) {
+                HStack(spacing: gap) {
                     ForEach(bottomRow) { item in
                         smallWallCell(item)
                     }
@@ -373,24 +387,25 @@ private struct RokBotSmartWidgetEntryView: View {
                 }
             }
         }
-        .padding(14)
+        .padding(isCompact ? 8 : 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .widgetURL(leadHero.chatURL ?? URL(string: "rokbot-local://home"))
     }
 
     @ViewBuilder
     private func smallWallCell(_ item: WidgetDeckItem) -> some View {
-        VStack(spacing: 3) {
+        let isCompact = entry.style.isCompact
+        VStack(spacing: isCompact ? 2 : 3) {
             WidgetOrganicAvatarView(
                 shapeKey: item.avatarShape,
                 colorKey: item.avatarColor,
                 statusKind: item.statusKind,
-                size: 32,
-                ringColor: bgSurface,
-                isDark: scheme == .dark
+                size: isCompact ? 28 : 32,
+                ringColor: surfaceSecondary,
+                isDark: effectiveDark
             )
             Text(item.name)
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: isCompact ? 11 : 11.5, weight: .medium))
                 .foregroundStyle(textPrimary)
                 .lineLimit(1)
             Text(compactStatusLabel(item))
@@ -398,11 +413,13 @@ private struct RokBotSmartWidgetEntryView: View {
                 .foregroundStyle(item.statusKind == .idle ? textMuted : reasonTextColor(item.statusKind))
                 .lineLimit(1)
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(surfaceSecondary, in: RoundedRectangle(cornerRadius: isCompact ? 12 : 14, style: .continuous))
     }
 
     @ViewBuilder
     private func smallSingleHeroView(hero: WidgetDeckItem) -> some View {
+        let isCompact = entry.style.isCompact
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 WidgetOrganicAvatarView(
@@ -411,7 +428,7 @@ private struct RokBotSmartWidgetEntryView: View {
                     statusKind: hero.statusKind,
                     size: 40,
                     ringColor: bgSurface,
-                    isDark: scheme == .dark
+                    isDark: effectiveDark
                 )
                 Spacer()
                 Text(compactStatusLabel(hero))
@@ -424,12 +441,14 @@ private struct RokBotSmartWidgetEntryView: View {
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(textPrimary)
                 .lineLimit(1)
-            Text(hero.preview)
-                .font(.system(size: 12.5, weight: .regular))
-                .foregroundStyle(textSecondary)
-                .lineLimit(2)
+            if entry.style.showPreview {
+                Text(hero.preview)
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundStyle(textSecondary)
+                    .lineLimit(isCompact ? 1 : 2)
+            }
         }
-        .padding(14)
+        .padding(isCompact ? 10 : 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .widgetURL(hero.chatURL ?? URL(string: "rokbot-local://home"))
     }
@@ -483,6 +502,20 @@ private struct RokBotSmartWidgetEntryView: View {
     }
 
     private func compactStatusLabel(_ item: WidgetDeckItem) -> String {
+        if item.progress?.planStatus == "awaiting_approval" {
+            return isZh ? "计划待审" : "Review plan"
+        }
+        if item.statusKind == .running {
+            if item.progress?.lane == "worker" {
+                return isZh ? "后台 · 可聊" : "Bg · Ready"
+            }
+            if let r = item.progress?.goalRound, let maxR = item.progress?.goalMaxRounds, maxR > 0 {
+                return "\(r)/\(maxR)"
+            }
+            if let p = item.progress, p.total > 0 {
+                return "\(p.done)/\(p.total)"
+            }
+        }
         switch item.statusKind {
         case .pending: return isZh ? "待确认" : "Action"
         case .running: return isZh ? "进行中" : "Active"
@@ -493,9 +526,9 @@ private struct RokBotSmartWidgetEntryView: View {
 
     private func reasonTextColor(_ status: WidgetDeckStatusKind) -> Color {
         switch status {
-        case .pending: return scheme == .dark ? Color(hex: "#FBBF24") : Color(hex: "#D97706")
-        case .running: return scheme == .dark ? Color(hex: "#4ADE80") : Color(hex: "#16A34A")
-        case .unread: return scheme == .dark ? Color(hex: "#60A5FA") : Color(hex: "#2563EB")
+        case .pending: return Color(hex: palette.pendingHex)
+        case .running: return Color(hex: palette.runningHex)
+        case .unread: return Color(hex: palette.unreadHex)
         case .idle: return textMuted
         }
     }

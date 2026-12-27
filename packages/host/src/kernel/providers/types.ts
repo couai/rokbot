@@ -83,6 +83,8 @@ export interface StreamRequest {
   promptCache?: boolean;
   /** Optional cache TTL for Anthropic prompt caching (defaults to 5m ephemeral). */
   cacheTtl?: '5m' | '1h';
+  /** Optional prompt cache retention policy for OpenAI Responses API. */
+  cacheRetention?: 'in_memory' | '24h';
   /** Enable stateless encrypted reasoning replay options (e.g. OpenAI Responses store=false). */
   statelessReasoning?: boolean;
   /** Supported reasoning efforts for the target model (used to detect non-reasoning models). */
@@ -91,6 +93,8 @@ export interface StreamRequest {
   providerAdaptation?: ProviderAdaptationState;
   /** Per-chunk SSE idle timeout in milliseconds. */
   idleTimeoutMs?: number;
+  /** Retry budget channel: interactive short chats fail over fast; background jobs honor longer backoff. */
+  retryBudget?: 'interactive' | 'background';
 }
 
 export interface Usage {

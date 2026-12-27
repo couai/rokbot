@@ -14,6 +14,7 @@ import kotlin.math.min
  */
 object WidgetDeckStore {
     private const val PREF_KEY = "rokbot_widget_deck_snapshot_v1"
+    private const val PREF_STYLE_KEY = "rokbot_widget_style_config_v1"
     private const val PREF_ROTATION_STEP = "rokbot_widget_rotation_step_v1"
     private const val PREF_ROTATION_AT_MS = "rokbot_widget_rotation_at_ms_v1"
     private const val PREF_LAST_CANONICAL_HERO = "rokbot_widget_last_hero_v1"
@@ -38,6 +39,20 @@ object WidgetDeckStore {
         val raw = runCatching { Storage.getStringPref(context, PREF_KEY, "") }.getOrNull()
         if (raw.isNullOrBlank()) return null
         return runCatching { json.decodeFromString<WidgetDeckSnapshot>(raw) }.getOrNull()
+    }
+
+    fun saveStyle(context: Context, style: WidgetStyleConfig) {
+        runCatching {
+            val encoded = json.encodeToString(style.normalized())
+            Storage.setStringPref(context, PREF_STYLE_KEY, encoded)
+        }
+    }
+
+    fun loadStyle(context: Context): WidgetStyleConfig {
+        val raw = runCatching { Storage.getStringPref(context, PREF_STYLE_KEY, "") }.getOrNull()
+        if (raw.isNullOrBlank()) return WidgetStyleConfig.DEFAULT
+        return runCatching { json.decodeFromString<WidgetStyleConfig>(raw).normalized() }
+            .getOrDefault(WidgetStyleConfig.DEFAULT)
     }
 
     fun loadRotationState(context: Context): RotationState {
@@ -86,7 +101,9 @@ object WidgetDeckStore {
 
         val canonicalHero = fresh.items.first()
         val prev = loadRotationState(context)
-        val shouldReset = canonicalHero.tier == "attention" ||
+        val style = loadStyle(context)
+        val shouldReset = !style.autoRotate ||
+            canonicalHero.tier == "attention" ||
             prev.canonicalHeroId != canonicalHero.agentId ||
             prev.lastContext != fresh.context
 

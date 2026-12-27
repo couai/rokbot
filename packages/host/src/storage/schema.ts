@@ -288,6 +288,7 @@ CREATE TABLE IF NOT EXISTS proactive_configs (
   enabled INTEGER NOT NULL DEFAULT 0,
   mode TEXT NOT NULL DEFAULT 'inherit',
   style_override TEXT NOT NULL DEFAULT 'auto',
+  proactive_call_mode TEXT NOT NULL DEFAULT 'inherit',
   cooldown_minutes INTEGER NOT NULL DEFAULT 60,
   quiet_hours_mode TEXT NOT NULL DEFAULT 'inherit',
   quiet_hours_start TEXT,
@@ -802,6 +803,7 @@ export function openSqlite(dbPath: string): Database.Database {
   ensureColumn(db, 'agent_tasks', 'task_key', 'TEXT');
   ensureColumn(db, 'agent_tasks', 'notes', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'proactive_configs', 'quiet_hours_mode', "TEXT NOT NULL DEFAULT 'inherit'");
+  ensureColumn(db, 'proactive_configs', 'proactive_call_mode', "TEXT NOT NULL DEFAULT 'inherit'");
   ensureColumn(db, 'proactive_configs', 'last_sent_at_ms', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'automations', 'trigger_type', "TEXT NOT NULL DEFAULT 'cron'");
   ensureColumn(db, 'automations', 'last_status', 'TEXT');
@@ -829,8 +831,15 @@ export function openSqlite(dbPath: string): Database.Database {
   ensureColumn(db, 'canvases', 'source_tsx', 'TEXT');
   ensureColumn(db, 'token_usage_events', 'ttft_ms', 'INTEGER');
   ensureColumn(db, 'token_usage_events', 'generation_ms', 'INTEGER');
+  ensureColumn(db, 'token_usage_events', 'subagent_id', 'TEXT');
   ensureColumn(db, 'usage_ledger', 'ttft_ms', 'INTEGER');
   ensureColumn(db, 'usage_ledger', 'generation_ms', 'INTEGER');
+  ensureColumn(db, 'usage_ledger', 'subagent_id', 'TEXT');
+  try {
+    db.exec('CREATE INDEX IF NOT EXISTS idx_token_usage_events_subagent ON token_usage_events(agent_id, subagent_id)');
+  } catch {
+    // non-fatal
+  }
   ensureColumn(db, 'model_oauth_accounts', 'plan_type', 'TEXT');
   ensureColumn(db, 'model_oauth_accounts', 'chatgpt_account_id', 'TEXT');
   ensureColumn(db, 'model_oauth_accounts', 'is_active', 'INTEGER NOT NULL DEFAULT 1');
@@ -881,5 +890,194 @@ export function openSqlite(dbPath: string): Database.Database {
       updated_at_ms INTEGER NOT NULL
     );
   `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS prompt_baselines (
+      cache_key TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL,
+      static_digest TEXT NOT NULL,
+      pinned_system_prompt TEXT NOT NULL,
+      initial_runtime_digest TEXT NOT NULL,
+      last_runtime_sections_json TEXT NOT NULL,
+      last_runtime_digest TEXT NOT NULL,
+      updated_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_prompt_baselines_agent ON prompt_baselines(agent_id);
+  `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS subagent_sessions (
+      id TEXT PRIMARY KEY,
+      parent_agent_id TEXT NOT NULL,
+      conversation_agent_id TEXT NOT NULL,
+      subagent_type TEXT NOT NULL,
+      prompt TEXT NOT NULL,
+      status TEXT NOT NULL,
+      model TEXT,
+      messages_json TEXT NOT NULL DEFAULT '[]',
+      result TEXT,
+      error TEXT,
+      steps_completed INTEGER NOT NULL DEFAULT 0,
+      tokens_used INTEGER NOT NULL DEFAULT 0,
+      worktree_path TEXT,
+      worktree_branch TEXT,
+      base_commit TEXT,
+      background INTEGER NOT NULL DEFAULT 0,
+      started_at_ms INTEGER NOT NULL,
+      ended_at_ms INTEGER,
+      updated_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_subagent_sessions_parent ON subagent_sessions(parent_agent_id, started_at_ms DESC);
+    CREATE INDEX IF NOT EXISTS idx_subagent_sessions_conv ON subagent_sessions(conversation_agent_id, started_at_ms DESC);
+
+    CREATE TABLE IF NOT EXISTS team_tasks (
+      id TEXT PRIMARY KEY,
+      conversation_agent_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'claimed', 'done', 'blocked')),
+      owner_id TEXT,
+      depends_on_json TEXT NOT NULL DEFAULT '[]',
+      result TEXT,
+      version INTEGER NOT NULL DEFAULT 1,
+      created_at_ms INTEGER NOT NULL,
+      updated_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_team_tasks_conv ON team_tasks(conversation_agent_id, created_at_ms ASC);
+
+    CREATE TABLE IF NOT EXISTS agent_plans (
+      agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'inactive' CHECK (status IN ('inactive', 'planning', 'awaiting_approval', 'approved', 'rejected')),
+      title TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL DEFAULT '',
+      feedback TEXT NOT NULL DEFAULT '',
+      version INTEGER NOT NULL DEFAULT 1,
+      updated_at_ms INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_working_states (
+      agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+      state_json TEXT NOT NULL DEFAULT '{}',
+      updated_at_ms INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_goals (
+      agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+      objective TEXT NOT NULL,
+      acceptance_criteria TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'completed', 'blocked')),
+      mode TEXT NOT NULL DEFAULT 'same_session' CHECK (mode IN ('same_session', 'ralph_fresh')),
+      rounds_completed INTEGER NOT NULL DEFAULT 0,
+      max_rounds INTEGER NOT NULL DEFAULT 64,
+      tokens_used INTEGER NOT NULL DEFAULT 0,
+      max_token_budget INTEGER,
+      consecutive_no_progress INTEGER NOT NULL DEFAULT 0,
+      consecutive_errors INTEGER NOT NULL DEFAULT 0,
+      last_progress_fingerprint TEXT NOT NULL DEFAULT '',
+      last_handoff TEXT NOT NULL DEFAULT '',
+      block_code TEXT,
+      block_reason TEXT,
+      version INTEGER NOT NULL DEFAULT 1,
+      updated_at_ms INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS memory_items (
+      id TEXT PRIMARY KEY,
+      scope TEXT NOT NULL CHECK (scope IN ('agent', 'user')),
+      owner_id TEXT NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL,
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      importance REAL NOT NULL DEFAULT 1.0,
+      pinned INTEGER NOT NULL DEFAULT 0,
+      source TEXT NOT NULL DEFAULT 'manual',
+      content_hash TEXT NOT NULL,
+      created_at_ms INTEGER NOT NULL,
+      updated_at_ms INTEGER NOT NULL,
+      UNIQUE (scope, owner_id, content_hash)
+    );
+    CREATE INDEX IF NOT EXISTS idx_memory_items_owner ON memory_items(scope, owner_id, updated_at_ms DESC);
+    CREATE INDEX IF NOT EXISTS idx_memory_items_dedup ON memory_items(scope, owner_id, content_hash);
+
+    CREATE TABLE IF NOT EXISTS turn_file_snapshots (
+      id TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+      request_id TEXT NOT NULL,
+      file_path TEXT NOT NULL,
+      existed INTEGER NOT NULL,
+      before_content_b64 TEXT,
+      before_sha256 TEXT,
+      after_sha256 TEXT,
+      created_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_turn_file_snapshots_agent_req ON turn_file_snapshots(agent_id, request_id, created_at_ms);
+
+    CREATE TABLE IF NOT EXISTS mcp_tokens (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      client_kind TEXT NOT NULL DEFAULT 'generic',
+      token_prefix TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      scopes_json TEXT NOT NULL DEFAULT '["read","handoff","memory","library","notify","write","tasks"]',
+      allowed_agent_ids_json TEXT,
+      last_used_at_ms INTEGER,
+      expires_at_ms INTEGER,
+      revoked_at_ms INTEGER,
+      created_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_mcp_tokens_user ON mcp_tokens(user_id, created_at_ms DESC);
+
+    CREATE TABLE IF NOT EXISTS mcp_handoffs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      agent_id TEXT NOT NULL,
+      agent_name TEXT NOT NULL DEFAULT '',
+      entry_id TEXT,
+      target_tool TEXT NOT NULL DEFAULT 'any',
+      title TEXT NOT NULL DEFAULT '',
+      summary TEXT NOT NULL DEFAULT '',
+      prompt TEXT NOT NULL,
+      context_json TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','claimed','completed','cancelled')),
+      claimed_by TEXT,
+      external_session_id TEXT,
+      result_summary TEXT,
+      result_json TEXT,
+      created_at_ms INTEGER NOT NULL,
+      updated_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_mcp_handoffs_user ON mcp_handoffs(user_id, created_at_ms DESC);
+
+    CREATE TABLE IF NOT EXISTS mcp_user_questions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      agent_id TEXT NOT NULL,
+      entry_id TEXT NOT NULL,
+      handoff_id TEXT,
+      client_name TEXT NOT NULL DEFAULT '',
+      question TEXT NOT NULL,
+      options_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','answered','dismissed','expired')),
+      answer_json TEXT,
+      created_at_ms INTEGER NOT NULL,
+      answered_at_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_mcp_user_questions_entry ON mcp_user_questions(entry_id);
+    CREATE INDEX IF NOT EXISTS idx_mcp_user_questions_user ON mcp_user_questions(user_id, created_at_ms DESC);
+  `);
+  try {
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS memory_items_fts USING fts5(
+        item_id UNINDEXED,
+        scope UNINDEXED,
+        owner_id UNINDEXED,
+        title,
+        content,
+        tags
+      );
+    `);
+  } catch {
+    // FTS5 unavailable in this SQLite build; HybridMemoryEngine falls back to bigram+substring scoring.
+  }
   return db;
 }

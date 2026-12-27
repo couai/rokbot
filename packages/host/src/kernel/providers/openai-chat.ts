@@ -7,6 +7,12 @@
  * `max_tokens` <-> `max_completion_tokens` 400 fallback, and optional-param auto-strip.
  */
 
+import {
+  canonicalJsonStringify,
+  computeSessionPromptCacheKey,
+  isLoopbackBaseUrl,
+  sortToolsDeterministically,
+} from './canonical-json.js';
 import { isValidFunctionName, rejectedOptionalParam } from './model-errors.js';
 import { explicitEffort } from './model-policy.js';
 import {
@@ -39,6 +45,7 @@ const OPTIONAL_PARAMS = [
   'reasoning_effort',
   'thinking',
   'max_completion_tokens',
+  'prompt_cache_key',
 ] as const;
 
 interface PendingToolCall {
@@ -126,7 +133,7 @@ function mapMessages(
             type: 'function',
             function: {
               name: tc.name,
-              arguments: JSON.stringify(tc.arguments),
+              arguments: canonicalJsonStringify(tc.arguments),
             },
             ...(tc.extraContent ? { extra_content: tc.extraContent } : {}),
           }));
@@ -442,7 +449,7 @@ export function createOpenAiChatProvider(
         };
 
         if (req.tools && req.tools.length > 0) {
-          payload.tools = req.tools.map((t) => ({
+          payload.tools = sortToolsDeterministically(req.tools).map((t) => ({
             type: 'function',
             function: {
               name: t.name,
@@ -450,6 +457,25 @@ export function createOpenAiChatProvider(
               parameters: t.parameters,
             },
           }));
+        }
+
+        if (
+          req.promptCache &&
+          !adaptation.dropped.has('prompt_cache_key') &&
+          !isLoopbackBaseUrl(cfg.baseUrl) &&
+          typeof req.metadata?.agentId === 'string' &&
+          req.metadata.agentId.trim().length > 0
+        ) {
+          const sysJoined = req.messages
+            .filter((m): m is Extract<ChatMessage, { role: 'system' }> => m.role === 'system' && Boolean(m.content))
+            .map((m) => m.content)
+            .join('\n\n');
+          payload.prompt_cache_key = computeSessionPromptCacheKey(
+            req.model,
+            sysJoined || undefined,
+            undefined,
+            req.metadata,
+          );
         }
 
         if (level) {

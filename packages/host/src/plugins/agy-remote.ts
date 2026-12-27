@@ -756,17 +756,215 @@ export function buildAgyMountShimScript(
     return p;
   }
 
-  // Strip one-time ?ticket=... AND the BASE mount prefix before Antigravity's router boots
+  // Strip one-time ?ticket=... AND handoff query params AND the BASE mount prefix before Antigravity's router boots
   // so it sees '/' instead of '/plugins/agy-remote/' (avoiding '/plugins/:id' route mismatch).
+  var INIT_HANDOFF_PROMPT = '';
+  var INIT_HANDOFF_ID = '';
   try {
     var cur = new URL(location.href);
+    INIT_HANDOFF_PROMPT = cur.searchParams.get('prompt') || '';
+    INIT_HANDOFF_ID = cur.searchParams.get('handoffId') || '';
     cur.searchParams.delete('ticket');
+    cur.searchParams.delete('prompt');
+    cur.searchParams.delete('handoffId');
     var appPath = stripBase(cur.pathname);
     var clean = appPath + (cur.search || '') + (cur.hash || '');
     if (origReplaceState) {
       origReplaceState(window.history.state, '', clean);
     }
   } catch (e) {}
+
+  // RokBot Handoff auto-prefill + resilient floating banner fallback
+  var lastPrefillKey = '';
+  var activePrefillPrompt = '';
+  var activePrefillId = '';
+  var prefillObserver = null;
+  var prefillTimer = null;
+
+  function findComposerInput() {
+    var candidates = [];
+    var tas = document.querySelectorAll('textarea:not([disabled]):not([readonly])');
+    for (var i = 0; i < tas.length; i++) {
+      var r = tas[i].getBoundingClientRect();
+      if (r.width >= 80 && r.height >= 20) candidates.push(tas[i]);
+    }
+    if (candidates.length > 0) return candidates[candidates.length - 1];
+    var ces = document.querySelectorAll('[contenteditable="true"][role="textbox"], [contenteditable="true"]');
+    for (var j = 0; j < ces.length; j++) {
+      var rc = ces[j].getBoundingClientRect();
+      if (rc.width >= 80 && rc.height >= 20) candidates.push(ces[j]);
+    }
+    return candidates.length > 0 ? candidates[candidates.length - 1] : null;
+  }
+
+  function fillComposerElement(el, text) {
+    if (!el || !text) return false;
+    try {
+      el.focus();
+      if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+        var proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+        var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+        if (setter && setter.set) setter.set.call(el, text);
+        else el.value = text;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      }
+      if (el.isContentEditable) {
+        var sel = window.getSelection();
+        var range = document.createRange();
+        range.selectNodeContents(el);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        var ok = false;
+        try { ok = document.execCommand('insertText', false, text); } catch (e) {}
+        if (!ok) {
+          el.textContent = text;
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+        }
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function removeHandoffBanner() {
+    var old = document.getElementById('rokbot-handoff-bar');
+    if (old && old.parentNode) old.parentNode.removeChild(old);
+  }
+
+  function showHandoffBanner(prompt, handoffId, filled) {
+    try {
+      if (!document.body) return;
+      removeHandoffBanner();
+      var bar = document.createElement('div');
+      bar.id = 'rokbot-handoff-bar';
+      var isDark = document.documentElement.classList.contains('dark') || document.documentElement.dataset.theme === 'dark';
+      bar.setAttribute('style', [
+        'position:fixed',
+        'top:12px',
+        'right:12px',
+        'z-index:2147483000',
+        'display:flex',
+        'align-items:center',
+        'gap:8px',
+        'max-width:min(460px,calc(100vw - 24px))',
+        'padding:8px 10px',
+        'border-radius:12px',
+        'font:12.5px/1.4 -apple-system,BlinkMacSystemFont,"PingFang SC",system-ui,sans-serif',
+        'box-shadow:0 8px 28px rgba(0,0,0,.18)',
+        'border:1px solid ' + (isDark ? 'rgba(255,255,255,.16)' : 'rgba(0,0,0,.12)'),
+        'background:' + (isDark ? 'rgba(24,27,34,.96)' : 'rgba(255,255,255,.97)'),
+        'color:' + (isDark ? '#f3f4f6' : '#111827'),
+      ].join(';'));
+
+      var label = document.createElement('span');
+      label.textContent = (filled ? '已填入交接上下文' : '交接上下文已就绪') + (handoffId ? ' (' + handoffId + ')' : '');
+      label.setAttribute('style', 'font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;');
+
+      var btnStyle = 'appearance:none;border:none;border-radius:8px;padding:4px 9px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;';
+      var fillBtn = document.createElement('button');
+      fillBtn.type = 'button';
+      fillBtn.textContent = '填入输入框';
+      fillBtn.setAttribute('style', btnStyle + 'background:#2563eb;color:#fff;');
+      fillBtn.onclick = function () {
+        var el = findComposerInput();
+        if (el && fillComposerElement(el, prompt)) {
+          label.textContent = '已填入交接上下文' + (handoffId ? ' (' + handoffId + ')' : '');
+        }
+      };
+
+      var copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.textContent = '复制';
+      copyBtn.setAttribute('style', btnStyle + 'background:' + (isDark ? 'rgba(255,255,255,.12)' : 'rgba(0,0,0,.08)') + ';color:inherit;');
+      copyBtn.onclick = function () {
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(prompt).then(function () { copyBtn.textContent = '已复制'; });
+          } else {
+            var tmp = document.createElement('textarea');
+            tmp.value = prompt;
+            document.body.appendChild(tmp);
+            tmp.select();
+            document.execCommand('copy');
+            document.body.removeChild(tmp);
+            copyBtn.textContent = '已复制';
+          }
+        } catch (e) {}
+      };
+
+      var closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.textContent = '×';
+      closeBtn.setAttribute('style', btnStyle + 'background:transparent;color:inherit;opacity:.7;padding:2px 6px;font-size:15px;');
+      closeBtn.onclick = removeHandoffBanner;
+
+      bar.appendChild(label);
+      bar.appendChild(fillBtn);
+      bar.appendChild(copyBtn);
+      bar.appendChild(closeBtn);
+      document.body.appendChild(bar);
+    } catch (e) {}
+  }
+
+  function stopPrefillWatch() {
+    if (prefillObserver) { try { prefillObserver.disconnect(); } catch (e) {} prefillObserver = null; }
+    if (prefillTimer) { clearInterval(prefillTimer); prefillTimer = null; }
+  }
+
+  function applyRokbotPrefill(prompt, handoffId, nonce) {
+    if (!prompt || typeof prompt !== 'string') return;
+    var key = String(nonce || '') + '|' + String(handoffId || '') + '|' + prompt.slice(0, 64);
+    if (key && key === lastPrefillKey) return;
+    lastPrefillKey = key;
+    activePrefillPrompt = prompt;
+    activePrefillId = String(handoffId || '');
+    stopPrefillWatch();
+
+    var tryFill = function () {
+      var el = findComposerInput();
+      if (el && fillComposerElement(el, activePrefillPrompt)) {
+        stopPrefillWatch();
+        showHandoffBanner(activePrefillPrompt, activePrefillId, true);
+        return true;
+      }
+      return false;
+    };
+
+    if (tryFill()) return;
+    showHandoffBanner(activePrefillPrompt, activePrefillId, false);
+    var startedAt = Date.now();
+    try {
+      prefillObserver = new MutationObserver(function () {
+        if (tryFill()) return;
+        if (Date.now() - startedAt > 8000) stopPrefillWatch();
+      });
+      if (document.documentElement) {
+        prefillObserver.observe(document.documentElement, { childList: true, subtree: true });
+      }
+    } catch (e) {}
+    prefillTimer = setInterval(function () {
+      if (tryFill() || Date.now() - startedAt > 8000) stopPrefillWatch();
+    }, 350);
+  }
+
+  window.addEventListener('message', function (ev) {
+    var d = ev && ev.data;
+    if (!d || d.type !== 'rokbot:prefill-prompt') return;
+    if (typeof d.prompt === 'string' && d.prompt.trim()) {
+      applyRokbotPrefill(d.prompt, d.handoffId || '', d.nonce || Date.now());
+    }
+  });
+
+  if (INIT_HANDOFF_PROMPT) {
+    var bootPrefill = function () { applyRokbotPrefill(INIT_HANDOFF_PROMPT, INIT_HANDOFF_ID, 'init'); };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', function () { setTimeout(bootPrefill, 150); }, { once: true });
+    } else {
+      setTimeout(bootPrefill, 150);
+    }
+  }
 
   // Keep browser Back/Forward aligned with the SPA router's unprefixed routes.
   window.addEventListener('popstate', function () {
@@ -1810,6 +2008,7 @@ export class AgyRemoteEventBridge {
     { ts: number; projectId?: string; projectName?: string; title?: string; workspace?: string }
   >();
   private readonly warnLastAt = new Map<string, number>();
+  private readonly pollBackoffUntil = new Map<string, number>();
   private readonly recentDispatchedEvents = new Map<string, number>();
   private backoffMs = 3_000;
 
@@ -2111,10 +2310,12 @@ export class AgyRemoteEventBridge {
       }
     }
     this.tunnelSseControllers.clear();
+    this.pollBackoffUntil.clear();
   }
 
   /** Run an immediate trajectory poll cycle (awaits any in-flight poll first). */
   async pollNow(): Promise<void> {
+    this.pollBackoffUntil.clear();
     if (this.pollPromise) {
       await this.pollPromise.catch(() => undefined);
     }
@@ -2164,8 +2365,17 @@ export class AgyRemoteEventBridge {
 
   private async pollTargetTrajectories(target: AgyBridgeTarget): Promise<void> {
     if (this.stopped) return;
+    if (
+      target.kind === 'tunnel' &&
+      (!target.session.info.hubOnline || target.session.ws.readyState !== target.session.ws.OPEN)
+    ) {
+      return;
+    }
+    const backoffUntil = this.pollBackoffUntil.get(target.key) ?? 0;
+    if (backoffUntil > Date.now()) return;
     try {
       const trajMap = await getAllCascadeTrajectoriesWithRpc(this.createRpcCaller(target), 4_000);
+      this.pollBackoffUntil.delete(target.key);
       const now = Date.now();
       const targetInitialized = this.initializedTargets.has(target.key);
       for (const [id, info] of Object.entries(trajMap)) {
@@ -2214,10 +2424,21 @@ export class AgyRemoteEventBridge {
       this.initializedTargets.add(target.key);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (target.kind === 'tunnel' && !target.session.info.hubOnline && /offline|503/i.test(msg)) {
+      if (
+        target.kind === 'tunnel' &&
+        (!target.session.info.hubOnline ||
+          target.session.ws.readyState !== target.session.ws.OPEN ||
+          /desktop hub is offline|tunnel disconnected|tunnel closed|offline|503/i.test(msg))
+      ) {
         return;
       }
-      this.warnThrottled(`poll:${target.key}`, `pollTrajectories failed (${target.key})`, err);
+      const isUnreachable = /ECONNREFUSED|ECONNRESET|ETIMEDOUT|socket hang up|fetch failed/i.test(msg);
+      if (isUnreachable) {
+        this.pollBackoffUntil.set(target.key, Date.now() + 30_000);
+        this.warnThrottled(`poll:${target.key}`, `pollTrajectories failed (${target.key})`, err, 15 * 60_000);
+        return;
+      }
+      this.warnThrottled(`poll:${target.key}`, `pollTrajectories failed (${target.key})`, err, 5 * 60_000);
     }
   }
 
@@ -2282,7 +2503,7 @@ export class AgyRemoteEventBridge {
   private ensureTunnelSse(target: Extract<AgyBridgeTarget, { kind: 'tunnel' }>): void {
     if (this.stopped || !this.runtime) return;
     if (this.tunnelSseControllers.has(target.key)) return;
-    if (target.session.ws.readyState !== target.session.ws.OPEN) return;
+    if (target.session.ws.readyState !== target.session.ws.OPEN || !target.session.info.hubOnline) return;
 
     const ctrl = new AbortController();
     this.tunnelSseControllers.set(target.key, ctrl);
@@ -2304,16 +2525,28 @@ export class AgyRemoteEventBridge {
       })
       .then(() => {
         if (streamStatus !== 200 && !ctrl.signal.aborted) {
+          if (streamStatus === 503 && !target.session.info.hubOnline) {
+            return;
+          }
           this.warnThrottled(
             `sse:${target.key}`,
             `tunnel SSE /__agy_events returned HTTP ${streamStatus} (${target.key})`,
+            undefined,
+            15 * 60_000,
           );
         }
       })
       .catch((err) => {
-        if (!ctrl.signal.aborted && !this.stopped) {
-          this.warnThrottled(`sse:${target.key}`, `tunnel SSE /__agy_events error (${target.key})`, err);
+        if (ctrl.signal.aborted || this.stopped) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (
+          target.session.ws.readyState !== target.session.ws.OPEN ||
+          !target.session.info.hubOnline ||
+          /tunnel disconnected|tunnel closed|desktop hub is offline|aborted/i.test(msg)
+        ) {
+          return;
         }
+        this.warnThrottled(`sse:${target.key}`, `tunnel SSE /__agy_events error (${target.key})`, err, 15 * 60_000);
       })
       .finally(() => {
         if (this.tunnelSseControllers.get(target.key) === ctrl) {

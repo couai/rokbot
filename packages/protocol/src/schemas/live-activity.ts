@@ -44,6 +44,10 @@ export const LiveActivitySnapshotSchema = z.object({
   caption: z.string().max(240).optional(),
   progress: LiveActivityProgressSchema.optional(),
   runningWorkers: z.number().int().min(0).optional(),
+  lane: z.enum(['main', 'worker', 'hybrid']).optional(),
+  badgeLabel: z.string().max(40).optional(),
+  workerModel: z.string().max(80).optional(),
+  canSkipStep: z.boolean().optional(),
   pendingApproval: LiveActivityApprovalSchema.optional(),
   startedAtMs: z.number().int().nonnegative(),
   updatedAtMs: z.number().int().nonnegative(),
@@ -74,10 +78,18 @@ export function buildRunLiveActivitySnapshot(input: {
   avatarShape?: string;
   avatarColor?: string;
   summary?: string;
+  caption?: string;
   phase?: string;
   done?: number;
   total?: number;
   runningWorkers?: number;
+  runningJobs?: number;
+  lane?: 'main' | 'worker' | 'hybrid';
+  badgeLabel?: string;
+  workerModel?: string;
+  canSkipStep?: boolean;
+  goalRound?: number;
+  goalMaxRounds?: number;
   isRunning: boolean;
   startedAtMs: number;
   updatedAtMs?: number;
@@ -85,36 +97,70 @@ export function buildRunLiveActivitySnapshot(input: {
   const done = Math.max(0, Math.floor(input.done ?? 0));
   const total = Math.max(0, Math.floor(input.total ?? 0));
   const runningWorkers = Math.max(0, Math.floor(input.runningWorkers ?? 0));
+  const runningJobs = Math.max(0, Math.floor(input.runningJobs ?? 0));
+  const activeWorkers = runningWorkers + runningJobs;
   const hasRatio = total > 0;
+  const hasGoalRatio =
+    !hasRatio &&
+    typeof input.goalRound === 'number' &&
+    typeof input.goalMaxRounds === 'number' &&
+    input.goalMaxRounds > 0;
   const percent = hasRatio ? Math.min(100, Math.round((done / total) * 100)) : undefined;
 
   const rawPhase = (input.phase ?? '').toLowerCase();
-  const phase: LiveActivityPhase = !input.isRunning && runningWorkers === 0
-    ? rawPhase === 'error'
-      ? 'error'
-      : 'done'
-    : runningWorkers > 0
-      ? 'subagents'
-      : rawPhase.includes('tool') || rawPhase.includes('exec') || rawPhase.includes('cmd')
-        ? 'tool'
-        : 'thinking';
+  const phase: LiveActivityPhase =
+    !input.isRunning && activeWorkers === 0
+      ? rawPhase === 'error'
+        ? 'error'
+        : 'done'
+      : rawPhase === 'waiting_approval'
+        ? 'waiting_approval'
+        : activeWorkers > 0
+          ? 'subagents'
+          : rawPhase.includes('tool') || rawPhase.includes('exec') || rawPhase.includes('cmd') || rawPhase.includes('live_step')
+            ? 'tool'
+            : 'thinking';
 
   const shortText =
     phase === 'done'
       ? '已完成'
       : phase === 'error'
         ? '出错了'
-        : hasRatio
-          ? formatLiveActivityShortText(`${done}/${total}`)
-          : runningWorkers > 0
-            ? formatLiveActivityShortText(`${runningWorkers} 任务`)
-            : '运行中';
+        : phase === 'waiting_approval'
+          ? '待确认'
+          : hasRatio
+            ? formatLiveActivityShortText(`${done}/${total}`)
+            : hasGoalRatio
+              ? formatLiveActivityShortText(`${Math.max(0, Math.floor(input.goalRound!))}/${Math.floor(input.goalMaxRounds!)}`)
+              : activeWorkers > 0
+                ? formatLiveActivityShortText(`${activeWorkers} 后台`)
+                : '运行中';
 
   const headline = (input.summary?.trim() || (phase === 'done' ? '任务已完成' : '正在处理中…')).slice(0, 160);
+  const resolvedLane =
+    input.lane ??
+    (input.isRunning && activeWorkers > 0
+      ? 'hybrid'
+      : activeWorkers > 0
+        ? 'worker'
+        : 'main');
+  const resolvedBadge =
+    input.badgeLabel?.trim() ||
+    (phase === 'waiting_approval'
+      ? '待你确认'
+      : resolvedLane === 'worker'
+        ? '后台执行 · 主聊可用'
+        : resolvedLane === 'hybrid'
+          ? '主聊 + 后台协同'
+          : phase === 'tool'
+            ? '实时执行'
+            : hasGoalRatio
+              ? `目标 ${Math.max(0, Math.floor(input.goalRound!))}/${Math.floor(input.goalMaxRounds!)}`
+              : undefined);
 
   return {
     activityId: `run:${input.agentId}`,
-    kind: 'agent_run',
+    kind: phase === 'waiting_approval' ? 'approval' : 'agent_run',
     agentId: input.agentId,
     agentName: input.agentName || input.agentId,
     ...(input.avatarShape ? { avatarShape: input.avatarShape } : {}),
@@ -122,8 +168,13 @@ export function buildRunLiveActivitySnapshot(input: {
     phase,
     shortText,
     headline,
+    ...(input.caption?.trim() ? { caption: input.caption.trim().slice(0, 240) } : {}),
     ...(hasRatio ? { progress: { done, total, percent } } : {}),
-    ...(runningWorkers > 0 ? { runningWorkers } : {}),
+    ...(activeWorkers > 0 ? { runningWorkers: activeWorkers } : {}),
+    lane: resolvedLane,
+    ...(resolvedBadge ? { badgeLabel: resolvedBadge.slice(0, 40) } : {}),
+    ...(input.workerModel?.trim() ? { workerModel: input.workerModel.trim().slice(0, 80) } : {}),
+    ...(typeof input.canSkipStep === 'boolean' ? { canSkipStep: input.canSkipStep } : {}),
     startedAtMs: Math.max(0, Math.floor(input.startedAtMs)),
     updatedAtMs: Math.max(0, Math.floor(input.updatedAtMs ?? Date.now())),
     deepLink: buildLiveActivityDeepLink(input.agentId),

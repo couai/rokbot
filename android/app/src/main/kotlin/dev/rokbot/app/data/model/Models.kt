@@ -126,15 +126,37 @@ data class PendingAction(
 )
 
 @Serializable
+data class ActiveProgressLiveStep(
+    val stepIndex: Int = 0,
+    val toolName: String? = null,
+    val detail: String? = null,
+    val startedAtMs: Long = 0L
+)
+
+@Serializable
 data class ActiveProgress(
     val title: String? = null,
     val summary: String? = null,
     val status: String? = null,
     val phase: String? = null,
+    val kind: String? = null,
+    val lane: String? = null,
+    val workerModel: String? = null,
     val percent: Int? = null,
     val done: Int? = null,
     val total: Int? = null,
     val runningWorkers: Int? = null,
+    val runningJobs: Int? = null,
+    val pendingApprovals: Int? = null,
+    val planStatus: String? = null,
+    val planTitle: String? = null,
+    val goalStatus: String? = null,
+    val goalObjective: String? = null,
+    val goalRound: Int? = null,
+    val goalMaxRounds: Int? = null,
+    val touchedFilesCount: Int? = null,
+    val lastVerificationPassed: Boolean? = null,
+    val liveStep: ActiveProgressLiveStep? = null,
     val currentStep: String? = null
 )
 
@@ -253,7 +275,11 @@ data class AttachmentRef(
     val transcript: String? = null,
     val durationMs: Long? = null,
     @SerialName("duration_ms") val durationMsSnake: Long? = null,
-    val peaks: List<Float>? = null
+    val peaks: List<Float>? = null,
+    val audioStatus: String? = null,
+    @SerialName("audio_status") val audioStatusSnake: String? = null,
+    val audioError: String? = null,
+    @SerialName("audio_error") val audioErrorSnake: String? = null
 ) {
     val resolvedPath: String?
         get() = path ?: filePath ?: filePathSnake ?: url ?: imageUrl ?: imageUrlSnake ?: dataUrl
@@ -278,6 +304,10 @@ data class AttachmentRef(
 
     val resolvedSizeBytes: Long? get() = sizeBytes ?: sizeBytesSnake
     val resolvedDurationMs: Long? get() = durationMs ?: durationMsSnake
+    val resolvedAudioStatus: String?
+        get() = (audioStatus ?: audioStatusSnake)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+    val resolvedAudioError: String?
+        get() = (audioError ?: audioErrorSnake)?.trim()?.takeIf { it.isNotEmpty() }
 }
 
 @Serializable
@@ -434,7 +464,11 @@ data class TranscriptEntry(
                 sizeBytes = obj["sizeBytes"]?.longVal ?: obj["size_bytes"]?.longVal,
                 transcript = obj["transcript"]?.str,
                 durationMs = obj["durationMs"]?.longVal ?: obj["duration_ms"]?.longVal,
-                peaks = (obj["peaks"] as? JsonArray)?.mapNotNull { it.floatVal }
+                peaks = (obj["peaks"] as? JsonArray)?.mapNotNull { it.floatVal },
+                audioStatus = obj["audioStatus"]?.str,
+                audioStatusSnake = obj["audio_status"]?.str,
+                audioError = obj["audioError"]?.str,
+                audioErrorSnake = obj["audio_error"]?.str
             )
         }
 
@@ -606,6 +640,7 @@ data class HostSettings(
     val notifications: NotificationsSettings = NotificationsSettings(),
     val autoReviewInstructions: AutoReviewInstructions = AutoReviewInstructions(),
     val localToolPermission: String = "ask",
+    val localToolPermissionByMachineId: Map<String, String> = emptyMap(),
     @Serializable(with = LenientBooleanSerializer::class)
     val highRiskCommandApprovalEnabled: Boolean = true,
     @Serializable(with = LenientBooleanSerializer::class)
@@ -1050,7 +1085,8 @@ data class ComputerNodeInfo(
     val connected: Boolean = false,
     val platform: String = "",
     val capabilities: List<String> = emptyList(),
-    val diskPressure: BoxDiskPressure? = null
+    val diskPressure: BoxDiskPressure? = null,
+    val localToolPermission: String? = null
 )
 
 @Serializable
@@ -1390,6 +1426,22 @@ data class VoiceCallNudgeEvent(
     val reason: String? = null,
     val label: String? = null,
     val receivedAtMs: Long = System.currentTimeMillis()
+)
+
+data class IncomingVoiceCallEvent(
+    val callId: String,
+    val agentId: String,
+    val agentName: String? = null,
+    val agentTitle: String? = null,
+    val avatarColor: String? = null,
+    val avatarShape: String? = null,
+    val avatarStyle: String? = null,
+    val avatarUrl: String? = null,
+    val reason: String? = null,
+    val openingLine: String? = null,
+    val urgent: Boolean = false,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val expiresAtMs: Long = System.currentTimeMillis() + 45_000L
 )
 
 @Serializable

@@ -196,6 +196,9 @@ export const COMMON_PROVIDER_CATALOG: readonly CommonProviderPreset[] = [
     iconKey: 'perplexity',
     apiFormat: 'openai',
     baseUrl: 'https://api.perplexity.ai',
+    defaultHeaders: {
+      'X-Pplx-Integration': 'rokbot',
+    },
     requiresKey: true,
     models: ['sonar-pro', 'sonar'],
     badge: 'Search',
@@ -839,4 +842,38 @@ export function findCommonProviderByBaseUrl(baseUrl?: string | null): CommonProv
   } catch {
     return COMMON_PROVIDER_CATALOG.find((p) => low.includes(p.id));
   }
+}
+
+export function resolveCommonProviderDefaultHeaders(
+  baseUrl?: string | null,
+  extraBaseUrls?: readonly (string | null | undefined)[],
+): Record<string, string> {
+  const candidates = [baseUrl, ...(extraBaseUrls ?? [])].filter(
+    (u): u is string => typeof u === 'string' && u.trim().length > 0,
+  );
+  const merged: Record<string, string> = {};
+  for (const raw of candidates) {
+    const preset = findCommonProviderByBaseUrl(raw);
+    if (preset?.defaultHeaders) {
+      Object.assign(merged, preset.defaultHeaders);
+    }
+  }
+  return merged;
+}
+
+export function mergeProviderHeaders(
+  defaultHeaders?: Record<string, string>,
+  overrideHeaders?: Record<string, string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const overrideLower = new Set(Object.keys(overrideHeaders ?? {}).map((k) => k.toLowerCase()));
+  for (const [k, v] of Object.entries(defaultHeaders ?? {})) {
+    if (!overrideLower.has(k.toLowerCase())) {
+      out[k] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(overrideHeaders ?? {})) {
+    out[k] = v;
+  }
+  return out;
 }

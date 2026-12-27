@@ -185,14 +185,14 @@ export const MEDIA_PROVIDER_REGISTRY: readonly MediaProviderDescriptor[] = [
     probe: { strategy: 'openrouter-key-or-models', require2xx: true },
     tts: {
       protocol: 'openai-speech',
-      defaultVoice: 'default',
+      defaultVoice: '',
       supportsManualVoiceInput: true,
       supportsVoiceFetch: true,
       voiceFetchAdapter: 'openrouter',
       voiceInputLabel: 'Default Voice (Voice ID / Reference ID)',
       voiceInputLabelZh: '当前默认音色 (Voice ID / Reference ID)',
-      voiceInputPlaceholder: 'Enter model voice or reference_id (or pick from saved list)',
-      voiceInputPlaceholderZh: '输入模型支持的音色或 reference_id（或从下方列表点选）',
+      voiceInputPlaceholder: 'Leave empty for model default, or enter Voice ID / Reference ID',
+      voiceInputPlaceholderZh: '留空使用模型默认音色，或输入 Voice ID / Reference ID',
       extraHeaders: { 'HTTP-Referer': 'https://rokbot.dev', 'X-Title': 'RokBot' },
     },
     stt: {

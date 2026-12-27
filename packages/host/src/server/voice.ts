@@ -4,6 +4,8 @@ import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { EventBus } from '../events/bus.js';
+import type { PushDispatcher } from '../notifications/push.js';
+import { VoiceScreenTimeline } from '../kernel/engine/index.js';
 import type { AgentKernel } from '../kernel/kernel.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { HostDatabase } from '../storage/db.js';
@@ -96,6 +98,56 @@ export function computePcm16Rms(pcm: Buffer): number {
     sumSq += sample * sample;
   }
   return Math.sqrt(sumSq / sampleCount);
+}
+
+/**
+ * Trim excess trailing silence from captured barge-in frames while keeping up to
+ * 300ms (15 frames @ 20ms) after the last active frame. Falls back to returning
+ * all frames unchanged if none exceed the floor so quiet speech still reaches STT.
+ */
+function trimTrailingSilenceFrames(frames: Buffer[], silenceThreshold: number): Buffer[] {
+  const activeFloor = Math.max(0.002, silenceThreshold * 0.5);
+  let lastActiveIdx = -1;
+  for (let i = frames.length - 1; i >= 0; i--) {
+    if (computePcm16Rms(frames[i]!) >= activeFloor) {
+      lastActiveIdx = i;
+      break;
+    }
+  }
+  if (lastActiveIdx < 0) return frames;
+  return frames.slice(0, Math.min(frames.length, lastActiveIdx + 1 + 15));
+}
+
+/**
+ * Normalize quiet mono PCM16LE speech buffers before STT so normal-distance
+ * Windows WASAPI recordings are not dropped as silence, while leaving loud
+ * speech and digital silence untouched.
+ */
+export function normalizePcm16ForStt(pcm: Buffer): Buffer {
+  const sampleCount = Math.floor(pcm.length / 2);
+  if (sampleCount <= 0) return pcm;
+
+  let sumSq = 0;
+  let peak = 0;
+  for (let i = 0; i < sampleCount; i++) {
+    const sample = pcm.readInt16LE(i * 2) / 32768;
+    sumSq += sample * sample;
+    const abs = Math.abs(sample);
+    if (abs > peak) peak = abs;
+  }
+  const rms = Math.sqrt(sumSq / sampleCount);
+  if (rms < 0.001 || peak < 0.004) return pcm;
+  if (rms >= 0.09 || peak >= 0.65) return pcm;
+
+  const gain = Math.min(10.0, 0.11 / rms, 0.85 / peak);
+  if (gain <= 1.15) return pcm;
+
+  const out = Buffer.allocUnsafe(sampleCount * 2);
+  for (let i = 0; i < sampleCount; i++) {
+    const scaled = Math.round(pcm.readInt16LE(i * 2) * gain);
+    out.writeInt16LE(Math.max(-32768, Math.min(32767, scaled)), i * 2);
+  }
+  return out;
 }
 
 function normalizeVadThreshold(raw: unknown, fallback: number): number {
@@ -245,13 +297,216 @@ export function isValidMp3Buffer(buf: Buffer): boolean {
   return false;
 }
 
+const MP3_BITRATES_V1_L1 = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0];
+const MP3_BITRATES_V1_L2 = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0];
+const MP3_BITRATES_V1_L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+const MP3_BITRATES_V2_L1 = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0];
+const MP3_BITRATES_V2_L23 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+
+const MP3_SAMPLE_RATES: Record<number, readonly [number, number, number]> = {
+  3: [44100, 48000, 32000], // MPEG 1
+  2: [22050, 24000, 16000], // MPEG 2
+  0: [11025, 12000, 8000], // MPEG 2.5
+};
+
+interface ParsedMpegFrameHeader {
+  version: number;
+  layer: number;
+  bitrateBps: number;
+  sampleRate: number;
+  samplesPerFrame: number;
+  frameLength: number;
+  isMono: boolean;
+}
+
+function parseMpegFrameHeader(buf: Buffer, offset: number): ParsedMpegFrameHeader | null {
+  if (offset + 4 > buf.length) return null;
+  const b0 = buf[offset]!;
+  const b1 = buf[offset + 1]!;
+  const b2 = buf[offset + 2]!;
+  const b3 = buf[offset + 3]!;
+  if (b0 !== 0xff || (b1 & 0xe0) !== 0xe0) return null;
+
+  const version = (b1 >> 3) & 0x03; // 3=MPEG1, 2=MPEG2, 0=MPEG2.5, 1=reserved
+  const layer = (b1 >> 1) & 0x03; // 3=L1, 2=L2, 1=L3, 0=reserved
+  const bitrateIdx = (b2 >> 4) & 0x0f;
+  const sampleRateIdx = (b2 >> 2) & 0x03;
+  const padding = (b2 >> 1) & 0x01;
+  const isMono = ((b3 >> 6) & 0x03) === 3;
+
+  if (version === 1 || layer === 0 || bitrateIdx === 0 || bitrateIdx === 15 || sampleRateIdx === 3) {
+    return null;
+  }
+  const srTable = MP3_SAMPLE_RATES[version];
+  if (!srTable) return null;
+  const sampleRate = srTable[sampleRateIdx]!;
+
+  const bitrateTable =
+    version === 3
+      ? layer === 3
+        ? MP3_BITRATES_V1_L1
+        : layer === 2
+          ? MP3_BITRATES_V1_L2
+          : MP3_BITRATES_V1_L3
+      : layer === 3
+        ? MP3_BITRATES_V2_L1
+        : MP3_BITRATES_V2_L23;
+  const bitrateKbps = bitrateTable[bitrateIdx]!;
+  if (bitrateKbps <= 0) return null;
+  const bitrateBps = bitrateKbps * 1000;
+
+  const samplesPerFrame = layer === 3 ? 384 : layer === 2 || version === 3 ? 1152 : 576;
+  const frameLength =
+    layer === 3
+      ? (Math.floor((12 * bitrateBps) / sampleRate) + padding) * 4
+      : Math.floor(((samplesPerFrame / 8) * bitrateBps) / sampleRate) + padding;
+  if (frameLength < 4) return null;
+
+  return { version, layer, bitrateBps, sampleRate, samplesPerFrame, frameLength, isMono };
+}
+
+export function parseMp3DurationMs(buf: Buffer): number | null {
+  if (buf.length < 4) return null;
+  let audioStart = 0;
+  // Skip leading ID3v2 tag(s)
+  while (
+    audioStart + 10 <= buf.length &&
+    buf[audioStart] === 0x49 &&
+    buf[audioStart + 1] === 0x44 &&
+    buf[audioStart + 2] === 0x33
+  ) {
+    const flags = buf[audioStart + 5]!;
+    const tagSize =
+      ((buf[audioStart + 6]! & 0x7f) << 21) |
+      ((buf[audioStart + 7]! & 0x7f) << 14) |
+      ((buf[audioStart + 8]! & 0x7f) << 7) |
+      (buf[audioStart + 9]! & 0x7f);
+    audioStart += 10 + tagSize + (flags & 0x10 ? 10 : 0);
+  }
+  if (audioStart >= buf.length) return null;
+
+  let audioEnd = buf.length;
+  // Exclude trailing ID3v1 tag if present
+  if (
+    audioEnd - audioStart >= 128 &&
+    buf[audioEnd - 128] === 0x54 &&
+    buf[audioEnd - 127] === 0x41 &&
+    buf[audioEnd - 126] === 0x47
+  ) {
+    audioEnd -= 128;
+  }
+  if (audioEnd - audioStart < 4) return null;
+
+  const scanLimit = Math.min(audioEnd - 4, audioStart + 4096);
+  let firstOffset = -1;
+  let firstHeader: ParsedMpegFrameHeader | null = null;
+  for (let i = audioStart; i <= scanLimit; i++) {
+    const hdr = parseMpegFrameHeader(buf, i);
+    if (!hdr) continue;
+    // Check Xing / Info / VBRI headers on Layer III first frame
+    if (hdr.layer === 1) {
+      const sideInfoSize = hdr.version === 3 ? (hdr.isMono ? 17 : 32) : hdr.isMono ? 9 : 17;
+      const xingOffset = i + 4 + sideInfoSize;
+      if (xingOffset + 12 <= audioEnd) {
+        const tag = buf.toString('ascii', xingOffset, xingOffset + 4);
+        if (tag === 'Xing' || tag === 'Info') {
+          const flags = buf.readUInt32BE(xingOffset + 4);
+          if ((flags & 0x01) !== 0) {
+            const totalFrames = buf.readUInt32BE(xingOffset + 8);
+            if (totalFrames > 0) {
+              return Math.max(250, Math.round(((totalFrames * hdr.samplesPerFrame) / hdr.sampleRate) * 1000));
+            }
+          }
+        }
+      }
+      const vbriOffset = i + 4 + 32;
+      if (vbriOffset + 18 <= audioEnd && buf.toString('ascii', vbriOffset, vbriOffset + 4) === 'VBRI') {
+        const totalFrames = buf.readUInt32BE(vbriOffset + 14);
+        if (totalFrames > 0) {
+          return Math.max(250, Math.round(((totalFrames * hdr.samplesPerFrame) / hdr.sampleRate) * 1000));
+        }
+      }
+    }
+
+    // Confirm sync with a valid second frame (or exact single-frame payload)
+    const nextPos = i + hdr.frameLength;
+    if (nextPos === audioEnd || (nextPos + 4 <= audioEnd && parseMpegFrameHeader(buf, nextPos) !== null)) {
+      firstOffset = i;
+      firstHeader = hdr;
+      break;
+    }
+  }
+
+  if (firstOffset < 0 || !firstHeader) return null;
+
+  let pos = firstOffset;
+  let totalSec = 0;
+  let frames = 0;
+  let consistentBitrate = firstHeader.bitrateBps;
+  let isCbr = true;
+
+  while (pos + 4 <= audioEnd && frames < 50_000) {
+    const hdr = parseMpegFrameHeader(buf, pos);
+    if (!hdr) break;
+    if (pos + hdr.frameLength > audioEnd) break;
+    totalSec += hdr.samplesPerFrame / hdr.sampleRate;
+    if (hdr.bitrateBps !== consistentBitrate) isCbr = false;
+    pos += hdr.frameLength;
+    frames += 1;
+  }
+
+  const totalAudioBytes = audioEnd - firstOffset;
+  if (frames === 0 || totalAudioBytes <= 0) return null;
+  const bytesWalked = pos - firstOffset;
+  if (bytesWalked >= totalAudioBytes * 0.85) {
+    return Math.max(250, Math.round(totalSec * 1000));
+  }
+  if (frames >= 2 && isCbr && consistentBitrate > 0) {
+    return Math.max(250, Math.round(((totalAudioBytes * 8) / consistentBitrate) * 1000));
+  }
+  return null;
+}
+
 export function estimateMp3DurationMs(buf: Buffer, text: string, speed = 1.0): number {
   if (buf.length > 0) {
-    // rokbot-tts emits ~48kbps mono MP3 (~6000 bytes/sec)
+    const parsed = parseMp3DurationMs(buf);
+    if (parsed !== null) return parsed;
+    // Fallback when buffer is non-MPEG or lacks valid sync headers (~48kbps mono MP3).
     return Math.max(250, Math.round((buf.length / 6000) * 1000));
   }
   const cleanLen = Math.max(1, text.trim().length);
   return Math.max(250, Math.round((cleanLen * 90) / Math.max(0.5, speed)));
+}
+
+const SPOKEN_CJK_RE = /[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+
+export function estimateSpokenVoiceDurationMs(text: string, speed = 1.0): number {
+  const clean = text.trim();
+  if (!clean) return 1000;
+  let cjkCount = 0;
+  let nonCjkChars = 0;
+  for (const ch of clean) {
+    if (/\s/.test(ch)) continue;
+    if (SPOKEN_CJK_RE.test(ch)) {
+      cjkCount += 1;
+    } else {
+      nonCjkChars += 1;
+    }
+  }
+  const wordCount =
+    nonCjkChars > 0
+      ? clean.split(/\s+/).filter((part) => {
+          for (const ch of part) {
+            if ((ch.codePointAt(0) ?? 0) < 0x2e80 && /[A-Za-z0-9]/.test(ch)) return true;
+          }
+          return false;
+        }).length
+      : 0;
+  const cjkMs = cjkCount * 240;
+  const wordMs = Math.max(wordCount * 380, nonCjkChars * 75);
+  const clampedSpeed = Number.isFinite(speed) ? Math.max(0.5, Math.min(2.0, speed)) : 1.0;
+  const rawMs = (cjkMs + wordMs) / clampedSpeed;
+  return Math.min(600_000, Math.max(1000, Math.round(rawMs)));
 }
 
 const CJK_DIGIT_MAP: Record<string, number> = {
@@ -339,35 +594,76 @@ export function stripAssistantEchoFromTranscript(transcript: string, recentAssis
   const trimmed = transcript.trim();
   if (!trimmed || !recentAssistantText.trim()) return trimmed;
   const normAssistant = normalizeForEchoMatch(recentAssistantText);
-  const normFull = normalizeForEchoMatch(trimmed);
-  if (!normAssistant || !normFull) return trimmed;
+  if (!normAssistant) return trimmed;
 
-  if (isEligibleEchoClause(normFull) && computeEchoOverlapScore(normFull, normAssistant) >= 0.7) {
-    return '';
-  }
-
-  // Split by strong sentence terminators (grouping runs like "……", "...", "？！") while keeping terminators attached.
-  const clauses = (trimmed.match(/[^。！？!?…\n]+(?:[。！？!?…\n]+|$)/gu) ?? [trimmed])
+  // Split by strong sentence terminators FIRST so a long echo prefix followed by a short user barge-in is never dropped wholesale.
+  const strongClauses = (trimmed.match(/[^。！？!?…\n]+(?:[。！？!?…\n]+|$)/gu) ?? [trimmed])
     .map((c) => c.trim())
     .filter(Boolean);
-  if (clauses.length <= 1) return trimmed;
 
-  let dropCount = 0;
-  while (dropCount < clauses.length) {
-    const normClause = normalizeForEchoMatch(clauses[dropCount]!);
-    if (!isEligibleEchoClause(normClause)) break;
-    if (computeEchoOverlapScore(normClause, normAssistant) >= 0.65) {
-      dropCount += 1;
-    } else {
-      break;
+  let current = trimmed;
+  if (strongClauses.length > 1) {
+    let dropCount = 0;
+    while (dropCount < strongClauses.length) {
+      const normClause = normalizeForEchoMatch(strongClauses[dropCount]!);
+      if (!isEligibleEchoClause(normClause)) break;
+      if (computeEchoOverlapScore(normClause, normAssistant) >= 0.65) {
+        dropCount += 1;
+      } else {
+        break;
+      }
+    }
+    if (dropCount >= strongClauses.length) return '';
+    if (dropCount > 0) {
+      current = strongClauses
+        .slice(dropCount)
+        .join(' ')
+        .replace(/^[。！？!?….,，、\s]+/u, '')
+        .trim();
     }
   }
-  if (dropCount === 0) return trimmed;
-  return clauses
-    .slice(dropCount)
-    .join(' ')
-    .replace(/^[。！？!?….,，、\s]+/u, '')
-    .trim();
+
+  const normCurr = normalizeForEchoMatch(current);
+  if (!normCurr) return '';
+  if (!isEligibleEchoClause(normCurr) || computeEchoOverlapScore(normCurr, normAssistant) < 0.7) {
+    return current;
+  }
+
+  // Rescue non-echo trailing user barge-in clauses separated by soft punctuation (e.g. comma).
+  const softClauses = (current.match(/[^,，、;；]+(?:[,，、;；]+|$)/gu) ?? [current])
+    .map((c) => c.trim())
+    .filter(Boolean);
+  if (softClauses.length > 1) {
+    let softDrop = 0;
+    while (softDrop < softClauses.length) {
+      const normSub = normalizeForEchoMatch(softClauses[softDrop]!);
+      if (!normSub) {
+        softDrop += 1;
+        continue;
+      }
+      const isEchoSub = isEligibleEchoClause(normSub)
+        ? computeEchoOverlapScore(normSub, normAssistant) >= 0.65
+        : normAssistant.includes(normSub);
+      if (isEchoSub) {
+        softDrop += 1;
+      } else {
+        break;
+      }
+    }
+    if (softDrop < softClauses.length) {
+      const tail = softClauses
+        .slice(softDrop)
+        .join(' ')
+        .replace(/^[,，、;；。！？!?….\s]+/u, '')
+        .trim();
+      const normTail = normalizeForEchoMatch(tail);
+      if (normTail.length >= 2 && computeEchoOverlapScore(normTail, normAssistant) < 0.45) {
+        return tail;
+      }
+    }
+  }
+
+  return '';
 }
 
 /**
@@ -621,6 +917,27 @@ export interface VoiceCallRecord {
   createdAtMs: number;
 }
 
+export interface IncomingVoiceCall {
+  callId: string;
+  agentId: string;
+  userId: string;
+  agentName?: string;
+  agentTitle?: string;
+  avatarColor?: string;
+  avatarShape?: string;
+  avatarStyle?: string;
+  avatarUrl?: string | null;
+  reason?: string;
+  openingLine?: string;
+  urgent?: boolean;
+  status: 'ringing' | 'accepted' | 'declined' | 'missed' | 'cancelled';
+  createdAtMs: number;
+  expiresAtMs: number;
+  acceptedByDeviceId?: string | null;
+}
+
+const INCOMING_CALL_RING_TIMEOUT_MS = 45_000;
+
 interface PendingVoiceSession {
   secret: string;
   callId: string;
@@ -630,6 +947,8 @@ interface PendingVoiceSession {
   audioProcessing: string;
   voice: NormalizedVoicePreference;
   expiresAtMs: number;
+  openingLine?: string;
+  callReason?: string;
 }
 
 interface ActiveAgentCall {
@@ -640,7 +959,12 @@ interface ActiveAgentCall {
   ws: WebSocket;
   voice: NormalizedVoicePreference;
   onTransferred?: (toAgentId: string) => void;
-  onMainThreadNotice?: (notice: { kind: 'approval-needed' | 'task-completed'; summary: string }) => void;
+  onMainThreadNotice?: (notice: {
+    kind: 'approval-needed' | 'task-completed' | 'task-failed';
+    summary: string;
+    subagentId?: string;
+    origin?: 'voice' | 'main';
+  }) => void;
 }
 
 export function normalizeVoicePreference(
@@ -794,17 +1118,253 @@ function mergeVoiceCallTurns(
 }
 
 export class VoiceGateway {
-  private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
+  private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
   private readonly pending = new Map<string, PendingVoiceSession>();
   private readonly activeCallsByDevice = new Map<string, { callId: string; agentId: string; startedAt: number; ws: WebSocket }>();
   private readonly activeCallsByAgent = new Map<string, ActiveAgentCall>();
+  private readonly incomingCallsById = new Map<string, IncomingVoiceCall>();
+  private readonly incomingCallTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(
     private readonly db: HostDatabase,
     private readonly bus?: EventBus,
     private readonly kernel?: AgentKernel,
     private readonly fetchImpl?: FetchLike,
+    private readonly push?: PushDispatcher,
   ) {}
+
+  private clearIncomingCallTimer(callId: string): void {
+    const t = this.incomingCallTimers.get(callId);
+    if (t) {
+      clearTimeout(t);
+      this.incomingCallTimers.delete(callId);
+    }
+  }
+
+  private pruneExpiredIncomingCalls(now = Date.now()): void {
+    for (const [id, call] of this.incomingCallsById) {
+      if (call.status !== 'ringing' && now - call.expiresAtMs > 5 * 60_000) {
+        this.incomingCallsById.delete(id);
+        this.clearIncomingCallTimer(id);
+      }
+    }
+  }
+
+  hasActiveCallForUser(userId: string): boolean {
+    for (const active of this.activeCallsByAgent.values()) {
+      if (active.userId === userId) return true;
+    }
+    const now = Date.now();
+    for (const inc of this.incomingCallsById.values()) {
+      if (inc.userId === userId && inc.status === 'ringing' && inc.expiresAtMs > now) return true;
+    }
+    return false;
+  }
+
+  getActiveIncomingCallForUser(userId: string): IncomingVoiceCall | null {
+    const now = Date.now();
+    this.pruneExpiredIncomingCalls(now);
+    let latest: IncomingVoiceCall | null = null;
+    for (const inc of this.incomingCallsById.values()) {
+      if (inc.userId === userId && inc.status === 'ringing' && inc.expiresAtMs > now) {
+        if (!latest || inc.createdAtMs > latest.createdAtMs) latest = inc;
+      }
+    }
+    return latest ? { ...latest } : null;
+  }
+
+  private publishIncomingCallEvent(call: IncomingVoiceCall): void {
+    this.bus?.publish(
+      'incoming-call',
+      {
+        action: call.status,
+        callId: call.callId,
+        agentId: call.agentId,
+        agentName: call.agentName,
+        agentTitle: call.agentTitle,
+        avatarColor: call.avatarColor,
+        avatarShape: call.avatarShape,
+        avatarStyle: call.avatarStyle,
+        avatarUrl: call.avatarUrl ?? null,
+        reason: call.reason,
+        openingLine: call.openingLine,
+        urgent: Boolean(call.urgent),
+        createdAtMs: call.createdAtMs,
+        expiresAtMs: call.expiresAtMs,
+        acceptedByDeviceId: call.acceptedByDeviceId ?? null,
+      },
+      { ownerUserId: call.userId, agentId: call.agentId },
+    );
+
+    const deepLink = `rokbot-local://agent/${encodeURIComponent(call.agentId)}?incomingCallId=${encodeURIComponent(call.callId)}`;
+    this.bus?.publishNotification(call.userId, {
+      id: `inc-notif-${call.callId}-${call.status}`,
+      type: 'incoming-call',
+      action: call.status,
+      callId: call.callId,
+      agentId: call.agentId,
+      agentName: call.agentName ?? call.agentId,
+      agentTitle: call.agentTitle,
+      avatarColor: call.avatarColor,
+      avatarShape: call.avatarShape,
+      avatarStyle: call.avatarStyle,
+      avatarUrl: call.avatarUrl ?? null,
+      title: call.agentName ?? call.agentId,
+      body: call.reason || 'Incoming voice call',
+      reason: call.reason,
+      openingLine: call.openingLine,
+      urgent: Boolean(call.urgent),
+      createdAt: new Date(call.createdAtMs).toISOString(),
+      createdAtMs: call.createdAtMs,
+      expiresAtMs: call.expiresAtMs,
+      deepLink,
+    });
+  }
+
+  initiateIncomingCall(params: {
+    agentId: string;
+    userId: string;
+    reason?: string;
+    openingLine?: string;
+    urgent?: boolean;
+    ringTimeoutMs?: number;
+  }): { ok: true; call: IncomingVoiceCall } | { ok: false; status: number; error: string } {
+    const agent = this.db.getAgentRecord(params.agentId);
+    if (!agent) {
+      return { ok: false, status: 404, error: `Agent not found: ${params.agentId}` };
+    }
+    if (agent.isGroup) {
+      return { ok: false, status: 400, error: 'Proactive voice calls are only supported for individual bots' };
+    }
+    const now = Date.now();
+    this.pruneExpiredIncomingCalls(now);
+    if (this.hasActiveCallForUser(params.userId)) {
+      return { ok: false, status: 409, error: 'Another voice call is already active or ringing' };
+    }
+    const callId = `inc-${uuid().slice(0, 12)}`;
+    const ringTimeoutMs = Math.max(2_000, Math.min(120_000, params.ringTimeoutMs ?? INCOMING_CALL_RING_TIMEOUT_MS));
+    const reason = (params.reason ?? '').trim().slice(0, 240);
+    const openingLine = (params.openingLine ?? '').trim().slice(0, 600);
+    const summary = this.db.toAgentSummary(agent, false) as unknown as Record<string, unknown>;
+    const call: IncomingVoiceCall = {
+      callId,
+      agentId: agent.id,
+      userId: params.userId,
+      agentName: agent.name,
+      agentTitle: typeof agent.title === 'string' && agent.title.trim() ? agent.title.trim() : undefined,
+      avatarColor: typeof summary.avatarColor === 'string' ? summary.avatarColor : undefined,
+      avatarShape: typeof summary.avatarShape === 'string' ? summary.avatarShape : undefined,
+      avatarStyle: typeof summary.avatarStyle === 'string' ? summary.avatarStyle : undefined,
+      avatarUrl: typeof summary.avatarUrl === 'string' ? summary.avatarUrl : null,
+      ...(reason ? { reason } : {}),
+      ...(openingLine ? { openingLine } : {}),
+      urgent: Boolean(params.urgent),
+      status: 'ringing',
+      createdAtMs: now,
+      expiresAtMs: now + ringTimeoutMs,
+      acceptedByDeviceId: null,
+    };
+    this.incomingCallsById.set(callId, call);
+    this.publishIncomingCallEvent(call);
+
+    if (this.push) {
+      const deepLink = `rokbot-local://agent/${encodeURIComponent(agent.id)}?incomingCallId=${encodeURIComponent(callId)}`;
+      void this.push
+        .dispatchToUserDevices(params.userId, {
+          title: agent.name,
+          body: reason || 'Incoming voice call',
+          deepLink,
+          agentId: agent.id,
+          type: 'incoming-call',
+          priority: 'high',
+          sound: 'ping-4-chime-a',
+          playSound: true,
+        })
+        .catch(() => undefined);
+    }
+
+    const timer = setTimeout(() => {
+      const cur = this.incomingCallsById.get(callId);
+      this.incomingCallTimers.delete(callId);
+      if (!cur || cur.status !== 'ringing') return;
+      cur.status = 'missed';
+      this.publishIncomingCallEvent(cur);
+      try {
+        if (this.db.getAgentRecord(cur.agentId)) {
+          this.recordVoiceCall({
+            agentId: cur.agentId,
+            userId: cur.userId,
+            callId: cur.callId,
+            startedAtMs: cur.createdAtMs,
+            endedAtMs: Date.now(),
+            durationMs: 0,
+            turns: [],
+            summary: cur.reason ? `Missed call — ${cur.reason}` : 'Missed voice call',
+            ending: 'missed',
+          });
+        }
+      } catch {
+        // ignore if DB closed
+      }
+    }, ringTimeoutMs);
+    timer.unref?.();
+    this.incomingCallTimers.set(callId, timer);
+
+    return { ok: true, call: { ...call } };
+  }
+
+  respondToIncomingCall(params: {
+    callId: string;
+    userId: string;
+    action: 'accept' | 'decline';
+    deviceId?: string | null;
+  }): { ok: true; call: IncomingVoiceCall; alreadyResolved: boolean } | { ok: false; status: number; error: string } {
+    const call = this.incomingCallsById.get(params.callId);
+    if (!call || call.userId !== params.userId) {
+      return { ok: false, status: 404, error: `Incoming call not found: ${params.callId}` };
+    }
+    if (call.status !== 'ringing') {
+      return { ok: true, call: { ...call }, alreadyResolved: true };
+    }
+    this.clearIncomingCallTimer(call.callId);
+    if (params.action === 'accept') {
+      call.status = 'accepted';
+      call.acceptedByDeviceId = params.deviceId ?? null;
+      this.publishIncomingCallEvent(call);
+      return { ok: true, call: { ...call }, alreadyResolved: false };
+    }
+    call.status = 'declined';
+    this.publishIncomingCallEvent(call);
+    try {
+      if (this.db.getAgentRecord(call.agentId)) {
+        this.recordVoiceCall({
+          agentId: call.agentId,
+          userId: call.userId,
+          callId: call.callId,
+          startedAtMs: call.createdAtMs,
+          endedAtMs: Date.now(),
+          durationMs: 0,
+          turns: [],
+          summary: call.reason ? `Declined call — ${call.reason}` : 'Declined voice call',
+          ending: 'declined',
+        });
+      }
+    } catch {
+      // ignore if DB closed
+    }
+    return { ok: true, call: { ...call }, alreadyResolved: false };
+  }
+
+  cancelIncomingCall(callId: string, userId?: string): boolean {
+    const call = this.incomingCallsById.get(callId);
+    if (!call) return false;
+    if (userId && call.userId !== userId) return false;
+    if (call.status !== 'ringing') return false;
+    this.clearIncomingCallTimer(callId);
+    call.status = 'cancelled';
+    this.publishIncomingCallEvent(call);
+    return true;
+  }
 
   createSession(params: {
     agentId: string;
@@ -813,6 +1373,7 @@ export class VoiceGateway {
     audioProcessing?: string;
     voice?: unknown;
     origin: string;
+    incomingCallId?: string;
   }) {
     const now = Date.now();
     for (const [k, v] of this.pending) {
@@ -839,7 +1400,22 @@ export class VoiceGateway {
       this.db.updateAgentFields(params.agentId, { voice: { ...voice } });
     }
 
-    const callId = `vcall-${uuid().slice(0, 12)}`;
+    const matchedIncoming =
+      params.incomingCallId
+        ? (() => {
+            const inc = this.incomingCallsById.get(params.incomingCallId);
+            if (!inc || inc.userId !== params.userId || inc.agentId !== params.agentId) return null;
+            if (inc.status === 'ringing') {
+              this.clearIncomingCallTimer(inc.callId);
+              inc.status = 'accepted';
+              inc.acceptedByDeviceId = params.deviceId ?? null;
+              this.publishIncomingCallEvent(inc);
+            }
+            return inc.status === 'accepted' ? inc : null;
+          })()
+        : null;
+
+    const callId = matchedIncoming?.callId ?? `vcall-${uuid().slice(0, 12)}`;
     const clientSecret = newToken(); // 43-char base64url
     const expiresAtMs = now + 60_000;
     this.pending.set(clientSecret, {
@@ -851,6 +1427,8 @@ export class VoiceGateway {
       audioProcessing: params.audioProcessing ?? 'native-aec-v1',
       voice,
       expiresAtMs,
+      ...(matchedIncoming?.openingLine ? { openingLine: matchedIncoming.openingLine } : {}),
+      ...(matchedIncoming?.reason ? { callReason: matchedIncoming.reason } : {}),
     });
     const wsOrigin = params.origin.replace(/^http/i, 'ws');
     const transferTargets = this.db
@@ -1608,14 +2186,21 @@ export class VoiceGateway {
   notifyMainThreadEvent(notice: {
     agentId: string;
     userId: string;
-    kind: 'approval-needed' | 'task-completed';
+    kind: 'approval-needed' | 'task-completed' | 'task-failed';
     summary: string;
+    subagentId?: string;
+    origin?: 'voice' | 'main';
   }): void {
     const active = this.activeCallsByAgent.get(notice.agentId);
     if (!active || active.userId !== notice.userId || active.ws.readyState !== active.ws.OPEN) {
       return;
     }
-    active.onMainThreadNotice?.({ kind: notice.kind, summary: notice.summary });
+    active.onMainThreadNotice?.({
+      kind: notice.kind,
+      summary: notice.summary,
+      ...(notice.subagentId ? { subagentId: notice.subagentId } : {}),
+      ...(notice.origin ? { origin: notice.origin } : {}),
+    });
   }
 
   private isDemoVoiceMode(agentId: string): boolean {
@@ -1777,24 +2362,114 @@ export class VoiceGateway {
     });
     sendEvent('conversation.created', { conversation: { id: `conv-${session.agentId}` } });
 
-    const MAX_VISION_BUFFER = 2;
+    interface LiveVisionSnapshot {
+      image?: { mimeType: string; base64: string };
+      note?: string;
+      capturedAtMs: number;
+      seq: number;
+    }
     const VISION_TTL_MS = 90_000;
+    const TURN_PREFETCH_MAX_AGE_MS = 1_500;
+    const SCREEN_QUERY_MAX_AGE_MS = 500;
+    const FRAME_PULL_TIMEOUT_MS = 1_200;
     const MAX_VISION_IMAGE_BASE64_LEN = 2_000_000; // ~1.5 MB decoded
-    const visionBuffer: Array<{ mimeType: string; base64: string; capturedAtMs: number }> = [];
-    let latestVisionNote: { text: string; capturedAtMs: number } | null = null;
 
-    const getFreshVisionContext = (): { images: Array<{ mimeType: string; base64: string }>; note?: string } | undefined => {
-      const cutoff = Date.now() - VISION_TTL_MS;
-      while (visionBuffer.length > 0 && visionBuffer[0]!.capturedAtMs < cutoff) {
-        visionBuffer.shift();
+    let screenVisionActive = false;
+    let clientSupportsFramePull = false;
+    let latestVision: LiveVisionSnapshot | null = null;
+    let visionSeq = 0;
+    const screenTimeline =
+      typeof (this.kernel as { createVoiceScreenTimeline?: unknown } | undefined)?.createVoiceScreenTimeline ===
+      'function'
+        ? this.kernel!.createVoiceScreenTimeline(session.agentId, session.userId, callId)
+        : new VoiceScreenTimeline({ callId, archiveDir: null });
+    const pendingVisionPulls = new Map<
+      string,
+      { resolve: (snap: LiveVisionSnapshot | null) => void; timer: ReturnType<typeof setTimeout> }
+    >();
+
+    const clearAllPendingPulls = (value: LiveVisionSnapshot | null) => {
+      for (const [id, entry] of pendingVisionPulls.entries()) {
+        clearTimeout(entry.timer);
+        pendingVisionPulls.delete(id);
+        entry.resolve(value);
       }
-      if (latestVisionNote && latestVisionNote.capturedAtMs < cutoff) {
-        latestVisionNote = null;
+    };
+
+    const resolvePendingPull = (requestId: string | undefined, snap: LiveVisionSnapshot | null) => {
+      if (requestId) {
+        const entry = pendingVisionPulls.get(requestId);
+        if (entry) {
+          clearTimeout(entry.timer);
+          pendingVisionPulls.delete(requestId);
+          entry.resolve(snap);
+        }
+        return;
       }
-      const images = visionBuffer.map(({ mimeType, base64 }) => ({ mimeType, base64 }));
-      const note = latestVisionNote?.text;
-      if (images.length === 0 && !note) return undefined;
-      return { images, ...(note ? { note } : {}) };
+      if (snap?.image && pendingVisionPulls.size > 0) {
+        clearAllPendingPulls(snap);
+      }
+    };
+
+    const getFreshVisionContext = ():
+      | {
+          images: Array<{ mimeType: string; base64: string }>;
+          note?: string;
+          capturedAtMs?: number;
+          seq?: number;
+          screenVisionActive?: boolean;
+        }
+      | undefined => {
+      const nowMs = Date.now();
+      if (latestVision && nowMs - latestVision.capturedAtMs > VISION_TTL_MS) {
+        latestVision = null;
+      }
+      if (!latestVision && !screenVisionActive) return undefined;
+      const images = latestVision?.image ? [latestVision.image] : [];
+      const note = latestVision?.note;
+      if (images.length === 0 && !note && !screenVisionActive) return undefined;
+      return {
+        images,
+        ...(note ? { note } : {}),
+        ...(latestVision ? { capturedAtMs: latestVision.capturedAtMs, seq: latestVision.seq } : {}),
+        screenVisionActive,
+      };
+    };
+
+    const requestFreshVisionFrame = async (opts: {
+      reason: string;
+      maxAgeMs: number;
+      timeoutMs?: number;
+      force?: boolean;
+    }) => {
+      const nowMs = Date.now();
+      if (latestVision?.image && nowMs - latestVision.capturedAtMs <= opts.maxAgeMs) {
+        return getFreshVisionContext();
+      }
+      if (!screenVisionActive || !clientSupportsFramePull || ws.readyState !== ws.OPEN) {
+        return getFreshVisionContext();
+      }
+      const requestId = `vpull-${uuid().slice(0, 10)}`;
+      const timeoutMs = Math.max(200, opts.timeoutMs ?? FRAME_PULL_TIMEOUT_MS);
+      await new Promise<LiveVisionSnapshot | null>((resolve) => {
+        const timer = setTimeout(() => {
+          pendingVisionPulls.delete(requestId);
+          resolve(latestVision);
+        }, timeoutMs);
+        pendingVisionPulls.set(requestId, { resolve, timer });
+        try {
+          sendEvent('voice.request_screen_frame', {
+            requestId,
+            reason: opts.reason,
+            force: opts.force ?? true,
+          });
+        } catch {
+          clearTimeout(timer);
+          pendingVisionPulls.delete(requestId);
+          resolve(latestVision);
+        }
+      });
+      return getFreshVisionContext();
     };
 
     let speechChunks = 0;
@@ -1807,6 +2482,11 @@ export class VoiceGateway {
     const MAX_USER_PCM_BYTES = 6000 * VAD_FRAME_BYTES;
     let postPlaybackCooldownUntilMs = 0;
     let lastAssistantEchoContext: { text: string; atMs: number } | null = null;
+    let bargeInCaptureActive = false;
+    let bargeInCaptureBuffers: Buffer[] = [];
+    let bargeInCaptureBytes = 0;
+    const cancelledOutputItemIds = new Set<string>();
+    let suppressPlaybackDoneUntilNextResponse = false;
     let inSpeech = false;
     let speechAccumMs = 0;
     let silenceAccumMs = 0;
@@ -1824,15 +2504,92 @@ export class VoiceGateway {
       abortController: AbortController;
     } | null = null;
 
+    const recordCancelledOutputItemId = (id: string | undefined) => {
+      const clean = id?.trim();
+      if (!clean) return;
+      cancelledOutputItemIds.add(clean);
+      if (cancelledOutputItemIds.size > 32) {
+        const oldest = cancelledOutputItemIds.values().next().value;
+        if (oldest) cancelledOutputItemIds.delete(oldest);
+      }
+    };
+
+    const beginBargeInAudioCapture = (itemId?: string) => {
+      postPlaybackCooldownUntilMs = 0;
+      pendingAutoCommitDedup = false;
+      suppressPlaybackDoneUntilNextResponse = true;
+      recordCancelledOutputItemId(itemId);
+      if (activeResponse?.outItemId) {
+        recordCancelledOutputItemId(activeResponse.outItemId);
+      }
+      if (!inSpeech && !bargeInCaptureActive) {
+        bargeInCaptureActive = true;
+        bargeInCaptureBuffers = preRollFrames.slice();
+        bargeInCaptureBytes = bargeInCaptureBuffers.reduce((acc, b) => acc + b.length, 0);
+      }
+    };
+
+    const setActiveResponseState = (
+      next: {
+        respId: string;
+        outItemId: string;
+        cancelled: boolean;
+        completed: boolean;
+        abortController: AbortController;
+      } | null,
+    ) => {
+      if (next) {
+        suppressPlaybackDoneUntilNextResponse = false;
+      }
+      activeResponse = next;
+    };
+
     const callTurns: VoiceCallTurnRecord[] = [];
     let closedHandled = false;
     let turnQueue: Promise<void> = Promise.resolve();
+    let openingLineTimer: ReturnType<typeof setTimeout> | null = null;
+    const cancelOpeningLineTimer = () => {
+      if (openingLineTimer) {
+        clearTimeout(openingLineTimer);
+        openingLineTimer = null;
+      }
+    };
+    if (session.openingLine && session.openingLine.trim()) {
+      const openingText = session.openingLine.trim();
+      openingLineTimer = setTimeout(() => {
+        openingLineTimer = null;
+        if (closedHandled || ws.readyState !== ws.OPEN || inSpeech || callTurns.length > 0) return;
+        turnQueue = turnQueue
+          .then(() =>
+            this.speakSystemNotice(
+              session,
+              activeCall,
+              sendEvent,
+              openingText,
+              callTurns,
+              (next) => {
+                setActiveResponseState(next);
+              },
+              (spokenText) => {
+                if (spokenText.trim()) {
+                  lastAssistantEchoContext = { text: spokenText.trim(), atMs: Date.now() };
+                }
+              },
+            ),
+          )
+          .catch(() => undefined);
+      }, 450);
+      openingLineTimer.unref?.();
+    }
 
     const resetTurnAudioState = () => {
       speechChunks = 0;
       userPcmBuffers = [];
       userPcmBytes = 0;
       preRollFrames = [];
+      bargeInCaptureActive = false;
+      bargeInCaptureBuffers = [];
+      bargeInCaptureBytes = 0;
       inSpeech = false;
       speechAccumMs = 0;
       silenceAccumMs = 0;
@@ -1844,6 +2601,8 @@ export class VoiceGateway {
       if (activeResponse && !activeResponse.cancelled && !activeResponse.completed) {
         activeResponse.cancelled = true;
         activeResponse.abortController.abort();
+        recordCancelledOutputItemId(activeResponse.outItemId);
+        suppressPlaybackDoneUntilNextResponse = true;
         sendEvent('response.cancelled', { response_id: activeResponse.respId });
         return true;
       }
@@ -1862,7 +2621,7 @@ export class VoiceGateway {
             userPcm,
             callTurns,
             (next) => {
-              activeResponse = next;
+              setActiveResponseState(next);
             },
             {
               getRecentAssistantEcho: () =>
@@ -1875,6 +2634,14 @@ export class VoiceGateway {
                 }
               },
               getVisionContext: () => getFreshVisionContext(),
+              isScreenVisionActive: () => screenVisionActive,
+              getScreenTimeline: () => screenTimeline,
+              requestFreshVision: (opts) =>
+                requestFreshVisionFrame({
+                  reason: opts.reason,
+                  maxAgeMs: opts.maxAgeMs ?? (opts.reason === 'voice_turn_start' ? TURN_PREFETCH_MAX_AGE_MS : SCREEN_QUERY_MAX_AGE_MS),
+                  force: opts.force ?? true,
+                }),
             },
           ),
         )
@@ -1891,22 +2658,32 @@ export class VoiceGateway {
 
     activeCall.onMainThreadNotice = (notice) => {
       const cleanSummary = notice.summary.replace(/\s+/g, ' ').trim().slice(0, 140);
-      sendEvent('voice.main_thread_update', {
+      const eventPayload = {
         agentId: session.agentId,
         callId,
         kind: notice.kind,
         summary: cleanSummary,
+        ...(notice.subagentId ? { subagentId: notice.subagentId } : {}),
+        ...(notice.origin ? { origin: notice.origin } : {}),
         atMs: Date.now(),
-      });
+      };
+      if (notice.origin === 'voice') {
+        sendEvent('voice.worker_update', eventPayload);
+      }
+      sendEvent('voice.main_thread_update', eventPayload);
       const isZh = (activeCall.voice.language ?? '').toLowerCase().startsWith('zh') || /[\u4e00-\u9fff]/.test(cleanSummary);
       const spoken =
         notice.kind === 'approval-needed'
           ? isZh
-            ? `后台任务需要你确认审批：${cleanSummary || '请查看聊天窗口中的审批卡片。'}`
-            : `The background task needs your approval: ${cleanSummary || 'please check the approval card in chat.'}`
-          : isZh
-            ? `后台任务已经完成了：${cleanSummary}`
-            : `The background task is done: ${cleanSummary}`;
+            ? `需要你点一下确认：${cleanSummary || '看一下屏幕上的确认弹窗。'}`
+            : `Quick confirmation needed: ${cleanSummary || 'please check the confirmation prompt.'}`
+          : notice.kind === 'task-failed'
+            ? isZh
+              ? `刚那个没弄成，${cleanSummary || '出了点问题。'}`
+              : `That didn't go through — ${cleanSummary || 'something went wrong.'}`
+            : isZh
+              ? (cleanSummary || '已经弄好了。')
+              : (cleanSummary || 'All set.');
 
       if (inSpeech || (activeResponse && !activeResponse.completed && !activeResponse.cancelled)) {
         callTurns.push({ speaker: 'assistant', text: spoken, timestampMs: Date.now(), hasCachedAudio: false });
@@ -1921,7 +2698,7 @@ export class VoiceGateway {
             spoken,
             callTurns,
             (next) => {
-              activeResponse = next;
+              setActiveResponseState(next);
             },
             (spokenText) => {
               if (spokenText.trim()) {
@@ -1961,6 +2738,17 @@ export class VoiceGateway {
             },
             activeCall.voice,
           );
+        }
+        if (typeof sObj.screenVisionEnabled === 'boolean') {
+          screenVisionActive = sObj.screenVisionEnabled;
+          if (!screenVisionActive) {
+            latestVision = null;
+            screenTimeline.clear();
+            clearAllPendingPulls(null);
+          }
+        }
+        if (typeof sObj.screenFramePull === 'boolean') {
+          clientSupportsFramePull = sObj.screenFramePull;
         }
         const previousVadConfig = vadConfig;
         vadConfig = resolveVadConfigUpdate(sObj, vadConfig);
@@ -2018,7 +2806,11 @@ export class VoiceGateway {
             continue;
           }
           if (session.audioProcessing === 'legacy' && activeResponse && !activeResponse.completed && !activeResponse.cancelled) {
-            // Half-duplex speaker echo guard matching legacy Host: ignore mic while Bot reply is active.
+            // Half-duplex speaker echo guard matching legacy Host: keep bounded pre-roll so barge-in cancel preserves onset audio.
+            preRollFrames.push(frame);
+            if (preRollFrames.length > PRE_ROLL_FRAMES) {
+              preRollFrames.shift();
+            }
             continue;
           }
 
@@ -2031,6 +2823,10 @@ export class VoiceGateway {
             preRollFrames.push(frame);
             if (preRollFrames.length > PRE_ROLL_FRAMES) {
               preRollFrames.shift();
+            }
+            if (bargeInCaptureActive && bargeInCaptureBytes + frame.length <= MAX_USER_PCM_BYTES) {
+              bargeInCaptureBuffers.push(frame);
+              bargeInCaptureBytes += frame.length;
             }
           }
 
@@ -2045,10 +2841,16 @@ export class VoiceGateway {
               }
               speechAccumMs += frameMs;
               if (speechAccumMs >= vadConfig.onsetMs) {
+                cancelOpeningLineTimer();
                 inSpeech = true;
-                userPcmBuffers = preRollFrames.slice();
+                const seedFrames =
+                  bargeInCaptureActive && bargeInCaptureBuffers.length > 0 ? bargeInCaptureBuffers : preRollFrames;
+                userPcmBuffers = seedFrames.slice();
                 userPcmBytes = userPcmBuffers.reduce((acc, b) => acc + b.length, 0);
                 preRollFrames = [];
+                bargeInCaptureActive = false;
+                bargeInCaptureBuffers = [];
+                bargeInCaptureBytes = 0;
                 cancelActiveResponse();
                 sendEvent('input_audio_buffer.speech_started', {
                   item_id: currentTurnItemId,
@@ -2085,17 +2887,30 @@ export class VoiceGateway {
         }
       } else if (type === 'input_audio_buffer.commit') {
         const reqItemId = typeof msg.item_id === 'string' && msg.item_id.trim() ? msg.item_id.trim() : '';
+        const hasCapturedAudio =
+          inSpeech ||
+          speechAccumMs > 0 ||
+          userPcmBuffers.length > 0 ||
+          (bargeInCaptureActive && bargeInCaptureBuffers.length > 0);
         if (
           (reqItemId && reqItemId === lastAutoCommittedItemId) ||
-          (pendingAutoCommitDedup && !inSpeech && speechAccumMs === 0)
+          (pendingAutoCommitDedup && !hasCapturedAudio)
         ) {
           pendingAutoCommitDedup = false;
           return;
         }
+        postPlaybackCooldownUntilMs = 0;
+        cancelActiveResponse();
         const itemId = reqItemId || `item-${uuid().slice(0, 8)}`;
         const audioEndMs = totalBufferMs > 0 ? Math.round(totalBufferMs) : speechChunks * 20;
         sendEvent('input_audio_buffer.speech_stopped', { item_id: itemId, audio_end_ms: audioEndMs });
-        const committedFrames = userPcmBuffers.length > 0 ? userPcmBuffers : preRollFrames;
+        const effectiveSilenceThreshold = Math.min(vadConfig.silenceThreshold, vadConfig.speechThreshold);
+        const committedFrames =
+          userPcmBuffers.length > 0
+            ? userPcmBuffers
+            : bargeInCaptureBuffers.length > 0
+              ? trimTrailingSilenceFrames(bargeInCaptureBuffers, effectiveSilenceThreshold)
+              : preRollFrames;
         const userPcm = committedFrames.length > 0 ? Buffer.concat(committedFrames) : null;
         resetTurnAudioState();
         pendingAutoCommitDedup = false;
@@ -2113,6 +2928,9 @@ export class VoiceGateway {
         if (role !== 'user') return;
         const itemId = typeof item?.id === 'string' && item.id.trim() ? item.id.trim() : `item-${uuid().slice(0, 8)}`;
         const userText = this.extractVoiceText(msg) || '语音对话输入';
+        bargeInCaptureActive = false;
+        bargeInCaptureBuffers = [];
+        bargeInCaptureBytes = 0;
         pendingAutoCommitDedup = false;
         enqueueTurn(itemId, userText, null);
       } else if (type === 'conversation.item.truncate') {
@@ -2125,6 +2943,7 @@ export class VoiceGateway {
           typeof msg.audio_end_ms === 'number' && Number.isFinite(msg.audio_end_ms)
             ? Math.max(0, Math.round(msg.audio_end_ms))
             : 0;
+        beginBargeInAudioCapture(itemId);
         if (
           activeResponse &&
           !activeResponse.cancelled &&
@@ -2139,25 +2958,46 @@ export class VoiceGateway {
           content_index: contentIndex,
           audio_end_ms: audioEndMs,
         });
-        postPlaybackCooldownUntilMs = 0;
       } else if (type === 'response.playback.done') {
+        const doneItemId = typeof msg.item_id === 'string' ? msg.item_id.trim() : '';
+        if (
+          suppressPlaybackDoneUntilNextResponse ||
+          bargeInCaptureActive ||
+          (doneItemId && cancelledOutputItemIds.has(doneItemId))
+        ) {
+          return;
+        }
         // Client confirmed speaker buffer drained: drop any speaker echo captured during playback
         // and apply a brief room-echo tail cooldown before resuming VAD capture.
         resetTurnAudioState();
         postPlaybackCooldownUntilMs = Date.now() + POST_PLAYBACK_ECHO_COOLDOWN_MS;
       } else if (type === 'response.cancel') {
-        postPlaybackCooldownUntilMs = 0;
+        beginBargeInAudioCapture();
         if (!cancelActiveResponse()) {
           sendEvent('response.cancelled', {});
         }
+      } else if (type === 'input_image.clear') {
+        screenVisionActive = false;
+        latestVision = null;
+        screenTimeline.clear();
+        clearAllPendingPulls(null);
+        sendEvent('input_image.cleared', { atMs: Date.now() });
       } else if (type === 'input_image.update') {
+        const requestId =
+          typeof msg.requestId === 'string' && msg.requestId.trim() ? msg.requestId.trim() : undefined;
+        if (msg.unavailable === true) {
+          resolvePendingPull(requestId, null);
+          return;
+        }
         const rawImage = typeof msg.image === 'string' ? msg.image.trim() : '';
         const rawNote = typeof msg.note === 'string' ? msg.note.trim().slice(0, 4000) : '';
         const atMs = Date.now();
         let acceptedImage = false;
+        let parsedImage: { mimeType: string; base64: string } | undefined;
         if (rawImage) {
           const match = /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=]+)$/i.exec(rawImage);
           if (!match) {
+            resolvePendingPull(requestId, null);
             sendEvent('error', {
               error: { type: 'invalid_request_error', code: 'invalid_image', message: 'image must be a base64 data URL (jpeg/png/webp)' },
             });
@@ -2167,24 +3007,58 @@ export class VoiceGateway {
           const mimeType = mimeRaw === 'image/jpg' ? 'image/jpeg' : mimeRaw;
           const base64 = match[2]!;
           if (base64.length > MAX_VISION_IMAGE_BASE64_LEN) {
+            resolvePendingPull(requestId, null);
             sendEvent('error', {
               error: { type: 'invalid_request_error', code: 'image_too_large', message: 'vision frame exceeds 1.5MB limit' },
             });
             return;
           }
-          visionBuffer.push({ mimeType, base64, capturedAtMs: atMs });
-          while (visionBuffer.length > MAX_VISION_BUFFER) {
-            visionBuffer.shift();
-          }
+          parsedImage = { mimeType, base64 };
           acceptedImage = true;
         }
-        if (rawNote) {
-          latestVisionNote = { text: rawNote, capturedAtMs: atMs };
+        if (acceptedImage && parsedImage) {
+          screenVisionActive = true;
+          visionSeq += 1;
+          latestVision = {
+            image: parsedImage,
+            ...(rawNote ? { note: rawNote } : {}),
+            capturedAtMs: atMs,
+            seq: visionSeq,
+          };
+          screenTimeline.ingestFrame({
+            mimeType: parsedImage.mimeType,
+            base64: parsedImage.base64,
+            ...(rawNote ? { note: rawNote } : {}),
+            capturedAtMs: atMs,
+            seq: visionSeq,
+          });
+          resolvePendingPull(requestId, latestVision);
+        } else if (rawNote) {
+          screenVisionActive = true;
+          visionSeq += 1;
+          const freshImage =
+            latestVision?.image && atMs - latestVision.capturedAtMs <= VISION_TTL_MS
+              ? latestVision.image
+              : undefined;
+          latestVision = {
+            ...(freshImage ? { image: freshImage } : {}),
+            note: rawNote,
+            capturedAtMs: atMs,
+            seq: visionSeq,
+          };
+          resolvePendingPull(requestId, latestVision);
+        } else if (msg.unchanged === true && latestVision) {
+          latestVision = { ...latestVision, capturedAtMs: atMs };
+          resolvePendingPull(requestId, latestVision);
+        } else if (requestId) {
+          resolvePendingPull(requestId, latestVision);
         }
         sendEvent('input_image.accepted', {
-          bufferedCount: visionBuffer.length,
-          hasNote: Boolean(rawNote),
+          bufferedCount: latestVision?.image ? 1 : 0,
+          hasNote: Boolean(latestVision?.note),
           acceptedImage,
+          ...(requestId ? { requestId } : {}),
+          seq: visionSeq,
           atMs,
         });
         if (msg.triggerTurn === true && (acceptedImage || rawNote)) {
@@ -2202,9 +3076,22 @@ export class VoiceGateway {
           return;
         }
         let cancelled = false;
+        const cancelReason = typeof msg.reason === 'string' && msg.reason.trim() ? msg.reason.trim() : undefined;
         if (this.kernel) {
-          const res = this.kernel.interruptAgentRun(session.agentId);
-          cancelled = Boolean(res?.accepted);
+          const maybeVoiceCancel = this.kernel as {
+            cancelVoiceTasks?: (id: string, reason?: string) => { cancelled: boolean; cancelledWorkers: number };
+          };
+          if (typeof maybeVoiceCancel.cancelVoiceTasks === 'function') {
+            const voiceRes = maybeVoiceCancel.cancelVoiceTasks(session.agentId, cancelReason);
+            cancelled = Boolean(voiceRes?.cancelled);
+            if (msg.includeMainThread === true) {
+              const mainRes = this.kernel.interruptAgentRun(session.agentId);
+              cancelled = cancelled || Boolean(mainRes?.accepted);
+            }
+          } else {
+            const res = this.kernel.interruptAgentRun(session.agentId);
+            cancelled = Boolean(res?.accepted);
+          }
         }
         if (msg.cancelVoiceResponse === true) {
           cancelActiveResponse();
@@ -2212,7 +3099,7 @@ export class VoiceGateway {
         sendEvent('voice.task_cancelled', {
           agentId: session.agentId,
           cancelled,
-          ...(typeof msg.reason === 'string' && msg.reason.trim() ? { reason: msg.reason.trim() } : {}),
+          ...(cancelReason ? { reason: cancelReason } : {}),
           atMs: Date.now(),
         });
       } else if (type === 'voice.transfer' || type === 'transfer_the_call') {
@@ -2245,6 +3132,9 @@ export class VoiceGateway {
     ws.on('close', () => {
       if (closedHandled) return;
       closedHandled = true;
+      cancelOpeningLineTimer();
+      screenTimeline.dispose();
+      clearAllPendingPulls(null);
       if (activeResponse && !activeResponse.completed) {
         activeResponse.cancelled = true;
         activeResponse.abortController.abort();
@@ -2405,7 +3295,31 @@ export class VoiceGateway {
     echoHooks?: {
       getRecentAssistantEcho: () => string | null;
       onAssistantSpoken: (text: string) => void;
-      getVisionContext?: () => { images: Array<{ mimeType: string; base64: string }>; note?: string } | undefined;
+      getVisionContext?: () =>
+        | {
+            images: Array<{ mimeType: string; base64: string }>;
+            note?: string;
+            capturedAtMs?: number;
+            seq?: number;
+            screenVisionActive?: boolean;
+          }
+        | undefined;
+      isScreenVisionActive?: () => boolean;
+      getScreenTimeline?: () => VoiceScreenTimeline | undefined;
+      requestFreshVision?: (opts: {
+        reason: string;
+        maxAgeMs?: number;
+        force?: boolean;
+      }) => Promise<
+        | {
+            images: Array<{ mimeType: string; base64: string }>;
+            note?: string;
+            capturedAtMs?: number;
+            seq?: number;
+            screenVisionActive?: boolean;
+          }
+        | undefined
+      >;
     },
   ): Promise<void> {
     const now = Date.now();
@@ -2417,8 +3331,15 @@ export class VoiceGateway {
     let userWav: Buffer | null = null;
     let sttDroppedAsEcho = false;
     let sttErrorDetail: string | undefined;
+    let prefetchedVision: Promise<unknown> | undefined;
     if (userPcm && userPcm.length > 0) {
-      userWav = encodePcm16ToWav(userPcm, SAMPLE_RATE, 1);
+      if (echoHooks?.isScreenVisionActive?.() && echoHooks?.requestFreshVision) {
+        prefetchedVision = echoHooks
+          .requestFreshVision({ reason: 'voice_turn_start', maxAgeMs: 1_500, force: true })
+          .catch(() => undefined);
+      }
+      const sttPcm = normalizePcm16ForStt(userPcm);
+      userWav = encodePcm16ToWav(sttPcm, SAMPLE_RATE, 1);
       if (!resolvedUserText) {
         const stt = await transcribeAudio(this.db.dataDir, {
           audio: userWav,
@@ -2486,6 +3407,7 @@ export class VoiceGateway {
     setActiveResponse?.(respState);
 
     if (respState.cancelled || respState.abortController.signal.aborted) {
+      setActiveResponse?.(null);
       return;
     }
 
@@ -2521,6 +3443,7 @@ export class VoiceGateway {
     const recordInterruptedTurn = () => {
       if (turnRecorded) return;
       turnRecorded = true;
+      setActiveResponse?.(null);
       callTurns.push({ speaker: 'user', text: resolvedUserText, timestampMs: now, hasCachedAudio: userCached });
       const partial = streamedReplySoFar.trim();
       if (partial) {
@@ -2616,7 +3539,30 @@ export class VoiceGateway {
 
     let replyText = '';
     if (!isDemoMode && this.kernel) {
-      const visionContext = echoHooks?.getVisionContext?.();
+      if (prefetchedVision) {
+        await prefetchedVision;
+      }
+      const rawVision = echoHooks?.getVisionContext?.();
+      const screenActive = Boolean(echoHooks?.isScreenVisionActive?.());
+      const screenTimeline = echoHooks?.getScreenTimeline?.();
+      const hasTimelineHistory = Boolean(screenTimeline?.hasHistory());
+      const visionContext =
+        rawVision || screenActive || hasTimelineHistory
+          ? {
+              images: rawVision?.images ?? [],
+              ...(rawVision?.note ? { note: rawVision.note } : {}),
+              ...(rawVision?.capturedAtMs !== undefined ? { capturedAtMs: rawVision.capturedAtMs } : {}),
+              ...(rawVision?.seq !== undefined ? { seq: rawVision.seq } : {}),
+              ...(screenActive ? { screenVisionActive: true } : {}),
+              ...(screenTimeline ? { timeline: screenTimeline } : {}),
+              ...(echoHooks?.requestFreshVision
+                ? {
+                    requestFreshFrame: (reason: string) =>
+                      echoHooks.requestFreshVision!({ reason, maxAgeMs: 500, force: true }),
+                  }
+                : {}),
+            }
+          : undefined;
       const llmRes = (await this.kernel.streamVoiceTurn(
         session.agentId,
         ownerUserId,
@@ -2732,6 +3678,7 @@ export class VoiceGateway {
     }
 
     if (respState.cancelled || respState.abortController.signal.aborted) {
+      setActiveResponse?.(null);
       return;
     }
 

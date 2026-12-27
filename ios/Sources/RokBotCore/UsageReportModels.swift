@@ -112,10 +112,35 @@ public struct UsageFilterOptionV2: Sendable, Equatable, Identifiable {
     }
 }
 
+public struct UsageRoleBreakdownItemV2: Sendable, Equatable, Identifiable {
+    public var id: String { role }
+    public var role: String
+    public var labelZh: String
+    public var labelEn: String
+    public var share: Double
+    public var totals: UsageTotalsV2
+
+    public init(
+        role: String,
+        labelZh: String,
+        labelEn: String,
+        share: Double,
+        totals: UsageTotalsV2
+    ) {
+        self.role = role
+        self.labelZh = labelZh
+        self.labelEn = labelEn
+        self.share = share
+        self.totals = totals
+    }
+}
+
 public struct UsageRequestItemV2: Sendable, Equatable, Identifiable {
     public var id: String
     public var at: String?
     public var kind: String?
+    public var role: String?
+    public var subagentId: String?
     public var model: String?
     public var agentId: String?
     public var agent: String?
@@ -176,7 +201,7 @@ public struct UsageRequestItemV2: Sendable, Equatable, Identifiable {
 public struct UsageReportV2: Sendable, Equatable {
     public static let noneKey = "(none)"
     public static let dimensionsOrder = ["model", "provider", "profile", "kind", "agent", "user"]
-    public static let filterKeys = ["model", "provider", "profile", "kind", "agent", "user", "status"]
+    public static let filterKeys = ["model", "provider", "profile", "kind", "role", "agent", "user", "status"]
     public static let pageSize = 20
 
     public var version: Int = 0
@@ -203,6 +228,7 @@ public struct UsageReportV2: Sendable, Equatable {
     public var series: [String] = []
     public var buckets: [UsageBucketV2] = []
     public var dimensions: [String: [UsageDimensionRowV2]] = [:]
+    public var roleBreakdown: [UsageRoleBreakdownItemV2] = []
     public var options: [String: [UsageFilterOptionV2]] = [:]
     public var recordedRows: Int64 = 0
     public var recordedAgent: Int64 = 0
@@ -357,6 +383,21 @@ public enum UsageReportV2Parser {
             }
         }
 
+        if let rbArr = json["roleBreakdown"]?.array {
+            r.roleBreakdown = rbArr.compactMap { el -> UsageRoleBreakdownItemV2? in
+                guard let obj = el.object, let role = nonEmpty(obj["role"]?.text) else { return nil }
+                var rt = UsageTotalsV2()
+                rt.read(from: obj)
+                return UsageRoleBreakdownItemV2(
+                    role: role,
+                    labelZh: nonEmpty(obj["labelZh"]?.text) ?? role,
+                    labelEn: nonEmpty(obj["labelEn"]?.text) ?? role,
+                    share: obj["share"]?.double ?? 0,
+                    totals: rt
+                )
+            }
+        }
+
         let optsObj = json["options"]?.object ?? [:]
         for key in UsageReportV2.filterKeys {
             if let arr = optsObj[key]?.array {
@@ -393,6 +434,8 @@ public enum UsageReportV2Parser {
                         id: nonEmpty(o["id"]?.text) ?? "req-\(idx)",
                         at: nonEmpty(o["at"]?.text),
                         kind: nonEmpty(o["kind"]?.text),
+                        role: nonEmpty(o["role"]?.text),
+                        subagentId: nonEmpty(o["subagentId"]?.text),
                         model: nonEmpty(o["model"]?.text),
                         agentId: nonEmpty(o["agentId"]?.text),
                         agent: nonEmpty(o["agent"]?.text),
@@ -653,6 +696,7 @@ public enum UsageFormatting {
         case "provider": return isZh ? "服务商" : "Provider"
         case "profile": return isZh ? "配置" : "Profile"
         case "kind": return isZh ? "场景" : "Scene"
+        case "role": return isZh ? "执行角色" : "Role"
         case "agent": return "Bot"
         case "user": return isZh ? "用户" : "User"
         case "status": return isZh ? "状态" : "Status"
@@ -662,15 +706,18 @@ public enum UsageFormatting {
 
     public static func sceneLabel(_ key: String, isZh: Bool) -> String {
         switch key {
-        case "chat", "message": return isZh ? "对话" : "Chat"
+        case "chat", "message": return isZh ? "主线程对话" : "Main Chat"
         case "voice": return isZh ? "语音" : "Voice"
         case "routine", "cron": return isZh ? "定时任务" : "Routine"
         case "proactive": return isZh ? "主动互动" : "Proactive"
         case "suggestion": return isZh ? "输入建议" : "Suggestions"
-        case "compaction", "compact": return isZh ? "上下文压缩" : "Compaction"
+        case "compaction", "compact", "summary": return isZh ? "压缩摘要" : "Compaction"
         case "title": return isZh ? "标题生成" : "Title"
         case "memory": return isZh ? "记忆整理" : "Memory"
-        case "subagent": return isZh ? "子任务" : "Subagent"
+        case "subagent", "worker": return isZh ? "工作子线程" : "Worker"
+        case "decision", "classifier", "routing": return isZh ? "智能决策" : "Decision"
+        case "sidecar": return isZh ? "旁路快回复" : "Quick Sidecar"
+        case "review": return isZh ? "自动审查" : "Auto Review"
         case "image": return isZh ? "图像" : "Image"
         case UsageReportV2.noneKey: return isZh ? "未记录" : "Unrecorded"
         default: return key

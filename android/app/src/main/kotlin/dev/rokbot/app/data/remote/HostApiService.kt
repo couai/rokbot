@@ -441,6 +441,7 @@ class HostApiService(
             it == "notifications" ||
                 it == "autoReviewInstructions" ||
                 it == "localToolPermission" ||
+                it == "localToolPermissionByMachineId" ||
                 it == "highRiskCommandApprovalEnabled" ||
                 it == "pinnedAgentIds" ||
                 it == "sidebarSections" ||
@@ -1067,15 +1068,11 @@ class HostApiService(
                 if (content.isNotEmpty() && key !in metaMap) metaMap[key] = content
             }
             var canonicalRaw: String? = null
-            var faviconRaw: String? = null
             for (m in Regex("""<link\b[^>]*>""", RegexOption.IGNORE_CASE).findAll(html)) {
                 val tag = m.value
                 val relTokens = attrOf(tag, "rel")?.lowercase()?.split(Regex("""\s+""")).orEmpty()
                 val href = attrOf(tag, "href")?.let { decodeEntities(it).trim() }?.takeIf { it.isNotEmpty() } ?: continue
                 if ("canonical" in relTokens && canonicalRaw == null) canonicalRaw = href
-                if (faviconRaw == null && relTokens.any { it in setOf("icon", "shortcut", "apple-touch-icon", "apple-touch-icon-precomposed") }) {
-                    faviconRaw = href
-                }
             }
             val titleTag = Regex("""<title\b[^>]*>([\s\S]*?)</title>""", RegexOption.IGNORE_CASE)
                 .find(html)?.groupValues?.getOrNull(1)?.let { decodeEntities(it) }.orEmpty()
@@ -1097,7 +1094,10 @@ class HostApiService(
             }
             val canonicalUrl = resolveRel(canonicalRaw) ?: finalUri.toString()
             val imageUrl = resolveRel(metaMap["og:image:secure_url"] ?: metaMap["og:image"] ?: metaMap["og:image:url"] ?: metaMap["twitter:image"] ?: metaMap["twitter:image:src"])
-            val faviconUrl = resolveRel(faviconRaw) ?: "${finalUri.scheme}://${finalUri.authority}/favicon.ico"
+            val faviconCandidates = buildList {
+                addAll(dev.rokbot.app.ui.chat.FaviconDecoder.extractHeadIconCandidates(html, finalUri.toString()))
+                add("${finalUri.scheme}://${finalUri.authority}/favicon.ico")
+            }.distinct()
 
             fun fetchDataUrl(assetUrl: String?, maxBytes: Int): String? {
                 if (assetUrl.isNullOrBlank()) return null
@@ -1114,7 +1114,7 @@ class HostApiService(
             }
 
             val imgData = fetchDataUrl(imageUrl, 1536 * 1024)
-            val favData = fetchDataUrl(faviconUrl, 128 * 1024)
+            val favData = faviconCandidates.take(4).firstNotNullOfOrNull { fetchDataUrl(it, 128 * 1024) }
             LinkPreviewData(
                 url = rawUrl.trim(),
                 canonicalUrl = canonicalUrl,
@@ -2638,13 +2638,16 @@ class HostApiService(
     suspend fun createVoiceSession(
         agentId: String,
         voiceId: String? = null,
-        speed: Float? = null
+        speed: Float? = null,
+        incomingCallId: String? = null
     ): VoiceSessionResponse {
         val cleanVoiceId = voiceId?.trim()?.takeIf { it.isNotEmpty() }
         val nonDefaultSpeed = speed?.takeIf { it in 0.5f..2.0f }
+        val cleanIncomingId = incomingCallId?.trim()?.takeIf { it.isNotEmpty() }
         return postJson("/local/voice/session", buildJsonObject {
             put("agentId", agentId)
-            put("audioProcessing", "legacy")
+            put("audioProcessing", "native-aec-v1")
+            if (cleanIncomingId != null) put("incomingCallId", cleanIncomingId)
             if (cleanVoiceId != null || nonDefaultSpeed != null) {
                 putJsonObject("voice") {
                     if (cleanVoiceId != null) put("id", cleanVoiceId)
@@ -2653,6 +2656,42 @@ class HostApiService(
             }
         })
     }
+
+    suspend fun getActiveIncomingCall(): IncomingVoiceCallEvent? {
+        val raw = runCatching { requestRaw("GET", "/local/voice/incoming", null, 15L) }.getOrNull() ?: return null
+        val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
+        val obj = root["call"] as? JsonObject ?: return null
+        val status = obj["status"]?.jsonPrimitive?.contentOrNull
+        if (status != "ringing") return null
+        val callId = obj["callId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+        val agentId = obj["agentId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+        val nowMs = System.currentTimeMillis()
+        return IncomingVoiceCallEvent(
+            callId = callId,
+            agentId = agentId,
+            agentName = obj["agentName"]?.jsonPrimitive?.contentOrNull,
+            agentTitle = obj["agentTitle"]?.jsonPrimitive?.contentOrNull,
+            avatarColor = obj["avatarColor"]?.jsonPrimitive?.contentOrNull,
+            avatarShape = obj["avatarShape"]?.jsonPrimitive?.contentOrNull,
+            avatarStyle = obj["avatarStyle"]?.jsonPrimitive?.contentOrNull,
+            avatarUrl = obj["avatarUrl"]?.jsonPrimitive?.contentOrNull,
+            reason = obj["reason"]?.jsonPrimitive?.contentOrNull,
+            openingLine = obj["openingLine"]?.jsonPrimitive?.contentOrNull,
+            urgent = obj["urgent"]?.jsonPrimitive?.booleanOrNull ?: false,
+            createdAtMs = obj["createdAtMs"]?.jsonPrimitive?.longOrNull ?: nowMs,
+            expiresAtMs = obj["expiresAtMs"]?.jsonPrimitive?.longOrNull ?: (nowMs + 45_000L)
+        )
+    }
+
+    suspend fun respondIncomingCall(callId: String, action: String): Boolean = runCatching {
+        requestRaw(
+            "POST",
+            "/local/voice/incoming/${java.net.URLEncoder.encode(callId, "UTF-8")}/respond",
+            buildJsonObject { put("action", action) }.toString(),
+            15L
+        )
+        true
+    }.getOrDefault(false)
 
     suspend fun getVoiceOptions(): VoiceOptionsResponse = getJson("/local/voice/options")
 
@@ -2694,6 +2733,17 @@ class HostApiService(
                 }
             }
         }, timeoutSeconds = 60L)
+    }
+
+    suspend fun retryVoiceMemo(agentId: String, entryId: String): Boolean {
+        val raw = requestRaw("POST", "/local/voice/memo/retry", buildJsonObject {
+            put("agentId", agentId)
+            put("entryId", entryId)
+        }.toString(), 30L)
+        return runCatching {
+            val obj = json.parseToJsonElement(raw) as? JsonObject
+            obj?.get("ok")?.jsonPrimitive?.booleanOrNull ?: true
+        }.getOrDefault(true)
     }
 
     suspend fun getVoiceCall(
@@ -3079,13 +3129,51 @@ class HostApiService(
         }.isSuccess
     }
 
-    suspend fun testComputerObserve(computerId: String): Boolean {
+    data class ComputerScreenshotResult(
+        val ok: Boolean,
+        val screenshotBase64: String? = null,
+        val mimeType: String? = null,
+        val width: Int? = null,
+        val height: Int? = null,
+        val error: String? = null
+    )
+
+    suspend fun captureComputerScreenshot(computerId: String): ComputerScreenshotResult {
         return runCatching {
-            postJsonRaw("/local/computers/${encodeSegment(computerId)}/cua", buildJsonObject {
+            val raw = postJsonRaw("/local/computers/${encodeSegment(computerId)}/cua", buildJsonObject {
                 put("action", "computer_observe")
+                put("format", "jpeg")
+                put("quality", 80)
             })
-        }.isSuccess
+            val obj = json.parseToJsonElement(raw).jsonObject
+            val nested = obj["data"] as? JsonObject
+            val ok = obj["ok"]?.jsonPrimitive?.booleanOrNull ?: true
+            val error = obj["error"]?.jsonPrimitive?.contentOrNull
+            val rawDataUrl = obj["dataUrl"]?.jsonPrimitive?.contentOrNull
+                ?: nested?.get("dataUrl")?.jsonPrimitive?.contentOrNull
+            val b64 = obj["screenshotBase64"]?.jsonPrimitive?.contentOrNull
+                ?: nested?.get("screenshotBase64")?.jsonPrimitive?.contentOrNull
+                ?: rawDataUrl?.substringAfter(',', missingDelimiterValue = "")?.takeIf { it.isNotBlank() }
+            val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull
+                ?: nested?.get("mimeType")?.jsonPrimitive?.contentOrNull
+                ?: "image/jpeg"
+            val w = obj["width"]?.jsonPrimitive?.intOrNull ?: nested?.get("width")?.jsonPrimitive?.intOrNull
+            val h = obj["height"]?.jsonPrimitive?.intOrNull ?: nested?.get("height")?.jsonPrimitive?.intOrNull
+            ComputerScreenshotResult(
+                ok = ok,
+                screenshotBase64 = b64,
+                mimeType = mime,
+                width = w,
+                height = h,
+                error = error
+            )
+        }.getOrElse { err ->
+            ComputerScreenshotResult(ok = false, error = err.message)
+        }
     }
+
+    suspend fun testComputerObserve(computerId: String): Boolean =
+        captureComputerScreenshot(computerId).ok
 
     // ---- Unified Plugin Platform ----
 

@@ -101,6 +101,9 @@ interface IframeTabPaneProps {
   subPath?: string;
   query?: Record<string, string>;
   navNonce?: number;
+  prompt?: string;
+  handoffId?: string;
+  promptNonce?: number;
   appearance: 'light' | 'dark' | 'system' | 'auto';
   lang: Lang;
   reloadNonce: number;
@@ -116,6 +119,9 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
   subPath,
   query,
   navNonce,
+  prompt,
+  handoffId,
+  promptNonce,
   appearance,
   lang,
   reloadNonce,
@@ -136,6 +142,26 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
   const basePath = getTabBasePath(tab);
   const queryKey = useMemo(() => JSON.stringify(query ?? null), [query]);
   const targetKey = `${pluginId}|${basePath}|${machineId ?? ''}|${conversationId ?? ''}|${projectId ?? ''}|${subPath ?? ''}|${queryKey}|${navNonce ?? 0}|${reloadNonce}`;
+  const promptRef = useRef<{ prompt?: string; handoffId?: string; nonce?: number }>({});
+  promptRef.current = { prompt, handoffId, nonce: promptNonce };
+
+  const postPrefillPrompt = useCallback(() => {
+    const p = promptRef.current;
+    if (!p.prompt && !p.handoffId) return;
+    try {
+      iframeRef.current?.contentWindow?.postMessage(
+        {
+          type: 'rokbot:prefill-prompt',
+          prompt: p.prompt ?? '',
+          handoffId: p.handoffId ?? '',
+          nonce: p.nonce ?? Date.now(),
+        },
+        '*',
+      );
+    } catch {
+      // ignore cross-origin postMessage restrictions
+    }
+  }, []);
 
   const loadUrl = useCallback(
     async (force = false) => {
@@ -145,6 +171,12 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
       setLoading(true);
       setErrorMsg(null);
       const parsedQuery = queryKey !== 'null' ? (JSON.parse(queryKey) as Record<string, string>) : undefined;
+      const initialQuery: Record<string, string> = { ...(parsedQuery ?? {}) };
+      if (promptRef.current.handoffId) initialQuery.handoffId = promptRef.current.handoffId;
+      if (promptRef.current.prompt && promptRef.current.prompt.length <= 1800) {
+        initialQuery.prompt = promptRef.current.prompt;
+      }
+      const hasInitialQuery = Object.keys(initialQuery).length > 0 ? initialQuery : undefined;
       try {
         const ticketRes = await api.issuePluginUiTicket(pluginId);
         const rawTarget = mergeWorkbenchUiUrl(ticketRes.uiUrl || basePath, {
@@ -152,7 +184,7 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
           conversationId,
           projectId,
           subPath,
-          query: parsedQuery,
+          query: hasInitialQuery,
           theme: themeRef.current,
           lang: langRef.current === 'en' ? 'en' : 'zh',
           machineId,
@@ -177,7 +209,7 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
           conversationId,
           projectId,
           subPath,
-          query: parsedQuery,
+          query: hasInitialQuery,
           theme: themeRef.current,
           lang: langRef.current === 'en' ? 'en' : 'zh',
           machineId,
@@ -208,6 +240,12 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
     }
   }, [effectiveTheme, lang]);
 
+  // Live handoff prompt prefill without reloading a keep-alive iframe
+  useEffect(() => {
+    if (!prompt && !handoffId) return;
+    postPrefillPrompt();
+  }, [prompt, handoffId, promptNonce, postPrefillPrompt]);
+
   return (
     <div
       data-testid={`workbench-pane-${tab.id}`}
@@ -226,7 +264,7 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
             <div className="flex items-center justify-center gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => openSettings('connectors')}
+                onClick={() => openSettings('plugins')}
                 className="h-8 px-3.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[12px] font-semibold cursor-pointer transition hover:opacity-90"
               >
                 {bi('前往插件管理', 'Open Plugins', lang)}
@@ -268,6 +306,7 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
                     },
                     '*',
                   );
+                  postPrefillPrompt();
                 } catch {
                   // ignore
                 }
@@ -399,7 +438,7 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
   const [machinesLoaded, setMachinesLoaded] = useState(false);
   const [selectedMachineId, setSelectedMachineId] = useState<string>('');
   const [wbMachines, setWbMachines] = useState<
-    Array<{ machineId: string; label: string; hubOnline: boolean; engines?: { codex?: boolean; claude?: boolean } }>
+    Array<{ machineId: string; label: string; hubOnline: boolean; engines?: { codex?: boolean; claude?: boolean; agy?: boolean; acp?: boolean } }>
   >([]);
   const [selectedWbMachineId, setSelectedWbMachineId] = useState<string>('');
   const lastParamMachineRef = useRef<string | undefined>(undefined);
@@ -679,6 +718,18 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
               <span className="hidden md:inline">{bi('防休眠', 'Awake', lang)}</span>
             </button>
           )}
+          {(showAgyControls || showWbControls) && (
+            <button
+              type="button"
+              data-testid="workbench-mcp-bridge-btn"
+              onClick={() => openSettings('mcp-bridge')}
+              title={bi('配置 MCP 与编程工具联结', 'Configure MCP & Coding Bridge', lang)}
+              className="h-8 px-2.5 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-paper)] hover:bg-[var(--rok-bg-surface-2)] text-[12px] font-medium inline-flex items-center gap-1 text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] cursor-pointer transition"
+            >
+              <Terminal className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">MCP</span>
+            </button>
+          )}
           {activeTab && (
             <button
               type="button"
@@ -804,7 +855,7 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
                   <button
                     type="button"
                     data-testid="workbench-empty-open-marketplace-btn"
-                    onClick={() => openSettings('connectors')}
+                    onClick={() => openSettings('plugins')}
                     className="h-8 px-3.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[12px] font-semibold cursor-pointer transition hover:opacity-90"
                   >
                     {bi('前往插件市场', 'Open Marketplace', lang)}
@@ -867,9 +918,6 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
             : isWbPlugin
               ? selectedWbMachineId || params?.machineId
               : params?.machineId;
-          const mergedQuery = params?.prompt
-            ? { ...(params.query ?? {}), prompt: params.prompt }
-            : params?.query;
           return (
             <WorkbenchIframePane
               key={tab.id}
@@ -880,8 +928,11 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
               conversationId={params?.conversationId}
               projectId={params?.projectId}
               subPath={params?.subPath}
-              query={mergedQuery}
+              query={params?.query}
               navNonce={params?.navNonce}
+              prompt={params?.prompt}
+              handoffId={params?.handoffId}
+              promptNonce={params?.promptNonce}
               appearance={appearance}
               lang={lang}
               reloadNonce={nonce}

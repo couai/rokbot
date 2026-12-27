@@ -2235,16 +2235,57 @@ private struct AgentListRow: View, Equatable {
                     } else if groupKey == .running {
                         ActivityLabel(text: previewText)
                     } else {
-                        Text(HomeRowPreviewCache.preview(
-                            agentId: agent.id,
-                            rawPreview: previewText,
-                            groupKey: groupKey,
-                            isDark: p.isDark,
-                            palette: p,
-                            weight: groupKey == .pending ? .medium : .regular
-                        ))
-                        .font(.system(size: 15.5))
-                        .lineLimit(1)
+                        let parsed = rowParsedPreview
+                        HStack(spacing: 4) {
+                            if let authorPrefix = groupAuthorPrefix {
+                                Text(authorPrefix)
+                                    .font(.system(size: RokBotType.listPreviewSize, weight: groupKey == .pending ? .medium : .regular))
+                                    .foregroundStyle(groupKey == .pending ? p.warning : p.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            if let mediaKind = parsed.mediaKind {
+                                HStack(spacing: 3) {
+                                    Image(systemName: mediaKind.systemImage)
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text(
+                                        (parsed.mediaCount ?? 0) > 1
+                                            ? "\(mediaKind.label) ×\(parsed.mediaCount!)"
+                                            : mediaKind.label
+                                    )
+                                    .font(.system(size: 11, weight: .medium))
+                                }
+                                .foregroundStyle(p.textPrimary)
+                                .padding(.horizontal, 5)
+                                .frame(height: 18)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(p.bgSurface2)
+                                )
+                            }
+                            ForEach(Array(parsed.toneTags.enumerated()), id: \.offset) { _, tone in
+                                Text(tone)
+                                    .font(.system(size: 11).italic())
+                                    .foregroundStyle(p.textSecondary)
+                                    .padding(.horizontal, 4.5)
+                                    .frame(height: 17)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .fill(p.bgSurface2.opacity(0.75))
+                                    )
+                            }
+                            if !parsed.body.isEmpty {
+                                Text(HomeRowPreviewCache.preview(
+                                    agentId: agent.id,
+                                    rawPreview: parsed.body,
+                                    groupKey: groupKey,
+                                    isDark: p.isDark,
+                                    palette: p,
+                                    weight: groupKey == .pending ? .medium : .regular
+                                ))
+                                .font(.system(size: 15.5))
+                                .lineLimit(1)
+                            }
+                        }
                     }
 
                     Spacer()
@@ -2260,6 +2301,52 @@ private struct AgentListRow: View, Equatable {
         .padding(.horizontal, 18)
         .padding(.vertical, 10)
         .frame(minHeight: 82)
+    }
+
+    private var groupAuthorPrefix: String? {
+        guard agent.isGroup,
+              let authorId = agent.lastMessageAuthorId,
+              let author = members.first(where: { $0.id == authorId }) else {
+            return nil
+        }
+        return "\(author.name):"
+    }
+
+    private var rowParsedPreview: ParsedRichPreview {
+        switch groupKey {
+        case .pending:
+            let baseRaw = agent.awaitingSummary ?? (agent.pendingAction?.kind == .approval
+                ? L10n.t("等待你的确认", "Waiting for your approval")
+                : L10n.t("等待你的回复", "Waiting for your reply"))
+            let parsed = PreviewRichParser.parse(baseRaw)
+            if parsed.body.isEmpty && parsed.mediaKind == nil {
+                return ParsedRichPreview(body: TranscriptNormaliser.stripMarkdownForPreview(baseRaw))
+            }
+            return parsed
+        case .running:
+            let body: String
+            if let prog = agent.progressText, !prog.isEmpty {
+                body = TranscriptNormaliser.stripMarkdownForPreview(prog)
+            } else {
+                let raw = TranscriptNormaliser.stripMarkdownForPreview(agent.previewText)
+                body = raw.isEmpty ? L10n.t("正在处理…", "Working…") : "\(raw)…"
+            }
+            return ParsedRichPreview(body: body)
+        case .unread, .read:
+            let parsed = agent.parsedRichPreview
+            if parsed.mediaKind != nil || !parsed.toneTags.isEmpty || !parsed.body.isEmpty {
+                return parsed
+            }
+            if agent.isGroup {
+                return ParsedRichPreview(body: L10n.t("群聊", "Group Chat"))
+            } else if !agent.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return ParsedRichPreview(body: agent.title)
+            } else if !agent.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return ParsedRichPreview(body: TranscriptNormaliser.stripMarkdownForPreview(agent.description))
+            } else {
+                return ParsedRichPreview(body: L10n.t("开始对话", "Start a conversation"))
+            }
+        }
     }
 
     private var rowPreview: String {

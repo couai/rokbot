@@ -6,6 +6,7 @@ public enum SettingsSearchDestination: String, Sendable, Hashable, Codable {
     case appearance
     case language
     case avatarStyle
+    case widgetStyle
     case haptics
     case suggestions
     case proactive
@@ -184,6 +185,19 @@ public enum SettingsSearchCatalog {
             destination: .avatarStyle
         ),
         SettingsSearchItem(
+            id: "appearance.widgetStyle",
+            titleZh: "桌面小卡片样式",
+            titleEn: "Home Screen Widgets",
+            subtitleZh: "自定义小卡片配色、密度、实时预览并添加到主屏",
+            subtitleEn: "Customize widget style, preview layouts, and add to Home Screen",
+            sectionZh: secPrefZh,
+            sectionEn: secPrefEn,
+            keywords: ["widget", "widgets", "home screen", "xiaokapian", "xkp", "zhuomian", "kapian", "小卡片", "小组件", "桌面", "主屏", "样式", "预览"],
+            sfSymbol: "square.grid.2x2",
+            anchor: "widget-style",
+            destination: .widgetStyle
+        ),
+        SettingsSearchItem(
             id: "appearance.haptics",
             titleZh: "触感反馈",
             titleEn: "Haptics",
@@ -214,11 +228,11 @@ public enum SettingsSearchCatalog {
             id: "proactive",
             titleZh: "主动互动",
             titleEn: "Proactive",
-            subtitleZh: "主动总结进展、免打扰时段与频率上限",
-            subtitleEn: "Proactive check-ins, quiet hours, and daily limits",
+            subtitleZh: "主动总结进展、免打扰时段、主动打电话与频率上限",
+            subtitleEn: "Proactive check-ins, proactive calls, quiet hours, and daily limits",
             sectionZh: secPrefZh,
             sectionEn: secPrefEn,
-            keywords: ["proactive", "quiet hours", "qh", "dnd", "zhudong", "hudong", "miandarao", "zdhd", "mdr"],
+            keywords: ["proactive", "quiet hours", "qh", "dnd", "zhudong", "hudong", "miandarao", "zdhd", "mdr", "call", "phone", "incoming call", "dianhua", "打电话", "来电"],
             sfSymbol: "bolt.fill",
             anchor: "proactive-interaction",
             destination: .proactive,

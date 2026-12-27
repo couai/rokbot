@@ -21,11 +21,42 @@ public struct WidgetDeckProgress: Sendable, Codable, Equatable {
     public var done: Int
     public var total: Int
     public var currentStep: String?
+    public var kind: String?
+    public var lane: String?
+    public var runningWorkers: Int?
+    public var runningJobs: Int?
+    public var workerModel: String?
+    public var startedAtMs: Double?
+    public var planStatus: String?
+    public var goalRound: Int?
+    public var goalMaxRounds: Int?
 
-    public init(done: Int, total: Int, currentStep: String? = nil) {
+    public init(
+        done: Int,
+        total: Int,
+        currentStep: String? = nil,
+        kind: String? = nil,
+        lane: String? = nil,
+        runningWorkers: Int? = nil,
+        runningJobs: Int? = nil,
+        workerModel: String? = nil,
+        startedAtMs: Double? = nil,
+        planStatus: String? = nil,
+        goalRound: Int? = nil,
+        goalMaxRounds: Int? = nil
+    ) {
         self.done = done
         self.total = total
         self.currentStep = currentStep
+        self.kind = kind
+        self.lane = lane
+        self.runningWorkers = runningWorkers
+        self.runningJobs = runningJobs
+        self.workerModel = workerModel
+        self.startedAtMs = startedAtMs
+        self.planStatus = planStatus
+        self.goalRound = goalRound
+        self.goalMaxRounds = goalMaxRounds
     }
 }
 
@@ -218,7 +249,16 @@ public struct WidgetDeckSnapshot: Sendable, Codable, Equatable {
             progress = WidgetDeckProgress(
                 done: progObj["done"]?.int ?? 0,
                 total: progObj["total"]?.int ?? 0,
-                currentStep: progObj["currentStep"]?.text
+                currentStep: progObj["currentStep"]?.text,
+                kind: progObj["kind"]?.text,
+                lane: progObj["lane"]?.text,
+                runningWorkers: progObj["runningWorkers"]?.int,
+                runningJobs: progObj["runningJobs"]?.int,
+                workerModel: progObj["workerModel"]?.text,
+                startedAtMs: progObj["startedAtMs"]?.double,
+                planStatus: progObj["planStatus"]?.text,
+                goalRound: progObj["goalRound"]?.int,
+                goalMaxRounds: progObj["goalMaxRounds"]?.int
             )
         } else {
             progress = nil
@@ -328,7 +368,20 @@ public enum WidgetDeckLocalBuilder {
             let pinBonus: Double = pinOrder[agent.id].map { max(10, 35 - Double($0) * 4) } ?? 0
 
             let prog: WidgetDeckProgress? = agent.activeProgress.map {
-                WidgetDeckProgress(done: $0.done, total: $0.total, currentStep: $0.currentStep ?? $0.title ?? $0.summary)
+                WidgetDeckProgress(
+                    done: $0.done,
+                    total: $0.total,
+                    currentStep: $0.currentStep ?? $0.title ?? $0.summary,
+                    kind: $0.kind,
+                    lane: $0.lane,
+                    runningWorkers: $0.runningWorkers > 0 ? $0.runningWorkers : nil,
+                    runningJobs: $0.runningJobs > 0 ? $0.runningJobs : nil,
+                    workerModel: $0.workerModel,
+                    startedAtMs: $0.liveStepStartedAtMs,
+                    planStatus: $0.planStatus,
+                    goalRound: $0.goalRound,
+                    goalMaxRounds: $0.goalMaxRounds
+                )
             }
 
             let tier: WidgetDeckTier
@@ -470,6 +523,7 @@ public enum WidgetDeckSharedStore {
     public static let appGroupId = "group.dev.rokbot.app"
     public static let widgetKind = "RokBotSmartWidget"
     private static let snapshotKey = "rokbot.widget.deck.snapshot.v1"
+    private static let styleConfigKey = "rokbot.widget.style.config.v1"
 
     private static func resolveDefaults(suiteName: String? = appGroupId) -> UserDefaults {
         if let suiteName, let shared = UserDefaults(suiteName: suiteName) {
@@ -489,6 +543,22 @@ public enum WidgetDeckSharedStore {
         let defaults = resolveDefaults(suiteName: suiteName)
         guard let data = defaults.data(forKey: snapshotKey) else { return nil }
         return try? JSONDecoder().decode(WidgetDeckSnapshot.self, from: data)
+    }
+
+    public static func saveStyle(_ config: WidgetStyleConfig, suiteName: String? = appGroupId) {
+        let encoder = JSONEncoder()
+        guard let data = try? encoder.encode(config) else { return }
+        let defaults = resolveDefaults(suiteName: suiteName)
+        defaults.set(data, forKey: styleConfigKey)
+    }
+
+    public static func loadStyle(suiteName: String? = appGroupId) -> WidgetStyleConfig {
+        let defaults = resolveDefaults(suiteName: suiteName)
+        guard let data = defaults.data(forKey: styleConfigKey),
+              let decoded = try? JSONDecoder().decode(WidgetStyleConfig.self, from: data) else {
+            return .default
+        }
+        return decoded
     }
 
     public static func clear(suiteName: String? = appGroupId) {

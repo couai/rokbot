@@ -974,6 +974,7 @@ export const SpotlightShell: React.FC = () => {
               isRunning={Boolean(selectedAgent.isRunning)}
               isComposingMessage={Boolean(selectedAgent.isComposingMessage)}
               needsUser={Boolean(selectedAgent.pendingAction || selectedAgent.awaitingUserResponse)}
+              activeProgress={selectedAgent.activeProgress}
               isGroup={Boolean(selectedAgent.isGroup)}
               isActive={true}
               compact={true}

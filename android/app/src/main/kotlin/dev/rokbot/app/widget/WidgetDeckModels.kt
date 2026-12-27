@@ -15,7 +15,16 @@ import kotlin.math.min
 data class WidgetDeckProgress(
     val done: Int = 0,
     val total: Int = 0,
-    val currentStep: String? = null
+    val currentStep: String? = null,
+    val kind: String? = null,
+    val lane: String? = null,
+    val runningWorkers: Int? = null,
+    val runningJobs: Int? = null,
+    val workerModel: String? = null,
+    val startedAtMs: Long? = null,
+    val planStatus: String? = null,
+    val goalRound: Int? = null,
+    val goalMaxRounds: Int? = null
 )
 
 @Serializable
@@ -52,11 +61,29 @@ data class WidgetDeckItem(
 ) {
     fun localizedReason(isZh: Boolean): String = if (isZh) reasonLabelZh else reasonLabelEn
 
-    fun compactStatusLabel(isZh: Boolean): String = when (statusKind) {
-        "pending" -> if (isZh) "待确认" else "Action"
-        "running" -> if (isZh) "进行中" else "Active"
-        "unread" -> if (isZh) "未读" else "Unread"
-        else -> localizedReason(isZh)
+    fun compactStatusLabel(isZh: Boolean): String {
+        if (progress?.planStatus == "awaiting_approval") {
+            return if (isZh) "计划待审" else "Review plan"
+        }
+        if (statusKind == "running") {
+            if (progress?.lane == "worker") {
+                return if (isZh) "后台 · 可聊" else "Bg · Ready"
+            }
+            val r = progress?.goalRound
+            val maxR = progress?.goalMaxRounds
+            if (r != null && maxR != null && maxR > 0) {
+                return "$r/$maxR"
+            }
+            if (progress != null && progress.total > 0) {
+                return "${progress.done}/${progress.total}"
+            }
+        }
+        return when (statusKind) {
+            "pending" -> if (isZh) "待确认" else "Action"
+            "running" -> if (isZh) "进行中" else "Active"
+            "unread" -> if (isZh) "未读" else "Unread"
+            else -> localizedReason(isZh)
+        }
     }
 
     fun resolvedChatUri(): String =
@@ -87,7 +114,15 @@ data class WidgetDeckSnapshot(
         get() = hero ?: items.firstOrNull()
 
     val resolvedQuickJump: List<WidgetDeckItem>
-        get() = if (quickJump.isNotEmpty()) quickJump.take(3) else items.drop(1).take(3)
+        get() {
+            val heroId = resolvedHero?.agentId
+            val explicit = quickJump.filter { it.agentId.isNotBlank() && it.agentId != heroId }
+            return if (explicit.isNotEmpty()) {
+                explicit.take(3)
+            } else {
+                items.filter { it.agentId.isNotBlank() && it.agentId != heroId }.take(3)
+            }
+        }
 
     val wallItems: List<WidgetDeckItem>
         get() = items.take(4)
@@ -212,8 +247,23 @@ object WidgetDeckLocalBuilder {
                     ?: p.summary?.takeIf { it.isNotBlank() }
                 val doneVal = p.done ?: 0
                 val totalVal = p.total ?: 0
-                if (totalVal > 0 || !step.isNullOrBlank()) {
-                    WidgetDeckProgress(done = max(0, doneVal), total = max(0, totalVal), currentStep = step)
+                val bgW = (p.runningWorkers ?: 0).takeIf { it > 0 }
+                val bgJ = (p.runningJobs ?: 0).takeIf { it > 0 }
+                if (totalVal > 0 || !step.isNullOrBlank() || bgW != null || bgJ != null || p.planStatus != null || p.goalMaxRounds != null) {
+                    WidgetDeckProgress(
+                        done = max(0, doneVal),
+                        total = max(0, totalVal),
+                        currentStep = step,
+                        kind = p.kind,
+                        lane = p.lane,
+                        runningWorkers = bgW,
+                        runningJobs = bgJ,
+                        workerModel = p.workerModel,
+                        startedAtMs = p.liveStep?.startedAtMs,
+                        planStatus = p.planStatus,
+                        goalRound = p.goalRound,
+                        goalMaxRounds = p.goalMaxRounds
+                    )
                 } else {
                     null
                 }

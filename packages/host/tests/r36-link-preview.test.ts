@@ -29,6 +29,26 @@ describe('Round 36: LinkPreview fixes', () => {
     expect(gatePath.isGated).toBe(true);
   });
 
+  it('prioritizes raster favicon candidates, skips svg, and appends fallbacks', () => {
+    const html = `<!doctype html><html><head>
+      <title>Icons Test</title>
+      <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+      <link rel="shortcut icon" href="/legacy.ico" />
+      <link href="/logo-32.png" type="image/png" rel="icon" />
+      <link rel="apple-touch-icon" href="/apple.png" />
+      <link rel="icon" href="/logo-32.png" />
+    </head><body></body></html>`;
+    const meta = parseHtmlMetadata(html, new URL('https://example.com/posts/1'));
+    expect(meta.faviconCandidates).toEqual([
+      'https://example.com/logo-32.png',
+      'https://example.com/apple.png',
+      'https://example.com/legacy.ico',
+      'https://example.com/favicon.ico',
+      'https://example.com/apple-touch-icon.png',
+    ]);
+    expect(meta.faviconUrl).toBe('https://example.com/logo-32.png');
+  });
+
   it('blocks literal Fake-IP URLs while allowing hostname DNS Fake-IP answers', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-lp-test-'));
     try {

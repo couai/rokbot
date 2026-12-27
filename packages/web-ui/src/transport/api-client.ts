@@ -182,13 +182,93 @@ export interface ActivityInboxItem {
   updatedAtMs: number;
 }
 
+export interface LegacyToolBloatStats {
+  toolEntries: number;
+  totalEntries: number;
+  toolTokens: number;
+  conversationTokens: number;
+  toolSharePercent: number;
+  recommendSlim: boolean;
+}
+
+export interface ContextWorkerUsageTotals {
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  costUsd: number | null;
+}
+
+export interface ContextAggregateInfo {
+  mainUsagePercent: number;
+  mainHealth: 'ok' | 'warn' | 'critical';
+  workerCount: number;
+  activeWorkerCount: number;
+  stickyWorkerCount: number;
+  maxWorkerUsagePercent: number;
+  maxUsagePercent: number;
+  totalUsedTokens: number;
+  overallHealth: 'ok' | 'warn' | 'critical';
+  highestWorkerId: string | null;
+}
+
+export interface ContextWorkerPolicyInfo {
+  resumeThresholdPercent: number;
+  stepThresholdPercent: number;
+  idleCompactionEnabled: boolean;
+  overflowRetryEnabled: boolean;
+}
+
+export interface WorkerContextSnapshot {
+  subagentId: string;
+  subagentType: string;
+  status: string;
+  isSticky: boolean;
+  model: string;
+  usedTokens: number;
+  contextWindowTokens: number;
+  remainingTokens: number;
+  usagePercent: number;
+  health: 'ok' | 'warn' | 'critical';
+  source: 'live' | 'estimated';
+  inFlight: boolean;
+  stepsCompleted: number;
+  messageCount: number;
+  promptPreview: string;
+  promptCache: {
+    cacheReadTokens: number;
+    cacheWriteTokens: number;
+    hitRatio: number;
+  };
+  breakdown?: Record<string, number>;
+  usageTotals?: ContextWorkerUsageTotals;
+  worktreeBranch?: string;
+  startedAtMs: number;
+  endedAtMs?: number;
+  updatedAtMs: number;
+}
+
 export interface ContextOverviewItem {
   agentId: string;
   usedTokens: number;
   contextWindowTokens: number;
   remainingTokens: number;
+  usagePercent?: number;
+  health?: 'ok' | 'warn' | 'critical';
   breakdown?: Record<string, number>;
-  compaction?: Record<string, unknown>;
+  compaction?: Record<string, unknown> & {
+    lastCompactedAtMs?: number | null;
+    entryCount?: number;
+    thresholdTokens?: number;
+    workerPolicy?: ContextWorkerPolicyInfo;
+  };
+  aggregate?: ContextAggregateInfo;
+  legacyToolBloat?: LegacyToolBloatStats;
+  stickyWorkerId?: string | null;
+  workers?: WorkerContextSnapshot[];
+  selectedWorkerId?: string;
+  workerItems?: Array<{ id?: string; category?: string; label?: string; tokens: number; preview?: string }>;
   items?: Array<{ id?: string; category?: string; label?: string; tokens: number; preview?: string }>;
 }
 
@@ -548,6 +628,7 @@ export interface PluginActionResult {
     machineId?: string;
     conversationId?: string;
     prompt?: string;
+    handoffId?: string;
   };
   widget?: PluginWidgetPayload;
   data?: unknown;
@@ -1335,6 +1416,97 @@ export class RokBotApi {
     return this.transport.rpc('interruptAgentRun', { id });
   }
 
+  getSessionProjection(agentId: string): Promise<{
+    ok: boolean;
+    projection: {
+      version: number;
+      agentId: string;
+      generatedAtMs: number;
+      status: { isRunning: boolean; awaitingUserResponse: unknown | null };
+      plan: {
+        status: string;
+        title?: string;
+        content?: string;
+        feedback?: string;
+        version?: number;
+      } | null;
+      goal: {
+        objective?: string;
+        status: string;
+        roundsCompleted?: number;
+        maxRounds?: number;
+        blockReason?: string | null;
+      } | null;
+      workingState: {
+        touchedFiles?: string[];
+        verifications?: Array<{ command: string; passed: boolean; summary?: string; atMs?: number }>;
+      };
+      activeSubagents?: Array<{
+        id: string;
+        prompt?: string;
+        subagentType?: string;
+        status?: string;
+        model?: string;
+        currentActivity?: string;
+        background?: boolean;
+        startedAtMs?: number;
+        endedAtMs?: number;
+        stepsCompleted?: number;
+        result?: string;
+        error?: string;
+      }>;
+      backgroundJobs?: Array<{
+        jobId: string;
+        command: string;
+        status: string;
+        startedAtMs?: number;
+        exitCode?: number | null;
+      }>;
+      pendingApprovalsCount?: number;
+      fileSnapshotsCount?: number;
+    };
+  }> {
+    return this.transport.rpc('getSessionProjection', { agentId });
+  }
+
+  cancelActiveTool(agentId: string): Promise<{ ok: boolean; cancelled: boolean }> {
+    return this.transport.rpc('cancelActiveTool', { agentId });
+  }
+
+  stopBackgroundJob(
+    agentId: string,
+    jobId: string,
+  ): Promise<{ ok: boolean; job?: { jobId: string; status: string }; error?: string }> {
+    return this.transport.rpc('stopBackgroundJob', { agentId, jobId });
+  }
+
+  stopSubagent(
+    agentId: string,
+    subagentId: string,
+    reason?: string,
+  ): Promise<{ ok: boolean; stopped: boolean }> {
+    return this.transport.rpc('stopSubagent', {
+      agentId,
+      subagentId,
+      ...(reason ? { reason } : {}),
+    });
+  }
+
+  resolvePlanMode(
+    agentId: string,
+    decision: 'approve' | 'reject' | 'exit',
+    feedback = '',
+  ): Promise<{ ok: boolean; plan?: { status: string; title?: string } }> {
+    return this.transport.rpc('resolvePlanMode', { agentId, decision, feedback });
+  }
+
+  controlAgentGoal(
+    agentId: string,
+    action: 'pause' | 'resume' | 'clear',
+  ): Promise<{ ok: boolean; goal?: { status: string; objective?: string } | null }> {
+    return this.transport.rpc('controlAgentGoal', { agentId, action });
+  }
+
   startFreshConversation(id: string): Promise<null> {
     return this.transport.rpc('startFreshConversation', { id });
   }
@@ -1551,7 +1723,9 @@ export class RokBotApi {
     return this.transport.rpc('getHostSettings', {});
   }
 
-  setHostSettings(patch: Partial<HostSettings>): Promise<HostSettings> {
+  setHostSettings(
+    patch: Partial<HostSettings> & { localToolPermissionMachineId?: string },
+  ): Promise<HostSettings> {
     return this.transport.rpc('setHostSettings', patch);
   }
 
@@ -2155,19 +2329,72 @@ export class RokBotApi {
   }
 
   // Context
-  async getContextDetail(agentId: string, includeItems = true): Promise<ContextOverviewItem> {
+  async getContextDetail(
+    agentId: string,
+    includeItems = true,
+    workerId?: string,
+  ): Promise<ContextOverviewItem> {
+    const qs = new URLSearchParams({
+      includeItems: includeItems ? '1' : '0',
+      category: 'all',
+    });
+    if (workerId) qs.set('workerId', workerId);
     const r = await this.transport.request<ContextOverviewItem>({
       method: 'GET',
-      path: `/local/context/${encodeURIComponent(agentId)}?includeItems=${includeItems ? '1' : '0'}&category=all`,
+      path: `/local/context/${encodeURIComponent(agentId)}?${qs.toString()}`,
     });
     return r.data;
   }
 
-  async compactContext(agentId: string, force = true): Promise<Record<string, unknown>> {
+  async compactContext(
+    agentId: string,
+    force = true,
+    scope?: 'main' | 'workers' | 'all',
+    resetIdleWorkers?: boolean,
+  ): Promise<Record<string, unknown>> {
+    const body: Record<string, unknown> = { force };
+    if (scope) body.scope = scope;
+    if (resetIdleWorkers !== undefined) body.resetIdleWorkers = resetIdleWorkers;
     const r = await this.transport.request<Record<string, unknown>>({
       method: 'POST',
       path: `/local/context/${encodeURIComponent(agentId)}/compact`,
-      body: { force },
+      body,
+    });
+    return r.data;
+  }
+
+  async slimContext(
+    agentId: string,
+    opts?: { keepRecentMessages?: number; archiveToSubagentHistory?: boolean },
+  ): Promise<Record<string, unknown>> {
+    const r = await this.transport.request<Record<string, unknown>>({
+      method: 'POST',
+      path: `/local/context/${encodeURIComponent(agentId)}/slim`,
+      body: opts ?? {},
+    });
+    return r.data;
+  }
+
+  async compactWorkerContext(agentId: string, subagentId?: string): Promise<Record<string, unknown>> {
+    const path = subagentId
+      ? `/local/context/${encodeURIComponent(agentId)}/workers/${encodeURIComponent(subagentId)}/compact`
+      : `/local/context/${encodeURIComponent(agentId)}/workers/compact`;
+    const r = await this.transport.request<Record<string, unknown>>({
+      method: 'POST',
+      path,
+      body: {},
+    });
+    return r.data;
+  }
+
+  async resetWorkerContext(agentId: string, subagentId?: string): Promise<Record<string, unknown>> {
+    const path = subagentId
+      ? `/local/context/${encodeURIComponent(agentId)}/workers/${encodeURIComponent(subagentId)}/reset`
+      : `/local/context/${encodeURIComponent(agentId)}/workers/reset`;
+    const r = await this.transport.request<Record<string, unknown>>({
+      method: 'POST',
+      path,
+      body: {},
     });
     return r.data;
   }
@@ -2886,7 +3113,7 @@ export class RokBotApi {
       hubOnline: boolean;
       runningCount: number;
       waitingCount: number;
-      engines?: { codex?: boolean; claude?: boolean };
+      engines?: { codex?: boolean; claude?: boolean; agy?: boolean; acp?: boolean };
       transport: 'tunnel' | 'direct' | 'local-hub';
       isHostLocal?: boolean;
     }>
@@ -2901,7 +3128,7 @@ export class RokBotApi {
           hubOnline: boolean;
           runningCount: number;
           waitingCount: number;
-          engines?: { codex?: boolean; claude?: boolean };
+          engines?: { codex?: boolean; claude?: boolean; agy?: boolean; acp?: boolean };
           transport: 'tunnel' | 'direct' | 'local-hub';
           isHostLocal?: boolean;
         }>;
@@ -2913,6 +3140,244 @@ export class RokBotApi {
     } catch {
       return [];
     }
+  }
+
+  /* ---------------- Unified RokBot MCP Bridge ---------------- */
+
+  async getMcpStatus(): Promise<{
+    ok: boolean;
+    endpointUrl: string;
+    capabilities: {
+      protocolVersions: string[];
+      modules: Array<{ id: string; version: string; toolCount: number }>;
+      toolCount: number;
+      resourceCount: number;
+      resourceTemplateCount: number;
+      promptCount: number;
+      availableScopes: string[];
+      defaultScopes: string[];
+    };
+    activeTokenCount: number;
+    recentHandoffCount: number;
+    tools: Array<{ name: string; title?: string; description: string; requiredScope: string }>;
+    toolDefinitions: Array<{
+      id: string;
+      name: string;
+      description: { zh: string; en: string };
+      format: 'antigravity-plugin' | 'json' | 'toml';
+      configRelative: string;
+    }>;
+    snippets: Record<string, { config: string; cliCommand?: string; format: 'json' | 'toml' }>;
+  }> {
+    const r = await this.transport.request({
+      method: 'GET',
+      path: '/local/mcp/status',
+    });
+    return r.data as ReturnType<RokBotApi['getMcpStatus']> extends Promise<infer T> ? T : never;
+  }
+
+  async listMcpTokens(): Promise<Array<{
+    id: string;
+    userId: string;
+    name: string;
+    clientKind: string;
+    tokenPrefix: string;
+    scopes: string[];
+    allowedAgentIds: string[] | null;
+    lastUsedAtMs: number | null;
+    expiresAtMs: number | null;
+    revokedAtMs: number | null;
+    createdAtMs: number;
+  }>> {
+    const r = await this.transport.request<{ ok: boolean; tokens?: Array<Record<string, unknown>> }>({
+      method: 'GET',
+      path: '/local/mcp/tokens',
+    });
+    return (Array.isArray(r.data?.tokens) ? r.data.tokens : []) as ReturnType<RokBotApi['listMcpTokens']> extends Promise<infer T> ? T : never;
+  }
+
+  async createMcpToken(input: {
+    name?: string;
+    clientKind?: string;
+    scopes?: string[];
+    allowedAgentIds?: string[] | null;
+    expiresInDays?: number | null;
+  }): Promise<{
+    ok: boolean;
+    token: string;
+    endpointUrl: string;
+    record: {
+      id: string;
+      name: string;
+      clientKind: string;
+      tokenPrefix: string;
+      scopes: string[];
+      createdAtMs: number;
+    };
+  }> {
+    const r = await this.transport.request({
+      method: 'POST',
+      path: '/local/mcp/tokens',
+      body: input,
+    });
+    return r.data as ReturnType<RokBotApi['createMcpToken']> extends Promise<infer T> ? T : never;
+  }
+
+  async revokeMcpToken(id: string): Promise<{ ok: boolean; id: string }> {
+    const r = await this.transport.request<{ ok: boolean; id: string }>({
+      method: 'DELETE',
+      path: `/local/mcp/tokens/${encodeURIComponent(id)}`,
+    });
+    return r.data;
+  }
+
+  async listMcpHandoffs(params?: {
+    status?: string;
+    agentId?: string;
+    targetTool?: string;
+    limit?: number;
+  }): Promise<Array<{
+    id: string;
+    agentId: string;
+    agentName: string;
+    targetTool: string;
+    title: string;
+    summary: string;
+    prompt: string;
+    status: 'pending' | 'claimed' | 'completed' | 'cancelled';
+    claimedBy: string | null;
+    resultSummary: string | null;
+    createdAtMs: number;
+    updatedAtMs: number;
+  }>> {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.agentId) qs.set('agentId', params.agentId);
+    if (params?.targetTool) qs.set('targetTool', params.targetTool);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const r = await this.transport.request<{ ok: boolean; handoffs?: Array<Record<string, unknown>> }>({
+      method: 'GET',
+      path: `/local/mcp/handoffs${suffix}`,
+    });
+    return (Array.isArray(r.data?.handoffs) ? r.data.handoffs : []) as ReturnType<RokBotApi['listMcpHandoffs']> extends Promise<infer T> ? T : never;
+  }
+
+  async createMcpHandoff(input: {
+    agentId: string;
+    entryId?: string;
+    text?: string;
+    targetTool?: string;
+    title?: string;
+    recentLimit?: number;
+  }): Promise<{
+    ok: boolean;
+    handoff: {
+      id: string;
+      agentId: string;
+      agentName: string;
+      title: string;
+      summary: string;
+      prompt: string;
+      mcpPrompt: string;
+      plainPrompt: string;
+      status: string;
+      createdAtMs: number;
+    };
+  }> {
+    const r = await this.transport.request({
+      method: 'POST',
+      path: '/local/mcp/handoffs',
+      body: input,
+    });
+    return r.data as ReturnType<RokBotApi['createMcpHandoff']> extends Promise<infer T> ? T : never;
+  }
+
+  async deleteMcpHandoff(id: string): Promise<{ ok: boolean; id: string }> {
+    const r = await this.transport.request<{ ok: boolean; id: string }>({
+      method: 'DELETE',
+      path: `/local/mcp/handoffs/${encodeURIComponent(id)}`,
+    });
+    return r.data;
+  }
+
+  async detectHostMcpClients(): Promise<{
+    ok: boolean;
+    endpointUrl: string;
+    clients: Array<{
+      id: string;
+      name: string;
+      description: { zh: string; en: string };
+      detected: boolean;
+      installed: boolean;
+      configPath: string;
+      mode: 'http' | 'stdio' | null;
+      endpointUrl: string | null;
+      cliCommand?: string;
+    }>;
+  }> {
+    const r = await this.transport.request({
+      method: 'GET',
+      path: '/local/mcp/clients',
+    });
+    return r.data as ReturnType<RokBotApi['detectHostMcpClients']> extends Promise<infer T> ? T : never;
+  }
+
+  async installHostMcpClient(input: {
+    toolId: string;
+    mcpUrl?: string;
+    token?: string;
+    mode?: 'http' | 'stdio';
+  }): Promise<{
+    ok: boolean;
+    toolId: string;
+    configPath: string;
+    mode: 'http' | 'stdio';
+    endpointUrl: string;
+    tokenId?: string;
+    clients: Array<{
+      id: string;
+      name: string;
+      description: { zh: string; en: string };
+      detected: boolean;
+      installed: boolean;
+      configPath: string;
+      mode: 'http' | 'stdio' | null;
+      endpointUrl: string | null;
+      cliCommand?: string;
+    }>;
+  }> {
+    const r = await this.transport.request({
+      method: 'POST',
+      path: '/local/mcp/clients/install',
+      body: input,
+    });
+    return r.data as ReturnType<RokBotApi['installHostMcpClient']> extends Promise<infer T> ? T : never;
+  }
+
+  async uninstallHostMcpClient(toolId: string): Promise<{
+    ok: boolean;
+    toolId: string;
+    removed: boolean;
+    configPath: string;
+    clients: Array<{
+      id: string;
+      name: string;
+      description: { zh: string; en: string };
+      detected: boolean;
+      installed: boolean;
+      configPath: string;
+      mode: 'http' | 'stdio' | null;
+      endpointUrl: string | null;
+      cliCommand?: string;
+    }>;
+  }> {
+    const r = await this.transport.request({
+      method: 'POST',
+      path: '/local/mcp/clients/uninstall',
+      body: { toolId },
+    });
+    return r.data as ReturnType<RokBotApi['uninstallHostMcpClient']> extends Promise<infer T> ? T : never;
   }
 
   async issuePluginUiTicket(
@@ -3538,6 +4003,8 @@ export class RokBotApi {
     provider?: string;
     profile?: string;
     kind?: string;
+    role?: string;
+    subagentId?: string;
     user?: string;
     status?: string;
     offset?: number;
@@ -3557,6 +4024,8 @@ export class RokBotApi {
     if (params.provider) qs.set('provider', params.provider);
     if (params.profile) qs.set('profile', params.profile);
     if (params.kind) qs.set('kind', params.kind);
+    if (params.role) qs.set('role', params.role);
+    if (params.subagentId) qs.set('subagentId', params.subagentId);
     if (params.user) qs.set('user', params.user);
     if (params.status) qs.set('status', params.status);
     if (params.offset !== undefined) qs.set('offset', String(params.offset));
@@ -3633,6 +4102,8 @@ export class RokBotApi {
     provider?: string;
     profile?: string;
     kind?: string;
+    role?: string;
+    subagentId?: string;
     user?: string;
     status?: string;
   }): Promise<{ filename: string; csv: string; count?: number }> {
@@ -3650,6 +4121,8 @@ export class RokBotApi {
     if (params.provider) qs.set('provider', params.provider);
     if (params.profile) qs.set('profile', params.profile);
     if (params.kind) qs.set('kind', params.kind);
+    if (params.role) qs.set('role', params.role);
+    if (params.subagentId) qs.set('subagentId', params.subagentId);
     if (params.user) qs.set('user', params.user);
     if (params.status) qs.set('status', params.status);
     const r = await this.transport.request<string | { filename?: string; csv?: string; count?: number }>({
@@ -3871,6 +4344,141 @@ export class RokBotApi {
   }
 
   // Audio & Voice
+  async startTeachRecording(agentId: string, title?: string): Promise<Record<string, unknown>> {
+    const r = await this.transport.request<Record<string, unknown>>({
+      method: 'POST',
+      path: '/api/startTeachRecording',
+      body: { agentId, ...(title ? { title } : {}) },
+    });
+    return r.data;
+  }
+
+  async recordTeachFrame(
+    agentId: string,
+    payload: {
+      imageBase64: string;
+      mimeType?: string;
+      trigger?: 'start' | 'periodic' | 'window' | 'click' | 'annotation' | 'pick' | 'manual';
+      note?: string;
+      cursor?: {
+        x: number;
+        y: number;
+        nx?: number;
+        ny?: number;
+        displayWidth?: number;
+        displayHeight?: number;
+        appName?: string;
+        windowTitle?: string;
+        element?: { role?: string; roleDescription?: string; label?: string; value?: string; url?: string };
+      };
+      annotations?: Array<{
+        tool: 'pen' | 'arrow' | 'rect';
+        color?: string;
+        label?: string;
+        points: Array<{ x: number; y: number }>;
+      }>;
+      caption?: string;
+      capturedAtMs?: number;
+    },
+  ): Promise<{
+    ok: boolean;
+    framesCount: number;
+    annotationsCount: number;
+  }> {
+    const r = await this.transport.request<{
+      ok: boolean;
+      framesCount: number;
+      annotationsCount: number;
+    }>({
+      method: 'POST',
+      path: '/api/recordTeachFrame',
+      body: { agentId, ...payload },
+    });
+    return r.data;
+  }
+
+  async recordTeachNarration(
+    agentId: string,
+    payload: { text?: string; audioBase64?: string; mimeType?: string; language?: string; timestampMs?: number },
+  ): Promise<{ ok: boolean; text: string; segment: { seq: number; elapsedLabel: string; text: string } | null }> {
+    const r = await this.transport.request<{
+      ok: boolean;
+      text: string;
+      segment: { seq: number; elapsedLabel: string; text: string } | null;
+    }>({
+      method: 'POST',
+      path: '/api/recordTeachNarration',
+      body: { agentId, ...payload },
+      timeoutMs: 125_000,
+    });
+    return r.data;
+  }
+
+  async stopTeachRecording(
+    agentId: string,
+    opts: { saveSkill?: boolean; synthesize?: boolean } = {},
+  ): Promise<{
+    ok?: boolean;
+    synthesized?: boolean;
+    status?: string;
+    draft?: { title: string; description: string; content: string };
+    generatedSkillId?: string;
+    generatedSkillContent?: string;
+    framesUsed?: number;
+  }> {
+    const r = await this.transport.request<{
+      ok?: boolean;
+      synthesized?: boolean;
+      status?: string;
+      draft?: { title: string; description: string; content: string };
+      generatedSkillId?: string;
+      generatedSkillContent?: string;
+      framesUsed?: number;
+    }>({
+      method: 'POST',
+      path: '/api/stopTeachRecording',
+      body: { agentId, ...opts },
+      timeoutMs: 65_000,
+    });
+    return r.data;
+  }
+
+  async cancelTeachRecording(agentId: string): Promise<{ ok: boolean; status: string }> {
+    const r = await this.transport.request<{ ok: boolean; status: string }>({
+      method: 'POST',
+      path: '/api/cancelTeachRecording',
+      body: { agentId },
+    });
+    return r.data;
+  }
+
+  async confirmTeachSkillDraft(
+    agentId: string,
+    overrides: { title?: string; description?: string; content?: string },
+  ): Promise<{ ok: boolean; skillId?: string; title: string; description: string; content: string }> {
+    const r = await this.transport.request<{
+      ok: boolean;
+      skillId?: string;
+      title: string;
+      description: string;
+      content: string;
+    }>({
+      method: 'POST',
+      path: '/api/confirmTeachSkillDraft',
+      body: { agentId, ...overrides },
+    });
+    return r.data;
+  }
+
+  async discardTeachSkillDraft(agentId: string): Promise<{ ok: boolean; status: string }> {
+    const r = await this.transport.request<{ ok: boolean; status: string }>({
+      method: 'POST',
+      path: '/api/discardTeachSkillDraft',
+      body: { agentId },
+    });
+    return r.data;
+  }
+
   async transcribeAudio(audioBase64: string, mimeType = 'audio/webm', language?: string): Promise<VoiceTranscriptionResponse> {
     const r = await this.transport.request<VoiceTranscriptionResponse>({
       method: 'POST',
@@ -3895,11 +4503,49 @@ export class RokBotApi {
     agentId: string,
     audioProcessing: 'legacy' | 'native-aec-v1' = 'legacy',
     voice?: VoicePreference,
+    incomingCallId?: string,
   ): Promise<VoiceSessionResponse> {
     const r = await this.transport.request<VoiceSessionResponse>({
       method: 'POST',
       path: '/local/voice/session',
-      body: { agentId, audioProcessing, ...(voice ? { voice } : {}) },
+      body: {
+        agentId,
+        audioProcessing,
+        ...(voice ? { voice } : {}),
+        ...(incomingCallId ? { incomingCallId } : {}),
+      },
+    });
+    return r.data;
+  }
+
+  async getActiveIncomingCall(): Promise<{ ok?: boolean; call: Record<string, unknown> | null }> {
+    const r = await this.transport.request<{ ok?: boolean; call: Record<string, unknown> | null }>({
+      method: 'GET',
+      path: '/local/voice/incoming',
+    });
+    return r.data;
+  }
+
+  async respondIncomingCall(
+    callId: string,
+    action: 'accept' | 'decline',
+  ): Promise<{ ok?: boolean; callId?: string; status?: string }> {
+    const r = await this.transport.request<{ ok?: boolean; callId?: string; status?: string }>({
+      method: 'POST',
+      path: `/local/voice/incoming/${encodeURIComponent(callId)}/respond`,
+      body: { action },
+    });
+    return r.data;
+  }
+
+  async triggerProactiveCall(
+    agentId: string,
+    body: { reason?: string; openingLine?: string; urgent?: boolean; test?: boolean } = {},
+  ): Promise<{ ok?: boolean; call?: Record<string, unknown> }> {
+    const r = await this.transport.request<{ ok?: boolean; call?: Record<string, unknown> }>({
+      method: 'POST',
+      path: `/local/agents/${encodeURIComponent(agentId)}/proactive-call`,
+      body,
     });
     return r.data;
   }
@@ -3938,6 +4584,19 @@ export class RokBotApi {
       path: '/local/voice/replay',
       body,
       timeoutMs: 60_000,
+    });
+    return r.data;
+  }
+
+  async retryVoiceMemo(
+    agentId: string,
+    entryId: string,
+  ): Promise<{ ok: boolean; status?: 'ready' | 'synthesizing'; entry?: unknown }> {
+    const r = await this.transport.request<{ ok: boolean; status?: 'ready' | 'synthesizing'; entry?: unknown }>({
+      method: 'POST',
+      path: '/local/voice/memo/retry',
+      body: { agentId, entryId },
+      timeoutMs: 30_000,
     });
     return r.data;
   }

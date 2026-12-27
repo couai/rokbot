@@ -90,7 +90,7 @@ struct SettingsView: View {
     }
 
     enum SettingsPage: String, Hashable {
-        case account, usage, autoReview, plugins, connectors, avatarStyle, computers, timezone, migrate, models, suggestions, proactive, taskProgress, notifications, appearance, language, haptics, context, library, connection, diagnostics, updates, about
+        case account, usage, autoReview, plugins, connectors, avatarStyle, widgetStyle, computers, timezone, migrate, models, suggestions, proactive, taskProgress, notifications, appearance, language, haptics, context, library, connection, diagnostics, updates, about
     }
 
     private var accountDisplayName: String {
@@ -229,6 +229,19 @@ struct SettingsView: View {
                                 }
                                 .id("appearance")
                                 .background(highlightBg("appearance", palette: p))
+
+                                RokBotDivider()
+
+                                navRow(
+                                    title: L10n.t("桌面小卡片", "Home Screen Widgets"),
+                                    icon: "square.grid.2x2",
+                                    trailing: session.widgetStyle.summaryLabel(isChinese: session.effectiveLocaleCode.lowercased().hasPrefix("zh")),
+                                    palette: p
+                                ) {
+                                    path.append(.widgetStyle)
+                                }
+                                .id("widget-style")
+                                .background(highlightBg("widget-style", palette: p))
 
                                 RokBotDivider()
 
@@ -559,6 +572,9 @@ struct SettingsView: View {
             } message: {
                 Text(L10n.t("将退出当前设备会话并返回登录页面。", "Signs out of this device and returns to the Sign In screen."))
             }
+            .overlay {
+                IncomingCallOverlayHost(session: session)
+            }
         }
     }
 
@@ -582,6 +598,7 @@ struct SettingsView: View {
         switch raw.lowercased() {
         case "streaming", "suggestions": return "input-suggestions"
         case "avatar-style", "language", "haptics", "theme": return "appearance"
+        case "widget", "widgets", "widget-style": return "widget-style"
         case "autoreview", "auto-review": return "auto-review"
         case "models": return "model"
         case "proactive": return "proactive-interaction"
@@ -620,6 +637,7 @@ struct SettingsView: View {
         case .plugins: PluginMarketplaceView(session: session, embeddedInNavigation: true, onOpenComputers: { path.append(.computers) })
         case .connectors: ConnectorsView(session: session, embeddedInNavigation: true, onOpenComputers: { path.append(.computers) })
         case .avatarStyle: AvatarStyleView(session: session)
+        case .widgetStyle: WidgetStyleSettingsView(session: session)
         case .computers: ComputersSettingsView(vm: vm, session: session)
         case .timezone: TimezoneSettingsView(session: session, autoTimeZone: $autoTimeZone) { await loadAllMain() }
         case .library: GlobalLibrarySettingsView(session: session)
@@ -5463,6 +5481,33 @@ private struct ComputersSettingsView: View {
     let session: AppSessionViewModel
     @State private var computerControlEnabled = true
     @State private var busyId: String?
+    @State private var permBusyId: String?
+    @State private var screenshotsById: [String: UIImage] = [:]
+    @State private var previewImage: UIImage?
+
+    private func permissionLabel(_ mode: String) -> String {
+        switch mode {
+        case "always": return L10n.t("始终允许", "Always")
+        case "never": return L10n.t("从不允许", "Never")
+        default: return L10n.t("每次询问", "Ask")
+        }
+    }
+
+    private func decodeScreenshot(from res: JSONValue) -> UIImage? {
+        let nested = res["data"]
+        let b64Raw = res["screenshotBase64"]?.string ?? nested?["screenshotBase64"]?.string
+        if let b64 = b64Raw, let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) {
+            return UIImage(data: data)
+        }
+        let dataUrl = res["dataUrl"]?.string ?? nested?["dataUrl"]?.string
+        if let url = dataUrl, let comma = url.firstIndex(of: ",") {
+            let payload = String(url[url.index(after: comma)...])
+            if let data = Data(base64Encoded: payload, options: .ignoreUnknownCharacters) {
+                return UIImage(data: data)
+            }
+        }
+        return nil
+    }
 
     var body: some View {
         List {
@@ -5505,6 +5550,11 @@ private struct ComputersSettingsView: View {
                         let connected = comp["connected"]?.bool ?? false
                         let cuaReady = comp["cuaReady"]?.bool ?? false
                         let isBoxd = id == "boxd-primary" || id.hasPrefix("boxd")
+                        let currentPerm = vm.hostSettings.localToolPermissionByMachineId[id]
+                            ?? comp["localToolPermission"]?.text
+                            ?? vm.hostSettings.localToolPermission
+                        let isAdmin = (session.hostProfile?.user?.role ?? "").lowercased() == "admin"
+                        let canEditPerm = isAdmin || (!isBoxd && id != "local-virtual" && id != "host-local")
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 Circle()
@@ -5517,20 +5567,71 @@ private struct ComputersSettingsView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
+                                Menu {
+                                    ForEach(["ask", "always", "never"], id: \.self) { mode in
+                                        Button {
+                                            permBusyId = id
+                                            Task {
+                                                defer { permBusyId = nil }
+                                                do {
+                                                    try await vm.setComputerLocalToolPermission(computerId: id, mode: mode)
+                                                    session.showToast(L10n.t("\(label) 执行权限已设为「\(permissionLabel(mode))」", "\(label) set to \(permissionLabel(mode))"))
+                                                } catch {
+                                                    session.showToast(error.localizedDescription)
+                                                }
+                                            }
+                                        } label: {
+                                            if mode == currentPerm {
+                                                Label(permissionLabel(mode), systemImage: "checkmark")
+                                            } else {
+                                                Text(permissionLabel(mode))
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(permissionLabel(currentPerm))
+                                        Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .font(.caption.weight(.medium))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.secondary.opacity(0.14))
+                                    .clipShape(Capsule())
+                                }
+                                .disabled(!canEditPerm || permBusyId == id)
                             }
                             if connected && !isBoxd {
                                 HStack(spacing: 8) {
-                                    Button(L10n.t("观测屏幕", "Observe")) {
+                                    Button {
                                         busyId = id
                                         Task {
                                             defer { busyId = nil }
                                             do {
-                                                _ = try await session.http.triggerCuaAction(computerId: id, action: ["action": .string("computer_observe")])
-                                                session.showToast(L10n.t("屏幕观测成功", "Observe succeeded"))
+                                                let res = try await session.http.triggerCuaAction(
+                                                    computerId: id,
+                                                    action: [
+                                                        "action": .string("computer_observe"),
+                                                        "format": .string("jpeg"),
+                                                        "quality": .number(80),
+                                                    ]
+                                                )
+                                                if res["ok"]?.bool == false {
+                                                    session.showToast(res["error"]?.text ?? L10n.t("截屏失败", "Screenshot failed"))
+                                                    return
+                                                }
+                                                if let img = decodeScreenshot(from: res) {
+                                                    screenshotsById[id] = img
+                                                    session.showToast(L10n.t("已获取屏幕截图", "Screenshot captured"))
+                                                } else {
+                                                    session.showToast(L10n.t("未返回屏幕截图", "No screenshot returned"))
+                                                }
                                             } catch {
                                                 session.showToast(error.localizedDescription)
                                             }
                                         }
+                                    } label: {
+                                        Label(L10n.t("截屏", "Screenshot"), systemImage: "camera")
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
@@ -5554,6 +5655,35 @@ private struct ComputersSettingsView: View {
                                     .disabled(busyId == id)
                                 }
                             }
+                            if let img = screenshotsById[id] {
+                                VStack(alignment: .trailing, spacing: 4) {
+                                    HStack {
+                                        Text(L10n.t("屏幕截图", "Screenshot"))
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Button {
+                                            screenshotsById.removeValue(forKey: id)
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    Button {
+                                        previewImage = img
+                                    } label: {
+                                        Image(uiImage: img)
+                                            .resizable()
+                                            .scaledToFit()
+                                            .frame(maxHeight: 200)
+                                            .frame(maxWidth: .infinity)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.top, 2)
+                            }
                         }
                         .padding(.vertical, 4)
                     }
@@ -5563,6 +5693,26 @@ private struct ComputersSettingsView: View {
             }
         }
         .navigationTitle(L10n.t("电脑与桌面控制", "Computers & Control"))
+        .sheet(isPresented: Binding(get: { previewImage != nil }, set: { if !$0 { previewImage = nil } })) {
+            if let img = previewImage {
+                NavigationStack {
+                    ScrollView([.horizontal, .vertical]) {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity)
+                            .padding()
+                    }
+                    .navigationTitle(L10n.t("屏幕截图", "Screenshot"))
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(L10n.t("关闭", "Close")) { previewImage = nil }
+                        }
+                    }
+                }
+            }
+        }
         .task {
             await vm.loadComputers()
             if let resp = try? await session.http.getComputers() {
@@ -5584,6 +5734,10 @@ private struct GlobalContextSettingsView: View {
             let used = max(0, item["usedTokens"]?.int ?? 0)
             let win = max(0, item["contextWindowTokens"]?.int ?? 0)
             let ratio: Double = win > 0 ? min(1.0, max(0.0, Double(used) / Double(win))) : 0
+            let aggObj = item["aggregate"]?.object
+            let wCount = aggObj?["workerCount"]?.int ?? (item["workers"]?.array?.count ?? 0)
+            let maxWPct = aggObj?["maxWorkerUsagePercent"]?.double ?? 0
+            let overallRatio = max(ratio, min(1.0, max(0.0, maxWPct / 100.0)))
             Button {
                 RokBotHaptics.lightClick()
                 inspectingAgent = (aid, name)
@@ -5598,11 +5752,16 @@ private struct GlobalContextSettingsView: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
+                    if wCount > 0 {
+                        Text(L10n.t("+\(wCount) 子线程 · 最高 \(Int(maxWPct.rounded()))%", "+\(wCount) workers · max \(Int(maxWPct.rounded()))%"))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(overallRatio >= 0.9 ? Color.red : (overallRatio >= 0.75 ? Color.orange : Color.secondary))
+                    }
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             Capsule().fill(Color.secondary.opacity(0.18)).frame(height: 5)
                             if ratio > 0 {
-                                Capsule().fill(ratio > 0.85 ? Color.orange : Color.primary)
+                                Capsule().fill(overallRatio >= 0.9 ? Color.red : (overallRatio >= 0.75 ? Color.orange : Color.primary))
                                     .frame(width: max(4, geo.size.width * ratio), height: 5)
                             }
                         }

@@ -224,7 +224,7 @@ fun computeActiveBackgroundTasks(
         val st = w.status.orEmpty().lowercase(Locale.US)
         st == "running" || st == "in_progress" || w.stalled
     } ?: 0
-    val progWorkers = prog?.runningWorkers ?: 0
+    val progWorkers = ((prog?.runningWorkers ?: 0) + (prog?.runningJobs ?: 0)).coerceAtLeast(0)
     val activeWorkers = maxOf(snapWorkers, progWorkers)
 
     val snapTasks = snapshot?.tasks?.count { t ->
@@ -233,15 +233,22 @@ fun computeActiveBackgroundTasks(
     } ?: 0
     val progTasks = if (progressIsFresh && prog != null) {
         val total = prog.total ?: 0
+        val pendingApprovals = (prog.pendingApprovals ?: 0).coerceAtLeast(0)
         val isBlockedOrReview = prog.status.equals("for_review", true) ||
             prog.status.equals("blocked", true) ||
-            prog.phase.equals("blocked", true)
+            prog.phase.equals("blocked", true) ||
+            prog.planStatus == "awaiting_approval" ||
+            prog.goalStatus == "blocked" ||
+            pendingApprovals > 0
         val isScheduledOrBackground = prog.status.equals("scheduled", true) ||
             prog.phase.equals("background", true) ||
             prog.phase.equals("scheduled", true) ||
-            prog.phase.equals("cron", true)
+            prog.phase.equals("cron", true) ||
+            prog.goalStatus == "active" ||
+            prog.liveStep != null
         when {
             total > 0 -> total
+            pendingApprovals > 0 -> pendingApprovals
             isBlockedOrReview || isScheduledOrBackground -> 1
             else -> 0
         }
@@ -3049,11 +3056,18 @@ fun ChatScreen(
             }
         )
     }
+    val stableFaviconFallbackFetcher = remember(repository) {
+        val fn: suspend (String) -> String? = { url ->
+            runCatching { repository.api.getLinkPreview(url).preview?.faviconDataUrl }.getOrNull()
+        }
+        fn
+    }
     BotTintScope(agent = agent, enabled = homeState.botColorInChat) {
         CompositionLocalProvider(
             LocalChatFindHighlights provides findHighlights,
             LocalSuppressBubbleLongPress provides suppressBubbleLongPress,
             LocalInAppLinkHandler provides stableInAppLinkHandler,
+            LocalLinkFaviconFallbackFetcher provides stableFaviconFallbackFetcher,
             LocalLightboxActionBridge provides stableLightboxActionBridge
         ) {
             val botTint = LocalBotTint.current

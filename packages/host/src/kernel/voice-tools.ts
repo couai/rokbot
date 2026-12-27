@@ -26,6 +26,13 @@ export interface NormalizeVoiceSidecarMessagesParams {
  * - Ensures strict user/assistant role alternation (drops leading assistant turns, merges adjacent same-role turns with '\n\n').
  * - Only attaches live screen `visionImages` onto the final user message when the active voice model supports vision.
  */
+function sliceSteppedTail<T>(items: readonly T[], maxItems: number): T[] {
+  if (items.length <= maxItems) return items.slice();
+  const stride = Math.max(2, Math.floor(maxItems / 2));
+  const dropCount = Math.ceil((items.length - maxItems) / stride) * stride;
+  return items.slice(Math.min(dropCount, Math.max(0, items.length - 1)));
+}
+
 export function normalizeVoiceSidecarMessages(
   params: NormalizeVoiceSidecarMessagesParams,
 ): ChatMessage[] {
@@ -64,11 +71,12 @@ export function normalizeVoiceSidecarMessages(
     }
   }
 
-  const turnMsgs: Array<{ role: 'user' | 'assistant'; content: string }> = convMsgs.slice(
-    -maxHistoryTurns,
+  const turnMsgs: Array<{ role: 'user' | 'assistant'; content: string }> = sliceSteppedTail(
+    convMsgs,
+    maxHistoryTurns,
   );
   if (Array.isArray(params.priorCallTurns) && params.priorCallTurns.length > 0) {
-    for (const turn of params.priorCallTurns.slice(-maxCallTurns)) {
+    for (const turn of sliceSteppedTail(params.priorCallTurns, maxCallTurns)) {
       const text = typeof turn.text === 'string' ? turn.text.trim() : '';
       if (!text) continue;
       turnMsgs.push({
@@ -117,9 +125,21 @@ export function capVoiceReasoningEffort(
   candEffort: string | undefined,
   supportedEfforts: readonly string[] | undefined,
   isExplicitVoiceEffort: boolean,
+  opts?: { preserveDefaultEffort?: boolean },
 ): string | undefined {
   if (isExplicitVoiceEffort) {
     return candEffort;
+  }
+  if (opts?.preserveDefaultEffort) {
+    if (
+      candEffort === 'high' ||
+      candEffort === 'xhigh' ||
+      candEffort === 'max' ||
+      candEffort === 'medium'
+    ) {
+      return 'low';
+    }
+    return candEffort ?? 'default';
   }
   if (Array.isArray(supportedEfforts) && supportedEfforts.length > 0) {
     for (const candidate of ['none', 'minimal', 'low'] as const) {
@@ -143,43 +163,62 @@ export function capVoiceReasoningEffort(
 export function buildVoiceOrchestrationTools(opts: { includeTransfer: boolean }): ToolSpec[] {
   const tools: ToolSpec[] = [
     {
-      name: 'DispatchToMainThread',
+      name: 'RunVoiceTask',
       description:
-        "Hand off any action/execution task (computer/desktop control, browser automation, file edits, shell/code execution, web research, generating files/cards, or multi-step work) to this Bot's main thread so it runs asynchronously with full tools and approval UI without blocking the live voice call.",
+        'Run an action or multi-step task (desktop/app control, clicking UI, browser automation, web search, shell/code execution, or file edits) in an isolated background worker dedicated to this voice call, without posting into text chat or blocking text conversations.',
       parameters: {
         type: 'object',
         properties: {
           task: {
             type: 'string',
-            description:
-              'Clear, self-contained task instruction for the main thread, including user intent and relevant details.',
+            description: 'Clear, self-contained description of what to do.',
           },
           includeLiveScreen: {
             type: 'boolean',
-            description: 'Attach latest live screen snapshot(s) and window info if available (default true).',
+            description: 'Pass the latest 1 live screen frame in memory to the worker (default true).',
           },
           interruptCurrent: {
             type: 'boolean',
             description:
-              'Only set true if the caller explicitly asked to cancel/replace the currently running main-thread task.',
+              'Stop the currently running voice-call task first if replacing it (does NOT affect text chat).',
+          },
+          reuseCurrentTask: {
+            type: 'boolean',
+            description:
+              'Continue or follow up inside the active voice-call worker instead of starting a fresh one.',
           },
         },
         required: ['task'],
       },
     },
     {
-      name: 'CheckMainThreadStatus',
+      name: 'SteerVoiceTask',
       description:
-        'Check real-time main-thread execution status, active tasks, pending user approvals, and latest visible main-thread reply.',
+        "Send a mid-task adjustment or follow-up instruction to the currently running voice-call task without restarting it (e.g., \"don't click that\", \"open Safari instead\").",
+      parameters: {
+        type: 'object',
+        properties: {
+          instruction: {
+            type: 'string',
+            description: 'The adjustment or follow-up instruction for the running voice-call task.',
+          },
+        },
+        required: ['instruction'],
+      },
+    },
+    {
+      name: 'CheckVoiceTaskStatus',
+      description:
+        'Check live progress, recent results, and any permission prompts for tasks started in this voice call.',
       parameters: {
         type: 'object',
         properties: {},
       },
     },
     {
-      name: 'CancelMainThreadTask',
+      name: 'CancelVoiceTask',
       description:
-        "Cancel/stop the currently running background task on this Bot's main thread when the caller asks to stop.",
+        'Immediately stop the currently running task started from this voice call (does NOT interrupt unrelated text chat work).',
       parameters: {
         type: 'object',
         properties: {
@@ -218,32 +257,132 @@ export function isToolsRejected400Error(err: unknown): boolean {
   return /\btools?\b|\bfunction[_ ]?call|\btool_choice\b|does not support tools/i.test(msg);
 }
 
+function normalizeVoiceSpeechForDedupe(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, '')
+    .trim();
+}
+
+function splitSpeechClausesWithDelims(raw: string): string[] {
+  const parts = raw.match(/[^。！？!?.,，；;、\n]+[。！？!?.,，；;、\n]*/gu);
+  return parts ? parts.filter((p) => p.length > 0) : raw ? [raw] : [];
+}
+
+/**
+ * Strip duplicated leading sentence(s)/clause(s) from a voice tool follow-up step
+ * so TTS and call transcripts never stutter (e.g. "好，停了。" + "好，停了，不点了，听你的。").
+ */
+export function dedupeVoiceStepContinuation(priorSpoken: string, nextStepText: string): string {
+  const prior = priorSpoken.trim();
+  const next = nextStepText.trimStart();
+  if (!prior || !next) return nextStepText;
+
+  const normPrior = normalizeVoiceSpeechForDedupe(prior);
+  const normNext = normalizeVoiceSpeechForDedupe(next);
+  if (!normPrior || !normNext) return nextStepText;
+  if (normNext === normPrior) return '';
+
+  const priorClauses = splitSpeechClausesWithDelims(prior)
+    .map((c) => normalizeVoiceSpeechForDedupe(c))
+    .filter(Boolean);
+  const nextClauses = splitSpeechClausesWithDelims(next);
+  if (nextClauses.length === 0) return nextStepText;
+
+  // Build candidate prior suffixes (full prior + final sentence/clauses) to match against leading prefix of next.
+  const normPriorCandidates = new Set<string>([normPrior]);
+  let suffix = '';
+  for (let i = priorClauses.length - 1; i >= 0; i--) {
+    suffix = priorClauses[i]! + suffix;
+    if (suffix.length >= 2) normPriorCandidates.add(suffix);
+  }
+  const priorSentences = (prior.match(/[^。！？!?\n]+[。！？!?\n]*/gu) ?? [prior])
+    .map((s) => normalizeVoiceSpeechForDedupe(s))
+    .filter(Boolean);
+  if (priorSentences.length > 0) {
+    normPriorCandidates.add(priorSentences[priorSentences.length - 1]!);
+  }
+
+  let bestDropCount = 0;
+  let prefixAcc = '';
+  for (let i = 0; i < nextClauses.length; i++) {
+    prefixAcc += normalizeVoiceSpeechForDedupe(nextClauses[i]!);
+    if (!prefixAcc) continue;
+    if (normPriorCandidates.has(prefixAcc)) {
+      bestDropCount = i + 1;
+    } else if (
+      prefixAcc.length >= 4 &&
+      (normPrior.startsWith(prefixAcc) || (priorSentences.length > 0 && priorSentences[priorSentences.length - 1]!.startsWith(prefixAcc)))
+    ) {
+      // Partial prefix still matching; keep checking until full match or mismatch
+      continue;
+    } else {
+      break;
+    }
+  }
+
+  if (bestDropCount > 0) {
+    return nextClauses
+      .slice(bestDropCount)
+      .join('')
+      .replace(/^[\s.,，。；;、！？!?:：]+/u, '')
+      .trimStart();
+  }
+
+  // Fallback: direct normalized prefix strip if prior ended without clause delimiter matching cleanly.
+  const trimmedMatchTarget = priorSentences.length > 0 ? priorSentences[priorSentences.length - 1]! : normPrior;
+  if (normNext.startsWith(trimmedMatchTarget) && trimmedMatchTarget.length >= 2) {
+    let seen = 0;
+    let cutIdx = 0;
+    while (cutIdx < next.length && seen < trimmedMatchTarget.length) {
+      const ch = next[cutIdx]!;
+      const normCh = normalizeVoiceSpeechForDedupe(ch);
+      if (normCh) seen += normCh.length;
+      cutIdx += 1;
+    }
+    if (seen === trimmedMatchTarget.length) {
+      return next
+        .slice(cutIdx)
+        .replace(/^[\s.,，。；;、！？!?:：]+/u, '')
+        .trimStart();
+    }
+  }
+
+  return nextStepText;
+}
+
 export function buildVoiceToolFallbackConfirmation(
   toolNames: string[],
   userText: string,
   dispatched?: boolean,
   cancelled?: boolean,
+  steered?: boolean,
 ): string {
   const isChinese = /[\u4e00-\u9fff]/.test(userText);
   if (dispatched) {
     return isChinese
-      ? '好的，我已经把这个任务派发到主线程在后台处理了，你可以继续和我说话。'
-      : 'Got it, I have handed that task off to the main thread in the background. Feel free to keep talking.';
+      ? '好，我这就帮你办，你继续说就行。'
+      : 'Got it, on it now — keep talking.';
   }
   if (cancelled) {
     return isChinese
-      ? '好的，我已经帮你停止主线程上正在运行的任务了。'
-      : 'Okay, I have stopped the running task on the main thread.';
+      ? '好，已经停了。'
+      : 'Okay, stopped it.';
+  }
+  if (steered) {
+    return isChinese
+      ? '好，我按你说的改了。'
+      : 'Got it, adjusting now.';
   }
   if (toolNames.includes('TransferVoiceCall')) {
     return isChinese
-      ? '好的，正在为你转接通话。'
-      : 'Sure, transferring your call now.';
+      ? '好，我帮你转过去。'
+      : 'Sure, transferring you now.';
   }
-  if (toolNames.includes('CheckMainThreadStatus')) {
+  if (toolNames.includes('CheckVoiceTaskStatus') || toolNames.includes('CheckMainThreadStatus')) {
     return isChinese
-      ? '我已经帮你检查了主线程的当前状态。'
-      : 'I have checked the current main-thread status for you.';
+      ? '我刚看了下进度。'
+      : 'I just checked on the progress.';
   }
-  return isChinese ? '好的，已经处理好了。' : 'Done, that has been handled.';
+  return isChinese ? '好了。' : 'Done.';
 }

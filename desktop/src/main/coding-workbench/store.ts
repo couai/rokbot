@@ -35,6 +35,12 @@ export class WorkbenchStore {
               ...(typeof raw.customPaths.claudePath === 'string' && raw.customPaths.claudePath.trim()
                 ? { claudePath: raw.customPaths.claudePath.trim() }
                 : {}),
+              ...(typeof raw.customPaths.agyPath === 'string' && raw.customPaths.agyPath.trim()
+                ? { agyPath: raw.customPaths.agyPath.trim() }
+                : {}),
+              ...(typeof raw.customPaths.acpCommand === 'string' && raw.customPaths.acpCommand.trim()
+                ? { acpCommand: raw.customPaths.acpCommand.trim() }
+                : {}),
             }
           : {};
       this.projects = Array.isArray(raw.projects) ? raw.projects : [];
@@ -85,6 +91,8 @@ export class WorkbenchStore {
     this.customPaths = {
       ...(next.codexPath?.trim() ? { codexPath: next.codexPath.trim() } : {}),
       ...(next.claudePath?.trim() ? { claudePath: next.claudePath.trim() } : {}),
+      ...(next.agyPath?.trim() ? { agyPath: next.agyPath.trim() } : {}),
+      ...(next.acpCommand?.trim() ? { acpCommand: next.acpCommand.trim() } : {}),
     };
   }
 

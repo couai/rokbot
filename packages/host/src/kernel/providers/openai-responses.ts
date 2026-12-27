@@ -7,8 +7,12 @@
  * `cache_write_tokens` usage capture, and optional-param 400 fallback.
  */
 
-import { createHash } from 'node:crypto';
 import { buildCodexOAuthHeaders } from '../model-catalog.js';
+import {
+  canonicalJsonStringify,
+  computeSessionPromptCacheKey,
+  sortToolsDeterministically,
+} from './canonical-json.js';
 import { isReplayRejectedError, isValidFunctionName } from './model-errors.js';
 import { explicitEffort } from './model-policy.js';
 import {
@@ -41,6 +45,7 @@ const OPTIONAL_PARAMS = [
   'reasoning.summary',
   'include',
   'prompt_cache_key',
+  'prompt_cache_retention',
   'parallel_tool_calls',
   'store',
   'reasoning.effort',
@@ -158,7 +163,7 @@ function buildInputAndInstructions(
             type: 'function_call',
             call_id: tc.id,
             name: tc.name,
-            arguments: JSON.stringify(tc.arguments),
+            arguments: canonicalJsonStringify(tc.arguments),
           });
         }
         // A reasoning item must be followed by the output it led to.
@@ -182,18 +187,6 @@ function buildInputAndInstructions(
 
   const instructions = systemParts.length > 0 ? systemParts.join('\n\n') : undefined;
   return { instructions, input, replayedReasoning };
-}
-
-function computePromptCacheKey(
-  model: string,
-  instructions: string | undefined,
-  input: Record<string, unknown>[],
-): string {
-  const firstUser = input.find((item) => item.type === 'message' && item.role === 'user');
-  return createHash('sha256')
-    .update(JSON.stringify([model, instructions ?? '', firstUser?.content ?? null]))
-    .digest('hex')
-    .slice(0, 48);
 }
 
 function parseResponsesUsage(raw: Record<string, unknown>): Usage {
@@ -620,7 +613,7 @@ export function createOpenAiResponsesProvider(
           payload.instructions = instructions;
         }
         if (req.tools && req.tools.length > 0) {
-          payload.tools = req.tools.map((t) => ({
+          payload.tools = sortToolsDeterministically(req.tools).map((t) => ({
             type: 'function',
             name: t.name,
             description: t.description,
@@ -649,7 +642,23 @@ export function createOpenAiResponsesProvider(
         }
 
         if (req.promptCache) {
-          payload.prompt_cache_key = computePromptCacheKey(req.model, instructions, input);
+          const firstUser = input.find((item) => item.type === 'message' && item.role === 'user');
+          payload.prompt_cache_key = computeSessionPromptCacheKey(
+            req.model,
+            instructions,
+            firstUser?.content ?? null,
+            req.metadata,
+          );
+          if (!isCodexOAuth && !adaptation.dropped.has('prompt_cache_retention')) {
+            const rawRet = String(
+              req.cacheRetention ?? process.env.ROKBOT_OPENAI_CACHE_RETENTION ?? '24h',
+            )
+              .trim()
+              .toLowerCase();
+            if (rawRet === '24h' || rawRet === 'in_memory') {
+              payload.prompt_cache_retention = rawRet;
+            }
+          }
         }
 
         if (!isCodexOAuth && req.maxOutputTokens !== undefined) {

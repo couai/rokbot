@@ -105,10 +105,13 @@ describe('Phase 1 audit regressions: compaction, providers, model-policy, search
       'm-23',
     ]);
 
-    // Archived rows must also have branched: true in payload_json so they are not re-archived
-    const tail = db.getTranscriptTail('bot-cmp', undefined, 100).entries;
-    const archived = tail.find((e) => e.id === 'm-0') as { branched?: boolean } | undefined;
-    expect(archived?.branched).toBe(true);
+    // Archived rows are not flagged `branched`: they stay visible in chat history and searchable,
+    // and only the checkpoint's boundary keeps them out of the model's context (and out of the
+    // next summary, which starts at that boundary).
+    const archived = db.getTranscriptEntry('bot-cmp', 'm-0') as { branched?: boolean } | null;
+    expect(archived?.branched).toBeUndefined();
+    const window = db.getTranscriptWindowForDisplay('bot-cmp', undefined, 100).entries;
+    expect(window.some((e) => e.id === 'm-0')).toBe(true);
   });
 
   it('recognizes dot-separated Claude model versions in claudeTraits', () => {

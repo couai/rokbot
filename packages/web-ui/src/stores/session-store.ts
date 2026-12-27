@@ -302,6 +302,22 @@ export interface VoiceCallNudge {
   receivedAtMs: number;
 }
 
+export interface IncomingVoiceCallState {
+  callId: string;
+  agentId: string;
+  agentName?: string;
+  agentTitle?: string;
+  avatarColor?: string;
+  avatarShape?: string;
+  avatarStyle?: string;
+  avatarUrl?: string | null;
+  reason?: string;
+  openingLine?: string;
+  urgent?: boolean;
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
 interface SessionState {
   initialized: boolean;
   authenticated: boolean;
@@ -339,6 +355,7 @@ interface SessionState {
   activityInbox: ActivityInboxItem[];
   activityInboxUnreadCount: number;
   voiceCallNudge: VoiceCallNudge | null;
+  incomingCall: IncomingVoiceCallState | null;
 
   markSessionActive: () => void;
   markNotificationRead: (id: string) => void;
@@ -357,6 +374,8 @@ interface SessionState {
   ) => Promise<void>;
   rerunAutomationFromCard: (automationId: string, activityItemId?: string) => Promise<void>;
   setVoiceCallNudge: (nudge: Omit<VoiceCallNudge, 'receivedAtMs'> | null) => void;
+  setIncomingCall: (call: IncomingVoiceCallState | null) => void;
+  clearIncomingCall: (callId?: string) => void;
   dismissVoiceCallNudge: () => void;
   hydrateSavedAccounts: () => SavedAccount[];
   initSession: () => Promise<TransportAccount | null>;
@@ -372,7 +391,9 @@ interface SessionState {
   switchBotVoiceModelRoute: (agentId: string, body: SetBotVoiceModelRoute) => Promise<SetBotVoiceModelRouteResponse>;
   switchVoiceCallModelRoute: (body: SetVoiceCallModelRoute) => Promise<SetVoiceCallModelRouteResponse>;
   switchDefaultModelRoute: (body: SetDefaultModelRoute) => Promise<SetDefaultModelRouteResponse>;
-  updateHostSettings: (patch: Partial<HostSettings>) => Promise<void>;
+  updateHostSettings: (
+    patch: Partial<HostSettings> & { localToolPermissionMachineId?: string },
+  ) => Promise<void>;
   setAppearance: (mode: AppearanceMode) => void;
   setLocaleMode: (mode: LocaleMode) => void;
   setSoundId: (id: SoundName) => void;
@@ -453,6 +474,7 @@ export function resetWorkspaceForAccountSwitch(opts?: {
     activityInbox: [],
     activityInboxUnreadCount: 0,
     voiceCallNudge: null,
+    incomingCall: null,
     trays: [],
     boxDiskPressure: null,
     connectionState: 'closed',
@@ -533,6 +555,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
     activityInbox: [],
     activityInboxUnreadCount: 0,
     voiceCallNudge: null,
+    incomingCall: null,
 
     markSessionActive: () => set({ hadSession: true }),
 
@@ -1000,8 +1023,9 @@ export const useSessionStore = create<SessionState>((set, get) => {
 
     updateHostSettings: async (patch) => {
       const requestedNotifEnabled = patch.notifications?.isEnabled;
+      const isPerMachinePermPatch = Boolean(patch.localToolPermissionMachineId);
       const before = get().hostSettings;
-      if (requestedNotifEnabled !== undefined) {
+      if (requestedNotifEnabled !== undefined && !isPerMachinePermPatch) {
         writeLocalNotificationsEnabled(get().hostId, requestedNotifEnabled);
         set({
           hostSettings: {
@@ -1272,5 +1296,12 @@ export const useSessionStore = create<SessionState>((set, get) => {
         voiceCallNudge: nudge ? { ...nudge, receivedAtMs: Date.now() } : null,
       }),
     dismissVoiceCallNudge: () => set({ voiceCallNudge: null }),
+    setIncomingCall: (incomingCall) => set({ incomingCall }),
+    clearIncomingCall: (callId) =>
+      set((s) => {
+        if (!s.incomingCall) return s;
+        if (callId && s.incomingCall.callId !== callId) return s;
+        return { incomingCall: null };
+      }),
   };
 });

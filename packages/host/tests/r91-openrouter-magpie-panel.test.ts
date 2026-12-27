@@ -742,4 +742,111 @@ describe('r91: OpenRouter full multi-modal support & Magpie panel', () => {
       await server.stop();
     }
   });
+
+  it('wires catalog defaultHeaders (including Perplexity X-Pplx-Integration) with case-insensitive overrides', async () => {
+    // 1. Default catalog header injected for Perplexity base URLs
+    const pplxRoot = resolveActiveProviderCredentials({
+      id: 'prov-pplx',
+      name: 'Perplexity',
+      apiFormat: 'openai',
+      baseUrl: 'https://api.perplexity.ai',
+      apiKey: 'pplx-test-1234',
+    });
+    expect(pplxRoot.headers?.['X-Pplx-Integration']).toBe('rokbot');
+
+    const pplxV1 = resolveActiveProviderCredentials({
+      id: 'prov-pplx-v1',
+      name: 'Perplexity v1',
+      apiFormat: 'openai',
+      baseUrl: 'https://api.perplexity.ai/v1',
+      apiKey: 'pplx-test-1234',
+    });
+    expect(pplxV1.headers?.['X-Pplx-Integration']).toBe('rokbot');
+
+    // 2. User-configured headers override defaults (exact and different casing, no duplicate key)
+    const pplxExactOverride = resolveActiveProviderCredentials({
+      id: 'prov-pplx-override',
+      name: 'Perplexity Custom',
+      apiFormat: 'openai',
+      baseUrl: 'https://api.perplexity.ai',
+      apiKey: 'pplx-test-1234',
+      headers: { 'X-Pplx-Integration': 'custom-app' },
+    });
+    expect(pplxExactOverride.headers?.['X-Pplx-Integration']).toBe('custom-app');
+
+    const pplxCaseOverride = resolveActiveProviderCredentials({
+      id: 'prov-pplx-case',
+      name: 'Perplexity Lower',
+      apiFormat: 'openai',
+      baseUrl: 'https://api.perplexity.ai',
+      apiKey: 'pplx-test-1234',
+      headers: { 'x-pplx-integration': 'lower-custom' },
+    });
+    expect(pplxCaseOverride.headers?.['x-pplx-integration']).toBe('lower-custom');
+    expect(pplxCaseOverride.headers?.['X-Pplx-Integration']).toBeUndefined();
+
+    // 3. Unrelated or spoofed hostnames must NOT receive X-Pplx-Integration
+    const openai = resolveActiveProviderCredentials({
+      id: 'prov-openai',
+      name: 'OpenAI',
+      apiFormat: 'openai',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test-1234',
+    });
+    expect(openai.headers?.['X-Pplx-Integration']).toBeUndefined();
+
+    const spoofed = resolveActiveProviderCredentials({
+      id: 'prov-spoof',
+      name: 'Spoofed',
+      apiFormat: 'openai',
+      baseUrl: 'https://api.perplexity.ai.evil.com/v1',
+      apiKey: 'sk-test-1234',
+    });
+    expect(spoofed.headers?.['X-Pplx-Integration']).toBeUndefined();
+
+    // 4. Outgoing HTTP request in ModelRouter.testProfile includes X-Pplx-Integration: rokbot
+    const seenHeaders: Array<Record<string, string>> = [];
+    const seenUrls: string[] = [];
+    const mockFetch: FetchLike = async (url, init) => {
+      seenUrls.push(String(url));
+      const h = new Headers(init?.headers as HeadersInit | undefined);
+      const obj: Record<string, string> = {};
+      h.forEach((v, k) => {
+        obj[k.toLowerCase()] = v;
+      });
+      seenHeaders.push(obj);
+      const sse =
+        'data: {"choices":[{"delta":{"content":"hello"},"finish_reason":null}]}\n\n' +
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n' +
+        'data: [DONE]\n\n';
+      return new Response(sse, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    };
+
+    const server = await createHostServer({
+      dataDir: makeTmpDir(),
+      port: 0,
+      host: '127.0.0.1',
+      adminPassword: 'test-admin-password-123',
+      demoLlm: false,
+      fetchImpl: mockFetch,
+    });
+    await server.start(false);
+    try {
+      const testRes = await server.router.testProfile({
+        providerId: 'prov-pplx-inline',
+        apiFormat: 'openai',
+        baseUrl: 'https://api.perplexity.ai',
+        apiKey: 'pplx-test-1234',
+        model: 'sonar',
+      });
+      expect(testRes.ok).toBe(true);
+      expect(seenUrls[0]).toBe('https://api.perplexity.ai/chat/completions');
+      expect(seenHeaders[0]?.['x-pplx-integration']).toBe('rokbot');
+    } finally {
+      await server.stop();
+    }
+  });
 });

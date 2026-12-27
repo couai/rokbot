@@ -518,6 +518,7 @@ struct Round7VoiceAndSettingsTests {
 
         _ = try await client.createVoiceSession(agentId: "bot-1", voiceId: "alloy", speed: 1.25)
         let sessBody = try JSONValue.decode(try #require(transport.recordedRequests.last?.httpBody))
+        #expect(sessBody["audioProcessing"]?.string == "native-aec-v1")
         #expect(sessBody["voice"]?["id"]?.string == "alloy")
         #expect(sessBody["voice"]?["speed"]?.double == 1.25)
 

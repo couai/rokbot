@@ -142,15 +142,18 @@ object LiveActivityManager {
         for (agent in agents) {
             agentNames[agent.id] = agent.name.ifBlank { agent.id }
             agentLooks[agent.id] = agent.avatarShape to agent.avatarColor
-            val workers = agent.activeProgress?.runningWorkers ?: 0
-            if (agent.isRunning || agent.isComposingMessage || workers > 0) {
+            val prog = agent.activeProgress
+            val workers = ((prog?.runningWorkers ?: 0) + (prog?.runningJobs ?: 0)).coerceAtLeast(0)
+            val goalActive = prog?.goalStatus == "active"
+            val mainRunning = agent.isRunning || agent.isComposingMessage
+            if (mainRunning || workers > 0 || goalActive) {
                 liveIds.add(agent.id)
                 val startedAt = runStartedAtMs.computeIfAbsent(agent.id) { System.currentTimeMillis() }
                 val snap = LiveActivityModels.buildRunSnapshot(
                     agentId = agent.id,
                     agentName = agentNames[agent.id] ?: agent.id,
-                    progress = agent.activeProgress,
-                    isRunning = true,
+                    progress = prog,
+                    isRunning = mainRunning,
                     startedAtMs = startedAt,
                     isZh = isZh,
                     avatarShape = agent.avatarShape,
@@ -158,9 +161,13 @@ object LiveActivityManager {
                 )
                 handleRunSnapshot(appCtx, snap)
             } else if (activeRuns.containsKey(agent.id) || pendingShowTasks.containsKey(agent.id)) {
-                markRunFinished(appCtx, agent.id, agent.activeProgress, isZh)
+                markRunFinished(appCtx, agent.id, prog, isZh)
             }
-            if (approvalFromRoster == null && agent.pendingAction != null && !(isFg && viewingId == agent.id)) {
+            val needsAttention = agent.pendingAction != null ||
+                prog?.planStatus == "awaiting_approval" ||
+                (prog?.pendingApprovals ?: 0) > 0 ||
+                prog?.goalStatus == "blocked"
+            if (approvalFromRoster == null && needsAttention && !(isFg && viewingId == agent.id)) {
                 approvalFromRoster = LiveActivityModels.fromPendingAction(agent, isZh = isZh)
             }
         }
@@ -181,14 +188,17 @@ object LiveActivityManager {
         val isZh = runCatching { Localize.isChinese(appCtx) }.getOrDefault(true)
         agentNames[agent.id] = agent.name.ifBlank { agent.id }
         agentLooks[agent.id] = agent.avatarShape to agent.avatarColor
-        val workers = agent.activeProgress?.runningWorkers ?: 0
-        if (agent.isRunning || agent.isComposingMessage || workers > 0) {
+        val prog = agent.activeProgress
+        val workers = ((prog?.runningWorkers ?: 0) + (prog?.runningJobs ?: 0)).coerceAtLeast(0)
+        val goalActive = prog?.goalStatus == "active"
+        val mainRunning = agent.isRunning || agent.isComposingMessage
+        if (mainRunning || workers > 0 || goalActive) {
             val startedAt = runStartedAtMs.computeIfAbsent(agent.id) { System.currentTimeMillis() }
             val snap = LiveActivityModels.buildRunSnapshot(
                 agentId = agent.id,
                 agentName = agentNames[agent.id] ?: agent.id,
-                progress = agent.activeProgress,
-                isRunning = true,
+                progress = prog,
+                isRunning = mainRunning,
                 startedAtMs = startedAt,
                 isZh = isZh,
                 avatarShape = agent.avatarShape,
@@ -196,17 +206,21 @@ object LiveActivityManager {
             )
             handleRunSnapshot(appCtx, snap)
         } else if (activeRuns.containsKey(agent.id) || pendingShowTasks.containsKey(agent.id)) {
-            markRunFinished(appCtx, agent.id, agent.activeProgress, isZh)
+            markRunFinished(appCtx, agent.id, prog, isZh)
         }
 
         val viewingId = runCatching { AppContextHolder.getViewingAgentId() }.getOrNull()
         val isFg = runCatching { AppContextHolder.isForeground() }.getOrDefault(false)
-        if (agent.pendingAction != null && !(isFg && viewingId == agent.id)) {
+        val needsAttention = agent.pendingAction != null ||
+            prog?.planStatus == "awaiting_approval" ||
+            (prog?.pendingApprovals ?: 0) > 0 ||
+            prog?.goalStatus == "blocked"
+        if (needsAttention && !(isFg && viewingId == agent.id)) {
             LiveActivityModels.fromPendingAction(agent, isZh = isZh)?.let { snap ->
                 activeApproval = snap
                 postApprovalNotification(appCtx, snap)
             }
-        } else if (activeApproval?.agentId == agent.id && agent.pendingAction == null) {
+        } else if (activeApproval?.agentId == agent.id && !needsAttention) {
             cancelApproval(appCtx)
         }
     }
@@ -226,9 +240,10 @@ object LiveActivityManager {
         val appCtx = context.applicationContext
         val isZh = runCatching { Localize.isChinese(appCtx) }.getOrDefault(true)
         val rawStatus = (progress?.phase ?: progress?.status).orEmpty().lowercase()
-        val workers = progress?.runningWorkers ?: 0
+        val workers = ((progress?.runningWorkers ?: 0) + (progress?.runningJobs ?: 0)).coerceAtLeast(0)
+        val goalActive = progress?.goalStatus == "active"
         val finished = rawStatus == "done" || rawStatus == "completed" || rawStatus == "idle" || rawStatus == "error" || rawStatus == "failed"
-        if (progress == null || (finished && workers == 0)) {
+        if (progress == null || (finished && workers == 0 && !goalActive)) {
             if (activeRuns.containsKey(agentId) || pendingShowTasks.containsKey(agentId)) {
                 markRunFinished(appCtx, agentId, progress, isZh)
             }

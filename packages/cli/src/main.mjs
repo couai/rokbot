@@ -61,6 +61,7 @@ import {
   updateExternalTailcatConfig,
 } from './tailcat/manager.mjs';
 import { runTui } from './tui/app.mjs';
+import { cmdMcp, MCP_HELP } from './mcp/manager.mjs';
 
 const PKG_JSON_PATH = fileURLToPath(new URL('../package.json', import.meta.url));
 
@@ -98,6 +99,9 @@ export const MAIN_HELP = `rokbot v${cliVersion()} — RokBot 自部署 CLI、全
 
 外部 Tailcat P2P 管理：
   tailcat status|init|install|start|stop|restart|link|qr|probe|nat|config|rotate|cutover|uninstall|logs
+
+编程工具 MCP 桥接（Antigravity / Claude Code / Codex / Cursor / Windsurf / Gemini CLI / VS Code / OpenCode）：
+  mcp status|install|uninstall|print-config|serve
 
 诊断：
   doctor [--json]           检查 Node、Host、Box、Docker、Tailcat 与端口
@@ -635,6 +639,7 @@ export async function main(argv = process.argv.slice(2)) {
     }
     if (first === '-h' || first === '--help' || first === 'help') {
       if (rest[0] === 'tailcat') out(TAILCAT_HELP);
+      else if (rest[0] === 'mcp') out(MCP_HELP);
       else out(MAIN_HELP);
       return 0;
     }
@@ -652,6 +657,22 @@ export async function main(argv = process.argv.slice(2)) {
     if (first === 'init') return await cmdInit(rest);
     if (first === 'status') return await cmdStatus(rest);
     if (first === 'tailcat') return await cmdTailcat(rest);
+    if (first === 'mcp') {
+      return await cmdMcp(rest, {
+        parseFlags,
+        out,
+        err,
+        fail,
+        resolveOrigin: async (vals) => {
+          const ctx = resolveContext({ homeFlag: vals.home, urlFlag: vals.url });
+          if (!vals.url && !ctx.state?.url) {
+            const live = await discoverLiveOrigin(ctx.origin);
+            if (live) ctx.origin = live.origin;
+          }
+          return ctx.origin;
+        },
+      });
+    }
     if (first === 'update') return await cmdUpdate(rest);
     if (first === 'doctor') return await cmdDoctor(rest);
     if (first === 'config') return await cmdConfig(rest);

@@ -33,7 +33,11 @@ import {
   syncModelsDevCatalog,
 } from '../kernel/model-pricing.js';
 import type { MagpiePluginHost } from '../kernel/magpie-plugin-host.js';
-import { COMMON_PROVIDER_CATALOG } from '../kernel/provider-catalog.js';
+import {
+  COMMON_PROVIDER_CATALOG,
+  mergeProviderHeaders,
+  resolveCommonProviderDefaultHeaders,
+} from '../kernel/provider-catalog.js';
 import { ProviderPluginManager } from '../kernel/provider-plugins.js';
 import { sanitizeOAuthErrorMessage, type ModelOAuthManager } from '../kernel/oauth-providers.js';
 import type { OAuthQuotaService, QuotaHistoryRange } from '../kernel/oauth-quota.js';
@@ -248,6 +252,7 @@ const ADMIN_DEFAULT_PROACTIVE_DEFAULTS = {
   enabled: true,
   mode: 'full' as 'off' | 'task_only' | 'full',
   personaAdapt: true,
+  proactiveCallEnabled: false,
   quietHours: { enabled: true, start: '22:30', end: '08:00' },
   maxDailyPerBot: 3,
   minIntervalMinutes: 60,
@@ -310,6 +315,10 @@ function readProactiveBotRow(
     enabled: Boolean(row.enabled),
     mode,
     styleOverride: typeof row.style_override === 'string' ? row.style_override : 'auto',
+    proactiveCallMode:
+      row.proactive_call_mode === 'on' || row.proactive_call_mode === 'off'
+        ? (row.proactive_call_mode as 'on' | 'off')
+        : ('inherit' as const),
     cooldownMinutes,
     ...(degradation ? { degradation } : {}),
     quietHours: {
@@ -351,6 +360,12 @@ function upsertProactiveBotRow(db: HostDatabase, agentId: string, patch: Record<
     ['auto', 'executive', 'companion', 'coach', 'researcher', 'concise'].includes(patch.styleOverride)
       ? patch.styleOverride
       : (cur?.styleOverride ?? 'auto');
+  const proactiveCallMode: 'inherit' | 'on' | 'off' =
+    patch.proactiveCallMode === 'inherit' || patch.proactiveCallMode === 'on' || patch.proactiveCallMode === 'off'
+      ? patch.proactiveCallMode
+      : typeof patch.proactiveCallEnabled === 'boolean'
+        ? (patch.proactiveCallEnabled ? 'on' : 'off')
+        : (cur?.proactiveCallMode ?? 'inherit');
   const cooldownMinutes =
     typeof patch.cooldownMinutes === 'number' && Number.isFinite(patch.cooldownMinutes)
       ? Math.max(0, Math.round(patch.cooldownMinutes))
@@ -389,13 +404,14 @@ function upsertProactiveBotRow(db: HostDatabase, agentId: string, patch: Record<
   db.db
     .prepare(
       `INSERT INTO proactive_configs (
-         agent_id, enabled, mode, style_override, cooldown_minutes, quiet_hours_mode, quiet_hours_start,
+         agent_id, enabled, mode, style_override, proactive_call_mode, cooldown_minutes, quiet_hours_mode, quiet_hours_start,
          quiet_hours_end, time_zone, custom_hint, topics_json, max_daily_messages, updated_at_ms
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(agent_id) DO UPDATE SET
          enabled = excluded.enabled,
          mode = excluded.mode,
          style_override = excluded.style_override,
+         proactive_call_mode = excluded.proactive_call_mode,
          cooldown_minutes = excluded.cooldown_minutes,
          quiet_hours_mode = excluded.quiet_hours_mode,
          quiet_hours_start = excluded.quiet_hours_start,
@@ -411,6 +427,7 @@ function upsertProactiveBotRow(db: HostDatabase, agentId: string, patch: Record<
       enabled ? 1 : 0,
       mode,
       styleOverride,
+      proactiveCallMode,
       cooldownMinutes,
       quietHoursMode,
       quietHoursStart,
@@ -1924,11 +1941,17 @@ export async function handleAdminApi(
     const agentParam = url.searchParams.get('agentId') ?? url.searchParams.get('agent');
     const modelParam = url.searchParams.get('model');
     const providerParam = url.searchParams.get('providerId') ?? url.searchParams.get('provider');
+    const kindParam = url.searchParams.get('kind');
+    const roleParam = url.searchParams.get('role');
+    const subagentIdParam = url.searchParams.get('subagentId');
     const userParam = url.searchParams.get('userId') ?? url.searchParams.get('user');
     const statusParam = url.searchParams.get('status');
     if (agentParam) filters.agent = agentParam;
     if (modelParam) filters.model = modelParam;
     if (providerParam) filters.provider = providerParam;
+    if (kindParam) filters.kind = kindParam;
+    if (roleParam) filters.role = roleParam;
+    if (subagentIdParam) filters.subagentId = subagentIdParam;
     if (userParam) filters.user = userParam;
     if (statusParam) filters.status = statusParam;
 
@@ -1949,6 +1972,8 @@ export async function handleAdminApi(
         bots: report.options.agent,
         models: report.options.model,
         providers: report.options.provider,
+        kinds: report.options.kind,
+        roles: report.options.role,
         users: report.options.user,
       },
     });
@@ -2010,6 +2035,7 @@ export async function handleAdminApi(
         'enabled',
         'mode',
         'personaAdapt',
+        'proactiveCallEnabled',
         'quietHours',
         'maxDailyPerBot',
         'minIntervalMinutes',
@@ -2051,6 +2077,7 @@ export async function handleAdminApi(
               }
             : {}),
           ...(typeof dPatch.personaAdapt === 'boolean' ? { personaAdapt: dPatch.personaAdapt } : {}),
+          ...(typeof dPatch.proactiveCallEnabled === 'boolean' ? { proactiveCallEnabled: dPatch.proactiveCallEnabled } : {}),
           ...(dPatch.quietHours && typeof dPatch.quietHours === 'object'
             ? {
                 quietHours: {
@@ -2641,18 +2668,20 @@ export async function handleAdminApi(
       (typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim().replace(/^bearer\s+/i, '').trim() : '') ||
       (storedProv ? resolveActiveProviderCredentials(storedProv).apiKey : '') ||
       '';
-    const extraHeaders: Record<string, string> = {};
+    const defaultHdrs = resolveCommonProviderDefaultHeaders(cleanBase);
     if (cleanBase.toLowerCase().includes('openrouter.ai')) {
-      extraHeaders['HTTP-Referer'] = 'https://rokbot.dev';
-      extraHeaders['X-Title'] = 'RokBot';
+      defaultHdrs['HTTP-Referer'] ??= 'https://rokbot.dev';
+      defaultHdrs['X-Title'] ??= 'RokBot';
     }
+    const bodyHeaders: Record<string, string> = {};
     if (body.headers && typeof body.headers === 'object' && !Array.isArray(body.headers)) {
       for (const [hk, hv] of Object.entries(body.headers as Record<string, unknown>)) {
         const k = hk.trim();
         const v = String(hv ?? '').trim();
-        if (k && v && !/[\r\n]/.test(k) && !/[\r\n]/.test(v)) extraHeaders[k] = v;
+        if (k && v && !/[\r\n]/.test(k) && !/[\r\n]/.test(v)) bodyHeaders[k] = v;
       }
     }
+    const extraHeaders = mergeProviderHeaders(defaultHdrs, bodyHeaders);
 
     // 1. Discover models from /models if available
     let discoveredModels: string[] = [];
@@ -2768,18 +2797,20 @@ export async function handleAdminApi(
       (typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim().replace(/^bearer\s+/i, '').trim() : '') ||
       (storedProv ? resolveActiveProviderCredentials(storedProv).apiKey : '') ||
       '';
-    const extraHeaders: Record<string, string> = {};
+    const defaultHdrs = resolveCommonProviderDefaultHeaders(cleanBase);
     if (cleanBase.toLowerCase().includes('openrouter.ai')) {
-      extraHeaders['HTTP-Referer'] = 'https://rokbot.dev';
-      extraHeaders['X-Title'] = 'RokBot';
+      defaultHdrs['HTTP-Referer'] ??= 'https://rokbot.dev';
+      defaultHdrs['X-Title'] ??= 'RokBot';
     }
+    const bodyHeaders: Record<string, string> = {};
     if (body.headers && typeof body.headers === 'object' && !Array.isArray(body.headers)) {
       for (const [hk, hv] of Object.entries(body.headers as Record<string, unknown>)) {
         const k = hk.trim();
         const v = String(hv ?? '').trim();
-        if (k && v && !/[\r\n]/.test(k) && !/[\r\n]/.test(v)) extraHeaders[k] = v;
+        if (k && v && !/[\r\n]/.test(k) && !/[\r\n]/.test(v)) bodyHeaders[k] = v;
       }
     }
+    const extraHeaders = mergeProviderHeaders(defaultHdrs, bodyHeaders);
     const mergedExtraEndpoints: Record<string, string> = { ...(storedProv?.extraEndpoints ?? {}) };
     if (body.extraEndpoints && typeof body.extraEndpoints === 'object' && !Array.isArray(body.extraEndpoints)) {
       for (const [ek, ev] of Object.entries(body.extraEndpoints as Record<string, unknown>)) {
@@ -3018,6 +3049,7 @@ export async function handleAdminApi(
         headers: {
           Authorization: `Bearer ${apiKey}`,
           Accept: 'application/json',
+          ...resolveCommonProviderDefaultHeaders(cleanBase),
           ...(cleanBase.includes('openrouter.ai') ? { 'HTTP-Referer': 'https://rokbot.dev', 'X-Title': 'RokBot' } : {}),
         },
         signal: AbortSignal.timeout(8_000),
@@ -5338,17 +5370,32 @@ export async function handleAdminApi(
   if (sub === '/usage/export.csv' && method === 'GET') {
     const tz = url.searchParams.get('timeZone') || 'UTC';
     const range = url.searchParams.get('range') || '30d';
+    const filters: Record<string, string> = {};
+    const agentParam = url.searchParams.get('agentId') ?? url.searchParams.get('agent');
+    const modelParam = url.searchParams.get('model');
+    const providerParam = url.searchParams.get('providerId') ?? url.searchParams.get('provider');
+    const kindParam = url.searchParams.get('kind');
+    const roleParam = url.searchParams.get('role');
+    const subagentIdParam = url.searchParams.get('subagentId');
+    const statusParam = url.searchParams.get('status');
+    if (agentParam) filters.agent = agentParam;
+    if (modelParam) filters.model = modelParam;
+    if (providerParam) filters.provider = providerParam;
+    if (kindParam) filters.kind = kindParam;
+    if (roleParam) filters.role = roleParam;
+    if (subagentIdParam) filters.subagentId = subagentIdParam;
+    if (statusParam) filters.status = statusParam;
     const report = buildUsageReport(deps.db, auth.user.id, 'admin', {
       timeZone: tz,
       range,
       from: url.searchParams.get('from') ?? undefined,
       to: url.searchParams.get('to') ?? undefined,
       scope: 'all',
-      filters: {},
+      filters,
       offset: 0,
       limit: 5000,
     });
-    const lines = ['id,agentId,providerId,profileId,model,input,output,cached,reasoning,durationMs,status,createdAtMs,ttftMs,generationMs,cacheHitRate,outputTokensPerSec'];
+    const lines = ['id,agentId,providerId,profileId,model,kind,role,subagentId,input,output,cached,reasoning,durationMs,status,createdAtMs,ttftMs,generationMs,cacheHitRate,outputTokensPerSec'];
     for (const r of report.items) {
       lines.push(
         [
@@ -5357,6 +5404,9 @@ export async function handleAdminApi(
           r.providerId,
           r.profileId,
           r.model,
+          r.kind,
+          r.role,
+          r.subagentId ?? '',
           r.input,
           r.output,
           r.cached,
@@ -6219,6 +6269,8 @@ export async function handleAdminApi(
       });
       return {
         ...merged,
+        dualBrainFrontdesk: merged.dualBrainFrontdesk === true,
+        dualBrainFrontdeskEnvForced: process.env.ROKBOT_DUAL_BRAIN_FRONTDESK === '1',
         userTimeZone: resolvedTz,
         timeZone: resolvedTz,
         notifications: globalNotifs,

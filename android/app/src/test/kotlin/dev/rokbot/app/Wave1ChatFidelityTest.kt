@@ -117,6 +117,17 @@ class Wave1ChatFidelityTest {
         )
         val snap = TaskProgressModel.parseSnapshot(snapJson)
         assertEquals(1, computeActiveBackgroundTasks(null, snap, progressIsFresh = false))
+
+        val runningJobs = ActiveProgress(runningJobs = 2)
+        assertEquals(2, computeActiveBackgroundTasks(runningJobs, null, progressIsFresh = false))
+
+        val planReview = ActiveProgress(planStatus = "awaiting_approval")
+        assertEquals(1, computeActiveBackgroundTasks(planReview, null, progressIsFresh = true))
+
+        val liveStep = ActiveProgress(
+            liveStep = dev.rokbot.app.data.model.ActiveProgressLiveStep(stepIndex = 4, toolName = "box_exec", startedAtMs = 1000L)
+        )
+        assertEquals(1, computeActiveBackgroundTasks(liveStep, null, progressIsFresh = true))
     }
 
     @Test

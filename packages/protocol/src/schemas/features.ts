@@ -426,8 +426,40 @@ export const VoiceSessionRequestSchema = z.object({
   agentId: z.string().min(1).default('agent-default'),
   audioProcessing: z.string().optional(),
   voice: VoicePreferenceSchema.optional(),
+  incomingCallId: z.string().min(1).optional(),
 });
 export type VoiceSessionRequest = z.infer<typeof VoiceSessionRequestSchema>;
+
+export const IncomingVoiceCallSchema = z.object({
+  callId: z.string().min(1),
+  agentId: z.string().min(1),
+  userId: z.string().min(1).optional(),
+  agentName: z.string().optional(),
+  agentTitle: z.string().optional(),
+  avatarColor: z.string().optional(),
+  avatarShape: z.string().optional(),
+  avatarStyle: z.string().optional(),
+  avatarUrl: z.string().nullable().optional(),
+  reason: z.string().optional(),
+  openingLine: z.string().optional(),
+  urgent: z.boolean().optional(),
+  status: z.enum(['ringing', 'accepted', 'declined', 'missed', 'cancelled']),
+  createdAtMs: z.number(),
+  expiresAtMs: z.number(),
+  acceptedByDeviceId: z.string().nullable().optional(),
+}).passthrough();
+export type IncomingVoiceCall = z.infer<typeof IncomingVoiceCallSchema>;
+
+export const ActiveIncomingCallResponseSchema = z.object({
+  ok: z.boolean().default(true),
+  call: IncomingVoiceCallSchema.nullable(),
+}).passthrough();
+export type ActiveIncomingCallResponse = z.infer<typeof ActiveIncomingCallResponseSchema>;
+
+export const RespondIncomingCallRequestSchema = z.object({
+  action: z.enum(['accept', 'decline']),
+});
+export type RespondIncomingCallRequest = z.infer<typeof RespondIncomingCallRequestSchema>;
 
 export const VoiceOptionSchema = z.object({
   id: z.string().min(1),

@@ -279,6 +279,9 @@ class ChatRepository(
     private val _pendingCallCrashRecovery = MutableStateFlow<VoiceCallCrashJournalEntry?>(null)
     val pendingCallCrashRecovery: StateFlow<VoiceCallCrashJournalEntry?> = _pendingCallCrashRecovery.asStateFlow()
 
+    private val _activeIncomingCall = MutableStateFlow<IncomingVoiceCallEvent?>(null)
+    val activeIncomingCall: StateFlow<IncomingVoiceCallEvent?> = _activeIncomingCall.asStateFlow()
+
     private val _dismissedUpdateBannerCode = MutableStateFlow(-1L)
     val dismissedUpdateBannerCode: StateFlow<Long> = _dismissedUpdateBannerCode.asStateFlow()
 
@@ -1579,7 +1582,18 @@ class ChatRepository(
                 isPaired = st.isPaired,
                 nowMs = now
             )
-            WidgetDeckStore.save(context, localDeck)
+            val existingDeck = WidgetDeckStore.load(context)
+            val skipLocalOverwrite =
+                (localDeck.items.isEmpty() && existingDeck != null && existingDeck.items.isNotEmpty()) ||
+                    (existingDeck != null && existingDeck.items.size > 1 && localDeck.items.size <= 1)
+            if (!skipLocalOverwrite) {
+                WidgetDeckStore.applyAndSaveFreshDeck(
+                    context = context,
+                    fresh = localDeck,
+                    nowMs = now,
+                    allowAdvanceRotation = false
+                )
+            }
             RokBotStatusWidgetProvider.requestRefresh(context)
             RokBotSmartWidgetUpdater.requestRefresh(context)
             if (st.isPaired) {
@@ -4002,12 +4016,89 @@ class ChatRepository(
         runCatching { Storage.setStringPref(context, voicePrefsKey(hostId), json.encodeToString<Map<String, VoicePreference>>(map)) }
     }
 
-    suspend fun createVoiceSessionWithPreference(agentId: String): VoiceSessionResponse {
+    suspend fun createVoiceSessionWithPreference(
+        agentId: String,
+        incomingCallId: String? = null
+    ): VoiceSessionResponse {
         val pref = getBotVoicePreference(agentId)
         return api.createVoiceSession(
             agentId = agentId,
             voiceId = pref?.resolvedId,
-            speed = pref?.speed
+            speed = pref?.speed,
+            incomingCallId = incomingCallId
+        )
+    }
+
+    fun dismissIncomingCall(callId: String? = null) {
+        val cur = _activeIncomingCall.value
+        if (cur != null && (callId == null || cur.callId == callId)) {
+            _activeIncomingCall.value = null
+        }
+        dev.rokbot.nativeapp.NotificationService.cancelIncomingCallNotification(context)
+    }
+
+    fun presentIncomingCallFromIntent(event: IncomingVoiceCallEvent) {
+        val now = System.currentTimeMillis()
+        if (event.expiresAtMs > 0L && event.expiresAtMs <= now) {
+            dev.rokbot.nativeapp.NotificationService.cancelIncomingCallNotification(context)
+            return
+        }
+        dev.rokbot.nativeapp.NotificationService.cancelIncomingCallNotification(context)
+        _activeIncomingCall.value = event
+        scope.launch(Dispatchers.IO) {
+            refreshActiveIncomingCall()
+        }
+    }
+
+    fun acceptIncomingCallById(callId: String) {
+        dismissIncomingCall(callId)
+        scope.launch(Dispatchers.IO) {
+            runCatching { api.respondIncomingCall(callId, "accept") }
+        }
+    }
+
+    fun acceptIncomingCall(call: IncomingVoiceCallEvent) {
+        acceptIncomingCallById(call.callId)
+    }
+
+    fun declineIncomingCall(call: IncomingVoiceCallEvent) {
+        dismissIncomingCall(call.callId)
+        scope.launch(Dispatchers.IO) {
+            runCatching { api.respondIncomingCall(call.callId, "decline") }
+        }
+    }
+
+    suspend fun refreshActiveIncomingCall() {
+        if (!homeState.value.isPaired) return
+        val call = runCatching { api.getActiveIncomingCall() }.getOrNull()
+        if (call != null) {
+            _activeIncomingCall.value = call
+        }
+    }
+
+    fun showDebugIncomingCall(
+        agentId: String? = null,
+        agentName: String? = null,
+        reason: String? = null,
+        urgent: Boolean = false
+    ) {
+        val matched = agentId?.let { id -> homeState.value.agents.firstOrNull { it.id == id } }
+            ?: homeState.value.agents.firstOrNull { !it.isGroup }
+        val resolvedId = agentId?.takeIf { it.isNotBlank() } ?: matched?.id ?: "nova"
+        val resolvedName = agentName?.takeIf { it.isNotBlank() } ?: matched?.name ?: "Nova"
+        val zh = dev.rokbot.nativeapp.Localize.isChinese(context)
+        _activeIncomingCall.value = IncomingVoiceCallEvent(
+            callId = "debug-${UUID.randomUUID().toString().take(8)}",
+            agentId = resolvedId,
+            agentName = resolvedName,
+            agentTitle = matched?.title?.takeIf { it.isNotBlank() } ?: if (zh) "AI 专属助理" else "AI Assistant",
+            avatarColor = matched?.avatarColor?.takeIf { it.isNotBlank() } ?: "#3B82F6",
+            avatarShape = matched?.avatarShape?.takeIf { it.isNotBlank() } ?: "orb",
+            avatarStyle = matched?.avatarStyle,
+            avatarUrl = matched?.avatarUrl,
+            reason = reason?.takeIf { it.isNotBlank() }
+                ?: if (zh) "部署已完成，有个上线细节想和你快速确认一下" else "Deployment is complete — quick detail to confirm with you",
+            urgent = urgent
         )
     }
 
@@ -4943,6 +5034,30 @@ class ChatRepository(
                                     )
                                 )
                             )
+                        }
+                    }
+                    is HostEvent.IncomingVoiceCall -> {
+                        when (ev.action) {
+                            "ringing" -> {
+                                _activeIncomingCall.value = IncomingVoiceCallEvent(
+                                    callId = ev.callId,
+                                    agentId = ev.agentId,
+                                    agentName = ev.agentName,
+                                    agentTitle = ev.agentTitle,
+                                    avatarColor = ev.avatarColor,
+                                    avatarShape = ev.avatarShape,
+                                    avatarStyle = ev.avatarStyle,
+                                    avatarUrl = ev.avatarUrl,
+                                    reason = ev.reason,
+                                    openingLine = ev.openingLine,
+                                    urgent = ev.urgent,
+                                    createdAtMs = ev.createdAtMs,
+                                    expiresAtMs = ev.expiresAtMs
+                                )
+                            }
+                            "accepted", "declined", "missed", "cancelled" -> {
+                                dismissIncomingCall(ev.callId)
+                            }
                         }
                     }
                     is HostEvent.InvalidateChannel -> {

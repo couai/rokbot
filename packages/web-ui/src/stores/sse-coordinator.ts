@@ -15,6 +15,18 @@ let focusCleanup: (() => void) | null = null;
 let storeUnsubRoster: (() => void) | null = null;
 let storeUnsubSession: (() => void) | null = null;
 let lastMarkReadSentAt = 0;
+let activeIncomingCallWebNotif: { callId: string; notif: Notification } | null = null;
+
+function closeIncomingCallWebNotif(callId?: string): void {
+  if (!activeIncomingCallWebNotif) return;
+  if (callId && activeIncomingCallWebNotif.callId !== callId) return;
+  try {
+    activeIncomingCallWebNotif.notif.close();
+  } catch {
+    // ignore
+  }
+  activeIncomingCallWebNotif = null;
+}
 
 function markViewedAgentReadDebounced(agentId: string): void {
   const now = Date.now();
@@ -126,6 +138,31 @@ export function startRealtimeSync(): Unsub {
       if (status.state === 'open') {
         // A live authenticated stream proves the session is real: a later 401 is a true expiry.
         useSessionStore.getState().markSessionActive();
+        void api
+          .getActiveIncomingCall()
+          .then((res) => {
+            const call = res?.call as Record<string, unknown> | null | undefined;
+            if (!call || typeof call.callId !== 'string' || typeof call.agentId !== 'string') return;
+            if (call.status !== 'ringing') return;
+            const ui = useUiStore.getState();
+            if (ui.voiceCallPhase !== 'idle') return;
+            useSessionStore.getState().setIncomingCall({
+              callId: call.callId,
+              agentId: call.agentId,
+              agentName: typeof call.agentName === 'string' ? call.agentName : undefined,
+              agentTitle: typeof call.agentTitle === 'string' ? call.agentTitle : undefined,
+              avatarColor: typeof call.avatarColor === 'string' ? call.avatarColor : undefined,
+              avatarShape: typeof call.avatarShape === 'string' ? call.avatarShape : undefined,
+              avatarStyle: typeof call.avatarStyle === 'string' ? call.avatarStyle : undefined,
+              avatarUrl: typeof call.avatarUrl === 'string' ? call.avatarUrl : null,
+              reason: typeof call.reason === 'string' ? call.reason : undefined,
+              openingLine: typeof call.openingLine === 'string' ? call.openingLine : undefined,
+              urgent: call.urgent === true,
+              createdAtMs: typeof call.createdAtMs === 'number' ? call.createdAtMs : Date.now(),
+              expiresAtMs: typeof call.expiresAtMs === 'number' ? call.expiresAtMs : Date.now() + 45_000,
+            });
+          })
+          .catch(() => undefined);
       }
       if (status.state === 'open' && wasClosed) {
         wasClosed = false;
@@ -154,6 +191,9 @@ export function startRealtimeSync(): Unsub {
     },
 
     onNotification: (notif) => {
+      if (notif.type === 'incoming-call') {
+        return;
+      }
       const session = useSessionStore.getState();
       const notificationsEnabled = session.hostSettings.notifications?.isEnabled !== false;
       const playSound =
@@ -526,6 +566,69 @@ export function startRealtimeSync(): Unsub {
           });
           break;
         }
+        case 'incoming-call': {
+          const p = (env.payload ?? {}) as Record<string, unknown>;
+          const action = typeof p.action === 'string' ? p.action : '';
+          const callId = typeof p.callId === 'string' ? p.callId : '';
+          const agentId = typeof p.agentId === 'string' ? p.agentId : '';
+          if (!callId) break;
+          if (action === 'ringing' && agentId) {
+            const ui = useUiStore.getState();
+            if (ui.voiceCallPhase !== 'idle') break;
+            const agentName = typeof p.agentName === 'string' && p.agentName.trim() ? p.agentName.trim() : 'RokBot';
+            const reason = typeof p.reason === 'string' && p.reason.trim() ? p.reason.trim() : undefined;
+            useSessionStore.getState().setIncomingCall({
+              callId,
+              agentId,
+              agentName: typeof p.agentName === 'string' ? p.agentName : undefined,
+              agentTitle: typeof p.agentTitle === 'string' ? p.agentTitle : undefined,
+              avatarColor: typeof p.avatarColor === 'string' ? p.avatarColor : undefined,
+              avatarShape: typeof p.avatarShape === 'string' ? p.avatarShape : undefined,
+              avatarStyle: typeof p.avatarStyle === 'string' ? p.avatarStyle : undefined,
+              avatarUrl: typeof p.avatarUrl === 'string' ? p.avatarUrl : null,
+              reason,
+              openingLine: typeof p.openingLine === 'string' ? p.openingLine : undefined,
+              urgent: p.urgent === true,
+              createdAtMs: typeof p.createdAtMs === 'number' ? p.createdAtMs : Date.now(),
+              expiresAtMs: typeof p.expiresAtMs === 'number' ? p.expiresAtMs : Date.now() + 45_000,
+            });
+            const isElectron = Boolean(getDesktopBridge()?.notify?.show);
+            const isHiddenOrUnfocused =
+              typeof document !== 'undefined' &&
+              (document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus()));
+            if (
+              !isElectron &&
+              isHiddenOrUnfocused &&
+              typeof Notification !== 'undefined' &&
+              Notification.permission === 'granted'
+            ) {
+              closeIncomingCallWebNotif();
+              try {
+                const webNotif = new Notification(agentName, {
+                  body: reason || '正在向你发起语音来电',
+                  tag: `incoming-call-${callId}`,
+                  requireInteraction: true,
+                });
+                webNotif.onclick = () => {
+                  if (typeof window !== 'undefined') window.focus();
+                  webNotif.close();
+                };
+                activeIncomingCallWebNotif = { callId, notif: webNotif };
+              } catch {
+                // ignore Notification constructor errors in restricted browsers
+              }
+            }
+          } else if (
+            action === 'accepted' ||
+            action === 'declined' ||
+            action === 'missed' ||
+            action === 'cancelled'
+          ) {
+            closeIncomingCallWebNotif(callId);
+            useSessionStore.getState().clearIncomingCall(callId);
+          }
+          break;
+        }
         default: {
           const rawChannel = (env as { channel?: string }).channel;
           if (rawChannel === 'task-progress') {
@@ -694,6 +797,7 @@ export function startRealtimeSync(): Unsub {
 }
 
 export function stopRealtimeSync(): void {
+  closeIncomingCallWebNotif();
   clearPendingRosterSyncs();
   lastBadgeCount = null;
   lastDocTitle = null;

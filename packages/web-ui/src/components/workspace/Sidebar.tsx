@@ -4,6 +4,7 @@ import {
   ArrowDown,
   ArrowDownToLine,
   ArrowUp,
+  AudioLines,
   Bell,
   BellOff,
   Bot,
@@ -16,6 +17,8 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Film,
+  Image as ImageIcon,
   Layers,
   LayoutGrid,
   ListChecks,
@@ -24,7 +27,9 @@ import {
   MailCheck,
   MoreHorizontal,
   PanelLeft,
+  Paperclip,
   Pencil,
+  Phone,
   Pin,
   Plus,
   RotateCw,
@@ -41,10 +46,15 @@ import {
 } from 'lucide-react';
 import type { AgentSummary, SidebarSection } from '@rokbot/protocol';
 import { getDesktopBridge, isMacDesktopFrameless } from '@/transport/desktop-bridge';
-import { bi, normalizeInlineRichPreview, parseInlineRichSegments } from '@/lib/i18n';
+import {
+  bi,
+  parseRichPreviewDisplaySegments,
+  parseSidebarRichPreview,
+  type PreviewMediaBadge,
+} from '@/lib/i18n';
 import { isAdminAccount } from '@/lib/permissions';
 import { focusInputElement, requestComposerFocus } from '@/lib/desktop-focus';
-import { resolveToolActivityLabel } from '@/components/chat/BotActivityRow';
+import { humanizeProgressText } from '@/components/chat/BotActivityRow';
 import {
   buildOfficialBotSections,
   classifyAgentGroup,
@@ -124,7 +134,7 @@ const TypingDots: React.FC<{ testId?: string }> = ({ testId }) => (
 );
 
 const RichPreviewText: React.FC<{ text: string }> = ({ text }) => {
-  const segments = React.useMemo(() => parseInlineRichSegments(text), [text]);
+  const segments = React.useMemo(() => parseRichPreviewDisplaySegments(text), [text]);
   if (segments.length === 0) return <>{text}</>;
   return (
     <>
@@ -160,9 +170,56 @@ const RichPreviewText: React.FC<{ text: string }> = ({ text }) => {
             </s>
           );
         }
+        if (seg.kind === 'tag') {
+          return (
+            <span
+              key={idx}
+              data-testid="sidebar-preview-tone-tag"
+              className="inline-block px-1 py-0 mx-0.5 rounded-[4px] bg-[#1c1c1c09] dark:bg-white/[0.08] text-[10.5px] italic text-[var(--rok-text-secondary)]"
+            >
+              {seg.text}
+            </span>
+          );
+        }
         return <React.Fragment key={idx}>{seg.text}</React.Fragment>;
       })}
     </>
+  );
+};
+
+const PreviewMediaPill: React.FC<{
+  badge: PreviewMediaBadge;
+  lang: import('@/lib/i18n').Lang;
+}> = ({ badge, lang }) => {
+  const label =
+    badge.kind === 'voice'
+      ? bi('语音', 'Voice', lang)
+      : badge.kind === 'voice-call'
+        ? bi('通话', 'Call', lang)
+        : badge.kind === 'image'
+          ? bi('图片', 'Photo', lang)
+          : badge.kind === 'video'
+            ? bi('视频', 'Video', lang)
+            : bi('文件', 'File', lang);
+  const Icon =
+    badge.kind === 'voice'
+      ? AudioLines
+      : badge.kind === 'voice-call'
+        ? Phone
+        : badge.kind === 'image'
+          ? ImageIcon
+          : badge.kind === 'video'
+            ? Film
+            : Paperclip;
+  return (
+    <span
+      data-testid="sidebar-preview-media-badge"
+      data-media-kind={badge.kind}
+      className="inline-flex items-center gap-[3px] px-[5px] h-[16px] rounded-[5px] bg-[#1c1c1c0c] dark:bg-white/[0.10] text-[10.5px] font-medium text-[var(--rok-text-primary)] shrink-0"
+    >
+      <Icon className="w-[10.5px] h-[10.5px] shrink-0 opacity-80" />
+      <span>{badge.count && badge.count > 1 ? `${label} ×${badge.count}` : label}</span>
+    </span>
   );
 };
 
@@ -175,18 +232,45 @@ export function formatRunningSidebarProgress(
   agent: Pick<AgentSummary, 'activeProgress' | 'isComposingMessage' | 'lastMessagePreview'>,
   lang: import('@/lib/i18n').Lang,
 ): string {
-  const progress = agent.activeProgress as { summary?: string; title?: string } | null | undefined;
-  const rawCandidate = (progress?.title || progress?.summary || '').trim();
+  const progress = agent.activeProgress as
+    | {
+        currentStep?: string;
+        summary?: string;
+        title?: string;
+        runningWorkers?: number;
+        runningJobs?: number;
+        workersPreview?: Array<{ title?: string; activity?: string }>;
+      }
+    | null
+    | undefined;
+  const bgWorkers =
+    typeof progress?.runningWorkers === 'number' && Number.isFinite(progress.runningWorkers) && progress.runningWorkers > 0
+      ? Math.floor(progress.runningWorkers)
+      : 0;
+  const bgJobs =
+    typeof progress?.runningJobs === 'number' && Number.isFinite(progress.runningJobs) && progress.runningJobs > 0
+      ? Math.floor(progress.runningJobs)
+      : 0;
+  const bgCount = bgWorkers + bgJobs;
+  const rawCandidate = (progress?.currentStep || progress?.title || progress?.summary || '').trim();
   const meaningful =
     rawCandidate &&
     !TASK_COUNTER_SUMMARY_RE.test(rawCandidate) &&
     !GENERIC_PROGRESS_SUMMARY_RE.test(rawCandidate)
-      ? rawCandidate
+      ? humanizeProgressText(rawCandidate, lang, {
+          preserveEllipsis: /^[A-Za-z][A-Za-z0-9_.:-]*$/.test(rawCandidate),
+        }) || rawCandidate
       : '';
+  if (bgCount > 0) {
+    const firstPreview = progress?.workersPreview?.[0];
+    const workerRaw = (firstPreview?.activity || firstPreview?.title || '').trim();
+    const workerText = workerRaw ? humanizeProgressText(workerRaw, lang) || workerRaw : meaningful;
+    return workerText
+      ? bi(`${bgCount} 个子代理 · ${workerText}`, `${bgCount} worker(s) · ${workerText}`, lang)
+      : bi(`${bgCount} 个子代理工作中`, `${bgCount} worker(s) active`, lang);
+  }
   if (meaningful) {
-    return /^[A-Za-z][A-Za-z0-9_.:-]*$/.test(meaningful)
-      ? resolveToolActivityLabel(meaningful, lang) || meaningful
-      : meaningful;
+    return meaningful;
   }
   if (agent.isComposingMessage) {
     return bi('正在输入回复…', 'Replying…', lang);
@@ -204,51 +288,67 @@ function renderPreviewText(
   draftText: string | undefined,
   agentMap: Map<string, AgentSummary>,
   lang: import('@/lib/i18n').Lang,
-): { prefix?: string; prefixDanger?: boolean; text: string } {
+): {
+  draft?: boolean;
+  authorPrefix?: string;
+  mediaBadge?: PreviewMediaBadge;
+  toneTags: string[];
+  text: string;
+} {
   if (draftText) {
+    const parsedDraft = parseSidebarRichPreview({ text: draftText });
     return {
-      prefix: bi('[草稿] ', '[Draft] ', lang),
-      prefixDanger: true,
-      text: draftText,
+      draft: true,
+      mediaBadge: parsedDraft.mediaBadge,
+      toneTags: parsedDraft.toneTags,
+      text: parsedDraft.text || draftText.trim(),
     };
   }
 
-  let body = '';
+  let parsed: ReturnType<typeof parseSidebarRichPreview>;
   if (groupKey === 'pending') {
-    if (agent.pendingAction?.kind === 'approval') {
-      body = agent.lastMessagePreview || bi('需要你的审批授权', 'Approval requested', lang);
-    } else {
-      body = agent.lastMessagePreview || bi('等待你的回复', 'Waiting for your reply', lang);
+    const fallback =
+      agent.pendingAction?.kind === 'approval'
+        ? bi('需要你的审批授权', 'Approval requested', lang)
+        : bi('等待你的回复', 'Waiting for your reply', lang);
+    parsed = parseSidebarRichPreview({
+      text: agent.lastMessagePreview || fallback,
+    });
+    if (!parsed.text && !parsed.mediaBadge) {
+      parsed = { toneTags: [], text: fallback };
     }
   } else if (groupKey === 'running') {
-    body = formatRunningSidebarProgress(agent, lang);
-  } else if (agent.lastEntry) {
-    if (agent.lastEntry.kind === 'text') {
-      body = agent.lastEntry.text;
-    } else {
-      const firstKind = agent.lastEntry.kinds[0]?.kind ?? 'file';
-      const label =
-        firstKind === 'image'
-          ? bi('[图片]', '[Image]', lang)
-          : firstKind === 'video'
-            ? bi('[视频]', '[Video]', lang)
-            : firstKind === 'audio'
-              ? bi('[语音]', '[Audio]', lang)
-              : bi('[附件]', '[File]', lang);
-      body = agent.lastEntry.count > 1 ? `${label} ×${agent.lastEntry.count}` : label;
+    const runningText = formatRunningSidebarProgress(agent, lang);
+    parsed = parseSidebarRichPreview({ text: runningText });
+    if (!parsed.text && !parsed.mediaBadge) {
+      parsed = { toneTags: [], text: runningText };
     }
+  } else if (agent.lastEntry) {
+    parsed = parseSidebarRichPreview({
+      lastEntry: agent.lastEntry,
+      lastMessagePreview: agent.lastMessagePreview,
+    });
   } else {
-    body = agent.lastMessagePreview || agent.title || bi('开始新对话', 'Start a conversation', lang);
+    const fallback = agent.lastMessagePreview || agent.title || bi('开始新对话', 'Start a conversation', lang);
+    parsed = parseSidebarRichPreview({ text: fallback });
+    if (!parsed.text && !parsed.mediaBadge) {
+      parsed = { toneTags: [], text: fallback };
+    }
   }
 
-  const cleanBody = normalizeInlineRichPreview(body) || body;
+  let authorPrefix: string | undefined;
   if (agent.isGroup && agent.lastMessageAuthorId) {
     const author = agentMap.get(agent.lastMessageAuthorId);
     if (author) {
-      return { prefix: `${author.name}: `, text: cleanBody };
+      authorPrefix = `${author.name}:`;
     }
   }
-  return { text: cleanBody };
+  return {
+    ...(authorPrefix ? { authorPrefix } : {}),
+    ...(parsed.mediaBadge ? { mediaBadge: parsed.mediaBadge } : {}),
+    toneTags: parsed.toneTags,
+    text: parsed.text,
+  };
 }
 
 export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) => {
@@ -1111,21 +1211,39 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
               {agent.name}
             </span>
           </div>
-          <p className="text-[12px] text-[#5A5E66] dark:text-[#A4A8B2] truncate mt-0.5">
-            {preview.prefix && (
+          <p className="flex items-center gap-1 min-w-0 text-[12px] leading-[17px] text-[#5A5E66] dark:text-[#A4A8B2] mt-0.5">
+            {preview.draft && (
               <span
-                className={
-                  preview.prefixDanger
-                    ? 'text-[var(--rok-danger)] font-medium'
-                    : groupKey === 'pending'
-                      ? 'text-[var(--rok-warning)] font-medium'
-                      : ''
-                }
+                data-testid="sidebar-preview-draft-badge"
+                className="inline-flex items-center px-[5px] h-[16px] rounded-[5px] bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] text-[10.5px] font-medium shrink-0"
               >
-                {preview.prefix}
+                {bi('草稿', 'Draft', lang)}
               </span>
             )}
-            <RichPreviewText text={preview.text} />
+            {preview.authorPrefix && (
+              <span
+                className={`shrink-0 max-w-[38%] truncate ${
+                  groupKey === 'pending' ? 'text-[var(--rok-warning)] font-medium' : ''
+                }`}
+              >
+                {preview.authorPrefix}
+              </span>
+            )}
+            {preview.mediaBadge && <PreviewMediaPill badge={preview.mediaBadge} lang={lang} />}
+            {preview.toneTags.map((tone, idx) => (
+              <span
+                key={`${tone}-${idx}`}
+                data-testid="sidebar-preview-tone-tag"
+                className="inline-flex items-center px-[4.5px] h-[15px] rounded-[4px] bg-[#1c1c1c08] dark:bg-white/[0.07] text-[10.5px] italic text-[var(--rok-text-secondary)] shrink-0"
+              >
+                {tone}
+              </span>
+            ))}
+            {preview.text && (
+              <span className="truncate min-w-0 flex-1">
+                <RichPreviewText text={preview.text} />
+              </span>
+            )}
           </p>
         </div>
 

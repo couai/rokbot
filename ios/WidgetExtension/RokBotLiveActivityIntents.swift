@@ -79,3 +79,26 @@ struct RejectApprovalIntent: LiveActivityIntent {
         return .result()
     }
 }
+
+struct SkipActiveStepIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource { "跳过当前步骤" }
+    static var description: IntentDescription { "中止 RokBot 当前卡住的工具步骤，让对话继续推进。" }
+
+    @Parameter(title: "Agent ID")
+    var agentId: String
+
+    init() {
+        self.agentId = ""
+    }
+
+    init(agentId: String) {
+        self.agentId = agentId
+    }
+
+    func perform() async throws -> some IntentResult {
+        RokBotLiveActivityActionStore.enqueue(
+            RokBotLiveActivityPendingAction(kind: .skipActiveStep, agentId: agentId)
+        )
+        return .result()
+    }
+}

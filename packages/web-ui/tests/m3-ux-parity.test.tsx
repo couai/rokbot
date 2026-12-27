@@ -569,6 +569,8 @@ describe('Milestone M3c — Deep R3 UX Alignment', () => {
       });
     });
     expect(screen.getByTestId('voice-call-level-bar')).toHaveAttribute('data-activity', 'agent-speaking');
+    expect(screen.getByTestId('voice-call-hero')).toHaveAttribute('data-compact', 'true');
+    expect(screen.getByTestId('voice-call-transcript-panel')).toHaveTextContent('Working on it');
     expect(screen.getByTestId('voice-call-rolling-caption')).toHaveTextContent('Working on it');
 
     // Typing a live reply during agent speech triggers barge-in (response.cancel)

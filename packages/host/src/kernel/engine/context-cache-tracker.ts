@@ -8,7 +8,7 @@ import type { ChatMessage } from '../providers/types.js';
 import { estimateImageTokens } from './image-context.js';
 
 export const REBUILD_MIN_SAVED_TOKENS = 16_384;
-export const REBUILD_MAX_STALE_IMAGES = 2;
+export const REBUILD_MAX_STALE_IMAGES = 8;
 export const UNCACHED_REBUILD_MIN_SAVED_TOKENS = 3_000;
 const MAX_PREFIX_LOOKBACK = 256;
 

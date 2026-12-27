@@ -1439,6 +1439,7 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
       }
       try {
         const ps = [
+          '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); $OutputEncoding = [Console]::OutputEncoding;',
           WIN_DPI_PREAMBLE,
           'Add-Type -AssemblyName System.Windows.Forms;',
           '$i = 0;',
@@ -1785,6 +1786,7 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
         }
         const safePath = tmpFile.replace(/'/g, "''");
         const ps = [
+          '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); $OutputEncoding = [Console]::OutputEncoding;',
           WIN_DPI_PREAMBLE,
           'Add-Type -AssemblyName System.Windows.Forms, System.Drawing;',
           `$bmp = New-Object System.Drawing.Bitmap(${display.width}, ${display.height});`,
@@ -1981,6 +1983,7 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
       }
       try {
         const ps = [
+          '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); $OutputEncoding = [Console]::OutputEncoding;',
           WIN_DPI_PREAMBLE,
           'Add-Type -MemberDefinition \'[StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; } [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();\' -Name RokBotWin -Namespace RokBot -ErrorAction SilentlyContinue;',
           '$fg = [RokBot.RokBotWin]::GetForegroundWindow();',
@@ -2130,6 +2133,7 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
       }
       try {
         const ps = [
+          '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); $OutputEncoding = [Console]::OutputEncoding;',
           WIN_DPI_PREAMBLE,
           'Add-Type -MemberDefinition \'[StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; } [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder text, int count); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);\' -Name RokBotFg -Namespace RokBot -ErrorAction SilentlyContinue;',
           '$h = [RokBot.RokBotFg]::GetForegroundWindow();',
@@ -2478,6 +2482,7 @@ export function createHostOsDriver(options: HostOsDriverOptions = {}): HostOsDri
       }
       try {
         const ps = [
+          '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); $OutputEncoding = [Console]::OutputEncoding;',
           WIN_DPI_PREAMBLE,
           'Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes;',
           'Add-Type -MemberDefinition \'[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();\' -Name RokBotUiFg -Namespace RokBot -ErrorAction SilentlyContinue;',

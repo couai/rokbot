@@ -450,6 +450,61 @@ describe('@rokbot/protocol schemas and golden fixtures', () => {
       expect(voiceAttachmentEntry.durationMs).toBe(3100);
       expect(voiceAttachmentEntry.peaks).toEqual([0.2, 0.8]);
     }
+
+    const synthesizingVoiceMemo = TranscriptEntrySchema.parse({
+      kind: 'send-message',
+      id: 'voice-synth-1',
+      timestampMs: 3100,
+      voice_memo: true,
+      message: {
+        type: 'voice',
+        voice_memo: true,
+        content: '',
+        attachments: [
+          {
+            kind: 'audio',
+            fileName: 'voice-synth-1.mp3',
+            mimeType: 'audio/mpeg',
+            durationMs: 2400,
+            transcript: 'Synthesizing voice memo',
+            audioStatus: 'synthesizing',
+          },
+        ],
+      },
+    });
+    expect(synthesizingVoiceMemo.voice_memo).toBe(true);
+    if (synthesizingVoiceMemo.kind === 'send-message') {
+      const atts = synthesizingVoiceMemo.message.attachments as Array<Record<string, unknown>>;
+      expect(atts[0]?.audioStatus).toBe('synthesizing');
+    }
+
+    const failedVoiceMemo = TranscriptEntrySchema.parse({
+      kind: 'send-message',
+      id: 'voice-fail-1',
+      timestampMs: 3200,
+      voice_memo: true,
+      message: {
+        type: 'voice',
+        voice_memo: true,
+        content: '',
+        attachments: [
+          {
+            kind: 'audio',
+            fileName: 'voice-fail-1.mp3',
+            mimeType: 'audio/mpeg',
+            durationMs: 2400,
+            transcript: 'Failed voice memo',
+            audioStatus: 'failed',
+            audioError: 'HTTP 401 Invalid API key',
+          },
+        ],
+      },
+    });
+    if (failedVoiceMemo.kind === 'send-message') {
+      const atts = failedVoiceMemo.message.attachments as Array<Record<string, unknown>>;
+      expect(atts[0]?.audioStatus).toBe('failed');
+      expect(atts[0]?.audioError).toBe('HTTP 401 Invalid API key');
+    }
   });
 
   it('supports Phase A media dimensions/sizeBytes, approval metadata fields, and rokbot:// / rokbot:// deep links', () => {

@@ -531,11 +531,33 @@ export class DemoTransport implements RokBotTransport {
         return clone(this.dataset.hostSettings) as T;
 
       case 'setHostSettings': {
-        const patch = (args.settings ?? args) as Partial<HostSettings>;
-        this.dataset.hostSettings = {
-          ...this.dataset.hostSettings,
-          ...patch,
+        const patch = (args.settings ?? args) as Partial<HostSettings> & {
+          localToolPermissionMachineId?: string;
         };
+        const machineId =
+          typeof patch.localToolPermissionMachineId === 'string'
+            ? patch.localToolPermissionMachineId.trim()
+            : '';
+        const { localToolPermissionMachineId: _dropMid, ...rest } = patch;
+        if (
+          machineId &&
+          (rest.localToolPermission === 'ask' ||
+            rest.localToolPermission === 'always' ||
+            rest.localToolPermission === 'never')
+        ) {
+          this.dataset.hostSettings = {
+            ...this.dataset.hostSettings,
+            localToolPermissionByMachineId: {
+              ...(this.dataset.hostSettings.localToolPermissionByMachineId ?? {}),
+              [machineId]: rest.localToolPermission,
+            },
+          };
+        } else {
+          this.dataset.hostSettings = {
+            ...this.dataset.hostSettings,
+            ...rest,
+          };
+        }
         this.postSync({
           type: 'dataset-patch',
           senderId: this.senderId,
@@ -1437,12 +1459,15 @@ export class DemoTransport implements RokBotTransport {
 
     // Computers, Connectors, Webhooks, Proactive, Migrate
     if (pathname === '/local/computers') {
+      const demoCompId = 'boxd-demo';
+      const byMachine = this.dataset.hostSettings.localToolPermissionByMachineId;
+      const perm = byMachine?.[demoCompId] ?? this.dataset.hostSettings.localToolPermission ?? 'ask';
       return ok({
         ok: true,
         available: true,
         computers: [
           {
-            id: 'boxd-demo',
+            id: demoCompId,
             label: 'boxd-ubuntu-24.04',
             connected: true,
             platform: 'linux',
@@ -1450,8 +1475,29 @@ export class DemoTransport implements RokBotTransport {
             arch: 'arm64',
             cuaEnabled: true,
             cuaReady: true,
+            localToolPermission: perm,
           },
         ],
+      } as T);
+    }
+    if (/^\/local\/computers\/[^/]+\/cua$/.test(pathname) && method === 'POST') {
+      const svg =
+        '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">' +
+        '<rect width="640" height="360" rx="16" fill="#111827"/>' +
+        '<rect x="24" y="24" width="592" height="28" rx="8" fill="#1f2937"/>' +
+        '<circle cx="44" cy="38" r="5" fill="#ef4444"/><circle cx="62" cy="38" r="5" fill="#f59e0b"/><circle cx="80" cy="38" r="5" fill="#10b981"/>' +
+        '<text x="320" y="185" text-anchor="middle" fill="#e5e7eb" font-family="sans-serif" font-size="22" font-weight="600">Demo Screen Preview</text>' +
+        '<text x="320" y="216" text-anchor="middle" fill="#9ca3af" font-family="sans-serif" font-size="13">boxd-ubuntu-24.04 · 640×360</text>' +
+        '</svg>';
+      const encoded =
+        typeof btoa === 'function' ? btoa(svg) : Buffer.from(svg, 'utf8').toString('base64');
+      return ok({
+        ok: true,
+        action: 'cua_observe',
+        width: 640,
+        height: 360,
+        mimeType: 'image/svg+xml',
+        dataUrl: `data:image/svg+xml;base64,${encoded}`,
       } as T);
     }
     if (pathname.startsWith('/local/connectors')) {

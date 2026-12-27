@@ -7,6 +7,7 @@ import type { FetchLike } from '../kernel/providers/types.js';
 import { fetchWithTransientRetry, retryTransientAsync } from '../util/fetch-retry.js';
 import { isBlockedIpv4, isBlockedIpv6 } from './link-preview.js';
 import {
+  deriveMediaEndpointForProvider,
   detectMediaProviderKind,
   getMediaProviderDescriptor,
   getSupportedImageAdapters,
@@ -334,17 +335,22 @@ const LEGACY_BUILTIN_VOICES = new Set([
   'atlas',
 ]);
 const LEGACY_BOT_VOICE_ALIASES = new Set(['castor', 'atlas']);
+const OPENROUTER_FISH_PLACEHOLDER_VOICES = new Set(['default', 'auto', ...LEGACY_BUILTIN_VOICES]);
 
 function resolveVoiceTarget(
   cfg: VoiceFileConfig,
   requestedVoice?: string,
-): { provider: string; referenceId: string; voice: string } {
+): { provider: string; referenceId: string; voice: string; matchedCandidate: boolean } {
   const tts = cfg.tts ?? {};
   // Request format is always determined by the active TTS connection, never by candidate.provider.
-  const connProvider = resolveMediaProviderId(tts.provider, tts.endpoint) || 'openai';
+  const endpointIsOpenRouter = /openrouter\.ai/i.test(tts.endpoint || '');
+  const connProvider = endpointIsOpenRouter
+    ? 'openrouter'
+    : resolveMediaProviderId(tts.provider, tts.endpoint) || 'openai';
   const desc = getMediaProviderDescriptor(connProvider);
   const protocol = desc?.tts?.protocol ?? 'openai-speech';
   const defaultVoice = desc?.tts?.defaultVoice ?? 'alloy';
+  const isOpenRouterFish = connProvider === 'openrouter' && /fish-audio/i.test(tts.model || '');
   const candidates = Array.isArray(cfg.selection?.candidates) ? cfg.selection!.candidates! : [];
   const needle = (requestedVoice ?? '').trim();
   const configuredRef = tts.referenceId?.trim() || candidates[0]?.referenceId?.trim() || '';
@@ -365,6 +371,7 @@ function resolveVoiceTarget(
         provider: connProvider,
         referenceId: resolvedRef,
         voice: resolvedVal,
+        matchedCandidate: true,
       };
     }
 
@@ -380,6 +387,16 @@ function resolveVoiceTarget(
           provider: connProvider,
           referenceId: needle,
           voice: needle,
+          matchedCandidate: false,
+        };
+      }
+    } else if (isOpenRouterFish) {
+      if (!OPENROUTER_FISH_PLACEHOLDER_VOICES.has(needleLower)) {
+        return {
+          provider: connProvider,
+          referenceId: configuredRef || needle,
+          voice: needle,
+          matchedCandidate: false,
         };
       }
     } else {
@@ -398,6 +415,7 @@ function resolveVoiceTarget(
           provider: connProvider,
           referenceId: configuredRef || needle,
           voice: needle,
+          matchedCandidate: false,
         };
       }
     }
@@ -410,13 +428,26 @@ function resolveVoiceTarget(
       provider: connProvider,
       referenceId: first.referenceId?.trim() || firstVal,
       voice: firstVal,
+      matchedCandidate: true,
+    };
+  }
+
+  const fallbackRef = tts.referenceId?.trim() || '';
+  const fallbackVoice = tts.voice?.trim() || fallbackRef || defaultVoice;
+  if (isOpenRouterFish && OPENROUTER_FISH_PLACEHOLDER_VOICES.has(fallbackVoice.toLowerCase())) {
+    return {
+      provider: connProvider,
+      referenceId: OPENROUTER_FISH_PLACEHOLDER_VOICES.has(fallbackRef.toLowerCase()) ? '' : fallbackRef,
+      voice: '',
+      matchedCandidate: false,
     };
   }
 
   return {
     provider: connProvider,
-    referenceId: tts.referenceId?.trim() || '',
-    voice: tts.voice?.trim() || tts.referenceId?.trim() || defaultVoice,
+    referenceId: fallbackRef,
+    voice: fallbackVoice,
+    matchedCandidate: false,
   };
 }
 
@@ -475,6 +506,11 @@ function isMp3MagicPrefix(buf: Buffer): boolean {
   return buf[0] === 0xff && (buf[1]! & 0xe0) === 0xe0; // MPEG audio frame sync
 }
 
+interface TtsBodyOptions {
+  overrideVoice?: string | null;
+  includeSpeed?: boolean;
+}
+
 interface ResolvedTtsRequestParams {
   fetchFn: FetchLike;
   targetEndpoint: string;
@@ -483,6 +519,7 @@ interface ResolvedTtsRequestParams {
   isFish: boolean;
   isElevenLabs: boolean;
   isOpenRouterTts: boolean;
+  isOpenRouterFish: boolean;
   providerKey: string;
   modelName: string;
   fishRefId: string;
@@ -490,7 +527,8 @@ interface ResolvedTtsRequestParams {
   speed: number;
   latency: string;
   defaultFishRefFallback: string | null;
-  makeBody: (format: TtsStreamFormat, overrideFishRefId?: string | null) => string;
+  defaultOpenRouterVoiceFallback: string | null;
+  makeBody: (format: TtsStreamFormat, bodyOpts?: TtsBodyOptions) => string;
 }
 
 async function resolveTtsRequestParams(
@@ -550,19 +588,26 @@ async function resolveTtsRequestParams(
         ? Math.round(Math.max(0.5, Math.min(2.0, cfg.tts.speed)) * 100) / 100
         : 1.0;
   const timeoutMs =
-    typeof cfg.tts?.timeoutMs === 'number' && cfg.tts.timeoutMs >= 1000 ? cfg.tts.timeoutMs : 20_000;
+    typeof cfg.tts?.timeoutMs === 'number' && cfg.tts.timeoutMs >= 1000 ? cfg.tts.timeoutMs : 30_000;
   const timeoutSig = AbortSignal.timeout(timeoutMs);
   const signal = opts.signal ? AbortSignal.any([timeoutSig, opts.signal]) : timeoutSig;
 
   const desc = getMediaProviderDescriptor(target.provider) ?? getMediaProviderDescriptor('openai')!;
-  const protocol = desc.tts?.protocol ?? 'openai-speech';
-  const extraHeaders = desc.tts?.extraHeaders ?? {};
-  const defaultVoice = desc.tts?.defaultVoice ?? 'alloy';
-  const isFish = protocol === 'fish-tts';
+  const isOpenRouterTts = desc.id === 'openrouter' || /openrouter\.ai/i.test(endpoint);
+  const protocol = isOpenRouterTts ? 'openai-speech' : (desc.tts?.protocol ?? 'openai-speech');
+  const openRouterHeaders = isOpenRouterTts
+    ? (getMediaProviderDescriptor('openrouter')?.tts?.extraHeaders ?? {
+        'HTTP-Referer': 'https://rokbot.dev',
+        'X-Title': 'RokBot',
+      })
+    : {};
+  const extraHeaders = { ...openRouterHeaders, ...(desc.tts?.extraHeaders ?? {}) };
+  const defaultVoice = isOpenRouterTts ? '' : (desc.tts?.defaultVoice ?? 'alloy');
+  const isFish = protocol === 'fish-tts' && !isOpenRouterTts;
   const isElevenLabs = protocol === 'elevenlabs-tts';
-  const isOpenRouterTts = desc.id === 'openrouter';
 
   const modelName = cfg.tts?.model || desc.defaultModels?.tts || 'tts-1';
+  const isOpenRouterFish = isOpenRouterTts && /fish-audio/i.test(modelName);
   const fishRefId = target.referenceId || (isFish && target.voice ? target.voice : '');
   const elevenVoiceId =
     (target.voice && target.voice !== 'alloy' ? target.voice : '') ||
@@ -570,15 +615,28 @@ async function resolveTtsRequestParams(
     cfg.tts?.voice?.trim() ||
     defaultVoice ||
     '21m00Tcm4TlvDq8ikWAM';
-  const resolvedVoice = isFish
+  const rawResolvedVoice = isFish
     ? fishRefId || ''
     : isElevenLabs
       ? elevenVoiceId
-      : target.voice || target.referenceId || defaultVoice || 'alloy';
+      : isOpenRouterTts
+        ? target.voice || target.referenceId || defaultVoice || ''
+        : target.voice || target.referenceId || defaultVoice || 'alloy';
+  const resolvedVoice =
+    isOpenRouterFish &&
+    !target.matchedCandidate &&
+    OPENROUTER_FISH_PLACEHOLDER_VOICES.has(rawResolvedVoice.toLowerCase())
+      ? ''
+      : rawResolvedVoice;
+  const cleanEp = endpoint.replace(/\/+$/, '');
   const targetEndpoint =
     isElevenLabs && /\/text-to-speech\/?$/i.test(endpoint)
-      ? `${endpoint.replace(/\/+$/, '')}/${encodeURIComponent(elevenVoiceId)}`
-      : endpoint;
+      ? `${cleanEp}/${encodeURIComponent(elevenVoiceId)}`
+      : isOpenRouterTts && !/\/(?:audio\/speech|tts|text-to-speech)\/?$/i.test(cleanEp)
+        ? /^https?:\/\/(?:www\.)?openrouter\.ai$/i.test(cleanEp)
+          ? 'https://openrouter.ai/api/v1/audio/speech'
+          : deriveMediaEndpointForProvider('tts', 'openrouter', cleanEp).endpoint
+        : endpoint;
 
   const headers: Record<string, string> =
     protocol === 'elevenlabs-tts'
@@ -605,11 +663,24 @@ async function resolveTtsRequestParams(
     cfg.selection?.candidates?.[0]?.referenceId?.trim() ||
     '';
   const defaultFishRefFallback = defaultRef && defaultRef !== fishRefId ? defaultRef : null;
-  const providerKey = `${isFish ? 'fish' : isElevenLabs ? 'elevenlabs' : target.provider || 'openai'}\0${targetEndpoint}\0${modelName}`;
+  const rawOrDefaultVoice =
+    cfg.tts?.referenceId?.trim() ||
+    cfg.tts?.voice?.trim() ||
+    cfg.selection?.candidates?.[0]?.voice?.trim() ||
+    cfg.selection?.candidates?.[0]?.referenceId?.trim() ||
+    '';
+  const defaultOpenRouterVoiceFallback =
+    rawOrDefaultVoice &&
+    rawOrDefaultVoice !== resolvedVoice &&
+    !(isOpenRouterFish && OPENROUTER_FISH_PLACEHOLDER_VOICES.has(rawOrDefaultVoice.toLowerCase()))
+      ? rawOrDefaultVoice
+      : null;
+  const providerKey = `${isFish ? 'fish' : isElevenLabs ? 'elevenlabs' : isOpenRouterTts ? 'openrouter' : target.provider || 'openai'}\0${targetEndpoint}\0${modelName}`;
 
-  const makeBody = (format: TtsStreamFormat, overrideFishRefId?: string | null) => {
-    const effectiveFishRef = overrideFishRefId === undefined ? fishRefId : (overrideFishRefId ?? '');
+  const makeBody = (format: TtsStreamFormat, bodyOpts?: TtsBodyOptions) => {
     if (isFish) {
+      const effectiveFishRef =
+        bodyOpts?.overrideVoice === undefined ? fishRefId : (bodyOpts.overrideVoice ?? '');
       return JSON.stringify({
         text: opts.text,
         format,
@@ -626,11 +697,24 @@ async function resolveTtsRequestParams(
         ...(speed !== 1.0 ? { voice_settings: { stability: 0.5, similarity_boost: 0.75, speed } } : {}),
       });
     }
+    const effectiveVoice =
+      bodyOpts?.overrideVoice === undefined ? resolvedVoice : (bodyOpts.overrideVoice ?? '');
+    if (isOpenRouterTts) {
+      const shouldSendSpeed = (bodyOpts?.includeSpeed ?? true) && speed !== 1;
+      return JSON.stringify({
+        model: modelName,
+        input: opts.text,
+        ...(effectiveVoice ? { voice: effectiveVoice } : {}),
+        ...(shouldSendSpeed ? { speed } : {}),
+        response_format: format,
+      });
+    }
+    const shouldSendSpeed = bodyOpts?.includeSpeed ?? true;
     return JSON.stringify({
       model: modelName,
       input: opts.text,
-      voice: resolvedVoice || 'alloy',
-      speed,
+      voice: effectiveVoice || 'alloy',
+      ...(shouldSendSpeed ? { speed } : {}),
       response_format: format,
     });
   };
@@ -645,6 +729,7 @@ async function resolveTtsRequestParams(
       isFish,
       isElevenLabs,
       isOpenRouterTts,
+      isOpenRouterFish,
       providerKey,
       modelName,
       fishRefId,
@@ -652,6 +737,7 @@ async function resolveTtsRequestParams(
       speed,
       latency,
       defaultFishRefFallback,
+      defaultOpenRouterVoiceFallback,
       makeBody,
     },
   };
@@ -660,6 +746,13 @@ async function resolveTtsRequestParams(
 function getPreferredStreamFormats(params: ResolvedTtsRequestParams): TtsStreamFormat[] {
   if (params.isElevenLabs) return ['mp3'];
   const cached = providerStreamFormatCache.get(params.providerKey);
+  if (params.isOpenRouterTts) {
+    const allowed: TtsStreamFormat[] = params.isOpenRouterFish ? ['mp3', 'pcm'] : ['mp3', 'pcm', 'wav'];
+    if (cached && allowed.includes(cached)) {
+      return [cached, ...allowed.filter((f) => f !== cached)];
+    }
+    return allowed;
+  }
   if (cached === 'mp3') return ['mp3'];
   if (cached === 'pcm') return ['pcm', 'mp3'];
   return ['wav', 'pcm', 'mp3'];
@@ -668,7 +761,7 @@ function getPreferredStreamFormats(params: ResolvedTtsRequestParams): TtsStreamF
 async function fetchTtsWith429Retry(
   params: ResolvedTtsRequestParams,
   format: TtsStreamFormat,
-  overrideFishRefId?: string | null,
+  bodyOpts?: TtsBodyOptions,
 ): Promise<Response> {
   let resp: Response | null = null;
   for (let attempt = 0; attempt <= TTS_RATE_LIMIT_RETRY_DELAYS_MS.length; attempt += 1) {
@@ -678,7 +771,7 @@ async function fetchTtsWith429Retry(
       {
         method: 'POST',
         headers: params.headers,
-        body: params.makeBody(format, overrideFishRefId),
+        body: params.makeBody(format, bodyOpts),
         signal: params.signal,
       },
       { delaysMs: [350, 1000], signal: params.signal },
@@ -691,6 +784,132 @@ async function fetchTtsWith429Retry(
     await sleepAbortable(waitMs, params.signal);
   }
   return resp!;
+}
+
+async function fetchTtsWithSmartFallback(
+  params: ResolvedTtsRequestParams,
+  format: TtsStreamFormat,
+): Promise<{ resp: Response; detail: string; usedVoice: string }> {
+  let resp = await fetchTtsWith429Retry(params, format);
+  if (resp.ok) {
+    return { resp, detail: '', usedVoice: params.resolvedVoice };
+  }
+  let detail = await readErrorSnippet(resp);
+  let usedVoice = params.resolvedVoice;
+
+  if (
+    params.isFish &&
+    resp.status === 400 &&
+    /reference not found/i.test(detail) &&
+    params.fishRefId &&
+    !params.signal.aborted
+  ) {
+    await resp.body?.cancel().catch(() => {});
+    resp = await fetchTtsWith429Retry(params, format, { overrideVoice: params.defaultFishRefFallback });
+    if (resp.ok) {
+      return { resp, detail: '', usedVoice: params.defaultFishRefFallback ?? '' };
+    }
+    detail = await readErrorSnippet(resp);
+  }
+
+  if (params.isOpenRouterTts && [400, 404, 422].includes(resp.status) && !params.signal.aborted) {
+    // 1. If non-default speed was sent, retry without speed first (e.g. :free tier rejecting speed param).
+    if (params.speed !== 1) {
+      await resp.body?.cancel().catch(() => {});
+      resp = await fetchTtsWith429Retry(params, format, { includeSpeed: false });
+      if (resp.ok) {
+        return { resp, detail: '', usedVoice };
+      }
+      detail = await readErrorSnippet(resp);
+    }
+
+    // 2. If voice was sent and rejected, try fallback default voice, then omit voice altogether.
+    if ([400, 404, 422].includes(resp.status) && params.resolvedVoice && !params.signal.aborted) {
+      if (params.defaultOpenRouterVoiceFallback) {
+        await resp.body?.cancel().catch(() => {});
+        resp = await fetchTtsWith429Retry(params, format, {
+          overrideVoice: params.defaultOpenRouterVoiceFallback,
+          includeSpeed: false,
+        });
+        if (resp.ok) {
+          return { resp, detail: '', usedVoice: params.defaultOpenRouterVoiceFallback };
+        }
+        detail = await readErrorSnippet(resp);
+      }
+
+      if ([400, 404, 422].includes(resp.status) && !params.signal.aborted) {
+        await resp.body?.cancel().catch(() => {});
+        resp = await fetchTtsWith429Retry(params, format, {
+          overrideVoice: null,
+          includeSpeed: false,
+        });
+        if (resp.ok) {
+          return { resp, detail: '', usedVoice: '' };
+        }
+        detail = await readErrorSnippet(resp);
+      }
+    }
+  }
+
+  return { resp, detail, usedVoice };
+}
+
+function normalizeAudioMimeType(rawMime: string, fallback = 'audio/mpeg'): string {
+  const ct = rawMime.toLowerCase().split(';')[0]!.trim();
+  if (ct.includes('wav')) return 'audio/wav';
+  if (ct.includes('mpeg') || ct.includes('mp3')) return 'audio/mpeg';
+  if (ct.includes('ogg')) return 'audio/ogg';
+  if (ct.includes('opus')) return 'audio/opus';
+  if (ct.includes('flac')) return 'audio/flac';
+  if (ct.includes('mp4') || ct.includes('m4a')) return 'audio/mp4';
+  if (ct.includes('pcm') || ct.includes('raw')) return ct || 'audio/pcm';
+  if (ct.startsWith('audio/')) return ct;
+  return fallback;
+}
+
+function extractJsonAudioPayload(json: unknown):
+  | { kind: 'url'; url: string }
+  | { kind: 'buffer'; buffer: Buffer; contentType: string }
+  | null {
+  if (!json || typeof json !== 'object') return null;
+  const obj = json as {
+    url?: unknown;
+    audio_url?: unknown;
+    audio?: unknown;
+    audio_base64?: unknown;
+    media_type?: unknown;
+    mime_type?: unknown;
+    content_type?: unknown;
+    data?: Array<{ url?: unknown; b64_json?: unknown }>;
+  };
+  const dlUrl =
+    (typeof obj.url === 'string' && obj.url.trim()) ||
+    (typeof obj.audio_url === 'string' && obj.audio_url.trim()) ||
+    (typeof obj.data?.[0]?.url === 'string' && obj.data[0].url.trim()) ||
+    '';
+  if (dlUrl) {
+    return { kind: 'url', url: dlUrl };
+  }
+  const rawB64 =
+    (typeof obj.audio === 'string' && obj.audio.trim()) ||
+    (typeof obj.audio_base64 === 'string' && obj.audio_base64.trim()) ||
+    (typeof obj.data?.[0]?.b64_json === 'string' && obj.data[0].b64_json.trim()) ||
+    '';
+  if (!rawB64) return null;
+  const dataUrlMatch = /^data:([^;,]+)(?:;[^,]*)?;base64,([\s\S]+)$/i.exec(rawB64);
+  const b64Body = (dataUrlMatch ? dataUrlMatch[2]! : rawB64).replace(/\s+/g, '');
+  const buf = Buffer.from(b64Body, 'base64');
+  if (buf.length === 0) return null;
+  const rawMime =
+    (dataUrlMatch ? dataUrlMatch[1]! : '') ||
+    (typeof obj.media_type === 'string' ? obj.media_type : '') ||
+    (typeof obj.mime_type === 'string' ? obj.mime_type : '') ||
+    (typeof obj.content_type === 'string' ? obj.content_type : '');
+  return {
+    kind: 'buffer',
+    buffer: buf,
+    contentType: rawMime ? normalizeAudioMimeType(rawMime) : 'audio/mpeg',
+  };
 }
 
 /**
@@ -706,7 +925,9 @@ export async function* streamTtsResponseToChunks(
   } = {},
 ): AsyncGenerator<VoiceTtsStreamChunk> {
   const rawCt = (resp.headers.get('content-type') ?? '').toLowerCase();
-  const baseCt = rawCt.split(';')[0]!.trim();
+  const audioMediaHeader = (resp.headers.get('x-audio-media-type') ?? '').toLowerCase();
+  const effectiveMediaCt = audioMediaHeader || rawCt;
+  const baseCt = effectiveMediaCt.split(';')[0]!.trim();
 
   if (rawCt.includes('text/')) {
     const snippet = (await resp.text().catch(() => '')).slice(0, 160);
@@ -714,13 +935,13 @@ export async function* streamTtsResponseToChunks(
   }
 
   const isExplicitCompressed =
-    rawCt.includes('mpeg') ||
-    rawCt.includes('mp3') ||
-    rawCt.includes('ogg') ||
-    rawCt.includes('aac') ||
-    rawCt.includes('opus') ||
-    rawCt.includes('flac') ||
-    rawCt.includes('mp4');
+    effectiveMediaCt.includes('mpeg') ||
+    effectiveMediaCt.includes('mp3') ||
+    effectiveMediaCt.includes('ogg') ||
+    effectiveMediaCt.includes('aac') ||
+    effectiveMediaCt.includes('opus') ||
+    effectiveMediaCt.includes('flac') ||
+    effectiveMediaCt.includes('mp4');
 
   if (isExplicitCompressed) {
     const buf = Buffer.from(await resp.arrayBuffer());
@@ -731,7 +952,9 @@ export async function* streamTtsResponseToChunks(
   }
 
   const isExplicitRawPcm =
-    rawCt.includes('audio/pcm') || rawCt.includes('audio/x-pcm') || rawCt.includes('audio/raw');
+    effectiveMediaCt.includes('audio/pcm') ||
+    effectiveMediaCt.includes('audio/x-pcm') ||
+    effectiveMediaCt.includes('audio/raw');
   const fallbackRate = opts.fallbackSampleRate ?? parseSampleRateHeader(resp.headers) ?? VOICE_PCM_OUTPUT_SAMPLE_RATE;
 
   const hasReadableStream = Boolean(resp.body && typeof resp.body.getReader === 'function');
@@ -878,54 +1101,32 @@ export async function synthesizeSpeechDirect(
   const params = resolved.params;
 
   try {
-    let resp = await fetchWithTransientRetry(
-      params.fetchFn,
-      params.targetEndpoint,
-      { method: 'POST', headers: params.headers, body: params.makeBody('mp3'), signal: params.signal },
-      { delaysMs: [350, 1000], signal: params.signal },
-    );
+    const { resp, detail, usedVoice } = await fetchTtsWithSmartFallback(params, 'mp3');
     if (!resp.ok) {
-      let detail = await readErrorSnippet(resp);
-      if (params.isFish && resp.status === 400 && /reference not found/i.test(detail) && params.fishRefId) {
-        resp = await fetchWithTransientRetry(
-          params.fetchFn,
-          params.targetEndpoint,
-          {
-            method: 'POST',
-            headers: params.headers,
-            body: params.makeBody('mp3', params.defaultFishRefFallback),
-            signal: params.signal,
-          },
-          { delaysMs: [350], signal: params.signal },
-        );
-        if (!resp.ok) {
-          detail = await readErrorSnippet(resp);
-        }
-      }
-      if (!resp.ok) {
-        return {
-          ok: false,
-          status: resp.status,
-          error: detail ? `TTS HTTP ${resp.status}: ${detail}` : `TTS HTTP ${resp.status}`,
-        };
-      }
+      return {
+        ok: false,
+        status: resp.status,
+        error: detail ? `TTS HTTP ${resp.status}: ${detail}` : `TTS HTTP ${resp.status}`,
+      };
     }
     const rawCt = (resp.headers.get('content-type') ?? '').toLowerCase();
+    const audioMediaHeader = (resp.headers.get('x-audio-media-type') ?? '').toLowerCase();
     if (rawCt.includes('application/json')) {
-      const json = (await resp.json().catch(() => null)) as {
-        url?: unknown;
-        audio_url?: unknown;
-        data?: Array<{ url?: unknown }>;
-      } | null;
-      const dlUrl =
-        (typeof json?.url === 'string' && json.url.trim()) ||
-        (typeof json?.audio_url === 'string' && json.audio_url.trim()) ||
-        (typeof json?.data?.[0]?.url === 'string' && json.data[0].url.trim()) ||
-        '';
-      if (dlUrl) {
+      const json = await resp.json().catch(() => null);
+      const extracted = extractJsonAudioPayload(json);
+      if (extracted?.kind === 'buffer') {
+        return {
+          ok: true,
+          buffer: extracted.buffer,
+          contentType: extracted.contentType,
+          voice: usedVoice,
+          model: params.modelName,
+        };
+      }
+      if (extracted?.kind === 'url') {
         const audioResp = await fetchWithTransientRetry(
           params.fetchFn,
-          dlUrl,
+          extracted.url,
           { method: 'GET', signal: params.signal },
           { delaysMs: [350, 1000], signal: params.signal, retryOn5xx: true },
         );
@@ -938,8 +1139,8 @@ export async function synthesizeSpeechDirect(
         return {
           ok: true,
           buffer: dlBuf,
-          contentType: dlCt.includes('wav') ? 'audio/wav' : dlCt.includes('audio/') ? dlCt.split(';')[0]!.trim() : 'audio/mpeg',
-          voice: params.resolvedVoice,
+          contentType: normalizeAudioMimeType(dlCt, 'audio/mpeg'),
+          voice: usedVoice,
           model: params.modelName,
         };
       }
@@ -952,12 +1153,9 @@ export async function synthesizeSpeechDirect(
     if (rawCt.includes('text/')) {
       return { ok: false, error: `TTS returned non-audio response (${rawCt}): ${buf.toString('utf8').slice(0, 160)}` };
     }
-    const contentType = rawCt.includes('wav')
-      ? 'audio/wav'
-      : rawCt.includes('audio/')
-        ? rawCt.split(';')[0]!.trim()
-        : 'audio/mpeg';
-    return { ok: true, buffer: buf, contentType, voice: params.resolvedVoice, model: params.modelName };
+    const effectiveCt = audioMediaHeader || rawCt;
+    const contentType = normalizeAudioMimeType(effectiveCt, 'audio/mpeg');
+    return { ok: true, buffer: buf, contentType, voice: usedVoice, model: params.modelName };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -985,29 +1183,22 @@ export async function* synthesizeSpeechStreamDirect(
   let resp: Response | null = null;
   let chosenFormat: TtsStreamFormat = formats[0]!;
   let lastError = 'TTS failed';
+  const fallbackStatuses = params.isOpenRouterTts ? [400, 404, 415, 422] : [400, 415, 422];
+  const fallbackSampleRate = params.isOpenRouterFish ? 44_100 : undefined;
 
   for (let i = 0; i < formats.length; i++) {
     const fmt = formats[i]!;
     chosenFormat = fmt;
-    resp = await fetchTtsWith429Retry(params, fmt);
+    const attempt = await fetchTtsWithSmartFallback(params, fmt);
+    resp = attempt.resp;
     if (resp.ok) {
       providerStreamFormatCache.set(params.providerKey, fmt);
       break;
     }
 
-    let detail = await readErrorSnippet(resp);
-    if (params.isFish && resp.status === 400 && /reference not found/i.test(detail) && params.fishRefId) {
-      resp = await fetchTtsWith429Retry(params, fmt, params.defaultFishRefFallback);
-      if (resp.ok) {
-        providerStreamFormatCache.set(params.providerKey, fmt);
-        break;
-      }
-      detail = await readErrorSnippet(resp);
-    }
-
-    lastError = detail ? `TTS HTTP ${resp.status}: ${detail}` : `TTS HTTP ${resp.status}`;
+    lastError = attempt.detail ? `TTS HTTP ${resp.status}: ${attempt.detail}` : `TTS HTTP ${resp.status}`;
     const canFallbackFormat =
-      i + 1 < formats.length && [400, 415, 422].includes(resp.status) && !params.signal.aborted;
+      i + 1 < formats.length && fallbackStatuses.includes(resp.status) && !params.signal.aborted;
     await resp.body?.cancel().catch(() => {});
     resp = null;
     if (canFallbackFormat) {
@@ -1022,22 +1213,28 @@ export async function* synthesizeSpeechStreamDirect(
 
   const rawCt = (resp.headers.get('content-type') ?? '').toLowerCase();
   if (rawCt.includes('application/json')) {
-    const json = (await resp.json().catch(() => null)) as {
-      url?: unknown;
-      audio_url?: unknown;
-      data?: Array<{ url?: unknown }>;
-    } | null;
-    const dlUrl =
-      (typeof json?.url === 'string' && json.url.trim()) ||
-      (typeof json?.audio_url === 'string' && json.audio_url.trim()) ||
-      (typeof json?.data?.[0]?.url === 'string' && json.data[0].url.trim()) ||
-      '';
-    if (!dlUrl) {
+    const json = await resp.json().catch(() => null);
+    const extracted = extractJsonAudioPayload(json);
+    if (extracted?.kind === 'buffer') {
+      const fakeResp = new Response(new Uint8Array(extracted.buffer), {
+        status: 200,
+        headers: { 'Content-Type': extracted.contentType },
+      });
+      yield* streamTtsResponseToChunks(fakeResp, {
+        signal: params.signal,
+        fallbackSampleRate,
+        onDetectedMp3: () => {
+          if (!params.isElevenLabs) providerStreamFormatCache.set(params.providerKey, 'mp3');
+        },
+      });
+      return;
+    }
+    if (extracted?.kind !== 'url') {
       throw new Error(`TTS returned non-audio JSON response: ${JSON.stringify(json ?? {}).slice(0, 160)}`);
     }
     const audioResp = await fetchWithTransientRetry(
       params.fetchFn,
-      dlUrl,
+      extracted.url,
       { method: 'GET', signal: params.signal },
       { delaysMs: [350, 1000], signal: params.signal, retryOn5xx: true },
     );
@@ -1046,6 +1243,7 @@ export async function* synthesizeSpeechStreamDirect(
     }
     yield* streamTtsResponseToChunks(audioResp, {
       signal: params.signal,
+      fallbackSampleRate,
       onDetectedMp3: () => {
         if (!params.isElevenLabs) providerStreamFormatCache.set(params.providerKey, 'mp3');
       },
@@ -1055,6 +1253,7 @@ export async function* synthesizeSpeechStreamDirect(
 
   yield* streamTtsResponseToChunks(resp, {
     signal: params.signal,
+    fallbackSampleRate,
     onDetectedMp3: () => {
       if (!params.isElevenLabs && chosenFormat !== 'mp3') {
         providerStreamFormatCache.set(params.providerKey, 'mp3');
@@ -1110,16 +1309,21 @@ export async function* synthesizeSpeechStreamFromConfig(
       if (yieldedAny) return;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
-      if (yieldedAny || opts.signal?.aborted) {
+      if (opts.signal?.aborted) {
+        throw err;
+      }
+      if (yieldedAny) {
         opts.onError?.(lastError);
         throw err;
       }
     }
   }
-  opts.onError?.(lastError);
-  if (process.env.VITEST !== 'true') {
-    // eslint-disable-next-line no-console
-    console.error('[rokbot-voice] Streaming TTS failed:', lastError);
+  if (!opts.signal?.aborted) {
+    opts.onError?.(lastError);
+    if (process.env.VITEST !== 'true') {
+      // eslint-disable-next-line no-console
+      console.error('[rokbot-voice] Streaming TTS failed:', lastError);
+    }
   }
   throw new Error(lastError);
 }
@@ -1157,7 +1361,9 @@ export async function synthesizeSpeechFromConfigWithResult(
     return { ok: false, configured: false, error: 'TTS endpoint is not configured' };
   }
   let lastError = 'TTS failed';
+  let lastProviderLabel = '';
   for (const ttsEntry of candidates) {
+    lastProviderLabel = ttsEntry.provider || ttsEntry.endpoint || '';
     const candidateCfg: VoiceFileConfig = {
       version: cfg.version,
       enabled: cfg.enabled,
@@ -1178,10 +1384,12 @@ export async function synthesizeSpeechFromConfigWithResult(
     lastError = result.error;
     if (opts.signal?.aborted) break;
   }
-  opts.onError?.(lastError);
-  if (process.env.VITEST !== 'true') {
-    // eslint-disable-next-line no-console
-    console.error('[rokbot-voice] TTS failed:', lastError);
+  if (!opts.signal?.aborted) {
+    opts.onError?.(lastError);
+    if (process.env.VITEST !== 'true') {
+      // eslint-disable-next-line no-console
+      console.error('[rokbot-voice] TTS failed:', lastProviderLabel ? `(${lastProviderLabel}) ${lastError}` : lastError);
+    }
   }
   return { ok: false, configured: true, error: lastError };
 }

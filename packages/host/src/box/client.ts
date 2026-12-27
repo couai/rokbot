@@ -7,6 +7,8 @@ import { HttpError } from '../util/http.js';
 import { fetchWithTransientRetry } from '../util/fetch-retry.js';
 import { newToken, sha256Hex, uuid } from '../util/ids.js';
 import { detectHostGuiCapabilities, HostLocalBoxClient, type BoxClientLike } from './host-local-box.js';
+import type { HostSandboxMode } from './os-sandbox.js';
+import { createCooperativeToolSignal } from '../kernel/engine/tool-timeout-policy.js';
 import {
   BOX_QUOTA_PRESETS,
   assertNoPersistedApiKey,
@@ -131,6 +133,8 @@ export interface BoxdExecRequest {
   maxOutputBytes?: number;
   id?: string;
   interactive?: boolean;
+  /** Optional OS-level confinement mode for host-local execution. */
+  sandbox?: HostSandboxMode;
 }
 
 export interface BoxdExecResult {
@@ -297,13 +301,18 @@ export class BoxdClient implements BoxClientLike {
     }
   }
 
-  async exec(req: BoxdExecRequest): Promise<BoxdExecResult> {
+  async exec(req: BoxdExecRequest, signal?: AbortSignal): Promise<BoxdExecResult> {
     const httpTimeoutMs = Math.max(30_000, (req.timeoutMs ?? 120_000) + 30_000);
-    return this.requestJson<BoxdExecResult>(this.endpoint.execBaseUrl, '/v1/exec', {
-      method: 'POST',
-      body: JSON.stringify(req),
-      signal: AbortSignal.timeout(httpTimeoutMs),
-    });
+    const coop = createCooperativeToolSignal(signal, httpTimeoutMs, 'Box exec timed out');
+    try {
+      return await this.requestJson<BoxdExecResult>(this.endpoint.execBaseUrl, '/v1/exec', {
+        method: 'POST',
+        body: JSON.stringify(req),
+        signal: coop.signal,
+      });
+    } finally {
+      coop.dispose();
+    }
   }
 
   async *execStream(req: BoxdExecRequest, signal?: AbortSignal): AsyncIterable<Record<string, unknown>> {

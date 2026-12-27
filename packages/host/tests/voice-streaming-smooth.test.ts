@@ -387,4 +387,138 @@ describe('Voice streaming smoothing & legacy parity', () => {
     expect(requestedFormats.every((f) => f === 'wav')).toBe(true);
     expect(maxInFlight).toBeLessThanOrEqual(2);
   });
+
+  it('synthesizeSpeechStreamDirect for OpenRouter fish-audio/s3-pro:free tries mp3 first (no wav 404), falls back to 44.1kHz pcm on 404, and streams response.audio.mp3 in VoiceGateway', async () => {
+    const requested: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const pcm44kFrames = 4410; // 100ms at 44.1kHz
+    const rawPcm44k = Buffer.alloc(pcm44kFrames * 2);
+    for (let i = 0; i < pcm44kFrames; i++) {
+      rawPcm44k.writeInt16LE(Math.round(8000 * Math.sin((2 * Math.PI * 440 * i) / 44_100)), i * 2);
+    }
+
+    const pcmFallbackFetch = async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      requested.push({ url, body });
+      if (body.response_format === 'mp3') {
+        return new Response('mp3 unavailable', { status: 404 });
+      }
+      return new Response(new Uint8Array(rawPcm44k), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/pcm' },
+      });
+    };
+
+    const orCfg: VoiceFileConfig = {
+      version: 1,
+      enabled: true,
+      tts: {
+        provider: 'openrouter',
+        endpoint: 'https://openrouter.ai/api/v1',
+        apiKey: 'sk-or-test',
+        model: 'fish-audio/s3-pro:free',
+        voice: 'alloy',
+        speed: 1.0,
+      },
+    };
+
+    const chunks = [];
+    for await (const c of synthesizeSpeechStreamDirect(orCfg, {
+      text: '测试 OpenRouter 语音通话',
+      voice: 'alloy',
+      fetchImpl: pcmFallbackFetch,
+    })) {
+      chunks.push(c);
+    }
+    expect(requested.map((r) => r.body.response_format)).toEqual(['mp3', 'pcm']);
+    expect(requested[0]?.url).toBe('https://openrouter.ai/api/v1/audio/speech');
+    expect(requested[0]?.body.voice).toBeUndefined();
+    expect(requested[0]?.body.speed).toBeUndefined();
+    expect(chunks.length).toBeGreaterThanOrEqual(1);
+    expect(chunks.every((c) => c.kind === 'pcm')).toBe(true);
+    // Resampled from 44.1kHz -> 24kHz (~2400 samples = ~4800 bytes for 100ms)
+    const outBytes = chunks.reduce((sum, c) => sum + c.data.length, 0);
+    expect(outBytes).toBeGreaterThan(4000);
+    expect(outBytes).toBeLessThan(5600);
+
+    // End-to-end VoiceGateway with OpenRouter fish-audio/s3-pro:free emits response.audio.mp3
+    clearExternalServiceConfigCache();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-voice-or-mp3-'));
+    tmpDirs.push(tmpDir);
+    const fakeMp3 = Buffer.concat([
+      Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+      Buffer.alloc(1024, 0x55),
+    ]);
+    const orCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('openrouter.ai/api/v1/audio/speech')) {
+        orCalls.push({
+          url,
+          body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+        });
+        return new Response(new Uint8Array(fakeMp3), {
+          status: 200,
+          headers: { 'Content-Type': 'audio/mpeg' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    fs.writeFileSync(
+      path.join(tmpDir, 'voice.json'),
+      JSON.stringify({
+        version: 1,
+        enabled: true,
+        tts: {
+          provider: 'openrouter',
+          endpoint: 'https://openrouter.ai/api/v1',
+          apiKey: 'sk-or-test',
+          model: 'fish-audio/s3-pro:free',
+          voice: 'alloy',
+        },
+      }),
+    );
+
+    const server = createHostServer({
+      dataDir: tmpDir,
+      port: 0,
+      forceDemoLlm: true,
+      fetchImpl: mockFetch,
+    });
+    servers.push(server);
+    server.auth.setupFirstRun({ username: 'admin', displayName: 'Admin', password: 'password123' });
+    const { token } = server.auth.login({ username: 'admin', password: 'password123', deviceName: 'OrTest' });
+    await server.start(false);
+
+    const sessRes = await fetch(`${server.url}/local/voice/session`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentId: 'main' }),
+    });
+    const sess = (await sessRes.json()) as { websocketUrl: string; clientSecret: string };
+
+    const events: Array<{ type: string }> = [];
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(sess.websocketUrl, [`xai-client-secret.${sess.clientSecret}`]);
+      ws.on('error', reject);
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as { type: string };
+        events.push(msg);
+        if (msg.type === 'conversation.created') {
+          ws.send(JSON.stringify({ type: 'input_audio_buffer.commit', text: '你好' }));
+        } else if (msg.type === 'response.done') {
+          ws.close(1000, 'done');
+        }
+      });
+      ws.on('close', () => setTimeout(resolve, 40));
+    });
+
+    expect(orCalls.length).toBeGreaterThanOrEqual(1);
+    expect(orCalls[0]?.url).toBe('https://openrouter.ai/api/v1/audio/speech');
+    expect(orCalls[0]?.body.response_format).toBe('mp3');
+    expect(orCalls[0]?.body.voice).toBeUndefined();
+    expect(orCalls[0]?.body.speed).toBeUndefined();
+    expect(events.some((e) => e.type === 'response.audio.mp3')).toBe(true);
+    expect(events.some((e) => e.type === 'error')).toBe(false);
+  });
 });

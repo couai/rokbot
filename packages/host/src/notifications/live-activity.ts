@@ -37,6 +37,10 @@ export function buildApnsLiveActivityPayload(opts: LiveActivityApnsPayloadOption
   if (s.caption) contentState.caption = s.caption.slice(0, 180);
   if (s.progress) contentState.progress = s.progress;
   if (s.runningWorkers && s.runningWorkers > 0) contentState.runningWorkers = s.runningWorkers;
+  if (s.lane) contentState.lane = s.lane;
+  if (s.badgeLabel) contentState.badgeLabel = s.badgeLabel.slice(0, 40);
+  if (s.workerModel) contentState.workerModel = s.workerModel.slice(0, 80);
+  if (typeof s.canSkipStep === 'boolean') contentState.canSkipStep = s.canSkipStep;
   if (s.pendingApproval) {
     contentState.pendingApproval = {
       entryId: s.pendingApproval.entryId,

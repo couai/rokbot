@@ -406,6 +406,14 @@ class Round16ProductCompletenessTest {
             listOf(TranscriptNormalizer.RichPreviewToken(TranscriptNormalizer.RichPreviewSpanKind.BOLD, "杭州今天阴有雨")),
             truncated
         )
+        val voiceParsed = TranscriptNormalizer.parseRichPreviewText("[Voice note]: [轻快]第二条来了，听听看")
+        assertEquals(TranscriptNormalizer.PreviewMediaKind.VOICE, voiceParsed.mediaKind)
+        assertEquals(listOf("轻快"), voiceParsed.toneTags)
+        assertEquals("第二条来了，听听看", voiceParsed.body)
+        val whisperParsed = TranscriptNormalizer.parseRichPreviewText("[小声呢喃] 对不起嘛……刚才是我")
+        assertEquals(null, whisperParsed.mediaKind)
+        assertEquals(listOf("小声呢喃"), whisperParsed.toneTags)
+        assertEquals("对不起嘛……刚才是我", whisperParsed.body)
     }
 
     @Test

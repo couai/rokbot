@@ -238,4 +238,191 @@ describe('VoiceMemo Android parity (Desktop/Web UI)', () => {
 
     expect(playCalls).toEqual(['/audio/first.mp3', '/audio/second.mp3']);
   });
+
+  it('waits while synthesizing, cancels on second click, never calls speechSynthesis, and auto-plays when src arrives', async () => {
+    const speakSpy = vi.fn();
+    Object.defineProperty(window, 'speechSynthesis', {
+      value: { speak: speakSpy, cancel: vi.fn() },
+      configurable: true,
+    });
+    const playSpy = vi
+      .spyOn(HTMLMediaElement.prototype, 'play')
+      .mockImplementation(function (this: HTMLMediaElement) {
+        Object.defineProperty(this, 'paused', { value: false, configurable: true });
+        this.dispatchEvent(new Event('play'));
+        return Promise.resolve();
+      });
+
+    const { rerender } = render(
+      <AudioWaveformBubble
+        src=""
+        name="voice-1.mp3"
+        voiceMemo
+        audioStatus="synthesizing"
+        transcript="你好，正在后台合成语音"
+        lang="zh"
+      />,
+    );
+
+    // Honest synthesizing state: shows "合成中…" (no fake duration), bubble marked synthesizing, transcript expands on tap
+    expect(screen.getByTestId('audio-waveform-bubble')).toHaveAttribute('data-synthesizing', 'true');
+    expect(screen.getByTestId('audio-waveform-timer')).toHaveTextContent('合成中…');
+    fireEvent.click(screen.getByTestId('waveform-scrub-track'));
+    expect(screen.getByTestId('voice-memo-inline-ready')).toHaveTextContent('你好，正在后台合成语音');
+
+    // Click play -> enters waiting spinner without invoking speechSynthesis
+    const playBtn = screen.getByTestId('audio-waveform-play-btn');
+    fireEvent.click(playBtn);
+    expect(screen.getByTestId('audio-waveform-loading-spinner')).toBeInTheDocument();
+    expect(speakSpy).not.toHaveBeenCalled();
+    expect(playSpy).not.toHaveBeenCalled();
+
+    // Clicking play again cancels waiting
+    fireEvent.click(playBtn);
+    expect(screen.queryByTestId('audio-waveform-loading-spinner')).not.toBeInTheDocument();
+
+    // Click play again to wait, then audio arrives -> auto-plays automatically
+    fireEvent.click(playBtn);
+    expect(screen.getByTestId('audio-waveform-loading-spinner')).toBeInTheDocument();
+
+    rerender(
+      <AudioWaveformBubble
+        src="/audio/synthesized.mp3"
+        name="voice-1.mp3"
+        voiceMemo
+        audioStatus="ready"
+        transcript="你好，正在后台合成语音"
+        durationMs={5000}
+        lang="zh"
+      />,
+    );
+
+    await waitFor(() => expect(playSpy).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId('audio-waveform-timer')).toHaveTextContent('0:05');
+  });
+
+  it('queues seek from transcript word tap while synthesizing, cancels waiting if another memo activates, and supports retry on failed synthesis', async () => {
+    const playSpy = vi
+      .spyOn(HTMLMediaElement.prototype, 'play')
+      .mockImplementation(function (this: HTMLMediaElement) {
+        Object.defineProperty(this, 'paused', { value: false, configurable: true });
+        this.dispatchEvent(new Event('play'));
+        return Promise.resolve();
+      });
+
+    const text = 'Alpha beta gamma delta';
+    const tokens = buildTranscriptSeekTokens(text).filter((t) => t.tokenIdx >= 0);
+    const targetTok = tokens[2]!;
+    const retrySpy = vi.fn().mockResolvedValue(undefined);
+
+    // 1. Transcript word tap while synthesizing queues seek ratio until src arrives
+    const { rerender, unmount } = render(
+      <AudioWaveformBubble
+        src=""
+        name="seek-synth.mp3"
+        voiceMemo
+        audioStatus="synthesizing"
+        transcript={text}
+        durationMs={10_000}
+        lang="en"
+      />,
+    );
+    fireEvent.click(screen.getByTestId('waveform-scrub-track'));
+    fireEvent.click(screen.getByTestId(`karaoke-word-${targetTok.tokenIdx}`), { detail: 1 });
+    expect(screen.getByTestId('audio-waveform-loading-spinner')).toBeInTheDocument();
+
+    rerender(
+      <AudioWaveformBubble
+        src="/audio/seek-ready.mp3"
+        name="seek-synth.mp3"
+        voiceMemo
+        audioStatus="ready"
+        transcript={text}
+        durationMs={10_000}
+        lang="en"
+      />,
+    );
+    const audio = document.querySelector('audio')!;
+    Object.defineProperty(audio, 'duration', { value: 10, configurable: true });
+    fireEvent.loadedMetadata(audio);
+    await waitFor(() => expect(playSpy).toHaveBeenCalledTimes(1));
+    expect(audio.currentTime).toBeCloseTo(targetTok.startFraction * 10, 4);
+    unmount();
+
+    // 2. Switching playback to another memo cancels waiting so first memo does not hijack
+    playSpy.mockClear();
+    const { rerender: rerenderPair } = render(
+      <>
+        <AudioWaveformBubble
+          src=""
+          name="waiting.mp3"
+          voiceMemo
+          audioStatus="synthesizing"
+          transcript="First waiting memo"
+          lang="en"
+        />
+        <AudioWaveformBubble
+          src="/audio/other.mp3"
+          name="other.mp3"
+          voiceMemo
+          audioStatus="ready"
+          transcript="Second ready memo"
+          lang="en"
+        />
+      </>,
+    );
+    const pairPlayBtns = screen.getAllByTestId('audio-waveform-play-btn');
+    fireEvent.click(pairPlayBtns[0]!);
+    expect(screen.getByTestId('audio-waveform-loading-spinner')).toBeInTheDocument();
+
+    fireEvent.click(pairPlayBtns[1]!);
+    await waitFor(() => expect(playSpy).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId('audio-waveform-loading-spinner')).not.toBeInTheDocument();
+
+    rerenderPair(
+      <>
+        <AudioWaveformBubble
+          src="/audio/waiting-ready.mp3"
+          name="waiting.mp3"
+          voiceMemo
+          audioStatus="ready"
+          transcript="First waiting memo"
+          lang="en"
+        />
+        <AudioWaveformBubble
+          src="/audio/other.mp3"
+          name="other.mp3"
+          voiceMemo
+          audioStatus="ready"
+          transcript="Second ready memo"
+          lang="en"
+        />
+      </>,
+    );
+    expect(playSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Failed state auto-expands transcript, shows --:-- timer, allows manual collapse, and retry invokes onRetrySynthesis
+    rerenderPair(
+      <AudioWaveformBubble
+        src=""
+        name="failed.mp3"
+        voiceMemo
+        audioStatus="failed"
+        audioError="HTTP 401"
+        transcript="Failed memo"
+        onRetrySynthesis={retrySpy}
+        lang="en"
+      />,
+    );
+    expect(screen.getByTestId('audio-waveform-timer')).toHaveTextContent('--:--');
+    expect(screen.getByTestId('voice-memo-karaoke-view')).toBeInTheDocument();
+    expect(screen.getByTestId('voice-memo-inline-ready')).toHaveTextContent('Failed memo');
+    // User can still manually collapse the auto-expanded transcript
+    fireEvent.click(screen.getByTestId('waveform-scrub-track'));
+    expect(screen.queryByTestId('voice-memo-karaoke-view')).not.toBeInTheDocument();
+
+    expect(screen.getByTestId('voice-memo-error-row')).toHaveTextContent('Voice synthesis failed');
+    fireEvent.click(screen.getByTestId('voice-memo-retry-btn'));
+    await waitFor(() => expect(retrySpy).toHaveBeenCalledTimes(1));
+  });
 });

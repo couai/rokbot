@@ -311,7 +311,8 @@ fun SettingsHomeScreen(
             SectionLabel(tr("偏好设置", "Preferences"))
             InsetGroup(
                 highlighted = highlightedSection in setOf(
-                    "appearance", "theme", "avatar-style", "language", "haptics",
+                    "appearance", "theme", "avatar-style", "widget", "widgets", "widget-style",
+                    "language", "haptics",
                     "streaming", "suggestions", "input-suggestions",
                     "proactive", "proactive-interaction", "tasks", "task-progress",
                     "notifications", "notification-sound", "sound", "push", "push-settings"
@@ -322,6 +323,16 @@ fun SettingsHomeScreen(
                     trailingText = "$appearanceLabel · $langLabel",
                     leadingIcon = Icons.Rounded.Palette,
                     onClick = { onOpenSubpage(SettingsSubpageRoute.APPEARANCE) }
+                )
+                InsetDivider()
+                val widgetStyleSummary = remember(highlightedSection, isZh) {
+                    dev.rokbot.app.widget.WidgetDeckStore.loadStyle(context).surfaceLabel(isZh)
+                }
+                InsetNavRow(
+                    title = tr("桌面小卡片", "Home Screen Widgets"),
+                    trailingText = widgetStyleSummary,
+                    leadingIcon = Icons.Rounded.Widgets,
+                    onClick = { onOpenSubpage(SettingsSubpageRoute.WIDGET_STYLE) }
                 )
                 InsetDivider()
                 InsetNavRow(

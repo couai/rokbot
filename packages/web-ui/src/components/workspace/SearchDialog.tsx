@@ -22,7 +22,12 @@ import {
   type AgentSummary,
   type AutomationSummary,
 } from '@rokbot/protocol';
-import { bi, formatListTime, stripMarkdownForPreview } from '@/lib/i18n';
+import {
+  bi,
+  formatListTime,
+  parseSidebarRichPreview,
+  stripMarkdownForPreview,
+} from '@/lib/i18n';
 import { findFuzzyHighlightRanges, fuzzyScoreFields } from '@/lib/fuzzy-search';
 import { isAdminAccount, isMemberAccount } from '@/lib/permissions';
 import {
@@ -748,7 +753,31 @@ export const SearchDialog: React.FC = () => {
           </div>
           <div className="text-[12px] text-[#8e8e93] truncate">
             {highlightText(
-              stripMarkdownForPreview(bot.lastMessagePreview) || bot.title || (bot.isGroup ? bi('群聊', 'Group', lang) : 'Bot'),
+              (() => {
+                const parsed = parseSidebarRichPreview({
+                  lastEntry: bot.lastEntry,
+                  lastMessagePreview: bot.lastMessagePreview,
+                });
+                const badgePrefix = parsed.mediaBadge
+                  ? `[${
+                      parsed.mediaBadge.kind === 'voice'
+                        ? bi('语音', 'Voice', lang)
+                        : parsed.mediaBadge.kind === 'voice-call'
+                          ? bi('通话', 'Call', lang)
+                          : parsed.mediaBadge.kind === 'image'
+                            ? bi('图片', 'Photo', lang)
+                            : parsed.mediaBadge.kind === 'video'
+                              ? bi('视频', 'Video', lang)
+                              : bi('文件', 'File', lang)
+                    }${parsed.mediaBadge.count && parsed.mediaBadge.count > 1 ? ` ×${parsed.mediaBadge.count}` : ''}] `
+                  : '';
+                const cleanBody = stripMarkdownForPreview(parsed.text);
+                return (
+                  `${badgePrefix}${cleanBody}`.trim() ||
+                  bot.title ||
+                  (bot.isGroup ? bi('群聊', 'Group', lang) : 'Bot')
+                );
+              })(),
               query,
             )}
           </div>

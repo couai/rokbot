@@ -66,8 +66,39 @@ class LiveActivityModelsTest {
         assertEquals(LiveActivityPhase.SUBAGENTS, snap.phase)
         assertEquals("3/5", snap.shortText)
         assertEquals("执行命令: pnpm test", snap.headline)
-        assertEquals("2 个子任务并行", snap.caption)
+        assertEquals("主聊 + 后台协同 (2)", snap.caption)
         assertTrue(LiveActivityModels.shouldShowImmediately(snap, isAppInBackground = false))
+
+        val bgOnlyAgent = AgentSummary(
+            id = "worker",
+            name = "Worker",
+            isRunning = false,
+            activeProgress = ActiveProgress(
+                summary = "构建镜像中",
+                runningWorkers = 1,
+                runningJobs = 1
+            )
+        )
+        val bgSnap = LiveActivityModels.fromAgentRun(bgOnlyAgent, existingStartedAtMs = 1000L, nowMs = 5000L)
+        assertNotNull(bgSnap)
+        assertEquals("2后台", bgSnap!!.shortText)
+        assertEquals("后台执行 · 主聊可用", bgSnap.caption)
+
+        val goalAgent = AgentSummary(
+            id = "goal-bot",
+            name = "GoalBot",
+            isRunning = false,
+            activeProgress = ActiveProgress(
+                summary = "推进目标",
+                goalStatus = "active",
+                goalRound = 3,
+                goalMaxRounds = 10
+            )
+        )
+        val goalSnap = LiveActivityModels.fromAgentRun(goalAgent, existingStartedAtMs = 1000L, nowMs = 5000L)
+        assertNotNull(goalSnap)
+        assertEquals("3/10", goalSnap!!.shortText)
+        assertEquals("目标轮次 3/10", goalSnap.caption)
     }
 
     @Test

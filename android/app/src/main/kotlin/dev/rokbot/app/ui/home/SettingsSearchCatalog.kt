@@ -129,6 +129,18 @@ object SettingsSearchCatalog {
             target = SettingsSearchTarget.AvatarStyle
         ),
         SettingsSearchItem(
+            id = "appearance.widgetStyle",
+            titleZh = "桌面小卡片样式",
+            titleEn = "Home Screen Widgets",
+            subtitleZh = "自定义小卡片配色、密度、实时预览并一键添加到桌面",
+            subtitleEn = "Customize widget style, preview layouts, and pin to Home Screen",
+            sectionZh = SEC_PREF_ZH,
+            sectionEn = SEC_PREF_EN,
+            keywords = listOf("widget", "widgets", "home screen", "xiaokapian", "xkp", "zhuomian", "kapian", "小卡片", "小组件", "桌面", "样式", "预览"),
+            iconKey = "widgets",
+            target = SettingsSearchTarget.Subpage(SettingsSubpageRoute.WIDGET_STYLE, "widget-style")
+        ),
+        SettingsSearchItem(
             id = "appearance.haptics",
             titleZh = "触感反馈",
             titleEn = "Haptics",

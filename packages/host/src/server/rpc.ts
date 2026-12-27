@@ -17,7 +17,8 @@ import type { EventBus } from '../events/bus.js';
 import type { CuaRelay } from '../kernel/cua-relay.js';
 import type { AgentKernel } from '../kernel/kernel.js';
 import type { ModelRouter } from '../kernel/router.js';
-import type { TeachRecordingService } from '../kernel/teach.js';
+import type { TeachAnnotationStroke, TeachCursorMeta, TeachFrameTrigger, TeachRecordingService } from '../kernel/teach.js';
+import { transcribeAudio } from './external-services.js';
 import { isValidCron, type AutomationScheduler } from '../kernel/scheduler.js';
 import { normalizeAvatarStyle, type AgentRecord, type HostDatabase } from '../storage/db.js';
 import {
@@ -235,6 +236,9 @@ const MEMBER_ALLOWED_METHODS = new Set([
   'rokbot.context.overview',
   'rokbot.context.inspect',
   'rokbot.context.compact',
+  'rokbot.context.slim',
+  'rokbot.context.worker.compact',
+  'rokbot.context.worker.reset',
   'rokbot.task-progress.list',
   'rokbot.task-progress.get',
   'rokbot.proactive.trigger',
@@ -249,6 +253,11 @@ const MEMBER_ALLOWED_METHODS = new Set([
   'stopTeachRecording',
   'getTeachRecordingStatus',
   'recordTeachEvent',
+  'recordTeachFrame',
+  'recordTeachNarration',
+  'cancelTeachRecording',
+  'confirmTeachSkillDraft',
+  'discardTeachSkillDraft',
   'getBoxRuntimeInfo',
   'listBoxWindows',
   'focusBoxWindow',
@@ -603,6 +612,7 @@ export class RpcRouter {
         }
         const deletedIds = this.deps.db.deleteAgents(accessible);
         for (const id of deletedIds) {
+          this.deps.kernel.invalidateSentPrefixState(id);
           this.deps.kernel.forgetOnboarding(id);
           this.deps.bus.publish('agent-deleted', { id }, { ownerUserId: auth.user.id });
         }
@@ -1042,6 +1052,59 @@ export class RpcRouter {
         return this.deps.kernel.interruptAgentRun(id);
       }
 
+      case 'getSessionProjection': {
+        const agentId = optStr(args, 'agentId', method) ?? optStr(args, 'id', method);
+        if (!agentId) throw badRequest(`${method}: args.agentId: must be non-empty string`);
+        this.deps.auth.assertAgentAccess(auth, agentId);
+        return { ok: true, projection: this.deps.kernel.getSessionProjection(agentId) };
+      }
+
+      case 'cancelActiveTool': {
+        const agentId = optStr(args, 'agentId', method) ?? optStr(args, 'id', method);
+        if (!agentId) throw badRequest(`${method}: args.agentId: must be non-empty string`);
+        this.deps.auth.assertAgentAccess(auth, agentId);
+        return this.deps.kernel.cancelActiveTool(agentId);
+      }
+
+      case 'stopBackgroundJob': {
+        const agentId = optStr(args, 'agentId', method) ?? optStr(args, 'id', method);
+        const jobId = str(args, 'jobId', method, { min: 1 });
+        if (!agentId) throw badRequest(`${method}: args.agentId: must be non-empty string`);
+        this.deps.auth.assertAgentAccess(auth, agentId);
+        return this.deps.kernel.stopBackgroundJob(agentId, jobId);
+      }
+
+      case 'resolvePlanMode': {
+        const agentId = optStr(args, 'agentId', method) ?? optStr(args, 'id', method);
+        if (!agentId) throw badRequest(`${method}: args.agentId: must be non-empty string`);
+        this.deps.auth.assertAgentAccess(auth, agentId);
+        const rawDecision = str(args, 'decision', method, { min: 1 });
+        const decision =
+          rawDecision === 'approve' || rawDecision === 'reject' || rawDecision === 'exit'
+            ? rawDecision
+            : null;
+        if (!decision) {
+          throw badRequest(`${method}: args.decision: must be approve, reject, or exit`);
+        }
+        const feedback = optStr(args, 'feedback', method) ?? '';
+        return await this.deps.kernel.resolvePlanDecision(agentId, auth.user.id, decision, feedback);
+      }
+
+      case 'controlAgentGoal': {
+        const agentId = optStr(args, 'agentId', method) ?? optStr(args, 'id', method);
+        if (!agentId) throw badRequest(`${method}: args.agentId: must be non-empty string`);
+        this.deps.auth.assertAgentAccess(auth, agentId);
+        const rawAction = str(args, 'action', method, { min: 1 });
+        const action =
+          rawAction === 'pause' || rawAction === 'resume' || rawAction === 'clear'
+            ? rawAction
+            : null;
+        if (!action) {
+          throw badRequest(`${method}: args.action: must be pause, resume, or clear`);
+        }
+        return this.deps.kernel.controlGoal(agentId, action);
+      }
+
       case 'kickstartAgent': {
         const id = optStr(args, 'id', method) ?? optStr(args, 'agentId', method);
         if (!id) throw badRequest(`${method}: args.id: must be non-empty string`);
@@ -1054,6 +1117,7 @@ export class RpcRouter {
         const rec = this.deps.auth.assertAgentAccess(auth, id);
         this.deps.kernel.interruptAgentRun(id);
         this.deps.db.clearTranscript(id);
+        this.deps.kernel.invalidateSentPrefixState(id);
         this.deps.db.updateAgentFields(id, { awaitingUserResponse: null, hasUnread: false, unreadCount: 0 });
         this.deps.bus.publish('transcript', { type: 'snapshot', activeAgentId: id, entries: [] }, { ownerUserId: rec.ownerUserId, agentId: id });
         this.deps.bus.publish('agent-upserted', { activeAgentId: id, agent: this.deps.db.toAgentSummary(this.deps.db.getAgentRecord(id)!, slim) }, { ownerUserId: rec.ownerUserId, agentId: id });
@@ -1063,10 +1127,25 @@ export class RpcRouter {
       case 'rollBackConversation': {
         const id = str(args, 'id', method, { min: 1 });
         const toEntryId = str(args, 'toEntryId', method, { min: 1 });
+        const rollbackFiles = args.rollbackFiles !== false;
         const rec = this.deps.auth.assertAgentAccess(auth, id);
         this.deps.kernel.interruptAgentRun(id);
         const { ok, branchedIds } = this.deps.db.markBranchedAfterReturningIds(id, toEntryId);
         if (!ok) throw notFound(`entry not found: ${toEntryId}`);
+        let fileRollback: { restored: string[]; removed: string[]; errors: Array<{ path: string; error: string }> } | undefined;
+        if (rollbackFiles && branchedIds.length > 0) {
+          const requestIds = [
+            ...new Set(
+              branchedIds
+                .map((eid) => (this.deps.db.getTranscriptEntry(id, eid) as { requestId?: string } | null)?.requestId)
+                .filter((rid): rid is string => typeof rid === 'string' && rid.length > 0),
+            ),
+          ];
+          if (requestIds.length > 0) {
+            fileRollback = await this.deps.kernel.rollbackFilesForRequests(id, auth.user.id, requestIds);
+          }
+        }
+        this.deps.kernel.invalidateSentPrefixState(id);
         this.deps.db.expirePendingApprovalsForEntries(id, branchedIds);
         this.deps.db.updateAgentFields(id, { awaitingUserResponse: null });
         const updatedRec = this.deps.db.recomputeLastActivityAt(id) ?? this.deps.db.getAgentRecord(id)!;
@@ -1077,7 +1156,7 @@ export class RpcRouter {
           { activeAgentId: id, agent: this.deps.db.toAgentSummary(updatedRec, slim) },
           { ownerUserId: updatedRec.ownerUserId, agentId: id },
         );
-        return { ok: true, id, toEntryId, branchedIds };
+        return { ok: true, id, toEntryId, branchedIds, ...(fileRollback ? { fileRollback } : {}) };
       }
 
       case 'editMessage': {
@@ -1115,6 +1194,7 @@ export class RpcRouter {
           editedAtMs: Date.now(),
           ...(existingOriginal === undefined ? { originalContent: prevContent } : {}),
         } as TolerantTranscriptEntry);
+        this.deps.kernel.invalidateSentPrefixState(agentId);
 
         let branchedIds: string[] = [];
         this.deps.bus.publish(
@@ -1289,6 +1369,7 @@ export class RpcRouter {
           promptText = '[Attachment]';
         }
         const branchedIds = this.deps.db.markBranchedFromSeq(agentId, cutSeq);
+        this.deps.kernel.invalidateSentPrefixState(agentId);
         this.deps.db.expirePendingApprovalsForEntries(agentId, branchedIds);
         this.deps.db.updateAgentFields(agentId, { awaitingUserResponse: null });
         if (branchedIds.length > 0) {
@@ -1878,13 +1959,93 @@ export class RpcRouter {
         };
       }
 
+      case 'recordTeachFrame': {
+        const id = optStr(args, 'agentId', method) ?? str(args, 'id', method, { min: 1 });
+        this.deps.auth.assertAgentAccess(auth, id);
+        if (!this.deps.teach) throw notFound('teach recording service unavailable');
+        const imageBase64 = optStr(args, 'imageBase64', method) ?? optStr(args, 'image', method);
+        if (!imageBase64) throw badRequest('imageBase64 is required');
+        return this.deps.teach.recordFrame(id, {
+          imageBase64,
+          mimeType: optStr(args, 'mimeType', method),
+          trigger: optStr(args, 'trigger', method) as TeachFrameTrigger | undefined,
+          note: optStr(args, 'note', method),
+          cursor: args.cursor && typeof args.cursor === 'object' ? (args.cursor as TeachCursorMeta) : undefined,
+          annotations: Array.isArray(args.annotations)
+            ? (args.annotations as TeachAnnotationStroke[])
+            : undefined,
+          caption: optStr(args, 'caption', method),
+          capturedAtMs: optNum(args, 'capturedAtMs', method),
+        });
+      }
+
+      case 'recordTeachNarration': {
+        const id = optStr(args, 'agentId', method) ?? str(args, 'id', method, { min: 1 });
+        this.deps.auth.assertAgentAccess(auth, id);
+        if (!this.deps.teach) throw notFound('teach recording service unavailable');
+        let text = optStr(args, 'text', method)?.trim() ?? '';
+        const audioBase64 = optStr(args, 'audioBase64', method);
+        if (!text && audioBase64) {
+          const cleanB64 = audioBase64.replace(/^data:[^;]+;base64,/i, '').trim();
+          const buf = Buffer.from(cleanB64, 'base64');
+          if (buf.length > 0) {
+            const stt = await transcribeAudio(this.deps.db.dataDir, {
+              audio: buf,
+              mimeType: optStr(args, 'mimeType', method) ?? 'audio/webm',
+              filename: 'teach-narration.webm',
+              language: optStr(args, 'language', method),
+            });
+            text = stt?.text?.trim() ?? '';
+          }
+        }
+        const segment = this.deps.teach.recordNarration(id, {
+          text,
+          timestampMs: optNum(args, 'timestampMs', method),
+        });
+        return { ok: true, text, segment };
+      }
+
+      case 'cancelTeachRecording': {
+        const id = optStr(args, 'agentId', method) ?? str(args, 'id', method, { min: 1 });
+        this.deps.auth.assertAgentAccess(auth, id);
+        if (!this.deps.teach) throw notFound('teach recording service unavailable');
+        return this.deps.teach.cancelRecording(id, auth.user.id);
+      }
+
       case 'stopTeachRecording': {
         const id = optStr(args, 'agentId', method) ?? str(args, 'id', method, { min: 1 });
         this.deps.auth.assertAgentAccess(auth, id);
         if (!this.deps.teach) throw notFound('teach recording service unavailable');
+        const shouldSynthesize = optBool(args, 'synthesize', method) === true;
+        if (shouldSynthesize) {
+          return await this.deps.teach.synthesizeMultimodalSkill(
+            id,
+            auth.user.id,
+            (input) => this.deps.kernel.synthesizeTeachSkill(id, auth.user.id, input),
+            { saveSkill: optBool(args, 'saveSkill', method) === true },
+          );
+        }
         return this.deps.teach.stopRecording(id, auth.user.id, {
           saveSkill: optBool(args, 'saveSkill', method),
         });
+      }
+
+      case 'confirmTeachSkillDraft': {
+        const id = optStr(args, 'agentId', method) ?? str(args, 'id', method, { min: 1 });
+        this.deps.auth.assertAgentAccess(auth, id);
+        if (!this.deps.teach) throw notFound('teach recording service unavailable');
+        return this.deps.teach.confirmSkillDraft(id, auth.user.id, {
+          title: optStr(args, 'title', method),
+          description: optStr(args, 'description', method),
+          content: optStr(args, 'content', method),
+        });
+      }
+
+      case 'discardTeachSkillDraft': {
+        const id = optStr(args, 'agentId', method) ?? str(args, 'id', method, { min: 1 });
+        this.deps.auth.assertAgentAccess(auth, id);
+        if (!this.deps.teach) throw notFound('teach recording service unavailable');
+        return this.deps.teach.discardSkillDraft(id, auth.user.id);
       }
 
       case 'getTeachRecordingStatus': {
@@ -2264,6 +2425,16 @@ export class RpcRouter {
         const id = str(args, 'id', method, { min: 1 });
         this.deps.auth.assertAgentAccess(auth, id);
         return { items: this.deps.kernel.listSubagents(id) };
+      }
+
+      case 'stopSubagent': {
+        const agentId = optStr(args, 'agentId', method) ?? optStr(args, 'id', method);
+        const subagentId = str(args, 'subagentId', method, { min: 1 });
+        if (!agentId) throw badRequest(`${method}: args.agentId: must be non-empty string`);
+        this.deps.auth.assertAgentAccess(auth, agentId);
+        const reason = optStr(args, 'reason', method) ?? 'Stopped by user';
+        const stopped = this.deps.kernel.stopSubagent(subagentId, reason, agentId);
+        return { ok: true, stopped };
       }
 
       case 'getAgentTasks': {
@@ -2844,12 +3015,47 @@ export class RpcRouter {
           agentId,
           Boolean(payload.includeItems),
           typeof payload.category === 'string' ? payload.category : 'all',
+          typeof payload.workerId === 'string' && payload.workerId.trim()
+            ? { workerId: payload.workerId.trim() }
+            : undefined,
         );
       }
       case 'rokbot.context.compact': {
         const agentId = String(payload.agentId ?? '');
         this.deps.auth.assertAgentAccess(auth, agentId);
-        return this.deps.kernel.compactContext(agentId, payload.force !== false);
+        const rawScope = typeof payload.scope === 'string' ? payload.scope : 'main';
+        const scope = rawScope === 'workers' || rawScope === 'all' ? rawScope : 'main';
+        return this.deps.kernel.compactScopedContext(agentId, scope, {
+          force: payload.force !== false,
+          ...(typeof payload.resetIdleWorkers === 'boolean' ? { resetIdleWorkers: payload.resetIdleWorkers } : {}),
+        });
+      }
+      case 'rokbot.context.slim': {
+        const agentId = String(payload.agentId ?? '');
+        this.deps.auth.assertAgentAccess(auth, agentId);
+        return this.deps.kernel.slimLegacyContext(agentId, {
+          ...(typeof payload.keepRecentMessages === 'number'
+            ? { keepRecentMessages: payload.keepRecentMessages }
+            : {}),
+          ...(typeof payload.archiveToSubagentHistory === 'boolean'
+            ? { archiveToSubagentHistory: payload.archiveToSubagentHistory }
+            : {}),
+        });
+      }
+      case 'rokbot.context.worker.compact': {
+        const agentId = String(payload.agentId ?? '');
+        const subagentId = String(payload.subagentId ?? '');
+        if (!subagentId) throw badRequest('subagentId required');
+        this.deps.auth.assertAgentAccess(auth, agentId);
+        return this.deps.kernel.compactWorkerContext(agentId, subagentId);
+      }
+      case 'rokbot.context.worker.reset': {
+        const agentId = String(payload.agentId ?? '');
+        const subagentId = typeof payload.subagentId === 'string' && payload.subagentId.trim()
+          ? payload.subagentId.trim()
+          : undefined;
+        this.deps.auth.assertAgentAccess(auth, agentId);
+        return this.deps.kernel.resetWorkerContext(agentId, subagentId);
       }
       case 'rokbot.task-progress.list': {
         return {

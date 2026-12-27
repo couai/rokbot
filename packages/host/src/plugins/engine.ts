@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { assertSafeFetchUrl } from '../connectors/local-mcp.js';
 import type { EventBus } from '../events/bus.js';
+import type { McpStore } from '../mcp/store.js';
 import type { ToolExecutionResult } from '../kernel/tools.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { HostDatabase } from '../storage/db.js';
@@ -63,6 +64,8 @@ import {
 
 export interface PluginToolExecutionContext {
   conversationAgentId?: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
   readBoxFile?: (
     boxPath: string,
     maxBytes: number,
@@ -71,6 +74,11 @@ export interface PluginToolExecutionContext {
     | { ok: false; error: string; code?: string }
   >;
 }
+import {
+  createCooperativeToolSignal,
+  raceWithAbort,
+  resolveToolTimeoutMs,
+} from '../kernel/engine/tool-timeout-policy.js';
 import type { PluginTriggerEngine } from './triggers.js';
 import {
   PLUGIN_CATEGORIES,
@@ -170,6 +178,7 @@ export class PluginEngine {
   private agyRuntime?: AgyRuntimeContext;
   private workbenchRuntime?: CodingWorkbenchRuntimeContext;
   private triggers?: PluginTriggerEngine;
+  private mcpStore?: McpStore;
   private fetchImpl: FetchLike;
   private onConnectorsChanged?: () => void;
 
@@ -221,6 +230,14 @@ export class PluginEngine {
 
   attachTriggerEngine(triggers: PluginTriggerEngine): void {
     this.triggers = triggers;
+  }
+
+  attachMcpStore(store: McpStore): void {
+    this.mcpStore = store;
+  }
+
+  getMcpStore(): McpStore | undefined {
+    return this.mcpStore;
   }
 
   getTriggerEngine(): PluginTriggerEngine | undefined {
@@ -1141,6 +1158,47 @@ export class PluginEngine {
   }
 
   async executeTool(
+    agentId: string,
+    _userId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    execCtx?: PluginToolExecutionContext,
+  ): Promise<ToolExecutionResult> {
+    const timeoutMs = resolveToolTimeoutMs(toolName, execCtx?.timeoutMs);
+    const coop = createCooperativeToolSignal(
+      execCtx?.signal,
+      timeoutMs,
+      `Plugin tool "${toolName}" timed out`,
+    );
+    try {
+      return await raceWithAbort(
+        this.executeToolInner(agentId, _userId, toolName, args, {
+          ...execCtx,
+          signal: coop.signal,
+          timeoutMs,
+        }),
+        coop.signal,
+        `Plugin tool "${toolName}"`,
+      );
+    } catch (err) {
+      if (execCtx?.signal?.aborted) {
+        throw err;
+      }
+      const timedOut = coop.timedOut() || (err instanceof Error && err.name === 'TimeoutError');
+      return {
+        output: {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          ...(timedOut ? { timedOut: true } : {}),
+        },
+        isError: true,
+      };
+    } finally {
+      coop.dispose();
+    }
+  }
+
+  private async executeToolInner(
     agentId: string,
     _userId: string,
     toolName: string,
@@ -2239,17 +2297,38 @@ export class PluginEngine {
           toast: { zh: '已发送编码工作台测试通知', en: 'Sent test notification for Coding Workbench' },
         };
       }
-      const prompt = typeof payload.text === 'string' ? payload.text : typeof payload.prompt === 'string' ? payload.prompt : undefined;
+      const rawPrompt = typeof payload.text === 'string' ? payload.text : typeof payload.prompt === 'string' ? payload.prompt : undefined;
+      const entryId = typeof payload.entryId === 'string' && payload.entryId.trim() ? payload.entryId.trim() : null;
+      let prompt = rawPrompt;
+      let handoffId: string | undefined;
+      if (actionId === 'handoff-message' && this.mcpStore && agentId && userId) {
+        try {
+          const callerRole = this.db.getUserById(userId)?.role ?? 'member';
+          const ho = this.mcpStore.buildHandoffFromAgent({
+            userId,
+            userRole: callerRole,
+            agentId,
+            entryId,
+            text: rawPrompt ?? null,
+            targetTool: CODING_WORKBENCH_PLUGIN_ID,
+          });
+          handoffId = ho.id;
+          prompt = ho.mcpPrompt;
+        } catch {
+          // fall back to raw prompt text
+        }
+      }
       const ticketRes = this.issueUiTicket(pluginId, userId ?? 'action');
       const qs = new URLSearchParams();
       if (machineId) qs.set('machine', machineId);
-      if (prompt) qs.set('prompt', prompt);
+      if (handoffId) qs.set('handoffId', handoffId);
+      if (prompt && prompt.length <= 1800) qs.set('prompt', prompt);
       const url = `${ticketRes.url}${qs.toString() ? `&${qs.toString()}` : ''}`;
       return {
         ok: true,
         toast: {
-          zh: actionId === 'handoff-message' ? '已带入编码工作台' : '已在工作区打开编码工作台',
-          en: actionId === 'handoff-message' ? 'Sent to Coding Workbench' : 'Opened Coding Workbench in workspace',
+          zh: actionId === 'handoff-message' ? (handoffId ? `已带入编码工作台 (${handoffId})` : '已带入编码工作台') : '已在工作区打开编码工作台',
+          en: actionId === 'handoff-message' ? (handoffId ? `Sent to Coding Workbench (${handoffId})` : 'Sent to Coding Workbench') : 'Opened Coding Workbench in workspace',
         },
         openPanelUrl: url,
         openWorkbenchTab: {
@@ -2257,8 +2336,9 @@ export class PluginEngine {
           pluginId: CODING_WORKBENCH_PLUGIN_ID,
           ...(machineId ? { machineId } : {}),
           ...(prompt ? { prompt } : {}),
+          ...(handoffId ? { handoffId } : {}),
         },
-        data: { url, ticket: ticketRes.ticket },
+        data: { url, ticket: ticketRes.ticket, ...(handoffId ? { handoffId } : {}) },
       };
     }
 
@@ -2287,19 +2367,41 @@ export class PluginEngine {
         };
       }
       if (actionId === 'handoff-message') {
-        const prompt = typeof payload.text === 'string' ? payload.text : typeof payload.prompt === 'string' ? payload.prompt : undefined;
+        const rawPrompt = typeof payload.text === 'string' ? payload.text : typeof payload.prompt === 'string' ? payload.prompt : undefined;
+        const entryId = typeof payload.entryId === 'string' && payload.entryId.trim() ? payload.entryId.trim() : null;
+        let prompt = rawPrompt;
+        let handoffId: string | undefined;
+        if (this.mcpStore && agentId && userId) {
+          try {
+            const callerRole = this.db.getUserById(userId)?.role ?? 'member';
+            const ho = this.mcpStore.buildHandoffFromAgent({
+              userId,
+              userRole: callerRole,
+              agentId,
+              entryId,
+              text: rawPrompt ?? null,
+              targetTool: AGY_REMOTE_PLUGIN_ID,
+            });
+            handoffId = ho.id;
+            prompt = ho.mcpPrompt;
+          } catch {
+            // fall back to raw prompt text
+          }
+        }
         return {
           ok: true,
           toast: {
-            zh: '已切换到 Antigravity 远程',
-            en: 'Switched to Antigravity Remote',
+            zh: handoffId ? `已携带上下文切换到 Antigravity (${handoffId})` : '已切换到 Antigravity 远程',
+            en: handoffId ? `Switched to Antigravity with context (${handoffId})` : 'Switched to Antigravity Remote',
           },
           openWorkbenchTab: {
             tabId: AGY_REMOTE_PLUGIN_ID,
             pluginId: AGY_REMOTE_PLUGIN_ID,
             ...(machineId ? { machineId } : {}),
             ...(prompt ? { prompt } : {}),
+            ...(handoffId ? { handoffId } : {}),
           },
+          ...(handoffId ? { data: { handoffId } } : {}),
         };
       }
       if (actionId === 'toggle-caffeinate' || actionId === 'caffeinate') {

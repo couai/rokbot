@@ -1033,6 +1033,10 @@ public final class ChatViewModel {
         isRunning = false
     }
 
+    public func skipActiveStep() async {
+        try? await http.cancelActiveTool(agentId: agentId)
+    }
+
     public func startFreshConversation() async {
         try? await http.startFreshConversation(id: agentId)
         streamFlushTask?.cancel()
@@ -1715,8 +1719,7 @@ public final class ChatViewModel {
         let site = (metaContent("og:site_name") ?? finalUrl.host ?? host).trimmingCharacters(in: .whitespacesAndNewlines)
         let imgRaw = metaContent("og:image:secure_url") ?? metaContent("og:image") ?? metaContent("twitter:image")
         let imgResolved = imgRaw.flatMap { URL(string: $0, relativeTo: finalUrl)?.absoluteURL.absoluteString }
-        let favRaw = firstMatch(#"<link[^>]+rel\s*=\s*["'](?:shortcut\s+)?(?:apple-touch-)?icon["'][^>]+href\s*=\s*["']([^"']+)["']"#, in: html)
-        let favResolved = favRaw.flatMap { URL(string: $0, relativeTo: finalUrl)?.absoluteURL.absoluteString }
+        let favResolved = LinkFaviconExtractor.extractCandidates(html: html, baseUrl: finalUrl).first?.absoluteString
         return LinkPreviewData(
             url: rawUrl,
             canonicalUrl: finalUrl.absoluteString,
@@ -2363,13 +2366,19 @@ public final class ChatViewModel {
         let runningSubagents = entries.filter {
             $0.kind == "subagent" && ($0.subagentStatus == "running" || $0.subagentStatus == "pending")
         }.count
-        if let prog = activeProgress, (prog.total > 0 || prog.open > 0 || prog.blocked > 0 || prog.phase == "background" || prog.phase == "scheduled") {
-            activeBackgroundTasks = max(1, prog.open + prog.blocked + runningSubagents)
-        } else if runningSubagents > 0 {
-            activeBackgroundTasks = runningSubagents
-        } else {
-            activeBackgroundTasks = 0
+        if let prog = activeProgress {
+            let bgCount = max(0, prog.runningWorkers) + max(0, prog.runningJobs)
+            let needsAttention = prog.pendingApprovals > 0 || prog.planStatus == "awaiting_approval" || prog.goalStatus == "blocked"
+            let hasActiveGoal = prog.goalStatus == "active"
+            let hasLiveStep = isRunning && prog.liveStepIndex != nil
+            if bgCount > 0 || needsAttention || hasActiveGoal || hasLiveStep ||
+                prog.total > 0 || prog.open > 0 || prog.blocked > 0 ||
+                prog.phase == "background" || prog.phase == "scheduled" {
+                activeBackgroundTasks = max(1, bgCount + runningSubagents + prog.pendingApprovals + (prog.open + prog.blocked))
+                return
+            }
         }
+        activeBackgroundTasks = runningSubagents
     }
 
     private func reconcileToolResults() {

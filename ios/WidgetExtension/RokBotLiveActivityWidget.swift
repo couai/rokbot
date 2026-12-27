@@ -81,9 +81,11 @@ struct RokBotLiveActivityWidget: Widget {
         case .agentRun:
             if state.phase == .done { return laText("已完成", "Done") }
             if state.phase == .error { return laText("执行出错", "Failed") }
-            return laText("云电脑任务", "Cloud Task")
+            if let badge = state.badgeLabel, !badge.isEmpty { return badge }
+            return laText("后台任务", "Task")
         case .approval:
-            return laText("高危操作确认", "Approval Needed")
+            if let badge = state.badgeLabel, !badge.isEmpty { return badge }
+            return laText("需要确认", "Approval Needed")
         }
     }
 
@@ -190,12 +192,32 @@ struct RokBotLiveActivityWidget: Widget {
                         .foregroundStyle(.white)
                 }
 
-                HStack {
+                HStack(spacing: 6) {
                     Text(state.caption ?? (state.phase == .done ? laText("任务已全部完成", "All tasks completed") : laText("正在执行后台步骤", "Running background steps")))
                         .font(.system(size: 11))
                         .foregroundStyle(.white.opacity(0.58))
                         .lineLimit(1)
+                    if let model = state.workerModel, !model.isEmpty {
+                        Text(model)
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.1), in: Capsule())
+                    }
                     Spacer()
+                    if state.canSkipStep == true, state.phase != .done {
+                        Button(intent: SkipActiveStepIntent(agentId: attributes.agentId)) {
+                            Text(laText("跳过此步", "Skip"))
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Color(hex: "#FBBF24"))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Color(hex: "#F59E0B").opacity(0.18), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                     if let url = URL(string: state.deepLink) {
                         Link(destination: url) {
                             Text(laText("打开对话", "Open Chat"))
@@ -438,8 +460,12 @@ private struct RokBotLockScreenView: View {
     private var lockTitle: String {
         switch state.kind {
         case .voiceCall: return laText("语音通话", "Voice Call")
-        case .agentRun: return laText("云电脑任务", "Cloud Task")
-        case .approval: return laText("需要确认", "Approval Needed")
+        case .agentRun:
+            if let badge = state.badgeLabel, !badge.isEmpty { return badge }
+            return laText("后台任务", "Task")
+        case .approval:
+            if let badge = state.badgeLabel, !badge.isEmpty { return badge }
+            return laText("需要确认", "Approval Needed")
         }
     }
 }

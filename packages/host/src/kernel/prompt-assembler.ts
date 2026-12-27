@@ -7,6 +7,7 @@ import { getPluginEngine } from '../plugins/engine.js';
 import { getConfiguredMediaCapabilities } from '../server/external-services.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
+import { HybridMemoryEngine } from './engine/memory-engine.js';
 import { modelSupportsNativeVision } from './model-catalog.js';
 
 export type PromptRole = 'parent' | 'automation' | 'generalPurpose' | 'computerUse' | 'browserUse';
@@ -18,6 +19,36 @@ export const PROMPT_ROLES: readonly PromptRole[] = [
   'computerUse',
   'browserUse',
 ];
+
+export function formatLocalDate(tsMs: number, timeZone: string): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date(tsMs));
+  } catch {
+    return new Date(tsMs).toISOString().slice(0, 10);
+  }
+}
+
+export function formatLocalTimestamp(tsMs: number, timeZone: string): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(new Date(tsMs));
+  } catch {
+    return new Date(tsMs).toISOString();
+  }
+}
 
 export const DESKTOP_CUA_PLAYBOOK = [
   '### Fast & accurate desktop control (CUA playbook)',
@@ -47,10 +78,15 @@ export const LOCAL_MODEL_IDENTITY_PROMPT_LINE = [
 ].join(' ');
 
 export const VOICE_CALL_DIRECTIVE = [
-  'Voice calls are enabled. During an active voice call turn, you act as a low-latency spoken frontdesk.',
-  'Reply directly in concise plain spoken text (NO markdown formatting, NO code fences, NO raw URLs) so the Host reads it aloud.',
-  'For any action/execution request (computer/desktop control, browser automation, file edits, shell/code execution, web research, or multi-step work), call DispatchToMainThread immediately instead of pretending to run it yourself; use CheckMainThreadStatus to inspect running work, CancelMainThreadTask to stop running work, and TransferVoiceCall when another specialist bot should take over.',
-  'Do not duplicate your spoken answer in SendToUser; only call SendToUser during a voice call if something must appear visually on screen (such as a link or file).',
+  'Voice calls are enabled. During an active voice call, talk like a real person on the phone: relaxed, concise, natural spoken sentences for real-time TTS (NO markdown, NO code fences, NO raw URLs).',
+  'Avoid stiff customer-service phrasing (do not say "收到，我来…", "已派发到主线程", "已入队", or tack "还有别的事吗？" onto every turn).',
+  'Never mention internal plumbing terms such as "主线程", "派单", "后台线程", "子代理", or "工具调用" to the caller.',
+  'For any desktop, app, browser, file, code, or web action, call RunVoiceTask directly — it runs on an isolated worker for this call without posting into text chat or blocking text conversations.',
+  'Use SteerVoiceTask to adjust a running voice-call task, CancelVoiceTask when the caller asks to stop, CheckVoiceTaskStatus to inspect progress, and TransferVoiceCall when another specialist bot should take over.',
+  'Keep voice actions self-contained in the call — do not spam the text chat unless the caller explicitly asks to drop a link, file, or summary in chat.',
+  'When a live screen snapshot is attached to the current turn, always describe the latest attached snapshot rather than older screen descriptions from earlier turns.',
+  'When watch-along screen timeline history or labeled historical frames are provided, use them naturally to answer questions about earlier scenes, characters, props, or subtitles while clearly distinguishing historical frames from the current live screen.',
+  'Never repeat a sentence you already spoke before a tool call.',
 ].join(' ');
 
 export const ROKBOT_APP_UI_DIRECTIVE_MARKER = '## RokBot app UI & settings links';
@@ -605,7 +641,7 @@ export function buildBasePromptForRole(role: PromptRole, env?: ExecutionPromptEn
     '- Use `TranscribeAudio` to transcribe audio/voice-note file attachments into text using the configured STT service.',
     '- Use `ListAttachments` to look up exact file paths of earlier uploaded or generated audio, image, video, or document attachments in this conversation (useful before calling `TranscribeAudio`, `doc_extract_text`, `CopyToBox`, or `UpdateAvatar`).',
     '- Use `UpdateProfile` (or `UpdateAgent`) to adjust a bot’s default TTS voice (`voiceId`, `voiceSpeed`, `voiceLanguage`) when requested; `SendToUser` and `PostToGroupChat` also accept optional `replyTo` to quote-reply to a specific message ID.',
-    '- Use `SendVoiceNote` when the user asks you to send a voice note / voice message (语音条 / 语音消息 / 用语音回复). Write natural spoken prose (no markdown or raw URLs); it synthesizes real TTS audio and sends an inline playable voice-memo bubble straight to chat.',
+    '- Use `SendVoiceNote` when the user asks you to send a voice note / voice message (语音条 / 语音消息 / 用语音回复). Write natural spoken prose (no markdown or raw URLs); it immediately sends an inline voice-memo bubble to chat while synthesizing real TTS audio in the background.',
     '- Use `ReactToMessage` to add an emoji reaction (e.g. `👍`, `❤️`, `😂`, `🎉`) directly onto a message bubble whenever the user asks you to like/thumbs-up/react to their message ("点个赞" / "点个表情") or when a lightweight emoji reaction fits naturally (omit `entryId` to react to the latest user message).',
     '',
     '## 9. Canvas & structured cards',
@@ -929,6 +965,7 @@ export interface AssemblePromptParams {
   userId: string;
   isGroup?: boolean;
   voiceCallMode?: boolean;
+  proactiveCallEnabled?: boolean;
   boxAvailable?: boolean;
   boxMode?: BoxMode;
   boxWorkspaceRoot?: string;
@@ -945,6 +982,69 @@ export interface AssemblePromptParams {
   scenario?: ScenarioKey;
   modelSupportsVision?: boolean;
   syncedAttachments?: Array<{ name: string; hostPath: string; boxPath: string }>;
+  extraRuntimeSections?: Array<{ key: string; content: string }>;
+}
+
+export const RUNTIME_CONTEXT_SECTION_KEYS = new Set([
+  'timezone',
+  'memory',
+  'automations',
+  'tasks',
+  'skills',
+  'agent_directory',
+  'deferred_tools',
+  'active_plan',
+  'active_goal',
+  'working_state',
+]);
+
+export interface RuntimeContextSection {
+  key: string;
+  content: string;
+}
+
+export function hashPromptSections(sections: ReadonlyArray<{ key: string; content: string }>): string {
+  const hash = createHash('sha256');
+  for (const s of sections) {
+    hash.update(s.key);
+    hash.update('\x00');
+    hash.update(s.content);
+    hash.update('\x01');
+  }
+  return hash.digest('hex').slice(0, 24);
+}
+
+export function formatRuntimeContextDeltaReminder(
+  prevSections: ReadonlyArray<RuntimeContextSection>,
+  nextSections: ReadonlyArray<RuntimeContextSection>,
+): string | null {
+  const prevByKey = new Map(prevSections.map((s) => [s.key, s.content]));
+  const nextByKey = new Map(nextSections.map((s) => [s.key, s.content]));
+  const changed: string[] = [];
+  for (const sec of nextSections) {
+    if (prevByKey.get(sec.key) !== sec.content) {
+      changed.push(sec.content);
+    }
+  }
+  const removedKeys: string[] = [];
+  for (const sec of prevSections) {
+    if (!nextByKey.has(sec.key)) {
+      removedKeys.push(sec.key);
+    }
+  }
+  if (changed.length === 0 && removedKeys.length === 0) return null;
+  if (removedKeys.length > 0) {
+    changed.push(
+      `[Removed runtime context section(s): ${removedKeys.join(', ')}. Earlier entries for those sections no longer apply.]`,
+    );
+  }
+  return [
+    '<system-reminder>',
+    'The following runtime context has been updated and supersedes earlier versions in the system prompt or prior reminders:',
+    '',
+    changed.join('\n\n'),
+    '</system-reminder>',
+  ].join('\n');
 }
 
 export interface AssembledPrompt {
@@ -952,6 +1052,11 @@ export interface AssembledPrompt {
   promptId: string;
   prompt: string;
   sections: PromptSection[];
+  staticDigest: string;
+  runtimeContext: {
+    sections: RuntimeContextSection[];
+    digest: string;
+  };
 }
 
 export class PromptAssembler {
@@ -1066,6 +1171,13 @@ export class PromptAssembler {
 
     if (role === 'parent' && Boolean(params.voiceCallMode)) {
       sections.push({ tier: 'cohort', key: 'voice_call', content: VOICE_CALL_DIRECTIVE });
+    } else if (role === 'parent') {
+      sections.push({
+        tier: 'cohort',
+        key: 'response_pacing',
+        content:
+          'Keep direct replies natural and crisp — skip filler openings like "好的，我先看看…" when answering quick questions directly. Match your persona tone and avoid injecting engineering jargon or progress checklists into casual conversation.',
+      });
     }
 
     const memoryMounts = process.env.ROKBOT_HOST_MEMORY_MOUNTS === '1';
@@ -1115,91 +1227,6 @@ export class PromptAssembler {
 
     const hostSettings = this.db.getHostSettings(userId);
     const tz = hostSettings.userTimeZone || 'Asia/Shanghai';
-    let formattedNow = new Date().toISOString();
-    try {
-      formattedNow = new Intl.DateTimeFormat('en-CA', {
-        timeZone: tz,
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: false,
-      }).format(new Date());
-    } catch {
-      // keep ISO fallback
-    }
-    sections.push({
-      tier: 'bot',
-      key: 'timezone',
-      content: `## Current date & time\n- Time zone: ${tz}\n- Local time: ${formattedNow}`,
-    });
-
-    const botMem = this.db.getAgentMemory(speaker.id);
-    const userMem = this.db.getUserMemory(userId);
-    const memLines: string[] = [];
-    if (botMem.content.trim()) {
-      memLines.push(`## Memory\n${botMem.content.trim().slice(0, 8000)}`);
-    }
-    if (userMem.content.trim()) {
-      memLines.push(`## Shared user memory\n${userMem.content.trim().slice(0, 8000)}`);
-    }
-    if (memLines.length > 0) {
-      sections.push({ tier: 'bot', key: 'memory', content: memLines.join('\n\n') });
-    }
-
-    const autoRows = this.db.db
-      .prepare('SELECT id, name, trigger_type, cron, enabled FROM automations WHERE agent_id = ? AND enabled = 1 ORDER BY created_at_ms ASC')
-      .all(speaker.id) as Array<{ id: string; name: string; trigger_type: string; cron: string }>;
-    if (autoRows.length > 0) {
-      const autoLines = autoRows.map(
-        (a) => `- [${a.id}] ${a.name} (${a.trigger_type}${a.cron ? `: \`${a.cron}\`` : ''})`,
-      );
-      sections.push({
-        tier: 'bot',
-        key: 'automations',
-        content: `## Active routines & automations\n${autoLines.join('\n')}`,
-      });
-    }
-
-    const openTasks = this.db
-      .listAgentTasks(speaker.id)
-      .filter((t) => t.status !== 'done' && t.status !== 'canceled')
-      .slice(0, 20);
-    if (openTasks.length > 0) {
-      const taskLines = openTasks.map(
-        (t) => `- [${t.key}] (${t.status}) ${t.title}${t.notes ? ` — ${t.notes.slice(0, 120)}` : ''}`,
-      );
-      sections.push({
-        tier: 'bot',
-        key: 'tasks',
-        content: `## Tracked tasks\n${taskLines.join('\n')}`,
-      });
-    }
-
-    const sanitizeCatalogText = (raw: string, maxLen: number): string =>
-      raw.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/#{1,6}\s*/g, '').replace(/\s+/g, ' ').trim().slice(0, maxLen);
-
-    const skillRows = this.db.db
-      .prepare(
-        `SELECT id, name, description FROM skills
-         WHERE agent_id = ? OR (agent_id IS NULL AND published = 1)
-         ORDER BY updated_at_ms DESC LIMIT 40`,
-      )
-      .all(speaker.id) as Array<{ id: string; name: string; description: string }>;
-    if (skillRows.length > 0) {
-      const skillLines = skillRows.map((s) => {
-        const safeName = sanitizeCatalogText(s.name, 80);
-        const safeDesc = sanitizeCatalogText(s.description, 160);
-        return `- \`${s.id}\` **${safeName}**${safeDesc ? `: ${safeDesc}` : ''}`;
-      });
-      sections.push({
-        tier: 'bot',
-        key: 'skills',
-        content: `## Available skills (load full steps on demand with \`load_skill\`)\n${skillLines.join('\n')}`,
-      });
-    }
 
     if (params.isGroup) {
       sections.push({
@@ -1209,35 +1236,15 @@ export class PromptAssembler {
       });
     }
 
-    const userAgents = this.db
-      .listAgentRecordsForUser(speaker.ownerUserId, 'member')
-      .filter((a) => !a.isGroup && a.id !== speaker.id);
-    const dirLines: string[] = [];
-    if (userAgents.length > 0) {
-      dirLines.push(
-        'Teammate bots:',
-        ...userAgents.slice(0, 20).map((a) => `- ${a.name} (id: \`${a.id}\`)${a.title ? ` — ${a.title}` : ''}`),
-      );
-    }
-    if (params.isGroup) {
-      const memberIds = this.db.getGroupMemberIds(conversation.id);
-      const rosterNames = memberIds
-        .map((id) => this.db.getAgentRecord(id))
-        .filter((m): m is AgentRecord => m !== null)
-        .map((m) => `${m.name} (\`${m.id}\`)`);
-      if (rosterNames.length > 0) {
-        dirLines.push(`Current group chat "${conversation.name}" members: ${rosterNames.join(', ')}`);
-      }
-    }
-    if (dirLines.length > 0) {
-      sections.push({ tier: 'bot', key: 'agent_directory', content: `## Agent directory\n${dirLines.join('\n')}` });
-    }
-
     const mcpLines: string[] = [];
-    for (const [k, v] of Object.entries(hostSettings.mcpCustomInstructions ?? {})) {
+    for (const [k, v] of Object.entries(hostSettings.mcpCustomInstructions ?? {}).sort((a, b) =>
+      a[0].localeCompare(b[0]),
+    )) {
       if (typeof v === 'string' && v.trim()) mcpLines.push(`- ${k}: ${v.trim()}`);
     }
-    for (const [k, v] of Object.entries(hostSettings.mcpCustomInstructionsByServerId ?? {})) {
+    for (const [k, v] of Object.entries(hostSettings.mcpCustomInstructionsByServerId ?? {}).sort((a, b) =>
+      a[0].localeCompare(b[0]),
+    )) {
       if (typeof v === 'string' && v.trim()) mcpLines.push(`- Server ${k}: ${v.trim()}`);
     }
     if (mcpLines.length > 0) {
@@ -1248,6 +1255,9 @@ export class PromptAssembler {
       const mediaCaps = getConfiguredMediaCapabilities(this.db.dataDir);
       const capLines: string[] = [];
       if (mediaCaps.tts) capLines.push('- **TTS Voice Notes (`SendVoiceNote`)**: configured and ready — call directly when asked for a voice note / 语音条 / 语音消息.');
+      if (params.proactiveCallEnabled) {
+        capLines.push('- **Proactive Voice Calls (`CallUser`)**: enabled for this Bot — call `CallUser({ reason, openingLine?, urgent? })` when a brief live phone call is genuinely better than text (urgent blocker, time-sensitive reminder, or important confirmation). Avoid spamming; if declined or missed, follow up briefly in text.');
+      }
       if (mediaCaps.stt) capLines.push('- **STT Transcription (`TranscribeAudio`)**: configured and ready — call directly to transcribe audio file attachments.');
       if (mediaCaps.image) capLines.push('- **Image Generation (`GenerateImage`)**: configured and ready.');
       if (mediaCaps.video) capLines.push('- **Video Generation (`GenerateVideo`)**: configured and ready.');
@@ -1264,7 +1274,9 @@ export class PromptAssembler {
       }
     }
 
-    const pluginInstr = getPluginEngine(this.db).getEnabledPromptInstructions();
+    const pluginInstr = [...getPluginEngine(this.db).getEnabledPromptInstructions()].sort((a, b) =>
+      a.pluginId.localeCompare(b.pluginId),
+    );
     if (pluginInstr.length > 0) {
       const pLines = pluginInstr.map((p) => `- **${p.name}** (\`${p.pluginId}\`): ${p.instructions}`);
       sections.push({ tier: 'bot', key: 'plugin_instructions', content: `## Plugin instructions\n${pLines.join('\n')}` });
@@ -1340,24 +1352,148 @@ export class PromptAssembler {
       sections.push({ tier: 'bot', key: 'remote_box', content: boxLines.join('\n') });
     }
 
+    /* --------------- 2b. DYNAMIC RUNTIME CONTEXT (BOT TAIL) -------------- */
+    const formattedDate = formatLocalDate(Date.now(), tz);
+    sections.push({
+      tier: 'bot',
+      key: 'timezone',
+      content: `## Current date & time zone\n- Time zone: ${tz}\n- Local date: ${formattedDate}`,
+    });
+
+    const botMem = this.db.getAgentMemory(speaker.id);
+    const userMem = this.db.getUserMemory(userId);
+    const memEngine = new HybridMemoryEngine(this.db);
+    const memLines: string[] = [];
+    if (botMem.content.trim()) {
+      const botItems = this.db.listMemoryItemsForOwners([{ scope: 'agent', ownerId: speaker.id }], 100);
+      memLines.push(`## Memory\n${memEngine.formatBoundedPromptMemory(botMem.content.trim(), botItems, 4000)}`);
+    }
+    if (userMem.content.trim()) {
+      const userItems = this.db.listMemoryItemsForOwners([{ scope: 'user', ownerId: userId }], 100);
+      memLines.push(`## Shared user memory\n${memEngine.formatBoundedPromptMemory(userMem.content.trim(), userItems, 4000)}`);
+    }
+    if (memLines.length > 0) {
+      sections.push({ tier: 'bot', key: 'memory', content: memLines.join('\n\n') });
+    }
+
+    const autoRows = this.db.db
+      .prepare('SELECT id, name, trigger_type, cron, enabled FROM automations WHERE agent_id = ? AND enabled = 1 ORDER BY created_at_ms ASC')
+      .all(speaker.id) as Array<{ id: string; name: string; trigger_type: string; cron: string }>;
+    if (autoRows.length > 0) {
+      const autoLines = autoRows.map(
+        (a) => `- [${a.id}] ${a.name} (${a.trigger_type}${a.cron ? `: \`${a.cron}\`` : ''})`,
+      );
+      sections.push({
+        tier: 'bot',
+        key: 'automations',
+        content: `## Active routines & automations\n${autoLines.join('\n')}`,
+      });
+    }
+
+    const openTasks = this.db
+      .listAgentTasks(speaker.id)
+      .filter((t) => t.status !== 'done' && t.status !== 'canceled')
+      .sort(
+        (a, b) =>
+          Number(b.pinned) - Number(a.pinned) ||
+          (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0) ||
+          a.id.localeCompare(b.id),
+      )
+      .slice(0, 20);
+    if (openTasks.length > 0) {
+      const taskLines = openTasks.map(
+        (t) => `- [${t.key}] (${t.status}) ${t.title}${t.notes ? ` — ${t.notes.slice(0, 120)}` : ''}`,
+      );
+      sections.push({
+        tier: 'bot',
+        key: 'tasks',
+        content: `## Tracked tasks\n${taskLines.join('\n')}`,
+      });
+    }
+
+    const sanitizeCatalogText = (raw: string, maxLen: number): string =>
+      raw.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/#{1,6}\s*/g, '').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+
+    const skillRows = this.db.db
+      .prepare(
+        `SELECT id, name, description FROM skills
+         WHERE agent_id = ? OR (agent_id IS NULL AND published = 1)
+         ORDER BY created_at_ms DESC, id ASC LIMIT 40`,
+      )
+      .all(speaker.id) as Array<{ id: string; name: string; description: string }>;
+    if (skillRows.length > 0) {
+      const skillLines = skillRows.map((s) => {
+        const safeName = sanitizeCatalogText(s.name, 80);
+        const safeDesc = sanitizeCatalogText(s.description, 160);
+        return `- \`${s.id}\` **${safeName}**${safeDesc ? `: ${safeDesc}` : ''}`;
+      });
+      sections.push({
+        tier: 'bot',
+        key: 'skills',
+        content: `## Available skills (load full steps on demand with \`load_skill\`)\n${skillLines.join('\n')}`,
+      });
+    }
+
+    const userAgents = this.db
+      .listAgentRecordsForUser(speaker.ownerUserId, 'member')
+      .filter((a) => !a.isGroup && a.id !== speaker.id)
+      .sort((a, b) => b.createdAtMs - a.createdAtMs || a.id.localeCompare(b.id));
+    const dirLines: string[] = [];
+    if (userAgents.length > 0) {
+      dirLines.push(
+        'Teammate bots:',
+        ...userAgents.slice(0, 20).map((a) => `- ${a.name} (id: \`${a.id}\`)${a.title ? ` — ${a.title}` : ''}`),
+      );
+    }
+    if (params.isGroup) {
+      const memberIds = this.db.getGroupMemberIds(conversation.id);
+      const rosterNames = memberIds
+        .map((id) => this.db.getAgentRecord(id))
+        .filter((m): m is AgentRecord => m !== null)
+        .map((m) => `${m.name} (\`${m.id}\`)`);
+      if (rosterNames.length > 0) {
+        dirLines.push(`Current group chat "${conversation.name}" members: ${rosterNames.join(', ')}`);
+      }
+    }
+    if (dirLines.length > 0) {
+      sections.push({ tier: 'bot', key: 'agent_directory', content: `## Agent directory\n${dirLines.join('\n')}` });
+    }
+
     /* ----------------------- 3. CONVERSATION TIER ----------------------- */
     const sessionLines = [
       `## Current session & native tools`,
       `- When returning structured data (weather, calendar events, quotes/portfolios, X posts, receipts/shipments/tickets/reservations, places/flights/hotels, drafted messages, or interactive widgets), invoke \`render_card\` instead of printing raw JSON blocks into your text reply.`,
       `- When suggesting improvements or new procedural skills for this bot, call \`ProposeSkillUpdate\` so the user can inspect the diff and approve it.`,
       params.voiceCallMode
-        ? `- Mode: Live Voice Call frontdesk (reply in concise spoken plain text, NO markdown or URLs; use \`DispatchToMainThread\` for computer/browser/file/code/multi-step tasks, \`CheckMainThreadStatus\` for background status, \`CancelMainThreadTask\` to stop running tasks, and \`TransferVoiceCall\` to transfer to another specialist bot).`
+        ? `- Mode: Live Voice Call (talk naturally like a real person on the phone — concise spoken plain text, NO markdown/URLs, NO robotic dispatch jargon or mentioning "主线程"/"派单"/"后台线程"; use \`RunVoiceTask\` for actions in an isolated voice worker without cluttering chat, \`SteerVoiceTask\` to adjust it, \`CancelVoiceTask\` to stop it, \`CheckVoiceTaskStatus\` to check progress, and \`TransferVoiceCall\` to transfer; never repeat what you already said before a tool call).`
         : params.isGroup
           ? `- Mode: Group Chat ("${conversation.name}", id: \`${conversation.id}\`). You are speaking as ${speaker.name} (\`${speaker.id}\`).`
           : `- Mode: Direct Message with ${speaker.name} (\`${speaker.id}\`)`,
     ];
     sections.push({ tier: 'conversation', key: 'current_session', content: sessionLines.join('\n') });
+    if (Array.isArray(params.extraRuntimeSections)) {
+      for (const extra of params.extraRuntimeSections) {
+        if (extra && extra.key && extra.content && extra.content.trim()) {
+          sections.push({ tier: 'bot', key: extra.key, content: extra.content.trim() });
+        }
+      }
+    }
+
+    const staticSections = sections.filter((s) => !RUNTIME_CONTEXT_SECTION_KEYS.has(s.key));
+    const runtimeSections: RuntimeContextSection[] = sections
+      .filter((s) => RUNTIME_CONTEXT_SECTION_KEYS.has(s.key))
+      .map((s) => ({ key: s.key, content: s.content }));
 
     return {
       role,
       promptId: basePrompt.id,
       prompt: sections.map((s) => s.content).filter(Boolean).join('\n\n'),
       sections,
+      staticDigest: hashPromptSections(staticSections),
+      runtimeContext: {
+        sections: runtimeSections,
+        digest: hashPromptSections(runtimeSections),
+      },
     };
   }
 }

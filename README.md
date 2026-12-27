@@ -179,6 +179,7 @@ Licensed under **[GNU AGPL-3.0-or-later + No Claude Exclusion Rider](LICENSE)** 
 
 ---
 
-## Friends & Community
+## Community & Friends
 
+- **RokBot QQ Community Group (Chinese)**: **`750656288`** · [Click to join](https://qun.qq.com/universal-share/share?ac=1&authKey=gORH354lqrMiX3k04g8qfJKAcWpikn%2Bn%2BFC2gFXSgbvjV2QpYHlCqdU%2F%2F7KKCPKi&busi_data=eyJncm91cENvZGUiOiI3NTA2NTYyODgiLCJ0b2tlbiI6IlQrSjYzME85UnM1THFvNDYwUWdqdnRwMUpoNjJiUjJwUkRLcUFzd1dQRlFndWpoNGNyQU9mc2dKb3R1YTZub0kiLCJ1aW4iOiI5NTEwNDI5MDUifQ%3D%3D&data=gfg-oBITsknPF-YGFRgYXqLusdSEzBcz82-x0usZYd87aXQUHN5MlGAuhy5Hknqk59wKpgzCjjygwwZsPLtpQA&svctype=4&tempid=h5_group_info) — Feel free to ask questions, get deployment help, or share feedback
 - [**LINUX DO**](https://linux.do) — A vibrant developer & open-source tech community

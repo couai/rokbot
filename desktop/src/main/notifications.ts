@@ -470,6 +470,9 @@ export class NotificationDecider {
             ? obj.id
             : event.id;
       const rawKind = String(obj.kind ?? obj.type ?? event.event ?? 'notification').toLowerCase();
+      if (rawKind === 'incoming-call') {
+        return [];
+      }
       const isNeedsInput =
         rawKind.includes('needs-input') ||
         rawKind.includes('needs_input') ||

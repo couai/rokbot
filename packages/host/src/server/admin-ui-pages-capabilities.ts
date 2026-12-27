@@ -584,7 +584,8 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       api('/model/oauth/catalog').catch(function () { return { catalog: [], accounts: [] }; }),
       api('/model/oauth/quotas').catch(function () { return { cards: [] }; }),
       api('/media-config').catch(function () { return { config: {} }; }),
-      api('/model/providers/catalog').catch(function () { return { subscriptions: [], commonProviders: [], installedPlugins: [], pluginMarketplace: [] }; })
+      api('/model/providers/catalog').catch(function () { return { subscriptions: [], commonProviders: [], installedPlugins: [], pluginMarketplace: [] }; }),
+      api('/tenant-settings').catch(function () { return {}; })
     ];
     if (!state.bots || state.bots.length === 0) {
       tasks.push(api('/agents').catch(function () { return { agents: [] }; }));
@@ -607,8 +608,9 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       state.magpieInstalledPlugins = results[5].magpieInstalledPlugins || [];
       state.magpieMarketplace = results[5].magpieMarketplace || [];
     }
-    if (results[6] && Array.isArray(results[6].agents)) {
-      state.bots = results[6].agents;
+    state.tenantSettings = results[6] || state.tenantSettings || {};
+    if (results[7] && Array.isArray(results[7].agents)) {
+      state.bots = results[7].agents;
     }
     if (state.routingLogOpen) {
       var logRes = await api('/model/routing-log').catch(function () { return { entries: [] }; });
@@ -2635,6 +2637,25 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         '<div class="scenario-grid" style="margin-bottom:18px">' + scenariosHtml + '</div>' +
 
         (function () {
+          var ts = state.tenantSettings || {};
+          var dbEnabled = Boolean(ts.dualBrainFrontdesk);
+          var envForced = Boolean(ts.dualBrainFrontdeskEnvForced);
+          return (
+            '<div class="card-flush" style="margin-bottom:16px" id="dualBrainFrontdeskCard">' +
+            '<div class="row" style="padding:14px 18px;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center">' +
+            '<div style="flex:1;min-width:240px"><strong style="font-size:14px">' + esc(t('双脑前台统筹模式', 'Dual-Brain Frontdesk Orchestration')) + '</strong>' +
+            (envForced ? ' <span class="badge">' + esc(t('环境变量强制开启', 'Forced by env')) + '</span>' : '') +
+            '<div style="font-size:12px;color:var(--text-muted);margin-top:2px">' + esc(t('主线程仅负责快速回复与统筹协调，将耗时工具执行（命令、改代码、桌面/浏览器操作、长调研等）自动派发给独立后台工作子线程，避免主线程阻塞与上下文污染（默认关闭，建议配合强主模型或 JEV 决策模型启用）', 'Keeps the main thread focused on fast replies and coordination while automatically delegating heavy tool tasks (shell, code edits, desktop/browser automation, deep research) to isolated background workers (opt-in; recommended with a strong main model or JEV decision model)')) + '</div></div>' +
+            '<div class="row" style="gap:10px;align-items:center">' +
+            switchHtml('dualBrainFrontdeskToggle', dbEnabled || envForced) +
+            '<span style="font-size:12.5px">' + esc((dbEnabled || envForced) ? t('已启用', 'Enabled') : t('已关闭', 'Disabled')) + '</span>' +
+            '</div>' +
+            '</div>' +
+            '</div>'
+          );
+        })() +
+
+        (function () {
           var ar = cfg.adaptiveRouting || {};
           var arEnabled = Boolean(ar.enabled);
           var arModel = ar.classifierModel || '';
@@ -2681,7 +2702,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           return (
             '<div class="card-flush" style="margin-bottom:16px" id="adaptiveRoutingCard">' +
             '<div class="row" style="padding:14px 18px;border-bottom:1px solid var(--border-subtle);justify-content:space-between;gap:12px;flex-wrap:wrap">' +
-            '<div><strong style="font-size:14px">' + esc(t('智能难度路由', 'Adaptive Routing')) + '</strong><div style="font-size:12px;color:var(--text-muted);margin-top:2px">' + esc(t('调用决策模型按任务难度自动分流到不同模型档位（超时或失败自动回退主路由）', 'Classify prompt difficulty via a decision model and route to tier profiles (fail-safe fallback to default route)')) + '</div></div>' +
+            '<div><strong style="font-size:14px">' + esc(t('工作子线程智能选模', 'Worker Sub-Thread Adaptive Routing')) + '</strong><div style="font-size:12px;color:var(--text-muted);margin-top:2px">' + esc(t('主对话线程保持模型固定以保护 KV 缓存与人格稳定性；仅在派发后台或委派子线程时调用可选决策模型（如 JEV）选择合适模型档位（超时或失败自动回退默认路由）', 'Keeps the main conversation thread pinned for KV cache and persona stability; selects a model tier when launching background/delegated workers via an optional decision model such as JEV (fail-safe fallback to default route)')) + '</div></div>' +
             '<div class="row" style="gap:10px;align-items:center">' +
             '<label class="row" style="gap:7px;font-size:12.5px;cursor:pointer"><input type="checkbox" id="adaptiveRoutingEnabled"' + (arEnabled ? ' checked' : '') + ' /><span>' + esc(t('启用', 'Enabled')) + '</span></label>' +
             '<button type="button" class="btn btn-secondary btn-sm" id="saveAdaptiveRoutingBtn">' + esc(t('保存', 'Save')) + '</button>' +
@@ -4378,6 +4399,22 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     if (saveBotRoutesBtn) saveBotRoutesBtn.onclick = saveRoutingHandler;
     var saveAdaptiveRoutingBtn = document.getElementById('saveAdaptiveRoutingBtn');
     if (saveAdaptiveRoutingBtn) saveAdaptiveRoutingBtn.onclick = saveRoutingHandler;
+
+    var dualBrainToggle = document.getElementById('dualBrainFrontdeskToggle');
+    if (dualBrainToggle) dualBrainToggle.onchange = async function () {
+      var enabled = Boolean(this.checked);
+      try {
+        state.tenantSettings = await api('/tenant-settings', {
+          method: 'PUT',
+          body: JSON.stringify({ dualBrainFrontdesk: enabled })
+        });
+        toast(enabled ? t('已启用双脑前台统筹模式', 'Dual-brain frontdesk enabled') : t('已关闭双脑前台统筹模式', 'Dual-brain frontdesk disabled'), 'success');
+        render();
+      } catch (e) {
+        this.checked = !enabled;
+        toast(e.message, 'danger');
+      }
+    };
 
     var addFbBtn = document.getElementById('addFallbackBtn');
     if (addFbBtn) addFbBtn.onclick = function () {
@@ -7158,7 +7195,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         renderLinkedStrip(prov, conn) +
         renderAdvToggle(advKey, isCustomOpen) +
         '<div id="mediaAdv_stt" class="' + (isCustomOpen ? '' : 'hidden') + '" style="margin-top:8px">' +
-        '<div class="field-group"><label class="field-label">' + esc(t('STT 端点覆盖', 'STT Endpoint Override')) + '</label><input class="input mono" id="mcSttUrl" value="' + esc(conn.baseUrl || conn.endpoint || '') + '" placeholder="https://api.openai.com/v1/audio/transcriptions" /></div>' +
+        '<div class="field-group"><label class="field-label">' + esc(t('STT 端点覆盖', 'STT Endpoint Override')) + '</label><input class="input mono" id="mcSttUrl" value="' + esc(conn.endpoint || conn.baseUrl || '') + '" placeholder="https://api.openai.com/v1/audio/transcriptions" /></div>' +
         '</div>' +
         '</div>' +
         '<div class="media-test-box">' +
@@ -7333,7 +7370,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         '</div>' +
         renderAdvToggle(advKey, isCustomOpen) +
         '<div id="mediaAdv_tts" class="' + (isCustomOpen ? '' : 'hidden') + '" style="margin-top:8px">' +
-        '<div class="field-group"><label class="field-label">' + esc(t('TTS 端点覆盖', 'TTS Endpoint Override')) + '</label><input class="input mono" id="mcTtsUrl" value="' + esc(conn.baseUrl || conn.endpoint || '') + '" placeholder="' + esc(baseUrlPlaceholder) + '" /></div>' +
+        '<div class="field-group"><label class="field-label">' + esc(t('TTS 端点覆盖', 'TTS Endpoint Override')) + '</label><input class="input mono" id="mcTtsUrl" value="' + esc(conn.endpoint || conn.baseUrl || '') + '" placeholder="' + esc(baseUrlPlaceholder) + '" /></div>' +
         '</div>';
     } else if (secKey === 'imageGen') {
       body =

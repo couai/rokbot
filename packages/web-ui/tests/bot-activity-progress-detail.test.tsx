@@ -1,0 +1,189 @@
+import React from 'react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { TolerantTranscriptEntry } from '@rokbot/protocol';
+import {
+  BotActivityRow,
+  evaluateBotActivity,
+  extractToolActivityDetail,
+  formatToolElapsed,
+} from '@/components/chat/BotActivityRow';
+import { api } from '@/transport/api-client';
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('BotActivityRow transparent progress detail', () => {
+  it('formats per-tool elapsed time and scrubs secrets from detail previews', () => {
+    expect(formatToolElapsed(0)).toBe('');
+    expect(formatToolElapsed(9)).toBe('');
+    expect(formatToolElapsed(10)).toBe('10s');
+    expect(formatToolElapsed(59)).toBe('59s');
+    expect(formatToolElapsed(75)).toBe('1m 15s');
+    expect(formatToolElapsed(120)).toBe('2m');
+
+    const detail = extractToolActivityDetail({
+      kind: 'tool-call',
+      id: 'tc-1',
+      name: 'box_exec',
+      input: { command: 'curl -H "Authorization: Bearer sk-1234567890abcdef" https://example.test' },
+    } as never);
+    expect(detail).toBeTruthy();
+    expect(detail).not.toContain('sk-1234567890');
+    expect(detail).toContain('***');
+  });
+
+  it('exposes activeToolDetail, turnToolCount, and renders step counter between tool steps', () => {
+    const now = Date.now();
+    const entries = [
+      { kind: 'message', id: 'u1', role: 'user', content: 'test tts', timestampMs: now - 30_000 },
+      { kind: 'tool-call', id: 'tc1', toolCallId: 'c1', name: 'box_exec', input: { command: 'ls -la' }, status: 'completed', timestampMs: now - 25_000 },
+      { kind: 'tool-result', id: 'tr1', toolCallId: 'c1', output: 'ok', timestampMs: now - 24_000 },
+      { kind: 'tool-call', id: 'tc2', toolCallId: 'c2', name: 'box_exec', input: { command: 'ssh mbp echo hi' }, status: 'running', timestampMs: now - 15_000 },
+    ] as unknown as TolerantTranscriptEntry[];
+
+    const evalRes = evaluateBotActivity({ entries, isRunning: true, nowMs: now });
+    expect(evalRes.activeToolName).toBe('box_exec');
+    expect(evalRes.activeToolDetail).toBe('ssh mbp echo hi');
+    expect(evalRes.turnToolCount).toBe(2);
+
+    render(
+      <BotActivityRow
+        agentId="b1"
+        agentName="Bot"
+        entries={entries}
+        isRunning
+        lang="zh"
+        immediate
+      />,
+    );
+    expect(screen.getByTestId('chat-activity-detail').textContent).toContain('ssh mbp echo hi');
+    expect(screen.getByTestId('chat-activity-tool-timer').textContent).toMatch(/1[456]s/);
+
+    // Between tool steps with >= 2 tool calls, shows step counter instead of generic phrase
+    const betweenEntries = [
+      { kind: 'message', id: 'u1', role: 'user', content: 'test tts', timestampMs: now - 30_000 },
+      { kind: 'tool-call', id: 'tc1', toolCallId: 'c1', name: 'box_exec', input: { command: 'a' }, status: 'completed', timestampMs: now - 25_000 },
+      { kind: 'tool-result', id: 'tr1', toolCallId: 'c1', output: 'ok', timestampMs: now - 24_000 },
+      { kind: 'tool-call', id: 'tc2', toolCallId: 'c2', name: 'box_exec', input: { command: 'b' }, status: 'completed', timestampMs: now - 15_000 },
+      { kind: 'tool-result', id: 'tr2', toolCallId: 'c2', output: 'ok', timestampMs: now - 14_000 },
+    ] as unknown as TolerantTranscriptEntry[];
+    render(
+      <BotActivityRow
+        agentId="b2"
+        agentName="Bot2"
+        entries={betweenEntries}
+        isRunning
+        lang="zh"
+        immediate
+      />,
+    );
+    const labels = screen.getAllByTestId('chat-activity-label').map((n) => n.textContent);
+    expect(labels.some((t) => t?.includes('第 2 步'))).toBe(true);
+  });
+
+  it('shows active subagent count and summary without chevron, opens lightweight popover without stop buttons, and dismisses on backdrop/Escape', async () => {
+    const getProj = vi.spyOn(api, 'getSessionProjection').mockResolvedValue({
+      ok: true,
+      projection: {
+        version: 1,
+        agentId: 'b-dual',
+        generatedAtMs: Date.now(),
+        status: { isRunning: false, awaitingUserResponse: null },
+        plan: null,
+        goal: null,
+        workingState: { touchedFiles: ['src/index.ts'], verifications: [{ command: 'pnpm test', passed: true }] },
+        activeSubagents: [
+          {
+            id: 'sub-42',
+            prompt: '采集小红书通知并对比基线',
+            status: 'running',
+            model: 'gemini-2.5-pro',
+            currentActivity: '在远程电脑操作浏览器采集页面',
+            stepsCompleted: 3,
+            startedAtMs: Date.now() - 12_000,
+          },
+        ],
+        backgroundJobs: [],
+        pendingApprovalsCount: 0,
+        fileSnapshotsCount: 1,
+      },
+    });
+
+    render(
+      <BotActivityRow
+        agentId="b-dual"
+        agentName="小红书监控"
+        entries={[]}
+        isRunning={false}
+        activeProgress={{
+          runningWorkers: 2,
+          workersPreview: [
+            { id: 'sub-42', title: '采集小红书通知', activity: '在远程电脑操作浏览器采集页面', model: 'gemini-2.5-pro', steps: 3 },
+          ],
+        }}
+        lang="zh"
+        immediate
+      />,
+    );
+
+    expect(screen.getByTestId('chat-activity-label').textContent).toBe('在远程电脑操作浏览器采集页面…');
+    expect(screen.queryByTestId('chat-activity-workers-badge')).toBeNull();
+    expect(screen.getByTestId('chat-activity-expand-toggle').textContent).not.toContain('子代理');
+    expect(screen.getByTestId('chat-activity-expand-toggle').textContent).not.toContain('主聊可用');
+
+    // No chevron icon on trigger button
+    const toggle = screen.getByTestId('chat-activity-expand-toggle');
+    expect(toggle.querySelector('svg.lucide-chevron-down, svg.lucide-chevron-right')).toBeNull();
+
+    // Opens TaskCapsule-styled floating popover
+    fireEvent.click(toggle);
+    await waitFor(() => expect(getProj).toHaveBeenCalledWith('b-dual'));
+    await waitFor(() => expect(screen.getByTestId('chat-activity-detail-panel')).toBeInTheDocument());
+    expect(screen.getByTestId('chat-activity-detail-panel').textContent).toContain('后台任务');
+    expect(screen.getByTestId('chat-activity-detail-panel').textContent).not.toContain('子代理');
+    expect(screen.getByTestId('activity-panel-workers').textContent).toContain('gemini-2.5-pro');
+    expect(screen.getByTestId('activity-panel-workers').textContent).toContain('采集小红书通知并对比基线');
+    expect(screen.getByTestId('chat-activity-detail-panel').textContent).toContain('1 个改动文件');
+    expect(screen.getByTestId('chat-activity-detail-panel').textContent).toContain('验证通过');
+
+    // No stop buttons anywhere inside popover
+    expect(screen.queryByTestId('activity-panel-stop-run')).toBeNull();
+    expect(screen.queryByTestId('activity-stop-subagent-sub-42')).toBeNull();
+    expect(screen.queryByTestId('activity-panel-skip-step')).toBeNull();
+    expect(screen.queryByTestId('activity-panel-open-context')).toBeNull();
+    expect(screen.getByTestId('chat-activity-detail-panel').textContent).not.toContain('停止');
+
+    // Dismiss on backdrop click
+    fireEvent.click(screen.getByTestId('chat-activity-popover-backdrop'));
+    await waitFor(() => expect(screen.queryByTestId('chat-activity-detail-panel')).toBeNull());
+
+    // Reopen and dismiss on Escape
+    fireEvent.click(toggle);
+    await waitFor(() => expect(screen.getByTestId('chat-activity-detail-panel')).toBeInTheDocument());
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByTestId('chat-activity-detail-panel')).toBeNull());
+  });
+
+  it('does not render a footer loading spinner while projection fetch is pending', async () => {
+    vi.spyOn(api, 'getSessionProjection').mockReturnValue(new Promise(() => {}));
+
+    render(
+      <BotActivityRow
+        agentId="b-pending"
+        agentName="Pending Bot"
+        entries={[]}
+        isRunning
+        lang="zh"
+        immediate
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('chat-activity-expand-toggle'));
+    const panel = await waitFor(() => screen.getByTestId('chat-activity-detail-panel'));
+    // Only the top header status spinner should exist; no bottom-right footer spinner
+    expect(panel.querySelectorAll('svg.animate-spin').length).toBe(1);
+    expect(panel.querySelector('.border-t')).toBeNull();
+  });
+});

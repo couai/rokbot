@@ -2141,7 +2141,7 @@ export function createElectronPlatformAdapter(deps: ElectronCuaDeps): CuaPlatfor
           }
         }
         const ps =
-          '$p = Get-Process | Where-Object {$_.MainWindowTitle -ne ""} | Select-Object -First 1 Id,ProcessName,MainWindowTitle; if ($p) { "$($p.Id)|$($p.ProcessName)|$($p.MainWindowTitle)" }';
+          '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); $OutputEncoding = [Console]::OutputEncoding; $p = Get-Process | Where-Object {$_.MainWindowTitle -ne ""} | Select-Object -First 1 Id,ProcessName,MainWindowTitle; if ($p) { "$($p.Id)|$($p.ProcessName)|$($p.MainWindowTitle)" }';
         const { stdout } = await runExecFile('powershell', ['-NoProfile', '-Command', ps]).catch(() => ({
           stdout: '',
         }));

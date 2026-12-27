@@ -11,6 +11,7 @@ import { useUiStore, type SettingsAnchor } from '@/stores/ui-store';
 import { api } from '@/transport';
 import { getDesktopBridge, isMacDesktopFrameless, openHostAdminUrl } from '@/transport/desktop-bridge';
 import { ChatPane } from '@/components/chat/ChatPane';
+import { IncomingCallModal } from '@/components/chat/IncomingCallModal';
 import { LightboxModal } from '@/components/chat/LightboxModal';
 import {
   HiddenCallButton,
@@ -68,7 +69,8 @@ export function mapDeepLinkAnchor(anchor: string): SettingsAnchor {
   }
   if (a.includes('cua') || a.includes('computer-control') || a.includes('native-cua')) return 'computer-control';
   if (a.includes('computer') || a.includes('desktop') || a.includes('execution')) return 'computers';
-  if (a.includes('plugin') || a.includes('connector')) return 'connectors';
+  if (a.includes('plugin')) return 'plugins';
+  if (a.includes('connector') || a.includes('connected-app') || a.includes('mcp')) return 'connectors';
   if (a.includes('review')) return 'autoreview';
   if (a.includes('vault') || a.includes('secret')) return 'vault';
   if (a.includes('appearance') || a.includes('notification') || a.includes('sound')) return 'appearance';
@@ -1090,6 +1092,7 @@ export const WorkspacePage: React.FC = () => {
         </div>
       )}
       <VoiceCallFeedbackSheet />
+      <IncomingCallModal />
       {newBotOpen && <NewBotDialog />}
       {newGroupOpen && <NewGroupDialog />}
       {searchOpen && <SearchDialog />}

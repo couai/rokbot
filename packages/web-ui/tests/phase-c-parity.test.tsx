@@ -737,6 +737,8 @@ describe('Phase C Parity (Domain 6: Voice Call & Cloud Computer Box)', () => {
       expect(sessionUpdates()[0]?.session?.turn_detection).toEqual({
         type: 'server_vad',
         silence_duration_ms: 900,
+        threshold: 0.012,
+        silence_threshold: 0.008,
       });
 
       await userEvent.click(screen.getByTestId('voice-call-settings-btn'));
@@ -752,6 +754,8 @@ describe('Phase C Parity (Domain 6: Voice Call & Cloud Computer Box)', () => {
       expect(afterLong[afterLong.length - 1]?.session?.turn_detection).toEqual({
         type: 'server_vad',
         silence_duration_ms: 2400,
+        threshold: 0.012,
+        silence_threshold: 0.008,
       });
       expect(JSON.parse(localStorage.getItem('rb:host-phase-c:voicePref:bot-vad') ?? '{}').vadPacing).toBe('long');
 

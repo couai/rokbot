@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { probeCodexCli } from '../codex-bridge.js';
 import { probeClaudeCli, runClaudeStreamTurn } from './claude-code.js';
+import { AcpAgentClient, probeAcpEngines, type AcpMcpInjectionConfig } from './acp-client.js';
 import {
   CodexAppServerClient,
   discoverCodexModels,
@@ -103,8 +104,11 @@ interface PendingApprovalEntry {
 export interface CodingWorkbenchServiceOptions {
   codexExecutable?: string;
   codexArgs?: string[];
+  agyExecutable?: string;
+  acpCommand?: string;
   worktreesBaseDir?: string;
   mediaBaseDir?: string;
+  getMcpInjectionConfig?: () => Promise<AcpMcpInjectionConfig | null>;
   onLifecycleEvent?: (event: WorkbenchLifecycleEvent) => void;
 }
 
@@ -113,11 +117,16 @@ export class CodingWorkbenchService {
   private readonly worktreesBaseDir: string;
   private readonly mediaBaseDir: string;
   private readonly codexSessions = new Map<string, ActiveCodexSession>();
+  private readonly acpSessions = new Map<
+    string,
+    { client: AcpAgentClient; engine: WorkbenchEngineId; asstId: string; reasonId: string }
+  >();
   private readonly claudeCancels = new Map<string, () => void>();
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
   private readonly turnStartedAt = new Map<string, number>();
   private readonly eventListeners = new Set<(event: WorkbenchEvent) => void>();
   private cachedEngines: WorkbenchEngineInfo[] | null = null;
+  private cachedAcpArgs = new Map<string, string[]>();
   readonly ptyManager = new WorkbenchPtyManager();
 
   constructor(
@@ -177,12 +186,16 @@ export class CodingWorkbenchService {
     await this.store.load();
     if (this.cachedEngines && !force) return this.cachedEngines;
     const customPaths = this.store.getCustomPaths();
-    const [codexProbe, codexModels, claudeInfo] = await Promise.all([
+    const [codexProbe, codexModels, claudeInfo, acpProbed] = await Promise.all([
       this.options?.codexExecutable
         ? Promise.resolve({ available: true, path: this.options.codexExecutable, version: undefined })
         : probeCodexCli({ customPath: customPaths.codexPath }),
       discoverCodexModels(),
       probeClaudeCli({ customPath: customPaths.claudePath }),
+      probeAcpEngines({
+        customAgyPath: customPaths.agyPath ?? this.options?.agyExecutable,
+        customAcpCommand: customPaths.acpCommand ?? this.options?.acpCommand,
+      }),
     ]);
     const codexInfo: WorkbenchEngineInfo = {
       id: 'codex',
@@ -194,7 +207,23 @@ export class CodingWorkbenchService {
       defaultEffort: codexModels.defaultEffort,
       models: codexModels.models,
     };
-    this.cachedEngines = [codexInfo, claudeInfo];
+    this.cachedAcpArgs.set('agy', acpProbed.agy.defaultArgs);
+    this.cachedAcpArgs.set('acp', acpProbed.acp.defaultArgs);
+    const agyInfo: WorkbenchEngineInfo = {
+      id: 'agy',
+      name: acpProbed.agy.name,
+      available: acpProbed.agy.available,
+      executable: acpProbed.agy.executable,
+      models: acpProbed.agy.models,
+    };
+    const acpInfo: WorkbenchEngineInfo = {
+      id: 'acp',
+      name: acpProbed.acp.name,
+      available: acpProbed.acp.available,
+      executable: acpProbed.acp.executable,
+      models: acpProbed.acp.models,
+    };
+    this.cachedEngines = [codexInfo, claudeInfo, agyInfo, acpInfo];
     return this.cachedEngines;
   }
 
@@ -210,19 +239,21 @@ export class CodingWorkbenchService {
   }
 
   getRuntimeSummary(): {
-    engines: { codex: boolean; claude: boolean };
+    engines: { codex: boolean; claude: boolean; agy: boolean; acp: boolean };
     runningCount: number;
     waitingCount: number;
   } {
     const codex = this.cachedEngines?.find((e) => e.id === 'codex')?.available ?? false;
     const claude = this.cachedEngines?.find((e) => e.id === 'claude')?.available ?? false;
+    const agy = this.cachedEngines?.find((e) => e.id === 'agy')?.available ?? false;
+    const acp = this.cachedEngines?.find((e) => e.id === 'acp')?.available ?? false;
     let runningCount = 0;
     let waitingCount = 0;
     for (const t of this.store.getThreads()) {
       if (t.status === 'running') runningCount += 1;
       else if (t.status === 'awaiting_approval') waitingCount += 1;
     }
-    return { engines: { codex, claude }, runningCount, waitingCount };
+    return { engines: { codex, claude, agy, acp }, runningCount, waitingCount };
   }
 
   async browseDirectory(dirPath?: string) {
@@ -298,7 +329,10 @@ export class CodingWorkbenchService {
       cwd,
       worktreePath,
       branch,
-      engine: input.engine === 'claude' ? 'claude' : 'codex',
+      engine:
+        input.engine === 'claude' || input.engine === 'agy' || input.engine === 'acp'
+          ? input.engine
+          : 'codex',
       model: input.model?.trim() || undefined,
       effort: normalizeEffort(input.effort),
       permissionMode: input.permissionMode ?? 'acceptEdits',
@@ -336,7 +370,10 @@ export class CodingWorkbenchService {
       if (thread.externalSessionId) {
         thread.externalSessionIds[thread.engine] = thread.externalSessionId;
       }
-      thread.engine = patch.engine === 'claude' ? 'claude' : 'codex';
+      thread.engine =
+        patch.engine === 'claude' || patch.engine === 'agy' || patch.engine === 'acp'
+          ? patch.engine
+          : 'codex';
       thread.externalSessionId = thread.externalSessionIds[thread.engine];
     }
     if (patch.model !== undefined) {
@@ -366,6 +403,11 @@ export class CodingWorkbenchService {
     if (activeCodex) {
       activeCodex.client.close();
       this.codexSessions.delete(threadId);
+    }
+    const activeAcp = this.acpSessions.get(threadId);
+    if (activeAcp) {
+      activeAcp.client.close();
+      this.acpSessions.delete(threadId);
     }
     if (thread?.worktreePath && options?.cleanupWorktree) {
       const project = this.store.getProjects().find((p) => p.id === thread.projectId);
@@ -529,6 +571,20 @@ export class CodingWorkbenchService {
 
     const effectivePrompt = this.buildHandoffPromptIfNeeded(thread, rawPrompt);
     const engines = await this.detectEngines();
+    if (thread.engine === 'agy' || thread.engine === 'acp') {
+      const info = engines.find((e) => e.id === thread.engine);
+      if (!info?.available || !info.executable) {
+        this.failThread(
+          thread,
+          thread.engine === 'agy'
+            ? '未检测到本机 Antigravity CLI (agy)'
+            : '未检测到可用的 ACP Agent CLI',
+        );
+        return;
+      }
+      await this.startAcpTurn(thread, info.executable, this.cachedAcpArgs.get(thread.engine) ?? [], effectivePrompt);
+      return;
+    }
     if (thread.engine === 'claude') {
       const claude = engines.find((e) => e.id === 'claude');
       if (!claude?.available || !claude.executable) {
@@ -826,23 +882,23 @@ export class CodingWorkbenchService {
     thread.pendingApprovals.push(approval);
     thread.status = 'awaiting_approval';
     thread.updatedAt = Date.now();
-    this.emit({ type: 'approval_requested', threadId, approval });
-    this.emitThreadPatch(thread);
-    this.emitLifecycle({
-      kind: 'waiting_for_user',
-      threadId: thread.id,
-      title: thread.title,
-      projectId: thread.projectId,
-      projectName: this.getProjectName(thread.projectId),
-      branch: thread.branch,
-      engine: thread.engine,
-      approvalId,
-      approvalTitle: req.title,
-      approvalDetail: req.detail.slice(0, 300),
-    });
 
     return new Promise((resolve) => {
       this.pendingApprovals.set(approvalId, { resolve, threadId, itemId });
+      this.emit({ type: 'approval_requested', threadId, approval });
+      this.emitThreadPatch(thread);
+      this.emitLifecycle({
+        kind: 'waiting_for_user',
+        threadId: thread.id,
+        title: thread.title,
+        projectId: thread.projectId,
+        projectName: this.getProjectName(thread.projectId),
+        branch: thread.branch,
+        engine: thread.engine,
+        approvalId,
+        approvalTitle: req.title,
+        approvalDetail: req.detail.slice(0, 300),
+      });
     });
   }
 
@@ -964,11 +1020,152 @@ export class CodingWorkbenchService {
     this.claudeCancels.set(thread.id, handle.cancel);
   }
 
+  private async startAcpTurn(
+    thread: WorkbenchThread,
+    executable: string,
+    args: string[],
+    prompt: string,
+  ): Promise<void> {
+    let session = this.acpSessions.get(thread.id);
+    if (session && session.engine !== thread.engine) {
+      session.client.close();
+      this.acpSessions.delete(thread.id);
+      session = undefined;
+    }
+    const nextAsstId = `asst-${crypto.randomBytes(4).toString('hex')}`;
+    const nextReasonId = `reason-${crypto.randomBytes(4).toString('hex')}`;
+    if (session) {
+      session.asstId = nextAsstId;
+      session.reasonId = nextReasonId;
+    } else {
+      const mcpConfig = this.options?.getMcpInjectionConfig
+        ? await this.options.getMcpInjectionConfig().catch(() => null)
+        : null;
+      const sessionEntry: { client: AcpAgentClient; engine: WorkbenchEngineId; asstId: string; reasonId: string } = {
+        client: null as unknown as AcpAgentClient,
+        engine: thread.engine,
+        asstId: nextAsstId,
+        reasonId: nextReasonId,
+      };
+      const client = new AcpAgentClient({
+        executable,
+        args,
+        cwd: thread.cwd,
+        permissionMode: thread.permissionMode,
+        mcpConfig,
+        callbacks: {
+          onTextDelta: (text) => {
+            const t = this.store.getThread(thread.id);
+            if (!t) return;
+            const itemId = sessionEntry.asstId;
+            let existing = t.items.find((i) => i.id === itemId);
+            if (!existing) {
+              existing = { id: itemId, kind: 'assistant', text: '', status: 'streaming', createdAt: Date.now() };
+              this.appendItem(t, existing);
+            }
+            existing.text += text;
+            this.emit({ type: 'item_delta', threadId: t.id, itemId, delta: text });
+          },
+          onThoughtDelta: (text) => {
+            const t = this.store.getThread(thread.id);
+            if (!t) return;
+            const itemId = sessionEntry.reasonId;
+            let existing = t.items.find((i) => i.id === itemId);
+            if (!existing) {
+              existing = { id: itemId, kind: 'reasoning', text: '', status: 'streaming', createdAt: Date.now() };
+              this.appendItem(t, existing);
+            }
+            existing.text += text;
+            this.emit({ type: 'item_delta', threadId: t.id, itemId, delta: text });
+          },
+          onToolCall: (update) => {
+            const t = this.store.getThread(thread.id);
+            if (!t) return;
+            const kind =
+              update.changes && update.changes.length > 0
+                ? 'file_change'
+                : update.kind === 'edit' || update.kind === 'delete'
+                  ? 'file_change'
+                  : 'command';
+            this.upsertItem(t, {
+              id: `acp-${update.toolCallId}`,
+              kind,
+              title: update.title || update.command || 'ACP tool',
+              command: update.command,
+              text: update.text || update.command || '',
+              status: update.status || 'in_progress',
+              ...(update.changes ? { changes: update.changes } : {}),
+              createdAt: Date.now(),
+            });
+          },
+          onApprovalRequest: async (req) => (await this.handleApprovalRequest(thread.id, req)).decision,
+          onExit: (err) => {
+            this.acpSessions.delete(thread.id);
+            const t = this.store.getThread(thread.id);
+            if (t && (t.status === 'running' || t.status === 'awaiting_approval')) {
+              this.failThread(t, err?.message || 'ACP 进程意外退出');
+            }
+          },
+        },
+      });
+      try {
+        await client.start();
+      } catch (err) {
+        this.failThread(thread, err instanceof Error ? err.message : String(err));
+        return;
+      }
+      sessionEntry.client = client;
+      session = sessionEntry;
+      this.acpSessions.set(thread.id, session);
+    }
+
+    try {
+      const sid = await session.client.ensureSession(thread.cwd, thread.externalSessionId);
+      thread.externalSessionId = sid;
+      if (!thread.externalSessionIds) thread.externalSessionIds = {};
+      thread.externalSessionIds[thread.engine] = sid;
+      await this.store.save();
+      await session.client.promptTurn(prompt);
+      const t = this.store.getThread(thread.id);
+      if (t && (t.status === 'running' || t.status === 'awaiting_approval')) {
+        t.status = 'completed';
+        t.updatedAt = Date.now();
+        const startedAt = this.turnStartedAt.get(t.id);
+        this.turnStartedAt.delete(t.id);
+        const elapsedSec = startedAt ? Math.max(0, Math.round((Date.now() - startedAt) / 1000)) : undefined;
+        const latestAssistant = [...t.items].reverse().find((i) => i.kind === 'assistant');
+        void this.store.save();
+        this.emit({ type: 'turn_completed', threadId: t.id, status: 'completed' });
+        this.emitThreadPatch(t);
+        this.emitLifecycle({
+          kind: 'task_done',
+          threadId: t.id,
+          title: t.title,
+          projectId: t.projectId,
+          projectName: this.getProjectName(t.projectId),
+          branch: t.branch,
+          engine: t.engine,
+          elapsedSec,
+          latestReply: latestAssistant?.text.slice(0, 400),
+        });
+      }
+    } catch (err) {
+      const t = this.store.getThread(thread.id);
+      if (t && t.status !== 'interrupted') {
+        this.failThread(t, err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
   async interruptThread(threadId: string): Promise<void> {
     const claudeCancel = this.claudeCancels.get(threadId);
     if (claudeCancel) {
       claudeCancel();
       this.claudeCancels.delete(threadId);
+    }
+    const acp = this.acpSessions.get(threadId);
+    if (acp) {
+      acp.client.cancel();
     }
     const codex = this.codexSessions.get(threadId);
     const thread = this.store.getThread(threadId);
@@ -1225,6 +1422,10 @@ export class CodingWorkbenchService {
       session.client.close();
     }
     this.codexSessions.clear();
+    for (const [, session] of this.acpSessions) {
+      session.client.close();
+    }
+    this.acpSessions.clear();
     for (const [, cancel] of this.claudeCancels) {
       cancel();
     }

@@ -22,10 +22,62 @@ import { openSqlite } from './schema.js';
 import { SearchIndex } from './search.js';
 import { newToken } from '../util/ids.js';
 import { stripThinkTagBlocks } from '../kernel/providers/think-tag-filter.js';
+import { formatSemanticToolStep } from '../kernel/engine/turn-steer.js';
 import { badRequest, forbidden } from '../util/http.js';
 import { uuid } from '../util/ids.js';
 
 export type UserRole = 'admin' | 'member';
+
+export interface SubagentSessionRow {
+  id: string;
+  parentAgentId: string;
+  conversationAgentId: string;
+  subagentType: string;
+  prompt: string;
+  status: string;
+  model?: string;
+  messagesJson: string;
+  result?: string;
+  error?: string;
+  stepsCompleted: number;
+  tokensUsed: number;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  baseCommit?: string;
+  background: boolean;
+  startedAtMs: number;
+  endedAtMs?: number;
+  updatedAtMs: number;
+}
+
+export interface TeamTaskRow {
+  id: string;
+  conversationAgentId: string;
+  title: string;
+  description: string;
+  status: 'open' | 'claimed' | 'done' | 'blocked';
+  ownerId: string | null;
+  dependsOn: string[];
+  result: string | null;
+  version: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface MemoryItemRow {
+  id: string;
+  scope: 'agent' | 'user';
+  ownerId: string;
+  title: string;
+  content: string;
+  tags: string[];
+  importance: number;
+  pinned: boolean;
+  source: string;
+  contentHash: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
 
 export interface UserRow {
   id: string;
@@ -98,6 +150,7 @@ export const DEFAULT_HOST_SETTINGS: HostSettings = {
   autoReviewInstructions: { isEnabled: false, allowInstructions: [], blockInstructions: [] },
   localToolPermission: 'ask',
   highRiskCommandApprovalEnabled: true,
+  dualBrainFrontdesk: false,
   webauthnProxyEnabled: true,
   pinnedAgentIds: [],
   sidebarSections: [],
@@ -453,6 +506,7 @@ export interface AgentTaskRow {
   done: boolean;
   read: boolean;
   pinned: boolean;
+  createdAtMs?: number;
   updatedAtMs: number;
 }
 
@@ -671,6 +725,17 @@ function pickLeadOpenTask(tasks: readonly AgentTaskRow[]): AgentTaskRow | null {
   );
 }
 
+export interface CompactionArchiveRestoreReport {
+  /** Conversations with hidden entries below a compaction boundary that were examined. */
+  examinedAgents: number;
+  /** Entries hidden by an old auto-compaction checkpoint that are visible again. */
+  restoredEntries: number;
+  /** Hidden entries that an edit or a regeneration had superseded; left hidden. */
+  keptSupersededEntries: number;
+  /** Conversations left untouched because their hidden entries cannot be attributed unambiguously. */
+  ambiguousAgents: string[];
+}
+
 export class HostDatabase {
   readonly db: Database.Database;
   readonly dataDir: string;
@@ -692,7 +757,29 @@ export class HostDatabase {
     toolCallCount: number;
     lastActivity: string;
     stalled: boolean;
+    model?: string;
+    startedAtMs?: number;
+    background?: boolean;
   }>;
+  getLiveBackgroundJobsForAgent?: (agentId: string) => Array<{
+    jobId: string;
+    agentId: string;
+    command: string;
+    status: string;
+    startedAtMs: number;
+    endedAtMs?: number;
+    exitCode?: number | null;
+    outputBytes?: number;
+    cwd?: string;
+    pid?: number;
+  }>;
+  getLiveStepForAgent?: (agentId: string) => {
+    stepIndex: number;
+    toolName?: string;
+    detail?: string;
+    label?: string;
+    startedAtMs: number;
+  } | null;
 
   constructor(dataDir: string) {
     this.dataDir = path.resolve(dataDir);
@@ -1370,6 +1457,16 @@ export class HostDatabase {
         const k = extensionToKind(fileName, mime);
         lastEntry = { kind: 'attachment', count: 1, kinds: [{ kind: k, count: 1 }] };
         lastMessagePreview = `[${k}] ${fileName}`;
+      } else if (newestChat.kind === 'voice-call' || newestChat.kind === 'voice-call-receipt') {
+        const vc = newestChat as { summary?: unknown; durationMs?: unknown };
+        const rawSummary = typeof vc.summary === 'string' && vc.summary.trim().length > 0 ? vc.summary.trim() : '';
+        const secs =
+          typeof vc.durationMs === 'number' && Number.isFinite(vc.durationMs)
+            ? Math.max(0, Math.round(vc.durationMs / 1000))
+            : 0;
+        const summary = rawSummary || `Voice call (${secs}s)`;
+        lastEntry = { kind: 'text', text: `[Voice call]: ${summary}`.slice(0, 200) };
+        lastMessagePreview = summary.slice(0, 200);
       }
     }
 
@@ -1411,27 +1508,74 @@ export class HostDatabase {
         typeof ap.runningWorkers === 'number' && Number.isFinite(ap.runningWorkers)
           ? ap.runningWorkers
           : 0;
-      const liveWorkers = this.getLiveWorkersForAgent
-        ? this.getLiveWorkersForAgent(rec.id).length
-        : storedWorkers;
+      const liveWorkersList = this.getLiveWorkersForAgent
+        ? this.getLiveWorkersForAgent(rec.id)
+        : null;
+      const liveWorkers = liveWorkersList ? liveWorkersList.length : storedWorkers;
+      const storedJobs =
+        typeof ap.runningJobs === 'number' && Number.isFinite(ap.runningJobs)
+          ? ap.runningJobs
+          : 0;
+      const liveJobs = this.getLiveBackgroundJobsForAgent
+        ? this.getLiveBackgroundJobsForAgent(rec.id).filter((j) => j.status === 'running').length
+        : storedJobs;
       const open = Number(ap.open ?? 0);
       const blocked = Number(ap.blocked ?? 0);
-      if (open <= 0 && blocked <= 0 && liveWorkers === 0) {
+      const pendingApprovals = Number(ap.pendingApprovals ?? 0);
+      const planStatus = typeof ap.planStatus === 'string' ? ap.planStatus : '';
+      const goalStatus = typeof ap.goalStatus === 'string' ? ap.goalStatus : '';
+      const hasLiveStep = Boolean(rec.isRunning && ap.liveStep && typeof ap.liveStep === 'object');
+      const hasPlanSignal = planStatus === 'awaiting_approval' || planStatus === 'planning';
+      const hasGoalSignal = goalStatus === 'active' || goalStatus === 'blocked';
+      const hasAnySignal =
+        open > 0 ||
+        blocked > 0 ||
+        liveWorkers > 0 ||
+        liveJobs > 0 ||
+        hasLiveStep ||
+        pendingApprovals > 0 ||
+        hasPlanSignal ||
+        hasGoalSignal;
+      if (!hasAnySignal) {
         activeProgress = null;
       } else {
         let next: Record<string, unknown> = { ...ap };
-        if (!rec.isRunning && liveWorkers === 0 && (ap.phase === 'working' || storedWorkers > 0)) {
+        if (!rec.isRunning && next.liveStep !== undefined) {
+          delete next.liveStep;
+        }
+        const totalBg = liveWorkers + liveJobs;
+        const nextLane: 'main' | 'worker' | 'hybrid' | undefined =
+          totalBg > 0 && rec.isRunning ? 'hybrid' : totalBg > 0 ? 'worker' : rec.isRunning ? 'main' : undefined;
+        if (!rec.isRunning && totalBg === 0 && (ap.phase === 'working' || storedWorkers > 0 || storedJobs > 0)) {
           next = {
             ...next,
-            phase: blocked > 0 ? 'blocked' : open > 0 ? 'waiting' : 'idle',
+            phase:
+              pendingApprovals > 0 || planStatus === 'awaiting_approval' || goalStatus === 'blocked' || blocked > 0
+                ? 'blocked'
+                : open > 0 || hasGoalSignal || hasPlanSignal
+                  ? 'waiting'
+                  : 'idle',
             runningWorkers: 0,
+            runningJobs: 0,
           };
-        } else if (this.getLiveWorkersForAgent && liveWorkers !== storedWorkers) {
-          next = {
-            ...next,
-            runningWorkers: liveWorkers,
-            ...(liveWorkers > 0 && ap.phase !== 'blocked' ? { phase: 'working' } : {}),
-          };
+        } else {
+          if (this.getLiveWorkersForAgent && liveWorkers !== storedWorkers) {
+            next = {
+              ...next,
+              runningWorkers: liveWorkers,
+              ...(liveWorkers > 0 && ap.phase !== 'blocked' ? { phase: 'working' } : {}),
+            };
+          }
+          if (this.getLiveBackgroundJobsForAgent && liveJobs !== storedJobs) {
+            next = {
+              ...next,
+              runningJobs: liveJobs,
+              ...(liveJobs > 0 && ap.phase !== 'blocked' ? { phase: 'working' } : {}),
+            };
+          }
+          if (nextLane && next.lane !== nextLane) {
+            next = { ...next, lane: nextLane };
+          }
         }
         const curSummary = typeof next.summary === 'string' ? next.summary.trim() : '';
         const curTitle = typeof next.title === 'string' ? next.title.trim() : '';
@@ -1783,12 +1927,12 @@ export class HostDatabase {
       beforeSeq !== undefined
         ? (this.db
             .prepare(
-              "SELECT seq, payload_json FROM transcript_entries WHERE agent_id = ? AND seq < ? AND kind NOT IN ('reasoning', 'thinking') ORDER BY seq DESC LIMIT ?",
+              "SELECT seq, payload_json FROM transcript_entries WHERE agent_id = ? AND seq < ? AND kind NOT IN ('reasoning', 'thinking', 'runtime-context') ORDER BY seq DESC LIMIT ?",
             )
             .all(agentId, beforeSeq, capped + 1) as { seq: number; payload_json: string }[])
         : (this.db
             .prepare(
-              "SELECT seq, payload_json FROM transcript_entries WHERE agent_id = ? AND kind NOT IN ('reasoning', 'thinking') ORDER BY seq DESC LIMIT ?",
+              "SELECT seq, payload_json FROM transcript_entries WHERE agent_id = ? AND kind NOT IN ('reasoning', 'thinking', 'runtime-context') ORDER BY seq DESC LIMIT ?",
             )
             .all(agentId, capped + 1) as { seq: number; payload_json: string }[]);
 
@@ -1798,6 +1942,73 @@ export class HostDatabase {
     const entries = sliced.map((r) => sanitizeTranscriptEntryForRead(JSON.parse(r.payload_json) as TolerantTranscriptEntry));
     const nextBeforeSeq = hasMore && entries.length > 0 ? entries[0]!.seq : undefined;
     return nextBeforeSeq !== undefined ? { entries, nextBeforeSeq } : { entries };
+  }
+
+  getPromptBaseline(cacheKey: string): {
+    cacheKey: string;
+    agentId: string;
+    staticDigest: string;
+    pinnedSystemPrompt: string;
+    initialRuntimeDigest: string;
+    lastRuntimeSectionsJson: string;
+    lastRuntimeDigest: string;
+    updatedAtMs: number;
+  } | null {
+    const r = this.db
+      .prepare('SELECT * FROM prompt_baselines WHERE cache_key = ?')
+      .get(cacheKey) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      cacheKey: String(r.cache_key),
+      agentId: String(r.agent_id),
+      staticDigest: String(r.static_digest),
+      pinnedSystemPrompt: String(r.pinned_system_prompt),
+      initialRuntimeDigest: String(r.initial_runtime_digest),
+      lastRuntimeSectionsJson: String(r.last_runtime_sections_json),
+      lastRuntimeDigest: String(r.last_runtime_digest),
+      updatedAtMs: Number(r.updated_at_ms ?? 0),
+    };
+  }
+
+  upsertPromptBaseline(row: {
+    cacheKey: string;
+    agentId: string;
+    staticDigest: string;
+    pinnedSystemPrompt: string;
+    initialRuntimeDigest: string;
+    lastRuntimeSectionsJson: string;
+    lastRuntimeDigest: string;
+    updatedAtMs?: number;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO prompt_baselines (
+           cache_key, agent_id, static_digest, pinned_system_prompt,
+           initial_runtime_digest, last_runtime_sections_json, last_runtime_digest, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(cache_key) DO UPDATE SET
+           agent_id = excluded.agent_id,
+           static_digest = excluded.static_digest,
+           pinned_system_prompt = excluded.pinned_system_prompt,
+           initial_runtime_digest = excluded.initial_runtime_digest,
+           last_runtime_sections_json = excluded.last_runtime_sections_json,
+           last_runtime_digest = excluded.last_runtime_digest,
+           updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(
+        row.cacheKey,
+        row.agentId,
+        row.staticDigest,
+        row.pinnedSystemPrompt,
+        row.initialRuntimeDigest,
+        row.lastRuntimeSectionsJson,
+        row.lastRuntimeDigest,
+        row.updatedAtMs ?? Date.now(),
+      );
+  }
+
+  clearPromptBaselines(agentId: string): void {
+    this.db.prepare('DELETE FROM prompt_baselines WHERE agent_id = ?').run(agentId);
   }
 
   getLatestActiveCompaction(
@@ -1828,13 +2039,30 @@ export class HostDatabase {
     agentId: string,
     afterSeq: number,
     limit = 200,
+    opts?: { windowStride?: number; excludeTurnMarkers?: boolean },
   ): TolerantTranscriptEntry[] {
     const capped = Math.max(1, Math.min(5000, limit));
+    const kindFilter = opts?.excludeTurnMarkers
+      ? "kind NOT IN ('reasoning', 'thinking', 'context-compaction', 'turn-started', 'turn-ended')"
+      : "kind NOT IN ('reasoning', 'thinking', 'context-compaction')";
+    let keepCount = capped;
+    const rawStride = opts?.windowStride;
+    if (typeof rawStride === 'number' && Number.isFinite(rawStride) && rawStride >= 1 && rawStride < capped) {
+      const stride = Math.max(1, Math.min(capped - 1, Math.floor(rawStride)));
+      const countRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND seq > ? AND ${kindFilter}`,
+        )
+        .get(agentId, afterSeq) as { cnt: number } | undefined;
+      const total = countRow?.cnt ?? 0;
+      const dropCount = total > capped ? Math.ceil((total - capped) / stride) * stride : 0;
+      keepCount = Math.max(1, total - dropCount);
+    }
     const rows = this.db
       .prepare(
-        "SELECT seq, payload_json FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND seq > ? AND kind NOT IN ('reasoning', 'thinking', 'context-compaction') ORDER BY seq DESC LIMIT ?",
+        `SELECT seq, payload_json FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND seq > ? AND ${kindFilter} ORDER BY seq DESC LIMIT ?`,
       )
-      .all(agentId, afterSeq, capped) as { seq: number; payload_json: string }[];
+      .all(agentId, afterSeq, keepCount) as { seq: number; payload_json: string }[];
     rows.reverse();
     return rows.map((r) => JSON.parse(r.payload_json) as TolerantTranscriptEntry);
   }
@@ -1847,7 +2075,7 @@ export class HostDatabase {
     const capped = Math.max(1, Math.min(500, limit));
     const hasBefore = beforeSeq !== undefined;
     const visWhere =
-      "kind NOT IN ('reasoning', 'thinking', 'tool-call', 'tool-result', 'turn-started', 'turn-ended') OR (kind = 'turn-ended' AND payload_json LIKE '%\"status\":\"error\"%')";
+      "kind NOT IN ('reasoning', 'thinking', 'runtime-context', 'tool-call', 'tool-result', 'turn-started', 'turn-ended') OR (kind = 'turn-ended' AND payload_json LIKE '%\"status\":\"error\"%')";
 
     const visibleSeqRows = hasBefore
       ? (this.db
@@ -1873,12 +2101,12 @@ export class HostDatabase {
     const rangeRows = hasBefore
       ? (this.db
           .prepare(
-            "SELECT seq, kind, payload_json FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND seq >= ? AND seq < ? AND kind NOT IN ('reasoning', 'thinking') ORDER BY seq ASC",
+            "SELECT seq, kind, payload_json FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND seq >= ? AND seq < ? AND kind NOT IN ('reasoning', 'thinking', 'runtime-context') ORDER BY seq ASC",
           )
           .all(agentId, minVisibleSeq, beforeSeq) as { seq: number; kind: string; payload_json: string }[])
       : (this.db
           .prepare(
-            "SELECT seq, kind, payload_json FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND seq >= ? AND kind NOT IN ('reasoning', 'thinking') ORDER BY seq ASC",
+            "SELECT seq, kind, payload_json FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND seq >= ? AND kind NOT IN ('reasoning', 'thinking', 'runtime-context') ORDER BY seq ASC",
           )
           .all(agentId, minVisibleSeq) as { seq: number; kind: string; payload_json: string }[]);
 
@@ -2040,6 +2268,184 @@ export class HostDatabase {
       }
     }
     return ids;
+  }
+
+  /**
+   * Undo the effect of auto-compaction checkpoints written before archiving stopped flagging
+   * entries `branched`: those entries vanished from chat history and search although nothing had
+   * superseded them. Only entries below the latest active checkpoint's boundary that are provably
+   * archived are restored. A conversation whose hidden entries do not add up is left untouched
+   * and reported instead of guessed at. Idempotent.
+   */
+  restoreCompactionArchivedEntries(): CompactionArchiveRestoreReport {
+    const report: CompactionArchiveRestoreReport = {
+      examinedAgents: 0,
+      restoredEntries: 0,
+      keptSupersededEntries: 0,
+      ambiguousAgents: [],
+    };
+    const agentIds = (
+      this.db
+        .prepare("SELECT DISTINCT agent_id FROM transcript_entries WHERE kind = 'context-compaction'")
+        .all() as { agent_id: string }[]
+    ).map((r) => r.agent_id);
+    const archivedByCheckpoints = this.db.prepare(
+      `SELECT COALESCE(SUM(CAST(json_extract(payload_json, '$.compactedCount') AS INTEGER)), 0) AS archived
+       FROM transcript_entries
+       WHERE agent_id = ? AND kind = 'context-compaction'
+         AND branched = 0
+         AND json_type(payload_json, '$.compactedCount') = 'integer'
+         AND json_extract(payload_json, '$.compactedThroughSeq') <= ?`,
+    );
+    const hiddenUpTo = this.db.prepare(
+      "SELECT seq, id, payload_json FROM transcript_entries WHERE agent_id = ? AND branched = 1 AND kind != 'runtime-context' AND seq <= ? ORDER BY seq ASC",
+    );
+    const unbranch = this.db.prepare(
+      'UPDATE transcript_entries SET branched = 0, payload_json = ? WHERE agent_id = ? AND id = ?',
+    );
+
+    for (const agentId of agentIds) {
+      // A checkpoint without `compactedThroughSeq` (manual compaction) never hid anything.
+      const boundary = this.getLatestActiveCompaction(agentId)?.compactedThroughSeq;
+      if (typeof boundary !== 'number') continue;
+      const hidden = hiddenUpTo.all(agentId, boundary) as { seq: number; id: string; payload_json: string }[];
+      if (hidden.length === 0) continue;
+      report.examinedAgents += 1;
+
+      const superseded = this.supersededTranscriptSeqRanges(agentId);
+      const provablySuperseded = hidden.filter((r) =>
+        superseded.some(([from, to]) => r.seq >= from && r.seq < to),
+      );
+      const archived = (archivedByCheckpoints.get(agentId, boundary) as { archived: number }).archived;
+      const unexplained = hidden.length - provablySuperseded.length - archived;
+      if (unexplained > 0) {
+        report.ambiguousAgents.push(agentId);
+        continue;
+      }
+
+      const provablySupersededSeqs = new Set<number>(provablySuperseded.map((r) => r.seq));
+      const restored: TolerantTranscriptEntry[] = [];
+      this.db.transaction(() => {
+        for (const row of hidden) {
+          if (provablySupersededSeqs.has(row.seq)) continue;
+          let payload: Record<string, unknown>;
+          try {
+            payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+          } catch {
+            continue;
+          }
+          delete payload.branched;
+          unbranch.run(JSON.stringify(payload), agentId, row.id);
+          restored.push({ ...payload, id: row.id, seq: row.seq } as TolerantTranscriptEntry);
+        }
+      })();
+      for (const entry of restored) {
+        try {
+          this.search.indexTranscriptEntry(agentId, entry);
+        } catch {
+          // non-fatal search index rebuild
+        }
+      }
+      report.restoredEntries += restored.length;
+      report.keptSupersededEntries += provablySuperseded.length;
+    }
+    return report;
+  }
+
+  /**
+   * Half-open `[from, to)` seq ranges that an edit with rerun or a regeneration cut out of a
+   * conversation, derived only from marks those operations leave on the transcript itself: a
+   * regeneration stamps its replacement with `regeneratedFromEntryId`; an edit stamps the edited
+   * entry with `editedAtMs`, and its rerun opens a turn at once. A rollback leaves no mark, so it
+   * is deliberately not inferred here.
+   */
+  private supersededTranscriptSeqRanges(agentId: string): Array<[number, number]> {
+    type Row = { seq: number; payload: Record<string, unknown> };
+    const rows = (
+      this.db
+        .prepare('SELECT seq, payload_json FROM transcript_entries WHERE agent_id = ? ORDER BY seq ASC')
+        .all(agentId) as { seq: number; payload_json: string }[]
+    ).flatMap((r): Row[] => {
+      try {
+        return [{ seq: r.seq, payload: JSON.parse(r.payload_json) as Record<string, unknown> }];
+      } catch {
+        return [];
+      }
+    });
+    const isUserEntry = (p: Record<string, unknown>) =>
+      (p.kind === 'message' && p.role === 'user') || p.kind === 'user-attachment';
+    // An edit or regeneration cuts after the whole batch of user entries that share its batch id
+    // or client nonce, exactly as `editMessage` and `regenerateMessage` do.
+    const batchEndSeq = (index: number): number => {
+      const first = rows[index]!.payload;
+      for (let j = index + 1; j < rows.length; j += 1) {
+        const next = rows[j]!.payload;
+        const sameBatch =
+          isUserEntry(next) &&
+          ((Boolean(first.batchId) && next.batchId === first.batchId) ||
+            (Boolean(first.clientNonce) && next.clientNonce === first.clientNonce));
+        if (!sameBatch) return rows[j - 1]!.seq;
+      }
+      return rows[rows.length - 1]!.seq;
+    };
+    const userEntryBefore = (seq: number): Row | undefined => {
+      for (let j = rows.length - 1; j >= 0; j -= 1) {
+        if (rows[j]!.seq >= seq) continue;
+        if (isUserEntry(rows[j]!.payload)) return rows[j];
+      }
+      return undefined;
+    };
+
+    const ranges: Array<[number, number]> = [];
+    const byId = new Map(rows.map((r) => [r.payload.id, r] as const));
+    const firstReplacementSeq = new Map<string, number>();
+    for (const r of rows) {
+      const origin = r.payload.regeneratedFromEntryId;
+      if (typeof origin !== 'string') continue;
+      firstReplacementSeq.set(origin, Math.min(firstReplacementSeq.get(origin) ?? Infinity, r.seq));
+    }
+    // Regeneration cuts after the user batch and stamps the replacement with `regeneratedFromEntryId`.
+    for (const [originId, replacementSeq] of firstReplacementSeq) {
+      const origin = byId.get(originId);
+      if (!origin) continue;
+      const question = isUserEntry(origin.payload) ? origin : userEntryBefore(origin.seq);
+      const from = question ? batchEndSeq(rows.indexOf(question)) + 1 : origin.seq;
+      // The replacement turn opens with its own `turn-started` marker, which is not superseded.
+      const before = rows[rows.findIndex((r) => r.seq === replacementSeq) - 1];
+      const to = before?.payload.kind === 'turn-started' ? before.seq : replacementSeq;
+      if (from < to) ranges.push([from, to]);
+    }
+    // An edit with rerun leaves no mark on the new turn. It is recognisable because the turn starts
+    // at once without a new user entry: the first `turn-started` after the edited batch began right
+    // at the edit, and nothing was written after the edit before it. An edit without rerun starts
+    // no turn, and a later user message is itself written before its `turn-started`.
+    for (let i = 0; i < rows.length; i += 1) {
+      const edited = rows[i]!.payload;
+      if (!isUserEntry(edited) || typeof edited.editedAtMs !== 'number') continue;
+      const from = batchEndSeq(i) + 1;
+      const editedAt = edited.editedAtMs;
+      const createdAfterEdit = (r: Row) =>
+        typeof r.payload.timestampMs === 'number' && r.payload.timestampMs > editedAt;
+      const turnStart = rows.find(
+        (r) =>
+          r.seq >= from &&
+          r.payload.kind === 'turn-started' &&
+          typeof r.payload.timestampMs === 'number' &&
+          r.payload.timestampMs >= editedAt &&
+          r.payload.timestampMs - editedAt <= 10_000,
+      );
+      if (!turnStart || rows.some((r) => r.seq >= from && r.seq < turnStart.seq && createdAfterEdit(r))) continue;
+      if (from < turnStart.seq) ranges.push([from, turnStart.seq]);
+    }
+
+    ranges.sort((a, b) => a[0] - b[0]);
+    const merged: Array<[number, number]> = [];
+    for (const range of ranges) {
+      const last = merged[merged.length - 1];
+      if (last && range[0] <= last[1]) last[1] = Math.max(last[1], range[1]);
+      else merged.push([range[0], range[1]]);
+    }
+    return merged;
   }
 
   expirePendingApprovalsForEntries(agentId: string, entryIds: string[]): number {
@@ -2218,6 +2624,7 @@ export class HostDatabase {
       blockInstructions: Array.isArray(rawAuto?.blockInstructions) ? rawAuto.blockInstructions.map(String) : [],
     };
     merged.highRiskCommandApprovalEnabled = globalSettings.highRiskCommandApprovalEnabled !== false;
+    merged.dualBrainFrontdesk = globalSettings.dualBrainFrontdesk === true;
     if (!Array.isArray(merged.pinnedAgentIds)) {
       merged.pinnedAgentIds = [];
     }
@@ -2314,6 +2721,9 @@ export class HostDatabase {
       } else if (role === 'admin') {
         if (k === 'highRiskCommandApprovalEnabled' && typeof v !== 'boolean') {
           throw badRequest('highRiskCommandApprovalEnabled must be a boolean');
+        }
+        if (k === 'dualBrainFrontdesk' && typeof v !== 'boolean') {
+          throw badRequest('dualBrainFrontdesk must be a boolean');
         }
         if (k === 'localToolPermission') {
           if (!isLocalToolPermission(v)) {
@@ -2507,6 +2917,7 @@ export class HostDatabase {
         done: done || status === 'done',
         read: Boolean(r.read),
         pinned: Boolean(r.pinned),
+        createdAtMs: Number(r.created_at_ms ?? 0),
         updatedAtMs: Number(r.updated_at_ms),
       };
     });
@@ -2522,37 +2933,251 @@ export class HostDatabase {
     const total = done + open;
     const liveWorkers = this.getLiveWorkersForAgent?.(agentId) ?? [];
     const runningWorkers = liveWorkers.length;
+    const allJobs = this.getLiveBackgroundJobsForAgent?.(agentId) ?? [];
+    const runningJobsList = allJobs.filter((j) => j.status === 'running');
+    const runningJobs = runningJobsList.length;
+    const totalBg = runningWorkers + runningJobs;
     const hasOpenTasks = open > 0 || blocked > 0;
+
+    let pendingApprovals = 0;
+    try {
+      const pendingRow = this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM approvals WHERE agent_id = ? AND status = 'pending'")
+        .get(agentId) as { cnt?: number } | undefined;
+      pendingApprovals = Math.max(0, Number(pendingRow?.cnt ?? 0));
+    } catch {
+      pendingApprovals = 0;
+    }
+
+    let plan: ReturnType<HostDatabase['getAgentPlan']> = null;
+    try {
+      plan = this.getAgentPlan(agentId);
+    } catch {
+      plan = null;
+    }
+    const planActive = Boolean(
+      plan && (plan.status === 'awaiting_approval' || plan.status === 'planning'),
+    );
+
+    let goal: ReturnType<HostDatabase['getAgentGoal']> = null;
+    try {
+      goal = this.getAgentGoal(agentId);
+    } catch {
+      goal = null;
+    }
+    const goalActive = Boolean(goal && (goal.status === 'active' || goal.status === 'blocked'));
+
+    let workingState: ReturnType<HostDatabase['getAgentWorkingState']> = null;
+    try {
+      workingState = this.getAgentWorkingState(agentId);
+    } catch {
+      workingState = null;
+    }
+    const touchedFilesCount = workingState?.touchedFiles?.length ?? 0;
+    const lastVerif =
+      workingState?.verifications && workingState.verifications.length > 0
+        ? workingState.verifications[workingState.verifications.length - 1]
+        : null;
+    const lastVerificationPassed = lastVerif ? Boolean(lastVerif.passed) : null;
+
+    const liveStepFromHook = agent.isRunning ? this.getLiveStepForAgent?.(agentId) ?? null : null;
+    const prevLiveStep =
+      agent.isRunning &&
+      agent.activeProgress &&
+      typeof agent.activeProgress === 'object' &&
+      (agent.activeProgress as Record<string, unknown>).liveStep &&
+      typeof (agent.activeProgress as Record<string, unknown>).liveStep === 'object'
+        ? ((agent.activeProgress as Record<string, unknown>).liveStep as {
+            stepIndex: number;
+            toolName?: string;
+            detail?: string;
+            startedAtMs: number;
+          })
+        : null;
+    const liveStep = liveStepFromHook
+      ? {
+          stepIndex: liveStepFromHook.stepIndex,
+          ...(liveStepFromHook.toolName ? { toolName: liveStepFromHook.toolName } : {}),
+          ...(liveStepFromHook.detail ? { detail: liveStepFromHook.detail } : {}),
+          startedAtMs: liveStepFromHook.startedAtMs,
+        }
+      : prevLiveStep;
+
+    const isNeedsYou =
+      pendingApprovals > 0 ||
+      plan?.status === 'awaiting_approval' ||
+      goal?.status === 'blocked' ||
+      agent.awaitingUserResponse != null;
+
+    const kind: 'needs_you' | 'workers' | 'goal' | 'plan' | 'live_step' | 'tasks' | 'idle' =
+      isNeedsYou
+        ? 'needs_you'
+        : totalBg > 0
+          ? 'workers'
+          : goal?.status === 'active'
+            ? 'goal'
+            : plan?.status === 'planning'
+              ? 'plan'
+              : liveStep
+                ? 'live_step'
+                : hasOpenTasks
+                  ? 'tasks'
+                  : 'idle';
+
+    const lane: 'main' | 'worker' | 'hybrid' | undefined =
+      totalBg > 0 && agent.isRunning
+        ? 'hybrid'
+        : totalBg > 0
+          ? 'worker'
+          : agent.isRunning || liveStep
+            ? 'main'
+            : undefined;
+
+    const workerModel = liveWorkers.find((w) => w.model && w.model.trim())?.model?.trim();
+
     const phase: 'idle' | 'waiting' | 'working' | 'blocked' =
-      blocked > 0 ? 'blocked' : agent.isRunning || runningWorkers > 0 ? 'working' : open > 0 ? 'waiting' : 'idle';
+      isNeedsYou || blocked > 0
+        ? 'blocked'
+        : agent.isRunning || totalBg > 0 || goal?.status === 'active'
+          ? 'working'
+          : open > 0 || plan?.status === 'planning'
+            ? 'waiting'
+            : 'idle';
+
     const leadTask = pickLeadOpenTask(tasks);
+    const liveStepLabel =
+      liveStepFromHook?.label?.trim() ||
+      (liveStep
+        ? formatSemanticToolStep(liveStep.toolName ?? '', liveStep.detail, 'zh')
+        : '');
+
+    const currentStep = (() => {
+      if (pendingApprovals > 0) return `待确认操作（${pendingApprovals}）`;
+      if (plan?.status === 'awaiting_approval') {
+        return formatTaskShortTitle(plan.title ? `计划待确认：${plan.title}` : '计划待确认', 48);
+      }
+      if (goal?.status === 'blocked') {
+        return formatTaskShortTitle(goal.blockReason || goal.objective || '目标受阻', 48);
+      }
+      if (agent.awaitingUserResponse != null) return '等待你的回复';
+      if (liveStepLabel && agent.isRunning) return formatTaskShortTitle(liveStepLabel, 48);
+      if (liveWorkers.length > 0) {
+        return formatTaskShortTitle(liveWorkers[0]!.lastActivity || liveWorkers[0]!.title, 48);
+      }
+      if (runningJobsList.length > 0) {
+        return formatTaskShortTitle(runningJobsList[0]!.command, 48);
+      }
+      if (goal?.status === 'active') {
+        return formatTaskShortTitle(goal.objective, 48);
+      }
+      if (plan?.status === 'planning') {
+        return formatTaskShortTitle(plan.title || '正在制定计划', 48);
+      }
+      if (leadTask) return formatTaskShortTitle(leadTask.title, 48);
+      return '';
+    })();
+
     const shortTitle = leadTask
       ? formatTaskShortTitle(leadTask.title, 36)
-      : liveWorkers.length > 0
-        ? formatTaskShortTitle(liveWorkers[0]!.title, 36)
-        : '';
+      : planActive && plan?.title
+        ? formatTaskShortTitle(plan.title, 36)
+        : goalActive && goal?.objective
+          ? formatTaskShortTitle(goal.objective, 36)
+          : liveWorkers.length > 0
+            ? formatTaskShortTitle(liveWorkers[0]!.title, 36)
+            : runningJobsList.length > 0
+              ? formatTaskShortTitle(runningJobsList[0]!.command, 36)
+              : liveStepLabel
+                ? formatTaskShortTitle(liveStepLabel, 36)
+                : '';
+
     const summary = shortTitle
       ? shortTitle
-      : hasOpenTasks
-        ? `${done}/${total} tasks done${blocked > 0 ? ` (${blocked} for review)` : ''}`
-        : runningWorkers > 0
-          ? `${runningWorkers} background worker${runningWorkers > 1 ? 's' : ''} running`
-          : agent.isRunning
-            ? 'Working'
-            : 'Idle';
-    const activeProgress =
-      hasOpenTasks || runningWorkers > 0
-        ? {
-            ...(shortTitle ? { title: shortTitle } : {}),
-            summary,
-            phase,
-            done,
-            total,
-            open,
-            blocked,
-            runningWorkers,
-          }
-        : null;
+      : currentStep
+        ? currentStep
+        : hasOpenTasks
+          ? `${done}/${total} tasks done${blocked > 0 ? ` (${blocked} for review)` : ''}`
+          : totalBg > 0
+            ? `${totalBg} background task${totalBg > 1 ? 's' : ''} running`
+            : agent.isRunning
+              ? 'Working'
+              : 'Idle';
+
+    const shouldPersist =
+      hasOpenTasks ||
+      totalBg > 0 ||
+      Boolean(liveStep) ||
+      pendingApprovals > 0 ||
+      planActive ||
+      goalActive;
+
+    const nowForPreview = Date.now();
+    const workersPreview = [
+      ...liveWorkers.map((w) => {
+        const rawAct = (w.lastActivity ?? '').trim();
+        const isRawToken =
+          /^[a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+)+$/.test(rawAct) ||
+          /^(?:computer|box|cua|oasis|mcp)[_a-zA-Z0-9.:-]*$/i.test(rawAct);
+        const cleanActivity = rawAct
+          ? isRawToken
+            ? formatSemanticToolStep(rawAct, undefined, 'zh')
+            : formatTaskShortTitle(rawAct, 40)
+          : undefined;
+        return {
+          id: w.workId,
+          title: formatTaskShortTitle(w.title, 44) || '子代理任务',
+          ...(cleanActivity ? { activity: cleanActivity } : {}),
+          ...(w.model && w.model.trim() ? { model: w.model.trim() } : {}),
+          ...(Number.isFinite(w.toolCallCount) ? { steps: Math.max(0, Math.floor(w.toolCallCount)) } : {}),
+          startedAtMs:
+            typeof w.startedAtMs === 'number' && Number.isFinite(w.startedAtMs)
+              ? w.startedAtMs
+              : Math.max(0, nowForPreview - Math.max(0, w.elapsedMs)),
+          kind: 'subagent' as const,
+        };
+      }),
+      ...runningJobsList.map((j) => ({
+        id: j.jobId,
+        title: formatTaskShortTitle(j.command, 44) || '后台命令',
+        activity: formatSemanticToolStep('box_exec', j.command, 'zh'),
+        startedAtMs: j.startedAtMs,
+        kind: 'job' as const,
+      })),
+    ].slice(0, 4);
+
+    const activeProgress = shouldPersist
+      ? {
+          ...(shortTitle ? { title: shortTitle } : {}),
+          summary,
+          ...(currentStep ? { currentStep } : {}),
+          phase,
+          kind,
+          ...(lane ? { lane } : {}),
+          ...(workerModel ? { workerModel } : {}),
+          done,
+          total,
+          open,
+          blocked,
+          runningWorkers,
+          ...(runningJobs > 0 ? { runningJobs } : {}),
+          ...(pendingApprovals > 0 ? { pendingApprovals } : {}),
+          ...(plan && plan.status !== 'inactive'
+            ? { planStatus: plan.status, ...(plan.title ? { planTitle: plan.title } : {}) }
+            : {}),
+          ...(goal
+            ? {
+                goalStatus: goal.status,
+                ...(goal.objective ? { goalObjective: goal.objective } : {}),
+                goalRound: goal.roundsCompleted,
+                goalMaxRounds: goal.maxRounds,
+              }
+            : {}),
+          ...(touchedFilesCount > 0 ? { touchedFilesCount } : {}),
+          ...(lastVerificationPassed !== null ? { lastVerificationPassed } : {}),
+          ...(liveStep ? { liveStep } : {}),
+          ...(workersPreview.length > 0 ? { workersPreview } : {}),
+        }
+      : null;
     this.updateAgentFields(agentId, { activeProgress });
     return activeProgress;
   }
@@ -2563,6 +3188,43 @@ export class HostDatabase {
     const tasks = this.listAgentTasks(agentId);
     const activeProgress = this.recomputeActiveProgress(agentId);
     const workers = this.getLiveWorkersForAgent?.(agentId) ?? [];
+    const backgroundJobs = this.getLiveBackgroundJobsForAgent?.(agentId) ?? [];
+    let plan: ReturnType<HostDatabase['getAgentPlan']> = null;
+    let goal: ReturnType<HostDatabase['getAgentGoal']> = null;
+    let workingState: ReturnType<HostDatabase['getAgentWorkingState']> = null;
+    let pendingApprovalsCount = 0;
+    let fileSnapshotsCount = 0;
+    try {
+      plan = this.getAgentPlan(agentId);
+    } catch {
+      plan = null;
+    }
+    try {
+      goal = this.getAgentGoal(agentId);
+    } catch {
+      goal = null;
+    }
+    try {
+      workingState = this.getAgentWorkingState(agentId);
+    } catch {
+      workingState = null;
+    }
+    try {
+      const pRow = this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM approvals WHERE agent_id = ? AND status = 'pending'")
+        .get(agentId) as { cnt?: number } | undefined;
+      pendingApprovalsCount = Math.max(0, Number(pRow?.cnt ?? 0));
+    } catch {
+      pendingApprovalsCount = 0;
+    }
+    try {
+      const sRow = this.db
+        .prepare('SELECT COUNT(*) AS cnt FROM turn_file_snapshots WHERE agent_id = ?')
+        .get(agentId) as { cnt?: number } | undefined;
+      fileSnapshotsCount = Math.max(0, Number(sRow?.cnt ?? 0));
+    } catch {
+      fileSnapshotsCount = 0;
+    }
     const activity = tasks.slice(0, 10).map((t) => ({
       kind: 'task',
       label: `${t.title} (${t.status})`,
@@ -2575,6 +3237,12 @@ export class HostDatabase {
       activeProgress,
       tasks,
       workers,
+      backgroundJobs,
+      plan,
+      goal,
+      workingState,
+      pendingApprovalsCount,
+      fileSnapshotsCount,
       activity,
     };
   }
@@ -3142,6 +3810,7 @@ export class HostDatabase {
     createdAtMs?: number;
     userId: string;
     agentId: string;
+    subagentId?: string;
     providerId: string;
     profileId: string;
     model: string;
@@ -3162,16 +3831,18 @@ export class HostDatabase {
       typeof entry.createdAtMs === 'number' && Number.isFinite(entry.createdAtMs)
         ? Math.floor(entry.createdAtMs)
         : Date.now();
+    const subagentId = entry.subagentId?.trim() || null;
     this.db
       .prepare(
         `INSERT OR IGNORE INTO usage_ledger
-         (id, user_id, agent_id, provider_id, profile_id, model, kind, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, ttft_ms, generation_ms, created_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, user_id, agent_id, subagent_id, provider_id, profile_id, model, kind, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, ttft_ms, generation_ms, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         entry.userId,
         entry.agentId,
+        subagentId,
         entry.providerId,
         entry.profileId,
         entry.model,
@@ -3190,13 +3861,14 @@ export class HostDatabase {
     this.db
       .prepare(
         `INSERT OR IGNORE INTO token_usage_events
-         (id, user_id, agent_id, provider_id, profile_id, model, kind, status, input_tokens, output_tokens, cached_tokens, reasoning_tokens, latency_ms, ttft_ms, generation_ms, cost_usd, created_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, user_id, agent_id, subagent_id, provider_id, profile_id, model, kind, status, input_tokens, output_tokens, cached_tokens, reasoning_tokens, latency_ms, ttft_ms, generation_ms, cost_usd, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         entry.userId,
         entry.agentId,
+        subagentId,
         entry.providerId,
         entry.profileId,
         entry.model,
@@ -3212,6 +3884,67 @@ export class HostDatabase {
         entry.costUsd ?? null,
         createdAtMs,
       );
+  }
+
+  getSubagentUsageTotals(agentId: string): Map<
+    string,
+    {
+      totalTokens: number;
+      inputTokens: number;
+      outputTokens: number;
+      cachedTokens: number;
+      costUsd: number;
+      requests: number;
+    }
+  > {
+    const out = new Map<
+      string,
+      {
+        totalTokens: number;
+        inputTokens: number;
+        outputTokens: number;
+        cachedTokens: number;
+        costUsd: number;
+        requests: number;
+      }
+    >();
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT subagent_id,
+                  COUNT(*) AS reqs,
+                  SUM(input_tokens) AS inp,
+                  SUM(output_tokens) AS outp,
+                  SUM(cached_tokens) AS cached,
+                  SUM(COALESCE(cost_usd, 0)) AS cost
+           FROM token_usage_events
+           WHERE agent_id = ? AND subagent_id IS NOT NULL AND subagent_id != ''
+           GROUP BY subagent_id`,
+        )
+        .all(agentId) as Array<{
+          subagent_id: string;
+          reqs: number;
+          inp: number;
+          outp: number;
+          cached: number;
+          cost: number;
+        }>;
+      for (const r of rows) {
+        const inputTokens = Number(r.inp ?? 0);
+        const outputTokens = Number(r.outp ?? 0);
+        out.set(String(r.subagent_id), {
+          totalTokens: inputTokens + outputTokens,
+          inputTokens,
+          outputTokens,
+          cachedTokens: Number(r.cached ?? 0),
+          costUsd: Number(r.cost ?? 0),
+          requests: Number(r.reqs ?? 0),
+        });
+      }
+    } catch {
+      // Older DB without column
+    }
+    return out;
   }
 
   /* --------------------------- Activity Inbox ---------------------------- */
@@ -3580,4 +4313,695 @@ export class HostDatabase {
       .get(providerId, sinceMs) as { spend_usd?: number } | undefined;
     return Number(row?.spend_usd ?? 0);
   }
+
+  /* ------------------------ Subagent Sessions (Durable) ------------------------ */
+
+  private mapSubagentSessionRow(r: Record<string, unknown>): SubagentSessionRow {
+    return {
+      id: String(r.id),
+      parentAgentId: String(r.parent_agent_id),
+      conversationAgentId: String(r.conversation_agent_id),
+      subagentType: String(r.subagent_type),
+      prompt: String(r.prompt),
+      status: String(r.status),
+      ...(r.model ? { model: String(r.model) } : {}),
+      messagesJson: String(r.messages_json ?? '[]'),
+      ...(r.result !== null && r.result !== undefined ? { result: String(r.result) } : {}),
+      ...(r.error !== null && r.error !== undefined ? { error: String(r.error) } : {}),
+      stepsCompleted: Number(r.steps_completed ?? 0),
+      tokensUsed: Number(r.tokens_used ?? 0),
+      ...(r.worktree_path ? { worktreePath: String(r.worktree_path) } : {}),
+      ...(r.worktree_branch ? { worktreeBranch: String(r.worktree_branch) } : {}),
+      ...(r.base_commit ? { baseCommit: String(r.base_commit) } : {}),
+      background: Boolean(r.background),
+      startedAtMs: Number(r.started_at_ms ?? 0),
+      ...(r.ended_at_ms !== null && r.ended_at_ms !== undefined ? { endedAtMs: Number(r.ended_at_ms) } : {}),
+      updatedAtMs: Number(r.updated_at_ms ?? 0),
+    };
+  }
+
+  upsertSubagentSession(row: Omit<SubagentSessionRow, 'updatedAtMs'> & { updatedAtMs?: number }): SubagentSessionRow {
+    const now = row.updatedAtMs ?? Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO subagent_sessions (
+          id, parent_agent_id, conversation_agent_id, subagent_type, prompt, status, model,
+          messages_json, result, error, steps_completed, tokens_used,
+          worktree_path, worktree_branch, base_commit, background,
+          started_at_ms, ended_at_ms, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          status = excluded.status,
+          model = COALESCE(excluded.model, subagent_sessions.model),
+          messages_json = excluded.messages_json,
+          result = excluded.result,
+          error = excluded.error,
+          steps_completed = excluded.steps_completed,
+          tokens_used = excluded.tokens_used,
+          worktree_path = COALESCE(excluded.worktree_path, subagent_sessions.worktree_path),
+          worktree_branch = COALESCE(excluded.worktree_branch, subagent_sessions.worktree_branch),
+          base_commit = COALESCE(excluded.base_commit, subagent_sessions.base_commit),
+          ended_at_ms = excluded.ended_at_ms,
+          updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(
+        row.id,
+        row.parentAgentId,
+        row.conversationAgentId,
+        row.subagentType,
+        row.prompt,
+        row.status,
+        row.model ?? null,
+        row.messagesJson ?? '[]',
+        row.result ?? null,
+        row.error ?? null,
+        row.stepsCompleted,
+        row.tokensUsed,
+        row.worktreePath ?? null,
+        row.worktreeBranch ?? null,
+        row.baseCommit ?? null,
+        row.background ? 1 : 0,
+        row.startedAtMs,
+        row.endedAtMs ?? null,
+        now,
+      );
+    return this.getSubagentSession(row.id)!;
+  }
+
+  getSubagentSession(id: string): SubagentSessionRow | null {
+    const r = this.db.prepare('SELECT * FROM subagent_sessions WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return r ? this.mapSubagentSessionRow(r) : null;
+  }
+
+  listSubagentSessionsForParent(parentAgentId: string, limit = 50): SubagentSessionRow[] {
+    const rows = this.db
+      .prepare('SELECT * FROM subagent_sessions WHERE parent_agent_id = ? ORDER BY started_at_ms DESC LIMIT ?')
+      .all(parentAgentId, Math.max(1, Math.min(200, limit))) as Record<string, unknown>[];
+    return rows.map((r) => this.mapSubagentSessionRow(r));
+  }
+
+  listSubagentSessionsForConversation(conversationAgentId: string, limit = 50): SubagentSessionRow[] {
+    const rows = this.db
+      .prepare('SELECT * FROM subagent_sessions WHERE conversation_agent_id = ? ORDER BY started_at_ms DESC LIMIT ?')
+      .all(conversationAgentId, Math.max(1, Math.min(200, limit))) as Record<string, unknown>[];
+    return rows.map((r) => this.mapSubagentSessionRow(r));
+  }
+
+  deleteSubagentSession(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM subagent_sessions WHERE id = ?').run(id);
+    return res.changes > 0;
+  }
+
+  pruneOldSubagentSessions(parentAgentId: string, keep = 50): number {
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM subagent_sessions
+         WHERE parent_agent_id = ? AND status != 'running'
+         ORDER BY COALESCE(ended_at_ms, updated_at_ms) DESC
+         LIMIT -1 OFFSET ?`,
+      )
+      .all(parentAgentId, Math.max(5, keep)) as Array<{ id: string }>;
+    if (rows.length === 0) return 0;
+    const del = this.db.prepare('DELETE FROM subagent_sessions WHERE id = ?');
+    for (const r of rows) del.run(r.id);
+    return rows.length;
+  }
+
+  /* ----------------------------- Shared Team Tasks ----------------------------- */
+
+  private mapTeamTaskRow(r: Record<string, unknown>): TeamTaskRow {
+    return {
+      id: String(r.id),
+      conversationAgentId: String(r.conversation_agent_id),
+      title: String(r.title),
+      description: String(r.description ?? ''),
+      status: String(r.status) as TeamTaskRow['status'],
+      ownerId: r.owner_id ? String(r.owner_id) : null,
+      dependsOn: safeJsonParse<string[]>(String(r.depends_on_json ?? '[]'), []),
+      result: r.result !== null && r.result !== undefined ? String(r.result) : null,
+      version: Number(r.version ?? 1),
+      createdAtMs: Number(r.created_at_ms ?? 0),
+      updatedAtMs: Number(r.updated_at_ms ?? 0),
+    };
+  }
+
+  createTeamTask(params: {
+    conversationAgentId: string;
+    title: string;
+    description?: string;
+    dependsOn?: string[];
+  }): TeamTaskRow {
+    const id = `tt-${uuid().slice(0, 8)}`;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO team_tasks (
+          id, conversation_agent_id, title, description, status, owner_id, depends_on_json, result, version, created_at_ms, updated_at_ms
+        ) VALUES (?, ?, ?, ?, 'open', NULL, ?, NULL, 1, ?, ?)`,
+      )
+      .run(
+        id,
+        params.conversationAgentId,
+        params.title.trim(),
+        (params.description ?? '').trim(),
+        JSON.stringify(params.dependsOn ?? []),
+        now,
+        now,
+      );
+    const row = this.db.prepare('SELECT * FROM team_tasks WHERE id = ?').get(id) as Record<string, unknown>;
+    return this.mapTeamTaskRow(row);
+  }
+
+  listTeamTasks(conversationAgentId: string): TeamTaskRow[] {
+    const rows = this.db
+      .prepare('SELECT * FROM team_tasks WHERE conversation_agent_id = ? ORDER BY created_at_ms ASC')
+      .all(conversationAgentId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapTeamTaskRow(r));
+  }
+
+  claimTeamTask(
+    conversationAgentId: string,
+    taskId: string,
+    ownerId: string,
+    expectedVersion?: number,
+  ): { ok: boolean; task?: TeamTaskRow; error?: string } {
+    const now = Date.now();
+    const res =
+      expectedVersion !== undefined
+        ? this.db
+            .prepare(
+              `UPDATE team_tasks SET status = 'claimed', owner_id = ?, version = version + 1, updated_at_ms = ?
+               WHERE id = ? AND conversation_agent_id = ? AND status = 'open' AND version = ?`,
+            )
+            .run(ownerId, now, taskId, conversationAgentId, expectedVersion)
+        : this.db
+            .prepare(
+              `UPDATE team_tasks SET status = 'claimed', owner_id = ?, version = version + 1, updated_at_ms = ?
+               WHERE id = ? AND conversation_agent_id = ? AND status = 'open'`,
+            )
+            .run(ownerId, now, taskId, conversationAgentId);
+    const row = this.db
+      .prepare('SELECT * FROM team_tasks WHERE id = ? AND conversation_agent_id = ?')
+      .get(taskId, conversationAgentId) as Record<string, unknown> | undefined;
+    if (!row) return { ok: false, error: `Team task not found: ${taskId}` };
+    if (res.changes === 0) {
+      return { ok: false, error: 'Task is not open or version conflict', task: this.mapTeamTaskRow(row) };
+    }
+    return { ok: true, task: this.mapTeamTaskRow(row) };
+  }
+
+  completeTeamTask(
+    conversationAgentId: string,
+    taskId: string,
+    result?: string,
+  ): { ok: boolean; task?: TeamTaskRow; error?: string } {
+    const now = Date.now();
+    const res = this.db
+      .prepare(
+        `UPDATE team_tasks SET status = 'done', result = ?, version = version + 1, updated_at_ms = ?
+         WHERE id = ? AND conversation_agent_id = ?`,
+      )
+      .run(result ?? null, now, taskId, conversationAgentId);
+    if (res.changes === 0) return { ok: false, error: `Team task not found: ${taskId}` };
+    const row = this.db
+      .prepare('SELECT * FROM team_tasks WHERE id = ? AND conversation_agent_id = ?')
+      .get(taskId, conversationAgentId) as Record<string, unknown>;
+    return { ok: true, task: this.mapTeamTaskRow(row) };
+  }
+
+  blockTeamTask(
+    conversationAgentId: string,
+    taskId: string,
+    reason?: string,
+  ): { ok: boolean; task?: TeamTaskRow; error?: string } {
+    const now = Date.now();
+    const res = this.db
+      .prepare(
+        `UPDATE team_tasks SET status = 'blocked', result = ?, version = version + 1, updated_at_ms = ?
+         WHERE id = ? AND conversation_agent_id = ?`,
+      )
+      .run(reason ?? null, now, taskId, conversationAgentId);
+    if (res.changes === 0) return { ok: false, error: `Team task not found: ${taskId}` };
+    const row = this.db
+      .prepare('SELECT * FROM team_tasks WHERE id = ? AND conversation_agent_id = ?')
+      .get(taskId, conversationAgentId) as Record<string, unknown>;
+    return { ok: true, task: this.mapTeamTaskRow(row) };
+  }
+
+  /* -------------------------------- Agent Plans -------------------------------- */
+
+  getAgentPlan(agentId: string): {
+    agentId: string;
+    status: 'inactive' | 'planning' | 'awaiting_approval' | 'approved' | 'rejected';
+    title: string;
+    content: string;
+    feedback: string;
+    version: number;
+    updatedAtMs: number;
+  } | null {
+    const r = this.db.prepare('SELECT * FROM agent_plans WHERE agent_id = ?').get(agentId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!r) return null;
+    return {
+      agentId: String(r.agent_id),
+      status: String(r.status) as 'inactive' | 'planning' | 'awaiting_approval' | 'approved' | 'rejected',
+      title: String(r.title ?? ''),
+      content: String(r.content ?? ''),
+      feedback: String(r.feedback ?? ''),
+      version: Number(r.version ?? 1),
+      updatedAtMs: Number(r.updated_at_ms ?? 0),
+    };
+  }
+
+  upsertAgentPlan(plan: {
+    agentId: string;
+    status: 'inactive' | 'planning' | 'awaiting_approval' | 'approved' | 'rejected';
+    title: string;
+    content: string;
+    feedback: string;
+    version: number;
+    updatedAtMs: number;
+  }) {
+    this.db
+      .prepare(
+        `INSERT INTO agent_plans (agent_id, status, title, content, feedback, version, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(agent_id) DO UPDATE SET
+           status = excluded.status,
+           title = excluded.title,
+           content = excluded.content,
+           feedback = excluded.feedback,
+           version = excluded.version,
+           updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(plan.agentId, plan.status, plan.title, plan.content, plan.feedback, plan.version, plan.updatedAtMs);
+    return plan;
+  }
+
+  /* --------------------------- Agent Working State ----------------------------- */
+
+  getAgentWorkingState(agentId: string): {
+    touchedFiles: string[];
+    verifications: Array<{ command: string; passed: boolean; summary: string; atMs: number }>;
+    keyDecisions: string[];
+    activeConstraints: string[];
+    updatedAtMs?: number;
+  } | null {
+    const r = this.db
+      .prepare('SELECT state_json, updated_at_ms FROM agent_working_states WHERE agent_id = ?')
+      .get(agentId) as { state_json?: string; updated_at_ms?: number } | undefined;
+    if (!r?.state_json) return null;
+    const parsed = safeJsonParse<{
+      touchedFiles: string[];
+      verifications: Array<{ command: string; passed: boolean; summary: string; atMs: number }>;
+      keyDecisions: string[];
+      activeConstraints: string[];
+    } | null>(r.state_json, null);
+    if (!parsed) return null;
+    return {
+      ...parsed,
+      ...(typeof r.updated_at_ms === 'number' ? { updatedAtMs: r.updated_at_ms } : {}),
+    };
+  }
+
+  upsertAgentWorkingState(
+    agentId: string,
+    state: {
+      touchedFiles: string[];
+      verifications: Array<{ command: string; passed: boolean; summary: string; atMs: number }>;
+      keyDecisions: string[];
+      activeConstraints: string[];
+    },
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO agent_working_states (agent_id, state_json, updated_at_ms)
+         VALUES (?, ?, ?)
+         ON CONFLICT(agent_id) DO UPDATE SET
+           state_json = excluded.state_json,
+           updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(agentId, JSON.stringify(state), Date.now());
+  }
+
+  /* -------------------------------- Agent Goals -------------------------------- */
+
+  getAgentGoal(agentId: string): {
+    agentId: string;
+    objective: string;
+    acceptanceCriteria: string;
+    status: 'active' | 'paused' | 'completed' | 'blocked';
+    mode: 'same_session' | 'ralph_fresh';
+    roundsCompleted: number;
+    maxRounds: number;
+    tokensUsed: number;
+    maxTokenBudget: number | null;
+    consecutiveNoProgress: number;
+    consecutiveErrors: number;
+    lastProgressFingerprint: string;
+    lastHandoff: string;
+    blockCode: string | null;
+    blockReason: string | null;
+    version: number;
+    updatedAtMs: number;
+  } | null {
+    const r = this.db.prepare('SELECT * FROM agent_goals WHERE agent_id = ?').get(agentId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!r) return null;
+    return {
+      agentId: String(r.agent_id),
+      objective: String(r.objective),
+      acceptanceCriteria: String(r.acceptance_criteria ?? ''),
+      status: String(r.status) as 'active' | 'paused' | 'completed' | 'blocked',
+      mode: String(r.mode) as 'same_session' | 'ralph_fresh',
+      roundsCompleted: Number(r.rounds_completed ?? 0),
+      maxRounds: Number(r.max_rounds ?? 64),
+      tokensUsed: Number(r.tokens_used ?? 0),
+      maxTokenBudget:
+        r.max_token_budget !== null && r.max_token_budget !== undefined ? Number(r.max_token_budget) : null,
+      consecutiveNoProgress: Number(r.consecutive_no_progress ?? 0),
+      consecutiveErrors: Number(r.consecutive_errors ?? 0),
+      lastProgressFingerprint: String(r.last_progress_fingerprint ?? ''),
+      lastHandoff: String(r.last_handoff ?? ''),
+      blockCode: r.block_code ? String(r.block_code) : null,
+      blockReason: r.block_reason ? String(r.block_reason) : null,
+      version: Number(r.version ?? 1),
+      updatedAtMs: Number(r.updated_at_ms ?? 0),
+    };
+  }
+
+  upsertAgentGoal(goal: {
+    agentId: string;
+    objective: string;
+    acceptanceCriteria: string;
+    status: 'active' | 'paused' | 'completed' | 'blocked';
+    mode: 'same_session' | 'ralph_fresh';
+    roundsCompleted: number;
+    maxRounds: number;
+    tokensUsed: number;
+    maxTokenBudget: number | null;
+    consecutiveNoProgress: number;
+    consecutiveErrors: number;
+    lastProgressFingerprint: string;
+    lastHandoff: string;
+    blockCode: string | null;
+    blockReason: string | null;
+    version: number;
+    updatedAtMs: number;
+  }) {
+    this.db
+      .prepare(
+        `INSERT INTO agent_goals (
+          agent_id, objective, acceptance_criteria, status, mode, rounds_completed, max_rounds,
+          tokens_used, max_token_budget, consecutive_no_progress, consecutive_errors,
+          last_progress_fingerprint, last_handoff, block_code, block_reason, version, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(agent_id) DO UPDATE SET
+          objective = excluded.objective,
+          acceptance_criteria = excluded.acceptance_criteria,
+          status = excluded.status,
+          mode = excluded.mode,
+          rounds_completed = excluded.rounds_completed,
+          max_rounds = excluded.max_rounds,
+          tokens_used = excluded.tokens_used,
+          max_token_budget = excluded.max_token_budget,
+          consecutive_no_progress = excluded.consecutive_no_progress,
+          consecutive_errors = excluded.consecutive_errors,
+          last_progress_fingerprint = excluded.last_progress_fingerprint,
+          last_handoff = excluded.last_handoff,
+          block_code = excluded.block_code,
+          block_reason = excluded.block_reason,
+          version = excluded.version,
+          updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(
+        goal.agentId,
+        goal.objective,
+        goal.acceptanceCriteria,
+        goal.status,
+        goal.mode,
+        goal.roundsCompleted,
+        goal.maxRounds,
+        goal.tokensUsed,
+        goal.maxTokenBudget,
+        goal.consecutiveNoProgress,
+        goal.consecutiveErrors,
+        goal.lastProgressFingerprint,
+        goal.lastHandoff,
+        goal.blockCode,
+        goal.blockReason,
+        goal.version,
+        goal.updatedAtMs,
+      );
+    return goal;
+  }
+
+  clearAgentGoal(agentId: string): void {
+    this.db.prepare('DELETE FROM agent_goals WHERE agent_id = ?').run(agentId);
+  }
+
+  /* --------------------------- Hybrid Memory Items ----------------------------- */
+
+  private mapMemoryItemRow(r: Record<string, unknown>): MemoryItemRow {
+    return {
+      id: String(r.id),
+      scope: String(r.scope) as 'agent' | 'user',
+      ownerId: String(r.owner_id),
+      title: String(r.title ?? ''),
+      content: String(r.content ?? ''),
+      tags: safeJsonParse<string[]>(String(r.tags_json ?? '[]'), []),
+      importance: Number(r.importance ?? 1.0),
+      pinned: Boolean(r.pinned),
+      source: String(r.source ?? 'manual'),
+      contentHash: String(r.content_hash ?? ''),
+      createdAtMs: Number(r.created_at_ms ?? 0),
+      updatedAtMs: Number(r.updated_at_ms ?? 0),
+    };
+  }
+
+  upsertMemoryItem(params: {
+    scope: 'agent' | 'user';
+    ownerId: string;
+    title: string;
+    content: string;
+    tags: string[];
+    importance: number;
+    pinned: boolean;
+    source: string;
+    contentHash: string;
+  }): MemoryItemRow {
+    const now = Date.now();
+    const existing = this.db
+      .prepare('SELECT * FROM memory_items WHERE scope = ? AND owner_id = ? AND content_hash = ?')
+      .get(params.scope, params.ownerId, params.contentHash) as Record<string, unknown> | undefined;
+    const id = existing ? String(existing.id) : `mem-${uuid().slice(0, 10)}`;
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE memory_items
+           SET title = ?, content = ?, tags_json = ?, importance = MAX(importance, ?), pinned = MAX(pinned, ?), updated_at_ms = ?
+           WHERE id = ?`,
+        )
+        .run(
+          params.title || String(existing.title ?? ''),
+          params.content,
+          JSON.stringify(params.tags),
+          params.importance,
+          params.pinned ? 1 : 0,
+          now,
+          id,
+        );
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO memory_items (
+            id, scope, owner_id, title, content, tags_json, importance, pinned, source, content_hash, created_at_ms, updated_at_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          params.scope,
+          params.ownerId,
+          params.title,
+          params.content,
+          JSON.stringify(params.tags),
+          params.importance,
+          params.pinned ? 1 : 0,
+          params.source,
+          params.contentHash,
+          now,
+          now,
+        );
+    }
+    try {
+      this.db.prepare('DELETE FROM memory_items_fts WHERE item_id = ?').run(id);
+      this.db
+        .prepare(
+          'INSERT INTO memory_items_fts (item_id, scope, owner_id, title, content, tags) VALUES (?, ?, ?, ?, ?, ?)',
+        )
+        .run(id, params.scope, params.ownerId, params.title, params.content, params.tags.join(' '));
+    } catch {
+      // FTS5 may be unavailable; ignore cleanly.
+    }
+    const row = this.db.prepare('SELECT * FROM memory_items WHERE id = ?').get(id) as Record<string, unknown>;
+    return this.mapMemoryItemRow(row);
+  }
+
+  listMemoryItemsForOwners(
+    owners: Array<{ scope: 'agent' | 'user'; ownerId: string }>,
+    limit = 250,
+  ): MemoryItemRow[] {
+    if (owners.length === 0) return [];
+    const clauses = owners.map(() => '(scope = ? AND owner_id = ?)').join(' OR ');
+    const params: unknown[] = [];
+    for (const o of owners) {
+      params.push(o.scope, o.ownerId);
+    }
+    params.push(Math.max(1, Math.min(500, limit)));
+    const rows = this.db
+      .prepare(`SELECT * FROM memory_items WHERE ${clauses} ORDER BY pinned DESC, updated_at_ms DESC LIMIT ?`)
+      .all(...params) as Record<string, unknown>[];
+    return rows.map((r) => this.mapMemoryItemRow(r));
+  }
+
+  searchMemoryItemsFts(
+    owners: Array<{ scope: 'agent' | 'user'; ownerId: string }>,
+    query: string,
+    limit = 60,
+  ): Map<string, number> {
+    const out = new Map<string, number>();
+    if (owners.length === 0 || !query.trim()) return out;
+    const tokens = query
+      .replace(/["'*()^~:-]/g, ' ')
+      .split(/\s+/)
+      .filter((t) => t.length >= 2)
+      .slice(0, 8);
+    if (tokens.length === 0) return out;
+    const matchExpr = tokens.map((t) => `"${t}"*`).join(' OR ');
+    const clauses = owners.map(() => '(scope = ? AND owner_id = ?)').join(' OR ');
+    const params: unknown[] = [matchExpr];
+    for (const o of owners) params.push(o.scope, o.ownerId);
+    params.push(Math.max(1, Math.min(100, limit)));
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT item_id, bm25(memory_items_fts) AS rank
+           FROM memory_items_fts
+           WHERE memory_items_fts MATCH ? AND (${clauses})
+           ORDER BY rank ASC
+           LIMIT ?`,
+        )
+        .all(...params) as Array<{ item_id: string; rank: number }>;
+      for (const r of rows) {
+        const normalized = 1 / (1 + Math.abs(Number(r.rank ?? 0)));
+        out.set(String(r.item_id), normalized);
+      }
+    } catch {
+      // Fallback gracefully if FTS5 query syntax or extension unavailable
+    }
+    return out;
+  }
+
+  /* --------------------------- Turn File Snapshots --------------------------- */
+
+  recordTurnFileSnapshot(row: TurnFileSnapshotRow): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO turn_file_snapshots
+           (id, agent_id, request_id, file_path, existed, before_content_b64, before_sha256, after_sha256, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        row.id,
+        row.agentId,
+        row.requestId,
+        row.filePath,
+        row.existed ? 1 : 0,
+        row.beforeContentB64 ?? null,
+        row.beforeSha256 ?? null,
+        row.afterSha256 ?? null,
+        row.createdAtMs,
+      );
+  }
+
+  listTurnFileSnapshots(agentId: string, limit = 100): TurnFileSnapshotRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, agent_id, request_id, file_path, existed, before_content_b64, before_sha256, after_sha256, created_at_ms
+         FROM turn_file_snapshots
+         WHERE agent_id = ?
+         ORDER BY created_at_ms DESC
+         LIMIT ?`,
+      )
+      .all(agentId, Math.max(1, Math.min(500, Math.floor(limit)))) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      agentId: String(r.agent_id),
+      requestId: String(r.request_id),
+      filePath: String(r.file_path),
+      existed: Number(r.existed ?? 0) === 1,
+      beforeContentB64: r.before_content_b64 == null ? null : String(r.before_content_b64),
+      beforeSha256: r.before_sha256 == null ? null : String(r.before_sha256),
+      afterSha256: r.after_sha256 == null ? null : String(r.after_sha256),
+      createdAtMs: Number(r.created_at_ms ?? 0),
+    }));
+  }
+
+  listTurnFileSnapshotsForRequests(
+    agentId: string,
+    requestIds: readonly string[],
+  ): TurnFileSnapshotRow[] {
+    const unique = [...new Set(requestIds.map((x) => String(x).trim()).filter(Boolean))];
+    if (unique.length === 0) return [];
+    const placeholders = unique.map(() => '?').join(', ');
+    const rows = this.db
+      .prepare(
+        `SELECT id, agent_id, request_id, file_path, existed, before_content_b64, before_sha256, after_sha256, created_at_ms
+         FROM turn_file_snapshots
+         WHERE agent_id = ? AND request_id IN (${placeholders})
+         ORDER BY created_at_ms ASC`,
+      )
+      .all(agentId, ...unique) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      agentId: String(r.agent_id),
+      requestId: String(r.request_id),
+      filePath: String(r.file_path),
+      existed: Number(r.existed ?? 0) === 1,
+      beforeContentB64: r.before_content_b64 == null ? null : String(r.before_content_b64),
+      beforeSha256: r.before_sha256 == null ? null : String(r.before_sha256),
+      afterSha256: r.after_sha256 == null ? null : String(r.after_sha256),
+      createdAtMs: Number(r.created_at_ms ?? 0),
+    }));
+  }
+
+  deleteTurnFileSnapshots(agentId: string, ids?: readonly string[]): number {
+    if (!ids) {
+      const res = this.db.prepare('DELETE FROM turn_file_snapshots WHERE agent_id = ?').run(agentId);
+      return res.changes;
+    }
+    const unique = [...new Set(ids.filter(Boolean))];
+    if (unique.length === 0) return 0;
+    const placeholders = unique.map(() => '?').join(', ');
+    const res = this.db
+      .prepare(`DELETE FROM turn_file_snapshots WHERE agent_id = ? AND id IN (${placeholders})`)
+      .run(agentId, ...unique);
+    return res.changes;
+  }
+}
+
+export interface TurnFileSnapshotRow {
+  id: string;
+  agentId: string;
+  requestId: string;
+  filePath: string;
+  existed: boolean;
+  beforeContentB64: string | null;
+  beforeSha256: string | null;
+  afterSha256: string | null;
+  createdAtMs: number;
 }

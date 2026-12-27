@@ -190,6 +190,9 @@ struct UsageReportView: View {
                             emptyCard(palette: p)
                         } else {
                             kpiGrid(report: r, palette: p)
+                            if !r.roleBreakdown.isEmpty {
+                                roleBreakdownCard(report: r, palette: p)
+                            }
                             compositionCard(report: r, palette: p)
                             trendCard(report: r, palette: p)
                             breakdownCard(report: r, palette: p)
@@ -852,6 +855,15 @@ struct UsageReportView: View {
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(p.textPrimary)
                                 .lineLimit(1)
+                            if let subId = item.subagentId, !subId.isEmpty {
+                                Text("#\(String(subId.prefix(8)))")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(p.accent)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(p.accent.opacity(0.12))
+                                    .clipShape(Capsule())
+                            }
                             Spacer()
                             if let at = item.at {
                                 Text(String(at.prefix(19)).replacingOccurrences(of: "T", with: " "))
@@ -1015,6 +1027,58 @@ struct UsageReportView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(L10n.t("关闭", "Close")) { showFilterSheet = false }
+                }
+            }
+        }
+    }
+
+    private func roleBreakdownCard(report r: UsageReportV2, palette p: RokBotPalette) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L10n.t("按执行角色拆分对比", "By Execution Role"))
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(p.textSecondary)
+                .padding(.horizontal, 2)
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                ForEach(r.roleBreakdown) { rb in
+                    let selected = filters["role"] == rb.role
+                    Button {
+                        RokBotHaptics.tick()
+                        if selected {
+                            filters.removeValue(forKey: "role")
+                        } else {
+                            filters["role"] = rb.role
+                        }
+                        Task { await fetchReport(resetOffset: true) }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(isZh ? rb.labelZh : rb.labelEn)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(p.textSecondary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text("\(Int((rb.share * 100).rounded()))%")
+                                    .font(.system(size: 11).monospacedDigit())
+                                    .foregroundStyle(p.textMuted)
+                            }
+                            Text(UsageFormatting.formatCount(rb.totals.total, isZh: isZh))
+                                .font(.system(size: 16, weight: .bold).monospacedDigit())
+                                .foregroundStyle(p.textPrimary)
+                            HStack {
+                                Text("\(L10n.t("缓存", "Cache")) \(UsageFormatting.formatPercent(rb.totals.cacheHitRate))")
+                                    .foregroundStyle((rb.totals.cacheHitRate ?? 0) > 0 ? p.success : p.textMuted)
+                                Spacer()
+                                Text(UsageFormatting.formatDurationMs(rb.totals.avgDurationMs))
+                                    .foregroundStyle(p.textMuted)
+                            }
+                            .font(.system(size: 10.5).monospacedDigit())
+                        }
+                        .padding(11)
+                        .background(selected ? p.accent.opacity(0.12) : p.bgCard)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(selected ? p.accent : p.borderSubtle, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }

@@ -452,11 +452,35 @@ private struct ChatContentView: View {
     }
 
     private var resolvedTaskSubtitle: String {
-        if let prog = resolvedActiveProgress, prog.total > 0 {
-            return "\(prog.done)/\(prog.total) · \(isAgentActiveRunning ? L10n.t("后台运行中", "Running") : L10n.t("任务进度", "Progress"))"
+        if let prog = resolvedActiveProgress {
+            if prog.planStatus == "awaiting_approval" {
+                return L10n.t("待你确认 · 计划评审", "Needs you · Plan review")
+            }
+            if prog.pendingApprovals > 0 {
+                return L10n.t("待确认 (\(prog.pendingApprovals))", "Needs approval (\(prog.pendingApprovals))")
+            }
+            if prog.goalStatus == "blocked" {
+                return L10n.t("目标受阻", "Goal blocked")
+            }
+            let bgTotal = max(0, prog.runningWorkers) + max(0, prog.runningJobs)
+            if prog.lane == "worker" || (bgTotal > 0 && !isAgentActiveRunning) {
+                return L10n.t("后台子线程 · 主聊可用", "Background · Chat ready")
+            }
+            if bgTotal > 0 && isAgentActiveRunning {
+                return L10n.t("主聊 + 后台协同", "Main + Background")
+            }
+            if let stepIdx = prog.liveStepIndex, isAgentActiveRunning {
+                return L10n.t("第 \(stepIdx) 步", "Step \(stepIdx)")
+            }
+            if let maxR = prog.goalMaxRounds, maxR > 0, prog.goalStatus == "active" {
+                return L10n.t("目标 \(prog.goalRound ?? 0)/\(maxR)", "Goal \(prog.goalRound ?? 0)/\(maxR)")
+            }
+            if prog.total > 0 {
+                return "\(prog.done)/\(prog.total) · \(isAgentActiveRunning ? L10n.t("推进中", "Running") : L10n.t("任务进度", "Progress"))"
+            }
         }
         if isAgentActiveRunning {
-            return "• \(L10n.t("后台运行中", "Running"))"
+            return "• \(L10n.t("运行中", "Running"))"
         }
         return L10n.t("任务进度", "Task progress")
     }
@@ -1251,6 +1275,10 @@ private struct ChatContentView: View {
                 )
             }
             .task(id: agentId) {
+                let client = session.http
+                InlineLinkFaviconStore.shared.hostFaviconFetcher = { url in
+                    try? await client.getLinkPreview(url: url, cacheOnly: false).preview?.faviconDataUrl
+                }
                 await runAgentAppearTask()
             }
             .onChange(of: composerFocused) { _, focused in
@@ -2497,6 +2525,24 @@ private struct ChatContentView: View {
                             .frame(width: 30, height: 30)
                             .background(agent.notifyOnUpdatesEnabled ? p.accent : p.bgSurface2)
                             .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if isAgentActiveRunning, resolvedActiveProgress?.liveStepIndex != nil {
+                    Button {
+                        RokBotHaptics.tick()
+                        Task { await vm.skipActiveStep() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "forward.end.fill").font(.system(size: 10))
+                            Text(L10n.t("跳过此步", "Skip")).font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(p.textPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(p.bgSurface2)
+                        .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -5309,6 +5355,7 @@ private struct LinkPreviewCardView: View {
         if let data = await vm.fetchLinkPreview(url: url, cacheOnly: false),
            !data.title.isEmpty || !data.description.isEmpty || !(data.imageDataUrl?.isEmpty ?? true) {
             LinkPreviewMemoryCache.shared.putSuccess(url, data: data)
+            InlineLinkFaviconStore.shared.seed(urlString: data.canonicalUrl.isEmpty ? url : data.canonicalUrl, rawFavicon: data.faviconDataUrl)
             loadState = .loaded(data)
         } else {
             LinkPreviewMemoryCache.shared.putFailure(url)
@@ -5338,7 +5385,7 @@ private struct LinkPreviewCardView: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        LinkFaviconTile(raw: data.faviconDataUrl, size: 15, cornerRadius: 4, palette: p)
+                        LinkFaviconTile(raw: data.faviconDataUrl, size: 15, cornerRadius: 4, palette: p, fallbackPageUrl: targetUrl)
                         Text(site)
                             .font(.system(size: 11.5))
                             .foregroundStyle(p.textMuted)
@@ -5374,7 +5421,7 @@ private struct LinkPreviewCardView: View {
             openTarget(targetUrl)
         } label: {
             HStack(spacing: 11) {
-                LinkFaviconTile(raw: data.faviconDataUrl, size: 44, cornerRadius: 10, palette: p)
+                LinkFaviconTile(raw: data.faviconDataUrl, size: 44, cornerRadius: 10, palette: p, fallbackPageUrl: targetUrl)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(data.title.isEmpty ? site : data.title)
                         .font(.system(size: 13.5, weight: .semibold))
@@ -5803,6 +5850,7 @@ private struct TranscriptRowView: View, Equatable {
                     AttachmentBubbleList(
                         attachments: entry.attachments,
                         agentId: vm.agentId,
+                        entryId: entry.id,
                         isUser: true,
                         isVoiceMemoMessage: entry.voiceMemo,
                         http: http,
@@ -6036,6 +6084,7 @@ private struct TranscriptRowView: View, Equatable {
                         VoiceMemoPellet(
                             att: audioAtt,
                             agentId: vm.agentId,
+                            entryId: entry.id,
                             isUser: true,
                             http: http,
                             palette: p,
@@ -6148,6 +6197,7 @@ private struct TranscriptRowView: View, Equatable {
                         VoiceMemoPellet(
                             att: audioAtt,
                             agentId: vm.agentId,
+                            entryId: entry.id,
                             isUser: false,
                             http: http,
                             palette: p,
@@ -6203,6 +6253,7 @@ private struct TranscriptRowView: View, Equatable {
                         VoiceMemoPellet(
                             att: audioAtt,
                             agentId: vm.agentId,
+                            entryId: entry.id,
                             isUser: false,
                             http: http,
                             palette: p,
@@ -8720,8 +8771,13 @@ private struct LinkFaviconTile: View {
     let size: CGFloat
     let cornerRadius: CGFloat
     let palette: RokBotPalette
+    var fallbackPageUrl: String? = nil
+
+    @State private var fallbackIcon: UIImage? = nil
 
     var body: some View {
+        let store = InlineLinkFaviconStore.shared
+        let cachedFallback = fallbackIcon ?? fallbackPageUrl.flatMap { store.cachedIcon(for: $0) }
         Group {
             if let raw, !raw.isEmpty {
                 LinkRemoteAssetImage(raw: raw) { img in
@@ -8731,12 +8787,35 @@ private struct LinkFaviconTile: View {
                             .scaledToFill()
                             .frame(width: size, height: size)
                             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                    } else if let cachedFallback {
+                        Image(uiImage: cachedFallback)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: size, height: size)
+                            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                     } else {
                         fallbackGlyph
                     }
                 }
+            } else if let cachedFallback {
+                Image(uiImage: cachedFallback)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             } else {
                 fallbackGlyph
+            }
+        }
+        .task(id: "\(raw ?? "")|\(fallbackPageUrl ?? "")") {
+            guard let pageStr = fallbackPageUrl,
+                  let pageUrl = URL(string: pageStr) else { return }
+            if let cached = store.cachedIcon(for: pageUrl) {
+                fallbackIcon = cached
+                return
+            }
+            if await store.prefetchAndNotify(urls: [pageUrl]) {
+                fallbackIcon = store.cachedIcon(for: pageUrl)
             }
         }
     }
@@ -10203,6 +10282,7 @@ private func loadLightboxAttachmentImage(
 private struct AttachmentBubbleList: View {
     let attachments: [AttachmentRef]
     let agentId: String
+    var entryId: String? = nil
     let isUser: Bool
     var isVoiceMemoMessage: Bool = false
     let http: RokBotHTTPClient
@@ -10227,6 +10307,7 @@ private struct AttachmentBubbleList: View {
                     VoiceMemoPellet(
                         att: att,
                         agentId: agentId,
+                        entryId: entryId,
                         isUser: isUser,
                         http: http,
                         palette: p,

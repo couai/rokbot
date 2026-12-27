@@ -40,6 +40,7 @@ import {
 } from '@/transport';
 import { getDesktopBridge, type CuaActionLogEntry } from '@/transport/desktop-bridge';
 import { RokBotSwitch } from '@/components/common/RokBotSwitch';
+import type { ConnectorsTab } from '@/stores/ui-store';
 import { ConnectorAuthModal, type ConnectorAuthModalTarget } from './ConnectorAuthModal';
 import { ConnectorIconTile } from './ConnectorIconTile';
 
@@ -83,17 +84,50 @@ const FALLBACK_CATALOG: ConnectorCatalogItem[] = [
   { id: 'figma', name: 'Figma', description: '设计稿组件读取与批注导出', category: 'design', transport: 'oauth', authType: 'oauth', official: true },
 ];
 
-export const ConnectorsModal: React.FC = () => {
-  const open = useUiStore((s) => s.connectorsOpen);
-  const tab = useUiStore((s) => s.connectorsTab);
+export interface ConnectorsCenterContentProps {
+  embedded?: boolean;
+  initialTab?: Exclude<ConnectorsTab, 'cua'>;
+  onClose?: () => void;
+}
+
+export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = ({
+  embedded = false,
+  initialTab = 'catalog',
+  onClose,
+}) => {
+  const storeOpen = useUiStore((s) => s.connectorsOpen);
+  const storeTab = useUiStore((s) => s.connectorsTab);
   const openConnectors = useUiStore((s) => s.openConnectors);
   const closeConnectors = useUiStore((s) => s.closeConnectors);
+  const [embeddedTab, setEmbeddedTab] = useState<ConnectorsTab>(initialTab);
+  const isActive = embedded || storeOpen;
+  const tab = embedded ? embeddedTab : storeTab;
   const cuaStatus = useUiStore((s) => s.cuaStatus);
   const setCuaStatus = useUiStore((s) => s.setCuaStatus);
   const openLightbox = useUiStore((s) => s.openLightbox);
   const openSettings = useUiStore((s) => s.openSettings);
   const pushToast = useUiStore((s) => s.pushToast);
   const pluginRuntimeRevision = useUiStore((s) => s.pluginRuntimeRevision);
+
+  const handleClose = useCallback(() => {
+    if (onClose) onClose();
+    else closeConnectors();
+  }, [onClose, closeConnectors]);
+
+  const handleSelectTab = useCallback(
+    (next: ConnectorsTab) => {
+      if (embedded) {
+        if (next === 'cua') {
+          openSettings('computer-control');
+        } else {
+          setEmbeddedTab(next);
+        }
+      } else {
+        openConnectors(next);
+      }
+    },
+    [embedded, openConnectors, openSettings],
+  );
 
   const lang = useSessionStore((s) => s.lang);
   const activeAccount = useSessionStore((s) => s.activeAccount);
@@ -196,18 +230,18 @@ export const ConnectorsModal: React.FC = () => {
   }, [bridge, loadCuaActionLog, setCuaStatus]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!isActive) return;
     void loadAll();
-  }, [open, loadAll, pluginRuntimeRevision]);
+  }, [isActive, loadAll, pluginRuntimeRevision]);
 
   useEffect(() => {
-    if (!open || typeof window === 'undefined') return;
+    if (!isActive || typeof window === 'undefined') return;
     const onUpdated = () => {
       void loadAll();
     };
     window.addEventListener('rokbot:connectors-updated', onUpdated);
     return () => window.removeEventListener('rokbot:connectors-updated', onUpdated);
-  }, [open, loadAll]);
+  }, [isActive, loadAll]);
 
   useEffect(() => {
     if (!permAgentId && agents.length > 0) {
@@ -216,7 +250,7 @@ export const ConnectorsModal: React.FC = () => {
   }, [agents, permAgentId, selectedAgentId]);
 
   useEffect(() => {
-    if (!open || !permAgentId) return;
+    if (!isActive || !permAgentId) return;
     void api
       .getBotToolPermissions(permAgentId)
       .then(setBotPerms)
@@ -228,7 +262,7 @@ export const ConnectorsModal: React.FC = () => {
           connectors: {},
         }),
       );
-  }, [open, permAgentId]);
+  }, [isActive, permAgentId]);
 
   const filteredCatalog = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -246,7 +280,7 @@ export const ConnectorsModal: React.FC = () => {
     });
   }, [catalog, category, searchQuery, isAdmin]);
 
-  if (!open) return null;
+  if (!embedded && !storeOpen) return null;
 
   const cuaComputer = computers.find((c) => c.connected);
 
@@ -631,95 +665,56 @@ export const ConnectorsModal: React.FC = () => {
     }
   };
 
-  return (
-    <div
-      data-testid="connectors-modal"
-      className="rok-modal-backdrop rok-titlebar-no-drag fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] flex items-end sm:items-center justify-center sm:p-4"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) closeConnectors();
-      }}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        className="rok-modal-pop w-full max-w-[840px] h-[92vh] sm:h-[672px] bg-[var(--rok-bg-paper)] border border-black/[0.08] dark:border-white/[0.10] rounded-t-[28px] sm:rounded-[22px] shadow-2xl flex flex-col overflow-hidden"
-      >
-        {/* Clean single-line Header */}
-        <div className="h-14 px-4 sm:px-5 border-b border-[var(--rok-border-subtle)] bg-[var(--rok-bg-paper)] flex items-center justify-between gap-3 shrink-0">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <h2 className="text-[16px] font-semibold tracking-[-0.01em] truncate">
-              {bi('连接应用', 'Connect Apps', lang)}
-            </h2>
-            {installed.length > 0 && (
-              <span className="px-2 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[11px] font-medium text-[var(--rok-text-secondary)] tabular-nums">
-                {installed.length}
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => {
-                closeConnectors();
-                openSettings('connectors');
-              }}
-              className="h-8 px-3 rounded-full text-[12px] font-medium text-[var(--rok-text-secondary)] hover:bg-[var(--rok-bg-surface-2)] hover:text-[var(--rok-text-primary)] hidden md:inline-flex items-center cursor-pointer transition"
-            >
-              <span>{bi('插件市场', 'Plugins', lang)}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setImportOpen((o) => !o)}
-              title={bi('导入 rokbot-app', 'Import rokbot-app', lang)}
-              className={`h-8 px-2.5 rounded-full text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition ${
-                importOpen
-                  ? 'bg-[var(--rok-accent)] text-[var(--rok-accent-text)]'
-                  : 'bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)]'
-              }`}
-            >
-              <FileJson className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">{bi('导入', 'Import', lang)}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setCustomOpen((o) => !o)}
-              className={`h-7 px-2.5 rounded-full text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer transition ${
-                customOpen
-                  ? 'bg-[var(--rok-accent)] text-[var(--rok-accent-text)]'
-                  : 'border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-primary)] hover:bg-[var(--rok-border)]'
-              }`}
-            >
-              <Plus className="w-3 h-3" />
-              <span>MCP</span>
-            </button>
-            <button
-              type="button"
-              data-testid="connectors-close-btn"
-              onClick={closeConnectors}
-              className="rok-circle-btn !w-8 !h-8"
-              aria-label={bi('关闭', 'Close', lang)}
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
+  const tabItems = (
+    [
+      { id: 'catalog', zh: '全部应用', en: 'Apps' },
+      { id: 'accounts', zh: '已授权', en: 'Accounts' },
+      { id: 'permissions', zh: 'Bot 权限', en: 'Permissions' },
+      ...(isAdmin ? [{ id: 'gateways', zh: '网关与插件', en: 'Gateways' }] : []),
+    ] as Array<{ id: 'catalog' | 'cua' | 'accounts' | 'permissions' | 'gateways'; zh: string; en: string }>
+  );
 
-        {/* Segmented Tabs + Search Bar */}
-        <div className="px-4 sm:px-5 pt-2.5 pb-2 border-b border-[var(--rok-border-subtle)] flex items-center justify-between gap-2 overflow-x-auto rok-no-scrollbar shrink-0">
-          <div className="inline-flex items-center gap-1 p-1 rounded-full bg-[var(--rok-bg-surface-2)]">
-            {(
-              [
-                { id: 'catalog', zh: '全部应用', en: 'Apps' },
-                { id: 'accounts', zh: '已授权', en: 'Accounts' },
-                { id: 'permissions', zh: 'Bot 权限', en: 'Permissions' },
-                ...(isAdmin ? [{ id: 'gateways', zh: '网关与插件', en: 'Gateways' }] : []),
-              ] as Array<{ id: 'catalog' | 'cua' | 'accounts' | 'permissions' | 'gateways'; zh: string; en: string }>
-            ).map((t) => (
+  const actionButtons = (
+    <>
+      <button
+        type="button"
+        onClick={() => setImportOpen((o) => !o)}
+        title={bi('导入 rokbot-app', 'Import rokbot-app', lang)}
+        className={`h-8 px-2.5 rounded-full text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition ${
+          importOpen
+            ? 'bg-[var(--rok-accent)] text-[var(--rok-accent-text)]'
+            : 'bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)]'
+        }`}
+      >
+        <FileJson className="w-3.5 h-3.5" />
+        <span className="hidden sm:inline">{bi('导入', 'Import', lang)}</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => setCustomOpen((o) => !o)}
+        className={`h-7 px-2.5 rounded-full text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer transition ${
+          customOpen
+            ? 'bg-[var(--rok-accent)] text-[var(--rok-accent-text)]'
+            : 'border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-primary)] hover:bg-[var(--rok-border)]'
+        }`}
+      >
+        <Plus className="w-3 h-3" />
+        <span>MCP</span>
+      </button>
+    </>
+  );
+
+  const contentInner = (
+    <>
+      {embedded ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--rok-border-subtle)]">
+          <div className="inline-flex items-center gap-1 p-1 rounded-full bg-[var(--rok-bg-surface-2)] overflow-x-auto rok-no-scrollbar">
+            {tabItems.map((t) => (
               <button
                 key={t.id}
                 type="button"
                 data-testid={`connectors-tab-${t.id}`}
-                onClick={() => openConnectors(t.id)}
+                onClick={() => handleSelectTab(t.id)}
                 className={`h-7 px-3 rounded-full text-[12px] font-medium shrink-0 cursor-pointer transition ${
                   tab === t.id
                     ? 'bg-[var(--rok-bg-card)] text-[var(--rok-text-primary)] shadow-[0_1px_3px_rgba(0,0,0,0.08)]'
@@ -730,22 +725,97 @@ export const ConnectorsModal: React.FC = () => {
               </button>
             ))}
           </div>
-
-          {tab === 'catalog' && (
-            <div className="hidden sm:flex items-center gap-2 h-8 px-3 rounded-full bg-[var(--rok-bg-surface-2)] w-[220px] shrink-0 focus-within:ring-1 focus-within:ring-black/15 dark:focus-within:ring-white/20 transition">
-              <Search className="w-3.5 h-3.5 text-[var(--rok-text-muted)] shrink-0" />
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={bi('搜索应用或 MCP…', 'Search apps & MCP…', lang)}
-                className="w-full bg-transparent text-[12.5px] outline-none placeholder:text-[var(--rok-text-muted)]"
-              />
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {tab === 'catalog' && (
+              <div className="flex items-center gap-2 h-8 px-3 rounded-full bg-[var(--rok-bg-surface-2)] w-[180px] sm:w-[200px] shrink-0 focus-within:ring-1 focus-within:ring-black/15 dark:focus-within:ring-white/20 transition">
+                <Search className="w-3.5 h-3.5 text-[var(--rok-text-muted)] shrink-0" />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder={bi('搜索应用或 MCP…', 'Search apps & MCP…', lang)}
+                  className="w-full bg-transparent text-[12.5px] outline-none placeholder:text-[var(--rok-text-muted)]"
+                />
+              </div>
+            )}
+            {actionButtons}
+          </div>
         </div>
+      ) : (
+        <>
+          {/* Clean single-line Header */}
+          <div className="h-14 px-4 sm:px-5 border-b border-[var(--rok-border-subtle)] bg-[var(--rok-bg-paper)] flex items-center justify-between gap-3 shrink-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <h2 className="text-[16px] font-semibold tracking-[-0.01em] truncate">
+                {bi('连接应用', 'Connect Apps', lang)}
+              </h2>
+              {installed.length > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[11px] font-medium text-[var(--rok-text-secondary)] tabular-nums">
+                  {installed.length}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  handleClose();
+                  openSettings('plugins');
+                }}
+                className="h-8 px-3 rounded-full text-[12px] font-medium text-[var(--rok-text-secondary)] hover:bg-[var(--rok-bg-surface-2)] hover:text-[var(--rok-text-primary)] hidden md:inline-flex items-center cursor-pointer transition"
+              >
+                <span>{bi('插件市场', 'Plugins', lang)}</span>
+              </button>
+              {actionButtons}
+              <button
+                type="button"
+                data-testid="connectors-close-btn"
+                onClick={handleClose}
+                className="rok-circle-btn !w-8 !h-8"
+                aria-label={bi('关闭', 'Close', lang)}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
 
-        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+          {/* Segmented Tabs + Search Bar */}
+          <div className="px-4 sm:px-5 pt-2.5 pb-2 border-b border-[var(--rok-border-subtle)] flex items-center justify-between gap-2 overflow-x-auto rok-no-scrollbar shrink-0">
+            <div className="inline-flex items-center gap-1 p-1 rounded-full bg-[var(--rok-bg-surface-2)]">
+              {tabItems.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  data-testid={`connectors-tab-${t.id}`}
+                  onClick={() => handleSelectTab(t.id)}
+                  className={`h-7 px-3 rounded-full text-[12px] font-medium shrink-0 cursor-pointer transition ${
+                    tab === t.id
+                      ? 'bg-[var(--rok-bg-card)] text-[var(--rok-text-primary)] shadow-[0_1px_3px_rgba(0,0,0,0.08)]'
+                      : 'text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)]'
+                  }`}
+                >
+                  {bi(t.zh, t.en, lang)}
+                </button>
+              ))}
+            </div>
+
+            {tab === 'catalog' && (
+              <div className="hidden sm:flex items-center gap-2 h-8 px-3 rounded-full bg-[var(--rok-bg-surface-2)] w-[220px] shrink-0 focus-within:ring-1 focus-within:ring-black/15 dark:focus-within:ring-white/20 transition">
+                <Search className="w-3.5 h-3.5 text-[var(--rok-text-muted)] shrink-0" />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder={bi('搜索应用或 MCP…', 'Search apps & MCP…', lang)}
+                  className="w-full bg-transparent text-[12.5px] outline-none placeholder:text-[var(--rok-text-muted)]"
+                />
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
+      <div className={embedded ? 'pt-4 space-y-4' : 'flex-1 overflow-y-auto p-4 sm:p-5 space-y-4'}>
           {/* Import rokbot-app drawer */}
           {importOpen && (
             <form
@@ -945,7 +1015,7 @@ export const ConnectorsModal: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => {
-                      closeConnectors();
+                      if (!embedded) handleClose();
                       openSettings('computer-control');
                     }}
                     className="h-7 px-3 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-primary)] text-[11.5px] font-semibold cursor-pointer"
@@ -1807,7 +1877,6 @@ export const ConnectorsModal: React.FC = () => {
               </div>
             </div>
           )}
-        </div>
       </div>
 
       <ConnectorAuthModal
@@ -1817,8 +1886,37 @@ export const ConnectorsModal: React.FC = () => {
         onConnected={() => {
           void loadAll();
         }}
-        onOpenGateways={() => openConnectors('gateways')}
+        onOpenGateways={() => handleSelectTab('gateways')}
       />
+    </>
+  );
+
+  if (embedded) {
+    return <div data-testid="connectors-embedded-center">{contentInner}</div>;
+  }
+
+  return (
+    <div
+      data-testid="connectors-modal"
+      className="rok-modal-backdrop rok-titlebar-no-drag fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] flex items-end sm:items-center justify-center sm:p-4"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) handleClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="rok-modal-pop w-full max-w-[840px] h-[92vh] sm:h-[672px] bg-[var(--rok-bg-paper)] border border-black/[0.08] dark:border-white/[0.10] rounded-t-[28px] sm:rounded-[22px] shadow-2xl flex flex-col overflow-hidden"
+      >
+        {contentInner}
+      </div>
     </div>
   );
+};
+
+export const ConnectorsModal: React.FC = () => {
+  const open = useUiStore((s) => s.connectorsOpen);
+  const closeConnectors = useUiStore((s) => s.closeConnectors);
+  if (!open) return null;
+  return <ConnectorsCenterContent embedded={false} onClose={closeConnectors} />;
 };

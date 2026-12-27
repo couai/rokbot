@@ -15,6 +15,32 @@ export type ProactiveArchetype = (typeof PROACTIVE_ARCHETYPES)[number];
 export const PROACTIVE_STYLES = ['auto', ...PROACTIVE_ARCHETYPES] as const;
 export type ProactiveStyle = (typeof PROACTIVE_STYLES)[number];
 
+export const PROACTIVE_CALL_MODES = ['inherit', 'on', 'off'] as const;
+export type ProactiveCallMode = (typeof PROACTIVE_CALL_MODES)[number];
+
+/**
+ * Resolves whether a Bot is allowed to proactively initiate incoming voice calls via `CallUser`.
+ * Default is strictly OFF (`false`) unless explicitly enabled globally or overridden per-bot to `'on'`.
+ * Group chats never initiate proactive calls.
+ */
+export function resolveEffectiveProactiveCallEnabled(
+  db: HostDatabase,
+  agentId: string,
+  ownerUserId?: string,
+): boolean {
+  const ag = db.getAgentRecord(agentId);
+  if (!ag || ag.isGroup) return false;
+  const row = db.db
+    .prepare('SELECT proactive_call_mode FROM proactive_configs WHERE agent_id = ?')
+    .get(agentId) as { proactive_call_mode?: string | null } | undefined;
+  const mode = String(row?.proactive_call_mode ?? 'inherit').trim().toLowerCase();
+  if (mode === 'on') return true;
+  if (mode === 'off') return false;
+  const uid = ownerUserId || ag.ownerUserId;
+  const defaults = db.getJsonScope<{ proactiveCallEnabled?: boolean }>(`proactive_defaults:${uid}`, {});
+  return Boolean(defaults.proactiveCallEnabled);
+}
+
 export interface ProactiveDegradationState {
   tier: 'active' | 'backed_off' | 'dormant';
   unansweredCount: number;
@@ -178,6 +204,7 @@ export function buildProactiveWakePrompt(params: {
   idleMinutes?: number;
   unansweredCount?: number;
   manualTest?: boolean;
+  proactiveCallEnabled?: boolean;
 }): string {
   const trigger = params.trigger ?? 'checkin';
   const persona = params.persona ?? inferBotProactivePersona({ name: params.botName });
@@ -214,6 +241,10 @@ export function buildProactiveWakePrompt(params: {
       ? `IMPORTANT (ANTI-SPAM BACKOFF): Your previous ${params.unansweredCount} proactive check-in(s) received NO reply from the user. Stay COMPLETELY SILENT with NO text unless there is an urgent, concrete blocker or time-critical update.`
       : '';
 
+  const callGuidance = params.proactiveCallEnabled
+    ? 'Proactive voice calls (`CallUser`) are enabled for this bot. Use `CallUser` ONLY when a brief live voice call is genuinely better than a text message (urgent blocker, time-sensitive reminder, or important milestone requiring immediate back-and-forth); otherwise send a concise text message or stay silent.'
+    : '';
+
   return [
     header,
     params.botName ? `Bot name: ${params.botName}` : '',
@@ -225,6 +256,7 @@ export function buildProactiveWakePrompt(params: {
     taskLines ? `Open tracked tasks:\n${taskLines}` : 'Open tracked tasks: none',
     transcriptLines ? `Recent conversation context:\n${transcriptLines}` : '',
     unansweredNote,
+    callGuidance,
     `Instructions: ${triggerRules} Match the language of the user's recent messages (Chinese or English). Keep it concise and authentic to your persona.`,
   ]
     .filter(Boolean)
@@ -647,6 +679,7 @@ export class ProactiveEngine {
         .filter((s) => s.trim().length > 12);
 
       const idleMinutes = ag.lastActivityAtMs > 0 ? Math.max(1, (nowMs - ag.lastActivityAtMs) / 60_000) : baseCooldownMin;
+      const proactiveCallEnabled = resolveEffectiveProactiveCallEnabled(this.db, agentId, ag.ownerUserId);
       const prompt = buildProactiveWakePrompt({
         trigger: 'checkin',
         persona,
@@ -656,6 +689,7 @@ export class ProactiveEngine {
         customHint,
         idleMinutes,
         unansweredCount: degradation.unansweredCount,
+        proactiveCallEnabled,
       });
 
       if (this.decisionGate) {

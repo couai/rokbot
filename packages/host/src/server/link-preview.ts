@@ -206,6 +206,7 @@ export function parseHtmlMetadata(html: string, finalUrl: URL): {
   canonicalUrl: string;
   imageUrl: string | null;
   faviconUrl: string | null;
+  faviconCandidates: string[];
   isGated: boolean;
 } {
   const metaMap = new Map<string, string>();
@@ -221,17 +222,54 @@ export function parseHtmlMetadata(html: string, finalUrl: URL): {
   }
 
   let canonicalRaw: string | null = null;
-  let faviconRaw: string | null = null;
+  const rasterLinkIcons: string[] = [];
+  const otherLinkIcons: string[] = [];
+
+  const resolveRel = (raw: string | null): string | null => {
+    if (!raw) return null;
+    try {
+      const u = new URL(decodeHtmlEntities(raw.trim()), finalUrl);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+      return u.toString();
+    } catch {
+      return null;
+    }
+  };
+
   const linkRe = /<link\b[^>]*>/gi;
   while ((m = linkRe.exec(html)) !== null) {
     const tag = m[0];
     const rel = (extractAttr(tag, 'rel') ?? '').trim().toLowerCase();
     const href = extractAttr(tag, 'href');
     if (!href) continue;
-    if (rel === 'canonical' && !canonicalRaw) {
+    const relTokens = rel.split(/\s+/).filter(Boolean);
+    if (relTokens.includes('canonical') && !canonicalRaw) {
       canonicalRaw = href;
-    } else if (!faviconRaw && (rel === 'icon' || rel === 'shortcut icon' || rel === 'apple-touch-icon')) {
-      faviconRaw = href;
+    } else if (
+      relTokens.includes('icon') ||
+      relTokens.includes('apple-touch-icon') ||
+      relTokens.includes('apple-touch-icon-precomposed')
+    ) {
+      const typeAttr = (extractAttr(tag, 'type') ?? '').trim().toLowerCase();
+      const resolved = resolveRel(href);
+      if (!resolved) continue;
+      let pathname = '';
+      try {
+        pathname = new URL(resolved).pathname.toLowerCase();
+      } catch {
+        // ignore
+      }
+      if (typeAttr.includes('svg') || pathname.endsWith('.svg')) continue;
+      const isRaster =
+        relTokens.includes('apple-touch-icon') ||
+        relTokens.includes('apple-touch-icon-precomposed') ||
+        /^image\/(png|webp|jpeg|jpg|gif)\b/.test(typeAttr) ||
+        /\.(png|webp|jpe?g|gif)$/.test(pathname);
+      if (isRaster) {
+        rasterLinkIcons.push(resolved);
+      } else {
+        otherLinkIcons.push(resolved);
+      }
     }
   }
 
@@ -245,20 +283,22 @@ export function parseHtmlMetadata(html: string, finalUrl: URL): {
   const description = sanitizeText(rawDesc, 2048);
   const siteName = sanitizeText(rawSite, 256);
 
-  const resolveRel = (raw: string | null): string | null => {
-    if (!raw) return null;
-    try {
-      const u = new URL(decodeHtmlEntities(raw.trim()), finalUrl);
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-      return u.toString();
-    } catch {
-      return null;
-    }
-  };
-
   const canonicalUrl = resolveRel(canonicalRaw) ?? finalUrl.toString();
   const imageUrl = resolveRel(rawImg);
-  const faviconUrl = resolveRel(faviconRaw) ?? `${finalUrl.origin}/favicon.ico`;
+
+  const seenIcons = new Set<string>();
+  const faviconCandidates: string[] = [];
+  for (const cand of [
+    ...rasterLinkIcons,
+    ...otherLinkIcons,
+    `${finalUrl.origin}/favicon.ico`,
+    `${finalUrl.origin}/apple-touch-icon.png`,
+  ]) {
+    if (!cand || seenIcons.has(cand)) continue;
+    seenIcons.add(cand);
+    faviconCandidates.push(cand);
+  }
+  const faviconUrl = faviconCandidates[0] ?? null;
 
   const normalizedPath = finalUrl.pathname.toLowerCase();
   const isGated =
@@ -273,6 +313,7 @@ export function parseHtmlMetadata(html: string, finalUrl: URL): {
     canonicalUrl,
     imageUrl,
     faviconUrl,
+    faviconCandidates,
     isGated,
   };
 }
@@ -612,9 +653,16 @@ export class LinkPreviewService {
         if (meta.isGated) return null;
 
         const referer = htmlRes.finalUrl.toString();
+        const fetchFirstFavicon = async (): Promise<string | null> => {
+          for (const candidate of meta.faviconCandidates.slice(0, 4)) {
+            const dataUrl = await this.fetchImageDataUrl(candidate, MAX_FAVICON_BYTES, deadlineMs, referer);
+            if (dataUrl) return dataUrl;
+          }
+          return null;
+        };
         const [imageDataUrl, faviconDataUrl] = await Promise.all([
           this.fetchImageDataUrl(meta.imageUrl, MAX_IMAGE_BYTES, deadlineMs, referer),
-          this.fetchImageDataUrl(meta.faviconUrl, MAX_FAVICON_BYTES, deadlineMs, referer),
+          fetchFirstFavicon(),
         ]);
 
         const preview: LinkPreview = {

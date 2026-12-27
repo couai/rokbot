@@ -62,6 +62,8 @@ export const TranscriptAttachmentSchema = z
     height: z.number().nonnegative().optional(),
     peaks: z.array(z.number()).optional(),
     transcript: z.string().optional(),
+    audioStatus: z.enum(['synthesizing', 'ready', 'failed']).optional(),
+    audioError: z.string().optional(),
   })
   .passthrough();
 export type TranscriptAttachment = z.infer<typeof TranscriptAttachmentSchema>;

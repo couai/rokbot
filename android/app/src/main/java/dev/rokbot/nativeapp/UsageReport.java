@@ -35,7 +35,7 @@ final class UsageReport {
     static final String NONE = "(none)";
     static final String[] RANGE_IDS = {"today", "7d", "30d", "all", "custom"};
     static final String[] DIMENSIONS = {"model", "provider", "profile", "kind", "agent", "user"};
-    static final String[] FILTER_KEYS = {"model", "provider", "profile", "kind", "agent", "user", "status"};
+    static final String[] FILTER_KEYS = {"model", "provider", "profile", "kind", "role", "agent", "user", "status"};
     static final int MAX_CUSTOM_DAYS = 400;
     static final int PAGE_SIZE = 20;
     static final String MINUS = "−";
@@ -82,6 +82,12 @@ final class UsageReport {
         double share;
     }
 
+    /** Execution role breakdown row: main / worker / decision / compaction / other. */
+    static final class RoleBreakdownRow extends Totals {
+        String role, labelZh, labelEn;
+        double share;
+    }
+
     static final class ModelTotal {
         final String model;
         final long total;
@@ -100,7 +106,7 @@ final class UsageReport {
     }
 
     static final class Request {
-        String id, at, kind, model, agentId, agent, userId, user, profileId, profile, providerId, provider, effort, status, error, requestId;
+        String id, at, kind, role, subagentId, model, agentId, agent, userId, user, profileId, profile, providerId, provider, effort, status, error, requestId;
         long input, output, total, cached, cacheWrite, reasoning;
         Long durationMs, ttftMs, generationMs;
         Double outputTokensPerSec, totalTokensPerSec, cacheHitRate, cost;
@@ -125,6 +131,7 @@ final class UsageReport {
         List<String> series = new ArrayList<>();
         List<Bucket> buckets = new ArrayList<>();
         Map<String, List<Row>> dimensions = new LinkedHashMap<>();
+        List<RoleBreakdownRow> roleBreakdown = new ArrayList<>();
         Map<String, List<Option>> options = new LinkedHashMap<>();
         long recordedRows, recordedAgent, recordedDuration, recordedStatus, recordedProfile;
         long requestTotal;
@@ -247,6 +254,20 @@ final class UsageReport {
             }
             r.dimensions.put(dim, rows);
         }
+        JSONArray roleArr = json.optJSONArray("roleBreakdown");
+        if (roleArr != null) for (int i = 0; i < roleArr.length(); i++) {
+            JSONObject o = roleArr.optJSONObject(i);
+            if (o == null) continue;
+            String role = str(o, "role");
+            if (role == null) continue;
+            RoleBreakdownRow rr = new RoleBreakdownRow();
+            rr.read(o);
+            rr.role = role;
+            rr.labelZh = str(o, "labelZh") != null ? str(o, "labelZh") : role;
+            rr.labelEn = str(o, "labelEn") != null ? str(o, "labelEn") : role;
+            rr.share = o.optDouble("share", 0);
+            r.roleBreakdown.add(rr);
+        }
         JSONObject options = json.optJSONObject("options");
         for (String key : FILTER_KEYS) {
             List<Option> list = new ArrayList<>();
@@ -277,6 +298,8 @@ final class UsageReport {
             q.id = str(o, "id");
             q.at = str(o, "at");
             q.kind = str(o, "kind");
+            q.role = str(o, "role");
+            q.subagentId = str(o, "subagentId");
             q.model = str(o, "model");
             q.agentId = str(o, "agentId");
             q.agent = str(o, "agent");
@@ -359,17 +382,25 @@ final class UsageReport {
     static String missing(boolean zh) { return zh ? "未记录" : "Not recorded"; }
 
     private static final String[][] KINDS = {
-        {"chat", "对话", "Chat"},
+        {"chat", "主线程对话", "Main Chat"},
         {"suggestions", "输入建议", "Suggestions"},
         {"completion", "输入补全", "Completion"},
         {"autocomplete", "输入补全", "Completion"},
         {"title", "标题", "Titles"},
         {"test", "测试", "Tests"},
-        {"summary", "摘要", "Summaries"},
+        {"summary", "压缩摘要", "Compaction"},
         {"memory", "记忆", "Memory"},
-        {"subagent", "子任务", "Subagents"},
+        {"subagent", "工作子线程", "Workers"},
+        {"worker", "工作子线程", "Workers"},
+        {"decision", "智能决策", "Decision"},
+        {"sidecar", "旁路快回复", "Quick Sidecar"},
+        {"voice", "语音", "Voice"},
+        {"proactive", "主动互动", "Proactive"},
+        {"compaction", "压缩摘要", "Compaction"},
+        {"compact", "压缩摘要", "Compaction"},
         {"automation", "自动化", "Automations"},
-        {"classifier", "路由判断", "Routing"},
+        {"classifier", "智能决策", "Decision"},
+        {"routing", "智能决策", "Decision"},
         {"review", "自动审查", "Auto review"},
     };
 
@@ -396,6 +427,7 @@ final class UsageReport {
             case "provider": return zh ? "服务商" : "Provider";
             case "profile": return zh ? "配置" : "Profile";
             case "kind": return zh ? "场景" : "Scene";
+            case "role": return zh ? "执行角色" : "Role";
             case "agent": return "Bot";
             case "user": return zh ? "用户" : "User";
             case "status": return zh ? "状态" : "Status";

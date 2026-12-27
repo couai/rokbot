@@ -1,4 +1,4 @@
-export type WorkbenchEngineId = 'codex' | 'claude';
+export type WorkbenchEngineId = 'codex' | 'claude' | 'agy' | 'acp';
 
 export type WorkbenchPermissionMode = 'default' | 'acceptEdits' | 'plan' | 'fullAccess';
 

@@ -321,7 +321,7 @@ export const IPC_ARG_SCHEMAS = {
   [IPC.WORKBENCH_CREATE_THREAD]: z.object({
     projectId: z.string().min(1).max(128),
     title: z.string().max(256).optional(),
-    engine: z.enum(['codex', 'claude']).optional(),
+    engine: z.enum(['codex', 'claude', 'agy', 'acp']).optional(),
     model: z.string().max(256).optional(),
     effort: z.string().max(32).optional(),
     permissionMode: z.enum(['default', 'acceptEdits', 'plan', 'fullAccess']).optional(),
@@ -332,7 +332,7 @@ export const IPC_ARG_SCHEMAS = {
   [IPC.WORKBENCH_SEND_TURN]: z.object({
     threadId: z.string().min(1).max(128),
     prompt: z.string().min(1).max(200_000),
-    engine: z.enum(['codex', 'claude']).optional(),
+    engine: z.enum(['codex', 'claude', 'agy', 'acp']).optional(),
     model: z.string().max(256).optional(),
     effort: z.string().max(32).optional(),
     permissionMode: z.enum(['default', 'acceptEdits', 'plan', 'fullAccess']).optional(),
@@ -356,6 +356,15 @@ export const IPC_ARG_SCHEMAS = {
     command: z.string().min(1).max(8000),
   }),
   [IPC.TAILCAT_SET_ENABLED]: z.boolean(),
+  [IPC.MCP_BRIDGE_INSTALL]: z.object({
+    toolId: z.enum(['antigravity', 'claude-code', 'codex', 'cursor', 'windsurf', 'gemini-cli', 'vscode', 'opencode']),
+    mcpUrl: z.string().min(1).max(2048),
+    token: z.string().min(1).max(1024),
+    mode: z.enum(['http', 'stdio']).optional(),
+  }),
+  [IPC.MCP_BRIDGE_UNINSTALL]: z.object({
+    toolId: z.enum(['antigravity', 'claude-code', 'codex', 'cursor', 'windsurf', 'gemini-cli', 'vscode', 'opencode']),
+  }),
 } as const;
 
 export interface IpcRegistrar {

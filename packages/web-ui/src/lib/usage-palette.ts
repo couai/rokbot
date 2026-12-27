@@ -445,7 +445,7 @@ export function formatKindLabel(kind: string, lang: SupportedLocale | 'zh'): str
   const k = (kind || 'chat').toLowerCase();
   switch (k) {
     case 'chat':
-      return bi('对话', 'Chat', lang);
+      return bi('主线程对话', 'Main Chat', lang);
     case 'voice':
     case 'voice-call':
     case 'voice_call':
@@ -456,7 +456,7 @@ export function formatKindLabel(kind: string, lang: SupportedLocale | 'zh'): str
     case 'compaction':
     case 'compact':
     case 'summary':
-      return bi('压缩', 'Compact', lang);
+      return bi('压缩摘要', 'Compaction', lang);
     case 'automation':
     case 'routine':
     case 'cron':
@@ -467,6 +467,19 @@ export function formatKindLabel(kind: string, lang: SupportedLocale | 'zh'): str
       return bi('标题', 'Title', lang);
     case 'image':
       return bi('生图', 'Image', lang);
+    case 'subagent':
+    case 'worker':
+      return bi('工作子线程', 'Worker', lang);
+    case 'decision':
+    case 'classifier':
+    case 'routing':
+      return bi('智能决策', 'Decision', lang);
+    case 'sidecar':
+      return bi('旁路快回复', 'Quick Sidecar', lang);
+    case 'memory':
+      return bi('记忆', 'Memory', lang);
+    case 'review':
+      return bi('自动审查', 'Auto Review', lang);
     default:
       return kind || bi('其他', 'Other', lang);
   }

@@ -1,0 +1,727 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { REBUILD_MAX_STALE_IMAGES } from '../src/kernel/engine/context-cache-tracker.js';
+import { createOpenAiChatProvider } from '../src/kernel/providers/openai-chat.js';
+import { createOpenAiResponsesProvider } from '../src/kernel/providers/openai-responses.js';
+import type { StreamEvent } from '../src/kernel/providers/types.js';
+import { normalizeVoiceSidecarMessages } from '../src/kernel/voice-tools.js';
+import { createHostServer, type HostServer } from '../src/server/app.js';
+
+interface RecordedChatBody {
+  model?: string;
+  prompt_cache_key?: string;
+  tools?: Array<{ type: string; function: { name: string; description: string; parameters: unknown } }>;
+  messages: Array<{
+    role: string;
+    content: unknown;
+    tool_calls?: unknown[];
+    tool_call_id?: string;
+  }>;
+}
+
+function startMockOpenAiChatServer(
+  handler: (body: RecordedChatBody, callIndex: number) => {
+    text?: string;
+    toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+  },
+) {
+  const bodies: RecordedChatBody[] = [];
+  const server = http.createServer(async (req, res) => {
+    if (req.url === '/v1/chat/completions' && req.method === 'POST') {
+      const chunks: Buffer[] = [];
+      for await (const ch of req) chunks.push(ch as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as RecordedChatBody;
+      const idx = bodies.length;
+      bodies.push(body);
+      const out = handler(body, idx);
+
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      });
+      if (out.text) {
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: out.text }, finish_reason: null }] })}\n\n`,
+        );
+      }
+      if (out.toolCalls && out.toolCalls.length > 0) {
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [
+              {
+                delta: {
+                  tool_calls: out.toolCalls.map((tc, i) => ({
+                    index: i,
+                    id: tc.id,
+                    type: 'function',
+                    function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
+                  })),
+                },
+                finish_reason: null,
+              },
+            ],
+          })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`,
+        );
+      } else {
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      }
+      res.write(
+        `data: ${JSON.stringify({
+          choices: [],
+          usage: {
+            prompt_tokens: 20_000,
+            completion_tokens: 10,
+            prompt_tokens_details: { cached_tokens: 19_000 },
+          },
+        })}\n\n`,
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  return new Promise<{ url: string; bodies: RecordedChatBody[]; close: () => Promise<void> }>((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as { port: number };
+      resolve({
+        url: `http://127.0.0.1:${addr.port}/v1`,
+        bodies,
+        close: () => new Promise<void>((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
+function startMockResponsesServer() {
+  const requests: Array<Record<string, unknown>> = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const ch of req) chunks.push(ch as Buffer);
+    requests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(
+      'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","output_index":0,"delta":"ok"}\n\n',
+    );
+    res.write(
+      'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","model":"gpt-5","usage":{"input_tokens":10,"output_tokens":2}}}\n\n',
+    );
+    res.end();
+  });
+  return new Promise<{ url: string; requests: Array<Record<string, unknown>>; close: () => Promise<void> }>(
+    (resolve) => {
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address() as { port: number };
+        resolve({
+          url: `http://127.0.0.1:${addr.port}/v1`,
+          requests,
+          close: () => new Promise<void>((r) => server.close(() => r())),
+        });
+      });
+    },
+  );
+}
+
+async function collectEvents(iter: AsyncIterable<StreamEvent>): Promise<StreamEvent[]> {
+  const out: StreamEvent[] = [];
+  for await (const ev of iter) out.push(ev);
+  return out;
+}
+
+describe('prompt cache stability', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()!();
+    }
+  });
+
+  async function makeHostWithMockLlm(baseUrl?: string) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-cache-stability-'));
+    const server: HostServer = createHostServer({
+      dataDir: tmpDir,
+      port: 0,
+      forceDemoLlm: !baseUrl,
+    });
+    const admin = server.auth.setupFirstRun({ username: 'admin', password: 'password123' });
+    if (baseUrl) {
+      server.db.saveModelConfig({
+        providers: [
+          {
+            id: 'mock-prov',
+            name: 'Mock Provider',
+            apiFormat: 'openai',
+            baseUrl,
+            apiKey: 'sk-test-123456',
+          },
+        ],
+        profiles: [
+          {
+            id: 'mock-prof',
+            name: 'Mock Profile',
+            providerId: 'mock-prov',
+            model: 'mock-model',
+          },
+        ],
+        defaultRoute: { profileId: 'mock-prof' },
+      });
+      server.router.reloadFromDb();
+    }
+    await server.start(false);
+    cleanups.push(async () => {
+      await server.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+    return { server, admin };
+  }
+
+  it('keeps PromptAssembler output byte-identical across seconds and unrelated bot updates', async () => {
+    const { server, admin } = await makeHostWithMockLlm();
+    const baseTime = Date.now() - 100_000;
+    for (let i = 0; i < 24; i++) {
+      server.db.insertAgent({
+        id: `teammate-${String(i).padStart(2, '0')}`,
+        ownerUserId: admin.id,
+        name: `Teammate ${i}`,
+        title: `Helper ${i}`,
+        description: '',
+        role: 'assistant',
+        avatarPath: null,
+        avatarVersion: 1,
+        avatarShape: 'circle',
+        avatarColor: 'blue',
+        isActive: false,
+        isRunning: false,
+        isComposingMessage: false,
+        hasUnread: false,
+        unreadCount: 0,
+        lastViewedAtMs: 0,
+        lastActivityAtMs: 0,
+        awaitingUserResponse: null,
+        activeProgress: null,
+        notificationsEnabled: true,
+        notifyOnUpdatesEnabled: true,
+        isHiddenFromSidebar: false,
+        origin: 'user',
+        isGroup: false,
+        voice: {},
+        createdAtMs: baseTime + i * 1000,
+        updatedAtMs: baseTime + i * 1000,
+      });
+    }
+
+    const main = server.db.getAgentRecord('main')!;
+    const p1 = server.kernel.prompts.assemble({
+      role: 'parent',
+      speaker: main,
+      conversation: main,
+      userId: admin.id,
+      isGroup: false,
+    });
+    expect(p1.prompt).toContain('Time zone:');
+    expect(p1.prompt).toContain('Local date:');
+    expect(p1.prompt).not.toContain('Local time:');
+
+    // Touch an older teammate's updated_at_ms and wait > 1s.
+    server.db.updateAgentFields('teammate-00', { updatedAtMs: Date.now() + 5000 });
+    await new Promise((r) => setTimeout(r, 1100));
+
+    const p2 = server.kernel.prompts.assemble({
+      role: 'parent',
+      speaker: main,
+      conversation: main,
+      userId: admin.id,
+      isGroup: false,
+    });
+    expect(p2.prompt).toBe(p1.prompt);
+  });
+
+  it('uses a stepped window in getActiveTranscriptAfterSeq so start seq freezes across appends', async () => {
+    const { server } = await makeHostWithMockLlm();
+    const baseTs = Date.now() - 100_000;
+    const appendMsg = (i: number) => {
+      server.db.appendTranscriptEntry('main', {
+        kind: 'message',
+        id: `msg-${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `content-${i}`,
+        timestampMs: baseTs + i * 100,
+      });
+    };
+
+    for (let i = 0; i < 210; i++) {
+      appendMsg(i);
+    }
+    // Insert turn markers that must be excluded when excludeTurnMarkers is true.
+    server.db.appendTranscriptEntry('main', {
+      kind: 'turn-started',
+      id: 'ts-marker-1',
+      turnId: 't-1',
+      requestId: 'r-1',
+      timestampMs: baseTs + 30_000,
+    });
+    server.db.appendTranscriptEntry('main', {
+      kind: 'turn-ended',
+      id: 'te-marker-1',
+      turnId: 't-1',
+      requestId: 'r-1',
+      status: 'completed',
+      timestampMs: baseTs + 30_100,
+    });
+
+    const w1 = server.db.getActiveTranscriptAfterSeq('main', 0, 200, {
+      windowStride: 64,
+      excludeTurnMarkers: true,
+    });
+    expect(w1.length).toBeLessThanOrEqual(200);
+    expect(w1.some((e) => e.kind === 'turn-started' || e.kind === 'turn-ended')).toBe(false);
+    // total = 210 -> dropCount = ceil(10/64)*64 = 64 -> keepCount = 146 (starts at msg-64).
+    expect(w1.length).toBe(146);
+    expect(w1[0]!.id).toBe('msg-64');
+
+    // Append 30 more messages (total = 240 -> still dropCount = 64 -> starts at msg-64).
+    for (let i = 210; i < 240; i++) {
+      appendMsg(i);
+    }
+    const w2 = server.db.getActiveTranscriptAfterSeq('main', 0, 200, {
+      windowStride: 64,
+      excludeTurnMarkers: true,
+    });
+    expect(w2.length).toBe(176);
+    expect(w2[0]!.id).toBe('msg-64');
+
+    // Append 25 more messages (total = 265 -> dropCount = ceil(65/64)*64 = 128 -> steps cleanly).
+    for (let i = 240; i < 265; i++) {
+      appendMsg(i);
+    }
+    const w3 = server.db.getActiveTranscriptAfterSeq('main', 0, 200, {
+      windowStride: 64,
+      excludeTurnMarkers: true,
+    });
+    expect(w3.length).toBe(137);
+    expect(w3[0]!.id).toBe('msg-128');
+  });
+
+  it('preserves exact byte-for-byte prefix across turns including 15 KB tool output, automation, and voice turns', async () => {
+    const bigPayload = 'A'.repeat(15_000);
+    const mockLlm = await startMockOpenAiChatServer((body, callIndex) => {
+      if (callIndex === 0) {
+        return {
+          toolCalls: [
+            {
+              id: 'call_big_1',
+              name: 'ReadNote',
+              arguments: { path: 'big-fixture.md' },
+            },
+          ],
+        };
+      }
+      if (body.messages.some((m) => m.role === 'tool' && m.tool_call_id === 'call_big_1') && callIndex === 1) {
+        return { text: 'Turn 1 complete.' };
+      }
+      return { text: `Reply ${callIndex}` };
+    });
+    cleanups.push(mockLlm.close);
+
+    const { server, admin } = await makeHostWithMockLlm(mockLlm.url);
+
+    // Return a 15 KB tool payload (between legacy 8 KB and unified 32 KB limits) through a real built-in tool.
+    vi.spyOn(server.kernel.tools, 'execute').mockImplementationOnce(async () => ({
+      output: bigPayload,
+      isError: false,
+    }));
+
+    // Turn 1: triggers 15 KB tool result then final response.
+    server.db.appendTranscriptEntry('main', {
+      kind: 'message',
+      id: 'user-turn-1',
+      role: 'user',
+      content: 'Run big fixture',
+      timestampMs: Date.now() - 2000,
+    });
+    server.kernel.runFollowUpTurn('main', admin.id, 'Run big fixture');
+    await server.kernel.drainAgent('main');
+    expect(mockLlm.bodies.length).toBe(2);
+    const turn1Step2 = mockLlm.bodies[1]!;
+
+    // Wait > 1s so a per-second timestamp would have broken the prefix.
+    await new Promise((r) => setTimeout(r, 1100));
+
+    // Turn 2: must share an exact byte-for-byte prefix with Turn 1 Step 2 (system + user + assistant tool call + 15 KB tool result).
+    server.db.appendTranscriptEntry('main', {
+      kind: 'message',
+      id: 'user-turn-2',
+      role: 'user',
+      content: 'Follow up',
+      timestampMs: Date.now(),
+    });
+    server.kernel.runFollowUpTurn('main', admin.id, 'Follow up');
+    await server.kernel.drainAgent('main');
+    expect(mockLlm.bodies.length).toBe(3);
+    const turn2 = mockLlm.bodies[2]!;
+
+    expect(turn2.messages[0]).toEqual(turn1Step2.messages[0]);
+    for (let i = 0; i < turn1Step2.messages.length; i++) {
+      expect(JSON.stringify(turn2.messages[i])).toBe(JSON.stringify(turn1Step2.messages[i]));
+    }
+    expect(String(turn2.messages[3]!.content)).toContain(bigPayload);
+    expect(String(turn2.messages[1]!.content)).toContain('[Local time:');
+
+    // Hidden automation turns separated by > 1s keep identical system prompt & automation prompt prefix.
+    const autoPrompt = 'Check monitored feed and report changes only.';
+    await server.kernel.runHiddenTurn('main', admin.id, autoPrompt, { role: 'automation' });
+    await server.kernel.drainAgent('main');
+    await new Promise((r) => setTimeout(r, 1100));
+    await server.kernel.runHiddenTurn('main', admin.id, autoPrompt, { role: 'automation' });
+    await server.kernel.drainAgent('main');
+
+    const auto1 = mockLlm.bodies[3]!;
+    const auto2 = mockLlm.bodies[4]!;
+    expect(auto2.messages[0]).toEqual(auto1.messages[0]);
+    const auto1Last = String(auto1.messages.at(-1)?.content ?? '');
+    const auto2Last = String(auto2.messages.at(-1)?.content ?? '');
+    expect(auto1Last.startsWith(autoPrompt)).toBe(true);
+    expect(auto2Last.startsWith(autoPrompt)).toBe(true);
+    expect(auto1Last).toContain('[Current local time:');
+    expect(auto2Last).toContain('[Current local time:');
+    expect(auto1Last).not.toBe(auto2Last);
+
+    // Consecutive voice call turns separated by > 1s keep identical system prompt & history prefix.
+    await server.kernel.streamVoiceTurn('main', admin.id, 'First spoken question', () => {});
+    await new Promise((r) => setTimeout(r, 1100));
+    await server.kernel.streamVoiceTurn('main', admin.id, 'Second spoken question', () => {});
+
+    const voice1 = mockLlm.bodies[5]!;
+    const voice2 = mockLlm.bodies[6]!;
+    expect(voice2.messages[0]).toEqual(voice1.messages[0]);
+    expect(voice1.messages.length).toBeGreaterThanOrEqual(2);
+    for (let i = 0; i < voice1.messages.length - 1; i++) {
+      expect(JSON.stringify(voice2.messages[i])).toBe(JSON.stringify(voice1.messages[i]));
+    }
+    expect(String(voice1.messages.at(-1)?.content ?? '')).toContain('Current local time:');
+    expect(String(voice2.messages.at(-1)?.content ?? '')).toContain('Current local time:');
+
+    // Compaction / invalidation clears the cached prefix cleanly without throwing.
+    const cacheMap = (server.kernel as unknown as { sentPrefixStates: Map<string, unknown> }).sentPrefixStates;
+    expect(cacheMap.size).toBeGreaterThan(0);
+    server.kernel.invalidateSentPrefixState('main');
+    expect(cacheMap.size).toBe(0);
+  });
+
+  it('stabilizes OpenAI Responses prompt_cache_key using agent metadata when present', async () => {
+    const mockResp = await startMockResponsesServer();
+    cleanups.push(mockResp.close);
+
+    const provider = createOpenAiResponsesProvider({
+      id: 'p-resp',
+      name: 'Mock Responses',
+      apiFormat: 'openai-responses',
+      baseUrl: mockResp.url,
+      apiKey: 'sk-resp-test',
+    });
+
+    await collectEvents(
+      provider.stream({
+        model: 'gpt-5',
+        promptCache: true,
+        metadata: { agentId: 'conv-1', botId: 'bot-1' },
+        messages: [
+          { role: 'system', content: 'Stable system instructions' },
+          { role: 'user', content: 'Old first user turn' },
+        ],
+      }),
+    );
+    await collectEvents(
+      provider.stream({
+        model: 'gpt-5',
+        promptCache: true,
+        metadata: { agentId: 'conv-1', botId: 'bot-1' },
+        messages: [
+          { role: 'system', content: 'Stable system instructions' },
+          { role: 'user', content: 'Shifted first user turn after window stride' },
+        ],
+      }),
+    );
+    expect(mockResp.requests[0]!.prompt_cache_key).toBe(mockResp.requests[1]!.prompt_cache_key);
+
+    // Without agentId metadata, falls back to hashing first user content.
+    await collectEvents(
+      provider.stream({
+        model: 'gpt-5',
+        promptCache: true,
+        messages: [
+          { role: 'system', content: 'Stable system instructions' },
+          { role: 'user', content: 'Prompt A' },
+        ],
+      }),
+    );
+    await collectEvents(
+      provider.stream({
+        model: 'gpt-5',
+        promptCache: true,
+        messages: [
+          { role: 'system', content: 'Stable system instructions' },
+          { role: 'user', content: 'Prompt B' },
+        ],
+      }),
+    );
+    expect(mockResp.requests[2]!.prompt_cache_key).not.toBe(mockResp.requests[3]!.prompt_cache_key);
+  });
+
+  it('P0: canonicalizes and sorts tools in openai-chat & openai-responses, and raises REBUILD_MAX_STALE_IMAGES to 8', async () => {
+    expect(REBUILD_MAX_STALE_IMAGES).toBe(8);
+
+    const mockChat = await startMockOpenAiChatServer(() => ({ text: 'ok' }));
+    cleanups.push(mockChat.close);
+
+    const chatProv = createOpenAiChatProvider({
+      id: 'p-chat',
+      name: 'Mock Chat',
+      apiFormat: 'openai',
+      baseUrl: mockChat.url,
+      apiKey: 'sk-test',
+    });
+
+    const toolsOrderA = [
+      { name: 'z_tool', description: 'z', parameters: { b: 2, a: { y: 1, x: 2 } } },
+      { name: 'a_tool', description: 'a', parameters: { d: 4, c: 3 } },
+    ];
+    const toolsOrderB = [
+      { name: 'a_tool', description: 'a', parameters: { c: 3, d: 4 } },
+      { name: 'z_tool', description: 'z', parameters: { a: { x: 2, y: 1 }, b: 2 } },
+    ];
+
+    await collectEvents(
+      chatProv.stream({
+        model: 'gpt-4o',
+        promptCache: true,
+        metadata: { agentId: 'bot-1' },
+        tools: toolsOrderA,
+        messages: [
+          { role: 'system', content: 'Sys' },
+          {
+            role: 'assistant',
+            content: '',
+            toolCalls: [{ id: 'c1', name: 'z_tool', arguments: { b: 2, a: 1 } }],
+          },
+          { role: 'tool', toolCallId: 'c1', name: 'z_tool', content: 'res' },
+        ],
+      }),
+    );
+    await collectEvents(
+      chatProv.stream({
+        model: 'gpt-4o',
+        promptCache: true,
+        metadata: { agentId: 'bot-1' },
+        tools: toolsOrderB,
+        messages: [
+          { role: 'system', content: 'Sys' },
+          {
+            role: 'assistant',
+            content: '',
+            toolCalls: [{ id: 'c1', name: 'z_tool', arguments: { a: 1, b: 2 } }],
+          },
+          { role: 'tool', toolCallId: 'c1', name: 'z_tool', content: 'res' },
+        ],
+      }),
+    );
+
+    expect(JSON.stringify(mockChat.bodies[0]!.tools)).toBe(JSON.stringify(mockChat.bodies[1]!.tools));
+    expect(mockChat.bodies[0]!.tools!.map((t) => t.function.name)).toEqual(['a_tool', 'z_tool']);
+    expect(JSON.stringify(mockChat.bodies[0]!.messages)).toBe(JSON.stringify(mockChat.bodies[1]!.messages));
+    // Loopback URL (127.0.0.1) omits prompt_cache_key for compatibility with local servers.
+    expect(mockChat.bodies[0]!.prompt_cache_key).toBeUndefined();
+
+    // Verify openai-responses sorts tools, canonicalizes args, and sends prompt_cache_retention: '24h'.
+    const mockResp = await startMockResponsesServer();
+    cleanups.push(mockResp.close);
+    const respProv = createOpenAiResponsesProvider({
+      id: 'p-resp',
+      name: 'Mock Resp',
+      apiFormat: 'openai-responses',
+      baseUrl: mockResp.url,
+      apiKey: 'sk-test',
+    });
+    await collectEvents(
+      respProv.stream({
+        model: 'gpt-5',
+        promptCache: true,
+        metadata: { agentId: 'conv-1' },
+        tools: toolsOrderA,
+        messages: [
+          { role: 'system', content: 'Sys' },
+          { role: 'assistant', content: '', toolCalls: [{ id: 'c1', name: 'z_tool', arguments: { z: 1, a: 2 } }] },
+          { role: 'tool', toolCallId: 'c1', name: 'z_tool', content: 'done' },
+        ],
+      }),
+    );
+    const req0 = mockResp.requests[0]!;
+    expect(req0.prompt_cache_retention).toBe('24h');
+    expect((req0.tools as Array<{ name: string }>).map((t) => t.name)).toEqual(['a_tool', 'z_tool']);
+    const fc = (req0.input as Array<{ type: string; arguments?: string }>).find((i) => i.type === 'function_call');
+    expect(fc?.arguments).toBe('{"a":2,"z":1}');
+  });
+
+  it('P1: uses stepped tail window in normalizeVoiceSidecarMessages for long calls', () => {
+    const rawMessages = [
+      { role: 'system' as const, content: 'Voice sys' },
+      { role: 'user' as const, content: 'Start' },
+    ];
+    const mkTurns = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        speaker: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+        text: `Turn ${i}`,
+      }));
+    const v17 = normalizeVoiceSidecarMessages({
+      rawMessages,
+      priorCallTurns: mkTurns(17),
+      voicePrompt: 'Q17',
+      maxCallTurns: 16,
+    });
+    const v20 = normalizeVoiceSidecarMessages({
+      rawMessages,
+      priorCallTurns: mkTurns(20),
+      voicePrompt: 'Q20',
+      maxCallTurns: 16,
+    });
+    // Both 17 and 20 should drop the exact same quantum (8), starting at Turn 8.
+    expect(String(v17[1]!.content)).toContain('Turn 8');
+    expect(String(v20[1]!.content)).toContain('Turn 8');
+    expect(String(v17[1]!.content)).not.toContain('Turn 7');
+  });
+
+  it('P1 & P2: keeps frozen system baseline with hidden <system-reminder> deltas, warm compaction, forked subagent, and cache telemetry', async () => {
+    let callIdx = 0;
+    const mockLlm = await startMockOpenAiChatServer((body) => {
+      const idx = callIdx++;
+      const lastUser = [...body.messages].reverse().find((m) => m.role === 'user');
+      if (typeof lastUser?.content === 'string' && lastUser.content.includes('Summarize the conversation')) {
+        return { text: 'Warm compaction summary ok.' };
+      }
+      if (typeof lastUser?.content === 'string' && lastUser.content.includes('Forked subagent task')) {
+        if (!body.messages.some((m) => m.role === 'tool' && m.tool_call_id === 'sub_fork_block')) {
+          return {
+            toolCalls: [{ id: 'sub_fork_block', name: 'Task', arguments: { prompt: 'nested' } }],
+          };
+        }
+        return { text: 'Forked subtask finished cleanly.' };
+      }
+      return { text: `Reply ${idx}` };
+    });
+    cleanups.push(mockLlm.close);
+
+    const { server, admin } = await makeHostWithMockLlm(mockLlm.url);
+
+    // Turn 1: establishes frozen system baseline.
+    server.db.appendTranscriptEntry('main', {
+      kind: 'message',
+      id: 'u-p2-1',
+      role: 'user',
+      content: 'Hello baseline',
+      timestampMs: Date.now() - 2000,
+    });
+    server.kernel.runFollowUpTurn('main', admin.id, 'Hello baseline');
+    await server.kernel.drainAgent('main');
+    const turn1 = mockLlm.bodies[0]!;
+    const pinnedSys = String(turn1.messages[0]!.content);
+
+    // Mutate memory + add task + add skill between turns.
+    server.db.setAgentMemory('main', 'Remember codename: PhoenixCache');
+    server.db.db
+      .prepare(
+        'INSERT INTO agent_tasks (id, agent_id, title, status, notes, done, read, pinned, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, ?)',
+      )
+      .run('task-p2-1', 'main', 'Ship cache v2', 'in_progress', 'verify deltas', Date.now(), Date.now());
+    server.db.db
+      .prepare(
+        'INSERT INTO skills (id, agent_id, name, description, content, published_by_user_id, published, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      )
+      .run('sk-p2-1', 'main', 'CacheAudit', 'Inspect hit rates', 'steps', admin.id, Date.now(), Date.now());
+
+    // Turn 2: system prompt MUST stay 100% byte-identical; changes arrive as <system-reminder> runtime-context entry.
+    server.db.appendTranscriptEntry('main', {
+      kind: 'message',
+      id: 'u-p2-2',
+      role: 'user',
+      content: 'What changed?',
+      timestampMs: Date.now(),
+    });
+    server.kernel.runFollowUpTurn('main', admin.id, 'What changed?');
+    await server.kernel.drainAgent('main');
+    const turn2 = mockLlm.bodies[1]!;
+
+    expect(String(turn2.messages[0]!.content)).toBe(pinnedSys);
+    const deltaMsg = turn2.messages.find(
+      (m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('<system-reminder>'),
+    );
+    expect(deltaMsg).toBeDefined();
+    expect(String(deltaMsg!.content)).toContain('PhoenixCache');
+    expect(String(deltaMsg!.content)).toContain('Ship cache v2');
+    expect(String(deltaMsg!.content)).toContain('CacheAudit');
+
+    // runtime-context entries must be hidden from UI transcript display queries.
+    const uiWindow = server.db.getTranscriptWindowForDisplay('main', undefined, 50);
+    expect(uiWindow.entries.some((e) => e.kind === 'runtime-context')).toBe(false);
+
+    // Telemetry should report warm-append on Turn 2.
+    const ctxSnap = server.kernel.inspectContext('main', false);
+    expect(ctxSnap.promptCache.status).toBe('warm-append');
+
+    // Forked subagent must inherit parent's exact system prompt, history prefix, and tool list, while blocking recursive Task.
+    const forkRes = await server.kernel.runSubagent({
+      parentAgentId: 'main',
+      conversationAgentId: 'main',
+      userId: admin.id,
+      prompt: 'Analyze the cached state',
+      subagentType: 'generalPurpose',
+      maxSteps: 4,
+      fork: true,
+    });
+    expect(forkRes.ok).toBe(true);
+    expect(forkRes.result).toBe('Forked subtask finished cleanly.');
+    const forkReq1 = mockLlm.bodies[2]!;
+    const forkReq2 = mockLlm.bodies[3]!;
+    expect(String(forkReq1.messages[0]!.content)).toBe(pinnedSys);
+    expect(JSON.stringify(forkReq1.tools)).toBe(JSON.stringify(turn2.tools));
+    const blockedToolMsg = forkReq2.messages.find(
+      (m) => m.role === 'tool' && m.tool_call_id === 'sub_fork_block',
+    );
+    expect(String(blockedToolMsg?.content ?? '')).toContain('disabled inside forked subagents');
+
+    // Warm compaction replays parent system prompt + tools + messages prefix and records kind='summary' usage.
+    const bodiesBeforeCmp = mockLlm.bodies.length;
+    const cmpRes = await server.kernel.compactContext('main', true);
+    expect(cmpRes.ok).toBe(true);
+    expect(cmpRes.message).toBe('Warm compaction summary ok.');
+    const cmpReq = mockLlm.bodies[bodiesBeforeCmp]!;
+    expect(String(cmpReq.messages[0]!.content)).toBe(pinnedSys);
+    expect(JSON.stringify(cmpReq.tools)).toBe(JSON.stringify(turn2.tools));
+    expect(String(cmpReq.messages.at(-1)?.content ?? '')).toContain('Summarize the conversation');
+
+    const sumRow = server.db.db
+      .prepare("SELECT count(*) c FROM usage_ledger WHERE agent_id = 'main' AND kind = 'summary'")
+      .get() as { c: number };
+    expect(sumRow.c).toBeGreaterThanOrEqual(1);
+
+    // After compaction, prompt_baselines is cleared so the next turn consolidates a fresh system prompt containing PhoenixCache.
+    server.db.appendTranscriptEntry('main', {
+      kind: 'message',
+      id: 'u-p2-3',
+      role: 'user',
+      content: 'Fresh after compact',
+      timestampMs: Date.now() + 1000,
+    });
+    server.kernel.runFollowUpTurn('main', admin.id, 'Fresh after compact');
+    await server.kernel.drainAgent('main');
+    const afterCmpReq = mockLlm.bodies.at(-1)!;
+    expect(String(afterCmpReq.messages[0]!.content)).toContain('PhoenixCache');
+  });
+});

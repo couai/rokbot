@@ -5,6 +5,10 @@ import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -438,8 +442,17 @@ fun AudioWaveformBubble(
     val haptics = rememberRokBotHaptics()
     val scope = rememberCoroutineScope()
 
-    val seedSource = remember(ref.resolvedPath, ref.resolvedName, transcript) {
-        ref.resolvedPath?.takeIf { it.isNotBlank() } ?: transcript?.take(64) ?: ref.resolvedName
+    val hasAudioSource = !ref.resolvedPath.isNullOrBlank()
+    val isSynthesizing = !hasAudioSource && ref.resolvedAudioStatus == "synthesizing"
+    val isSynthesisFailed = !hasAudioSource && ref.resolvedAudioStatus == "failed"
+    val stableBubbleKey = remember(entryId, ref.resolvedName, transcript) {
+        entryId?.takeIf { it.isNotBlank() } ?: transcript?.take(64) ?: ref.resolvedName
+    }
+    val seedSource = remember(entryId, ref.resolvedPath, ref.resolvedName, transcript) {
+        entryId?.takeIf { it.isNotBlank() }
+            ?: ref.resolvedPath?.takeIf { it.isNotBlank() }
+            ?: transcript?.take(64)
+            ?: ref.resolvedName
     }
     val waveformBars = remember(seedSource, peaks) {
         val provided = peaks?.takeIf { it.isNotEmpty() }?.map { it.coerceIn(0.18f, 1.0f) }
@@ -453,6 +466,9 @@ fun AudioWaveformBubble(
     var streamSpec by remember(ref.resolvedPath, transcript) { mutableStateOf<Pair<Uri, Map<String, String>>?>(null) }
     var loading by remember(ref.resolvedPath, transcript) { mutableStateOf(false) }
     var loadError by remember(ref.resolvedPath, transcript) { mutableStateOf<String?>(null) }
+    var waitingForSynthesis by remember(stableBubbleKey) { mutableStateOf(false) }
+    var pendingSeekBeforeReady by remember(stableBubbleKey) { mutableStateOf<Float?>(null) }
+    var autoExpandedForFailure by remember(stableBubbleKey) { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(false) }
     var positionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember(ref.resolvedPath, estimatedFallbackMs) {
@@ -531,13 +547,48 @@ fun AudioWaveformBubble(
     val lastInteractedMemoKey by AudioBubbleCoordinator.lastInteractedMemoKey.collectAsState()
     val latestPlayerInstance by rememberUpdatedState(playerInstance)
     val latestLoading by rememberUpdatedState(loading)
+    val latestIsSynthesizing by rememberUpdatedState(isSynthesizing)
+    val latestIsSynthesisFailed by rememberUpdatedState(isSynthesisFailed)
+    val latestWaitingForSynthesis by rememberUpdatedState(waitingForSynthesis)
+    val latestRef by rememberUpdatedState(ref)
+
+    fun retrySynthesisAndPlay() {
+        val targetEntryId = entryId?.takeIf { it.isNotBlank() } ?: return
+        loadError = null
+        waitingForSynthesis = true
+        AudioBubbleCoordinator.activate(memoKey)
+        scope.launch {
+            runCatching { repository.api.retryVoiceMemo(agentId, targetEntryId) }
+                .onFailure { err ->
+                    waitingForSynthesis = false
+                    AudioBubbleCoordinator.pauseActive(memoKey)
+                    loadError = err.message?.takeIf { it.isNotBlank() }
+                        ?: if (isZh) "语音合成失败" else "Voice synthesis failed"
+                }
+        }
+    }
 
     suspend fun loadOrSynthesizeAudio() {
+        if (latestIsSynthesizing) {
+            loadError = null
+            waitingForSynthesis = true
+            AudioBubbleCoordinator.activate(memoKey)
+            return
+        }
+        if (latestIsSynthesisFailed) {
+            if (!entryId.isNullOrBlank()) {
+                retrySynthesisAndPlay()
+            } else {
+                loadError = latestRef.resolvedAudioError
+                    ?: if (isZh) "语音合成失败" else "Voice synthesis failed"
+            }
+            return
+        }
         loading = true
         loadError = null
         try {
-            val resolved = if (!ref.resolvedPath.isNullOrBlank()) {
-                resolvePlaybackSpec(context, ref, agentId, repository)
+            val resolved = if (!latestRef.resolvedPath.isNullOrBlank()) {
+                resolvePlaybackSpec(context, latestRef, agentId, repository)
             } else {
                 val txt = transcript?.trim().orEmpty()
                 if (txt.isEmpty()) null
@@ -575,6 +626,20 @@ fun AudioWaveformBubble(
     fun startOrResumePlayback() {
         endDispatchedForPlay = false
         AudioBubbleCoordinator.activate(memoKey)
+        if (latestIsSynthesizing) {
+            loadError = null
+            waitingForSynthesis = true
+            return
+        }
+        if (latestIsSynthesisFailed) {
+            if (!entryId.isNullOrBlank()) {
+                retrySynthesisAndPlay()
+            } else {
+                loadError = latestRef.resolvedAudioError
+                    ?: if (isZh) "语音合成失败" else "Voice synthesis failed"
+            }
+            return
+        }
         val p = latestPlayerInstance
         if (p != null) {
             if (p.playbackState == Player.STATE_IDLE) {
@@ -596,6 +661,19 @@ fun AudioWaveformBubble(
         val effectiveDur = (latestPlayerInstance?.duration?.takeIf { it > 0L } ?: durationMs).coerceAtLeast(0L)
         if (effectiveDur > 0L) {
             positionMs = (clamped * effectiveDur).toLong().coerceIn(0L, effectiveDur)
+        }
+        if (latestIsSynthesizing) {
+            pendingSeekBeforeReady = clamped
+            waitingForSynthesis = true
+            AudioBubbleCoordinator.activate(memoKey)
+            return
+        }
+        if (latestIsSynthesisFailed) {
+            if (!entryId.isNullOrBlank()) {
+                pendingSeekBeforeReady = clamped
+                retrySynthesisAndPlay()
+            }
+            return
         }
         val p = latestPlayerInstance
         if (p != null) {
@@ -626,6 +704,7 @@ fun AudioWaveformBubble(
             memoKey = memoKey,
             onStart = { startOrResumePlayback() },
             onPause = {
+                waitingForSynthesis = false
                 latestPlayerInstance?.let { p ->
                     if (p.isPlaying) p.pause()
                 }
@@ -633,6 +712,41 @@ fun AudioWaveformBubble(
         )
         onDispose {
             AudioBubbleCoordinator.unregister(memoKey)
+        }
+    }
+
+    LaunchedEffect(hasAudioSource, ref.resolvedPath, waitingForSynthesis) {
+        if (hasAudioSource && waitingForSynthesis) {
+            val queuedSeek = pendingSeekBeforeReady
+            if (queuedSeek != null) {
+                pendingSeekFractionRef.value = queuedSeek
+                pendingSeekBeforeReady = null
+            }
+            loading = true
+            waitingForSynthesis = false
+            AudioBubbleCoordinator.activate(memoKey)
+            loadOrSynthesizeAudio()
+        }
+    }
+
+    LaunchedEffect(isSynthesisFailed, isSynthesizing, ref.resolvedAudioError) {
+        if (isSynthesisFailed) {
+            waitingForSynthesis = false
+            loadError = ref.resolvedAudioError
+                ?: if (isZh) "语音合成失败" else "Voice synthesis failed"
+        } else if (isSynthesizing) {
+            loadError = null
+        }
+    }
+
+    LaunchedEffect(isSynthesisFailed, transcript, transcriptState) {
+        val hasText = !transcript.isNullOrBlank() ||
+            (transcriptState as? VoiceMemoTranscriptState.Ready)?.text?.isNotBlank() == true
+        if (isSynthesisFailed && hasText && !autoExpandedForFailure) {
+            autoExpandedForFailure = true
+            inlineTranscriptOpen = true
+        } else if (!isSynthesisFailed) {
+            autoExpandedForFailure = false
         }
     }
 
@@ -767,6 +881,15 @@ fun AudioWaveformBubble(
                             if (p != null && p.isPlaying) {
                                 p.pause()
                                 AudioBubbleCoordinator.pauseActive(memoKey)
+                            } else if (waitingForSynthesis) {
+                                waitingForSynthesis = false
+                                AudioBubbleCoordinator.pauseActive(memoKey)
+                            } else if (isSynthesizing) {
+                                loadError = null
+                                waitingForSynthesis = true
+                                AudioBubbleCoordinator.activate(memoKey)
+                            } else if (isSynthesisFailed && !entryId.isNullOrBlank()) {
+                                retrySynthesisAndPlay()
                             } else {
                                 startOrResumePlayback()
                             }
@@ -774,7 +897,7 @@ fun AudioWaveformBubble(
                     contentAlignment = Alignment.Center
                 ) {
                     when {
-                        loading -> CircularProgressIndicator(
+                        loading || waitingForSynthesis -> CircularProgressIndicator(
                             color = colors.textPrimary,
                             strokeWidth = 2.dp,
                             modifier = Modifier.size(16.dp)
@@ -862,6 +985,21 @@ fun AudioWaveformBubble(
                 ) {
                     val activeBarColor = colors.textPrimary
                     val inactiveBarColor = colors.textPrimary.copy(alpha = 0.35f)
+                    val synthBarAlpha = if (isSynthesizing) {
+                        val pulseTransition = rememberInfiniteTransition(label = "voice_synth_pulse")
+                        val alpha by pulseTransition.animateFloat(
+                            initialValue = 0.28f,
+                            targetValue = 0.78f,
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
+                                repeatMode = RepeatMode.Reverse
+                            ),
+                            label = "voice_synth_alpha"
+                        )
+                        alpha
+                    } else {
+                        1f
+                    }
                     Canvas(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -882,7 +1020,13 @@ fun AudioWaveformBubble(
                             val x = i * step
                             val y = (totalH - barH) * 0.5f
                             val barFrac = (i + 0.5f) / bars.size.toFloat()
-                            val color = if (barFrac <= displayProgress) activeBarColor else inactiveBarColor
+                            val color = if (isSynthesizing) {
+                                colors.textPrimary.copy(alpha = synthBarAlpha)
+                            } else if (barFrac <= displayProgress) {
+                                activeBarColor
+                            } else {
+                                inactiveBarColor
+                            }
                             drawRoundRect(
                                 color = color,
                                 topLeft = Offset(x, y),
@@ -895,7 +1039,11 @@ fun AudioWaveformBubble(
 
                 // Vertical VoiceMemoSpeedStack: 38.dp borderless quaternaryFill chip + 1.dp gap + footnote-1sp tertiary countdown
                 val remainingMs = if (durationMs > 0L) (durationMs - displayPosMs).coerceAtLeast(0L) else 0L
-                val timeLabel = formatDurationSeconds(remainingMs)
+                val timeLabel = when {
+                    isSynthesizing -> tr("合成中…", "Generating…")
+                    isSynthesisFailed -> "--:--"
+                    else -> formatDurationSeconds(remainingMs)
+                }
                 val speedHighlighted = speed > 1f
                 val speedBg by animateColorAsState(
                     targetValue = if (speedHighlighted) colors.textPrimary.copy(alpha = 0.14f) else sand.quaternaryFill,
@@ -937,10 +1085,11 @@ fun AudioWaveformBubble(
                     Text(
                         text = timeLabel,
                         color = sand.textTertiary,
-                        fontSize = 12.sp,
+                        fontSize = if (isSynthesizing) 10.5.sp else 12.sp,
                         fontWeight = FontWeight.Normal,
-                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        style = if (isSynthesizing) TextStyle.Default else TextStyle(fontFeatureSettings = "tnum"),
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Clip
                     )
                 }
@@ -1283,7 +1432,11 @@ fun AudioWaveformBubble(
                     .padding(horizontal = 10.dp)
                     .clickable {
                         haptics.tick()
-                        scope.launch { loadOrSynthesizeAudio() }
+                        if (isSynthesisFailed && !entryId.isNullOrBlank()) {
+                            retrySynthesisAndPlay()
+                        } else {
+                            scope.launch { loadOrSynthesizeAudio() }
+                        }
                     },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)

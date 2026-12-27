@@ -6,6 +6,7 @@ public struct ProactiveDefaults: Sendable, Equatable {
     public var enabled: Bool
     public var mode: String // "full" | "task_only" | "off"
     public var personaAdapt: Bool
+    public var proactiveCallEnabled: Bool
     public var quietEnabled: Bool
     public var quietStart: String
     public var quietEnd: String
@@ -19,6 +20,7 @@ public struct ProactiveDefaults: Sendable, Equatable {
         enabled: Bool = true,
         mode: String = "full",
         personaAdapt: Bool = true,
+        proactiveCallEnabled: Bool = false,
         quietEnabled: Bool = true,
         quietStart: String = "22:30",
         quietEnd: String = "08:00",
@@ -31,6 +33,7 @@ public struct ProactiveDefaults: Sendable, Equatable {
         self.enabled = enabled
         self.mode = mode
         self.personaAdapt = personaAdapt
+        self.proactiveCallEnabled = proactiveCallEnabled
         self.quietEnabled = quietEnabled
         self.quietStart = quietStart
         self.quietEnd = quietEnd
@@ -70,6 +73,8 @@ public struct BotProactiveConfig: Sendable, Equatable, Identifiable {
     public var name: String
     public var mode: String // "inherit" | "full" | "task_only" | "off"
     public var styleOverride: String // "auto" | "executive" | "companion" | "coach" | "researcher" | "concise"
+    public var proactiveCallMode: String // "inherit" | "on" | "off"
+    public var effectiveProactiveCallEnabled: Bool
     public var customHint: String
     public var quietMode: String // "inherit" | "custom" | "off"
     public var quietStart: String
@@ -86,6 +91,8 @@ public struct BotProactiveConfig: Sendable, Equatable, Identifiable {
         name: String,
         mode: String = "inherit",
         styleOverride: String = "auto",
+        proactiveCallMode: String = "inherit",
+        effectiveProactiveCallEnabled: Bool = false,
         customHint: String = "",
         quietMode: String = "inherit",
         quietStart: String = "22:30",
@@ -101,6 +108,8 @@ public struct BotProactiveConfig: Sendable, Equatable, Identifiable {
         self.name = name
         self.mode = mode
         self.styleOverride = styleOverride
+        self.proactiveCallMode = proactiveCallMode
+        self.effectiveProactiveCallEnabled = effectiveProactiveCallEnabled
         self.customHint = customHint
         self.quietMode = quietMode
         self.quietStart = quietStart
@@ -172,6 +181,7 @@ public enum ProactiveModelsParser {
     public static let perBotModeKeys: [String] = ["inherit", "full", "task_only", "off"]
     public static let globalModeKeys: [String] = ["full", "task_only", "off"]
     public static let styleKeys: [String] = ["auto", "executive", "companion", "coach", "researcher", "concise"]
+    public static let callModeKeys: [String] = ["inherit", "on", "off"]
     public static let quietModeKeys: [String] = ["inherit", "custom", "off"]
 
     public static func parseSettings(_ root: JSONValue) -> ProactiveSettingsBundle {
@@ -183,6 +193,7 @@ public enum ProactiveModelsParser {
         let enabled = dObj["enabled"]?.bool ?? true
         let mode = nonEmpty(dObj["mode"]?.text) ?? "full"
         let personaAdapt = dObj["personaAdapt"]?.bool ?? true
+        let proactiveCallEnabled = dObj["proactiveCallEnabled"]?.bool ?? false
         let quietEnabled = qObj["enabled"]?.bool ?? true
         let quietStart = nonEmpty(qObj["start"]?.text) ?? "22:30"
         let quietEnd = nonEmpty(qObj["end"]?.text) ?? "08:00"
@@ -196,6 +207,7 @@ public enum ProactiveModelsParser {
             enabled: enabled,
             mode: mode,
             personaAdapt: personaAdapt,
+            proactiveCallEnabled: proactiveCallEnabled,
             quietEnabled: quietEnabled,
             quietStart: quietStart,
             quietEnd: quietEnd,
@@ -238,11 +250,19 @@ public enum ProactiveModelsParser {
                 let bqStart = nonEmpty(bqObj?["start"]?.text) ?? defaults.quietStart
                 let bqEnd = nonEmpty(bqObj?["end"]?.text) ?? defaults.quietEnd
 
+                let rawCallMode = nonEmpty(cfg["proactiveCallMode"]?.text) ?? "inherit"
+                let proactiveCallMode = callModeKeys.contains(rawCallMode) ? rawCallMode : "inherit"
+                let effectiveProactiveCallEnabled = effObj["proactiveCallEnabled"]?.bool ?? (
+                    proactiveCallMode == "on" ? true : (proactiveCallMode == "off" ? false : defaults.proactiveCallEnabled)
+                )
+
                 bots.append(BotProactiveConfig(
                     agentId: agentId,
                     name: nonEmpty(b["name"]?.text) ?? agentId,
                     mode: nonEmpty(cfg["mode"]?.text) ?? "inherit",
                     styleOverride: nonEmpty(cfg["styleOverride"]?.text) ?? "auto",
+                    proactiveCallMode: proactiveCallMode,
+                    effectiveProactiveCallEnabled: effectiveProactiveCallEnabled,
                     customHint: cfg["customHint"]?.text ?? "",
                     quietMode: quietMode,
                     quietStart: bqStart,
@@ -283,6 +303,7 @@ public enum ProactiveModelsParser {
         bundle: ProactiveSettingsBundle,
         enabled: Bool,
         personaAdapt: Bool,
+        proactiveCallEnabled: Bool = false,
         mode: String,
         quietEnabled: Bool,
         quietStart: String,
@@ -293,6 +314,7 @@ public enum ProactiveModelsParser {
         var defs = root["defaults"]?.object ?? [:]
         defs["enabled"] = .bool(enabled)
         defs["personaAdapt"] = .bool(personaAdapt)
+        defs["proactiveCallEnabled"] = .bool(proactiveCallEnabled)
         defs["mode"] = .string(globalModeKeys.contains(mode) ? mode : "full")
         var qh = defs["quietHours"]?.object ?? [:]
         qh["enabled"] = .bool(quietEnabled)
@@ -311,6 +333,7 @@ public enum ProactiveModelsParser {
         agentId: String,
         mode: String,
         styleOverride: String,
+        proactiveCallMode: String = "inherit",
         quietMode: String,
         quietStart: String,
         quietEnd: String,
@@ -321,6 +344,7 @@ public enum ProactiveModelsParser {
         var entry = bots[agentId]?.object ?? [:]
         entry["mode"] = .string(perBotModeKeys.contains(mode) ? mode : "inherit")
         entry["styleOverride"] = .string(styleKeys.contains(styleOverride) ? styleOverride : "auto")
+        entry["proactiveCallMode"] = .string(callModeKeys.contains(proactiveCallMode) ? proactiveCallMode : "inherit")
         entry["customHint"] = .string(customHint.trimmingCharacters(in: .whitespacesAndNewlines))
         let normalizedQMode = quietModeKeys.contains(quietMode) ? quietMode : "inherit"
         let cleanStart = quietStart.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -361,6 +385,17 @@ public enum ProactiveModelsParser {
         case "researcher": return isZh ? "情报研究" : "Researcher"
         case "concise": return isZh ? "极简克制" : "Concise"
         default: return key
+        }
+    }
+
+    public static func proactiveCallModeLabel(_ key: String, globalEnabled: Bool, isZh: Bool) -> String {
+        switch key {
+        case "on": return isZh ? "允许来电" : "Allow calls"
+        case "off": return isZh ? "关闭" : "Off"
+        default:
+            return isZh
+                ? "跟随全局（\(globalEnabled ? "开启" : "关闭")）"
+                : "Inherit global (\(globalEnabled ? "On" : "Off"))"
         }
     }
 

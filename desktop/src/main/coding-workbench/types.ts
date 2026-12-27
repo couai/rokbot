@@ -1,4 +1,4 @@
-export type WorkbenchEngineId = 'codex' | 'claude';
+export type WorkbenchEngineId = 'codex' | 'claude' | 'agy' | 'acp';
 
 export type WorkbenchPermissionMode = 'default' | 'acceptEdits' | 'plan' | 'fullAccess';
 
@@ -26,6 +26,8 @@ export interface WorkbenchEngineInfo {
 export interface WorkbenchCustomPaths {
   codexPath?: string;
   claudePath?: string;
+  agyPath?: string;
+  acpCommand?: string;
 }
 
 export interface WorkbenchProject {

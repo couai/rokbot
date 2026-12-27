@@ -311,6 +311,8 @@ export class EmbeddedWorkbenchHttpServer {
       const engines = await this.opts.service.setCustomCliPaths({
         codexPath: typeof body.codexPath === 'string' ? body.codexPath : undefined,
         claudePath: typeof body.claudePath === 'string' ? body.claudePath : undefined,
+        agyPath: typeof body.agyPath === 'string' ? body.agyPath : undefined,
+        acpCommand: typeof body.acpCommand === 'string' ? body.acpCommand : undefined,
       });
       sendJson(res, 200, { ok: true, engines, customPaths: this.opts.service.getCustomCliPaths() });
       return;
@@ -415,7 +417,10 @@ export class EmbeddedWorkbenchHttpServer {
       const thread = await this.opts.service.createThread({
         projectId: String(body.projectId ?? ''),
         title: typeof body.title === 'string' ? body.title : undefined,
-        engine: body.engine === 'claude' ? 'claude' : 'codex',
+        engine:
+          body.engine === 'claude' || body.engine === 'agy' || body.engine === 'acp'
+            ? (body.engine as WorkbenchEngineId)
+            : 'codex',
         model: typeof body.model === 'string' ? body.model : undefined,
         effort: typeof body.effort === 'string' ? body.effort : undefined,
         permissionMode: typeof body.permissionMode === 'string' ? (body.permissionMode as WorkbenchPermissionMode) : undefined,
@@ -438,7 +443,10 @@ export class EmbeddedWorkbenchHttpServer {
           threadId,
           prompt: String(body.prompt ?? ''),
           images,
-          engine: body.engine === 'claude' || body.engine === 'codex' ? (body.engine as WorkbenchEngineId) : undefined,
+          engine:
+            body.engine === 'claude' || body.engine === 'codex' || body.engine === 'agy' || body.engine === 'acp'
+              ? (body.engine as WorkbenchEngineId)
+              : undefined,
           model: typeof body.model === 'string' ? body.model : undefined,
           effort: typeof body.effort === 'string' ? body.effort : undefined,
           permissionMode: typeof body.permissionMode === 'string' ? (body.permissionMode as WorkbenchPermissionMode) : undefined,
@@ -503,7 +511,10 @@ export class EmbeddedWorkbenchHttpServer {
           side: body.side === 'old' ? 'old' : 'new',
           codeExcerpt: typeof body.codeExcerpt === 'string' ? body.codeExcerpt : undefined,
           comment: String(body.comment ?? ''),
-          engine: body.engine === 'claude' || body.engine === 'codex' ? (body.engine as WorkbenchEngineId) : undefined,
+          engine:
+            body.engine === 'claude' || body.engine === 'codex' || body.engine === 'agy' || body.engine === 'acp'
+              ? (body.engine as WorkbenchEngineId)
+              : undefined,
           model: typeof body.model === 'string' ? body.model : undefined,
           effort: typeof body.effort === 'string' ? body.effort : undefined,
           permissionMode: typeof body.permissionMode === 'string' ? (body.permissionMode as WorkbenchPermissionMode) : undefined,
@@ -547,7 +558,10 @@ export class EmbeddedWorkbenchHttpServer {
         const body = await readJsonBody(req);
         const thread = await this.opts.service.updateThread(threadId, {
           title: typeof body.title === 'string' ? body.title : undefined,
-          engine: body.engine === 'claude' || body.engine === 'codex' ? (body.engine as WorkbenchEngineId) : undefined,
+          engine:
+            body.engine === 'claude' || body.engine === 'codex' || body.engine === 'agy' || body.engine === 'acp'
+              ? (body.engine as WorkbenchEngineId)
+              : undefined,
           model: typeof body.model === 'string' ? body.model : undefined,
           effort: typeof body.effort === 'string' ? body.effort : undefined,
           permissionMode: typeof body.permissionMode === 'string' ? (body.permissionMode as WorkbenchPermissionMode) : undefined,

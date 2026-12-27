@@ -2326,6 +2326,7 @@ private enum InlineVoiceMemoTranscriptState: Equatable {
 struct VoiceMemoPellet: View {
     let att: AttachmentRef?
     let agentId: String
+    var entryId: String? = nil
     let isUser: Bool
     let http: RokBotHTTPClient
     let palette: RokBotPalette
@@ -2335,6 +2336,10 @@ struct VoiceMemoPellet: View {
     @State private var player: AVPlayer?
     @State private var isPlaying = false
     @State private var isLoading = false
+    @State private var waitingForSynthesis = false
+    @State private var pendingSeekAfterSynthesis: Double? = nil
+    @State private var synthPulse = false
+    @State private var autoExpandedForFailure = false
     @State private var loadError: String? = nil
     @State private var currentTime: Double = 0
     @State private var duration: Double = 0
@@ -2353,7 +2358,28 @@ struct VoiceMemoPellet: View {
     private var coordinator: VoiceMemoPlaybackCoordinator { VoiceMemoPlaybackCoordinator.shared }
 
     private var memoId: String {
-        att?.id ?? att?.path ?? att?.dataUrl ?? fallbackInstanceId
+        if let eid = entryId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty {
+            return eid
+        }
+        return att?.id ?? att?.path ?? att?.dataUrl ?? fallbackInstanceId
+    }
+
+    private var hasAudioFile: Bool {
+        if let p = att?.path?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
+            return true
+        }
+        if let d = att?.dataUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    private var isSynthesizing: Bool {
+        !hasAudioFile && att?.audioStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "synthesizing"
+    }
+
+    private var isSynthesisFailed: Bool {
+        !hasAudioFile && att?.audioStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed"
     }
 
     private var transcriptCacheKey: String {
@@ -2391,7 +2417,12 @@ struct VoiceMemoPellet: View {
             let sample = peaks[min(peaks.count - 1, max(0, Int(pos.rounded())))]
             return CGFloat(min(1.0, max(0.14, sample)))
         }
-        let seedKey = att?.name ?? fallbackTranscript ?? "voice-memo"
+        let seedKey: String = {
+            if let eid = entryId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty {
+                return eid
+            }
+            return att?.name ?? fallbackTranscript ?? "voice-memo"
+        }()
         let seed = seedKey.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
         let phase = Double(index) * 0.58 + Double(abs(seed % 97)) * 0.13
         let harmonic = (sin(phase) * 0.5 + 0.5) * 0.55 + (cos(phase * 1.7 + 0.8) * 0.5 + 0.5) * 0.45
@@ -2423,10 +2454,23 @@ struct VoiceMemoPellet: View {
         abs(Double(speed) - 1.0) > 0.05
     }
 
+    private func autoExpandTranscriptIfFailed() {
+        if isSynthesisFailed, let txt = resolvedPresetTranscript, !txt.isEmpty {
+            if !autoExpandedForFailure {
+                autoExpandedForFailure = true
+                transcriptState = .ready(txt)
+                inlineTranscriptOpen = true
+            }
+        } else if !isSynthesisFailed {
+            autoExpandedForFailure = false
+        }
+    }
+
     private func handleVoiceMemoAppear() {
         coordinator.register(
             id: memoId,
             pause: {
+                waitingForSynthesis = false
                 player?.pause()
                 isPlaying = false
             },
@@ -2438,6 +2482,11 @@ struct VoiceMemoPellet: View {
                 }
             }
         )
+        if isSynthesisFailed {
+            let detail = att?.audioError?.trimmingCharacters(in: .whitespacesAndNewlines)
+            loadError = (detail?.isEmpty == false) ? detail : L10n.t("语音合成失败", "Voice synthesis failed")
+        }
+        autoExpandTranscriptIfFailed()
         livePlayback.duration = duration
         livePlayback.seekHandler = { fraction in
             Task { await seek(fraction: fraction) }
@@ -2448,6 +2497,13 @@ struct VoiceMemoPellet: View {
     }
 
     private func preloadVoiceMemoDuration() async {
+        if hasAudioFile && player == nil {
+            if let ms = att?.durationMs, ms > 0 {
+                duration = ms / 1000.0
+            }
+            await preloadDurationIfNeeded()
+            return
+        }
         if duration <= 0, let ms = att?.durationMs, ms > 0 {
             duration = ms / 1000.0
         } else if duration <= 0, let txt = resolvedPresetTranscript, !txt.isEmpty {
@@ -2477,6 +2533,55 @@ struct VoiceMemoPellet: View {
         }
         .onChange(of: isPlaying) { _, playing in
             livePlayback.isPlaying = playing
+        }
+        .onChange(of: att?.path) { _, _ in
+            guard hasAudioFile else { return }
+            if player == nil, let ms = att?.durationMs, ms > 0 {
+                duration = ms / 1000.0
+            }
+            guard waitingForSynthesis else { return }
+            let queuedSeek = pendingSeekAfterSynthesis
+            pendingSeekAfterSynthesis = nil
+            waitingForSynthesis = false
+            Task {
+                coordinator.activate(id: memoId)
+                guard let p = await ensurePlayerLoaded() else {
+                    coordinator.deactivate(id: memoId)
+                    return
+                }
+                if let frac = queuedSeek {
+                    let effDur = duration > 0 ? duration : (p.currentItem?.duration.seconds ?? 0)
+                    if effDur.isFinite, effDur > 0 {
+                        let targetSec = max(0, min(effDur, frac * effDur))
+                        await p.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                        currentTime = targetSec
+                    }
+                }
+                p.playImmediately(atRate: speed)
+                isPlaying = true
+            }
+        }
+        .onChange(of: att?.audioStatus) { _, _ in
+            if isSynthesisFailed {
+                waitingForSynthesis = false
+                coordinator.deactivate(id: memoId)
+                let detail = att?.audioError?.trimmingCharacters(in: .whitespacesAndNewlines)
+                loadError = (detail?.isEmpty == false) ? detail : L10n.t("语音合成失败", "Voice synthesis failed")
+            } else if isSynthesizing {
+                loadError = nil
+            }
+            autoExpandTranscriptIfFailed()
+        }
+        .task(id: isSynthesizing) {
+            if isSynthesizing {
+                withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                    synthPulse = true
+                }
+            } else {
+                withAnimation(.easeOut(duration: 0.15)) {
+                    synthPulse = false
+                }
+            }
         }
         .task(id: att?.path ?? att?.id ?? fallbackTranscript ?? "") {
             await preloadVoiceMemoDuration()
@@ -2527,7 +2632,7 @@ struct VoiceMemoPellet: View {
                 Color.clear
                     .frame(width: 38, height: 38)
                     .contentShape(Circle())
-                if isLoading {
+                if isLoading || waitingForSynthesis {
                     ProgressView()
                         .scaleEffect(0.72)
                         .tint(palette.textPrimary)
@@ -2571,6 +2676,7 @@ struct VoiceMemoPellet: View {
         .frame(minWidth: 120, maxWidth: .infinity)
         .frame(height: isScrubbing ? 24 : 20)
         .frame(height: 38)
+        .opacity(isSynthesizing ? (synthPulse ? 0.42 : 0.92) : 1.0)
         .contentShape(Rectangle())
         .overlay {
             HorizontalScrubOverlay(
@@ -2622,10 +2728,17 @@ struct VoiceMemoPellet: View {
             .buttonStyle(.plain)
             .accessibilityLabel(L10n.t("播放倍速 \(speedLabel)", "Playback speed \(speedLabel)"))
 
-            Text(duration > 0 ? formatShortClock(remaining) : "--:--")
-                .font(.system(size: 11.5, weight: .regular))
-                .monospacedDigit()
-                .foregroundStyle(palette.textSecondary)
+            if isSynthesizing {
+                Text(L10n.t("合成中…", "Generating…"))
+                    .font(.system(size: 10.5, weight: .regular))
+                    .lineLimit(1)
+                    .foregroundStyle(palette.textSecondary)
+            } else {
+                Text(!isSynthesisFailed && duration > 0 ? formatShortClock(remaining) : "--:--")
+                    .font(.system(size: 11.5, weight: .regular))
+                    .monospacedDigit()
+                    .foregroundStyle(palette.textSecondary)
+            }
         }
     }
 
@@ -2657,12 +2770,22 @@ struct VoiceMemoPellet: View {
         Button {
             RokBotHaptics.lightClick()
             self.loadError = nil
-            Task { await togglePlayback() }
+            Task {
+                if isSynthesisFailed, let eid = entryId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty {
+                    await retrySynthesisAndPlay(entryId: eid)
+                } else {
+                    await togglePlayback()
+                }
+            }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 11))
-                Text(L10n.t("语音播放失败 · 点按重试", "Playback failed · Tap to retry"))
+                Text(
+                    isSynthesisFailed
+                        ? L10n.t("语音合成失败 · 点按重试", "Synthesis failed · Tap to retry")
+                        : L10n.t("语音播放失败 · 点按重试", "Playback failed · Tap to retry")
+                )
                     .font(.system(size: 11.5, weight: .medium))
             }
             .foregroundStyle(palette.danger)
@@ -2864,6 +2987,10 @@ struct VoiceMemoPellet: View {
 
     private func ensurePlayerLoaded() async -> AVPlayer? {
         if let player { return player }
+        if isSynthesizing {
+            waitingForSynthesis = true
+            return nil
+        }
         isLoading = true
         loadError = nil
         defer { isLoading = false }
@@ -2915,7 +3042,35 @@ struct VoiceMemoPellet: View {
         return streamPlayer
     }
 
+    private func retrySynthesisAndPlay(entryId: String) async {
+        loadError = nil
+        waitingForSynthesis = true
+        coordinator.activate(id: memoId)
+        do {
+            try await http.retryVoiceMemo(agentId: agentId, entryId: entryId)
+        } catch {
+            waitingForSynthesis = false
+            coordinator.deactivate(id: memoId)
+            loadError = error.localizedDescription
+        }
+    }
+
     private func togglePlayback() async {
+        if isSynthesizing {
+            if waitingForSynthesis {
+                waitingForSynthesis = false
+                coordinator.deactivate(id: memoId)
+            } else {
+                loadError = nil
+                waitingForSynthesis = true
+                coordinator.activate(id: memoId)
+            }
+            return
+        }
+        if isSynthesisFailed, let eid = entryId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty {
+            await retrySynthesisAndPlay(entryId: eid)
+            return
+        }
         if let player {
             if isPlaying {
                 player.pause()
@@ -2939,6 +3094,17 @@ struct VoiceMemoPellet: View {
     }
 
     private func seek(fraction: Double) async {
+        if isSynthesizing {
+            pendingSeekAfterSynthesis = fraction
+            waitingForSynthesis = true
+            coordinator.activate(id: memoId)
+            return
+        }
+        if isSynthesisFailed, let eid = entryId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty {
+            pendingSeekAfterSynthesis = fraction
+            await retrySynthesisAndPlay(entryId: eid)
+            return
+        }
         guard let p = await ensurePlayerLoaded() else { return }
         let effectiveDuration: Double
         if duration > 0 {

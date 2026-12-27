@@ -8,14 +8,63 @@ export type UsagePriceResolver = (
   profileId?: string,
 ) => ModelPricingPerMillion | null | undefined;
 
+export type UsageExecutionRole = 'main' | 'worker' | 'decision' | 'compaction' | 'other';
+
+export function resolveUsageRole(kind: string): UsageExecutionRole {
+  const k = (kind || 'chat').trim().toLowerCase();
+  if (
+    k === 'chat' ||
+    k === 'voice' ||
+    k === 'voice-call' ||
+    k === 'voice_call' ||
+    k === 'proactive' ||
+    k === 'automation' ||
+    k === 'routine' ||
+    k === 'cron'
+  ) {
+    return 'main';
+  }
+  if (k === 'subagent' || k === 'worker') {
+    return 'worker';
+  }
+  if (
+    k === 'decision' ||
+    k === 'classifier' ||
+    k === 'routing' ||
+    k === 'sidecar' ||
+    k === 'review' ||
+    k === 'suggestions' ||
+    k === 'suggestion' ||
+    k === 'completion' ||
+    k === 'autocomplete' ||
+    k === 'title'
+  ) {
+    return 'decision';
+  }
+  if (k === 'compaction' || k === 'compact' || k === 'summary' || k === 'memory') {
+    return 'compaction';
+  }
+  return 'other';
+}
+
+const USAGE_ROLE_META: Record<UsageExecutionRole, { zh: string; en: string }> = {
+  main: { zh: '前台主线程', en: 'Main Thread' },
+  worker: { zh: '工作子线程', en: 'Workers' },
+  decision: { zh: '决策与旁路', en: 'Decision & Sidecar' },
+  compaction: { zh: '压缩与摘要', en: 'Compaction & Memory' },
+  other: { zh: '其他', en: 'Other' },
+};
+
 interface UsageRow {
   id: string;
   userId: string;
   agentId: string;
+  subagentId: string | null;
   providerId: string;
   profileId: string;
   model: string;
   kind: string;
+  role: UsageExecutionRole;
   status: string;
   input: number;
   output: number;
@@ -134,14 +183,17 @@ function loadRows(
               cachedPriceLookup(model, providerId, profileId),
             )
           : null;
+    const kind = String(r.kind || 'chat');
     return {
       id: String(r.id),
       userId: String(r.user_id),
       agentId: String(r.agent_id),
+      subagentId: r.subagent_id ? String(r.subagent_id) : null,
       providerId,
       profileId,
       model,
-      kind: String(r.kind || 'chat'),
+      kind,
+      role: resolveUsageRole(kind),
       status: String(r.status || 'ok'),
       input,
       output,
@@ -473,6 +525,8 @@ export function buildUsageReport(
     if (params.filters.provider && r.providerId !== params.filters.provider) return false;
     if (params.filters.profile && r.profileId !== params.filters.profile) return false;
     if (params.filters.kind && r.kind !== params.filters.kind) return false;
+    if (params.filters.role && r.role !== params.filters.role) return false;
+    if (params.filters.subagentId && r.subagentId !== params.filters.subagentId) return false;
     if (params.filters.agent) {
       const targetAgentKey =
         params.filters.agent === '__other_user_bot__' || ownAgentIds.has(params.filters.agent)
@@ -633,6 +687,27 @@ export function buildUsageReport(
   const modelDim = buildDim((r) => r.model);
   const series = modelDim.slice(0, 7).map((m) => m.key);
 
+  const roleOrder: UsageExecutionRole[] = ['main', 'worker', 'decision', 'compaction', 'other'];
+  const roleGroups = new Map<UsageExecutionRole, UsageRow[]>();
+  for (const r of filtered) {
+    const arr = roleGroups.get(r.role) ?? [];
+    arr.push(r);
+    roleGroups.set(r.role, arr);
+  }
+  const roleBreakdown = roleOrder
+    .filter((roleKey) => roleKey !== 'other' || (roleGroups.get('other')?.length ?? 0) > 0)
+    .map((roleKey) => {
+      const list = roleGroups.get(roleKey) ?? [];
+      const c = summarizeCounts(list);
+      return {
+        role: roleKey,
+        labelZh: USAGE_ROLE_META[roleKey].zh,
+        labelEn: USAGE_ROLE_META[roleKey].en,
+        share: totals.total > 0 ? c.total / totals.total : 0,
+        ...c,
+      };
+    });
+
   const pageItems = filtered.slice(params.offset, params.offset + params.limit).map((r) => {
     const safeAgentId = redactAgentId(r);
     const total = r.input + r.output;
@@ -645,6 +720,8 @@ export function buildUsageReport(
       id: r.id,
       at: new Date(r.createdAtMs).toISOString(),
       kind: r.kind,
+      role: r.role,
+      subagentId: r.subagentId,
       model: r.model,
       agentId: safeAgentId,
       agent: safeAgentId ? formatAgentLabel(safeAgentId) : '',
@@ -709,14 +786,17 @@ export function buildUsageReport(
       provider: buildDim((r) => r.providerId),
       profile: buildDim((r) => r.profileId),
       kind: buildDim((r) => r.kind),
+      role: buildDim((r) => r.role, (k) => USAGE_ROLE_META[k as UsageExecutionRole]?.zh ?? k),
       agent: buildDim(redactAgentId, formatAgentLabel),
       user: buildDim((r) => r.userId, (k) => userNames.get(k) ?? k),
     },
+    roleBreakdown,
     options: {
       model: buildOptions((r) => r.model),
       provider: buildOptions((r) => r.providerId),
       profile: buildOptions((r) => r.profileId),
       kind: buildOptions((r) => r.kind),
+      role: buildOptions((r) => r.role, (k) => USAGE_ROLE_META[k as UsageExecutionRole]?.zh ?? k),
       agent: buildOptions(redactAgentId, formatAgentLabel),
       user: buildOptions((r) => r.userId, (k) => userNames.get(k) ?? k),
       status: buildOptions((r) => r.status),

@@ -7,12 +7,19 @@ import dev.rokbot.app.data.model.ActiveProgress
 import dev.rokbot.app.data.model.AgentSummary
 import dev.rokbot.app.data.model.PendingAction
 import dev.rokbot.app.data.remote.HostEventDecoder
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.dp
+import dev.rokbot.app.widget.RokBotSmartWidgetReceiver
 import dev.rokbot.app.widget.WidgetAvatarBitmapRenderer
 import dev.rokbot.app.widget.WidgetDeckContextDetector
 import dev.rokbot.app.widget.WidgetDeckItem
 import dev.rokbot.app.widget.WidgetDeckLocalBuilder
 import dev.rokbot.app.widget.WidgetDeckSnapshot
 import dev.rokbot.app.widget.WidgetDeckStore
+import dev.rokbot.app.widget.WidgetLayoutBucket
+import dev.rokbot.app.widget.WidgetStyleConfig
+import dev.rokbot.app.widget.WidgetStylePalette
+import dev.rokbot.app.widget.classifyWidgetBucket
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -250,5 +257,130 @@ class WidgetDeckTest {
         val reset = WidgetDeckStore.applyAndSaveFreshDeck(context, audioDeck, nowMs = 1_210_000L, allowAdvanceRotation = true)
         assertEquals("b1", reset.resolvedHero?.agentId)
         WidgetDeckStore.clear(context)
+    }
+
+    @Test
+    fun compactStatusLabelReflectsWorkerLanePlanReviewAndGoalRounds() {
+        val workerItem = WidgetDeckItem(
+            agentId = "w1",
+            name = "Worker",
+            statusKind = "running",
+            progress = dev.rokbot.app.widget.WidgetDeckProgress(lane = "worker", runningWorkers = 1)
+        )
+        assertEquals("后台 · 可聊", workerItem.compactStatusLabel(isZh = true))
+
+        val planItem = WidgetDeckItem(
+            agentId = "p1",
+            name = "Planner",
+            statusKind = "pending",
+            progress = dev.rokbot.app.widget.WidgetDeckProgress(planStatus = "awaiting_approval")
+        )
+        assertEquals("计划待审", planItem.compactStatusLabel(isZh = true))
+
+        val goalItem = WidgetDeckItem(
+            agentId = "g1",
+            name = "Goal",
+            statusKind = "running",
+            progress = dev.rokbot.app.widget.WidgetDeckProgress(goalRound = 3, goalMaxRounds = 12)
+        )
+        assertEquals("3/12", goalItem.compactStatusLabel(isZh = true))
+    }
+
+    @Test
+    fun styleConfigStoreRoundTripAndAutoRotateLock() {
+        WidgetDeckStore.clear(context)
+        val custom = WidgetStyleConfig(
+            surfaceStyle = WidgetStyleConfig.SURFACE_TINTED,
+            colorMode = WidgetStyleConfig.COLOR_DARK,
+            density = WidgetStyleConfig.DENSITY_COMPACT,
+            showVoiceButton = false,
+            showPreview = false,
+            autoRotate = false
+        )
+        WidgetDeckStore.saveStyle(context, custom)
+        assertEquals(custom, WidgetDeckStore.loadStyle(context))
+
+        val items = listOf(
+            WidgetDeckItem(agentId = "b1", name = "One", tier = "scene"),
+            WidgetDeckItem(agentId = "b2", name = "Two", tier = "scene"),
+            WidgetDeckItem(agentId = "b3", name = "Three", tier = "frequent")
+        )
+        val base = WidgetDeckSnapshot(isPaired = true, context = "default", suggestedRefreshSec = 180, items = items)
+        WidgetDeckStore.applyAndSaveFreshDeck(context, base, nowMs = 1_000_000L, allowAdvanceRotation = false)
+        val locked = WidgetDeckStore.applyAndSaveFreshDeck(context, base, nowMs = 1_300_000L, allowAdvanceRotation = true)
+        assertEquals("b1", locked.resolvedHero?.agentId)
+
+        WidgetDeckStore.saveStyle(context, WidgetStyleConfig.DEFAULT)
+        WidgetDeckStore.clear(context)
+    }
+
+    @Test
+    fun stylePaletteResolvesAllSurfacesAndColorModes() {
+        val minimalLight = WidgetStylePalette.resolve(WidgetStyleConfig.DEFAULT, "blue", isSystemDark = false)
+        assertFalse(minimalLight.isDark)
+        assertEquals(0xFFFFFFFF.toInt(), minimalLight.cardBgArgb)
+
+        val minimalForcedDark = WidgetStylePalette.resolve(
+            WidgetStyleConfig(colorMode = WidgetStyleConfig.COLOR_DARK),
+            "blue",
+            isSystemDark = false
+        )
+        assertTrue(minimalForcedDark.isDark)
+        assertEquals(0xFF1E1E22.toInt(), minimalForcedDark.cardBgArgb)
+
+        val tintedLight = WidgetStylePalette.resolve(
+            WidgetStyleConfig(surfaceStyle = WidgetStyleConfig.SURFACE_TINTED),
+            "violet",
+            isSystemDark = false
+        )
+        assertTrue(tintedLight.cardBgArgb != 0xFFFFFFFF.toInt())
+
+        val inkDark = WidgetStylePalette.resolve(
+            WidgetStyleConfig(surfaceStyle = WidgetStyleConfig.SURFACE_MONOCHROME, colorMode = WidgetStyleConfig.COLOR_DARK),
+            "blue",
+            isSystemDark = false
+        )
+        assertEquals(0xFF0B0B0D.toInt(), inkDark.cardBgArgb)
+
+        val inkLight = WidgetStylePalette.resolve(
+            WidgetStyleConfig(surfaceStyle = WidgetStyleConfig.SURFACE_MONOCHROME, colorMode = WidgetStyleConfig.COLOR_LIGHT),
+            "blue",
+            isSystemDark = true
+        )
+        assertFalse(inkLight.isDark)
+        assertEquals(0xFFF7F6F2.toInt(), inkLight.cardBgArgb)
+    }
+
+    @Test
+    fun classifyWidgetBucketRoutesStandardShort4x2WithQuickJump() {
+        assertEquals(WidgetLayoutBucket.MEDIUM_4X2_STANDARD, classifyWidgetBucket(DpSize(320.dp, 115.dp)))
+        assertEquals(WidgetLayoutBucket.MEDIUM_4X2_STANDARD, classifyWidgetBucket(DpSize(320.dp, 135.dp)))
+        assertEquals(WidgetLayoutBucket.MEDIUM_4X2_STANDARD, classifyWidgetBucket(DpSize(320.dp, 150.dp)))
+        assertEquals(WidgetLayoutBucket.MEDIUM_4X2_TALL, classifyWidgetBucket(DpSize(320.dp, 224.dp)))
+        assertEquals(WidgetLayoutBucket.COMPACT_4X1, classifyWidgetBucket(DpSize(320.dp, 80.dp)))
+        assertEquals(WidgetLayoutBucket.COMPACT_4X1, classifyWidgetBucket(DpSize(320.dp, 104.dp)))
+        assertEquals(WidgetLayoutBucket.SMALL_2X2, classifyWidgetBucket(DpSize(160.dp, 130.dp)))
+        assertEquals(WidgetLayoutBucket.SMALL_2X2, classifyWidgetBucket(DpSize(170.dp, 224.dp)))
+        assertEquals(WidgetLayoutBucket.COMPACT_2X1, classifyWidgetBucket(DpSize(160.dp, 80.dp)))
+    }
+
+    @Test
+    fun resolvedQuickJumpExcludesHeroAndFallsBackToItems() {
+        val hero = WidgetDeckItem(agentId = "a1", name = "One")
+        val b = WidgetDeckItem(agentId = "a2", name = "Two")
+        val c = WidgetDeckItem(agentId = "a3", name = "Three")
+        val snap = WidgetDeckSnapshot(
+            isPaired = true,
+            hero = hero,
+            quickJump = listOf(hero),
+            items = listOf(hero, b, c)
+        )
+        assertEquals(listOf("a2", "a3"), snap.resolvedQuickJump.map { it.agentId })
+    }
+
+    @Test
+    fun buildPinPreviewRemoteViewsSucceeds() {
+        val rv = RokBotSmartWidgetReceiver.buildPinPreviewRemoteViews(context)
+        assertNotNull(rv)
     }
 }

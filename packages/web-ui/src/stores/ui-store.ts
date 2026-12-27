@@ -63,7 +63,9 @@ export type SettingsAnchor =
   | 'notifications'
   | 'autoreview'
   | 'vault'
+  | 'plugins'
   | 'connectors'
+  | 'mcp-bridge'
   | 'computer-control'
   | 'coding-workbench'
   | 'suggestions'
@@ -142,6 +144,7 @@ export interface WorkbenchTabParams {
   query?: Record<string, string>;
   navNonce?: number;
   prompt?: string;
+  handoffId?: string;
   promptNonce?: number;
 }
 
@@ -200,6 +203,7 @@ interface UiState {
   voiceCallElapsedSec: number;
   voiceCallMinimized: boolean;
   voiceCallFeedback: VoiceCallFeedbackState | null;
+  pendingIncomingCallId: string | null;
   pendingJumpEntryId: string | null;
   pendingJumpSeq: number;
   composerSuggestionsVisible: boolean;
@@ -261,6 +265,7 @@ interface UiState {
   bumpPluginRuntimeRevision: () => void;
   setPluginDrawer: (drawer: { pluginId: string; title: string; url: string } | null) => void;
   setVoiceCallAgentId: (agentId: string | null) => void;
+  setPendingIncomingCallId: (callId: string | null) => void;
   setVoiceCallMeta: (
     patch: Partial<{
       voiceCallPhase: VoiceCallPhase;
@@ -410,6 +415,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   voiceCallElapsedSec: 0,
   voiceCallMinimized: false,
   voiceCallFeedback: null,
+  pendingIncomingCallId: null,
   pendingJumpEntryId: null,
   pendingJumpSeq: 0,
   composerSuggestionsVisible: false,
@@ -458,8 +464,9 @@ export const useUiStore = create<UiState>((set, get) => ({
         ...(params?.subPath !== undefined ? { subPath: params.subPath || undefined } : {}),
         ...(params?.query !== undefined ? { query: params.query } : {}),
         ...(hasNavUpdate ? { navNonce: Date.now() } : {}),
-        ...(params?.prompt !== undefined
-          ? { prompt: params.prompt, promptNonce: Date.now() }
+        ...(params?.handoffId !== undefined ? { handoffId: params.handoffId || undefined } : {}),
+        ...(params?.prompt !== undefined || params?.handoffId !== undefined
+          ? { ...(params?.prompt !== undefined ? { prompt: params.prompt } : {}), promptNonce: Date.now() }
           : {}),
       };
       return {
@@ -582,6 +589,7 @@ export const useUiStore = create<UiState>((set, get) => ({
     })),
   setVoiceCallMeta: (patch) => set(patch),
   setVoiceCallFeedback: (voiceCallFeedback) => set({ voiceCallFeedback }),
+  setPendingIncomingCallId: (pendingIncomingCallId) => set({ pendingIncomingCallId }),
   setPendingJumpEntryId: (pendingJumpEntryId) =>
     set((s) => ({
       pendingJumpEntryId,

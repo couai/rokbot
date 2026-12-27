@@ -4,7 +4,9 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PromptAssembler } from '../src/kernel/prompt-assembler.js';
 import { createHostServer, type HostServer } from '../src/server/app.js';
+import { recoverInterruptedRuns } from '../src/kernel/turn-continuity.js';
 import { clearExternalServiceConfigCache, isTtsConfigured } from '../src/server/external-services.js';
+import { estimateMp3DurationMs, parseMp3DurationMs } from '../src/server/voice.js';
 
 describe('SendVoiceNote tool & TTS voice memo delivery', () => {
   let tmpDir: string;
@@ -53,9 +55,23 @@ describe('SendVoiceNote tool & TTS voice memo delivery', () => {
     expect((res.output as { error: string }).error).toMatch(/Voice & Media/i);
   });
 
-  it('treats TTS as configured even when realtimeVoice enabled=false, injects prompt hint, synthesizes MP3, serves stream, and updates summary preview', async () => {
+  it('returns immediately with a synthesizing voice bar, patches audio on completion, emits SSE appended+updated, and updates summary preview', async () => {
     const fakeMp3 = Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), Buffer.alloc(12_000, 0x55)]);
     const capturedCalls: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+    const events: Array<{ type: string; entry: Record<string, unknown> }> = [];
+    const origPublish = server.bus.publish.bind(server.bus);
+    server.bus.publish = ((channel, payload, scope) => {
+      if (channel === 'transcript') {
+        const p = payload as { type: string; entry?: Record<string, unknown> };
+        if (p.entry) events.push({ type: p.type, entry: p.entry });
+      }
+      return origPublish(channel, payload, scope);
+    }) as typeof server.bus.publish;
+
+    let resolveTts!: (resp: Response) => void;
+    const ttsPromise = new Promise<Response>((resolve) => {
+      resolveTts = resolve;
+    });
 
     fs.writeFileSync(
       path.join(tmpDir, 'voice.json'),
@@ -103,70 +119,90 @@ describe('SendVoiceNote tool & TTS voice memo delivery', () => {
           headers: hdrs,
           body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {},
         });
-        return new Response(fakeMp3, {
-          status: 200,
-          headers: { 'content-type': 'audio/mpeg' },
-        });
+        return ttsPromise;
       }) as typeof fetch,
     });
 
-    const execRes = await server.kernel.tools.execute('main', adminUserId, 'SendVoiceNote', {
-      text: '**你好**，查看 [文档](https://example.com)！',
-    });
-    expect(execRes.isError).toBeFalsy();
-    expect(capturedCalls).toHaveLength(1);
-    expect(capturedCalls[0]?.url).toBe('https://tts.example.test/v1/audio/speech');
-    expect(capturedCalls[0]?.body.input).toBe('你好，查看 文档！');
-    expect(capturedCalls[0]?.body.voice).toBe('custom-voice-nova-1');
+    try {
+      // Must return BEFORE TTS fetch resolves!
+      const execRes = await server.kernel.tools.execute('main', adminUserId, 'SendVoiceNote', {
+        text: '**你好**，查看 [文档](https://example.com)！',
+      });
+      expect(execRes.isError).toBeFalsy();
+      expect(execRes.voiceAttachment).toBeUndefined();
+      const out = execRes.output as { ok: boolean; entryId: string; status: string; durationMs?: number; transcript: string };
+      expect(out.ok).toBe(true);
+      expect(out.status).toBe('synthesizing');
+      expect(out.durationMs).toBeUndefined();
+      expect(out.transcript).toBe('你好，查看 文档！');
 
-    expect(execRes.voiceAttachment).toBeDefined();
-    expect(execRes.voiceAttachment?.mimeType).toBe('audio/mpeg');
-    expect(execRes.voiceAttachment?.durationMs).toBeGreaterThan(0);
-    expect(execRes.voiceAttachment?.transcript).toBe('你好，查看 文档！');
-    expect(fs.existsSync(execRes.voiceAttachment!.path)).toBe(true);
+      // Immediately persisted in DB and broadcast as 'appended' with audioStatus='synthesizing', NO path, NO fake durationMs
+      const initialEntry = server.db.getTranscriptEntry('main', out.entryId) as
+        | { kind: string; voice_memo: boolean; message: { type: string; attachments: Array<Record<string, unknown>> } }
+        | null;
+      expect(initialEntry).toBeDefined();
+      expect(initialEntry?.voice_memo).toBe(true);
+      expect(initialEntry?.message.type).toBe('voice');
+      expect(initialEntry?.message.attachments[0]?.audioStatus).toBe('synthesizing');
+      expect(initialEntry?.message.attachments[0]?.path).toBeUndefined();
+      expect(initialEntry?.message.attachments[0]?.durationMs).toBeUndefined();
+      expect(initialEntry?.message.attachments[0]?.transcript).toBe('你好，查看 文档！');
 
-    // Verify DB attachment record persisted
-    const attRow = server.db.db
-      .prepare('SELECT file_name, mime_type, size_bytes FROM attachments WHERE file_path = ?')
-      .get(execRes.voiceAttachment!.path) as { file_name: string; mime_type: string; size_bytes: number } | undefined;
-    expect(attRow?.mime_type).toBe('audio/mpeg');
-    expect(attRow?.size_bytes).toBe(fakeMp3.length);
+      expect(events.some((e) => e.type === 'appended' && e.entry.id === out.entryId)).toBe(true);
 
-    // Publish transcript artifact via kernel private helper
-    await (server.kernel as unknown as {
-      publishToolArtifacts: (
-        agentId: string,
-        ownerUserId: string,
-        requestId: string,
-        res: typeof execRes,
-      ) => Promise<void>;
-    }).publishToolArtifacts('main', adminUserId, 'req-voice-1', execRes);
+      // Now let upstream TTS finish
+      resolveTts(new Response(fakeMp3, { status: 200, headers: { 'content-type': 'audio/mpeg' } }));
+      await server.kernel.tools.waitForVoiceSynthesis('main', out.entryId);
 
-    const tail = server.db.getTranscriptTail('main', undefined, 10).entries;
-    const voiceEntry = tail.find((e) => (e as { voice_memo?: boolean }).voice_memo === true) as
-      | { kind: string; voice_memo: boolean; message: { type: string; attachments: Array<{ kind: string; path: string; transcript: string }> } }
-      | undefined;
-    expect(voiceEntry).toBeDefined();
-    expect(voiceEntry?.kind).toBe('send-message');
-    expect(voiceEntry?.message.type).toBe('voice');
-    expect(voiceEntry?.message.attachments[0]?.kind).toBe('audio');
-    expect(voiceEntry?.message.attachments[0]?.transcript).toBe('你好，查看 文档！');
+      expect(capturedCalls).toHaveLength(1);
+      expect(capturedCalls[0]?.url).toBe('https://tts.example.test/v1/audio/speech');
+      expect(capturedCalls[0]?.body.input).toBe('你好，查看 文档！');
+      expect(capturedCalls[0]?.body.voice).toBe('custom-voice-nova-1');
 
-    // Verify sidebar summary preview uses transcript instead of empty string
-    const summary = server.db.toAgentSummary(server.db.getAgentRecord('main') ?? agent);
-    expect(summary.lastMessagePreview).toBe('你好，查看 文档！');
+      // Same entry is updated in-place with path, sizeBytes, audioStatus='ready'
+      const patchedEntry = server.db.getTranscriptEntry('main', out.entryId) as
+        | { kind: string; voice_memo: boolean; message: { type: string; attachments: Array<{ kind: string; path: string; sizeBytes: number; audioStatus: string; transcript: string }> } }
+        | null;
+      const att = patchedEntry?.message.attachments[0];
+      expect(att?.audioStatus).toBe('ready');
+      expect(att?.sizeBytes).toBe(fakeMp3.length);
+      expect(att?.transcript).toBe('你好，查看 文档！');
+      expect(att?.path && fs.existsSync(att.path)).toBe(true);
 
-    // Verify attachment stream endpoint serves the exact synthesized bytes
-    const streamRes = await fetch(
-      `${server.url}/local/attachments/stream?agentId=main&path=${encodeURIComponent(execRes.voiceAttachment!.path)}`,
-      { headers: authHeader },
-    );
-    expect(streamRes.status).toBe(200);
-    const body = Buffer.from(await streamRes.arrayBuffer());
-    expect(body.equals(fakeMp3)).toBe(true);
+      // SSE 'updated' event emitted for the same entryId
+      expect(events.some((e) => e.type === 'updated' && e.entry.id === out.entryId)).toBe(true);
+
+      // No duplicate entry appended
+      const tail = server.db.getTranscriptTail('main', undefined, 10).entries;
+      const voiceEntries = tail.filter((e) => (e as { voice_memo?: boolean }).voice_memo === true);
+      expect(voiceEntries).toHaveLength(1);
+
+      // Verify DB attachment record persisted
+      const attRow = server.db.db
+        .prepare('SELECT file_name, mime_type, size_bytes FROM attachments WHERE file_path = ?')
+        .get(att!.path) as { file_name: string; mime_type: string; size_bytes: number } | undefined;
+      expect(attRow?.mime_type).toBe('audio/mpeg');
+      expect(attRow?.size_bytes).toBe(fakeMp3.length);
+
+      // Verify sidebar summary preview uses transcript instead of empty string
+      const summary = server.db.toAgentSummary(server.db.getAgentRecord('main') ?? agent);
+      expect(summary.lastMessagePreview).toBe('你好，查看 文档！');
+
+      // Verify attachment stream endpoint serves the exact synthesized bytes
+      const streamRes = await fetch(
+        `${server.url}/local/attachments/stream?agentId=main&path=${encodeURIComponent(att!.path)}`,
+        { headers: authHeader },
+      );
+      expect(streamRes.status).toBe(200);
+      const body = Buffer.from(await streamRes.arrayBuffer());
+      expect(body.equals(fakeMp3)).toBe(true);
+    } finally {
+      server.bus.publish = origPublish;
+    }
   });
 
-  it('returns an explicit error on upstream TTS HTTP 401 instead of falling back to fake WAV', async () => {
+  it('transitions entry to failed on upstream HTTP 401 and recovers via POST /local/voice/memo/retry', async () => {
+    const fakeMp3 = Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), Buffer.alloc(6_000, 0x44)]);
     fs.writeFileSync(
       path.join(tmpDir, 'voice.json'),
       JSON.stringify({
@@ -183,19 +219,227 @@ describe('SendVoiceNote tool & TTS voice memo delivery', () => {
     );
     clearExternalServiceConfigCache();
 
+    let shouldFail = true;
     server.kernel.tools.setHooks({
-      fetchImpl: (async () =>
-        new Response(JSON.stringify({ error: { message: 'Invalid API key' } }), {
-          status: 401,
-          headers: { 'content-type': 'application/json' },
-        })) as typeof fetch,
+      fetchImpl: (async () => {
+        if (shouldFail) {
+          return new Response(JSON.stringify({ error: { message: 'Invalid API key' } }), {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(fakeMp3, {
+          status: 200,
+          headers: { 'content-type': 'audio/mpeg' },
+        });
+      }) as typeof fetch,
     });
 
     const execRes = await server.kernel.tools.execute('main', adminUserId, 'SendVoiceNote', {
       text: '测试失败透传',
     });
-    expect(execRes.isError).toBe(true);
-    expect((execRes.output as { error: string }).error).toMatch(/401/);
-    expect(execRes.voiceAttachment).toBeUndefined();
+    expect(execRes.isError).toBeFalsy();
+    const entryId = (execRes.output as { entryId: string }).entryId;
+    await server.kernel.tools.waitForVoiceSynthesis('main', entryId);
+
+    const failedEntry = server.db.getTranscriptEntry('main', entryId) as {
+      message: { attachments: Array<{ audioStatus?: string; audioError?: string; path?: string }> };
+    };
+    expect(failedEntry.message.attachments[0]?.audioStatus).toBe('failed');
+    expect(failedEntry.message.attachments[0]?.audioError).toMatch(/401/);
+    expect(failedEntry.message.attachments[0]?.path).toBeUndefined();
+
+    // Retry succeeds via HTTP endpoint
+    shouldFail = false;
+    const retryResp = await fetch(`${server.url}/local/voice/memo/retry`, {
+      method: 'POST',
+      headers: { ...authHeader, 'content-type': 'application/json' },
+      body: JSON.stringify({ agentId: 'main', entryId }),
+    });
+    expect(retryResp.status).toBe(200);
+    const retryJson = (await retryResp.json()) as { ok: boolean; status: string };
+    expect(retryJson.ok).toBe(true);
+    expect(retryJson.status).toBe('synthesizing');
+
+    await server.kernel.tools.waitForVoiceSynthesis('main', entryId);
+
+    const recoveredEntry = server.db.getTranscriptEntry('main', entryId) as {
+      message: { attachments: Array<{ audioStatus?: string; audioError?: string; path?: string }> };
+    };
+    expect(recoveredEntry.message.attachments[0]?.audioStatus).toBe('ready');
+    expect(recoveredEntry.message.attachments[0]?.audioError).toBeUndefined();
+    expect(recoveredEntry.message.attachments[0]?.path && fs.existsSync(recoveredEntry.message.attachments[0].path)).toBe(true);
+  });
+
+  it('recovers stale synthesizing entries on startup and skips writing when entry is deleted mid-synthesis', async () => {
+    // 1. Stale synthesizing entry flipped to failed by recoverInterruptedRuns
+    server.db.appendTranscriptEntry('main', {
+      kind: 'send-message',
+      id: 'voice-stale-1',
+      streaming: false,
+      voice_memo: true,
+      message: {
+        type: 'voice',
+        voice_memo: true,
+        content: '',
+        attachments: [
+          {
+            kind: 'audio',
+            fileName: 'voice-stale-1.mp3',
+            mimeType: 'audio/mpeg',
+            durationMs: 2000,
+            transcript: 'Stale note',
+            audioStatus: 'synthesizing',
+          },
+        ],
+      },
+      timestampMs: Date.now(),
+    });
+    recoverInterruptedRuns(server.db, server.bus);
+    const recovered = server.db.getTranscriptEntry('main', 'voice-stale-1') as {
+      message: { attachments: Array<{ audioStatus?: string; audioError?: string }> };
+    };
+    expect(recovered.message.attachments[0]?.audioStatus).toBe('failed');
+    expect(recovered.message.attachments[0]?.audioError).toMatch(/restart/i);
+
+    // 2. Deleted entry mid-synthesis leaves no orphan file or DB attachment row
+    fs.writeFileSync(
+      path.join(tmpDir, 'voice.json'),
+      JSON.stringify({
+        enabled: true,
+        tts: {
+          enabled: true,
+          provider: 'openai',
+          endpoint: 'https://tts.example.test/v1/audio/speech',
+          apiKey: 'sk-test',
+        },
+      }),
+    );
+    clearExternalServiceConfigCache();
+    let resolveSlow!: (resp: Response) => void;
+    server.kernel.tools.setHooks({
+      fetchImpl: (async () =>
+        new Promise<Response>((resolve) => {
+          resolveSlow = resolve;
+        })) as typeof fetch,
+    });
+    const execRes = await server.kernel.tools.execute('main', adminUserId, 'SendVoiceNote', {
+      text: '将被删除的语音',
+    });
+    const entryId = (execRes.output as { entryId: string }).entryId;
+    server.db.db.prepare('DELETE FROM transcript_entries WHERE agent_id = ? AND id = ?').run('main', entryId);
+
+    const beforeCount = (server.db.db.prepare('SELECT COUNT(*) as c FROM attachments').get() as { c: number }).c;
+    resolveSlow(new Response(Buffer.alloc(1024, 0x11), { status: 200, headers: { 'content-type': 'audio/mpeg' } }));
+    await server.kernel.tools.waitForVoiceSynthesis('main', entryId);
+    const afterCount = (server.db.db.prepare('SELECT COUNT(*) as c FROM attachments').get() as { c: number }).c;
+    expect(afterCount).toBe(beforeCount);
+    expect(server.db.getTranscriptEntry('main', entryId)).toBeNull();
+  });
+
+  it('parses accurate MP3 durations from MPEG CBR frames and Xing VBR headers while falling back for dummy buffers', () => {
+    // Build 100 valid MPEG-1 Layer III 128kbps 44.1kHz stereo frames (header: 0xFF 0xFB 0x90 0x00)
+    // Formula: floor(144 * 128000 / 44100) = 417 bytes per frame; 100 frames = 100 * 1152 / 44100 = 2612ms
+    const frameSize = 417;
+    const frameCount = 100;
+    const cbrFrames = Buffer.alloc(frameSize * frameCount, 0x00);
+    for (let i = 0; i < frameCount; i++) {
+      const off = i * frameSize;
+      cbrFrames[off] = 0xff;
+      cbrFrames[off + 1] = 0xfb;
+      cbrFrames[off + 2] = 0x90;
+      cbrFrames[off + 3] = 0x00;
+    }
+    expect(parseMp3DurationMs(cbrFrames)).toBe(2612);
+    expect(estimateMp3DurationMs(cbrFrames, 'short', 1.0)).toBe(2612);
+
+    // Prepend ID3v2 header (10 bytes + 16 bytes tag) and append ID3v1 TAG (128 bytes)
+    const id3v2 = Buffer.alloc(26, 0x00);
+    id3v2.write('ID3', 0, 'ascii');
+    id3v2[3] = 3;
+    id3v2[9] = 16;
+    const id3v1 = Buffer.alloc(128, 0x00);
+    id3v1.write('TAG', 0, 'ascii');
+    const wrappedCbr = Buffer.concat([id3v2, cbrFrames, id3v1]);
+    expect(parseMp3DurationMs(wrappedCbr)).toBe(2612);
+
+    // Xing VBR header: 1000 frames of MPEG-1 Layer III 44.1kHz = 26122ms
+    const xingFrame = Buffer.alloc(frameSize, 0x00);
+    xingFrame[0] = 0xff;
+    xingFrame[1] = 0xfb;
+    xingFrame[2] = 0x90;
+    xingFrame[3] = 0x00; // stereo -> sideInfoSize = 32 -> Xing at offset 36
+    xingFrame.write('Xing', 36, 'ascii');
+    xingFrame.writeUInt32BE(0x01, 40); // frames flag
+    xingFrame.writeUInt32BE(1000, 44);
+    expect(parseMp3DurationMs(xingFrame)).toBe(26122);
+
+    // Dummy non-MPEG buffer returns null and estimateMp3DurationMs falls back to ~48kbps heuristic
+    const dummy = Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 0x03, 0, 0, 0, 0, 0, 0]), Buffer.alloc(12_000, 0x55)]);
+    expect(parseMp3DurationMs(dummy)).toBeNull();
+    expect(estimateMp3DurationMs(dummy, '你好', 1.0)).toBe(2002);
+  });
+
+  it('delivers SendVoiceNote cleanly with OpenRouter fish-audio/s3-pro:free using bare /api/v1 endpoint and placeholder bot voice', async () => {
+    const fakeMp3 = Buffer.concat([
+      Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+      Buffer.alloc(4096, 0x22),
+    ]);
+    const calls: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+    fs.writeFileSync(
+      path.join(tmpDir, 'voice.json'),
+      JSON.stringify({
+        enabled: true,
+        tts: {
+          enabled: true,
+          provider: 'openrouter',
+          endpoint: 'https://openrouter.ai/api/v1',
+          apiKey: 'sk-or-test',
+          model: 'fish-audio/s3-pro:free',
+          voice: 'default',
+          speed: 1.0,
+        },
+      }),
+    );
+    clearExternalServiceConfigCache();
+    server.db.updateAgentFields('main', { voice: { voiceId: 'alloy', speed: 1.0 } });
+
+    server.kernel.tools.setHooks({
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        const hdrs: Record<string, string> = {};
+        new Headers(init?.headers).forEach((v, k) => {
+          hdrs[k.toLowerCase()] = v;
+        });
+        calls.push({
+          url: String(url),
+          headers: hdrs,
+          body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {},
+        });
+        return new Response(fakeMp3, { status: 200, headers: { 'content-type': 'audio/mpeg' } });
+      }) as typeof fetch,
+    });
+
+    const execRes = await server.kernel.tools.execute('main', adminUserId, 'SendVoiceNote', {
+      text: '你好，这是一条 OpenRouter 免费语音条',
+    });
+    expect(execRes.isError).toBeFalsy();
+    const entryId = (execRes.output as { entryId: string }).entryId;
+    await server.kernel.tools.waitForVoiceSynthesis('main', entryId);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toBe('https://openrouter.ai/api/v1/audio/speech');
+    expect(calls[0]?.headers['http-referer']).toBe('https://rokbot.dev');
+    expect(calls[0]?.body).toEqual({
+      model: 'fish-audio/s3-pro:free',
+      input: '你好，这是一条 OpenRouter 免费语音条',
+      response_format: 'mp3',
+    });
+
+    const patched = server.db.getTranscriptEntry('main', entryId) as {
+      message: { attachments: Array<{ audioStatus?: string; sizeBytes?: number; path?: string }> };
+    };
+    expect(patched.message.attachments[0]?.audioStatus).toBe('ready');
+    expect(patched.message.attachments[0]?.sizeBytes).toBe(fakeMp3.length);
+    expect(patched.message.attachments[0]?.path && fs.existsSync(patched.message.attachments[0].path)).toBe(true);
   });
 });

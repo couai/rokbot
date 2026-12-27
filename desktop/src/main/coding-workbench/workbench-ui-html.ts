@@ -275,6 +275,8 @@ details.reason-box pre{margin:6px 0 0;white-space:pre-wrap;font-family:var(--mon
         <select id="selEngine" class="sel">
           <option value="codex">Codex</option>
           <option value="claude">Claude Code</option>
+          <option value="agy">Antigravity (ACP)</option>
+          <option value="acp">ACP Agent</option>
         </select>
         <select id="selModel" class="sel" style="max-width:190px"></select>
         <input id="inpCustomModel" class="inp" style="width:120px;display:none" placeholder="model id" />
@@ -391,9 +393,20 @@ details.reason-box pre{margin:6px 0 0;white-space:pre-wrap;font-family:var(--mon
   applyTheme(theme);
   window.addEventListener('message', (ev) => {
     const d = ev && ev.data;
-    if (!d || d.type !== 'rokbot:theme') return;
-    if (d.theme === 'dark' || d.theme === 'light') applyTheme(d.theme);
-    if (d.lang === 'en' || d.lang === 'zh') { lang = d.lang; applyI18n(); renderAll(); }
+    if (!d) return;
+    if (d.type === 'rokbot:theme') {
+      if (d.theme === 'dark' || d.theme === 'light') applyTheme(d.theme);
+      if (d.lang === 'en' || d.lang === 'zh') { lang = d.lang; applyI18n(); renderAll(); }
+      return;
+    }
+    if (d.type === 'rokbot:prefill-prompt' && typeof d.prompt === 'string' && d.prompt.trim()) {
+      const inp = $('promptInput');
+      if (inp) {
+        inp.value = d.prompt;
+        inp.focus();
+        toast(T('已带入 RokBot 上下文' + (d.handoffId ? ' (' + d.handoffId + ')' : ''), 'Loaded RokBot handoff context'));
+      }
+    }
   });
 
   const T = (zh, en) => lang === 'en' ? en : zh;
@@ -941,14 +954,18 @@ details.reason-box pre{margin:6px 0 0;white-space:pre-wrap;font-family:var(--mon
     const html = '<div class="field"><label>Codex CLI ' + esc(T('路径（留空自动探测）', 'Path (blank = auto)')) + '</label>' +
       '<input id="cpCodex" class="inp" style="height:32px;font-family:var(--mono)" value="' + esc(state.customPaths.codexPath || '') + '" placeholder="/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex" /></div>' +
       '<div class="field"><label>Claude Code CLI ' + esc(T('路径（留空自动探测）', 'Path (blank = auto)')) + '</label>' +
-      '<input id="cpClaude" class="inp" style="height:32px;font-family:var(--mono)" value="' + esc(state.customPaths.claudePath || '') + '" placeholder="/Users/.../.nvm/.../bin/claude" /></div>';
+      '<input id="cpClaude" class="inp" style="height:32px;font-family:var(--mono)" value="' + esc(state.customPaths.claudePath || '') + '" placeholder="/Users/.../.nvm/.../bin/claude" /></div>' +
+      '<div class="field"><label>Antigravity CLI (agy) ' + esc(T('路径（留空自动探测）', 'Path (blank = auto)')) + '</label>' +
+      '<input id="cpAgy" class="inp" style="height:32px;font-family:var(--mono)" value="' + esc(state.customPaths.agyPath || '') + '" placeholder="~/.local/bin/agy" /></div>' +
+      '<div class="field"><label>ACP Agent ' + esc(T('启动命令（可选，留空自动探测）', 'Command (optional, blank = auto)')) + '</label>' +
+      '<input id="cpAcp" class="inp" style="height:32px;font-family:var(--mono)" value="' + esc(state.customPaths.acpCommand || '') + '" placeholder="gemini --experimental-acp" /></div>';
     openModal(T('CLI 路径配置', 'CLI Path Settings'), html,
       '<button class="btn" id="cpCancel">' + esc(T('取消', 'Cancel')) + '</button><button class="btn btn-primary" id="cpSave">' + esc(T('保存并检测', 'Save & Detect')) + '</button>',
       () => {
         $('cpCancel').onclick = closeModal;
         $('cpSave').onclick = async () => {
           try {
-            const r = await req('/api/engines/paths', { method: 'POST', body: JSON.stringify({ codexPath: $('cpCodex').value.trim(), claudePath: $('cpClaude').value.trim() }) });
+            const r = await req('/api/engines/paths', { method: 'POST', body: JSON.stringify({ codexPath: $('cpCodex').value.trim(), claudePath: $('cpClaude').value.trim(), agyPath: $('cpAgy').value.trim(), acpCommand: $('cpAcp').value.trim() }) });
             state.engines = r.engines || [];
             state.customPaths = r.customPaths || {};
             closeModal();
@@ -975,7 +992,7 @@ details.reason-box pre{margin:6px 0 0;white-space:pre-wrap;font-family:var(--mon
     }
     const bOpts = branches.map((b) => '<option value="' + esc(b) + '"' + (b === current ? ' selected' : '') + '>' + esc(b) + '</option>').join('');
     const html = '<div class="field"><label>' + esc(T('标题（可选）', 'Title (optional)')) + '</label><input id="ntTitle" class="inp" style="height:32px" placeholder="' + esc(proj.name) + '" /></div>' +
-      '<div class="field"><label>' + esc(T('编码引擎', 'Engine')) + '</label><select id="ntEngine" class="sel" style="height:32px"><option value="codex">Codex</option><option value="claude">Claude Code</option></select></div>' +
+      '<div class="field"><label>' + esc(T('编码引擎', 'Engine')) + '</label><select id="ntEngine" class="sel" style="height:32px"><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="agy">Antigravity (ACP)</option><option value="acp">ACP Agent</option></select></div>' +
       (proj.isGitRepo ? '<label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="ntWt" /> ' + esc(T('创建独立 Git Worktree 隔离分支', 'Isolate in new Git Worktree')) + '</label>' +
       '<div class="field"><label>' + esc(T('基准分支', 'Base branch')) + '</label><select id="ntBase" class="sel" style="height:32px">' + bOpts + '</select></div>' +
       '<div class="field"><label>' + esc(T('新分支名（可选）', 'New branch name (optional)')) + '</label><input id="ntBranch" class="inp" style="height:32px;font-family:var(--mono)" placeholder="rokbot/feat-..." /></div>' : '');

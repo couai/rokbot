@@ -528,20 +528,62 @@ public class HostApiClient {
     }
 
     public static JSONObject getAgentContext(Context context, String agentId, boolean includeItems) throws Exception {
+        return getAgentContext(context, agentId, includeItems, null);
+    }
+
+    public static JSONObject getAgentContext(Context context, String agentId, boolean includeItems, String workerId) throws Exception {
         String path = "/local/context/" + encodeQuery(agentId != null ? agentId.trim() : "")
                 + "?includeItems=" + (includeItems ? "1" : "0");
+        if (workerId != null && !workerId.trim().isEmpty()) {
+            path += "&workerId=" + encodeQuery(workerId.trim());
+        }
         return requireJsonObject(authedRequest(context, "GET", path, null, 20000));
     }
 
     public static JSONObject compactAgentContext(Context context, String agentId, boolean force) throws Exception {
+        return compactAgentContext(context, agentId, force, null, null);
+    }
+
+    public static JSONObject compactAgentContext(Context context, String agentId, boolean force, String scope, Boolean resetIdleWorkers) throws Exception {
         JSONObject body = new JSONObject();
         body.put("force", force);
+        if (scope != null && !scope.trim().isEmpty()) {
+            body.put("scope", scope.trim());
+        }
+        if (resetIdleWorkers != null) {
+            body.put("resetIdleWorkers", resetIdleWorkers.booleanValue());
+        }
         return requireJsonObject(authedRequest(
                 context,
                 "POST",
                 "/local/context/" + encodeQuery(agentId != null ? agentId.trim() : "") + "/compact",
                 body,
                 300000));
+    }
+
+    public static JSONObject slimAgentContext(Context context, String agentId) throws Exception {
+        return requireJsonObject(authedRequest(
+                context,
+                "POST",
+                "/local/context/" + encodeQuery(agentId != null ? agentId.trim() : "") + "/slim",
+                new JSONObject(),
+                300000));
+    }
+
+    public static JSONObject compactWorkerContext(Context context, String agentId, String subagentId) throws Exception {
+        String id = encodeQuery(agentId != null ? agentId.trim() : "");
+        String path = (subagentId != null && !subagentId.trim().isEmpty())
+                ? "/local/context/" + id + "/workers/" + encodeQuery(subagentId.trim()) + "/compact"
+                : "/local/context/" + id + "/workers/compact";
+        return requireJsonObject(authedRequest(context, "POST", path, new JSONObject(), 180000));
+    }
+
+    public static JSONObject resetWorkerContext(Context context, String agentId, String subagentId) throws Exception {
+        String id = encodeQuery(agentId != null ? agentId.trim() : "");
+        String path = (subagentId != null && !subagentId.trim().isEmpty())
+                ? "/local/context/" + id + "/workers/" + encodeQuery(subagentId.trim()) + "/reset"
+                : "/local/context/" + id + "/workers/reset";
+        return requireJsonObject(authedRequest(context, "POST", path, new JSONObject(), 60000));
     }
 
     public static JSONArray listAgents(Context context) throws Exception {
@@ -2217,5 +2259,22 @@ public class HostApiClient {
         }
         return requireJsonObject(authedRequest(context, "POST",
                 "/local/proactive/" + encodeQuery(agentId) + "/trigger", body, 90000));
+    }
+
+    public static JSONObject triggerProactiveCall(Context context, String agentId, String reason, boolean isTest) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("test", isTest);
+        if (reason != null && !reason.trim().isEmpty()) {
+            body.put("reason", reason.trim());
+        }
+        return requireJsonObject(authedRequest(context, "POST",
+                "/local/agents/" + encodeQuery(agentId) + "/proactive-call", body, 30000));
+    }
+
+    public static JSONObject respondIncomingCall(Context context, String callId, String action) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("action", action != null ? action : "decline");
+        return requireJsonObject(authedRequest(context, "POST",
+                "/local/voice/incoming/" + encodeQuery(callId) + "/respond", body, 15000));
     }
 }
