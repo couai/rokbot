@@ -903,82 +903,87 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
           <div
             ref={menuContainerRef}
             data-testid="chat-header-actions"
-            className="rok-titlebar-no-drag justify-self-end flex items-center justify-end gap-1 shrink-0 relative pointer-events-auto"
+            className="rok-titlebar-no-drag justify-self-end flex items-center justify-end gap-1.5 shrink-0 relative pointer-events-auto"
           >
             {voiceCallAgentId && voiceCallAgentId !== agent.id && (
-              <HiddenCallButton className="mr-1" />
+              <HiddenCallButton className="mr-0.5" />
             )}
-            <PluginSlotRenderer slot="chat.header.actions" agentId={agent.id} compact />
-            <button
-              type="button"
-              data-testid="chat-search-btn"
-              onClick={() => (findOpen ? closeFindBar() : openFindBar())}
-              aria-pressed={findOpen}
-              aria-label={bi('搜索对话', 'Search', lang)}
-              title={bi('搜索对话 (⌘F)', 'Search in chat (⌘F)', lang)}
-              className={`rok-titlebar-no-drag w-7 h-7 rounded-full hidden sm:inline-flex items-center justify-center hover:text-[var(--rok-text-primary)] hover:bg-black/5 dark:hover:bg-white/10 transition cursor-pointer ${
-                findOpen
-                  ? 'bg-black/5 dark:bg-white/10 text-[var(--rok-text-primary)]'
-                  : 'text-[#9A9AA0] opacity-75 hover:opacity-100'
-              }`}
+            <div
+              data-testid="chat-header-actions-pill"
+              className="rok-header-pill h-9 px-1 rounded-full flex items-center gap-0.5 shrink-0"
             >
-              <Search className="w-3.5 h-3.5" />
-            </button>
-
-            <button
-              type="button"
-              data-testid="chat-more-btn"
-              onClick={() => setMenuOpen((o) => !o)}
-              aria-label={bi('更多操作', 'More', lang)}
-              className={`rok-titlebar-no-drag w-7 h-7 rounded-full inline-flex items-center justify-center hover:text-[var(--rok-text-primary)] hover:bg-black/5 dark:hover:bg-white/10 transition cursor-pointer ${
-                menuOpen
-                  ? 'bg-black/5 dark:bg-white/10 text-[var(--rok-text-primary)]'
-                  : 'text-[#9A9AA0] opacity-75 hover:opacity-100'
-              }`}
-            >
-              <MoreHorizontal className="w-4 h-4" />
-            </button>
-
-            {!agent.isGroup && (
+              <PluginSlotRenderer slot="chat.header.actions" agentId={agent.id} compact />
               <button
                 type="button"
-                data-testid="chat-header-phone-btn"
-                onClick={() => {
-                  setVoiceCallAgentId(agent.id);
-                  setVoiceCallMeta({ voiceCallMinimized: false });
-                  window.dispatchEvent(
-                    new CustomEvent('rokbot:voice-call-expand', { detail: { agentId: agent.id } }),
-                  );
-                }}
-                aria-label={bi('语音通话', 'Voice call', lang)}
-                title={bi('语音通话', 'Voice call', lang)}
-                aria-pressed={hasActiveVoiceCall}
-                className={`rok-titlebar-no-drag w-7 h-7 rounded-full inline-flex items-center justify-center transition cursor-pointer shrink-0 ${
-                  hasActiveVoiceCall
-                    ? 'bg-[var(--rok-success)]/15 text-[var(--rok-success)] ring-1 ring-[var(--rok-success)]/35'
-                    : 'text-[#9A9AA0] opacity-75 hover:opacity-100 hover:text-[var(--rok-text-primary)] hover:bg-black/5 dark:hover:bg-white/10'
+                data-testid="chat-search-btn"
+                onClick={() => (findOpen ? closeFindBar() : openFindBar())}
+                aria-pressed={findOpen}
+                aria-label={bi('搜索对话', 'Search', lang)}
+                title={bi('搜索对话 (⌘F)', 'Search in chat (⌘F)', lang)}
+                className={`rok-titlebar-no-drag w-7 h-7 rounded-full hidden sm:inline-flex items-center justify-center hover:text-[var(--rok-text-primary)] hover:bg-black/6 dark:hover:bg-white/10 transition cursor-pointer ${
+                  findOpen
+                    ? 'bg-black/6 dark:bg-white/10 text-[var(--rok-text-primary)]'
+                    : 'text-[var(--rok-text-secondary)]'
                 }`}
               >
-                <Phone className="w-3.5 h-3.5" />
+                <Search className="w-3.5 h-3.5" />
               </button>
-            )}
 
-            {!isCompact && (
               <button
                 type="button"
-                data-testid="chat-detail-toggle-btn"
-                onClick={toggleRightPanel}
-                aria-label={bi('切换详情抽屉', 'Toggle detail drawer', lang)}
-                title={bi('Bot 详情', 'Bot details', lang)}
-                className={`rok-titlebar-no-drag w-7 h-7 rounded-full inline-flex items-center justify-center hover:text-[var(--rok-text-primary)] hover:bg-black/5 dark:hover:bg-white/10 transition cursor-pointer ${
-                  rightPanelOpen
-                    ? 'text-[var(--rok-text-primary)]'
-                    : 'text-[#9A9AA0] opacity-75 hover:opacity-100'
+                data-testid="chat-more-btn"
+                onClick={() => setMenuOpen((o) => !o)}
+                aria-label={bi('更多操作', 'More', lang)}
+                className={`rok-titlebar-no-drag w-7 h-7 rounded-full inline-flex items-center justify-center hover:text-[var(--rok-text-primary)] hover:bg-black/6 dark:hover:bg-white/10 transition cursor-pointer ${
+                  menuOpen
+                    ? 'bg-black/6 dark:bg-white/10 text-[var(--rok-text-primary)]'
+                    : 'text-[var(--rok-text-secondary)]'
                 }`}
               >
-                {rightPanelOpen ? <PanelRightClose className="w-3.5 h-3.5" /> : <PanelRight className="w-3.5 h-3.5" />}
+                <MoreHorizontal className="w-4 h-4" />
               </button>
-            )}
+
+              {!agent.isGroup && (
+                <button
+                  type="button"
+                  data-testid="chat-header-phone-btn"
+                  onClick={() => {
+                    setVoiceCallAgentId(agent.id);
+                    setVoiceCallMeta({ voiceCallMinimized: false });
+                    window.dispatchEvent(
+                      new CustomEvent('rokbot:voice-call-expand', { detail: { agentId: agent.id } }),
+                    );
+                  }}
+                  aria-label={bi('语音通话', 'Voice call', lang)}
+                  title={bi('语音通话', 'Voice call', lang)}
+                  aria-pressed={hasActiveVoiceCall}
+                  className={`rok-titlebar-no-drag w-7 h-7 rounded-full inline-flex items-center justify-center transition cursor-pointer shrink-0 ${
+                    hasActiveVoiceCall
+                      ? 'bg-[var(--rok-success)]/15 text-[var(--rok-success)] ring-1 ring-[var(--rok-success)]/35'
+                      : 'text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] hover:bg-black/6 dark:hover:bg-white/10'
+                  }`}
+                >
+                  <Phone className="w-3.5 h-3.5" />
+                </button>
+              )}
+
+              {!isCompact && (
+                <button
+                  type="button"
+                  data-testid="chat-detail-toggle-btn"
+                  onClick={toggleRightPanel}
+                  aria-label={bi('切换详情抽屉', 'Toggle detail drawer', lang)}
+                  title={bi('Bot 详情', 'Bot details', lang)}
+                  className={`rok-titlebar-no-drag w-7 h-7 rounded-full inline-flex items-center justify-center hover:text-[var(--rok-text-primary)] hover:bg-black/6 dark:hover:bg-white/10 transition cursor-pointer ${
+                    rightPanelOpen
+                      ? 'text-[var(--rok-text-primary)] bg-black/6 dark:bg-white/10'
+                      : 'text-[var(--rok-text-secondary)]'
+                  }`}
+                >
+                  {rightPanelOpen ? <PanelRightClose className="w-3.5 h-3.5" /> : <PanelRight className="w-3.5 h-3.5" />}
+                </button>
+              )}
+            </div>
 
             {menuOpen && (
               <div

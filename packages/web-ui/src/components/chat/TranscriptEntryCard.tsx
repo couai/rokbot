@@ -98,6 +98,7 @@ import {
 } from './InteractiveFormCard';
 import { MarkdownContent, splitMarkdownTableSegments } from './MarkdownContent';
 import { CanvasFeedbackCard, parseCanvasFeedbackPrompt } from './CanvasFeedbackCard';
+import { InboundWebhookCard, parseInboundWebhookPayload } from './InboundWebhookCard';
 import {
   extractEntryAttachments,
   resolveLegacyAttachmentFallbackText,
@@ -2908,6 +2909,13 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
     () => (isUser && !editing && textContent ? parseCanvasFeedbackPrompt(textContent) : null),
     [isUser, editing, textContent],
   );
+  const parsedInboundWebhook = useMemo(
+    () =>
+      isUser && !editing && !parsedCanvasFeedback && textContent
+        ? parseInboundWebhookPayload(textContent)
+        : null,
+    [isUser, editing, parsedCanvasFeedback, textContent],
+  );
 
   const rawInterBot = entry as { fromAgent?: unknown; toAgent?: unknown };
   const fromRef = resolvePeerRef(rawInterBot.fromAgent);
@@ -3489,6 +3497,27 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
                   >
                     <CanvasFeedbackCard
                       feedback={parsedCanvasFeedback}
+                      highlightQuery={highlightQuery}
+                    />
+                    {isEdited && (
+                      <div className="mt-1 text-[10.5px] opacity-65 text-right">
+                        {bi('已编辑', 'edited', lang)}
+                      </div>
+                    )}
+                  </div>
+                ) : parsedInboundWebhook ? (
+                  <div
+                    data-context-selected={isContextActive ? 'true' : undefined}
+                    onContextMenu={(e) => {
+                      if (multiSelectMode) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      openContextMenu(pointAnchor(e.clientX, e.clientY), 'end');
+                    }}
+                    className={`max-w-full min-w-0 ${userContextBgClass}`}
+                  >
+                    <InboundWebhookCard
+                      webhook={parsedInboundWebhook}
                       highlightQuery={highlightQuery}
                     />
                     {isEdited && (
