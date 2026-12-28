@@ -1005,6 +1005,7 @@ interface ChatState {
       durationMs: number;
       turns: Array<{ id?: string; speaker: 'user' | 'assistant'; text: string; timestampMs?: number }>;
       summary?: string;
+      ending?: string;
     },
   ) => void;
 }
@@ -2192,6 +2193,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         durationMs: receipt.durationMs,
         turns: receipt.turns,
         summary: receipt.summary,
+        ...(receipt.ending ? { ending: receipt.ending } : {}),
         status: 'completed',
         timestampMs: receipt.endedAtMs,
       } as unknown as TolerantTranscriptEntry);

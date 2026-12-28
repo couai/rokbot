@@ -717,13 +717,30 @@ export function buildAgyMountShimScript(
       }
     } catch (e) {}
   }
+  function applyBootTheme(theme) {
+    if (theme !== 'dark' && theme !== 'light') return;
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    document.documentElement.style.colorScheme = theme;
+    var bg = theme === 'dark' ? '#0f1115' : '#f5f5f7';
+    var fg = theme === 'dark' ? '#d1d5db' : '#374151';
+    var styleId = 'rokbot-agy-theme-boot';
+    var styleEl = document.getElementById(styleId);
+    if (!styleEl) {
+      styleEl = document.createElement('style');
+      styleEl.id = styleId;
+      (document.head || document.documentElement).appendChild(styleEl);
+    }
+    styleEl.textContent =
+      'html,body,#root{background:' + bg + '!important;color:' + fg + '!important;}' +
+      '#__agy_boot{background:' + bg + '!important;color:' + fg + '!important;}';
+  }
   try {
     var initParams = new URL(location.href).searchParams;
     INIT_MACHINE = initParams.get('machine') || INIT_MACHINE;
-    var initTheme = initParams.get('theme');
+    var initTheme = initParams.get('theme') || initParams.get('hostTheme');
     if (initTheme === 'dark' || initTheme === 'light') {
-      document.documentElement.dataset.theme = initTheme;
-      document.documentElement.classList.toggle('dark', initTheme === 'dark');
+      applyBootTheme(initTheme);
     }
     var initLang = initParams.get('lang');
     var effectiveLang = (initLang === 'en' || initLang === 'zh') ? initLang : DEFAULT_LANG;
@@ -735,8 +752,7 @@ export function buildAgyMountShimScript(
       var d = ev && ev.data;
       if (!d || d.type !== 'rokbot:theme') return;
       if (d.theme === 'dark' || d.theme === 'light') {
-        document.documentElement.dataset.theme = d.theme;
-        document.documentElement.classList.toggle('dark', d.theme === 'dark');
+        applyBootTheme(d.theme);
       }
       if (d.lang === 'en' || d.lang === 'zh') {
         document.cookie = 'agy_lang=' + d.lang + '; Path=' + BASE + cookieSameSite + '; Max-Age=31536000';
@@ -754,6 +770,18 @@ export function buildAgyMountShimScript(
     if (p === BASE) return '/';
     if (p.indexOf(BASE + '/') === 0) return p.slice(BASE.length) || '/';
     return p;
+  }
+
+  var isEmbeddedSurface = false;
+  try {
+    var ua = navigator.userAgent || '';
+    isEmbeddedSurface = (window.self !== window.top) ||
+      Boolean(window.WebViewDownloadBridge) ||
+      Boolean(window.webkit && window.webkit.messageHandlers) ||
+      /RokBot|Android|iPhone|iPad|iPod/i.test(ua) ||
+      ua.indexOf('; wv)') >= 0;
+  } catch (e) {
+    isEmbeddedSurface = true;
   }
 
   // Strip one-time ?ticket=... AND handoff query params AND the BASE mount prefix before Antigravity's router boots
@@ -972,13 +1000,15 @@ export function buildAgyMountShimScript(
       if (origReplaceState && (location.pathname === BASE || location.pathname.indexOf(BASE + '/') === 0)) {
         var stripped = stripBase(location.pathname) + (location.search || '') + (location.hash || '');
         origReplaceState(window.history.state, '', stripped);
-        Promise.resolve().then(function () {
-          try {
-            var now = location.pathname + (location.search || '') + (location.hash || '');
-            var prefixed = prefixPath(now);
-            if (prefixed !== now) origReplaceState(window.history.state, '', prefixed);
-          } catch (e) {}
-        });
+        if (!isEmbeddedSurface) {
+          Promise.resolve().then(function () {
+            try {
+              var now = location.pathname + (location.search || '') + (location.hash || '');
+              var prefixed = prefixPath(now);
+              if (prefixed !== now) origReplaceState(window.history.state, '', prefixed);
+            } catch (e) {}
+          });
+        }
       }
     } catch (e) {}
   });
@@ -1168,40 +1198,64 @@ export function buildAgyMountShimScript(
   }
 
   try {
+    function normalizeHistoryUrl(url) {
+      if (url === undefined || url === null) return url;
+      var s = String(url);
+      if (isEmbeddedSurface) {
+        if (s === BASE || s.indexOf(BASE + '/') === 0) return stripBase(s);
+        try {
+          var parsed = new URL(s, location.href);
+          if (parsed.origin === location.origin && (parsed.pathname === BASE || parsed.pathname.indexOf(BASE + '/') === 0)) {
+            return stripBase(parsed.pathname) + (parsed.search || '') + (parsed.hash || '');
+          }
+        } catch (e) {}
+        return url;
+      }
+      return mapUrl(s) || url;
+    }
     if (origPushState) {
       window.history.pushState = function (state, title, url) {
-        if (url !== undefined && url !== null) {
-          var s = String(url);
-          var mapped = mapUrl(s);
-          if (mapped) url = mapped;
-        }
-        return origPushState(state, title, url);
+        return origPushState(state, title, normalizeHistoryUrl(url));
       };
     }
     if (origReplaceState) {
       window.history.replaceState = function (state, title, url) {
-        if (url !== undefined && url !== null) {
-          var s = String(url);
-          var mapped = mapUrl(s);
-          if (mapped) url = mapped;
-        }
-        return origReplaceState(state, title, url);
+        return origReplaceState(state, title, normalizeHistoryUrl(url));
       };
     }
   } catch (e) {}
 
-  // After SPA finishes mounting, restore BASE prefix in the address bar so F5 stays mounted.
-  window.addEventListener('load', function () {
-    setTimeout(function () {
-      try {
-        if (!origReplaceState) return;
-        if (location.pathname === BASE || location.pathname.indexOf(BASE + '/') === 0) return;
-        var now = location.pathname + (location.search || '') + (location.hash || '');
-        var prefixed = prefixPath(now);
-        if (prefixed !== now) origReplaceState(window.history.state, '', prefixed);
-      } catch (e) {}
-    }, 800);
-  });
+  // Restore BASE prefix in top-level desktop address bar only after Antigravity finishes booting,
+  // so F5 stays mounted without racing the SPA router or breaking embedded mobile WebViews/iframes.
+  if (!isEmbeddedSurface) {
+    window.addEventListener('load', function () {
+      var attempts = 0;
+      var maxAttempts = 67; // ~20s at 300ms
+      var restorePrefix = function () {
+        try {
+          if (!origReplaceState) return;
+          if (location.pathname === BASE || location.pathname.indexOf(BASE + '/') === 0) return;
+          var now = location.pathname + (location.search || '') + (location.hash || '');
+          var prefixed = prefixPath(now);
+          if (prefixed !== now) origReplaceState(window.history.state, '', prefixed);
+        } catch (e) {}
+      };
+      var pollBoot = function () {
+        attempts++;
+        var bootEl = document.getElementById('__agy_boot');
+        var rootEl = document.getElementById('root');
+        var rootReady = Boolean(rootEl && rootEl.childElementCount > 0);
+        if (!bootEl && rootReady) {
+          setTimeout(restorePrefix, 1000);
+          return;
+        }
+        if (attempts < maxAttempts) {
+          setTimeout(pollBoot, 300);
+        }
+      };
+      setTimeout(pollBoot, 300);
+    });
+  }
 
   try {
     var origWinOpen = window.open;

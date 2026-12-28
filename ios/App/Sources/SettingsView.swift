@@ -6220,6 +6220,7 @@ private struct ConnectionSettingsView: View {
 private struct UpdatesSettingsView: View {
     let session: AppSessionViewModel
     @Environment(\.openURL) private var openURL
+    @Environment(\.colorScheme) private var colorScheme
     @State private var hostVersion = "-"
     @State private var latestManifest: AppUpdateManifest?
     @State private var isChecking = false
@@ -6264,9 +6265,21 @@ private struct UpdatesSettingsView: View {
                             value: "\(m.versionName)\(m.versionCode.map { " (\($0))" } ?? "")"
                         )
                         if let notes = m.localizedReleaseNotes(localeCode: session.effectiveLocaleCode), !notes.isEmpty {
-                            Text(notes)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
+                            let palette = RokBotPalette.forScheme(colorScheme)
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(L10n.t("更新内容", "What's New"))
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                MarkdownRenderer(
+                                    text: AppUpdateManifest.normalizeReleaseNotesMarkdown(notes),
+                                    textColor: palette.textPrimary,
+                                    accentColor: palette.accent,
+                                    surfaceColor: palette.bgSurface2,
+                                    borderColor: palette.borderSubtle,
+                                    compact: true
+                                )
+                            }
+                            .padding(.vertical, 4)
                         }
                         if let targetStr = (m.provisioned ? m.itmsServicesUrl : nil) ?? m.downloadUrl,
                            let url = URL(string: targetStr) {

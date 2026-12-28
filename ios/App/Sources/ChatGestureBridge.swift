@@ -7,6 +7,31 @@ import RokBotCore
 // Eliminates SwiftUI DragGesture/LongPressGesture competition with UIScrollView.panGestureRecognizer,
 // ensuring vertical dragging on ANY chat bubble, image stack, or voice memo scrolls natively at 60fps.
 
+/// Non-observable scroll activity monitor shared across chat media/card views so fast vertical
+/// scrolling defers disk/network/WebView work without invalidating SwiftUI environment trees.
+@MainActor
+final class ChatScrollActivityMonitor {
+    static let shared = ChatScrollActivityMonitor()
+
+    private(set) var isScrolling: Bool = false
+
+    func setScrolling(_ scrolling: Bool) {
+        if isScrolling != scrolling {
+            isScrolling = scrolling
+        }
+    }
+
+    func waitUntilScrollSettles(settleNs: UInt64 = 140_000_000) async {
+        guard isScrolling else { return }
+        while isScrolling && !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        if !Task.isCancelled && settleNs > 0 {
+            try? await Task.sleep(nanoseconds: settleNs)
+        }
+    }
+}
+
 /// Marker view class so InteractivePopGestureEnabler and TranscriptGestureBridge synchronously yield to inline image stacks.
 final class HorizontalMediaSwipeHostView: UIView {}
 
@@ -317,12 +342,12 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
             let dispatchMetrics: @Sendable (UIScrollView) -> Void = { [weak self] sv in
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
-                        self?.scheduleEmitScrollMetrics(for: sv)
+                        self?.emitScrollMetricsIfNeeded(for: sv, asyncCallback: true)
                     }
                 } else {
                     DispatchQueue.main.async { [weak self, weak sv] in
                         guard let self, let sv else { return }
-                        self.scheduleEmitScrollMetrics(for: sv)
+                        self.emitScrollMetricsIfNeeded(for: sv, asyncCallback: false)
                     }
                 }
             }
@@ -347,14 +372,15 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
                 guard let self else { return }
                 self.metricsDispatchPending = false
                 guard let sv, self.attachedScrollView === sv else { return }
-                self.emitScrollMetrics(for: sv)
+                self.emitScrollMetricsIfNeeded(for: sv, asyncCallback: false)
             }
         }
 
-        private func emitScrollMetrics(for sv: UIScrollView) {
+        private func emitScrollMetricsIfNeeded(for sv: UIScrollView, asyncCallback: Bool) {
             let interacting = sv.isDragging || sv.isTracking || sv.isDecelerating
             gestureCoordinator?.isScrolling = interacting
-            guard let cb = onScrollPositionChanged else { return }
+            ChatScrollActivityMonitor.shared.setScrolling(interacting)
+            guard onScrollPositionChanged != nil else { return }
             let distanceFromBottom = max(0, sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.height - sv.contentOffset.y)
             let isScrolledPast = sv.contentSize.height > sv.bounds.height + 60 && distanceFromBottom > 220
             let isSettledAtBottom = distanceFromBottom <= 24 && !interacting
@@ -363,7 +389,13 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
             }
             lastScrolledPast = isScrolledPast
             lastSettledAtBottom = isSettledAtBottom
-            cb(isScrolledPast, isSettledAtBottom, interacting)
+            if asyncCallback {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onScrollPositionChanged?(isScrolledPast, isSettledAtBottom, interacting)
+                }
+            } else {
+                onScrollPositionChanged?(isScrolledPast, isSettledAtBottom, interacting)
+            }
         }
 
         func detach() {
@@ -373,6 +405,7 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
             lastSettledAtBottom = nil
             hasNotifiedUpwardDrag = false
             gestureCoordinator?.isScrolling = false
+            ChatScrollActivityMonitor.shared.setScrolling(false)
             if let sv = attachedScrollView {
                 sv.panGestureRecognizer.removeTarget(self, action: #selector(handleScrollPan(_:)))
                 if let rPan = replyPan { sv.removeGestureRecognizer(rPan) }
@@ -393,6 +426,7 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
                     isScrollDragging = true
                     hasNotifiedUpwardDrag = false
                     gestureCoordinator?.isScrolling = true
+                    ChatScrollActivityMonitor.shared.setScrolling(true)
                     onScrollDragChanged(true, 0)
                 }
             case .changed:

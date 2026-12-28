@@ -21,6 +21,9 @@ import {
 } from '@/transport/api-client';
 import { api } from '@/transport';
 import { useUiStore } from '@/stores/ui-store';
+import { useRosterStore } from '@/stores/roster-store';
+import { useSessionStore } from '@/stores/session-store';
+import { AppearanceSettingsPanel } from '@/components/settings/SettingsPanelsA';
 import { MarkdownContent } from '@/components/chat/MarkdownContent';
 import type { RokBotTransport } from '@/transport/transport';
 
@@ -393,5 +396,43 @@ describe('LivingAvatar & avatar-shapes R7 parity', () => {
     } finally {
       previewSpy.mockRestore();
     }
+  });
+
+  it('persists official Grok Bot style to Host settings and agents without reverting to orb', async () => {
+    const bot = {
+      id: 'bot-off-1',
+      name: 'Grok Tester',
+      title: '',
+      description: '',
+      avatarStyle: 'orb',
+      isGroup: false,
+      createdAtMs: 1000,
+      updatedAtMs: 1000,
+    } as AgentSummary;
+
+    useUiStore.setState({ defaultBotAvatarStyle: 'orb', toasts: [] });
+    useRosterStore.setState({ agents: [bot], selectedAgentId: bot.id });
+    const prevHostSettings = useSessionStore.getState().hostSettings;
+    useSessionStore.setState({
+      hostSettings: { ...prevHostSettings, defaultBotAvatarStyle: 'orb' },
+    });
+
+    const setSettingsSpy = vi
+      .spyOn(api, 'setHostSettings')
+      .mockResolvedValue({ ...prevHostSettings, defaultBotAvatarStyle: 'official' });
+    const setStyleSpy = vi
+      .spyOn(api, 'setAgentAvatarStyle')
+      .mockResolvedValue({ ...bot, avatarStyle: 'official' } as AgentSummary);
+
+    render(<AppearanceSettingsPanel />);
+    fireEvent.click(screen.getByTestId('general-bot-style-official'));
+
+    await waitFor(() => {
+      expect(setSettingsSpy).toHaveBeenCalledWith({ defaultBotAvatarStyle: 'official' });
+      expect(setStyleSpy).toHaveBeenCalledWith('bot-off-1', 'official');
+    });
+
+    expect(useUiStore.getState().defaultBotAvatarStyle).toBe('official');
+    expect(useRosterStore.getState().agents[0]?.avatarStyle).toBe('official');
   });
 });

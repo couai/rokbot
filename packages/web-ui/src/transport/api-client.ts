@@ -712,19 +712,44 @@ export interface BotMemoryEntry {
   updatedAtMs?: number;
 }
 
+export interface AgentMemoryPolicy {
+  learnEnabled: boolean;
+  sharedMemoryAccess: 'read_write' | 'read_only' | 'disabled';
+  externalProviderEnabled: boolean;
+}
+
+export interface MemoryProviderDescriptor {
+  id: string;
+  kind: string;
+  name: string;
+  description?: string;
+  available?: boolean;
+  scopeSupport?: 'both' | 'agent_only' | 'user_only';
+  capabilities?: string[];
+  tools?: string[];
+}
+
 export interface BotMemoryResponse {
   content: string;
   entries: BotMemoryEntry[];
   activeCount?: number;
   archivedCount?: number;
+  budgetChars?: number;
+  usedChars?: number;
+  usagePct?: number;
   learnEnabled?: boolean;
+  policy?: AgentMemoryPolicy;
+  externalProviderKind?: string;
+  externalProviderLabel?: string;
   lastExtractedAtMs?: number | null;
   lastDreamAtMs?: number | null;
   settings?: {
     enabled?: boolean;
     autoDreamEnabled?: boolean;
+    writeGuardEnabled?: boolean;
     externalProviderKind?: string;
     externalProviderMode?: string;
+    externalProviderLabel?: string;
   };
   updatedAtMs?: number | null;
 }
@@ -998,6 +1023,7 @@ export class RokBotApi {
       avatarStyle?: BotAvatarStyleId;
       voiceId?: string;
       voiceSpeed?: number;
+      executionMode?: 'inherit' | 'adaptive' | 'single';
     },
   ): Promise<AgentSummary> {
     return this.transport.rpc('updateAgent', { id, profile });
@@ -3594,6 +3620,8 @@ export class RokBotApi {
     args?: string[];
     env?: Record<string, string>;
     config?: Record<string, unknown>;
+    auth?: Record<string, unknown>;
+    headers?: Record<string, string>;
     enabled?: boolean;
   }): Promise<InstalledConnector> {
     const r = await this.transport.request<InstalledConnector | { connector: InstalledConnector }>({
@@ -5269,11 +5297,36 @@ export class RokBotApi {
   async setAgentMemoryLearnEnabled(
     agentId: string,
     learnEnabled: boolean,
-  ): Promise<{ ok: boolean; agentId: string; learnEnabled: boolean }> {
-    const r = await this.transport.request<{ ok: boolean; agentId: string; learnEnabled: boolean }>({
+  ): Promise<{ ok: boolean; agentId: string; learnEnabled: boolean; policy?: AgentMemoryPolicy }> {
+    return this.updateAgentMemoryPolicy(agentId, { learnEnabled });
+  }
+
+  async updateAgentMemoryPolicy(
+    agentId: string,
+    patch: Partial<AgentMemoryPolicy>,
+  ): Promise<{ ok: boolean; agentId: string; learnEnabled: boolean; policy?: AgentMemoryPolicy }> {
+    const r = await this.transport.request<{ ok: boolean; agentId: string; learnEnabled: boolean; policy?: AgentMemoryPolicy }>({
       method: 'PATCH',
       path: `/local/agents/${encodeURIComponent(agentId)}/memory/settings`,
-      body: { learnEnabled },
+      body: patch,
+    });
+    return r.data;
+  }
+
+  async getMemoryProviders(): Promise<{
+    ok: boolean;
+    providers: MemoryProviderDescriptor[];
+    activeKind: string;
+    activeLabel: string;
+  }> {
+    const r = await this.transport.request<{
+      ok: boolean;
+      providers: MemoryProviderDescriptor[];
+      activeKind: string;
+      activeLabel: string;
+    }>({
+      method: 'GET',
+      path: '/local/memory/providers',
     });
     return r.data;
   }

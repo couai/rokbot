@@ -215,7 +215,7 @@ class WidgetDeckTest {
     }
 
     @Test
-    fun withRotationCyclesTopThreeWhileLockingAttentionHero() {
+    fun withRotationCyclesTopThreeKeepsStableQuickJumpAndPinsSingleRunningHero() {
         val idleItems = listOf(
             WidgetDeckItem(agentId = "b1", name = "One", tier = "scene"),
             WidgetDeckItem(agentId = "b2", name = "Two", tier = "scene"),
@@ -225,17 +225,108 @@ class WidgetDeckTest {
         val idleSnap = WidgetDeckSnapshot(isPaired = true, items = idleItems)
         val rot1 = idleSnap.withRotation(1)
         assertEquals("b2", rot1.resolvedHero?.agentId)
-        assertEquals(listOf("b3", "b1", "b4"), rot1.resolvedQuickJump.map { it.agentId })
+        // Quick-jump stays in stable canonical order (excluding the hero)
+        assertEquals(listOf("b1", "b3", "b4"), rot1.resolvedQuickJump.map { it.agentId })
         assertEquals(listOf("b1", "b2", "b3", "b4"), rot1.wallItems.map { it.agentId })
+        assertEquals(1, rot1.rotationIndex)
+        assertEquals(3, rot1.rotationTotal)
+
+        // Single running Bot stays pinned during auto-rotation, but manual tap can inspect others
+        val singleRunningItems = listOf(
+            WidgetDeckItem(agentId = "r1", name = "Runner", tier = "running", statusKind = "running"),
+            WidgetDeckItem(agentId = "u1", name = "Unread", tier = "unread", statusKind = "unread"),
+            WidgetDeckItem(agentId = "f1", name = "Frequent", tier = "frequent")
+        )
+        val autoSingle = WidgetDeckSnapshot(isPaired = true, items = singleRunningItems).withRotation(2, manual = false)
+        assertEquals("r1", autoSingle.resolvedHero?.agentId)
+        assertEquals(0, autoSingle.rotationIndex)
+        assertEquals(3, autoSingle.rotationTotal)
+
+        val manualSingle = WidgetDeckSnapshot(isPaired = true, items = singleRunningItems).withRotation(1, manual = true)
+        assertEquals("u1", manualSingle.resolvedHero?.agentId)
+        assertEquals(listOf("r1", "f1"), manualSingle.resolvedQuickJump.map { it.agentId })
+
+        // Multiple running Bots rotate strictly among themselves during auto-rotation
+        val multiRunningItems = listOf(
+            WidgetDeckItem(agentId = "r1", name = "Runner1", tier = "running", statusKind = "running"),
+            WidgetDeckItem(agentId = "r2", name = "Runner2", tier = "running", statusKind = "running"),
+            WidgetDeckItem(agentId = "f1", name = "Frequent", tier = "frequent")
+        )
+        val autoMulti1 = WidgetDeckSnapshot(isPaired = true, items = multiRunningItems).withRotation(1, manual = false)
+        assertEquals("r2", autoMulti1.resolvedHero?.agentId)
+        val autoMulti2 = WidgetDeckSnapshot(isPaired = true, items = multiRunningItems).withRotation(2, manual = false)
+        assertEquals("r1", autoMulti2.resolvedHero?.agentId)
 
         val attentionItems = listOf(
             WidgetDeckItem(agentId = "p0", name = "Urgent", tier = "attention", statusKind = "pending"),
             WidgetDeckItem(agentId = "b2", name = "Two", tier = "running"),
             WidgetDeckItem(agentId = "b3", name = "Three", tier = "unread")
         )
-        val lockedSnap = WidgetDeckSnapshot(isPaired = true, items = attentionItems).withRotation(2)
+        val lockedSnap = WidgetDeckSnapshot(isPaired = true, items = attentionItems).withRotation(2, manual = true)
         assertEquals("p0", lockedSnap.resolvedHero?.agentId)
         assertEquals(listOf("b2", "b3"), lockedSnap.resolvedQuickJump.map { it.agentId })
+        assertEquals(1, lockedSnap.rotationTotal)
+    }
+
+    @Test
+    fun manualRotationPersistsAcrossNonAdvancingSseRefreshes() {
+        WidgetDeckStore.clear(context)
+        val items = listOf(
+            WidgetDeckItem(agentId = "b1", name = "One", tier = "scene"),
+            WidgetDeckItem(agentId = "b2", name = "Two", tier = "scene"),
+            WidgetDeckItem(agentId = "b3", name = "Three", tier = "frequent")
+        )
+        val base = WidgetDeckSnapshot(isPaired = true, context = "default", suggestedRefreshSec = 180, items = items)
+        WidgetDeckStore.applyAndSaveFreshDeck(context, base, nowMs = 1_000_000L, allowAdvanceRotation = false)
+
+        val manuallyCycled = WidgetDeckStore.advanceManualRotation(context, nowMs = 1_010_000L)
+        assertNotNull(manuallyCycled)
+        assertEquals("b2", manuallyCycled!!.resolvedHero?.agentId)
+        assertEquals(1, manuallyCycled.rotationIndex)
+
+        // Subsequent SSE update with allowAdvanceRotation = false must NOT snap back to b1
+        val afterSse = WidgetDeckStore.applyAndSaveFreshDeck(context, base, nowMs = 1_020_000L, allowAdvanceRotation = false)
+        assertEquals("b2", afterSse.resolvedHero?.agentId)
+        assertEquals(1, afterSse.rotationIndex)
+        WidgetDeckStore.clear(context)
+    }
+
+    @Test
+    fun sanitizesLegacyHostStale42_42AndGoalRoundsAndGenericScriptLabels() {
+        val staleRemoteItem = WidgetDeckItem(
+            agentId = "rokbot",
+            name = "RokBot",
+            tier = "running",
+            statusKind = "running",
+            reasonLabelZh = "进行中 42/42",
+            reasonLabelEn = "Running 42/42",
+            preview = "运行脚本",
+            progress = dev.rokbot.app.widget.WidgetDeckProgress(
+                done = 42,
+                total = 42,
+                open = 0,
+                currentStep = "运行脚本"
+            )
+        )
+        assertEquals("处理中", staleRemoteItem.displayReason(isZh = true))
+        assertEquals("Working", staleRemoteItem.displayReason(isZh = false))
+        assertFalse(staleRemoteItem.displayPreview(isZh = true).contains("运行脚本"))
+        assertFalse(staleRemoteItem.displayPreview(isZh = true).contains("42/42"))
+        assertFalse(staleRemoteItem.compactStatusLabel(isZh = true).contains("42/42"))
+
+        val goalRemoteItem = WidgetDeckItem(
+            agentId = "g1",
+            name = "Goal",
+            tier = "running",
+            statusKind = "running",
+            reasonLabelZh = "目标 3/10",
+            reasonLabelEn = "Goal 3/10",
+            preview = "整理多端发布说明",
+            progress = dev.rokbot.app.widget.WidgetDeckProgress(goalRound = 3, goalMaxRounds = 10)
+        )
+        assertEquals("推进目标", goalRemoteItem.displayReason(isZh = true))
+        assertEquals("On goal", goalRemoteItem.compactStatusLabel(isZh = false))
+        assertFalse(goalRemoteItem.displayReason(isZh = true).contains("3/10"))
     }
 
     @Test
@@ -260,14 +351,14 @@ class WidgetDeckTest {
     }
 
     @Test
-    fun compactStatusLabelReflectsWorkerLanePlanReviewAndGoalRounds() {
+    fun compactStatusLabelReflectsWorkerLanePlanReviewAndGoalWithoutRoundCounters() {
         val workerItem = WidgetDeckItem(
             agentId = "w1",
             name = "Worker",
             statusKind = "running",
             progress = dev.rokbot.app.widget.WidgetDeckProgress(lane = "worker", runningWorkers = 1)
         )
-        assertEquals("后台 · 可聊", workerItem.compactStatusLabel(isZh = true))
+        assertEquals("后台处理", workerItem.compactStatusLabel(isZh = true))
 
         val planItem = WidgetDeckItem(
             agentId = "p1",
@@ -283,7 +374,8 @@ class WidgetDeckTest {
             statusKind = "running",
             progress = dev.rokbot.app.widget.WidgetDeckProgress(goalRound = 3, goalMaxRounds = 12)
         )
-        assertEquals("3/12", goalItem.compactStatusLabel(isZh = true))
+        assertEquals("推进目标", goalItem.compactStatusLabel(isZh = true))
+        assertFalse(goalItem.compactStatusLabel(isZh = true).contains("3/12"))
     }
 
     @Test

@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.util.LruCache
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -54,9 +55,11 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -64,6 +67,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -80,9 +84,12 @@ import androidx.compose.ui.layout.MeasurePolicy
 import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.Placeholder
@@ -117,22 +124,27 @@ import dev.rokbot.app.data.model.AgentSummary
 import dev.rokbot.app.data.model.PluginRuntimeResponse
 import dev.rokbot.app.data.repo.TranscriptNormalizer
 import dev.rokbot.app.ui.components.AgentAvatar
+import dev.rokbot.app.ui.components.resolveAvatarUrl
 import dev.rokbot.app.ui.plugins.resolvePluginIcon
 import dev.rokbot.app.ui.components.BotHues
 import dev.rokbot.app.ui.components.RokBotHaptics
 import dev.rokbot.app.ui.components.dampedSpring
 import dev.rokbot.app.ui.components.holdBackSwipeWhileDragging
 import dev.rokbot.app.ui.components.rememberRokBotHaptics
+import dev.rokbot.app.ui.theme.AvatarHelpers
 import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.RokBotPalette
 import dev.rokbot.app.ui.theme.RokBotSandTokens
 import dev.rokbot.app.ui.theme.SandChatType
+import dev.rokbot.app.ui.theme.SandDarkColors
+import dev.rokbot.app.ui.theme.SandLightColors
 import dev.rokbot.app.ui.theme.tr
 import dev.rokbot.design.tokens.RokBotMotion
 import dev.rokbot.design.tokens.RokBotRadius
 import dev.rokbot.design.tokens.RokBotSize
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
@@ -169,7 +181,8 @@ data class AgentMentionEntry(
 data class AgentMentionLookup(
     val sortedByNameLen: List<AgentMentionEntry> = emptyList(),
     val byId: Map<String, AgentMentionEntry> = emptyMap(),
-    val byNameLower: Map<String, AgentMentionEntry> = emptyMap()
+    val byNameLower: Map<String, AgentMentionEntry> = emptyMap(),
+    val mentionDigest: Int = 0
 ) {
     fun findById(id: String): AgentMentionEntry? = byId[id]
     fun findByIdOrName(handle: String): AgentMentionEntry? {
@@ -209,10 +222,17 @@ data class AgentMentionLookup(
                     nameMap[lowerName] = entry
                 }
             }
+            var digest = sorted.size
+            for (entry in sorted) {
+                digest = 31 * digest + entry.id.hashCode()
+                digest = 31 * digest + entry.name.hashCode()
+                digest = 31 * digest + entry.avatarColor.hashCode()
+            }
             return AgentMentionLookup(
                 sortedByNameLen = sorted,
                 byId = idMap,
-                byNameLower = nameMap
+                byNameLower = nameMap,
+                mentionDigest = digest
             )
         }
     }
@@ -327,7 +347,30 @@ data class ResolvedPluginDeepLink(
 )
 
 /** Active plugin deep-link rules from Host `/local/plugins/runtime` (hot-pluggable, zero hardcoded plugin IDs). */
-val LocalActivePluginDeepLinks = compositionLocalOf<List<ActivePluginDeepLinkRule>> { emptyList() }
+val LocalActivePluginDeepLinks = staticCompositionLocalOf<List<ActivePluginDeepLinkRule>> { emptyList() }
+
+/** Hoisted mention lookup provided once per chat screen to avoid rebuilding per paragraph/cell. */
+val LocalAgentMentionLookup = staticCompositionLocalOf<AgentMentionLookup?> { null }
+
+/**
+ * Defers expensive WebView inflation while the chat LazyColumn is actively scrolling.
+ * Returns `true` immediately when the list is idle, or waits until scroll settles + [settleMs].
+ */
+@Composable
+fun rememberScrollSettledWebViewReady(key: Any, settleMs: Long = 140L): Boolean {
+    val scrollingState = LocalChatListScrollingState.current
+    var ready by remember(key) {
+        mutableStateOf(!Snapshot.withoutReadObservation { scrollingState.value })
+    }
+    LaunchedEffect(key) {
+        if (!ready) {
+            snapshotFlow { scrollingState.value }.first { !it }
+            delay(settleMs)
+            ready = true
+        }
+    }
+    return ready
+}
 
 /** Optional parent handler for link long-press action sheets. */
 val LocalLinkLongPressHandler = staticCompositionLocalOf<((MarkdownLinkTarget) -> Unit)?> { null }
@@ -336,6 +379,7 @@ val LocalLinkLongPressHandler = staticCompositionLocalOf<((MarkdownLinkTarget) -
 val LocalSuppressBubbleLongPress = staticCompositionLocalOf<MutableState<Boolean>?> { null }
 
 private const val ROK_LINK_META_TAG = "rok_link_meta"
+internal const val ROK_LINK_TAP_TAG = "rok_link_tap"
 private const val ROK_LINK_META_SEP = "\u0000"
 
 private fun decodeLinkSegment(raw: String): String = runCatching {
@@ -922,7 +966,28 @@ fun extractDeepAndWebUrls(raw: String): List<String> {
 }
 
 object RokBotMarkdownParser {
+    private const val MAX_CACHE_BLOCKS_LEN = 16_000
+    private const val MAX_CACHE_PROSE_LEN = 8_000
+    private class CachedEntry<T>(val source: String, val value: T)
+    private val blocksCache = object : LruCache<String, CachedEntry<List<MarkdownBlock>>>(256) {}
+    private val proseElementsCache = object : LruCache<String, CachedEntry<List<ProseElement>>>(512) {}
+
     fun parseBlocks(raw: String): List<MarkdownBlock> {
+        val cacheKey = if (raw.length <= MAX_CACHE_BLOCKS_LEN) "${raw.length}:${raw.hashCode()}" else null
+        if (cacheKey != null) {
+            val hit = synchronized(blocksCache) { blocksCache.get(cacheKey) }
+            if (hit != null && hit.source == raw) {
+                return hit.value
+            }
+        }
+        val parsed = parseBlocksUncached(raw)
+        if (cacheKey != null) {
+            synchronized(blocksCache) { blocksCache.put(cacheKey, CachedEntry(raw, parsed)) }
+        }
+        return parsed
+    }
+
+    private fun parseBlocksUncached(raw: String): List<MarkdownBlock> {
         val sanitized = TranscriptNormalizer.stripThinkingTags(raw)
         if (sanitized.isBlank()) return emptyList()
         val lines = sanitized.replace("\r\n", "\n").split('\n')
@@ -1125,6 +1190,22 @@ object RokBotMarkdownParser {
     /** Splits prose markdown into headings, bullet/ordered lists, and paragraphs so rich inline overlays never collapse structure. */
     fun parseProseElements(markdown: String): List<ProseElement> {
         if (markdown.isBlank()) return emptyList()
+        val cacheKey = if (markdown.length <= MAX_CACHE_PROSE_LEN) "${markdown.length}:${markdown.hashCode()}" else null
+        if (cacheKey != null) {
+            val hit = synchronized(proseElementsCache) { proseElementsCache.get(cacheKey) }
+            if (hit != null && hit.source == markdown) {
+                return hit.value
+            }
+        }
+        val parsed = parseProseElementsUncached(markdown)
+        if (cacheKey != null) {
+            synchronized(proseElementsCache) { proseElementsCache.put(cacheKey, CachedEntry(markdown, parsed)) }
+        }
+        return parsed
+    }
+
+    private fun parseProseElementsUncached(markdown: String): List<ProseElement> {
+        if (markdown.isBlank()) return emptyList()
         val lines = markdown.replace("\r\n", "\n").split('\n')
         val out = mutableListOf<ProseElement>()
         val paraBuf = mutableListOf<String>()
@@ -1230,6 +1311,7 @@ fun RokBotMarkdown(
     gatewayUrl: String? = null,
     isGroupChat: Boolean = false,
     onClickBotChip: ((AgentSummary) -> Unit)? = null,
+    compact: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val blocks = remember(content) { RokBotMarkdownParser.parseBlocks(content) }
@@ -1242,12 +1324,27 @@ fun RokBotMarkdown(
         gatewayUrl = gatewayUrl,
         isGroupChat = isGroupChat,
         onClickBotChip = onClickBotChip,
+        compact = compact,
         modifier = modifier
     )
 }
 
-internal fun computeProseElementTopSpacingDp(prev: ProseElement?, current: ProseElement): Int {
+internal fun computeProseElementTopSpacingDp(
+    prev: ProseElement?,
+    current: ProseElement,
+    compact: Boolean = false
+): Int {
     if (prev == null) return 0
+    if (compact) {
+        return when {
+            current is ProseElement.Heading -> if (current.level <= 3) 10 else 8
+            prev is ProseElement.Heading -> 4
+            (prev is ProseElement.BulletItem && current is ProseElement.BulletItem) ||
+                (prev is ProseElement.OrderedItem && current is ProseElement.OrderedItem) -> 3
+            prev is ProseElement.Paragraph || current is ProseElement.Paragraph -> 8
+            else -> 6
+        }
+    }
     return when {
         current is ProseElement.Heading -> if (current.level <= 3) 12 else 10
         prev is ProseElement.Heading -> 6
@@ -1269,6 +1366,7 @@ fun RokBotMarkdownBlocks(
     isGroupChat: Boolean = false,
     onClickBotChip: ((AgentSummary) -> Unit)? = null,
     wrapContentWidth: Boolean = false,
+    compact: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val colors = RokBotPalette
@@ -1277,10 +1375,15 @@ fun RokBotMarkdownBlocks(
     val findQuery = findHighlights.query.trim()
     val isActiveFindEntry = entryId.isNotBlank() && findHighlights.activeEntryId == entryId
     val widthMod: Modifier = if (wrapContentWidth) Modifier else Modifier.fillMaxWidth()
+    val bodyStyle = if (compact) {
+        SandChatType.body(textColor).copy(fontSize = 13.5.sp, lineHeight = 20.sp)
+    } else {
+        SandChatType.body(textColor)
+    }
 
     Column(
         modifier = if (wrapContentWidth) modifier else modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 10.dp)
     ) {
         blocks.forEachIndexed { idx, block ->
             val isLast = idx == blocks.lastIndex
@@ -1291,13 +1394,21 @@ fun RokBotMarkdownBlocks(
                     Column(modifier = widthMod) {
                         elements.forEachIndexed { elIdx, el ->
                             val prevEl = if (elIdx > 0) elements[elIdx - 1] else null
-                            val topGap = computeProseElementTopSpacingDp(prevEl, el).dp
+                            val topGap = computeProseElementTopSpacingDp(prevEl, el, compact = compact).dp
                             when (el) {
                                 is ProseElement.Heading -> {
-                                    val hStyle = when {
-                                        el.level <= 3 -> SandChatType.h1ToH3(textColor)
-                                        el.level == 4 -> SandChatType.h4(textColor)
-                                        else -> SandChatType.h5ToH6(textColor)
+                                    val hStyle = if (compact) {
+                                        when {
+                                            el.level <= 3 -> SandChatType.h1ToH3(textColor).copy(fontSize = 15.5.sp, lineHeight = 21.sp)
+                                            el.level == 4 -> SandChatType.h4(textColor).copy(fontSize = 14.5.sp, lineHeight = 20.sp)
+                                            else -> SandChatType.h5ToH6(textColor).copy(fontSize = 13.5.sp, lineHeight = 19.sp)
+                                        }
+                                    } else {
+                                        when {
+                                            el.level <= 3 -> SandChatType.h1ToH3(textColor)
+                                            el.level == 4 -> SandChatType.h4(textColor)
+                                            else -> SandChatType.h5ToH6(textColor)
+                                        }
                                     }
                                     SandRichInlineText(
                                         raw = el.text,
@@ -1320,14 +1431,14 @@ fun RokBotMarkdownBlocks(
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .padding(top = 8.dp, end = 9.dp)
+                                                .padding(top = if (compact) 7.dp else 8.dp, end = 9.dp)
                                                 .size(5.dp)
                                                 .clip(CircleShape)
                                                 .background(sand.textTertiary)
                                         )
                                         SandRichInlineText(
                                             raw = el.text,
-                                            style = SandChatType.body(textColor),
+                                            style = bodyStyle,
                                             textColor = textColor,
                                             allAgents = allAgents,
                                             gatewayUrl = gatewayUrl,
@@ -1347,15 +1458,16 @@ fun RokBotMarkdownBlocks(
                                     ) {
                                         Text(
                                             text = el.marker,
-                                            style = SandChatType.body(sand.textTertiary).copy(
-                                                fontSize = 15.sp,
+                                            style = bodyStyle.copy(
+                                                color = sand.textTertiary,
+                                                fontSize = if (compact) 13.5.sp else 15.sp,
                                                 fontFeatureSettings = "tnum"
                                             ),
                                             modifier = Modifier.padding(end = 8.dp)
                                         )
                                         SandRichInlineText(
                                             raw = el.text,
-                                            style = SandChatType.body(textColor),
+                                            style = bodyStyle,
                                             textColor = textColor,
                                             allAgents = allAgents,
                                             gatewayUrl = gatewayUrl,
@@ -1370,7 +1482,7 @@ fun RokBotMarkdownBlocks(
                                 is ProseElement.Paragraph -> {
                                     SandRichInlineText(
                                         raw = el.text,
-                                        style = SandChatType.body(textColor),
+                                        style = bodyStyle,
                                         textColor = textColor,
                                         allAgents = allAgents,
                                         gatewayUrl = gatewayUrl,
@@ -1459,6 +1571,7 @@ fun RokBotMarkdownBlocks(
     }
 }
 
+@Immutable
 internal data class MentionTarget(
     val id: String,
     val display: String,
@@ -1466,18 +1579,314 @@ internal data class MentionTarget(
     val isEveryone: Boolean
 )
 
+@Immutable
 internal data class LinkFaviconTarget(
     val id: String,
-    val url: String
+    val url: String,
+    val cleanUrl: String = url.trim(),
+    val origin: String = "",
+    val host: String = "",
+    val linkedAgentId: String? = null,
+    val isInApp: Boolean = false,
+    val matchedPluginIconName: String? = null,
+    val isFileLink: Boolean = false,
+    val fileName: String = ""
 )
 
+@Immutable
 internal data class SkillChipIconTarget(
     val id: String,
     val url: String,
     val target: SkillLinkTarget
 )
 
-private fun Char.isAsciiAlnum(): Boolean =
+private const val ROK_BOT_CHIP_SCHEME = "rokbot-bot-chip://"
+
+private val INLINE_FILE_LINK_EXTS = setOf(
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "tsv",
+    "json", "jsonl", "md", "markdown", "txt", "log", "zip", "tar", "gz",
+    "html", "htm", "xml", "yaml", "yml", "py", "kt", "ts", "js",
+    "mp3", "wav", "m4a", "mp4", "mov", "png", "jpg", "jpeg", "webp"
+)
+
+private fun encodeBotChipUrl(botId: String): String =
+    "$ROK_BOT_CHIP_SCHEME${java.net.URLEncoder.encode(botId, "UTF-8").replace("+", "%20")}"
+
+internal fun buildLinkFaviconTarget(
+    id: String,
+    rawUrl: String,
+    activePluginDeepLinks: List<ActivePluginDeepLinkRule> = emptyList()
+): LinkFaviconTarget {
+    val cleanUrl = rawUrl.trim()
+    val linkedAgentId = extractAgentIdFromDeepLink(cleanUrl)
+    val isInApp = linkedAgentId == null && isInAppDeepLinkUrl(cleanUrl)
+    val matchedPluginIconName = if (isInApp && activePluginDeepLinks.isNotEmpty()) {
+        resolveActivePluginDeepLink(cleanUrl, activePluginDeepLinks)?.rule?.icon
+    } else null
+    val pathNoQuery = cleanUrl.substringBefore('?').substringBefore('#')
+    val lastSeg = pathNoQuery.substringAfterLast('/', "")
+    val ext = lastSeg.substringAfterLast('.', "").lowercase(java.util.Locale.US)
+    val isFileLink = linkedAgentId == null && !isInApp && ext.isNotEmpty() && ext in INLINE_FILE_LINK_EXTS
+    var host = ""
+    var origin = ""
+    if (linkedAgentId == null && !isInApp && !isFileLink) {
+        val parsed = runCatching { java.net.URI.create(cleanUrl) }.getOrNull()
+        val sch = parsed?.scheme?.lowercase(java.util.Locale.US).orEmpty()
+        val auth = parsed?.rawAuthority.orEmpty()
+        val rawHost = parsed?.host.orEmpty()
+        if ((sch == "http" || sch == "https") && auth.isNotBlank()) {
+            origin = "$sch://$auth"
+            host = rawHost.removePrefix("www.")
+        } else if (rawHost.isNotBlank()) {
+            host = rawHost.removePrefix("www.")
+        }
+    }
+    return LinkFaviconTarget(
+        id = id,
+        url = rawUrl,
+        cleanUrl = cleanUrl,
+        origin = origin,
+        host = host,
+        linkedAgentId = linkedAgentId,
+        isInApp = isInApp,
+        matchedPluginIconName = matchedPluginIconName,
+        isFileLink = isFileLink,
+        fileName = if (isFileLink) lastSeg else ""
+    )
+}
+
+internal data class CachedRichInline(
+    val source: String,
+    val annotated: AnnotatedString,
+    val mentions: Map<String, MentionTarget>,
+    val favicons: Map<String, LinkFaviconTarget>,
+    val skillIcons: Map<String, SkillChipIconTarget>,
+    val hasTapLinks: Boolean = false,
+    val hasLinkMeta: Boolean = false
+)
+
+private const val MAX_RICH_INLINE_CACHE_LEN = 8000
+private val NOOP_TEXT_LAYOUT_CALLBACK: (TextLayoutResult) -> Unit = {}
+internal val richInlineAnnotatedCache = object : LruCache<String, CachedRichInline>(1024) {}
+
+internal fun computeMentionLookupDigest(lookup: AgentMentionLookup): Int {
+    if (lookup.mentionDigest != 0) return lookup.mentionDigest
+    if (lookup.sortedByNameLen.isEmpty()) return 0
+    var h = lookup.sortedByNameLen.size
+    for (entry in lookup.sortedByNameLen) {
+        h = 31 * h + entry.id.hashCode()
+        h = 31 * h + entry.name.hashCode()
+        h = 31 * h + entry.avatarColor.hashCode()
+    }
+    return h
+}
+
+internal fun needsInlineMentionOrLinkLookup(raw: String): Boolean =
+    raw.indexOf('@') >= 0 || raw.contains("://") || raw.contains("sand-")
+
+internal fun needsInlinePluginRules(raw: String): Boolean =
+    raw.contains("/plugins/") || raw.contains("/plugin-ui/") || raw.contains("/local/plugins/") || raw.contains("rokbot://")
+
+internal fun computePluginRulesDigest(rules: List<ActivePluginDeepLinkRule>): Int {
+    if (rules.isEmpty()) return 0
+    var h = rules.size
+    for (r in rules) {
+        h = 31 * h + r.pluginId.hashCode()
+        h = 31 * h + r.pathPrefix.hashCode()
+        h = 31 * h + r.openMode.hashCode()
+        h = 31 * h + (r.workbenchTabId?.hashCode() ?: 0)
+        h = 31 * h + (r.icon?.hashCode() ?: 0)
+    }
+    return h
+}
+
+internal fun buildRichInlineCacheKey(
+    raw: String,
+    isDark: Boolean,
+    isUserBubble: Boolean,
+    textColorBits: ULong,
+    inlineCodeSizeBits: Float,
+    includeFavicons: Boolean,
+    isZh: Boolean,
+    mentionLookupDigest: Int,
+    pluginRulesDigest: Int
+): String = buildString(64) {
+    append(if (isDark) '1' else '0')
+    append(if (isUserBubble) '1' else '0')
+    append(if (includeFavicons) '1' else '0')
+    append(if (isZh) '1' else '0')
+    append('|').append(textColorBits)
+    append('|').append(inlineCodeSizeBits)
+    append('|').append(mentionLookupDigest)
+    append('|').append(pluginRulesDigest)
+    append('|').append(raw.length)
+    append(':').append(raw.hashCode())
+}
+
+internal fun getOrBuildCachedRichInline(
+    raw: String,
+    textColor: Color,
+    linkColor: Color,
+    inlineCodeSize: androidx.compose.ui.unit.TextUnit,
+    mentionLookup: AgentMentionLookup,
+    isDark: Boolean,
+    isUserBubble: Boolean,
+    includeFavicons: Boolean,
+    activePluginDeepLinks: List<ActivePluginDeepLinkRule>,
+    isZh: Boolean,
+    needsMentionLookup: Boolean,
+    needsPluginRules: Boolean
+): CachedRichInline {
+    val canCache = raw.length <= MAX_RICH_INLINE_CACHE_LEN
+    val cacheKey = if (canCache) {
+        buildRichInlineCacheKey(
+            raw = raw,
+            isDark = isDark,
+            isUserBubble = isUserBubble,
+            textColorBits = textColor.value,
+            inlineCodeSizeBits = inlineCodeSize.value,
+            includeFavicons = includeFavicons,
+            isZh = isZh,
+            mentionLookupDigest = if (needsMentionLookup) computeMentionLookupDigest(mentionLookup) else 0,
+            pluginRulesDigest = if (needsPluginRules) computePluginRulesDigest(activePluginDeepLinks) else 0
+        )
+    } else null
+    if (cacheKey != null) {
+        val hit = synchronized(richInlineAnnotatedCache) { richInlineAnnotatedCache.get(cacheKey) }
+        if (hit != null && hit.source == raw) {
+            return hit
+        }
+    }
+    val localMentions = LinkedHashMap<String, MentionTarget>()
+    val localFavicons = LinkedHashMap<String, LinkFaviconTarget>()
+    val localSkillIcons = LinkedHashMap<String, SkillChipIconTarget>()
+    val base = buildInlineAnnotatedString(
+        raw = raw,
+        textColor = textColor,
+        linkColor = linkColor,
+        inlineCodeSize = inlineCodeSize,
+        mentionLookup = mentionLookup,
+        isDark = isDark,
+        isUserBubble = isUserBubble,
+        includeFavicons = includeFavicons,
+        activePluginDeepLinks = activePluginDeepLinks,
+        isZh = isZh,
+        outTargets = localMentions,
+        outFavicons = localFavicons,
+        outSkillIcons = localSkillIcons,
+        onOpenUrl = {},
+        onClickBotChip = null,
+        useUriHandler = false,
+        useLightweightLinkTags = true
+    )
+    val built = CachedRichInline(
+        source = raw,
+        annotated = base,
+        mentions = if (localMentions.isEmpty()) emptyMap() else localMentions,
+        favicons = if (localFavicons.isEmpty()) emptyMap() else localFavicons,
+        skillIcons = if (localSkillIcons.isEmpty()) emptyMap() else localSkillIcons,
+        hasTapLinks = base.getStringAnnotations(ROK_LINK_TAP_TAG, 0, base.length).isNotEmpty(),
+        hasLinkMeta = base.getStringAnnotations(ROK_LINK_META_TAG, 0, base.length).isNotEmpty()
+    )
+    if (cacheKey != null) {
+        synchronized(richInlineAnnotatedCache) { richInlineAnnotatedCache.put(cacheKey, built) }
+    }
+    return built
+}
+
+internal fun prewarmRichInlineParagraphs(
+    rawMarkdown: String,
+    isDark: Boolean = false,
+    isZh: Boolean = true,
+    isUserBubble: Boolean = false,
+    mentionLookup: AgentMentionLookup = AgentMentionLookup.EMPTY,
+    activePluginDeepLinks: List<ActivePluginDeepLinkRule> = emptyList()
+) {
+    if (rawMarkdown.isBlank() || rawMarkdown.length > MAX_RICH_INLINE_CACHE_LEN) return
+
+    fun warmSpan(
+        raw: String,
+        textColor: Color,
+        inlineCodeSize: androidx.compose.ui.unit.TextUnit,
+        userBubble: Boolean
+    ) {
+        if (raw.isBlank() || raw.length > MAX_RICH_INLINE_CACHE_LEN) return
+        val needsLookup = needsInlineMentionOrLinkLookup(raw)
+        val needsPlugin = needsInlinePluginRules(raw)
+        getOrBuildCachedRichInline(
+            raw = raw,
+            textColor = textColor,
+            linkColor = textColor,
+            inlineCodeSize = inlineCodeSize,
+            mentionLookup = if (needsLookup) mentionLookup else AgentMentionLookup.EMPTY,
+            isDark = isDark,
+            isUserBubble = userBubble,
+            includeFavicons = true,
+            activePluginDeepLinks = if (needsPlugin) activePluginDeepLinks else emptyList(),
+            isZh = isZh,
+            needsMentionLookup = needsLookup,
+            needsPluginRules = needsPlugin
+        )
+    }
+
+    if (isUserBubble) {
+        val userTextColor = if (isDark) SandDarkColors.userBubbleText else SandLightColors.userBubbleText
+        val rendered = if (shouldCollapseUserMessage(rawMarkdown)) {
+            collapseUserMessagePreview(rawMarkdown)
+        } else {
+            rawMarkdown
+        }
+        val bodyCodeSize = (SandChatType.body(userTextColor).fontSize.value * 0.93f).sp
+        warmSpan(rendered, userTextColor, bodyCodeSize, userBubble = true)
+        return
+    }
+
+    val textColor = if (isDark) SandDarkColors.textPrimary else SandLightColors.textPrimary
+    val bodyCodeSize = (SandChatType.body(textColor).fontSize.value * 0.93f).sp
+    val tableCodeSize = (14f * 0.93f).sp
+    val quoteTextColor = textColor.copy(alpha = 0.86f)
+    val quoteCodeSize = bodyCodeSize
+
+    fun warmBlocks(blocks: List<MarkdownBlock>, ink: Color, defaultCodeSize: androidx.compose.ui.unit.TextUnit) {
+        for (block in blocks) {
+            when (block) {
+                is MarkdownBlock.Prose -> {
+                    val elements = RokBotMarkdownParser.parseProseElements(block.markdown)
+                    for (el in elements) {
+                        when (el) {
+                            is ProseElement.Paragraph -> warmSpan(el.text, ink, defaultCodeSize, userBubble = false)
+                            is ProseElement.BulletItem -> warmSpan(el.text, ink, defaultCodeSize, userBubble = false)
+                            is ProseElement.OrderedItem -> warmSpan(el.text, ink, defaultCodeSize, userBubble = false)
+                            is ProseElement.Heading -> {
+                                val hSize = when {
+                                    el.level <= 3 -> SandChatType.h1ToH3(ink).fontSize.value
+                                    el.level == 4 -> SandChatType.h4(ink).fontSize.value
+                                    else -> SandChatType.h5ToH6(ink).fontSize.value
+                                }
+                                warmSpan(el.text, ink, (hSize * 0.93f).sp, userBubble = false)
+                            }
+                        }
+                    }
+                }
+                is MarkdownBlock.Table -> {
+                    for (cell in block.headers) warmSpan(cell, ink, tableCodeSize, userBubble = false)
+                    for (row in block.rows) {
+                        for (cell in row) warmSpan(cell, ink, tableCodeSize, userBubble = false)
+                    }
+                }
+                is MarkdownBlock.Blockquote -> {
+                    val joined = block.lines.joinToString("\n")
+                    warmBlocks(RokBotMarkdownParser.parseBlocks(joined), quoteTextColor, quoteCodeSize)
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    warmBlocks(RokBotMarkdownParser.parseBlocks(rawMarkdown), textColor, bodyCodeSize)
+}
+
+internal fun Char.isAsciiAlnum(): Boolean =
     (this in 'a'..'z') || (this in 'A'..'Z') || (this in '0'..'9')
 
 /**
@@ -1514,16 +1923,18 @@ fun SandRichInlineText(
     val currentOnClickBotChip by rememberUpdatedState(onClickBotChip)
     val density = LocalDensity.current
 
-    var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val textLayoutHolder = remember { arrayOfNulls<TextLayoutResult>(1) }
     var longPressedLink by remember { mutableStateOf<MarkdownLinkTarget?>(null) }
 
     val linkColor = textColor
     val inlineCodeSize = (style.fontSize.value * 0.93f).sp
-    val needsMentionOrLinkLookup = remember(raw) {
-        raw.indexOf('@') >= 0 || raw.contains("://") || raw.contains("sand-")
-    }
-    val mentionLookup = remember(if (needsMentionOrLinkLookup) allAgents else emptyList()) {
-        if (needsMentionOrLinkLookup) AgentMentionLookup.fromAgents(allAgents) else AgentMentionLookup.EMPTY
+    val hoistedMentionLookup = LocalAgentMentionLookup.current
+    val needsMentionOrLinkLookup = remember(raw) { needsInlineMentionOrLinkLookup(raw) }
+    val needsPluginRules = remember(raw) { needsInlinePluginRules(raw) }
+    val mentionLookup = if (needsMentionOrLinkLookup) {
+        hoistedMentionLookup ?: remember(allAgents) { AgentMentionLookup.fromAgents(allAgents) }
+    } else {
+        AgentMentionLookup.EMPTY
     }
 
     val openExternalOrInApp: (String) -> Unit = { url ->
@@ -1546,54 +1957,95 @@ fun SandRichInlineText(
     }
 
     val isZh = LocalIsChinese.current
+    val mentionLookupDigest = remember(mentionLookup, needsMentionOrLinkLookup) {
+        if (needsMentionOrLinkLookup) computeMentionLookupDigest(mentionLookup) else 0
+    }
+    val pluginRulesDigest = remember(activePluginDeepLinks, needsPluginRules) {
+        if (needsPluginRules) computePluginRulesDigest(activePluginDeepLinks) else 0
+    }
     val built = remember(
-        raw, textColor, linkColor, inlineCodeSize, mentionLookup, colors.isDark,
-        findQuery, isActiveFindEntry, activeOccurrenceIndex, isUserBubble, includeFavicons,
-        activePluginDeepLinks, isZh
+        raw, textColor, linkColor, inlineCodeSize, mentionLookupDigest, pluginRulesDigest,
+        colors.isDark, findQuery, isActiveFindEntry, activeOccurrenceIndex,
+        isUserBubble, includeFavicons, isZh
     ) {
-        val localMentions = LinkedHashMap<String, MentionTarget>()
-        val localFavicons = LinkedHashMap<String, LinkFaviconTarget>()
-        val localSkillIcons = LinkedHashMap<String, SkillChipIconTarget>()
-        val base = buildInlineAnnotatedString(
-            raw = raw,
-            textColor = textColor,
-            linkColor = linkColor,
-            inlineCodeSize = inlineCodeSize,
-            mentionLookup = mentionLookup,
-            isDark = colors.isDark,
-            isUserBubble = isUserBubble,
-            includeFavicons = includeFavicons,
-            activePluginDeepLinks = activePluginDeepLinks,
-            isZh = isZh,
-            outTargets = localMentions,
-            outFavicons = localFavicons,
-            outSkillIcons = localSkillIcons,
-            onOpenUrl = openExternalOrInApp,
-            onClickBotChip = { bot ->
-                val cb = currentOnClickBotChip
-                if (cb != null) {
-                    cb(bot)
-                } else {
-                    currentInAppLinkHandler?.invoke("rokbot-local://agent/${Uri.encode(bot.id)}")
-                }
-            }
-        )
-        val highlighted = if (findQuery.isNotEmpty()) {
-            applyFindHighlights(base, findQuery, isActiveFindEntry, activeOccurrenceIndex)
-        } else base
-        arrayOf(highlighted, localMentions, localFavicons, localSkillIcons)
+        if (findQuery.isEmpty() && raw.length <= MAX_RICH_INLINE_CACHE_LEN) {
+            getOrBuildCachedRichInline(
+                raw = raw,
+                textColor = textColor,
+                linkColor = linkColor,
+                inlineCodeSize = inlineCodeSize,
+                mentionLookup = mentionLookup,
+                isDark = colors.isDark,
+                isUserBubble = isUserBubble,
+                includeFavicons = includeFavicons,
+                activePluginDeepLinks = activePluginDeepLinks,
+                isZh = isZh,
+                needsMentionLookup = needsMentionOrLinkLookup,
+                needsPluginRules = needsPluginRules
+            )
+        } else {
+            val localMentions = LinkedHashMap<String, MentionTarget>()
+            val localFavicons = LinkedHashMap<String, LinkFaviconTarget>()
+            val localSkillIcons = LinkedHashMap<String, SkillChipIconTarget>()
+            val base = buildInlineAnnotatedString(
+                raw = raw,
+                textColor = textColor,
+                linkColor = linkColor,
+                inlineCodeSize = inlineCodeSize,
+                mentionLookup = mentionLookup,
+                isDark = colors.isDark,
+                isUserBubble = isUserBubble,
+                includeFavicons = includeFavicons,
+                activePluginDeepLinks = activePluginDeepLinks,
+                isZh = isZh,
+                outTargets = localMentions,
+                outFavicons = localFavicons,
+                outSkillIcons = localSkillIcons,
+                onOpenUrl = {},
+                onClickBotChip = null,
+                useUriHandler = false,
+                useLightweightLinkTags = true
+            )
+            val highlighted = if (findQuery.isNotEmpty()) {
+                applyFindHighlights(base, findQuery, isActiveFindEntry, activeOccurrenceIndex)
+            } else base
+            CachedRichInline(
+                source = raw,
+                annotated = highlighted,
+                mentions = if (localMentions.isEmpty()) emptyMap() else localMentions,
+                favicons = if (localFavicons.isEmpty()) emptyMap() else localFavicons,
+                skillIcons = if (localSkillIcons.isEmpty()) emptyMap() else localSkillIcons,
+                hasTapLinks = highlighted.getStringAnnotations(ROK_LINK_TAP_TAG, 0, highlighted.length).isNotEmpty(),
+                hasLinkMeta = highlighted.getStringAnnotations(ROK_LINK_META_TAG, 0, highlighted.length).isNotEmpty()
+            )
+        }
     }
 
-    @Suppress("UNCHECKED_CAST")
-    val annotated = built[0] as AnnotatedString
-    @Suppress("UNCHECKED_CAST")
-    val mentionTargets = built[1] as Map<String, MentionTarget>
-    @Suppress("UNCHECKED_CAST")
-    val faviconTargets = built[2] as Map<String, LinkFaviconTarget>
-    @Suppress("UNCHECKED_CAST")
-    val skillIconTargets = built[3] as Map<String, SkillChipIconTarget>
+    val annotated = built.annotated
+    val mentionTargets = built.mentions
+    val faviconTargets = built.favicons
+    val skillIconTargets = built.skillIcons
+    val currentMentionLookup by rememberUpdatedState(mentionLookup)
+    val dispatchTapUrl: (String) -> Unit = { url ->
+        if (url.startsWith(ROK_BOT_CHIP_SCHEME)) {
+            val botId = decodeLinkSegment(url.removePrefix(ROK_BOT_CHIP_SCHEME))
+            val bot = currentMentionLookup.findById(botId)?.toSummary()
+                ?: AgentSummary(id = botId, name = botId)
+            val cb = currentOnClickBotChip
+            if (cb != null) {
+                cb(bot)
+            } else {
+                currentInAppLinkHandler?.invoke("rokbot-local://agent/${Uri.encode(bot.id)}")
+            }
+        } else {
+            openExternalOrInApp(url)
+        }
+    }
 
-    val inlineContent = remember(mentionTargets, faviconTargets, skillIconTargets, allAgents, gatewayUrl, colors.isDark, isUserBubble, textColor) {
+    val inlineContent = remember(mentionTargets, faviconTargets, skillIconTargets, mentionLookupDigest, gatewayUrl, colors.isDark, isUserBubble, textColor, density.density, density.fontScale) {
+        if (mentionTargets.isEmpty() && faviconTargets.isEmpty() && skillIconTargets.isEmpty()) {
+            return@remember emptyMap<String, InlineTextContent>()
+        }
         val map = LinkedHashMap<String, InlineTextContent>()
         val avatarSideSp = with(density) { 15.dp.toSp() }
         mentionTargets.forEach { (key, target) ->
@@ -1606,7 +2058,7 @@ fun SandRichInlineText(
             ) {
                 InlineBotAvatarView(
                     target = target,
-                    allAgents = allAgents,
+                    allAgents = emptyList(),
                     gatewayUrl = gatewayUrl,
                     isUserBubble = isUserBubble,
                     bubbleTextColor = textColor,
@@ -1626,6 +2078,9 @@ fun SandRichInlineText(
         val favWidthSp = with(density) { 23.dp.toSp() }
         val favHeightSp = with(density) { 18.dp.toSp() }
         faviconTargets.forEach { (key, fav) ->
+            val preResolvedBot = fav.linkedAgentId?.let { id ->
+                mentionLookup.findById(id)?.toSummary() ?: AgentSummary(id = id, name = id)
+            }
             map[key] = InlineTextContent(
                 Placeholder(
                     width = favWidthSp,
@@ -1634,10 +2089,10 @@ fun SandRichInlineText(
                 )
             ) {
                 InlineLinkFaviconView(
-                    url = fav.url,
+                    target = fav,
                     isUserBubble = isUserBubble,
                     bubbleTextColor = textColor,
-                    allAgents = allAgents,
+                    linkedBot = preResolvedBot,
                     gatewayUrl = gatewayUrl,
                     onClickBotChip = { bot ->
                         val cb = currentOnClickBotChip
@@ -1647,7 +2102,7 @@ fun SandRichInlineText(
                             currentInAppLinkHandler?.invoke("rokbot-local://agent/${Uri.encode(bot.id)}")
                         }
                     },
-                    onOpenUrl = { openExternalOrInApp(fav.url) }
+                    onOpenUrl = { openExternalOrInApp(fav.cleanUrl) }
                 )
             }
         }
@@ -1669,8 +2124,7 @@ fun SandRichInlineText(
                         .background(
                             if (isUserBubble) textColor.copy(alpha = 0.16f)
                             else colors.bgSurface2
-                        )
-                        .clickable { openExternalOrInApp(skillTarget.url) },
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -1685,46 +2139,72 @@ fun SandRichInlineText(
         map
     }
 
-    val linkLongPressModifier = remember(annotated, suppressBubbleLongPress) {
-        if (annotated.getStringAnnotations(ROK_LINK_META_TAG, 0, annotated.length).isEmpty()) {
+    val linkGestureModifier = remember(annotated, built.hasTapLinks, built.hasLinkMeta, suppressBubbleLongPress) {
+        if (!built.hasTapLinks && !built.hasLinkMeta) {
             Modifier
         } else {
             Modifier.pointerInput(annotated) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                    val layout = textLayoutResult ?: return@awaitEachGesture
-                    val charOffset = layout.getOffsetForPosition(down.position).coerceIn(0, (annotated.length - 1).coerceAtLeast(0))
-                    val hit = annotated.getStringAnnotations(ROK_LINK_META_TAG, charOffset, charOffset).firstOrNull()
-                        ?: if (charOffset > 0) annotated.getStringAnnotations(ROK_LINK_META_TAG, charOffset - 1, charOffset - 1).firstOrNull() else null
-                    val target = hit?.item?.let(::decodeLinkMeta) ?: return@awaitEachGesture
+                    val layout = textLayoutHolder[0] ?: return@awaitEachGesture
+                    val pos = down.position
+                    if (pos.y < 0f || pos.y > layout.size.height.toFloat()) return@awaitEachGesture
+                    val line = layout.getLineForVerticalPosition(pos.y)
+                    val lineLeft = layout.getLineLeft(line)
+                    val lineRight = layout.getLineRight(line)
+                    if (pos.x < lineLeft - 8f || pos.x > lineRight + 8f) return@awaitEachGesture
+                    val maxIdx = (annotated.length - 1).coerceAtLeast(0)
+                    val charOffset = layout.getOffsetForPosition(pos).coerceIn(0, maxIdx)
+                    val lineStart = layout.getLineStart(line)
+                    val lineEnd = layout.getLineEnd(line, visibleEnd = false)
+                    val prevSameLine = charOffset > lineStart && charOffset - 1 < lineEnd
+
+                    val tapUrl = annotated.getStringAnnotations(ROK_LINK_TAP_TAG, charOffset, charOffset).firstOrNull()?.item
+                        ?: if (prevSameLine) {
+                            annotated.getStringAnnotations(ROK_LINK_TAP_TAG, charOffset - 1, charOffset - 1).firstOrNull()?.item
+                        } else null
+                    val metaHit = annotated.getStringAnnotations(ROK_LINK_META_TAG, charOffset, charOffset).firstOrNull()
+                        ?: if (prevSameLine) {
+                            annotated.getStringAnnotations(ROK_LINK_META_TAG, charOffset - 1, charOffset - 1).firstOrNull()
+                        } else null
+                    val metaTarget = metaHit?.item?.let(::decodeLinkMeta)
+                    if (tapUrl == null && metaTarget == null) return@awaitEachGesture
+
                     val touchSlop = viewConfiguration.touchSlop
                     val timeoutMs = viewConfiguration.longPressTimeoutMillis
                     var lifted = false
                     var movedTooFar = false
+                    var lastUpConsumed = false
+                    var upChange: androidx.compose.ui.input.pointer.PointerInputChange? = null
                     val timedOut = withTimeoutOrNull(timeoutMs) {
                         while (true) {
                             val event = awaitPointerEvent(PointerEventPass.Initial)
                             val ch = event.changes.firstOrNull { it.id == down.id }
                             if (ch == null || !ch.pressed) {
                                 lifted = true
+                                lastUpConsumed = ch?.isConsumed == true
+                                upChange = ch
                                 break
                             }
-                            val dist = hypot(ch.position.x - down.position.x, ch.position.y - down.position.y)
+                            val dist = hypot(ch.position.x - pos.x, ch.position.y - pos.y)
                             if (dist > touchSlop) {
                                 movedTooFar = true
                                 break
                             }
                         }
                     } == null
-                    if (timedOut && !lifted && !movedTooFar) {
+                    if (lifted && !movedTooFar && tapUrl != null && !lastUpConsumed) {
+                        upChange?.consume()
+                        dispatchTapUrl(tapUrl)
+                    } else if (timedOut && !lifted && !movedTooFar && metaTarget != null) {
                         suppressBubbleLongPress?.value = true
                         try {
                             RokBotHaptics.longPressTrigger(view)
                             val cb = currentLinkLongPressHandler
                             if (cb != null) {
-                                cb(target)
+                                cb(metaTarget)
                             } else {
-                                longPressedLink = target
+                                longPressedLink = metaTarget
                             }
                             while (true) {
                                 val event = awaitPointerEvent(PointerEventPass.Initial)
@@ -1745,8 +2225,12 @@ fun SandRichInlineText(
         text = annotated,
         style = style,
         inlineContent = inlineContent,
-        onTextLayout = { textLayoutResult = it },
-        modifier = modifier.then(linkLongPressModifier)
+        onTextLayout = if (built.hasTapLinks || built.hasLinkMeta) {
+            { res -> textLayoutHolder[0] = res }
+        } else {
+            NOOP_TEXT_LAYOUT_CALLBACK
+        },
+        modifier = modifier.then(linkGestureModifier)
     )
 
     val activeSheetLink = longPressedLink
@@ -1889,6 +2373,87 @@ private fun LinkSheetActionRow(
 }
 
 @Composable
+private fun InlineMiniBotAvatar(
+    agent: AgentSummary,
+    gatewayUrl: String?,
+    size: Dp = 15.dp
+) {
+    val avatarUrl = remember(agent.id, agent.avatarUrl, agent.avatarDataUrl, agent.avatarVersion, gatewayUrl) {
+        resolveAvatarUrl(agent, gatewayUrl)
+    }
+    val baseColor = remember(agent.id, agent.avatarColor) {
+        AvatarHelpers.parseColor(agent.avatarColor) ?: AvatarHelpers.colorFor(agent.id)
+    }
+    val eyeColor = remember(baseColor) {
+        if (baseColor.luminance() > 0.62f) Color(0xFF141414) else Color(0xFFFCFCFC)
+    }
+    if (!avatarUrl.isNullOrBlank()) {
+        val ctx = LocalContext.current
+        val scrollingState = LocalChatListScrollingState.current
+        val memKey = remember(agent.id, avatarUrl) { "mini_bot_av:${agent.id}:${avatarUrl.length}:${avatarUrl.hashCode()}" }
+        val hasCoilHit = remember(memKey, ctx) {
+            coil3.SingletonImageLoader.get(ctx).memoryCache
+                ?.get(coil3.memory.MemoryCache.Key(memKey)) != null
+        }
+        var decodeGateOpen by remember(memKey, hasCoilHit) {
+            mutableStateOf(hasCoilHit || !Snapshot.withoutReadObservation { scrollingState.value })
+        }
+        LaunchedEffect(memKey, hasCoilHit) {
+            if (!decodeGateOpen) {
+                awaitChatScrollSettled(scrollingState, settleMs = 100L)
+                decodeGateOpen = true
+            }
+        }
+        if (decodeGateOpen) {
+            val req = remember(avatarUrl, memKey, ctx) {
+                coil3.request.ImageRequest.Builder(ctx)
+                    .data(avatarUrl)
+                    .size(64, 64)
+                    .precision(coil3.size.Precision.INEXACT)
+                    .memoryCacheKey(memKey)
+                    .build()
+            }
+            AsyncImage(
+                model = req,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(size)
+                    .clip(CircleShape)
+            )
+        } else {
+            Spacer(
+                modifier = Modifier
+                    .size(size)
+                    .drawBehind {
+                        val r = this.size.minDimension / 2f
+                        drawCircle(color = baseColor, radius = r, center = Offset(r, r))
+                    }
+            )
+        }
+    } else {
+        Spacer(
+            modifier = Modifier
+                .size(size)
+                .drawBehind {
+                    val s = this.size.minDimension
+                    val r = s / 2f
+                    val center = Offset(r, r)
+                    drawCircle(color = baseColor, radius = r, center = center)
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.24f),
+                        radius = r * 0.36f,
+                        center = Offset(r * 0.72f, r * 0.62f)
+                    )
+                    val eyeR = (s * 0.085f).coerceAtLeast(1f)
+                    drawCircle(color = eyeColor, radius = eyeR, center = Offset(r * 0.70f, r * 1.02f))
+                    drawCircle(color = eyeColor, radius = eyeR, center = Offset(r * 1.30f, r * 1.02f))
+                }
+        )
+    }
+}
+
+@Composable
 private fun InlineBotAvatarView(
     target: MentionTarget,
     allAgents: List<AgentSummary>,
@@ -1907,18 +2472,14 @@ private fun InlineBotAvatarView(
     }
 
     Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .then(if (target.agent != null) Modifier.clickable(onClick = onClick) else Modifier),
+        modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.Center
     ) {
         if (target.agent != null) {
-            AgentAvatar(
+            InlineMiniBotAvatar(
                 agent = target.agent,
-                allAgents = allAgents,
                 gatewayUrl = gatewayUrl,
-                size = 15.dp,
-                showRunningDot = false
+                size = 15.dp
             )
         } else {
             Box(
@@ -1999,6 +2560,8 @@ internal object InlineFaviconCache {
     }
 
     fun peek(origin: String): ImageBitmap? = readFresh(origin).second
+
+    fun hasFreshEntry(origin: String): Boolean = readFresh(origin).first
 
     fun seedFromDataUrl(url: String, faviconDataUrl: String?) {
         if (faviconDataUrl.isNullOrBlank()) return
@@ -2163,64 +2726,32 @@ internal object InlineFaviconCache {
 
 @Composable
 private fun InlineLinkFaviconView(
-    url: String,
+    target: LinkFaviconTarget,
     isUserBubble: Boolean,
     bubbleTextColor: Color,
-    allAgents: List<AgentSummary> = emptyList(),
+    linkedBot: AgentSummary? = null,
     gatewayUrl: String? = null,
     onClickBotChip: ((AgentSummary) -> Unit)? = null,
     onOpenUrl: (() -> Unit)? = null
 ) {
     val colors = RokBotPalette
     val sand = RokBotSandTokens
-    val cleanUrl = url.trim()
-    val linkedAgentId = remember(cleanUrl) { extractAgentIdFromDeepLink(cleanUrl) }
-    val linkedBot = remember(linkedAgentId, allAgents) {
-        linkedAgentId?.let { id ->
-            allAgents.find { it.id == id } ?: AgentSummary(id = id, name = id)
-        }
-    }
-    val pathNoQuery = cleanUrl.substringBefore('?').substringBefore('#')
-    val lastSeg = pathNoQuery.substringAfterLast('/', "")
-    val ext = lastSeg.substringAfterLast('.', "").lowercase()
-    val isFileLink = ext in setOf(
-        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "tsv",
-        "json", "jsonl", "md", "markdown", "txt", "log", "zip", "tar", "gz",
-        "html", "htm", "xml", "yaml", "yml", "py", "kt", "ts", "js",
-        "mp3", "wav", "m4a", "mp4", "mov", "png", "jpg", "jpeg", "webp"
-    )
-    val host = remember(cleanUrl) {
-        runCatching { Uri.parse(cleanUrl).host?.removePrefix("www.").orEmpty() }.getOrDefault("")
-    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .padding(end = 5.dp)
-            .then(
-                when {
-                    linkedBot != null && onClickBotChip != null -> Modifier.clickable { onClickBotChip(linkedBot) }
-                    onOpenUrl != null -> Modifier.clickable { onOpenUrl() }
-                    else -> Modifier
-                }
-            ),
+            .padding(end = 5.dp),
         contentAlignment = Alignment.CenterStart
     ) {
         when {
             linkedBot != null -> {
-                AgentAvatar(
+                InlineMiniBotAvatar(
                     agent = linkedBot,
-                    allAgents = allAgents,
                     gatewayUrl = gatewayUrl,
-                    size = 15.dp,
-                    showRunningDot = false
+                    size = 15.dp
                 )
             }
-            isInAppDeepLinkUrl(cleanUrl) -> {
-                val activePluginRules = LocalActivePluginDeepLinks.current
-                val matchedPlugin = remember(cleanUrl, activePluginRules) {
-                    resolveActivePluginDeepLink(cleanUrl, activePluginRules)
-                }
+            target.isInApp -> {
                 Box(
                     modifier = Modifier
                         .size(17.dp)
@@ -2229,75 +2760,64 @@ private fun InlineLinkFaviconView(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = if (matchedPlugin != null) resolvePluginIcon(matchedPlugin.rule.icon) else Icons.Rounded.AutoAwesome,
+                        imageVector = if (target.matchedPluginIconName != null) resolvePluginIcon(target.matchedPluginIconName) else Icons.Rounded.AutoAwesome,
                         contentDescription = null,
                         tint = if (isUserBubble) bubbleTextColor else sand.blueAccent,
                         modifier = Modifier.size(11.dp)
                     )
                 }
             }
-            isFileLink && lastSeg.isNotBlank() -> {
+            target.isFileLink && target.fileName.isNotBlank() -> {
                 FileKindIcon(
-                    fileName = lastSeg,
+                    fileName = target.fileName,
                     size = 18.dp
                 )
             }
-            host.isNotBlank() -> {
-                val origin = remember(cleanUrl) {
-                    runCatching {
-                        val u = Uri.parse(cleanUrl)
-                        val sch = u.scheme?.lowercase().orEmpty()
-                        if ((sch == "http" || sch == "https") && !u.authority.isNullOrBlank()) "$sch://${u.authority}" else ""
-                    }.getOrDefault("")
-                }
+            target.host.isNotBlank() -> {
+                val origin = target.origin
                 val hostFallback = LocalLinkFaviconFallbackFetcher.current
+                val scrollingState = LocalChatListScrollingState.current
                 var faviconBitmap by remember(origin) { mutableStateOf(InlineFaviconCache.peek(origin)) }
-                LaunchedEffect(origin, cleanUrl, hostFallback) {
-                    if (origin.isNotBlank() && faviconBitmap == null) {
-                        faviconBitmap = InlineFaviconCache.fetch(origin, cleanUrl, hostFallback)
+                if (origin.isNotBlank() && faviconBitmap == null) {
+                    LaunchedEffect(origin, target.cleanUrl, hostFallback) {
+                        val freshPeek = InlineFaviconCache.peek(origin)
+                        if (freshPeek != null) {
+                            faviconBitmap = freshPeek
+                            return@LaunchedEffect
+                        }
+                        if (!InlineFaviconCache.hasFreshEntry(origin)) {
+                            awaitChatScrollSettled(scrollingState, settleMs = 120L)
+                            faviconBitmap = InlineFaviconCache.peek(origin)
+                                ?: InlineFaviconCache.fetch(origin, target.cleanUrl, hostFallback)
+                        }
                     }
                 }
                 val bmp = faviconBitmap
-                Box(
-                    modifier = Modifier
-                        .size(18.dp)
-                        .clip(RoundedCornerShape(4.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (bmp != null) {
-                        Image(
-                            bitmap = bmp,
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .clip(RoundedCornerShape(4.dp))
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Language,
-                            contentDescription = null,
-                            tint = if (isUserBubble) bubbleTextColor.copy(alpha = 0.80f) else sand.textTertiary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-            }
-            else -> {
-                Box(
-                    modifier = Modifier
-                        .size(17.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(if (isUserBubble) bubbleTextColor.copy(alpha = 0.16f) else colors.bgSurface2),
-                    contentAlignment = Alignment.Center
-                ) {
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                    )
+                } else {
                     Icon(
                         imageVector = Icons.Rounded.Language,
                         contentDescription = null,
-                        tint = if (isUserBubble) bubbleTextColor else colors.textMuted,
-                        modifier = Modifier.size(11.dp)
+                        tint = if (isUserBubble) bubbleTextColor.copy(alpha = 0.80f) else sand.textTertiary,
+                        modifier = Modifier.size(16.dp)
                     )
                 }
+            }
+            else -> {
+                Icon(
+                    imageVector = Icons.Rounded.Language,
+                    contentDescription = null,
+                    tint = if (isUserBubble) bubbleTextColor else colors.textMuted,
+                    modifier = Modifier.size(14.dp)
+                )
             }
         }
     }
@@ -2361,7 +2881,9 @@ internal fun buildInlineAnnotatedString(
     outFavicons: MutableMap<String, LinkFaviconTarget> = LinkedHashMap(),
     outSkillIcons: MutableMap<String, SkillChipIconTarget> = LinkedHashMap(),
     onOpenUrl: (String) -> Unit,
-    onClickBotChip: ((AgentSummary) -> Unit)? = null
+    onClickBotChip: ((AgentSummary) -> Unit)? = null,
+    useUriHandler: Boolean = false,
+    useLightweightLinkTags: Boolean = false
 ): AnnotatedString = buildAnnotatedString {
     val hasAt = raw.indexOf('@') >= 0
     val sortedAgentsByNameLen = if (hasAt) mentionLookup.sortedByNameLen else emptyList()
@@ -2444,36 +2966,54 @@ internal fun buildInlineAnnotatedString(
                         val inkColor = if (isUserBubble) textColor else BotHues.forAgent(resolvedBot, isDark).strong
                         outTargets[key] = MentionTarget(key, resolvedBot.name, resolvedBot, isEveryone = false)
                         val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(MarkdownLinkKind.BOT, url, cleanLabel.ifBlank { resolvedBot.name }))
+                        val tapIdx = if (useLightweightLinkTags) pushStringAnnotation(ROK_LINK_TAP_TAG, encodeBotChipUrl(resolvedBot.id)) else -1
                         appendInlineContent(id = key, alternateText = "\uFFFD")
                         append('\u2060')
-                        withLink(
-                            LinkAnnotation.Clickable(
-                                tag = "bot:${resolvedBot.id}",
-                                styles = TextLinkStyles(
-                                    style = baseStyle.merge(
-                                        SpanStyle(
-                                            color = inkColor,
-                                            fontWeight = FontWeight.Medium
-                                        )
-                                    )
-                                ),
-                                linkInteractionListener = {
-                                    if (onClickBotChip != null) {
-                                        onClickBotChip.invoke(resolvedBot)
-                                    } else {
-                                        onOpenUrl(url)
-                                    }
-                                }
+                        val botTextStyle = baseStyle.merge(
+                            SpanStyle(
+                                color = inkColor,
+                                fontWeight = FontWeight.Medium
                             )
-                        ) {
-                            val labelStart = lm.range.first + 1
-                            val labelEnd = labelStart + label.length
+                        )
+                        val labelStart = lm.range.first + 1
+                        val labelEnd = labelStart + label.length
+                        if (useLightweightLinkTags) {
                             parseRange(
                                 start = labelStart,
                                 end = labelEnd,
-                                baseStyle = baseStyle.merge(SpanStyle(color = inkColor, fontWeight = FontWeight.Medium)),
+                                baseStyle = botTextStyle,
                                 allowLinksAndFavicons = false
                             )
+                            pop(tapIdx)
+                        } else {
+                            val botLinkStyle = TextLinkStyles(style = botTextStyle)
+                            val botAnnotation = if (useUriHandler) {
+                                LinkAnnotation.Url(
+                                    url = encodeBotChipUrl(resolvedBot.id),
+                                    styles = botLinkStyle,
+                                    linkInteractionListener = null
+                                )
+                            } else {
+                                LinkAnnotation.Clickable(
+                                    tag = "bot:${resolvedBot.id}",
+                                    styles = botLinkStyle,
+                                    linkInteractionListener = {
+                                        if (onClickBotChip != null) {
+                                            onClickBotChip.invoke(resolvedBot)
+                                        } else {
+                                            onOpenUrl(url)
+                                        }
+                                    }
+                                )
+                            }
+                            withLink(botAnnotation) {
+                                parseRange(
+                                    start = labelStart,
+                                    end = labelEnd,
+                                    baseStyle = botTextStyle,
+                                    allowLinksAndFavicons = false
+                                )
+                            }
                         }
                         pop(metaIdx)
                         i = lm.range.last + 1
@@ -2487,37 +3027,45 @@ internal fun buildInlineAnnotatedString(
                         val skillInk = textColor
                         outSkillIcons[skillKey] = SkillChipIconTarget(skillKey, url, skillTarget)
                         val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(MarkdownLinkKind.SKILL, url, cleanLabel))
+                        val tapIdx = if (useLightweightLinkTags) pushStringAnnotation(ROK_LINK_TAP_TAG, url) else -1
                         appendInlineContent(id = skillKey, alternateText = "\uFFFD")
                         append('\u2060')
-                        withLink(
-                            LinkAnnotation.Clickable(
-                                tag = "skill:$url",
-                                styles = TextLinkStyles(
-                                    style = baseStyle.merge(
-                                        SpanStyle(
-                                            color = skillInk,
-                                            background = skillBg,
-                                            fontWeight = FontWeight.Medium
-                                        )
-                                    )
-                                ),
-                                linkInteractionListener = { onOpenUrl(url) }
+                        val skillSpanStyle = baseStyle.merge(
+                            SpanStyle(
+                                color = skillInk,
+                                background = skillBg,
+                                fontWeight = FontWeight.Medium
                             )
-                        ) {
-                            val labelStart = lm.range.first + 1
-                            val labelEnd = labelStart + label.length
+                        )
+                        val labelStart = lm.range.first + 1
+                        val labelEnd = labelStart + label.length
+                        if (useLightweightLinkTags) {
                             parseRange(
                                 start = labelStart,
                                 end = labelEnd,
-                                baseStyle = baseStyle.merge(
-                                    SpanStyle(
-                                        color = skillInk,
-                                        background = skillBg,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                ),
+                                baseStyle = skillSpanStyle,
                                 allowLinksAndFavicons = false
                             )
+                            pop(tapIdx)
+                        } else {
+                            val skillStyles = TextLinkStyles(style = skillSpanStyle)
+                            val skillAnnotation = if (useUriHandler) {
+                                LinkAnnotation.Url(url = url, styles = skillStyles, linkInteractionListener = null)
+                            } else {
+                                LinkAnnotation.Clickable(
+                                    tag = "skill:$url",
+                                    styles = skillStyles,
+                                    linkInteractionListener = { onOpenUrl(url) }
+                                )
+                            }
+                            withLink(skillAnnotation) {
+                                parseRange(
+                                    start = labelStart,
+                                    end = labelEnd,
+                                    baseStyle = skillSpanStyle,
+                                    allowLinksAndFavicons = false
+                                )
+                            }
                         }
                         pop(metaIdx)
                         i = lm.range.last + 1
@@ -2541,41 +3089,45 @@ internal fun buildInlineAnnotatedString(
                     val isMsgJump = extractSandMessageId(url) != null
                     val metaKind = classifyMarkdownLinkKind(url)
                     val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(metaKind, url, label.trim().ifBlank { url }))
+                    val tapIdx = if (useLightweightLinkTags) pushStringAnnotation(ROK_LINK_TAP_TAG, url) else -1
                     if (includeFavicons && !isMailtoTel && !isMsgJump) {
                         val favKey = "link_fav_${faviconCounter++}"
-                        outFavicons[favKey] = LinkFaviconTarget(favKey, url)
+                        outFavicons[favKey] = buildLinkFaviconTarget(favKey, url, activePluginDeepLinks)
                         appendInlineContent(id = favKey, alternateText = "\uFFFD")
                         append('\u2060')
                     }
-                    withLink(
-                        LinkAnnotation.Url(
-                            url = url,
-                            styles = TextLinkStyles(
-                                style = baseStyle.merge(
-                                    SpanStyle(
-                                        color = linkColor,
-                                        fontWeight = FontWeight.Medium,
-                                        textDecoration = TextDecoration.Underline
-                                    )
-                                )
-                            ),
-                            linkInteractionListener = { onOpenUrl(url) }
+                    val mdLinkSpanStyle = baseStyle.merge(
+                        SpanStyle(
+                            color = linkColor,
+                            fontWeight = FontWeight.Medium,
+                            textDecoration = TextDecoration.Underline
                         )
-                    ) {
-                        val labelStart = lm.range.first + 1
-                        val labelEnd = labelStart + label.length
+                    )
+                    val labelStart = lm.range.first + 1
+                    val labelEnd = labelStart + label.length
+                    if (useLightweightLinkTags) {
                         parseRange(
                             start = labelStart,
                             end = labelEnd,
-                            baseStyle = baseStyle.merge(
-                                SpanStyle(
-                                    color = linkColor,
-                                    fontWeight = FontWeight.Medium,
-                                    textDecoration = TextDecoration.Underline
-                                )
-                            ),
+                            baseStyle = mdLinkSpanStyle,
                             allowLinksAndFavicons = false
                         )
+                        pop(tapIdx)
+                    } else {
+                        withLink(
+                            LinkAnnotation.Url(
+                                url = url,
+                                styles = TextLinkStyles(style = mdLinkSpanStyle),
+                                linkInteractionListener = if (useUriHandler) null else { _ -> onOpenUrl(url) }
+                            )
+                        ) {
+                            parseRange(
+                                start = labelStart,
+                                end = labelEnd,
+                                baseStyle = mdLinkSpanStyle,
+                                allowLinksAndFavicons = false
+                            )
+                        }
                     }
                     pop(metaIdx)
                     i = lm.range.last + 1
@@ -2603,30 +3155,45 @@ internal fun buildInlineAnnotatedString(
                             val inkColor = if (isUserBubble) textColor else BotHues.forAgent(resolvedBot, isDark).strong
                             outTargets[key] = MentionTarget(key, resolvedBot.name, resolvedBot, isEveryone = false)
                             val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(MarkdownLinkKind.BOT, url, resolvedBot.name))
+                            val tapIdx = if (useLightweightLinkTags) pushStringAnnotation(ROK_LINK_TAP_TAG, encodeBotChipUrl(resolvedBot.id)) else -1
                             appendInlineContent(id = key, alternateText = "\uFFFD")
                             append('\u2060')
-                            withLink(
-                                LinkAnnotation.Clickable(
-                                    tag = "bot:${resolvedBot.id}",
-                                    styles = TextLinkStyles(
-                                        style = baseStyle.merge(
-                                            SpanStyle(
-                                                color = inkColor,
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                        )
-                                    ),
-                                    linkInteractionListener = {
-                                        if (onClickBotChip != null) {
-                                            onClickBotChip.invoke(resolvedBot)
-                                        } else {
-                                            onOpenUrl(url)
-                                        }
-                                    }
+                            val botTextStyle = baseStyle.merge(
+                                SpanStyle(
+                                    color = inkColor,
+                                    fontWeight = FontWeight.Medium
                                 )
-                            ) {
-                                withStyle(baseStyle.merge(SpanStyle(color = inkColor, fontWeight = FontWeight.Medium))) {
+                            )
+                            if (useLightweightLinkTags) {
+                                withStyle(botTextStyle) {
                                     append(resolvedBot.name)
+                                }
+                                pop(tapIdx)
+                            } else {
+                                val botLinkStyle = TextLinkStyles(style = botTextStyle)
+                                val botAnnotation = if (useUriHandler) {
+                                    LinkAnnotation.Url(
+                                        url = encodeBotChipUrl(resolvedBot.id),
+                                        styles = botLinkStyle,
+                                        linkInteractionListener = null
+                                    )
+                                } else {
+                                    LinkAnnotation.Clickable(
+                                        tag = "bot:${resolvedBot.id}",
+                                        styles = botLinkStyle,
+                                        linkInteractionListener = {
+                                            if (onClickBotChip != null) {
+                                                onClickBotChip.invoke(resolvedBot)
+                                            } else {
+                                                onOpenUrl(url)
+                                            }
+                                        }
+                                    )
+                                }
+                                withLink(botAnnotation) {
+                                    withStyle(botTextStyle) {
+                                        append(resolvedBot.name)
+                                    }
                                 }
                             }
                             pop(metaIdx)
@@ -2640,25 +3207,36 @@ internal fun buildInlineAnnotatedString(
                             val skillInk = textColor
                             outSkillIcons[skillKey] = SkillChipIconTarget(skillKey, url, skillTarget)
                             val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(MarkdownLinkKind.SKILL, url, skillTarget.skillId))
+                            val tapIdx = if (useLightweightLinkTags) pushStringAnnotation(ROK_LINK_TAP_TAG, url) else -1
                             appendInlineContent(id = skillKey, alternateText = "\uFFFD")
                             append('\u2060')
-                            withLink(
-                                LinkAnnotation.Clickable(
-                                    tag = "skill:$url",
-                                    styles = TextLinkStyles(
-                                        style = baseStyle.merge(
-                                            SpanStyle(
-                                                color = skillInk,
-                                                background = skillBg,
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                        )
-                                    ),
-                                    linkInteractionListener = { onOpenUrl(url) }
+                            val skillSpanStyle = baseStyle.merge(
+                                SpanStyle(
+                                    color = skillInk,
+                                    background = skillBg,
+                                    fontWeight = FontWeight.Medium
                                 )
-                            ) {
-                                withStyle(baseStyle.merge(SpanStyle(color = skillInk, background = skillBg, fontWeight = FontWeight.Medium))) {
+                            )
+                            if (useLightweightLinkTags) {
+                                withStyle(skillSpanStyle) {
                                     append(skillTarget.skillId)
+                                }
+                                pop(tapIdx)
+                            } else {
+                                val skillStyles = TextLinkStyles(style = skillSpanStyle)
+                                val skillAnnotation = if (useUriHandler) {
+                                    LinkAnnotation.Url(url = url, styles = skillStyles, linkInteractionListener = null)
+                                } else {
+                                    LinkAnnotation.Clickable(
+                                        tag = "skill:$url",
+                                        styles = skillStyles,
+                                        linkInteractionListener = { onOpenUrl(url) }
+                                    )
+                                }
+                                withLink(skillAnnotation) {
+                                    withStyle(skillSpanStyle) {
+                                        append(skillTarget.skillId)
+                                    }
                                 }
                             }
                             pop(metaIdx)
@@ -2674,37 +3252,36 @@ internal fun buildInlineAnnotatedString(
                         }
                         val isMsgJump = extractSandMessageId(url) != null
                         val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(classifyMarkdownLinkKind(url), url, url))
+                        val tapIdx = if (useLightweightLinkTags) pushStringAnnotation(ROK_LINK_TAP_TAG, url) else -1
                         if (includeFavicons && !isMsgJump) {
                             val favKey = "link_fav_${faviconCounter++}"
-                            outFavicons[favKey] = LinkFaviconTarget(favKey, url)
+                            outFavicons[favKey] = buildLinkFaviconTarget(favKey, url, activePluginDeepLinks)
                             appendInlineContent(id = favKey, alternateText = "\uFFFD")
                             append('\u2060')
                         }
-                        withLink(
-                            LinkAnnotation.Url(
-                                url = url,
-                                styles = TextLinkStyles(
-                                    style = baseStyle.merge(
-                                        SpanStyle(
-                                            color = linkColor,
-                                            fontWeight = FontWeight.Medium,
-                                            textDecoration = TextDecoration.Underline
-                                        )
-                                    )
-                                ),
-                                linkInteractionListener = { onOpenUrl(url) }
+                        val bareLinkSpanStyle = baseStyle.merge(
+                            SpanStyle(
+                                color = linkColor,
+                                fontWeight = FontWeight.Medium,
+                                textDecoration = TextDecoration.Underline
                             )
-                        ) {
-                            withStyle(
-                                baseStyle.merge(
-                                    SpanStyle(
-                                        color = linkColor,
-                                        fontWeight = FontWeight.Medium,
-                                        textDecoration = TextDecoration.Underline
-                                    )
+                        )
+                        if (useLightweightLinkTags) {
+                            withStyle(bareLinkSpanStyle) {
+                                append(url)
+                            }
+                            pop(tapIdx)
+                        } else {
+                            withLink(
+                                LinkAnnotation.Url(
+                                    url = url,
+                                    styles = TextLinkStyles(style = bareLinkSpanStyle),
+                                    linkInteractionListener = if (useUriHandler) null else { _ -> onOpenUrl(url) }
                                 )
                             ) {
-                                append(url)
+                                withStyle(bareLinkSpanStyle) {
+                                    append(url)
+                                }
                             }
                         }
                         pop(metaIdx)
@@ -2769,28 +3346,35 @@ internal fun buildInlineAnnotatedString(
                     if (matchedPluginCode != null) {
                         val friendlyLabel = formatFriendlyPluginLinkLabel(matchedPluginCode, trimmedCode, isZh)
                         val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(classifyMarkdownLinkKind(trimmedCode), trimmedCode, friendlyLabel))
+                        val tapIdx = if (useLightweightLinkTags) pushStringAnnotation(ROK_LINK_TAP_TAG, trimmedCode) else -1
                         if (includeFavicons) {
                             val favKey = "link_fav_${faviconCounter++}"
-                            outFavicons[favKey] = LinkFaviconTarget(favKey, trimmedCode)
+                            outFavicons[favKey] = buildLinkFaviconTarget(favKey, trimmedCode, activePluginDeepLinks)
                             appendInlineContent(id = favKey, alternateText = "\uFFFD")
                             append('\u2060')
                         }
-                        withLink(
-                            LinkAnnotation.Url(
-                                url = trimmedCode,
-                                styles = TextLinkStyles(
-                                    style = baseStyle.merge(
-                                        SpanStyle(
-                                            color = linkColor,
-                                            fontWeight = FontWeight.Medium,
-                                            textDecoration = TextDecoration.Underline
-                                        )
-                                    )
-                                ),
-                                linkInteractionListener = { onOpenUrl(trimmedCode) }
+                        val codeLinkSpanStyle = baseStyle.merge(
+                            SpanStyle(
+                                color = linkColor,
+                                fontWeight = FontWeight.Medium,
+                                textDecoration = TextDecoration.Underline
                             )
-                        ) {
-                            append(friendlyLabel)
+                        )
+                        if (useLightweightLinkTags) {
+                            withStyle(codeLinkSpanStyle) {
+                                append(friendlyLabel)
+                            }
+                            pop(tapIdx)
+                        } else {
+                            withLink(
+                                LinkAnnotation.Url(
+                                    url = trimmedCode,
+                                    styles = TextLinkStyles(style = codeLinkSpanStyle),
+                                    linkInteractionListener = if (useUriHandler) null else { _ -> onOpenUrl(trimmedCode) }
+                                )
+                            ) {
+                                append(friendlyLabel)
+                            }
                         }
                         pop(metaIdx)
                     } else {
@@ -2878,23 +3462,38 @@ internal fun buildInlineAnnotatedString(
                         else -> BotHues.forAgent(nameMatch, isDark).strong
                     }
                     outTargets[key] = MentionTarget(key, displayName, nameMatch, isEveryone = false)
+                    val tapIdx = if (useLightweightLinkTags) pushStringAnnotation(ROK_LINK_TAP_TAG, encodeBotChipUrl(nameMatch.id)) else -1
                     appendInlineContent(id = key, alternateText = "\uFFFD")
                     append('\u2060')
-                    withLink(
-                        LinkAnnotation.Clickable(
-                            tag = "bot:${nameMatch.id}",
-                            styles = TextLinkStyles(
-                                style = baseStyle.merge(
-                                    SpanStyle(
-                                        color = inkColor,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                )
-                            ),
-                            linkInteractionListener = { onClickBotChip?.invoke(nameMatch) }
+                    val mentionTextStyle = baseStyle.merge(
+                        SpanStyle(
+                            color = inkColor,
+                            fontWeight = FontWeight.Medium
                         )
-                    ) {
-                        append(displayName)
+                    )
+                    if (useLightweightLinkTags) {
+                        withStyle(mentionTextStyle) {
+                            append(displayName)
+                        }
+                        pop(tapIdx)
+                    } else {
+                        val mentionLinkStyles = TextLinkStyles(style = mentionTextStyle)
+                        val mentionAnnotation = if (useUriHandler) {
+                            LinkAnnotation.Url(
+                                url = encodeBotChipUrl(nameMatch.id),
+                                styles = mentionLinkStyles,
+                                linkInteractionListener = null
+                            )
+                        } else {
+                            LinkAnnotation.Clickable(
+                                tag = "bot:${nameMatch.id}",
+                                styles = mentionLinkStyles,
+                                linkInteractionListener = { onClickBotChip?.invoke(nameMatch) }
+                            )
+                        }
+                        withLink(mentionAnnotation) {
+                            append(displayName)
+                        }
                     }
                     i += 1 + nameMatch.name.length
                     continue
@@ -2919,26 +3518,43 @@ internal fun buildInlineAnnotatedString(
                             else -> linkColor
                         }
                         outTargets[key] = MentionTarget(key, displayName, matchedBot, isEveryone = isEveryone)
-                        appendInlineContent(id = key, alternateText = "\uFFFD")
-                        append('\u2060')
                         if (matchedBot != null) {
-                            withLink(
-                                LinkAnnotation.Clickable(
-                                    tag = "bot:${matchedBot.id}",
-                                    styles = TextLinkStyles(
-                                        style = baseStyle.merge(
-                                            SpanStyle(
-                                                color = inkColor,
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                        )
-                                    ),
-                                    linkInteractionListener = { onClickBotChip?.invoke(matchedBot) }
+                            val tapIdx = if (useLightweightLinkTags) pushStringAnnotation(ROK_LINK_TAP_TAG, encodeBotChipUrl(matchedBot.id)) else -1
+                            appendInlineContent(id = key, alternateText = "\uFFFD")
+                            append('\u2060')
+                            val mentionTextStyle = baseStyle.merge(
+                                SpanStyle(
+                                    color = inkColor,
+                                    fontWeight = FontWeight.Medium
                                 )
-                            ) {
-                                append(displayName)
+                            )
+                            if (useLightweightLinkTags) {
+                                withStyle(mentionTextStyle) {
+                                    append(displayName)
+                                }
+                                pop(tapIdx)
+                            } else {
+                                val mentionLinkStyles = TextLinkStyles(style = mentionTextStyle)
+                                val mentionAnnotation = if (useUriHandler) {
+                                    LinkAnnotation.Url(
+                                        url = encodeBotChipUrl(matchedBot.id),
+                                        styles = mentionLinkStyles,
+                                        linkInteractionListener = null
+                                    )
+                                } else {
+                                    LinkAnnotation.Clickable(
+                                        tag = "bot:${matchedBot.id}",
+                                        styles = mentionLinkStyles,
+                                        linkInteractionListener = { onClickBotChip?.invoke(matchedBot) }
+                                    )
+                                }
+                                withLink(mentionAnnotation) {
+                                    append(displayName)
+                                }
                             }
                         } else {
+                            appendInlineContent(id = key, alternateText = "\uFFFD")
+                            append('\u2060')
                             withStyle(baseStyle.merge(SpanStyle(color = inkColor, fontWeight = FontWeight.Medium))) {
                                 append(displayName)
                             }
@@ -2962,28 +3578,35 @@ internal fun buildInlineAnnotatedString(
                             flushPlain(i)
                             val friendlyLabel = formatFriendlyPluginLinkLabel(matched, candidate, isZh)
                             val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(classifyMarkdownLinkKind(candidate), candidate, friendlyLabel))
+                            val tapIdx = if (useLightweightLinkTags) pushStringAnnotation(ROK_LINK_TAP_TAG, candidate) else -1
                             if (includeFavicons) {
                                 val favKey = "link_fav_${faviconCounter++}"
-                                outFavicons[favKey] = LinkFaviconTarget(favKey, candidate)
+                                outFavicons[favKey] = buildLinkFaviconTarget(favKey, candidate, activePluginDeepLinks)
                                 appendInlineContent(id = favKey, alternateText = "\uFFFD")
                                 append('\u2060')
                             }
-                            withLink(
-                                LinkAnnotation.Url(
-                                    url = candidate,
-                                    styles = TextLinkStyles(
-                                        style = baseStyle.merge(
-                                            SpanStyle(
-                                                color = linkColor,
-                                                fontWeight = FontWeight.Medium,
-                                                textDecoration = TextDecoration.Underline
-                                            )
-                                        )
-                                    ),
-                                    linkInteractionListener = { onOpenUrl(candidate) }
+                            val pluginLinkSpanStyle = baseStyle.merge(
+                                SpanStyle(
+                                    color = linkColor,
+                                    fontWeight = FontWeight.Medium,
+                                    textDecoration = TextDecoration.Underline
                                 )
-                            ) {
-                                append(friendlyLabel)
+                            )
+                            if (useLightweightLinkTags) {
+                                withStyle(pluginLinkSpanStyle) {
+                                    append(friendlyLabel)
+                                }
+                                pop(tapIdx)
+                            } else {
+                                withLink(
+                                    LinkAnnotation.Url(
+                                        url = candidate,
+                                        styles = TextLinkStyles(style = pluginLinkSpanStyle),
+                                        linkInteractionListener = if (useUriHandler) null else { _ -> onOpenUrl(candidate) }
+                                    )
+                                ) {
+                                    append(friendlyLabel)
+                                }
                             }
                             pop(metaIdx)
                             i += candidate.length
@@ -3377,23 +4000,36 @@ private fun MermaidDiagramCard(code: String) {
             }
     ) {
         Box(modifier = Modifier.fillMaxWidth()) {
-            AndroidView(
-                factory = { ctx ->
-                    createSandboxedSvgWebView(ctx).apply {
-                        loadDataWithBaseURL("about:blank", htmlDoc, "text/html", "UTF-8", null)
-                    }
-                },
-                update = { wv ->
-                    val key = "${colors.isDark}:${code.hashCode()}"
-                    if (wv.tag != key) {
-                        wv.tag = key
-                        wv.loadDataWithBaseURL("about:blank", htmlDoc, "text/html", "UTF-8", null)
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 140.dp, max = 260.dp)
-            )
+            val webViewReady = rememberScrollSettledWebViewReady(htmlDoc, settleMs = 140L)
+            if (webViewReady) {
+                AndroidView(
+                    factory = { ctx ->
+                        createSandboxedSvgWebView(ctx).apply {
+                            loadDataWithBaseURL("about:blank", htmlDoc, "text/html", "UTF-8", null)
+                        }
+                    },
+                    update = { wv ->
+                        val key = "${colors.isDark}:${code.hashCode()}"
+                        if (wv.tag != key) {
+                            wv.tag = key
+                            wv.loadDataWithBaseURL("about:blank", htmlDoc, "text/html", "UTF-8", null)
+                        }
+                    },
+                    onRelease = { wv ->
+                        wv.stopLoading()
+                        wv.destroy()
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 140.dp, max = 260.dp)
+                )
+            } else {
+                Spacer(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(160.dp)
+                )
+            }
             Surface(
                 onClick = {
                     haptics.tick()
@@ -3969,7 +4605,6 @@ fun StandaloneTableCard(
     val haptics = rememberRokBotHaptics()
     val scrollState = rememberScrollState()
     var showFullscreenReader by remember { mutableStateOf(false) }
-    var tableViewportWidthPx by remember { mutableIntStateOf(0) }
     val horizontalLock = LocalTableHorizontalDragLock.current
     val colCount = maxOf(table.headers.size, table.rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
     val resolvedAlignments = remember(table) {
@@ -4100,27 +4735,21 @@ fun StandaloneTableCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .onSizeChanged { tableViewportWidthPx = it.width }
+                    .horizontalScroll(scrollState)
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(scrollState)
-                ) {
-                    MarkdownTableGrid(
-                        table = table,
-                        resolvedAlignments = resolvedAlignments,
-                        textColor = textColor,
-                        dividerColor = sand.strokeSoft,
-                        minTotalWidthPx = tableViewportWidthPx,
-                        allAgents = allAgents,
-                        gatewayUrl = gatewayUrl,
-                        onClickBotChip = onClickBotChip,
-                        findQuery = findQuery,
-                        isActiveFindEntry = isActiveFindEntry,
-                        activeOccurrenceIndex = activeOccurrenceIndex
-                    )
-                }
+                MarkdownTableGrid(
+                    table = table,
+                    resolvedAlignments = resolvedAlignments,
+                    textColor = textColor,
+                    dividerColor = sand.strokeSoft,
+                    minTotalWidthPx = 0,
+                    allAgents = allAgents,
+                    gatewayUrl = gatewayUrl,
+                    onClickBotChip = onClickBotChip,
+                    findQuery = findQuery,
+                    isActiveFindEntry = isActiveFindEntry,
+                    activeOccurrenceIndex = activeOccurrenceIndex
+                )
             }
 
             val showTableScrollTrack by remember(scrollState) {
@@ -4464,26 +5093,41 @@ private fun DisplayMathCard(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             contentAlignment = Alignment.Center
         ) {
-            AndroidView(
-                factory = { ctx ->
-                    createSandboxedSvgWebView(ctx).apply {
-                        isHorizontalScrollBarEnabled = false
-                        isVerticalScrollBarEnabled = false
-                        loadDataWithBaseURL("about:blank", mathHtml, "text/html", "UTF-8", null)
-                    }
-                },
-                update = { wv ->
-                    val key = "${colors.isDark}:${expression.hashCode()}"
-                    if (wv.tag != key) {
-                        wv.tag = key
-                        wv.loadDataWithBaseURL("about:blank", mathHtml, "text/html", "UTF-8", null)
-                    }
-                },
-                modifier = Modifier
-                    .widthIn(min = 120.dp)
-                    .wrapContentWidth()
-                    .heightIn(min = 38.dp, max = 140.dp)
-            )
+            val mathWebReady = rememberScrollSettledWebViewReady(mathHtml, settleMs = 140L)
+            if (mathWebReady) {
+                AndroidView(
+                    factory = { ctx ->
+                        createSandboxedSvgWebView(ctx).apply {
+                            isHorizontalScrollBarEnabled = false
+                            isVerticalScrollBarEnabled = false
+                            loadDataWithBaseURL("about:blank", mathHtml, "text/html", "UTF-8", null)
+                        }
+                    },
+                    update = { wv ->
+                        val key = "${colors.isDark}:${expression.hashCode()}"
+                        if (wv.tag != key) {
+                            wv.tag = key
+                            wv.loadDataWithBaseURL("about:blank", mathHtml, "text/html", "UTF-8", null)
+                        }
+                    },
+                    onRelease = { wv ->
+                        wv.stopLoading()
+                        wv.destroy()
+                    },
+                    modifier = Modifier
+                        .widthIn(min = 120.dp)
+                        .wrapContentWidth()
+                        .heightIn(min = 38.dp, max = 140.dp)
+                )
+            } else {
+                Text(
+                    text = remember(expression) { prettifyMathExpression(expression) },
+                    color = textColor,
+                    fontSize = 15.5.sp,
+                    fontStyle = FontStyle.Italic,
+                    modifier = Modifier.heightIn(min = 38.dp)
+                )
+            }
         }
         val fadeRampPx = with(LocalDensity.current) { 16.dp.toPx() }.coerceAtLeast(1f)
         val leadingBrush = remember(sand.quaternaryFill) {
@@ -4543,9 +5187,11 @@ private val MATH_REPLACEMENTS = listOf(
     "\\mathbb{R}" to "ℝ", "\\mathbb{N}" to "ℕ", "\\mathbb{Z}" to "ℤ", "\\mathbb{C}" to "ℂ", "\\mathbb{Q}" to "ℚ"
 )
 
+private val LATEX_FRAC_REGEX = Regex("""\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}""")
+
 internal fun prettifyMathExpression(raw: String): String {
     var out = raw.trim()
-    out = out.replace(Regex("""\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}""")) { m ->
+    out = out.replace(LATEX_FRAC_REGEX) { m ->
         "(${m.groupValues[1]})/(${m.groupValues[2]})"
     }
     for ((latex, unicode) in MATH_REPLACEMENTS) {

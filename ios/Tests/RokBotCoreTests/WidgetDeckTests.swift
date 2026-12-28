@@ -311,4 +311,75 @@ struct WidgetDeckTests {
         )
         #expect(tinted.cardBgHex != "#FFFFFF")
     }
+
+    @Test("Sanitizes stale 42/42, goal rounds, and generic script labels & extracts user intent")
+    func sanitizesStaleProgressAndExtractsTaskIntent() {
+        #expect(TaskDescriptionFormatter.summarizeUserPromptForTask("你好") == nil)
+        #expect(TaskDescriptionFormatter.summarizeUserPromptForTask("进度怎么样了？") == nil)
+        #expect(TaskDescriptionFormatter.summarizeUserPromptForTask("[System: continue]") == nil)
+        #expect(TaskDescriptionFormatter.summarizeUserPromptForTask("请帮我排查安卓重复权限并整理发布日志。") == "排查安卓重复权限并整理发布日志")
+
+        let staleItem = WidgetDeckItem(
+            agentId: "rokbot",
+            name: "RokBot",
+            tier: .running,
+            statusKind: .running,
+            reasonCode: "running",
+            reasonLabelZh: "进行中 42/42",
+            reasonLabelEn: "Running 42/42",
+            preview: "运行脚本",
+            progress: WidgetDeckProgress(done: 42, total: 42, open: 0, currentStep: "运行脚本"),
+            deepLink: "rokbot-local://agent/rokbot"
+        )
+        #expect(staleItem.displayReason(isChinese: true) == "处理中")
+        #expect(!staleItem.displayPreview(isChinese: true).contains("运行脚本"))
+        #expect(!staleItem.compactStatusLabel(isChinese: true).contains("42/42"))
+
+        let goalItem = WidgetDeckItem(
+            agentId: "g1",
+            name: "GoalBot",
+            tier: .running,
+            statusKind: .running,
+            reasonCode: "running",
+            reasonLabelZh: "目标 3/10",
+            reasonLabelEn: "Goal 3/10",
+            preview: "整理多端发布说明",
+            progress: WidgetDeckProgress(done: 0, total: 0, goalRound: 3, goalMaxRounds: 10),
+            deepLink: "rokbot-local://agent/g1"
+        )
+        #expect(goalItem.displayReason(isChinese: true) == "推进目标")
+        #expect(goalItem.compactStatusLabel(isChinese: false) == "On goal")
+    }
+
+    @Test("Smart widget rotation keeps stable quickJump, pins single running Bot, and persists manual cycling")
+    func smartRotationAndManualPersistence() {
+        let suite = "dev.rokbot.tests.widgetrot.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        let singleRunning = WidgetDeckSnapshot(
+            isPaired: true,
+            items: [
+                WidgetDeckItem(agentId: "r1", name: "Runner", tier: .running, statusKind: .running, deepLink: "rokbot-local://agent/r1"),
+                WidgetDeckItem(agentId: "u1", name: "Unread", tier: .unread, statusKind: .unread, deepLink: "rokbot-local://agent/u1"),
+                WidgetDeckItem(agentId: "f1", name: "Freq", tier: .frequent, statusKind: .idle, deepLink: "rokbot-local://agent/f1"),
+            ]
+        )
+        let autoRot = singleRunning.withRotation(offset: 2, manual: false)
+        #expect(autoRot.hero?.agentId == "r1")
+        #expect(autoRot.rotationIndex == 0)
+        #expect(autoRot.rotationTotal == 3)
+
+        let manualRot = singleRunning.withRotation(offset: 1, manual: true)
+        #expect(manualRot.hero?.agentId == "u1")
+        #expect(manualRot.quickJump.map(\.agentId) == ["r1", "f1"])
+
+        // Manual cycling persists across subsequent save() calls with same canonical hero & context
+        WidgetDeckSharedStore.save(singleRunning, suiteName: suite)
+        let cycled = WidgetDeckSharedStore.advanceManualRotation(suiteName: suite)
+        #expect(cycled?.hero?.agentId == "u1")
+        WidgetDeckSharedStore.save(singleRunning, suiteName: suite)
+        let reloaded = WidgetDeckSharedStore.load(suiteName: suite)
+        #expect(reloaded?.hero?.agentId == "u1")
+        #expect(reloaded?.rotationIndex == 1)
+    }
 }

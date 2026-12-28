@@ -19,7 +19,7 @@ export function createUnbackedPromiseNudgePrompt(opts?: {
   const unique = [...new Set((opts?.offeredToolNames ?? []).filter((n) => typeof n === 'string' && n.trim()))].sort();
   const preview =
     unique.length > 0
-      ? unique.slice(0, 40).join(', ') + (unique.length > 40 ? `, ... (${unique.length} total)` : '')
+      ? unique.slice(0, 80).join(', ') + (unique.length > 80 ? `, ... (${unique.length} total)` : '')
       : '(none)';
   return (
     '<system_reminder>[Follow-up check] Your last message promised the user you would investigate or report back later, ' +

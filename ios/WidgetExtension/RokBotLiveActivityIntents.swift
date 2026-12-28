@@ -1,6 +1,10 @@
 import AppIntents
 import Foundation
+import RokBotCore
 import RokBotLiveActivityKit
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
 
 struct ToggleVoiceMuteIntent: LiveActivityIntent {
     static var title: LocalizedStringResource { "静音 / 取消静音" }
@@ -99,6 +103,21 @@ struct SkipActiveStepIntent: LiveActivityIntent {
         RokBotLiveActivityActionStore.enqueue(
             RokBotLiveActivityPendingAction(kind: .skipActiveStep, agentId: agentId)
         )
+        return .result()
+    }
+}
+
+struct CycleSmartWidgetHeroIntent: AppIntent {
+    static var title: LocalizedStringResource { "切换焦点卡片" }
+    static var description: IntentDescription { "在 RokBot 桌面小卡片中切换展示下一个 Bot。" }
+
+    init() {}
+
+    func perform() async throws -> some IntentResult {
+        WidgetDeckSharedStore.advanceManualRotation()
+        #if canImport(WidgetKit)
+        WidgetCenter.shared.reloadTimelines(ofKind: WidgetDeckSharedStore.widgetKind)
+        #endif
         return .result()
     }
 }

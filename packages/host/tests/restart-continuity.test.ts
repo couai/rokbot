@@ -104,7 +104,7 @@ async function waitFor<T>(fn: () => T | undefined | false, timeoutMs = 4000): Pr
 }
 
 describe('Restart turn continuity & dangling tool-call repair', () => {
-  it('repairs dangling tool-call rows and automatically resumes interrupted turn across restart', async () => {
+  it.each(['box_read_file', 'box_exec'])('repairs dangling %s rows and only resumes read-only work', async (toolName) => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-restart-resume-'));
     tmpDirs.push(dataDir);
 
@@ -138,8 +138,8 @@ describe('Restart turn continuity & dangling tool-call repair', () => {
       kind: 'tool-call',
       id: 'tc-dangling-1',
       toolCallId: 'call_dangling_1',
-      name: 'box_exec',
-      input: { command: 'kaggle kernels status hongfaqiu/moss-image-api' },
+      name: toolName,
+      input: toolName === 'box_exec' ? { command: 'kaggle kernels status hongfaqiu/moss-image-api' } : { path: 'queue.txt' },
       status: 'running',
       requestId: 'req-pre',
       timestampMs: now - 4000,
@@ -154,7 +154,7 @@ describe('Restart turn continuity & dangling tool-call repair', () => {
       { userId: admin.id, role: 'parent', resumeAttempts: 0 },
     );
     server1.kernel.pendingWorkLedger.updateTurnProgress(oldKey, {
-      lastActivity: 'box_exec',
+      lastActivity: toolName,
       toolCallCount: 2,
     });
     // Mark shutting down so stop() preserves the entry in SQLite
@@ -181,13 +181,20 @@ describe('Restart turn continuity & dangling tool-call repair', () => {
     const recEnded = tailAfterBoot.filter((e) => e.kind === 'turn-ended' && String(e.id).startsWith('te-rec-'));
     expect(recEnded).toHaveLength(1);
 
+    if (toolName === 'box_exec') {
+      await new Promise((r) => setTimeout(r, 120));
+      expect(mock.calls).toHaveLength(0);
+      expect(JSON.stringify(recEnded)).toContain('Auto-resume blocked');
+      expect(server2.db.getAgentRecord('main')?.isRunning).toBe(false);
+      return;
+    }
     // Auto-resume fired and completed!
     await waitFor(() => mock.calls.length >= 1);
     await server2.kernel.drainAgent('main');
     const joinedPrompt = mock.calls[0]!.messages.map((m) => String(m.content ?? '')).join('\n');
     expect(joinedPrompt).toContain('[Host restarted — resume interrupted task]');
     expect(joinedPrompt).toContain('Check Kaggle queue status and finish');
-    expect(joinedPrompt).toContain('box_exec');
+    expect(joinedPrompt).toContain(toolName);
 
     const finalTail = server2.db.getTranscriptTail('main', undefined, 50).entries;
     expect(
@@ -198,6 +205,74 @@ describe('Restart turn continuity & dangling tool-call repair', () => {
             'Resumed and finished after Host restart!',
       ),
     ).toBe(true);
+  });
+
+  it.each(['intent', 'deferred', 'no-ledger'])('blocks %s before progress is recorded, including the legacy fallback', async (kind) => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-restart-uncertain-'));
+    tmpDirs.push(dataDir);
+    const mock = await startMockOpenAi(() => ({ text: 'SHOULD NOT RUN' }));
+    const first = createHostServer({ dataDir, port: 0, forceDemoLlm: false });
+    servers.push(first);
+    const admin = first.auth.setupFirstRun({ username: 'admin', password: 'password123' });
+    configureMockModel(first, mock.url);
+    await first.start(false);
+    first.db.appendTranscriptEntry('main', {
+      kind: 'message', id: 'user', role: 'user', content: 'Submit order', timestampMs: Date.now(),
+    });
+    first.db.updateAgentFields('main', { isRunning: true });
+    if (kind !== 'no-ledger') {
+      first.kernel.pendingWorkLedger.beginTurn('main', 'queued-1', 'Submit order', Date.now(), {
+        requestId: 'req_1', userId: admin.id,
+      });
+    }
+    const call = {
+      conversationId: 'main', turnId: 'req_1:step-1', toolCallId: 'send', toolName: 'box_exec', args: {},
+      execute: async () => { throw new Error('lost ack'); },
+      isDeferred: () => kind === 'deferred',
+    };
+    await expect(first.kernel.toolJournal.run(call)).rejects.toThrow('lost ack');
+    await first.stop();
+    servers.pop();
+    const second = createHostServer({ dataDir, port: 0, forceDemoLlm: false, recoveryResumeDelayMs: 5 });
+    servers.push(second);
+    await second.start(true);
+    await new Promise((r) => setTimeout(r, 120));
+    expect(mock.calls).toHaveLength(0);
+    expect(second.db.getAgentRecord('main')?.isRunning).toBe(false);
+    expect(JSON.stringify(second.db.getTranscriptTail('main').entries)).toContain('Auto-resume blocked');
+    expect(second.kernel.toolJournal.getRecord('main', call.turnId, call.toolCallId)?.state)
+      .toBe(kind === 'deferred' ? 'deferred' : 'intent');
+  });
+
+  it('keeps admitted work durable across a second restart inside the recovery timer', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-restart-timer-'));
+    tmpDirs.push(dataDir);
+    const mock = await startMockOpenAi(() => ({ text: 'Delivered once' }));
+    const boot = (recoveryResumeDelayMs: number) => {
+      const host = createHostServer({ dataDir, port: 0, forceDemoLlm: false, recoveryResumeDelayMs });
+      servers.push(host);
+      return host;
+    };
+    const first = boot(5000);
+    const admin = first.auth.setupFirstRun({ username: 'admin', password: 'password123' });
+    configureMockModel(first, mock.url);
+    await first.start(false);
+    const pending = first.kernel.pendingWorkLedger.stageAdmittedTurn('main', admin.id, 'Finish this', Date.now());
+    pending.commit();
+    await first.stop();
+    servers.pop();
+    const second = boot(5000);
+    await second.start(true);
+    expect(second.db.getJsonScope<{pending: unknown[]}>(PENDING_WORK_SCOPE, { pending: [] }).pending).toHaveLength(1);
+    await second.stop();
+    servers.pop();
+    const third = boot(10);
+    await third.start(true);
+    await waitFor(() => mock.calls.length >= 1);
+    await third.kernel.drainAgent('main');
+    expect(mock.calls).toHaveLength(1);
+    expect(JSON.stringify(mock.calls)).toContain('Finish this');
+    expect(third.db.getJsonScope<{pending: unknown[]}>(PENDING_WORK_SCOPE, { pending: [] }).pending).toHaveLength(0);
   });
 
   it('skips auto-resume when resumeAttempts reached DEFAULT_MAX_RESUME_ATTEMPTS (crash-loop guard)', async () => {

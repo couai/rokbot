@@ -1,0 +1,841 @@
+import type { TolerantTranscriptEntry } from '@rokbot/protocol';
+import { uuid } from '../../util/ids.js';
+import type { HostDatabase } from '../db.js';
+import type { AgentRecord, SearchHitRow, CompactionArchiveRestoreReport } from '../db-types.js';
+import { isChatEntry, extractBotReplyPreview, isVisibleBotChatEntry, safeJsonParse, sanitizeTranscriptEntryForRead } from '../db-helpers.js';
+
+export function nextSeq(self: HostDatabase, agentId: string): number {
+  const row = self.db
+    .prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM transcript_entries WHERE agent_id = ?')
+    .get(agentId) as { m: number };
+  return row.m + 1;
+}
+
+export function getLatestVisibleBotEntryTimestampMsAfterSeq(self: HostDatabase, agentId: string, afterSeq: number): number | null {
+  const rows = self.db
+    .prepare(
+      `SELECT payload_json, timestamp_ms FROM transcript_entries
+       WHERE agent_id = ? AND seq > ? AND branched = 0
+       ORDER BY seq DESC LIMIT 200`,
+    )
+    .all(agentId, afterSeq) as Array<{ payload_json: string; timestamp_ms: number }>;
+  for (const row of rows) {
+    const parsed = safeJsonParse<TolerantTranscriptEntry | null>(row.payload_json, null);
+    if (parsed && isVisibleBotChatEntry(parsed)) {
+      return typeof parsed.timestampMs === 'number' && Number.isFinite(parsed.timestampMs)
+        ? parsed.timestampMs
+        : Number(row.timestamp_ms ?? 0);
+    }
+  }
+  return null;
+}
+
+export function getLatestVisibleBotReplyAfterSeq(self: HostDatabase, agentId: string, afterSeq: number): { timestampMs: number; preview: string } | null {
+  const rows = self.db
+    .prepare(
+      `SELECT payload_json, timestamp_ms FROM transcript_entries
+       WHERE agent_id = ? AND seq > ? AND branched = 0
+       ORDER BY seq DESC LIMIT 200`,
+    )
+    .all(agentId, afterSeq) as Array<{ payload_json: string; timestamp_ms: number }>;
+  for (const row of rows) {
+    const parsed = safeJsonParse<TolerantTranscriptEntry | null>(row.payload_json, null);
+    if (!parsed) continue;
+    const preview = extractBotReplyPreview(parsed);
+    if (preview !== null) {
+      const timestampMs =
+        typeof parsed.timestampMs === 'number' && Number.isFinite(parsed.timestampMs)
+          ? parsed.timestampMs
+          : Number(row.timestamp_ms ?? 0);
+      return { timestampMs, preview };
+    }
+  }
+  return null;
+}
+
+export function listBotPostsAfterSeq(self: HostDatabase, agentId: string, afterSeq: number): Array<{ authorId: string | null; text: string }> {
+  const rows = self.db
+    .prepare(
+      `SELECT payload_json FROM transcript_entries
+       WHERE agent_id = ? AND seq > ? AND branched = 0 AND kind = 'send-message'
+       ORDER BY seq`,
+    )
+    .all(agentId, afterSeq) as Array<{ payload_json: string }>;
+  return rows.map((row) => {
+    const post = safeJsonParse<{ author?: { id?: unknown }; message?: { content?: unknown } }>(row.payload_json, {});
+    const authorId = post.author?.id;
+    const text = post.message?.content;
+    return { authorId: typeof authorId === 'string' ? authorId : null, text: typeof text === 'string' ? text : '' };
+  });
+}
+
+export function appendTranscriptEntry(self: HostDatabase, agentId: string, entry: TolerantTranscriptEntry): TolerantTranscriptEntry {
+  const tx = self.db.transaction(() => {
+    const seq = typeof entry.seq === 'number' && entry.seq > 0 ? entry.seq : self.nextSeq(agentId);
+    const ts = typeof entry.timestampMs === 'number' ? entry.timestampMs : Date.now();
+    const id = typeof entry.id === 'string' && entry.id.length > 0 ? entry.id : uuid();
+    const full = { ...entry, id, seq, timestampMs: ts } as TolerantTranscriptEntry;
+    const insert = self.db
+      .prepare(
+        `INSERT INTO transcript_entries
+         (id, agent_id, seq, kind, timestamp_ms, branched, client_nonce, batch_id, request_id, reply_to, payload_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        agentId,
+        seq,
+        full.kind,
+        ts,
+        (full as { branched?: boolean }).branched ? 1 : 0,
+        (full as { clientNonce?: string }).clientNonce ?? null,
+        (full as { batchId?: string }).batchId ?? null,
+        (full as { requestId?: string }).requestId ?? null,
+        (full as { replyTo?: string }).replyTo ?? null,
+        JSON.stringify(full),
+      );
+    // A BEFORE trigger may silently ignore the row. Never index or
+    // acknowledge an admitted message or attachment without its transcript.
+    if (insert.changes !== 1 && (full as { clientNonce?: string }).clientNonce != null) {
+      throw new Error('Prompt transcript row was not written');
+    }
+    if (!(full as { streaming?: boolean }).streaming) {
+      self.search.indexTranscriptEntry(agentId, full);
+    }
+    return full;
+  });
+  return tx();
+}
+
+export function updateTranscriptEntry(self: HostDatabase, agentId: string, entry: TolerantTranscriptEntry, opts?: { skipSearchIndex?: boolean; knownSeq?: number; knownTimestampMs?: number }): TolerantTranscriptEntry {
+  const id = String(entry.id);
+  const hasSeq = typeof entry.seq === 'number' || typeof opts?.knownSeq === 'number';
+  const hasTs = typeof entry.timestampMs === 'number' || typeof opts?.knownTimestampMs === 'number';
+  const existing = hasSeq && hasTs ? null : self.getTranscriptEntry(agentId, id);
+  const seq = typeof entry.seq === 'number' ? entry.seq : opts?.knownSeq ?? existing?.seq ?? self.nextSeq(agentId);
+  const ts = typeof entry.timestampMs === 'number' ? entry.timestampMs : opts?.knownTimestampMs ?? existing?.timestampMs ?? Date.now();
+  const full = { ...entry, id, seq, timestampMs: ts } as TolerantTranscriptEntry;
+  self.db
+    .prepare(
+      `INSERT INTO transcript_entries
+         (id, agent_id, seq, kind, timestamp_ms, branched, client_nonce, batch_id, request_id, reply_to, payload_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(agent_id, id) DO UPDATE SET
+         kind = excluded.kind,
+         branched = excluded.branched,
+         payload_json = excluded.payload_json`,
+    )
+    .run(
+      id,
+      agentId,
+      seq,
+      full.kind,
+      ts,
+      (full as { branched?: boolean }).branched ? 1 : 0,
+      (full as { clientNonce?: string }).clientNonce ?? null,
+      (full as { batchId?: string }).batchId ?? null,
+      (full as { requestId?: string }).requestId ?? null,
+      (full as { replyTo?: string }).replyTo ?? null,
+      JSON.stringify(full),
+    );
+  if (!opts?.skipSearchIndex && !(full as { streaming?: boolean }).streaming) {
+    self.search.indexTranscriptEntry(agentId, full);
+  }
+  return full;
+}
+
+export function getTranscriptEntry(self: HostDatabase, agentId: string, entryId: string): TolerantTranscriptEntry | null {
+  const r = self.db
+    .prepare('SELECT payload_json FROM transcript_entries WHERE agent_id = ? AND id = ?')
+    .get(agentId, entryId) as { payload_json: string } | undefined;
+  return r ? safeJsonParse<TolerantTranscriptEntry | null>(r.payload_json, null) : null;
+}
+
+export function getTranscriptTail(self: HostDatabase, agentId: string, beforeSeq?: number, limit = 500): { entries: TolerantTranscriptEntry[]; nextBeforeSeq?: number } {
+  const capped = Math.max(1, Math.min(5000, limit));
+  const rows =
+    beforeSeq !== undefined
+      ? (self.db
+          .prepare(
+            "SELECT seq, payload_json FROM transcript_entries WHERE agent_id = ? AND seq < ? AND kind NOT IN ('reasoning', 'thinking', 'runtime-context') ORDER BY seq DESC LIMIT ?",
+          )
+          .all(agentId, beforeSeq, capped + 1) as { seq: number; payload_json: string }[])
+      : (self.db
+          .prepare(
+            "SELECT seq, payload_json FROM transcript_entries WHERE agent_id = ? AND kind NOT IN ('reasoning', 'thinking', 'runtime-context') ORDER BY seq DESC LIMIT ?",
+          )
+          .all(agentId, capped + 1) as { seq: number; payload_json: string }[]);
+
+  const hasMore = rows.length > capped;
+  const sliced = hasMore ? rows.slice(0, capped) : rows;
+  sliced.reverse(); // ascending by seq
+  const entries = sliced.map((r) => sanitizeTranscriptEntryForRead(JSON.parse(r.payload_json) as TolerantTranscriptEntry));
+  const nextBeforeSeq = hasMore && entries.length > 0 ? entries[0]!.seq : undefined;
+  return nextBeforeSeq !== undefined ? { entries, nextBeforeSeq } : { entries };
+}
+
+export function getPromptBaseline(self: HostDatabase, cacheKey: string): {
+    cacheKey: string;
+    agentId: string;
+    staticDigest: string;
+    pinnedSystemPrompt: string;
+    initialRuntimeDigest: string;
+    lastRuntimeSectionsJson: string;
+    lastRuntimeDigest: string;
+    updatedAtMs: number;
+  } | null {
+  const r = self.db
+    .prepare('SELECT * FROM prompt_baselines WHERE cache_key = ?')
+    .get(cacheKey) as Record<string, unknown> | undefined;
+  if (!r) return null;
+  return {
+    cacheKey: String(r.cache_key),
+    agentId: String(r.agent_id),
+    staticDigest: String(r.static_digest),
+    pinnedSystemPrompt: String(r.pinned_system_prompt),
+    initialRuntimeDigest: String(r.initial_runtime_digest),
+    lastRuntimeSectionsJson: String(r.last_runtime_sections_json),
+    lastRuntimeDigest: String(r.last_runtime_digest),
+    updatedAtMs: Number(r.updated_at_ms ?? 0),
+  };
+}
+
+export function upsertPromptBaseline(self: HostDatabase, row: {
+    cacheKey: string;
+    agentId: string;
+    staticDigest: string;
+    pinnedSystemPrompt: string;
+    initialRuntimeDigest: string;
+    lastRuntimeSectionsJson: string;
+    lastRuntimeDigest: string;
+    updatedAtMs?: number;
+  }): void {
+  self.db
+    .prepare(
+      `INSERT INTO prompt_baselines (
+         cache_key, agent_id, static_digest, pinned_system_prompt,
+         initial_runtime_digest, last_runtime_sections_json, last_runtime_digest, updated_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(cache_key) DO UPDATE SET
+         agent_id = excluded.agent_id,
+         static_digest = excluded.static_digest,
+         pinned_system_prompt = excluded.pinned_system_prompt,
+         initial_runtime_digest = excluded.initial_runtime_digest,
+         last_runtime_sections_json = excluded.last_runtime_sections_json,
+         last_runtime_digest = excluded.last_runtime_digest,
+         updated_at_ms = excluded.updated_at_ms`,
+    )
+    .run(
+      row.cacheKey,
+      row.agentId,
+      row.staticDigest,
+      row.pinnedSystemPrompt,
+      row.initialRuntimeDigest,
+      row.lastRuntimeSectionsJson,
+      row.lastRuntimeDigest,
+      row.updatedAtMs ?? Date.now(),
+    );
+}
+
+export function clearPromptBaselines(self: HostDatabase, agentId: string): void {
+  self.db.prepare('DELETE FROM prompt_baselines WHERE agent_id = ?').run(agentId);
+}
+
+export function clearPromptBaselinesForUser(self: HostDatabase, userId: string): void {
+  try {
+    self.db
+      .prepare('DELETE FROM prompt_baselines WHERE agent_id IN (SELECT id FROM agents WHERE owner_user_id = ?)')
+      .run(userId);
+  } catch {
+    // non-fatal
+  }
+}
+
+export function getLatestActiveCompaction(self: HostDatabase, agentId: string): { seq: number; id: string; summary: string; compactedThroughSeq?: number; timestampMs?: number } | null {
+  const row = self.db
+    .prepare(
+      "SELECT seq, id, timestamp_ms, payload_json FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND kind = 'context-compaction' ORDER BY seq DESC LIMIT 1",
+    )
+    .get(agentId) as { seq: number; id: string; timestamp_ms: number; payload_json: string } | undefined;
+  if (!row) return null;
+  const parsed = safeJsonParse<Record<string, unknown>>(row.payload_json, {});
+  const summary = typeof parsed.summary === 'string' ? parsed.summary : '';
+  const compactedThroughSeq =
+    typeof parsed.compactedThroughSeq === 'number' && Number.isFinite(parsed.compactedThroughSeq)
+      ? parsed.compactedThroughSeq
+      : undefined;
+  return {
+    seq: row.seq,
+    id: row.id,
+    summary,
+    ...(compactedThroughSeq !== undefined ? { compactedThroughSeq } : {}),
+    timestampMs: row.timestamp_ms,
+  };
+}
+
+export function getActiveTranscriptAfterSeq(self: HostDatabase, agentId: string, afterSeq: number, limit = 200, opts?: { windowStride?: number; excludeTurnMarkers?: boolean }): TolerantTranscriptEntry[] {
+  const capped = Math.max(1, Math.min(5000, limit));
+  const kindFilter = opts?.excludeTurnMarkers
+    ? "kind NOT IN ('reasoning', 'thinking', 'context-compaction', 'turn-started', 'turn-ended')"
+    : "kind NOT IN ('reasoning', 'thinking', 'context-compaction')";
+  let keepCount = capped;
+  const rawStride = opts?.windowStride;
+  if (typeof rawStride === 'number' && Number.isFinite(rawStride) && rawStride >= 1 && rawStride < capped) {
+    const stride = Math.max(1, Math.min(capped - 1, Math.floor(rawStride)));
+    const countRow = self.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND seq > ? AND ${kindFilter}`,
+      )
+      .get(agentId, afterSeq) as { cnt: number } | undefined;
+    const total = countRow?.cnt ?? 0;
+    const dropCount = total > capped ? Math.ceil((total - capped) / stride) * stride : 0;
+    keepCount = Math.max(1, total - dropCount);
+  }
+  const rows = self.db
+    .prepare(
+      `SELECT seq, payload_json FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND seq > ? AND ${kindFilter} ORDER BY seq DESC LIMIT ?`,
+    )
+    .all(agentId, afterSeq, keepCount) as { seq: number; payload_json: string }[];
+  rows.reverse();
+  return rows.map((r) => JSON.parse(r.payload_json) as TolerantTranscriptEntry);
+}
+
+export function getTranscriptWindowForDisplay(self: HostDatabase, agentId: string, beforeSeq?: number, limit = 80): { entries: TolerantTranscriptEntry[]; nextBeforeSeq?: number } {
+  const capped = Math.max(1, Math.min(500, limit));
+  const hasBefore = beforeSeq !== undefined;
+  const visWhere =
+    "kind NOT IN ('reasoning', 'thinking', 'runtime-context', 'tool-call', 'tool-result', 'turn-started', 'turn-ended') OR (kind = 'turn-ended' AND payload_json LIKE '%\"status\":\"error\"%')";
+
+  const visibleSeqRows = hasBefore
+    ? (self.db
+        .prepare(
+          `SELECT seq FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND seq < ? AND (${visWhere}) ORDER BY seq DESC LIMIT ?`,
+        )
+        .all(agentId, beforeSeq, capped + 1) as { seq: number }[])
+    : (self.db
+        .prepare(
+          `SELECT seq FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND (${visWhere}) ORDER BY seq DESC LIMIT ?`,
+        )
+        .all(agentId, capped + 1) as { seq: number }[]);
+
+  if (visibleSeqRows.length === 0) {
+    return self.getTranscriptTail(agentId, beforeSeq, Math.min(40, capped));
+  }
+
+  const hasMore = visibleSeqRows.length > capped;
+  const keptRows = hasMore ? visibleSeqRows.slice(0, capped) : visibleSeqRows;
+  const minVisibleSeq = keptRows[keptRows.length - 1]!.seq;
+  const nextBeforeSeq = hasMore ? minVisibleSeq : undefined;
+
+  const rangeRows = hasBefore
+    ? (self.db
+        .prepare(
+          "SELECT seq, kind, payload_json FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND seq >= ? AND seq < ? AND kind NOT IN ('reasoning', 'thinking', 'runtime-context') ORDER BY seq ASC",
+        )
+        .all(agentId, minVisibleSeq, beforeSeq) as { seq: number; kind: string; payload_json: string }[])
+    : (self.db
+        .prepare(
+          "SELECT seq, kind, payload_json FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND seq >= ? AND kind NOT IN ('reasoning', 'thinking', 'runtime-context') ORDER BY seq ASC",
+        )
+        .all(agentId, minVisibleSeq) as { seq: number; kind: string; payload_json: string }[]);
+
+  // Keep latest turn's turn-started / turn-ended when loading newest window so active/error indicators stay accurate.
+  let latestTurnRowSeq: number | null = null;
+  if (!hasBefore) {
+    for (let i = rangeRows.length - 1; i >= 0; i -= 1) {
+      if (rangeRows[i]!.kind === 'turn-started' || rangeRows[i]!.kind === 'turn-ended') {
+        latestTurnRowSeq = rangeRows[i]!.seq;
+        break;
+      }
+    }
+  }
+
+  // Collect screenshot-bearing tool-results (and their paired tool-calls) + up to newest 16 tool rows on initial window.
+  const includeToolSeqs = new Set<number>();
+  const screenshotCallIds = new Set<string>();
+  const toolRows: { seq: number; kind: string; payload_json: string }[] = [];
+  for (const r of rangeRows) {
+    if (r.kind === 'tool-call' || r.kind === 'tool-result') {
+      toolRows.push(r);
+      if (
+        r.kind === 'tool-result' &&
+        (r.payload_json.includes('screenshotUrl') ||
+          r.payload_json.includes('imageUrl') ||
+          r.payload_json.includes('screenshotPath'))
+      ) {
+        includeToolSeqs.add(r.seq);
+        const parsed = safeJsonParse<Record<string, unknown> | null>(r.payload_json, null);
+        const callId =
+          typeof parsed?.toolCallId === 'string'
+            ? parsed.toolCallId
+            : typeof parsed?.callId === 'string'
+              ? parsed.callId
+              : '';
+        if (callId) screenshotCallIds.add(callId);
+      }
+    }
+  }
+  if (screenshotCallIds.size > 0) {
+    for (const r of toolRows) {
+      if (r.kind !== 'tool-call') continue;
+      const parsed = safeJsonParse<Record<string, unknown> | null>(r.payload_json, null);
+      const callId =
+        typeof parsed?.toolCallId === 'string'
+          ? parsed.toolCallId
+          : typeof parsed?.callId === 'string'
+            ? parsed.callId
+            : '';
+      if (callId && screenshotCallIds.has(callId)) includeToolSeqs.add(r.seq);
+    }
+  }
+  if (!hasBefore) {
+    const start = Math.max(0, toolRows.length - 16);
+    for (let i = start; i < toolRows.length; i += 1) {
+      includeToolSeqs.add(toolRows[i]!.seq);
+    }
+  }
+
+  const entries: TolerantTranscriptEntry[] = [];
+  for (const r of rangeRows) {
+    if (r.kind === 'tool-call' || r.kind === 'tool-result') {
+      if (!includeToolSeqs.has(r.seq)) continue;
+    } else if (r.kind === 'turn-started') {
+      if (r.seq !== latestTurnRowSeq) continue;
+    } else if (r.kind === 'turn-ended') {
+      const isErr = r.payload_json.includes('"status":"error"');
+      if (!isErr && r.seq !== latestTurnRowSeq) continue;
+    }
+    entries.push(sanitizeTranscriptEntryForRead(JSON.parse(r.payload_json) as TolerantTranscriptEntry));
+  }
+
+  return nextBeforeSeq !== undefined ? { entries, nextBeforeSeq } : { entries };
+}
+
+export function getAgentExchange(self: HostDatabase, agentId: string, peerAgentId: string, limit = 100): TolerantTranscriptEntry[] {
+  const capped = Math.max(1, Math.min(500, Math.floor(limit)));
+  const rows = self.db
+    .prepare(
+      `SELECT payload_json FROM transcript_entries
+       WHERE agent_id = ? AND branched = 0
+         AND kind IN ('message', 'agent-message', 'send-message')
+       ORDER BY seq ASC`,
+    )
+    .all(agentId) as { payload_json: string }[];
+  const matches: TolerantTranscriptEntry[] = [];
+  for (const r of rows) {
+    const entry = safeJsonParse<TolerantTranscriptEntry | null>(r.payload_json, null);
+    if (!entry) continue;
+    const fromId = (entry as { fromAgent?: { id?: string } }).fromAgent?.id;
+    const toId = (entry as { toAgent?: { id?: string } }).toAgent?.id;
+    if (fromId === peerAgentId || toId === peerAgentId) {
+      matches.push(entry);
+    }
+  }
+  return matches.slice(-capped);
+}
+
+export function deleteTranscriptEntries(self: HostDatabase, agentId: string, ids: string[]): string[] {
+  const deleted: string[] = [];
+  const tx = self.db.transaction(() => {
+    const del = self.db.prepare('DELETE FROM transcript_entries WHERE agent_id = ? AND id = ?');
+    for (const id of ids) {
+      const res = del.run(agentId, id);
+      if (res.changes > 0) deleted.push(id);
+    }
+  });
+  tx();
+  for (const id of deleted) {
+    try {
+      self.search.removeTranscriptEntry(agentId, id);
+    } catch {
+      // non-fatal search index cleanup
+    }
+  }
+  return deleted;
+}
+
+export function countTranscriptEntries(self: HostDatabase, agentId: string): number {
+  const row = self.db
+    .prepare('SELECT COUNT(*) AS c FROM transcript_entries WHERE agent_id = ?')
+    .get(agentId) as { c: number };
+  return row.c;
+}
+
+export function markBranchedAfter(self: HostDatabase, agentId: string, toEntryId: string): boolean {
+  return self.markBranchedAfterReturningIds(agentId, toEntryId).ok;
+}
+
+export function markBranchedAfterReturningIds(self: HostDatabase, agentId: string, toEntryId: string): { ok: boolean; branchedIds: string[] } {
+  const target = self.getTranscriptEntry(agentId, toEntryId);
+  if (!target || typeof target.seq !== 'number') return { ok: false, branchedIds: [] };
+  const branchedIds = self.markBranchedFromSeq(agentId, target.seq + 1);
+  return { ok: true, branchedIds };
+}
+
+export function markBranchedFromSeq(self: HostDatabase, agentId: string, minSeq: number, compactionBoundarySeq?: number): string[] {
+  const compactionBoundary = compactionBoundarySeq ?? minSeq;
+  const rows = self.db
+    .prepare(
+      'SELECT id, kind, payload_json FROM transcript_entries WHERE agent_id = ? AND seq >= ? AND branched = 0 ORDER BY seq ASC',
+    )
+    .all(agentId, minSeq) as { id: string; kind: string; payload_json: string }[];
+  const ids: string[] = [];
+  const tx = self.db.transaction(() => {
+    const upd = self.db.prepare(
+      'UPDATE transcript_entries SET branched = 1, payload_json = ? WHERE agent_id = ? AND id = ?',
+    );
+    for (const r of rows) {
+      const obj = JSON.parse(r.payload_json) as Record<string, unknown>;
+      if (r.kind === 'context-compaction') {
+        const compactedThroughSeq = obj.compactedThroughSeq;
+        // A compaction checkpoint whose compacted range lies strictly before the compaction
+        // boundary contains no discarded history and must stay active instead of being voided.
+        // The boundary defaults to minSeq; editMessage passes the edited message's own seq so a
+        // checkpoint that compacted that (now-modified) message is still branched.
+        if (
+          typeof compactedThroughSeq === 'number' &&
+          Number.isFinite(compactedThroughSeq) &&
+          compactedThroughSeq < compactionBoundary
+        ) {
+          continue;
+        }
+      }
+      obj.branched = true;
+      upd.run(JSON.stringify(obj), agentId, r.id);
+      ids.push(r.id);
+    }
+  });
+  tx();
+  for (const id of ids) {
+    try {
+      self.search.removeTranscriptEntry(agentId, id);
+    } catch {
+      // non-fatal search index cleanup
+    }
+  }
+  return ids;
+}
+
+export function restoreCompactionArchivedEntries(self: HostDatabase): CompactionArchiveRestoreReport {
+  const report: CompactionArchiveRestoreReport = {
+    examinedAgents: 0,
+    restoredEntries: 0,
+    keptSupersededEntries: 0,
+    ambiguousAgents: [],
+  };
+  const agentIds = (
+    self.db
+      .prepare("SELECT DISTINCT agent_id FROM transcript_entries WHERE kind = 'context-compaction'")
+      .all() as { agent_id: string }[]
+  ).map((r) => r.agent_id);
+  const archivedByCheckpoints = self.db.prepare(
+    `SELECT COALESCE(SUM(CAST(json_extract(payload_json, '$.compactedCount') AS INTEGER)), 0) AS archived
+     FROM transcript_entries
+     WHERE agent_id = ? AND kind = 'context-compaction'
+       AND branched = 0
+       AND json_type(payload_json, '$.compactedCount') = 'integer'
+       AND json_extract(payload_json, '$.compactedThroughSeq') <= ?`,
+  );
+  const hiddenUpTo = self.db.prepare(
+    "SELECT seq, id, payload_json FROM transcript_entries WHERE agent_id = ? AND branched = 1 AND kind != 'runtime-context' AND seq <= ? ORDER BY seq ASC",
+  );
+  const unbranch = self.db.prepare(
+    'UPDATE transcript_entries SET branched = 0, payload_json = ? WHERE agent_id = ? AND id = ?',
+  );
+
+  for (const agentId of agentIds) {
+    // A checkpoint without `compactedThroughSeq` (manual compaction) never hid anything.
+    const boundary = self.getLatestActiveCompaction(agentId)?.compactedThroughSeq;
+    if (typeof boundary !== 'number') continue;
+    const hidden = hiddenUpTo.all(agentId, boundary) as { seq: number; id: string; payload_json: string }[];
+    if (hidden.length === 0) continue;
+    report.examinedAgents += 1;
+
+    const superseded = supersededTranscriptSeqRanges(self, agentId);
+    const provablySuperseded = hidden.filter((r) =>
+      superseded.some(([from, to]) => r.seq >= from && r.seq < to),
+    );
+    const archived = (archivedByCheckpoints.get(agentId, boundary) as { archived: number }).archived;
+    const unexplained = hidden.length - provablySuperseded.length - archived;
+    if (unexplained > 0) {
+      report.ambiguousAgents.push(agentId);
+      continue;
+    }
+
+    const provablySupersededSeqs = new Set<number>(provablySuperseded.map((r) => r.seq));
+    const restored: TolerantTranscriptEntry[] = [];
+    self.db.transaction(() => {
+      for (const row of hidden) {
+        if (provablySupersededSeqs.has(row.seq)) continue;
+        let payload: Record<string, unknown>;
+        try {
+          payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        delete payload.branched;
+        unbranch.run(JSON.stringify(payload), agentId, row.id);
+        restored.push({ ...payload, id: row.id, seq: row.seq } as TolerantTranscriptEntry);
+      }
+    })();
+    for (const entry of restored) {
+      try {
+        self.search.indexTranscriptEntry(agentId, entry);
+      } catch {
+        // non-fatal search index rebuild
+      }
+    }
+    report.restoredEntries += restored.length;
+    report.keptSupersededEntries += provablySuperseded.length;
+  }
+  return report;
+}
+
+function supersededTranscriptSeqRanges(self: HostDatabase, agentId: string): Array<[number, number]> {
+  type Row = { seq: number; payload: Record<string, unknown> };
+  const rows = (
+    self.db
+      .prepare('SELECT seq, payload_json FROM transcript_entries WHERE agent_id = ? ORDER BY seq ASC')
+      .all(agentId) as { seq: number; payload_json: string }[]
+  ).flatMap((r): Row[] => {
+    try {
+      return [{ seq: r.seq, payload: JSON.parse(r.payload_json) as Record<string, unknown> }];
+    } catch {
+      return [];
+    }
+  });
+  const isUserEntry = (p: Record<string, unknown>) =>
+    (p.kind === 'message' && p.role === 'user') || p.kind === 'user-attachment';
+  // An edit or regeneration cuts after the whole batch of user entries that share its batch id
+  // or client nonce, exactly as `editMessage` and `regenerateMessage` do.
+  const batchEndSeq = (index: number): number => {
+    const first = rows[index]!.payload;
+    for (let j = index + 1; j < rows.length; j += 1) {
+      const next = rows[j]!.payload;
+      const sameBatch =
+        isUserEntry(next) &&
+        ((Boolean(first.batchId) && next.batchId === first.batchId) ||
+          (Boolean(first.clientNonce) && next.clientNonce === first.clientNonce));
+      if (!sameBatch) return rows[j - 1]!.seq;
+    }
+    return rows[rows.length - 1]!.seq;
+  };
+  const userEntryBefore = (seq: number): Row | undefined => {
+    for (let j = rows.length - 1; j >= 0; j -= 1) {
+      if (rows[j]!.seq >= seq) continue;
+      if (isUserEntry(rows[j]!.payload)) return rows[j];
+    }
+    return undefined;
+  };
+
+  const ranges: Array<[number, number]> = [];
+  const byId = new Map(rows.map((r) => [r.payload.id, r] as const));
+  const firstReplacementSeq = new Map<string, number>();
+  for (const r of rows) {
+    const origin = r.payload.regeneratedFromEntryId;
+    if (typeof origin !== 'string') continue;
+    firstReplacementSeq.set(origin, Math.min(firstReplacementSeq.get(origin) ?? Infinity, r.seq));
+  }
+  // Regeneration cuts after the user batch and stamps the replacement with `regeneratedFromEntryId`.
+  for (const [originId, replacementSeq] of firstReplacementSeq) {
+    const origin = byId.get(originId);
+    if (!origin) continue;
+    const question = isUserEntry(origin.payload) ? origin : userEntryBefore(origin.seq);
+    const from = question ? batchEndSeq(rows.indexOf(question)) + 1 : origin.seq;
+    // The replacement turn opens with its own `turn-started` marker, which is not superseded.
+    const before = rows[rows.findIndex((r) => r.seq === replacementSeq) - 1];
+    const to = before?.payload.kind === 'turn-started' ? before.seq : replacementSeq;
+    if (from < to) ranges.push([from, to]);
+  }
+  // An edit with rerun leaves no mark on the new turn. It is recognisable because the turn starts
+  // at once without a new user entry: the first `turn-started` after the edited batch began right
+  // at the edit, and nothing was written after the edit before it. An edit without rerun starts
+  // no turn, and a later user message is itself written before its `turn-started`.
+  for (let i = 0; i < rows.length; i += 1) {
+    const edited = rows[i]!.payload;
+    if (!isUserEntry(edited) || typeof edited.editedAtMs !== 'number') continue;
+    const from = batchEndSeq(i) + 1;
+    const editedAt = edited.editedAtMs;
+    const createdAfterEdit = (r: Row) =>
+      typeof r.payload.timestampMs === 'number' && r.payload.timestampMs > editedAt;
+    const turnStart = rows.find(
+      (r) =>
+        r.seq >= from &&
+        r.payload.kind === 'turn-started' &&
+        typeof r.payload.timestampMs === 'number' &&
+        r.payload.timestampMs >= editedAt &&
+        r.payload.timestampMs - editedAt <= 10_000,
+    );
+    if (!turnStart || rows.some((r) => r.seq >= from && r.seq < turnStart.seq && createdAfterEdit(r))) continue;
+    if (from < turnStart.seq) ranges.push([from, turnStart.seq]);
+  }
+
+  ranges.sort((a, b) => a[0] - b[0]);
+  const merged: Array<[number, number]> = [];
+  for (const range of ranges) {
+    const last = merged[merged.length - 1];
+    if (last && range[0] <= last[1]) last[1] = Math.max(last[1], range[1]);
+    else merged.push([range[0], range[1]]);
+  }
+  return merged;
+}
+
+export function expirePendingApprovalsForEntries(self: HostDatabase, agentId: string, entryIds: string[]): number {
+  if (entryIds.length === 0) return 0;
+  const now = Date.now();
+  let changed = 0;
+  const stmt = self.db.prepare(
+    "UPDATE approvals SET status = 'expired', resolved_at_ms = ? WHERE agent_id = ? AND entry_id = ? AND status = 'pending'",
+  );
+  const tx = self.db.transaction(() => {
+    for (const eid of entryIds) {
+      changed += stmt.run(now, agentId, eid).changes;
+    }
+  });
+  tx();
+  return changed;
+}
+
+export function recomputeLastActivityAt(self: HostDatabase, agentId: string): AgentRecord | null {
+  const rec = self.getAgentRecord(agentId);
+  if (!rec) return null;
+  const tail = self.getTranscriptTail(agentId, undefined, 200).entries;
+  const chatEntries = tail.filter(isChatEntry);
+  const newest = chatEntries.length > 0 ? chatEntries[chatEntries.length - 1]! : null;
+  const nextActivity = newest && typeof newest.timestampMs === 'number' ? newest.timestampMs : rec.createdAtMs;
+  return self.updateAgentFields(agentId, { lastActivityAtMs: nextActivity });
+}
+
+export function searchTranscriptEntries(self: HostDatabase, params: {
+    agents: AgentRecord[];
+    query: string;
+    limit: number;
+    cursorOffset: number;
+    beforeSeq?: number;
+    singleAgentId?: string;
+    perBotCap?: number;
+  }): { matches: SearchHitRow[]; nextCursor?: string; scannedUntilMs?: number; isComplete: boolean; nextBeforeSeq?: number } {
+  const agentNamesById = new Map(params.agents.map((a) => [a.id, a.name]));
+  return self.search.searchMessages({
+    agentNamesById,
+    query: params.query,
+    limit: params.limit,
+    cursorOffset: params.cursorOffset,
+    beforeSeq: params.beforeSeq,
+    singleAgentId: params.singleAgentId,
+    perBotCap: params.perBotCap,
+  });
+}
+
+export function searchMediaEntries(self: HostDatabase, params: {
+    allowedAgentIds: string[];
+    query?: string;
+    kinds?: Set<string> | null;
+    limit: number;
+    cursorOffset: number;
+  }) {
+  return self.search.searchMedia(params);
+}
+
+export function listCanvasAnnotations(self: HostDatabase, canvasId: string): Array<{
+    id: string;
+    canvasId: string;
+    userId: string;
+    xPct: number;
+    yPct: number;
+    selector: string;
+    comment: string;
+    status: 'open' | 'resolved';
+    createdAtMs: number;
+  }> {
+  const rows = self.db
+    .prepare('SELECT * FROM canvas_annotations WHERE canvas_id = ? ORDER BY created_at_ms ASC')
+    .all(canvasId) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: String(r.id),
+    canvasId: String(r.canvas_id),
+    userId: String(r.user_id),
+    xPct: Number(r.x_pct),
+    yPct: Number(r.y_pct),
+    selector: String(r.selector ?? ''),
+    comment: String(r.comment ?? ''),
+    status: r.status === 'resolved' ? 'resolved' : 'open',
+    createdAtMs: Number(r.created_at_ms),
+  }));
+}
+
+export function createCanvasAnnotation(self: HostDatabase, input: {
+    canvasId: string;
+    userId: string;
+    xPct: number;
+    yPct: number;
+    selector?: string;
+    comment: string;
+  }) {
+  const id = `cann-${uuid().slice(0, 12)}`;
+  const now = Date.now();
+  const xPct = Math.max(0, Math.min(100, Number(input.xPct)));
+  const yPct = Math.max(0, Math.min(100, Number(input.yPct)));
+  const selector = String(input.selector ?? '').slice(0, 240);
+  const comment = String(input.comment ?? '').trim().slice(0, 2000);
+  self.db
+    .prepare(
+      `INSERT INTO canvas_annotations (id, canvas_id, user_id, x_pct, y_pct, selector, comment, status, created_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)`,
+    )
+    .run(id, input.canvasId, input.userId, xPct, yPct, selector, comment, now);
+  return {
+    id,
+    canvasId: input.canvasId,
+    userId: input.userId,
+    xPct,
+    yPct,
+    selector,
+    comment,
+    status: 'open' as const,
+    createdAtMs: now,
+  };
+}
+
+export function updateCanvasAnnotationStatus(self: HostDatabase, canvasId: string, annotationId: string, status: 'open' | 'resolved') {
+  const res = self.db
+    .prepare('UPDATE canvas_annotations SET status = ? WHERE canvas_id = ? AND id = ?')
+    .run(status, canvasId, annotationId);
+  if (res.changes === 0) return null;
+  const r = self.db
+    .prepare('SELECT * FROM canvas_annotations WHERE canvas_id = ? AND id = ?')
+    .get(canvasId, annotationId) as Record<string, unknown> | undefined;
+  if (!r) return null;
+  return {
+    id: String(r.id),
+    canvasId: String(r.canvas_id),
+    userId: String(r.user_id),
+    xPct: Number(r.x_pct),
+    yPct: Number(r.y_pct),
+    selector: String(r.selector ?? ''),
+    comment: String(r.comment ?? ''),
+    status: (r.status === 'resolved' ? 'resolved' : 'open') as 'open' | 'resolved',
+    createdAtMs: Number(r.created_at_ms),
+  };
+}
+
+export function deleteCanvasAnnotation(self: HostDatabase, canvasId: string, annotationId: string): boolean {
+  const res = self.db
+    .prepare('DELETE FROM canvas_annotations WHERE canvas_id = ? AND id = ?')
+    .run(canvasId, annotationId);
+  return res.changes > 0;
+}
+
+export function clearTranscript(self: HostDatabase, agentId: string): void {
+  self.db.prepare('DELETE FROM transcript_entries WHERE agent_id = ?').run(agentId);
+  self.search.removeAgent(agentId);
+  try {
+    self.db
+      .prepare(
+        'UPDATE memory_extraction_cursors SET last_extracted_seq = 0, last_extracted_at_ms = 0, items_since_dream = 0, last_error = NULL, updated_at_ms = ? WHERE agent_id = ?',
+      )
+      .run(Date.now(), agentId);
+  } catch {
+    // non-fatal
+  }
+}

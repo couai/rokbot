@@ -1,5 +1,6 @@
 package dev.rokbot.app.data.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -156,6 +157,8 @@ data class ActiveProgress(
     val percent: Int? = null,
     val done: Int? = null,
     val total: Int? = null,
+    val open: Int? = null,
+    val blocked: Int? = null,
     val runningWorkers: Int? = null,
     val runningJobs: Int? = null,
     val pendingApprovals: Int? = null,
@@ -172,6 +175,7 @@ data class ActiveProgress(
     val workersPreview: List<ActiveProgressWorkerPreview> = emptyList()
 )
 
+@Immutable
 @Serializable
 data class AgentSummary(
     val id: String = "",
@@ -263,6 +267,7 @@ data class EntryAgentRef(
     val name: String? = null
 )
 
+@Immutable
 @Serializable
 data class AttachmentRef(
     val kind: String? = null,
@@ -1046,6 +1051,13 @@ data class RoutineRunRecord(
 }
 
 @Serializable
+data class AgentMemoryPolicy(
+    val learnEnabled: Boolean = false,
+    val sharedMemoryAccess: String = "read_write",
+    val externalProviderEnabled: Boolean = true
+)
+
+@Serializable
 data class BotMemoryResponse(
     val agentId: String = "",
     val content: String = "",
@@ -1054,10 +1066,15 @@ data class BotMemoryResponse(
     val entries: List<BotMemoryEntry> = emptyList(),
     val activeCount: Int = 0,
     val archivedCount: Int = 0,
-    val learnEnabled: Boolean = true,
+    val budgetChars: Int? = null,
+    val usedChars: Int? = null,
+    val usagePct: Int? = null,
+    val learnEnabled: Boolean = false,
+    val policy: AgentMemoryPolicy? = null,
     val lastExtractedAtMs: Long = 0L,
     val lastDreamAtMs: Long = 0L,
     val externalProviderKind: String? = null,
+    val externalProviderLabel: String? = null,
     val updatedAtMs: Long = 0L,
     val readOnly: Boolean = false,
     val source: String? = null
@@ -2209,11 +2226,22 @@ data class PluginMutationResponse(
 )
 
 @Serializable
+data class PluginActionOpenWorkbenchTab(
+    val tabId: String = "",
+    val pluginId: String? = null,
+    val machineId: String? = null,
+    val conversationId: String? = null,
+    val prompt: String? = null,
+    val handoffId: String? = null
+)
+
+@Serializable
 data class PluginActionResult(
     val ok: Boolean = true,
     val toast: PluginI18nText? = null,
     val insertText: String? = null,
     val openPanelUrl: String? = null,
+    val openWorkbenchTab: PluginActionOpenWorkbenchTab? = null,
     val widget: JsonObject? = null,
     val data: JsonElement? = null
 )

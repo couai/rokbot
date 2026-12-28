@@ -317,6 +317,32 @@ describe('prompt cache stability', () => {
     expect(w3[0]!.id).toBe('msg-128');
   });
 
+  it('keeps direct calls schema-stable and only expands the requested ToolSearch schema', async () => {
+    const mock = await startMockOpenAiChatServer((_body, index) => {
+      if (index === 0) return { toolCalls: [{ id: 'direct', name: 'ListPlugins', arguments: {} }] };
+      if (index === 1) return { toolCalls: [{ id: 'discover', name: 'ToolSearch', arguments: { names: ['ListPlugins'] } }] };
+      return { text: 'Finished.' };
+    });
+    cleanups.push(mock.close);
+    const { server, admin } = await makeHostWithMockLlm(mock.url);
+    server.db.appendTranscriptEntry('main', {
+      kind: 'message', id: 'user-plugins', role: 'user', content: 'List plugins.', timestampMs: Date.now(),
+    });
+    server.kernel.runFollowUpTurn('main', admin.id, 'List plugins.');
+    await server.kernel.drainAgent('main');
+
+    expect(mock.bodies).toHaveLength(3);
+    const [initial, direct, discovered] = mock.bodies;
+    const names = (body: RecordedChatBody) => body.tools!.map((t) => t.function.name);
+    expect(names(initial!)).toEqual(expect.arrayContaining(['DispatchWorkerTask', 'canvas_create', 'search_transcripts']));
+    expect(names(initial!)).not.toContain('ListPlugins');
+    expect(String(initial!.messages[0]!.content)).toContain('ListPlugins');
+    expect(direct!.tools).toEqual(initial!.tools);
+    expect(direct!.messages.find((m) => m.tool_call_id === 'direct')?.content).toContain('"ok":true');
+    expect(names(discovered!).filter((name) => !names(initial!).includes(name))).toEqual(['ListPlugins']);
+    expect(discovered!.tools!.filter((t) => t.function.name !== 'ListPlugins')).toEqual(initial!.tools);
+  });
+
   it('preserves exact byte-for-byte prefix across turns including 15 KB tool output, automation, and voice turns', async () => {
     const bigPayload = 'A'.repeat(15_000);
     const mockLlm = await startMockOpenAiChatServer((body, callIndex) => {
@@ -645,6 +671,10 @@ describe('prompt cache stability', () => {
 
     // Mutate memory + add task + add skill between turns.
     server.db.setAgentMemory('main', 'Remember codename: PhoenixCache');
+    const edit = await server.kernel.tools.execute('main', admin.id, 'UpdateMemory', {
+      scope: 'user', mode: 'replace', content: '- Prefer concise review summaries.',
+    });
+    expect(edit.isError).toBeFalsy();
     server.db.db
       .prepare(
         'INSERT INTO agent_tasks (id, agent_id, title, status, notes, done, read, pinned, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, ?)',
@@ -674,6 +704,7 @@ describe('prompt cache stability', () => {
     );
     expect(deltaMsg).toBeDefined();
     expect(String(deltaMsg!.content)).toContain('PhoenixCache');
+    expect(String(deltaMsg!.content)).toContain('Prefer concise review summaries.');
     expect(String(deltaMsg!.content)).toContain('Ship cache v2');
     expect(String(deltaMsg!.content)).toContain('CacheAudit');
 
@@ -733,6 +764,7 @@ describe('prompt cache stability', () => {
     await server.kernel.drainAgent('main');
     const afterCmpReq = mockLlm.bodies.at(-1)!;
     expect(String(afterCmpReq.messages[0]!.content)).toContain('PhoenixCache');
+    expect(String(afterCmpReq.messages[0]!.content)).toContain('Prefer concise review summaries.');
   });
 
   it('sends Codex OAuth session-id / session_id / x-client-request-id / sticky x-codex-turn-state and isolates across credentials', async () => {

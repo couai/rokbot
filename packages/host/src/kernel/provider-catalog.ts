@@ -45,6 +45,7 @@ export const COMMON_PROVIDER_CATALOG: readonly CommonProviderPreset[] = [
     requiresKey: true,
     models: ['gpt-5.4', 'gpt-4.1', 'gpt-4o', 'o4-mini'],
     mediaModels: [
+      { id: 'gpt-image-2', displayName: 'GPT Image 2', modality: 'image' },
       { id: 'gpt-image-1', displayName: 'GPT Image 1', modality: 'image' },
       { id: 'dall-e-3', displayName: 'DALL·E 3', modality: 'image' },
       { id: 'gpt-4o-transcribe', displayName: 'GPT-4o Transcribe', modality: 'stt' },

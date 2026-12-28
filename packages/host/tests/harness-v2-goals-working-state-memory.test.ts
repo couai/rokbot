@@ -251,6 +251,23 @@ describe('harness v2 batch 3: goals, Ralph loop, working state, verification gat
     }
   });
 
+  it('stops a repeated failed command after one advisory, while allowing changed output or recovery', () => {
+    const tracker = new RepeatToolReminderTracker();
+    const args = { command: 'check' };
+    const failure = { exitCode: 1, stdout: '', stderr: 'missing input' };
+    for (let n = 1; n <= 4; n++) {
+      const result = tracker.observe('box_exec', args, { ...failure, durationMs: n });
+      if (n === 3) expect(result.reminder).toContain('change your approach');
+      expect(result.shouldBreak).toBe(n === 4);
+    }
+    for (const different of [undefined, { ...failure, stderr: 'other' }, { ...failure, killed: true }]) {
+      tracker.reset();
+      for (let n = 1; n <= 3; n++) tracker.observe('box_exec', args, failure);
+      expect(tracker.observe('box_exec', args, different).shouldBreak).toBe(false);
+      expect(tracker.observe('box_exec', args, failure).shouldBreak).toBe(false);
+    }
+  });
+
   it('indexes and ranks memories with HybridMemoryEngine (FTS5+bigram+recency), bounds prompt size, and auto-consolidates durable facts', async () => {
     const mock = await createMockOpenAi(() => ({ text: 'ok' }));
     cleanups.push(mock.close);

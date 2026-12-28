@@ -102,10 +102,12 @@ object WidgetDeckStore {
         val canonicalHero = fresh.items.first()
         val prev = loadRotationState(context)
         val style = loadStyle(context)
-        val shouldReset = !style.autoRotate ||
+        val sameHeroAndContext =
+            prev.canonicalHeroId == canonicalHero.agentId &&
+                prev.lastContext == fresh.context
+        val shouldReset =
             canonicalHero.tier == "attention" ||
-            prev.canonicalHeroId != canonicalHero.agentId ||
-            prev.lastContext != fresh.context
+                !sameHeroAndContext
 
         val finalSnapshot: WidgetDeckSnapshot
         val nextStep: Int
@@ -114,22 +116,29 @@ object WidgetDeckStore {
         if (shouldReset) {
             nextStep = 0
             nextAtMs = nowMs
-            finalSnapshot = fresh.withRotation(0)
-        } else if (allowAdvanceRotation && fresh.items.size >= 2) {
-            val intervalMs = max(180_000L, fresh.suggestedRefreshSec * 1000L)
-            val rotatableCount = min(3, fresh.items.size)
-            if (prev.lastRotatedAtMs == 0L || (nowMs - prev.lastRotatedAtMs) >= intervalMs) {
-                nextStep = (prev.step + 1) % rotatableCount
-                nextAtMs = nowMs
-            } else {
-                nextStep = prev.step % rotatableCount
-                nextAtMs = prev.lastRotatedAtMs
-            }
-            finalSnapshot = fresh.withRotation(nextStep)
-        } else {
+            finalSnapshot = fresh.withRotation(0, manual = false)
+        } else if (allowAdvanceRotation && !style.autoRotate) {
             nextStep = 0
             nextAtMs = if (prev.lastRotatedAtMs == 0L) nowMs else prev.lastRotatedAtMs
-            finalSnapshot = fresh.withRotation(0)
+            finalSnapshot = fresh.withRotation(0, manual = false)
+        } else if (allowAdvanceRotation && style.autoRotate && fresh.items.size >= 2) {
+            val intervalMs = max(180_000L, fresh.suggestedRefreshSec * 1000L)
+            val rotatableCount = min(3, fresh.items.size)
+            val candidateStep = if (prev.lastRotatedAtMs == 0L || (nowMs - prev.lastRotatedAtMs) >= intervalMs) {
+                nextAtMs = nowMs
+                (prev.step + 1) % rotatableCount
+            } else {
+                nextAtMs = prev.lastRotatedAtMs
+                prev.step % rotatableCount
+            }
+            val rotated = fresh.withRotation(candidateStep, manual = false)
+            nextStep = rotated.rotationIndex
+            finalSnapshot = rotated
+        } else {
+            val preservedStep = if (sameHeroAndContext) prev.step else 0
+            nextStep = preservedStep
+            nextAtMs = if (prev.lastRotatedAtMs == 0L) nowMs else prev.lastRotatedAtMs
+            finalSnapshot = fresh.withRotation(preservedStep, manual = preservedStep > 0)
         }
 
         saveRotationState(
@@ -141,6 +150,35 @@ object WidgetDeckStore {
         )
         save(context, finalSnapshot)
         return finalSnapshot
+    }
+
+    /**
+     * Cycles the hero focus card manually when the user taps the widget's rotation indicator dots.
+     */
+    fun advanceManualRotation(
+        context: Context,
+        nowMs: Long = System.currentTimeMillis()
+    ): WidgetDeckSnapshot? {
+        val snapshot = load(context)?.takeIf { it.isPaired && it.items.isNotEmpty() }
+            ?: loadOrBuildFallback(context)
+        if (!snapshot.isPaired || snapshot.items.size < 2) return null
+        val canonicalHero = snapshot.items.first()
+        if (canonicalHero.tier == "attention") return null
+
+        val prev = loadRotationState(context)
+        val carouselSize = min(3, snapshot.items.size)
+        val nextStep = (prev.step + 1) % carouselSize
+        val rotated = snapshot.withRotation(nextStep, manual = true)
+
+        saveRotationState(
+            context = context,
+            step = rotated.rotationIndex,
+            atMs = nowMs,
+            canonicalHeroId = canonicalHero.agentId,
+            ctx = snapshot.context
+        )
+        save(context, rotated)
+        return rotated
     }
 
     fun clear(context: Context) {

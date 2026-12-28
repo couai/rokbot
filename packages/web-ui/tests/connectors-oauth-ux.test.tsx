@@ -1,6 +1,6 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ConnectorsModal } from '@/components/workspace/ConnectorsModal';
 import { RichDomainCard } from '@/components/chat/cards/RichDomainCard';
@@ -35,6 +35,42 @@ describe('Connectors OAuth UX, Gateways Tab, Hot Reload & In-Chat Auth Card', ()
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+  });
+
+  it('preserves custom HTTP MCP credentials through JSON/form editing and omits blank secrets on PATCH', async () => {
+    const existing = {
+      id: 'private-mcp', name: 'Internal', kind: 'mcp-http', enabled: true, url: 'https://mcp.example.org',
+      accounts: [], disabledTools: [], status: 'auth-required' as const,
+    };
+    vi.spyOn(api, 'getConnectorsCatalog').mockResolvedValue([]);
+    vi.spyOn(api, 'listConnectors').mockResolvedValue([existing]);
+    vi.spyOn(api, 'listConnectorAccounts').mockResolvedValue([]);
+    vi.spyOn(api, 'getComputers').mockResolvedValue({ available: true, computers: [] });
+    const install = vi.spyOn(api, 'installConnector').mockResolvedValue(existing);
+    const update = vi.spyOn(api, 'updateConnector').mockResolvedValue(existing);
+    render(<ConnectorsModal />);
+    await userEvent.click(screen.getByText('MCP'));
+    await userEvent.click(screen.getByTestId('custom-mcp-mode-json'));
+    const auth = { bearerToken: 'private-token' };
+    const headers = { 'X-API-Key': 'private-key' };
+    fireEvent.change(screen.getByTestId('custom-mcp-json-input'), { target: { value: 'private-token' } });
+    await userEvent.click(screen.getByTestId('custom-mcp-submit-btn'));
+    expect(install).not.toHaveBeenCalled();
+    expect(useUiStore.getState().toasts.at(-1)?.message).toBe('MCP 配置 JSON 无效');
+    fireEvent.change(screen.getByTestId('custom-mcp-json-input'), {
+      target: { value: JSON.stringify({ name: 'New', kind: existing.kind, url: existing.url, auth, config: { headers } }) },
+    });
+    await userEvent.click(screen.getByTestId('custom-mcp-mode-form'));
+    expect(screen.getByTestId('custom-mcp-token-input')).toHaveValue(auth.bearerToken);
+    await userEvent.click(screen.getByTestId('custom-mcp-mode-json'));
+    await userEvent.click(screen.getByTestId('custom-mcp-submit-btn'));
+    expect(install).toHaveBeenCalledWith(expect.objectContaining({ auth, headers }));
+
+    await userEvent.click(await screen.findByTestId('custom-mcp-edit-private-mcp'));
+    expect(screen.getByTestId('custom-mcp-token-input')).toHaveValue('');
+    expect(screen.getByTestId('custom-mcp-headers-input')).toHaveValue('');
+    await userEvent.click(screen.getByTestId('custom-mcp-submit-btn'));
+    expect(update).toHaveBeenCalledWith(existing.id, { name: existing.name, url: existing.url });
   });
 
   it('opens centered ConnectorAuthModal with copyable Redirect URI & Feishu credentials tab and submits real credentials', async () => {

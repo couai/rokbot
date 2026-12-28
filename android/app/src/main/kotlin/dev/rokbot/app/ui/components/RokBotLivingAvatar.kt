@@ -143,7 +143,7 @@ fun RokBotLivingAvatar(
     livingState: BotLivingState? = null,
     pokeTrigger: Int = 0,
     idleAnimated: Boolean = false,
-    animateIdleOrb: Boolean = true,
+    animateIdleOrb: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val colors = RokBotPalette
@@ -219,7 +219,7 @@ fun RokBotLivingAvatar(
             .size(size)
             .drawWithCache {
                 val s = this.size.minDimension
-                val cachedBodyPath = if (s > 0f && (style == BotAvatarStyle.orb || style == BotAvatarStyle.official)) {
+                val cachedBodyPath = if (s > 0f) {
                     buildShapePath(normalizedShape, s)
                 } else null
                 onDrawBehind {
@@ -271,11 +271,12 @@ fun RokBotLivingAvatar(
                                 livingState = effectiveState,
                                 pal = palette,
                                 isDark = isDark,
-                                eyeColor = eyeColor
+                                eyeColor = eyeColor,
+                                cachedPath = cachedBodyPath
                             )
-                            BotAvatarStyle.antenna -> drawAntennaStyle(s, normalizedShape, t, blink, activeFlag, palette, isDark)
-                            BotAvatarStyle.visor -> drawVisorStyle(s, normalizedShape, t, blink, activeFlag, palette, isDark)
-                            BotAvatarStyle.pixel -> drawPixelStyle(s, normalizedShape, t, blink, activeFlag, palette, isDark)
+                            BotAvatarStyle.antenna -> drawAntennaStyle(s, normalizedShape, t, blink, activeFlag, palette, isDark, cachedBodyPath)
+                            BotAvatarStyle.visor -> drawVisorStyle(s, normalizedShape, t, blink, activeFlag, palette, isDark, cachedBodyPath)
+                            BotAvatarStyle.pixel -> drawPixelStyle(s, normalizedShape, t, blink, activeFlag, palette, isDark, cachedBodyPath)
                         }
                     }
                 }
@@ -722,10 +723,11 @@ private fun DrawScope.drawChassisStyle(
     livingState: BotLivingState,
     pal: AvatarShaderPalette,
     isDark: Boolean,
-    eyeColor: Color
+    eyeColor: Color,
+    cachedPath: Path? = null
 ) {
     val u = s / 100f
-    val path = buildShapePath(shapeKey, s)
+    val path = cachedPath ?: buildShapePath(shapeKey, s)
     val breath = if (livingState == BotLivingState.IDLE) 1f else (1.0 + sin(t * 2.2) * 0.018).toFloat()
     val bob = if (livingState == BotLivingState.IDLE) 0f else (sin(t * 2.4) * s * 0.012).toFloat()
     val tilt = if (livingState == BotLivingState.STREAMING || isActive) (sin(t * 2.0) * 2.6).toFloat() else 0f
@@ -768,10 +770,11 @@ private fun DrawScope.drawAntennaStyle(
     blink: Float,
     isActive: Boolean,
     pal: AvatarShaderPalette,
-    isDark: Boolean
+    isDark: Boolean,
+    cachedPath: Path? = null
 ) {
     val u = s / 100f
-    val path = buildShapePath(shapeKey, s)
+    val path = cachedPath ?: buildShapePath(shapeKey, s)
     val bob = if (isActive) (sin(t * 3.5) * s * 0.018).toFloat() else 0f
     val sway = if (isActive) (sin(t * 4.0) * 0.14).toFloat() else 0f
 
@@ -852,10 +855,11 @@ private fun DrawScope.drawVisorStyle(
     blink: Float,
     isActive: Boolean,
     pal: AvatarShaderPalette,
-    isDark: Boolean
+    isDark: Boolean,
+    cachedPath: Path? = null
 ) {
     val u = s / 100f
-    val path = buildShapePath(shapeKey, s)
+    val path = cachedPath ?: buildShapePath(shapeKey, s)
     val bob = if (isActive) (sin(t * 4.0) * s * 0.016).toFloat() else 0f
 
     withTransform({
@@ -917,10 +921,11 @@ private fun DrawScope.drawPixelStyle(
     blink: Float,
     isActive: Boolean,
     pal: AvatarShaderPalette,
-    isDark: Boolean
+    isDark: Boolean,
+    cachedPath: Path? = null
 ) {
     val u = s / 100f
-    val path = buildShapePath(shapeKey, s)
+    val path = cachedPath ?: buildShapePath(shapeKey, s)
     val bob = if (isActive) (sin(t * 4.5) * s * 0.015).roundToInt().toFloat() else 0f
 
     withTransform({

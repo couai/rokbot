@@ -66,18 +66,22 @@ describe('harness v3 reliability: UTF-16 safety, cooperative abort/timeout, dual
 
   it('aborts hanging HostLocalBoxClient.exec promptly and enforces raceWithAbort timeout', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-hv3-abort-'));
+    const wsDir = path.join(tmp, 'ws');
+    const dataDir = path.join(tmp, 'host-data');
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
     const client = new HostLocalBoxClient({
       agentId: 'main',
-      workspaceRoot: tmp,
-      agentHomeDir: tmp,
-      allowedRoots: [tmp],
+      workspaceRoot: wsDir,
+      agentHomeDir: wsDir,
+      allowedRoots: [wsDir],
       fullFs: false,
       guiEnabled: false,
       vncAvailable: false,
       blockedPaths: [],
-      hostDataDir: tmp,
+      hostDataDir: dataDir,
     });
 
     const ac = new AbortController();

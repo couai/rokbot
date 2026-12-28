@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AuthContext, AuthService } from '../auth/service.js';
-import type { HostDatabase } from '../storage/db.js';
+import { normalizeAvatarStyle, type HostDatabase } from '../storage/db.js';
 import { badRequest, notFound, readBody, readJson, sendJson } from '../util/http.js';
 import { uuid } from '../util/ids.js';
 import { buildZipBuffer, parseZipBuffer, type ZipInputEntry } from '../util/zip.js';
@@ -128,7 +128,7 @@ export async function handleShareRoutes(
       avatarVersion: 1,
       avatarShape: typeof meta.avatarShape === 'string' ? meta.avatarShape : 'circle',
       avatarColor: typeof meta.avatarColor === 'string' ? meta.avatarColor : 'blue',
-      avatarStyle: meta.avatarStyle === 'chassis' || meta.avatarStyle === 'antenna' || meta.avatarStyle === 'visor' || meta.avatarStyle === 'pixel' ? meta.avatarStyle : 'orb',
+      avatarStyle: normalizeAvatarStyle(typeof meta.avatarStyle === 'string' ? meta.avatarStyle : undefined),
       isActive: false,
       isRunning: false,
       isComposingMessage: false,

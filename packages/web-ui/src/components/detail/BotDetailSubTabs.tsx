@@ -62,6 +62,7 @@ import {
   detailCacheKeys,
   fetchWithSwr,
   getBotDetailCacheValue,
+  invalidateBotDetailCacheKey,
   setBotDetailCache,
   type LibraryCachePayload,
 } from '@/lib/bot-detail-cache';
@@ -515,7 +516,11 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
       await api.deleteAgentAutomation(agentId, selectedRoutine.id);
       setDeleteConfirmOpen(false);
       setSelectedId(null);
-      load();
+      // Drop the row right away and bypass the SWR cache: without `force` the
+      // 20s detail cache keeps serving the deleted routine (stale card in UI).
+      setRoutines((prev) => prev.filter((r) => r.id !== selectedRoutine.id));
+      invalidateBotDetailCacheKey(detailCacheKeys.routines(agentId));
+      load(true);
       pushToast(bi('已删除例行任务', 'Routine deleted', lang), 'info');
     } catch (err) {
       pushToast(err instanceof Error ? err.message : bi('删除失败', 'Delete failed', lang), 'danger');
@@ -2543,7 +2548,11 @@ export const ContextSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
   const [memorySaving, setMemorySaving] = useState(false);
   const [memoryExtracting, setMemoryExtracting] = useState(false);
   const [memoryDreaming, setMemoryDreaming] = useState(false);
-  const [memoryLearnEnabled, setMemoryLearnEnabled] = useState(true);
+  const [memoryLearnEnabled, setMemoryLearnEnabled] = useState(false);
+  const [memorySharedAccess, setMemorySharedAccess] = useState<'read_write' | 'read_only' | 'disabled'>('read_write');
+  const [memoryExternalEnabled, setMemoryExternalEnabled] = useState(true);
+  const [memoryExternalLabel, setMemoryExternalLabel] = useState('');
+  const [memoryBudget, setMemoryBudget] = useState<{ usedChars: number; budgetChars: number; usagePct: number } | null>(null);
   const [memoryError, setMemoryError] = useState<string | null>(null);
 
   const load = useCallback(() => {
@@ -2561,6 +2570,21 @@ export const ContextSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
         setMemoryEntries((res.entries ?? []) as BotMemoryEntry[]);
         setMemoryReadOnly(Boolean((res as { readOnly?: boolean }).readOnly));
         if (typeof res.learnEnabled === 'boolean') setMemoryLearnEnabled(res.learnEnabled);
+        if (res.policy) {
+          setMemoryLearnEnabled(Boolean(res.policy.learnEnabled));
+          setMemorySharedAccess(res.policy.sharedMemoryAccess);
+          setMemoryExternalEnabled(res.policy.externalProviderEnabled !== false);
+        }
+        setMemoryExternalLabel(res.externalProviderLabel || res.externalProviderKind || '');
+        if (typeof res.budgetChars === 'number' && typeof res.usedChars === 'number') {
+          setMemoryBudget({
+            usedChars: res.usedChars,
+            budgetChars: res.budgetChars,
+            usagePct: typeof res.usagePct === 'number' ? res.usagePct : Math.round((res.usedChars / Math.max(1, res.budgetChars)) * 100),
+          });
+        } else {
+          setMemoryBudget(null);
+        }
       })
       .catch((err) => {
         setMemoryError(err instanceof Error ? err.message : bi('读取记忆失败', 'Failed to load memory', lang));
@@ -2581,6 +2605,35 @@ export const ContextSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
       );
     } catch (err) {
       setMemoryLearnEnabled(!next);
+      pushToast(err instanceof Error ? err.message : 'Update failed', 'danger');
+    }
+  };
+
+  const handleChangeSharedAccess = async (next: 'read_write' | 'read_only' | 'disabled') => {
+    const prev = memorySharedAccess;
+    setMemorySharedAccess(next);
+    try {
+      await api.updateAgentMemoryPolicy(agentId, { sharedMemoryAccess: next });
+      pushToast(bi('已更新共享记忆权限', 'Shared memory access updated', lang), 'success');
+    } catch (err) {
+      setMemorySharedAccess(prev);
+      pushToast(err instanceof Error ? err.message : 'Update failed', 'danger');
+    }
+  };
+
+  const handleToggleExternal = async () => {
+    const next = !memoryExternalEnabled;
+    setMemoryExternalEnabled(next);
+    try {
+      await api.updateAgentMemoryPolicy(agentId, { externalProviderEnabled: next });
+      pushToast(
+        next
+          ? bi('已为此 Bot 启用外部记忆插件', 'External memory provider enabled for this Bot', lang)
+          : bi('已为此 Bot 停用外部记忆插件', 'External memory provider disabled for this Bot', lang),
+        'success',
+      );
+    } catch (err) {
+      setMemoryExternalEnabled(!next);
       pushToast(err instanceof Error ? err.message : 'Update failed', 'danger');
     }
   };
@@ -2629,6 +2682,17 @@ export const ContextSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
     load();
     loadMemory();
   }, [load, loadMemory]);
+
+  useEffect(() => {
+    const onMemUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ agentId?: string; scope?: string }>).detail;
+      if (!detail || !detail.agentId || detail.agentId === agentId) {
+        loadMemory();
+      }
+    };
+    window.addEventListener('rokbot:memory-updated', onMemUpdated);
+    return () => window.removeEventListener('rokbot:memory-updated', onMemUpdated);
+  }, [agentId, loadMemory]);
 
   const handleSaveMemory = async () => {
     setMemorySaving(true);
@@ -2755,6 +2819,55 @@ export const ContextSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
         {memoryError && (
           <div className="px-2.5 py-1.5 rounded-lg bg-[var(--rok-danger)]/10 text-[11.5px] text-[var(--rok-danger)]">
             {memoryError}
+          </div>
+        )}
+
+        {!memoryReadOnly && (
+          <div className="flex items-center justify-between gap-2 flex-wrap px-2.5 py-2 rounded-[10px] bg-[var(--rok-bg-surface-2)]/60 text-[11px]">
+            <div className="flex items-center gap-2 flex-wrap">
+              <label className="inline-flex items-center gap-1.5 text-[var(--rok-text-secondary)]">
+                <span>{bi('全局记忆权限', 'Shared memory', lang)}</span>
+                <select
+                  data-testid="bot-memory-shared-access"
+                  value={memorySharedAccess}
+                  onChange={(e) => void handleChangeSharedAccess(e.target.value as 'read_write' | 'read_only' | 'disabled')}
+                  className="h-6 px-1.5 rounded-md bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-[11px] text-[var(--rok-text-primary)]"
+                >
+                  <option value="read_write">{bi('读写', 'Read & Write', lang)}</option>
+                  <option value="read_only">{bi('只读', 'Read-only', lang)}</option>
+                  <option value="disabled">{bi('不注入', 'Disabled', lang)}</option>
+                </select>
+              </label>
+              {memoryExternalLabel && memoryExternalLabel !== 'none' && (
+                <button
+                  type="button"
+                  data-testid="bot-memory-ext-toggle"
+                  onClick={() => void handleToggleExternal()}
+                  className={`h-6 px-2 rounded-full text-[10.5px] font-medium cursor-pointer ${
+                    memoryExternalEnabled
+                      ? 'bg-[var(--rok-accent)]/12 text-[var(--rok-text-primary)]'
+                      : 'bg-[var(--rok-bg-card)] text-[var(--rok-text-muted)]'
+                  }`}
+                >
+                  {memoryExternalLabel}: {memoryExternalEnabled ? bi('开', 'On', lang) : bi('关', 'Off', lang)}
+                </button>
+              )}
+            </div>
+            {memoryBudget && (
+              <div data-testid="bot-memory-budget" className="flex items-center gap-1.5 font-mono text-[10.5px] text-[var(--rok-text-muted)]">
+                <div className="w-16 h-1.5 rounded-full bg-[var(--rok-bg-card)] overflow-hidden">
+                  <div
+                    className={`h-full rounded-full ${
+                      memoryBudget.usagePct >= 85 ? 'bg-[var(--rok-warning)]' : 'bg-[var(--rok-accent)]'
+                    }`}
+                    style={{ width: `${Math.min(100, memoryBudget.usagePct)}%` }}
+                  />
+                </div>
+                <span className={memoryBudget.usagePct >= 85 ? 'text-[var(--rok-warning)]' : ''}>
+                  {memoryBudget.usedChars}/{memoryBudget.budgetChars}
+                </span>
+              </div>
+            )}
           </div>
         )}
 

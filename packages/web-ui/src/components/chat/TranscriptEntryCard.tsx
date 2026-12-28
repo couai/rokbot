@@ -967,9 +967,12 @@ const AttachmentImageInner: React.FC<{
       (!path && src),
   );
   const [retryTick, setRetryTick] = useState(0);
+  const isTouchDevice =
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(hover: none) and (pointer: coarse)')?.matches);
   const inViewport = useViewportMediaVisible(containerRef, hasImmediateSrc || retryTick > 0, {
-    rootMargin: '500px 0px',
-    settleMs: 30,
+    rootMargin: isTouchDevice ? '250px 0px' : '500px 0px',
+    settleMs: isTouchDevice ? 140 : 30,
   });
   const initialDataUrl =
     directDataOrBlob ||
@@ -2696,7 +2699,7 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
   // Group 2: Read aloud / Open full screen
   // Group 3: Mark as unread / Select / Retry
   // Group 4: Delete
-  const menuActions: MessagePopoverAction[] = (() => {
+  const menuActions: MessagePopoverAction[] = contextMenu === null ? [] : (() => {
     const activeSelectedText = contextMenu?.selectedText;
     const group1: MessagePopoverAction[] = [
       ...(deletable
@@ -3954,19 +3957,21 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
       )}
 
       {/* Voice Memo Transcript Modal */}
-      <VoiceMemoTranscriptModal
-        open={transcriptModal.open}
-        onClose={() => setTranscriptModal((prev) => ({ ...prev, open: false }))}
-        state={transcriptModal.state}
-        transcript={transcriptModal.transcript}
-        error={transcriptModal.error}
-        onRetry={
-          transcriptModal.att
-            ? () => void loadVoiceMemoTranscript(transcriptModal.att!)
-            : undefined
-        }
-        lang={lang}
-      />
+      {transcriptModal.open && (
+        <VoiceMemoTranscriptModal
+          open={transcriptModal.open}
+          onClose={() => setTranscriptModal((prev) => ({ ...prev, open: false }))}
+          state={transcriptModal.state}
+          transcript={transcriptModal.transcript}
+          error={transcriptModal.error}
+          onRetry={
+            transcriptModal.att
+              ? () => void loadVoiceMemoTranscript(transcriptModal.att!)
+              : undefined
+          }
+          lang={lang}
+        />
+      )}
 
       {/* Single-message Delete confirmation */}
       {confirmDeleteOpen && entry.id && (
@@ -4013,6 +4018,7 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
           </div>
         </div>
       )}
+      {mediaMenu !== null && (
       <MediaContextMenu
         open={mediaMenu !== null}
         x={mediaMenu?.x ?? 0}
@@ -4125,6 +4131,7 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
             : []) as MediaContextMenuItem[]
         }
       />
+      )}
     </div>
   );
 };

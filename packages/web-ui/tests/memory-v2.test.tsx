@@ -38,9 +38,21 @@ describe('Memory v2 Web UI panels', () => {
       entries,
       activeCount: 1,
       archivedCount: 1,
-      learnEnabled: true,
+      budgetChars: 3000,
+      usedChars: 42,
+      usagePct: 1,
+      learnEnabled: false,
+      policy: { learnEnabled: false, sharedMemoryAccess: 'read_write', externalProviderEnabled: true },
+      externalProviderKind: 'http_custom',
+      externalProviderLabel: 'Custom HTTP',
     });
-    const toggleSpy = vi.spyOn(api, 'setAgentMemoryLearnEnabled').mockResolvedValue({ ok: true, agentId: 'bot-1', learnEnabled: false });
+    const toggleSpy = vi.spyOn(api, 'setAgentMemoryLearnEnabled').mockResolvedValue({ ok: true, agentId: 'bot-1', learnEnabled: true });
+    const policySpy = vi.spyOn(api, 'updateAgentMemoryPolicy').mockResolvedValue({
+      ok: true,
+      agentId: 'bot-1',
+      learnEnabled: false,
+      policy: { learnEnabled: false, sharedMemoryAccess: 'read_only', externalProviderEnabled: false },
+    });
     const extractSpy = vi.spyOn(api, 'extractAgentMemoryNow').mockResolvedValue({ ok: true, added: 1, superseded: 0, reinforced: 0, archived: 0 });
     const dreamSpy = vi.spyOn(api, 'runMemoryDream').mockResolvedValue({ ok: true, scannedAgents: 1, merged: 0, superseded: 0, archived: 1 });
     const createSpy = vi.spyOn(api, 'createMemoryItem').mockResolvedValue({ ok: true, item: { id: 'm3', scope: 'agent', category: 'fact', status: 'active', content: 'New fact' } });
@@ -56,7 +68,19 @@ describe('Memory v2 Web UI panels', () => {
 
     // Auto-learn toggle
     fireEvent.click(screen.getByTestId('bot-memory-learn-toggle'));
-    await waitFor(() => expect(toggleSpy).toHaveBeenCalledWith('bot-1', false));
+    await waitFor(() => expect(toggleSpy).toHaveBeenCalledWith('bot-1', true));
+
+    // Shared memory access policy & external provider toggle & budget display
+    expect(screen.getByTestId('bot-memory-budget').textContent).toContain('42/3000');
+    fireEvent.change(screen.getByTestId('bot-memory-shared-access'), { target: { value: 'read_only' } });
+    await waitFor(() => expect(policySpy).toHaveBeenCalledWith('bot-1', { sharedMemoryAccess: 'read_only' }));
+    fireEvent.click(screen.getByTestId('bot-memory-ext-toggle'));
+    await waitFor(() => expect(policySpy).toHaveBeenCalledWith('bot-1', { externalProviderEnabled: false }));
+
+    // Live SSE memory-updated event triggers refresh
+    const callsBefore = getMemSpy.mock.calls.length;
+    window.dispatchEvent(new CustomEvent('rokbot:memory-updated', { detail: { agentId: 'bot-1' } }));
+    await waitFor(() => expect(getMemSpy.mock.calls.length).toBeGreaterThan(callsBefore));
 
     // Extract & Dream
     fireEvent.click(screen.getByTestId('bot-memory-extract-btn'));
@@ -105,7 +129,10 @@ describe('Memory v2 Web UI panels', () => {
       entries: [
         { id: 'u1', scope: 'user', category: 'preference', status: 'active', content: 'Timezone Asia/Shanghai', pinned: true },
       ],
-      settings: { enabled: true, externalProviderKind: 'mem0' },
+      budgetChars: 2000,
+      usedChars: 44,
+      usagePct: 2,
+      settings: { enabled: false, externalProviderKind: 'mem0', externalProviderLabel: 'Mem0' },
     });
     const saveSpy = vi.spyOn(api, 'updateUserMemory').mockResolvedValue({
       content: 'Updated user memory',
@@ -124,7 +151,8 @@ describe('Memory v2 Web UI panels', () => {
     await waitFor(() => {
       expect(screen.getByTestId('settings-panel-memory')).toBeTruthy();
       expect(screen.getByText('Timezone Asia/Shanghai')).toBeTruthy();
-      expect(screen.getByText(/mem0/)).toBeTruthy();
+      expect(screen.getByTestId('shared-memory-budget').textContent).toContain('44/2000');
+      expect(screen.getByText(/显式管理模式.*Mem0/)).toBeTruthy();
     });
 
     fireEvent.change(screen.getByTestId('shared-memory-textarea'), { target: { value: 'Updated user memory' } });

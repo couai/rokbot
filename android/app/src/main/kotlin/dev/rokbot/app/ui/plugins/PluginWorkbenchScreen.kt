@@ -4,12 +4,19 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -34,7 +41,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -66,6 +73,102 @@ import dev.rokbot.design.tokens.RokBotRadius
 import dev.rokbot.nativeapp.Storage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
+
+private fun encodeWorkbenchComponent(value: String): String =
+    URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+internal fun buildWorkbenchTargetKey(
+    gatewayUrl: String,
+    pluginId: String,
+    explicitMachineId: String?,
+    conversationId: String?
+): String = buildString(96) {
+    append(gatewayUrl.trim().trimEnd('/'))
+    append('|').append(pluginId.trim())
+    append('|').append(explicitMachineId?.trim().orEmpty())
+    append('|').append(conversationId?.trim().orEmpty())
+}
+
+internal fun buildWorkbenchTabUrl(
+    baseGatewayUrl: String,
+    pluginId: String,
+    tabBasePath: String,
+    ticketUrl: String?,
+    ticket: String?,
+    overridePath: String? = null,
+    conversationId: String? = null,
+    machineId: String? = null,
+    prompt: String? = null,
+    themeParam: String,
+    langParam: String
+): String? {
+    val base = baseGatewayUrl.trim().trimEnd('/')
+    if (base.isEmpty() || (!base.startsWith("http://", ignoreCase = true) && !base.startsWith("https://", ignoreCase = true))) {
+        return null
+    }
+    val trimmedTicketUrl = ticketUrl?.trim().orEmpty()
+    val isLegacyPluginUiRedirect = (pluginId == "coding-workbench" || pluginId == "agy-remote") &&
+        (trimmedTicketUrl.startsWith("/plugin-ui/$pluginId/") ||
+            trimmedTicketUrl.startsWith("/plugin-ui/$pluginId?") ||
+            trimmedTicketUrl.startsWith("/plugin-ui/$pluginId#") ||
+            trimmedTicketUrl == "/plugin-ui/$pluginId")
+    val fallbackBasePath = tabBasePath.trim().takeIf { it.isNotEmpty() } ?: "/plugins/$pluginId/"
+    val rawPath = when {
+        !overridePath.isNullOrBlank() -> overridePath.trim()
+        trimmedTicketUrl.isNotEmpty() && !isLegacyPluginUiRedirect -> trimmedTicketUrl
+        else -> fallbackBasePath
+    }
+    val combined = if (rawPath.startsWith("http://", ignoreCase = true) || rawPath.startsWith("https://", ignoreCase = true)) {
+        rawPath
+    } else {
+        "$base${if (rawPath.startsWith("/")) "" else "/"}$rawPath"
+    }
+    val hashIdx = combined.indexOf('#')
+    val fragment = if (hashIdx >= 0) combined.substring(hashIdx) else ""
+    val withoutHash = if (hashIdx >= 0) combined.substring(0, hashIdx) else combined
+    val queryIdx = withoutHash.indexOf('?')
+    val basePart = if (queryIdx >= 0) withoutHash.substring(0, queryIdx) else withoutHash
+    val rawQuery = if (queryIdx >= 0) withoutHash.substring(queryIdx + 1) else ""
+
+    val parsedUri = runCatching { URI(basePart) }.getOrNull() ?: return null
+    val scheme = parsedUri.scheme?.takeIf { it.isNotBlank() } ?: return null
+    val authority = parsedUri.rawAuthority?.takeIf { it.isNotBlank() } ?: return null
+    var path = parsedUri.rawPath.orEmpty().ifEmpty { "/" }
+
+    if (overridePath == null && !conversationId.isNullOrBlank() && !path.contains("/c/")) {
+        path = "${path.trimEnd('/')}/c/${encodeWorkbenchComponent(conversationId)}"
+    }
+
+    val excludedKeys = setOf("theme", "hostTheme", "lang", "ticket", "machine", "prompt")
+    val params = ArrayList<Pair<String, String>>()
+    if (rawQuery.isNotEmpty()) {
+        rawQuery.split('&').forEach { pair ->
+            if (pair.isEmpty()) return@forEach
+            val eqIdx = pair.indexOf('=')
+            val rawKey = if (eqIdx >= 0) pair.substring(0, eqIdx) else pair
+            val rawVal = if (eqIdx >= 0) pair.substring(eqIdx + 1) else ""
+            val key = runCatching { URLDecoder.decode(rawKey, "UTF-8") }.getOrDefault(rawKey)
+            if (key !in excludedKeys) {
+                val value = runCatching { URLDecoder.decode(rawVal, "UTF-8") }.getOrDefault(rawVal)
+                params.add(key to value)
+            }
+        }
+    }
+    params.add("theme" to themeParam)
+    params.add("hostTheme" to themeParam)
+    params.add("lang" to langParam)
+    if (!machineId.isNullOrBlank()) params.add("machine" to machineId)
+    if (!prompt.isNullOrBlank()) params.add("prompt" to prompt)
+    if (!ticket.isNullOrBlank()) params.add("ticket" to ticket)
+
+    val queryString = params.joinToString("&") { (k, v) ->
+        "${encodeWorkbenchComponent(k)}=${encodeWorkbenchComponent(v)}"
+    }
+    return "$scheme://$authority$path?$queryString$fragment"
+}
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -84,38 +187,54 @@ fun PluginWorkbenchScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val haptics = rememberRokBotHaptics()
+    val externalCache = LocalWorkbenchWebViewCache.current
+    val webViewCache = remember(externalCache) { externalCache ?: WorkbenchWebViewCache() }
+    val ownsCache = externalCache == null
+
+    val effectiveGateway = remember(context) {
+        (selectEffectiveHttpGatewayUrl(repository.api.currentGatewayUrl(), Storage.getGatewayUrl(context))
+            ?: "").trimEnd('/')
+    }
+    LaunchedEffect(effectiveGateway) {
+        if (effectiveGateway.isNotEmpty()) {
+            webViewCache.ensureGateway(effectiveGateway)
+        }
+    }
 
     val tabs = remember(homeState.pluginRuntime) {
         homeState.pluginRuntime?.normalizedWorkbenchTabs().orEmpty()
     }
-    var activeTabId by remember(initialTabId, tabs) {
-        mutableStateOf(
-            when {
-                !initialTabId.isNullOrBlank() && tabs.any { it.id == initialTabId } -> initialTabId
-                else -> tabs.firstOrNull()?.id.orEmpty()
-            }
-        )
-    }
+    var activeTabId by remember(initialTabId) { mutableStateOf(initialTabId.orEmpty()) }
     val activeTab = remember(tabs, activeTabId) {
         tabs.firstOrNull { it.id == activeTabId } ?: tabs.firstOrNull()
     }
     val mountedTabIds = remember { mutableStateListOf<String>() }
     val reloadCounters = remember { mutableStateMapOf<String, Int>() }
-    val webViews = remember { mutableStateMapOf<String, WebView>() }
+    val localWebViews = remember { mutableStateMapOf<String, WebView>() }
     val canGoBackByTab = remember { mutableStateMapOf<String, Boolean>() }
     val currentUrlByTab = remember { mutableStateMapOf<String, String>() }
 
-    var agyMachines by remember { mutableStateOf<List<AgyMachineInfo>>(emptyList()) }
-    var agyMachinesReady by remember { mutableStateOf(false) }
-    var selectedAgyMachineId by remember { mutableStateOf(initialMachineId.orEmpty()) }
+    // Seed machine dropdowns from cache so reopening shows current machine immediately with zero spinner
+    var agyMachines by remember { mutableStateOf<List<AgyMachineInfo>>(webViewCache.cachedAgyMachines.orEmpty()) }
+    var explicitAgyMachineId by remember(initialMachineId) { mutableStateOf(initialMachineId.orEmpty()) }
+    var displayAgyMachineId by remember(initialMachineId) {
+        mutableStateOf(
+            initialMachineId?.takeIf { it.isNotBlank() }
+                ?: webViewCache.cachedAgyMachines?.firstOrNull()?.machineId.orEmpty()
+        )
+    }
     var showAgyMachineMenu by remember { mutableStateOf(false) }
-    var wbMachines by remember { mutableStateOf<List<WorkbenchProxyMachineInfo>>(emptyList()) }
-    var wbMachinesReady by remember { mutableStateOf(false) }
-    var selectedWbMachineId by remember { mutableStateOf(initialMachineId.orEmpty()) }
+    var wbMachines by remember { mutableStateOf<List<WorkbenchProxyMachineInfo>>(webViewCache.cachedWbMachines.orEmpty()) }
+    var explicitWbMachineId by remember(initialMachineId) { mutableStateOf(initialMachineId.orEmpty()) }
+    var displayWbMachineId by remember(initialMachineId) {
+        mutableStateOf(
+            initialMachineId?.takeIf { it.isNotBlank() }
+                ?: webViewCache.cachedWbMachines?.firstOrNull()?.machineId.orEmpty()
+        )
+    }
     var showWbMachineMenu by remember { mutableStateOf(false) }
     var caffeinateBusy by remember { mutableStateOf(false) }
     var portDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var webViewMountReady by remember { mutableStateOf(false) }
     var pendingFileChooserCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
 
     val fileChooserLauncher = rememberLauncherForActivityResult(
@@ -136,17 +255,12 @@ fun PluginWorkbenchScreen(
         runCatching { cb.onReceiveValue(uris) }
     }
 
-    LaunchedEffect(Unit) {
-        delay(180L)
-        webViewMountReady = true
-    }
-
     val activeTabCanGoBack = activeTab?.let { canGoBackByTab[it.id] == true } == true
 
     // Browser Back inside workbench instead of immediately popping back to Bot chat
     BackHandler(enabled = true) {
         val tab = activeTab
-        val wv = tab?.let { webViews[it.id] }
+        val wv = tab?.let { webViewCache.get(it.id)?.webView ?: localWebViews[it.id] }
         if (wv != null && wv.canGoBack()) {
             wv.goBack()
             canGoBackByTab[tab.id] = wv.canGoBack()
@@ -159,11 +273,13 @@ fun PluginWorkbenchScreen(
     val hasWbTab = remember(tabs) { tabs.any { it.pluginId == "coding-workbench" } }
     val showAgyControls = activeTab?.pluginId == "agy-remote"
     val showWbControls = activeTab?.pluginId == "coding-workbench"
-    val activeAgyMachine = remember(agyMachines, selectedAgyMachineId) {
-        agyMachines.firstOrNull { it.machineId == selectedAgyMachineId } ?: agyMachines.firstOrNull()
+    val activeAgyMachine = remember(agyMachines, displayAgyMachineId, explicitAgyMachineId) {
+        val target = explicitAgyMachineId.ifBlank { displayAgyMachineId }
+        agyMachines.firstOrNull { it.machineId == target } ?: agyMachines.firstOrNull()
     }
-    val activeWbMachine = remember(wbMachines, selectedWbMachineId) {
-        wbMachines.firstOrNull { it.machineId == selectedWbMachineId } ?: wbMachines.firstOrNull()
+    val activeWbMachine = remember(wbMachines, displayWbMachineId, explicitWbMachineId) {
+        val target = explicitWbMachineId.ifBlank { displayWbMachineId }
+        wbMachines.firstOrNull { it.machineId == target } ?: wbMachines.firstOrNull()
     }
 
     val themeParam = if (colors.isDark) "dark" else "light"
@@ -174,39 +290,27 @@ fun PluginWorkbenchScreen(
         if (id !in mountedTabIds) mountedTabIds.add(id)
     }
 
+    // Load machine dropdowns purely in the background — NEVER blocks or reloads the WebView!
     LaunchedEffect(hasAgyTab) {
-        if (!hasAgyTab) {
-            agyMachinesReady = true
-            return@LaunchedEffect
-        }
-        val list = runCatching { repository.api.listAgyMachines() }.getOrDefault(emptyList())
+        if (!hasAgyTab) return@LaunchedEffect
+        val list = runCatching { repository.api.listAgyMachines() }.getOrNull() ?: return@LaunchedEffect
         agyMachines = list
-        if (selectedAgyMachineId.isBlank()) {
-            selectedAgyMachineId = initialMachineId?.takeIf { it.isNotBlank() }
+        webViewCache.cachedAgyMachines = list
+        if (displayAgyMachineId.isBlank()) {
+            displayAgyMachineId = explicitAgyMachineId.takeIf { it.isNotBlank() }
                 ?: list.firstOrNull()?.machineId.orEmpty()
         }
-        agyMachinesReady = true
     }
 
     LaunchedEffect(hasWbTab) {
-        if (!hasWbTab) {
-            wbMachinesReady = true
-            return@LaunchedEffect
-        }
-        val list = runCatching { repository.api.listWorkbenchProxyMachines() }.getOrDefault(emptyList())
+        if (!hasWbTab) return@LaunchedEffect
+        val list = runCatching { repository.api.listWorkbenchProxyMachines() }.getOrNull() ?: return@LaunchedEffect
         wbMachines = list
-        if (selectedWbMachineId.isBlank()) {
-            selectedWbMachineId = initialMachineId?.takeIf { it.isNotBlank() }
+        webViewCache.cachedWbMachines = list
+        if (displayWbMachineId.isBlank()) {
+            displayWbMachineId = explicitWbMachineId.takeIf { it.isNotBlank() }
                 ?: list.firstOrNull()?.machineId.orEmpty()
         }
-        wbMachinesReady = true
-    }
-
-    // Safety cap so initial load never waits forever if machine API stalls
-    LaunchedEffect(Unit) {
-        delay(1200L)
-        agyMachinesReady = true
-        wbMachinesReady = true
     }
 
     LaunchedEffect(Unit) {
@@ -215,11 +319,20 @@ fun PluginWorkbenchScreen(
         }
     }
 
-    // Push live theme/lang sync to all mounted WebViews
-    LaunchedEffect(themeParam, langParam) {
+    // Push live theme/lang sync & background color to all mounted WebViews
+    LaunchedEffect(themeParam, langParam, colors.bgPaper) {
         val js = "window.postMessage({type:'rokbot:theme',theme:'$themeParam',lang:'$langParam'},'*');"
-        webViews.values.forEach { wv ->
-            runCatching { wv.evaluateJavascript(js, null) }
+        val bgArgb = colors.bgPaper.toArgb()
+        tabs.forEach { tab ->
+            val cached = webViewCache.get(tab.id)
+            if (cached != null && (cached.lastThemeParam != themeParam || cached.lastLangParam != langParam)) {
+                cached.lastThemeParam = themeParam
+                cached.lastLangParam = langParam
+                runCatching {
+                    cached.webView.setBackgroundColor(bgArgb)
+                    cached.webView.evaluateJavascript(js, null)
+                }
+            }
         }
     }
 
@@ -227,49 +340,45 @@ fun PluginWorkbenchScreen(
         onDispose {
             pendingFileChooserCallback?.let { runCatching { it.onReceiveValue(null) } }
             pendingFileChooserCallback = null
-            webViews.values.forEach { wv ->
-                runCatching {
-                    wv.stopLoading()
-                    wv.destroy()
-                }
+            if (ownsCache) {
+                webViewCache.clearAndDestroy()
+            } else {
+                // Keep live WebViews warm across open/close for 0ms instant reopen!
+                webViewCache.detachAll()
             }
-            webViews.clear()
+            localWebViews.clear()
         }
     }
 
-    suspend fun resolveTabUrl(tab: PluginRuntimeWorkbenchTab, overridePath: String? = null): String? {
-        val base = (selectEffectiveHttpGatewayUrl(repository.api.currentGatewayUrl(), Storage.getGatewayUrl(context))
-            ?: selectEffectiveHttpGatewayUrl(repository.api.resolveGatewayUrl(), null))
+    suspend fun resolveTabUrl(
+        tab: PluginRuntimeWorkbenchTab,
+        explicitMachineOverride: String? = null,
+        overridePath: String? = null
+    ): String? {
+        val base = (selectEffectiveHttpGatewayUrl(repository.api.resolveGatewayUrl(), repository.api.currentGatewayUrl())
+            ?: selectEffectiveHttpGatewayUrl(Storage.getGatewayUrl(context), null))
             ?.trimEnd('/')
             ?: return null
         val ticketInfo = repository.api.issuePluginUiTicket(tab.pluginId)
-        val rawPath = overridePath
-            ?: ticketInfo?.second?.takeIf { it.isNotBlank() }
-            ?: tab.resolvedBasePath()
-        val parsed = Uri.parse(if (rawPath.startsWith("http")) rawPath else "$base${if (rawPath.startsWith("/")) "" else "/"}$rawPath")
-        val builder = parsed.buildUpon()
-        var path = parsed.path.orEmpty()
-        if (overridePath == null && !initialConversationId.isNullOrBlank() && !path.contains("/c/")) {
-            path = "${path.trimEnd('/')}/c/${Uri.encode(initialConversationId)}"
-            builder.path(path)
-        }
-        builder.clearQuery()
-        val existingParams = parsed.queryParameterNames.filterNot { it in setOf("theme", "lang", "ticket", "machine") }
-        existingParams.forEach { k ->
-            parsed.getQueryParameter(k)?.let { v -> builder.appendQueryParameter(k, v) }
-        }
-        builder.appendQueryParameter("theme", themeParam)
-        builder.appendQueryParameter("lang", langParam)
-        val mid = when (tab.pluginId) {
-            "agy-remote" -> selectedAgyMachineId.takeIf { it.isNotBlank() } ?: initialMachineId?.takeIf { it.isNotBlank() }
-            "coding-workbench" -> selectedWbMachineId.takeIf { it.isNotBlank() } ?: initialMachineId?.takeIf { it.isNotBlank() }
-            else -> initialMachineId?.takeIf { it.isNotBlank() }
-        }
-        if (!mid.isNullOrBlank()) builder.appendQueryParameter("machine", mid)
-        if (!initialPrompt.isNullOrBlank()) builder.appendQueryParameter("prompt", initialPrompt)
-        val ticket = ticketInfo?.first
-        if (!ticket.isNullOrBlank()) builder.appendQueryParameter("ticket", ticket)
-        return builder.build().toString()
+        val mid = explicitMachineOverride?.takeIf { it.isNotBlank() }
+            ?: when (tab.pluginId) {
+                "agy-remote" -> explicitAgyMachineId.takeIf { it.isNotBlank() }
+                "coding-workbench" -> explicitWbMachineId.takeIf { it.isNotBlank() }
+                else -> initialMachineId?.takeIf { it.isNotBlank() }
+            }
+        return buildWorkbenchTabUrl(
+            baseGatewayUrl = base,
+            pluginId = tab.pluginId,
+            tabBasePath = tab.resolvedBasePath(),
+            ticketUrl = ticketInfo?.second,
+            ticket = ticketInfo?.first,
+            overridePath = overridePath,
+            conversationId = initialConversationId,
+            machineId = mid,
+            prompt = initialPrompt,
+            themeParam = themeParam,
+            langParam = langParam
+        )
     }
 
     Scaffold(containerColor = colors.bgPaper) { innerPadding ->
@@ -282,6 +391,7 @@ fun PluginWorkbenchScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .zIndex(2f)
                     .background(colors.bgCard)
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -381,7 +491,8 @@ fun PluginWorkbenchScreen(
                                             text = { Text("${if (m.hubOnline) "●" else "○"} ${m.label}") },
                                             onClick = {
                                                 showAgyMachineMenu = false
-                                                selectedAgyMachineId = m.machineId
+                                                displayAgyMachineId = m.machineId
+                                                explicitAgyMachineId = m.machineId
                                             }
                                         )
                                     }
@@ -418,7 +529,8 @@ fun PluginWorkbenchScreen(
                                             text = { Text("${if (m.hubOnline) "●" else "○"} ${m.label}") },
                                             onClick = {
                                                 showWbMachineMenu = false
-                                                selectedWbMachineId = m.machineId
+                                                displayWbMachineId = m.machineId
+                                                explicitWbMachineId = m.machineId
                                             }
                                         )
                                     }
@@ -434,7 +546,9 @@ fun PluginWorkbenchScreen(
                                     caffeinateBusy = true
                                     scope.launch {
                                         val next = !awake
-                                        val mid = selectedAgyMachineId.takeIf { it.isNotBlank() } ?: activeAgyMachine?.machineId
+                                        val mid = explicitAgyMachineId.takeIf { it.isNotBlank() }
+                                            ?: displayAgyMachineId.takeIf { it.isNotBlank() }
+                                            ?: activeAgyMachine?.machineId
                                         runCatching { repository.api.toggleAgyCaffeinate(next, mid) }
                                             .onSuccess { enabled ->
                                                 agyMachines = agyMachines.map {
@@ -484,7 +598,7 @@ fun PluginWorkbenchScreen(
                                 Surface(
                                     onClick = {
                                         haptics.tick()
-                                        webViews[tab.id]?.let { wv ->
+                                        (webViewCache.get(tab.id)?.webView ?: localWebViews[tab.id])?.let { wv ->
                                             if (wv.canGoBack()) {
                                                 wv.goBack()
                                                 canGoBackByTab[tab.id] = wv.canGoBack()
@@ -543,10 +657,10 @@ fun PluginWorkbenchScreen(
                     }
                 }
             }
-            HorizontalDivider(color = colors.borderSubtle)
+            HorizontalDivider(color = colors.borderSubtle, modifier = Modifier.zIndex(2f))
 
             // Keep-alive content area
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
                 if (tabs.isEmpty()) {
                     Column(
                         modifier = Modifier.align(Alignment.Center).padding(28.dp),
@@ -587,49 +701,50 @@ fun PluginWorkbenchScreen(
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .alpha(if (isActive) 1f else 0f)
                                     .zIndex(if (isActive) 1f else 0f)
                             ) {
                                 when {
                                     tab.renderMode == "ports-grid" -> {
-                                        WorkbenchPortsGridPane(
-                                            repository = repository,
-                                            active = isActive,
-                                            machineId = selectedAgyMachineId.takeIf { it.isNotBlank() } ?: initialMachineId,
-                                            reloadNonce = nonce,
-                                            onOpenPort = { port ->
-                                                scope.launch {
-                                                    val lanPath = if (port.url?.startsWith("/__lan/") == true) {
-                                                        "/plugins/agy-remote${port.url}"
-                                                    } else {
-                                                        "/plugins/agy-remote/__lan/127.0.0.1:${port.port}/"
+                                        if (isActive) {
+                                            WorkbenchPortsGridPane(
+                                                repository = repository,
+                                                active = true,
+                                                machineId = explicitAgyMachineId.takeIf { it.isNotBlank() }
+                                                    ?: displayAgyMachineId.takeIf { it.isNotBlank() }
+                                                    ?: initialMachineId,
+                                                reloadNonce = nonce,
+                                                onOpenPort = { port ->
+                                                    scope.launch {
+                                                        val lanPath = if (port.url?.startsWith("/__lan/") == true) {
+                                                            "/plugins/agy-remote${port.url}"
+                                                        } else {
+                                                            "/plugins/agy-remote/__lan/127.0.0.1:${port.port}/"
+                                                        }
+                                                        val ticketTab = tabs.firstOrNull { it.pluginId == "agy-remote" } ?: return@launch
+                                                        val url = resolveTabUrl(ticketTab, overridePath = lanPath) ?: return@launch
+                                                        portDialog = ":${port.port}" to url
                                                     }
-                                                    val ticketTab = tabs.firstOrNull { it.pluginId == "agy-remote" } ?: return@launch
-                                                    val url = resolveTabUrl(ticketTab, overridePath = lanPath) ?: return@launch
-                                                    portDialog = ":${port.port}" to url
                                                 }
-                                            }
-                                        )
+                                            )
+                                        }
                                     }
                                     else -> {
-                                        val tabMachine = when (tab.pluginId) {
-                                            "agy-remote" -> selectedAgyMachineId.takeIf { it.isNotBlank() } ?: initialMachineId
-                                            "coding-workbench" -> selectedWbMachineId.takeIf { it.isNotBlank() } ?: initialMachineId
-                                            else -> initialMachineId
-                                        }
-                                        val tabMachinesReady = when (tab.pluginId) {
-                                            "agy-remote" -> agyMachinesReady
-                                            "coding-workbench" -> wbMachinesReady
-                                            else -> true
+                                        val tabExplicitMachine = when (tab.pluginId) {
+                                            "agy-remote" -> explicitAgyMachineId.takeIf { it.isNotBlank() }
+                                            "coding-workbench" -> explicitWbMachineId.takeIf { it.isNotBlank() }
+                                            else -> initialMachineId?.takeIf { it.isNotBlank() }
                                         }
                                         WorkbenchIframePane(
                                             tab = tab,
+                                            isActive = isActive,
                                             nonce = nonce,
-                                            machineId = tabMachine,
-                                            machinesReady = tabMachinesReady,
-                                            mountWebView = webViewMountReady,
+                                            gatewayUrl = effectiveGateway,
+                                            explicitMachineId = tabExplicitMachine,
+                                            conversationId = initialConversationId,
+                                            initialPrompt = initialPrompt,
                                             themeParam = themeParam,
                                             langParam = langParam,
+                                            webViewCache = webViewCache,
                                             gatewayUrlProvider = {
                                                 selectEffectiveHttpGatewayUrl(
                                                     repository.api.currentGatewayUrl(),
@@ -637,7 +752,7 @@ fun PluginWorkbenchScreen(
                                                 )
                                             },
                                             authTokenProvider = { Storage.getToken(context)?.takeIf { it.isNotBlank() } },
-                                            webViews = webViews,
+                                            localWebViews = localWebViews,
                                             onNavigationStateChanged = { canBack, curUrl ->
                                                 canGoBackByTab[tab.id] = canBack
                                                 if (!curUrl.isNullOrBlank()) currentUrlByTab[tab.id] = curUrl
@@ -667,7 +782,7 @@ fun PluginWorkbenchScreen(
                                                     false
                                                 }
                                             },
-                                            resolveUrl = { resolveTabUrl(tab) },
+                                            resolveUrl = { resolveTabUrl(tab, explicitMachineOverride = tabExplicitMachine) },
                                             onOpenPlugins = {
                                                 onClose()
                                                 onOpenMarketplace()
@@ -697,15 +812,18 @@ fun PluginWorkbenchScreen(
 @Composable
 private fun WorkbenchIframePane(
     tab: PluginRuntimeWorkbenchTab,
+    isActive: Boolean,
     nonce: Int,
-    machineId: String?,
-    machinesReady: Boolean,
-    mountWebView: Boolean,
+    gatewayUrl: String,
+    explicitMachineId: String?,
+    conversationId: String?,
+    initialPrompt: String?,
     themeParam: String,
     langParam: String,
+    webViewCache: WorkbenchWebViewCache,
     gatewayUrlProvider: () -> String?,
     authTokenProvider: () -> String?,
-    webViews: MutableMap<String, WebView>,
+    localWebViews: MutableMap<String, WebView>,
     onNavigationStateChanged: (Boolean, String?) -> Unit,
     onShowFileChooser: (ValueCallback<Array<Uri>>, Array<String>) -> Boolean,
     resolveUrl: suspend () -> String?,
@@ -713,38 +831,122 @@ private fun WorkbenchIframePane(
 ) {
     val colors = RokBotPalette
     val isZh = LocalIsChinese.current
-    var resolvedUrl by remember(tab.id) { mutableStateOf<String?>(null) }
-    var loading by remember(tab.id) { mutableStateOf(true) }
-    var pageCommitted by remember(tab.id) { mutableStateOf(false) }
+    val desiredTargetKey = remember(gatewayUrl, tab.pluginId, explicitMachineId, conversationId) {
+        buildWorkbenchTargetKey(
+            gatewayUrl = gatewayUrl,
+            pluginId = tab.pluginId,
+            explicitMachineId = explicitMachineId,
+            conversationId = conversationId
+        )
+    }
+    val initialCacheHit = remember(tab.id, desiredTargetKey, nonce) {
+        val entry = webViewCache.get(tab.id)
+        if (entry != null &&
+            entry.hasDispatchedLoad &&
+            entry.gatewayUrl == gatewayUrl &&
+            entry.targetKey == desiredTargetKey &&
+            nonce == 0
+        ) entry else null
+    }
+
+    var resolvedUrl by remember(tab.id) { mutableStateOf<String?>(initialCacheHit?.currentUrl) }
+    var loading by remember(tab.id) { mutableStateOf(initialCacheHit == null || !initialCacheHit.isLoaded) }
+    var pageCommitted by remember(tab.id) { mutableStateOf(initialCacheHit?.pageCommitted == true) }
     var errorMsg by remember(tab.id) { mutableStateOf<String?>(null) }
-    val targetKey = "${tab.id}|${machineId.orEmpty()}|$nonce|$machinesReady"
-    val webViewAlpha by animateFloatAsState(
-        targetValue = if (pageCommitted) 1f else 0f,
-        animationSpec = tween(durationMillis = 160),
-        label = "wb_webview_alpha"
+    var retryNonce by remember(tab.id) { mutableIntStateOf(0) }
+    var useCachedEntry by remember(tab.id, desiredTargetKey, nonce, retryNonce) {
+        mutableStateOf(
+            if (retryNonce > 0 || nonce > 0) null
+            else webViewCache.get(tab.id)?.takeIf {
+                it.hasDispatchedLoad &&
+                    it.gatewayUrl == gatewayUrl &&
+                    it.targetKey == desiredTargetKey
+            }
+        )
+    }
+    val latestOnNavChanged by rememberUpdatedState(onNavigationStateChanged)
+    val latestOnFileChooser by rememberUpdatedState(onShowFileChooser)
+    val latestThemeParam by rememberUpdatedState(themeParam)
+    val latestLangParam by rememberUpdatedState(langParam)
+    val latestGatewayUrlProvider by rememberUpdatedState(gatewayUrlProvider)
+    val latestAuthTokenProvider by rememberUpdatedState(authTokenProvider)
+    val latestIsZh by rememberUpdatedState(isZh)
+    val latestTargetKey by rememberUpdatedState(desiredTargetKey)
+    val latestGatewayUrl by rememberUpdatedState(gatewayUrl)
+
+    val loadKey = "$desiredTargetKey|$nonce|$retryNonce"
+    val coverAlpha by animateFloatAsState(
+        targetValue = if (pageCommitted) 0f else 1f,
+        animationSpec = tween(durationMillis = 120),
+        label = "wb_cover_alpha"
     )
 
-    LaunchedEffect(targetKey) {
-        if (!machinesReady) {
-            loading = true
+    // Wire mutable callbacks on cache hit immediately so live WebView notifies this composable
+    LaunchedEffect(useCachedEntry, initialPrompt, themeParam, langParam) {
+        val hit = useCachedEntry ?: return@LaunchedEffect
+        pageCommitted = hit.pageCommitted
+        loading = !hit.isLoaded
+        errorMsg = null
+        resolvedUrl = hit.currentUrl ?: "cached://${hit.targetKey}"
+        latestOnNavChanged(hit.canGoBack, hit.currentUrl)
+        val syncJs = "window.postMessage({type:'rokbot:theme',theme:'$themeParam',lang:'$langParam'},'*');"
+        runCatching {
+            hit.webView.setBackgroundColor(colors.bgPaper.toArgb())
+            hit.webView.evaluateJavascript(syncJs, null)
+        }
+        hit.lastThemeParam = themeParam
+        hit.lastLangParam = langParam
+        val prompt = initialPrompt?.takeIf { it.isNotBlank() }
+        if (prompt != null && prompt != hit.lastDeliveredPrompt) {
+            hit.lastDeliveredPrompt = prompt
+            val safePrompt = org.json.JSONObject.quote(prompt)
+            val prefillJs = "window.postMessage({type:'rokbot:prefill-prompt',prompt:$safePrompt,nonce:${System.currentTimeMillis()}},'*');"
+            runCatching { hit.webView.evaluateJavascript(prefillJs, null) }
+        }
+    }
+
+    LaunchedEffect(loadKey) {
+        val hit = webViewCache.get(tab.id)
+        if (nonce == 0 && retryNonce == 0 && hit != null &&
+            hit.hasDispatchedLoad &&
+            hit.gatewayUrl == gatewayUrl &&
+            hit.targetKey == desiredTargetKey
+        ) {
+            useCachedEntry = hit
             return@LaunchedEffect
         }
+        useCachedEntry = null
         loading = true
         pageCommitted = false
         errorMsg = null
         val url = runCatching { resolveUrl() }.getOrNull()
         if (url.isNullOrBlank()) {
-            errorMsg = if (themeParam.isNotEmpty()) {
+            errorMsg = if (isZh) {
+                "无法解析工作台地址，请确认 Host 已安装并启用该插件。"
+            } else {
                 "Unable to load workbench panel. Verify the plugin is installed and enabled on Host."
-            } else ""
+            }
+            pageCommitted = true
             loading = false
         } else {
             resolvedUrl = url
-            webViews[tab.id]?.loadUrl(url)
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(colors.bgPaper).imePadding()) {
+    // Safety fallback if onPageCommitVisible / onPageFinished stall on SSE streams
+    LaunchedEffect(resolvedUrl, retryNonce, nonce, useCachedEntry != null) {
+        if (resolvedUrl == null || useCachedEntry != null) return@LaunchedEffect
+        delay(2_500L)
+        if (!pageCommitted && errorMsg == null) {
+            pageCommitted = true
+        }
+        delay(2_500L)
+        if (loading && errorMsg == null) {
+            loading = false
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().clipToBounds().background(colors.bgPaper).imePadding()) {
         if (errorMsg != null) {
             Column(
                 modifier = Modifier.align(Alignment.Center).padding(28.dp),
@@ -753,7 +955,9 @@ private fun WorkbenchIframePane(
             ) {
                 Text(tr("工作台暂不可用", "Workbench Unavailable"), color = colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    tr("当前 Host 未安装或未启用该插件工作台，无法加载远程页面。", "This workbench plugin is not installed or enabled on the current Host."),
+                    errorMsg.orEmpty().ifBlank {
+                        tr("当前 Host 未安装或未启用该插件工作台，无法加载远程页面。", "This workbench plugin is not installed or enabled on the current Host.")
+                    },
                     color = colors.textMuted,
                     fontSize = 13.sp,
                     textAlign = TextAlign.Center
@@ -764,77 +968,300 @@ private fun WorkbenchIframePane(
                         shape = RoundedCornerShape(RokBotRadius.pill),
                         colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.accentText)
                     ) { Text(tr("前往插件管理", "Open Plugins")) }
-                    OutlinedButton(onClick = { errorMsg = null; resolvedUrl = null }, shape = RoundedCornerShape(RokBotRadius.pill)) {
+                    OutlinedButton(
+                        onClick = {
+                            errorMsg = null
+                            resolvedUrl = null
+                            useCachedEntry = null
+                            pageCommitted = false
+                            loading = true
+                            retryNonce += 1
+                        },
+                        shape = RoundedCornerShape(RokBotRadius.pill)
+                    ) {
                         Text(tr("重试", "Retry"))
                     }
                 }
             }
         } else {
             val url = resolvedUrl
-            if (url != null && mountWebView) {
+            if (url != null) {
                 AndroidView(
                     factory = { ctx ->
-                        webViews.getOrPut(tab.id) {
-                            WebView(ctx).apply {
+                        val existing = webViewCache.attachToContext(tab.id, ctx)
+                        val entry = if (existing != null) {
+                            existing
+                        } else {
+                            val wrapper = android.content.MutableContextWrapper(ctx)
+                            val callbacks = WorkbenchWebViewCallbacks()
+                            lateinit var holder: CachedWorkbenchEntry
+                            val wv = WebView(wrapper).apply {
                                 layoutParams = ViewGroup.LayoutParams(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.MATCH_PARENT
                                 )
+                                visibility = if (isActive) View.VISIBLE else View.GONE
                                 setBackgroundColor(colors.bgPaper.toArgb())
                                 settings.javaScriptEnabled = true
                                 settings.domStorageEnabled = true
+                                settings.databaseEnabled = true
+                                settings.cacheMode = WebSettings.LOAD_DEFAULT
+                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                settings.mediaPlaybackRequiresUserGesture = false
                                 settings.loadWithOverviewMode = true
                                 settings.useWideViewPort = true
                                 settings.allowContentAccess = true
                                 CookieManager.getInstance().setAcceptCookie(true)
                                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                                 WebViewDownloadHelper.attach(
-                                    context = ctx,
+                                    context = wrapper,
                                     webView = this,
-                                    gatewayUrlProvider = gatewayUrlProvider,
-                                    authTokenProvider = authTokenProvider,
-                                    isZh = isZh
+                                    gatewayUrlProvider = { latestGatewayUrlProvider() },
+                                    authTokenProvider = { latestAuthTokenProvider() },
+                                    isZh = latestIsZh
                                 )
                                 webChromeClient = object : WebChromeClient() {
+                                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                        callbacks.onProgressChanged?.invoke(newProgress)
+                                    }
+
                                     override fun onShowFileChooser(
                                         webView: WebView?,
                                         filePathCallback: ValueCallback<Array<Uri>>?,
                                         fileChooserParams: FileChooserParams?
                                     ): Boolean {
                                         val cb = filePathCallback ?: return false
-                                        return onShowFileChooser(cb, fileChooserParams?.acceptTypes ?: emptyArray())
+                                        return callbacks.onShowFileChooser?.invoke(
+                                            cb,
+                                            fileChooserParams?.acceptTypes ?: emptyArray()
+                                        ) ?: false
                                     }
                                 }
                                 webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): Boolean = false
+
                                     override fun onPageCommitVisible(view: WebView?, pageUrl: String?) {
-                                        pageCommitted = true
-                                        onNavigationStateChanged(view?.canGoBack() == true, pageUrl)
+                                        holder.pageCommitted = true
+                                        holder.canGoBack = view?.canGoBack() == true
+                                        if (!pageUrl.isNullOrBlank()) holder.currentUrl = pageUrl
+                                        callbacks.onPageCommitVisible?.invoke(pageUrl)
+                                        callbacks.onNavigationStateChanged?.invoke(holder.canGoBack, pageUrl)
                                     }
 
                                     override fun onPageFinished(view: WebView?, pageUrl: String?) {
-                                        loading = false
-                                        pageCommitted = true
-                                        onNavigationStateChanged(view?.canGoBack() == true, pageUrl)
-                                        val js = "window.postMessage({type:'rokbot:theme',theme:'$themeParam',lang:'$langParam'},'*');"
+                                        holder.isLoaded = true
+                                        holder.pageCommitted = true
+                                        holder.canGoBack = view?.canGoBack() == true
+                                        if (!pageUrl.isNullOrBlank()) holder.currentUrl = pageUrl
+                                        val js = "window.postMessage({type:'rokbot:theme',theme:'$latestThemeParam',lang:'$latestLangParam'},'*');"
                                         view?.evaluateJavascript(js, null)
                                         WebViewDownloadHelper.injectBlobInterceptor(view)
+                                        runCatching { CookieManager.getInstance().flush() }
+                                        callbacks.onPageFinished?.invoke(pageUrl)
+                                        callbacks.onNavigationStateChanged?.invoke(holder.canGoBack, pageUrl)
                                     }
 
                                     override fun doUpdateVisitedHistory(view: WebView?, pageUrl: String?, isReload: Boolean) {
-                                        onNavigationStateChanged(view?.canGoBack() == true, pageUrl)
+                                        holder.canGoBack = view?.canGoBack() == true
+                                        if (!pageUrl.isNullOrBlank()) holder.currentUrl = pageUrl
+                                        callbacks.onNavigationStateChanged?.invoke(holder.canGoBack, pageUrl)
+                                    }
+
+                                    override fun onReceivedError(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                        error: WebResourceError?
+                                    ) {
+                                        if (request?.isForMainFrame != true) return
+                                        val reqUrl = request.url?.toString().orEmpty()
+                                        val desc = error?.description?.toString().orEmpty()
+                                        if (reqUrl == "about:blank" || desc.contains("ERR_ABORTED", ignoreCase = true)) {
+                                            return
+                                        }
+                                        holder.isLoaded = false
+                                        holder.pageCommitted = true
+                                        callbacks.onError?.invoke(desc)
+                                    }
+
+                                    override fun onReceivedHttpError(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                        errorResponse: WebResourceResponse?
+                                    ) {
+                                        if (request?.isForMainFrame != true) return
+                                        val mime = errorResponse?.mimeType?.lowercase().orEmpty()
+                                        if (mime.contains("text/html")) return
+                                        val status = errorResponse?.statusCode ?: 500
+                                        if (status >= 400) {
+                                            holder.isLoaded = false
+                                            holder.pageCommitted = true
+                                            callbacks.onError?.invoke("HTTP $status")
+                                        }
+                                    }
+
+                                    override fun onRenderProcessGone(
+                                        view: WebView?,
+                                        detail: RenderProcessGoneDetail?
+                                    ): Boolean {
+                                        webViewCache.removeAndDestroy(tab.id)
+                                        localWebViews.remove(tab.id)
+                                        callbacks.onRenderProcessGone?.invoke()
+                                        return true
                                     }
                                 }
-                                loadUrl(url)
+                            }
+                            holder = CachedWorkbenchEntry(
+                                tabId = tab.id,
+                                contextWrapper = wrapper,
+                                webView = wv,
+                                callbacks = callbacks,
+                                gatewayUrl = latestGatewayUrl,
+                                pluginId = tab.pluginId,
+                                targetKey = latestTargetKey,
+                                lastThemeParam = latestThemeParam,
+                                lastLangParam = latestLangParam,
+                                lastDeliveredPrompt = initialPrompt?.takeIf { it.isNotBlank() }
+                            )
+                            webViewCache.put(holder)
+                            holder
+                        }
+                        localWebViews[tab.id] = entry.webView
+                        FrameLayout(ctx).apply {
+                            clipChildren = true
+                            clipToPadding = true
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            (entry.webView.parent as? ViewGroup)?.removeView(entry.webView)
+                            addView(
+                                entry.webView,
+                                FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                            )
+                            visibility = if (isActive) View.VISIBLE else View.GONE
+                        }
+                    },
+                    update = { container ->
+                        val entry = webViewCache.get(tab.id)
+                        val wv = (container.getChildAt(0) as? WebView)
+                            ?: entry?.webView
+                            ?: return@AndroidView
+                        if (wv.parent !== container) {
+                            (wv.parent as? ViewGroup)?.removeView(wv)
+                            container.removeAllViews()
+                            container.addView(
+                                wv,
+                                FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                            )
+                        }
+                        if (entry != null) {
+                            entry.callbacks.onProgressChanged = { newProgress ->
+                                if (newProgress >= 80 && !pageCommitted) {
+                                    entry.pageCommitted = true
+                                    pageCommitted = true
+                                }
+                                if (newProgress >= 100) {
+                                    entry.isLoaded = true
+                                    loading = false
+                                }
+                            }
+                            entry.callbacks.onPageCommitVisible = {
+                                pageCommitted = true
+                            }
+                            entry.callbacks.onPageFinished = {
+                                loading = false
+                                pageCommitted = true
+                            }
+                            entry.callbacks.onNavigationStateChanged = { canBack, pageUrl ->
+                                latestOnNavChanged(canBack, pageUrl)
+                            }
+                            entry.callbacks.onError = { desc ->
+                                loading = false
+                                pageCommitted = true
+                                errorMsg = desc.ifBlank {
+                                    if (latestIsZh) "工作台页面加载失败，请重试。" else "Failed to load workbench page."
+                                }
+                            }
+                            entry.callbacks.onRenderProcessGone = {
+                                loading = false
+                                pageCommitted = true
+                                errorMsg = if (latestIsZh) {
+                                    "工作台渲染进程已退出，请点击重试。"
+                                } else {
+                                    "Workbench renderer exited. Tap Retry."
+                                }
+                            }
+                            entry.callbacks.onShowFileChooser = { cb, types ->
+                                latestOnFileChooser(cb, types)
+                            }
+                        }
+
+                        val targetVis = if (isActive) View.VISIBLE else View.GONE
+                        if (container.visibility != targetVis) {
+                            container.visibility = targetVis
+                        }
+                        if (wv.visibility != targetVis) {
+                            wv.visibility = targetVis
+                        }
+
+                        // Skip reloading completely when reusing a warm cached WebView!
+                        val isWarmHit = useCachedEntry != null &&
+                            entry != null &&
+                            entry.hasDispatchedLoad &&
+                            entry.gatewayUrl == gatewayUrl &&
+                            entry.targetKey == desiredTargetKey &&
+                            nonce == 0 &&
+                            retryNonce == 0
+                        if (!isWarmHit && !url.startsWith("cached://")) {
+                            val loadTag = "$url|$nonce|$retryNonce"
+                            if (wv.tag != loadTag) {
+                                wv.tag = loadTag
+                                if (entry != null) {
+                                    entry.gatewayUrl = gatewayUrl
+                                    entry.targetKey = desiredTargetKey
+                                    entry.pageCommitted = false
+                                    entry.isLoaded = false
+                                    entry.hasDispatchedLoad = true
+                                    entry.currentUrl = url
+                                    entry.lastThemeParam = themeParam
+                                    entry.lastLangParam = langParam
+                                    entry.lastDeliveredPrompt = initialPrompt?.takeIf { it.isNotBlank() }
+                                }
+                                val hasTicket = runCatching { URI(url).rawQuery?.contains("ticket=") == true }.getOrDefault(false)
+                                val token = authTokenProvider()?.takeIf { it.isNotBlank() }
+                                val gw = gatewayUrlProvider()
+                                if (!hasTicket && token != null && WebViewDownloadHelper.shouldAttachBearerAuth(url, gw)) {
+                                    wv.loadUrl(url, mapOf("Authorization" to "Bearer $token"))
+                                } else {
+                                    wv.loadUrl(url)
+                                }
                             }
                         }
                     },
-                    modifier = Modifier.fillMaxSize().alpha(webViewAlpha)
+                    modifier = Modifier.fillMaxSize()
                 )
             }
-            if (loading) {
+            if (coverAlpha > 0.01f && isActive) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(colors.bgPaper.copy(alpha = coverAlpha))
+                )
+            }
+            // Only show native loading pill BEFORE pageCommitVisible so it NEVER overlaps #__agy_boot!
+            if (loading && !pageCommitted && isActive) {
                 Surface(
                     shape = RoundedCornerShape(RokBotRadius.pill),
-                    color = colors.bgPaper.copy(alpha = 0.92f),
+                    color = colors.bgPaper.copy(alpha = 0.94f),
                     modifier = Modifier.align(Alignment.Center)
                 ) {
                     Row(

@@ -19,6 +19,7 @@ struct WidgetStyleSettingsView: View {
 
     @State private var previewSize: PreviewSize = .medium
     @State private var previewDarkBackdrop: Bool = false
+    @State private var previewRotationStep: Int = 0
     @State private var installedWidgetCount: Int = 0
     @State private var installedSummary: String = ""
     @State private var showAddGuideSheet: Bool = false
@@ -39,19 +40,28 @@ struct WidgetStyleSettingsView: View {
         }
     }
 
-    private var previewSnapshot: WidgetDeckSnapshot {
+    private var basePreviewSnapshot: WidgetDeckSnapshot {
         if let stored = WidgetDeckSharedStore.load(), stored.isPaired, stored.items.count >= 2 {
             return stored
         }
         let local = WidgetDeckLocalBuilder.build(
             agents: session.home.agents,
             pinnedIds: session.home.settings.pinnedAgentIds,
-            isPaired: session.isPaired
+            isPaired: session.isPaired,
+            userTaskHints: session.lastUserTaskHints
         )
         if local.isPaired && local.items.count >= 2 {
             return local
         }
         return WidgetStylePalette.samplePreviewSnapshot(isChinese: isZh)
+    }
+
+    private var previewSnapshot: WidgetDeckSnapshot {
+        let base = basePreviewSnapshot
+        if base.items.count >= 2, base.items[0].tier != .attention {
+            return base.withRotation(offset: previewRotationStep, manual: true)
+        }
+        return base
     }
 
     var body: some View {
@@ -177,8 +187,8 @@ struct WidgetStyleSettingsView: View {
                     )
                     RokBotDivider()
                     toggleRow(
-                        title: L10n.t("空闲时自动轮换", "Auto-Rotate When Idle"),
-                        subtitle: L10n.t("无紧急待办时温和轮转前 3 个推荐 Bot", "Gently rotate top 3 Bots when nothing is urgent"),
+                        title: L10n.t("自动轮换焦点卡片", "Auto-Rotate Focus Card"),
+                        subtitle: L10n.t("多任务并行或空闲时自动轮换，也可轻触卡片指示点手动切换", "Rotates top Bots when multitasking or idle; tap dots on widget to switch anytime"),
                         isOn: Binding(
                             get: { style.autoRotate },
                             set: { val in
@@ -259,7 +269,7 @@ struct WidgetStyleSettingsView: View {
 
             Group {
                 if previewSize == .medium {
-                    previewMediumWidget(hero: hero, quickJump: snapshot.quickJump, palette: pal)
+                    previewMediumWidget(snapshot: snapshot, hero: hero, quickJump: snapshot.quickJump, palette: pal)
                 } else {
                     previewSmallWidget(items: Array(snapshot.items.prefix(4)), palette: pal)
                 }
@@ -279,6 +289,7 @@ struct WidgetStyleSettingsView: View {
 
     @ViewBuilder
     private func previewMediumWidget(
+        snapshot: WidgetDeckSnapshot,
         hero: WidgetDeckItem,
         quickJump: [WidgetDeckItem],
         palette pal: WidgetStyleHexPalette
@@ -307,19 +318,44 @@ struct WidgetStyleSettingsView: View {
                             .font(.system(size: isCompact ? 15 : 16, weight: .semibold))
                             .foregroundStyle(textPrimary)
                             .lineLimit(1)
-                        Text(hero.localizedReason(isChinese: isZh))
+                        Text(hero.displayReason(isChinese: isZh))
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(statusColor(hero.statusKind, palette: pal))
                             .lineLimit(1)
                     }
                     if style.showPreview {
-                        Text(hero.preview)
+                        Text(hero.displayPreview(isChinese: isZh))
                             .font(.system(size: isCompact ? 12 : 13))
                             .foregroundStyle(textSecondary)
                             .lineLimit(isCompact ? 1 : 2)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                if snapshot.items.count >= 2, snapshot.items.first?.tier != .attention {
+                    let total = min(3, snapshot.items.count)
+                    Button {
+                        RokBotHaptics.tick()
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            previewRotationStep = (previewRotationStep + 1) % total
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            ForEach(0..<total, id: \.self) { idx in
+                                Capsule()
+                                    .fill(idx == snapshot.rotationIndex ? textPrimary : Color(hex: pal.textMutedHex).opacity(0.6))
+                                    .frame(width: idx == snapshot.rotationIndex ? 10 : 4, height: 4)
+                            }
+                            Text("›")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(textSecondary)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 5)
+                        .background(tileBg, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 if style.showVoiceButton && hero.voiceEnabled {
                     Image(systemName: "mic.fill")
@@ -697,12 +733,7 @@ struct WidgetStyleSettingsView: View {
     }
 
     private func compactLabel(_ item: WidgetDeckItem) -> String {
-        switch item.statusKind {
-        case .pending: return isZh ? "待确认" : "Action"
-        case .running: return isZh ? "进行中" : "Active"
-        case .unread: return isZh ? "未读" : "Unread"
-        case .idle: return item.localizedReason(isChinese: isZh)
-        }
+        item.compactStatusLabel(isChinese: isZh)
     }
 
     private func statusColor(_ status: WidgetDeckStatusKind, palette pal: WidgetStyleHexPalette) -> Color {

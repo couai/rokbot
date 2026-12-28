@@ -765,7 +765,14 @@ export async function runDesktopSetupWizard(params: {
     const iconPath = resolveSetupIconPath(assetsDir);
 
     const win = new BrowserWindow({
-      title: mode === 'uninstall' ? '卸载 RokBot' : 'RokBot 安装',
+      title:
+        language === 'zh'
+          ? mode === 'uninstall'
+            ? '卸载 RokBot'
+            : 'RokBot 安装'
+          : mode === 'uninstall'
+            ? 'Uninstall RokBot'
+            : 'RokBot Setup',
       width: 688,
       height: 492,
       frame: false,

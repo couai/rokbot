@@ -14,9 +14,11 @@ on:
         description: 'Which platform groups to build'
         required: false
         type: choice
-        default: all
+        default: non-apple
         options:
+          - non-apple
           - all
+          - apple
           - desktop
           - mobile
           - web-host
@@ -74,8 +76,10 @@ jobs:
       ios_version: ${{ steps.meta.outputs.ios_version }}
       ios_build: ${{ steps.meta.outputs.ios_build }}
       build_web_host: ${{ steps.meta.outputs.build_web_host }}
-      build_desktop: ${{ steps.meta.outputs.build_desktop }}
-      build_mobile: ${{ steps.meta.outputs.build_mobile }}
+      build_win_linux: ${{ steps.meta.outputs.build_win_linux }}
+      build_macos: ${{ steps.meta.outputs.build_macos }}
+      build_android: ${{ steps.meta.outputs.build_android }}
+      build_ios: ${{ steps.meta.outputs.build_ios }}
       create_release: ${{ steps.meta.outputs.create_release }}
       publish_cf_r2: ${{ steps.meta.outputs.publish_cf_r2 }}
     steps:
@@ -101,23 +105,27 @@ jobs:
 
           if [ "$EVENT_NAME" = "push" ]; then
             TAG="$REF_NAME"
-            PLATFORMS="all"
+            PLATFORMS="non-apple"
             CREATE_REL="true"
             PUBLISH_CF_R2="true"
           else
             TAG="${INPUT_TAG:-v${DESKTOP_VER}}"
-            PLATFORMS="${INPUT_PLATFORMS:-all}"
+            PLATFORMS="${INPUT_PLATFORMS:-non-apple}"
             CREATE_REL="${INPUT_CREATE:-true}"
             PUBLISH_CF_R2="${INPUT_PUBLISH_CF_R2:-true}"
           fi
 
           BUILD_WEB_HOST="false"
-          BUILD_DESKTOP="false"
-          BUILD_MOBILE="false"
+          BUILD_WIN_LINUX="false"
+          BUILD_MACOS="false"
+          BUILD_ANDROID="false"
+          BUILD_IOS="false"
           case "$PLATFORMS" in
-            all) BUILD_WEB_HOST="true"; BUILD_DESKTOP="true"; BUILD_MOBILE="true" ;;
-            desktop) BUILD_DESKTOP="true" ;;
-            mobile) BUILD_MOBILE="true" ;;
+            non-apple) BUILD_WEB_HOST="true"; BUILD_WIN_LINUX="true"; BUILD_ANDROID="true" ;;
+            apple) BUILD_MACOS="true"; BUILD_IOS="true" ;;
+            all) BUILD_WEB_HOST="true"; BUILD_WIN_LINUX="true"; BUILD_MACOS="true"; BUILD_ANDROID="true"; BUILD_IOS="true" ;;
+            desktop) BUILD_WIN_LINUX="true"; BUILD_MACOS="true" ;;
+            mobile) BUILD_ANDROID="true"; BUILD_IOS="true" ;;
             web-host) BUILD_WEB_HOST="true" ;;
           esac
 
@@ -131,8 +139,10 @@ jobs:
             echo "ios_version=$IOS_VER"
             echo "ios_build=$IOS_BUILD"
             echo "build_web_host=$BUILD_WEB_HOST"
-            echo "build_desktop=$BUILD_DESKTOP"
-            echo "build_mobile=$BUILD_MOBILE"
+            echo "build_win_linux=$BUILD_WIN_LINUX"
+            echo "build_macos=$BUILD_MACOS"
+            echo "build_android=$BUILD_ANDROID"
+            echo "build_ios=$BUILD_IOS"
             echo "create_release=$CREATE_REL"
             echo "publish_cf_r2=$PUBLISH_CF_R2"
           } >> "$GITHUB_OUTPUT"
@@ -190,7 +200,7 @@ jobs:
   tailcat-binaries:
     name: Tailcat Helper (static cross-compiled binaries)
     needs: prepare
-    if: needs.prepare.outputs.build_web_host == 'true' || needs.prepare.outputs.build_desktop == 'true'
+    if: needs.prepare.outputs.build_web_host == 'true' || needs.prepare.outputs.build_win_linux == 'true' || needs.prepare.outputs.build_macos == 'true'
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 20
@@ -234,12 +244,16 @@ jobs:
   desktop-windows:
     name: Windows Desktop (x64 NSIS + ZIP)
     needs: prepare
-    if: needs.prepare.outputs.build_desktop == 'true'
+    if: needs.prepare.outputs.build_win_linux == 'true'
     runs-on: windows-latest
     continue-on-error: true
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tailcat/go.mod
+          cache-dependency-path: tailcat/go.sum
       - uses: pnpm/action-setup@v4
         with:
           version: 12.16.1
@@ -248,6 +262,14 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Cross-compile Windows rokbot-tailcat.exe
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p desktop/build/tailcat-win
+          (cd tailcat && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+            go build -trimpath -ldflags="-s -w" \
+            -o "$GITHUB_WORKSPACE/desktop/build/tailcat-win/rokbot-tailcat.exe" ./cmd/rokbot-tailcat)
       - name: Build protocol, design-tokens, web-ui & desktop main bundle
         shell: bash
         run: |
@@ -299,7 +321,7 @@ jobs:
   desktop-macos:
     name: macOS Desktop (${{ matrix.arch }})
     needs: prepare
-    if: needs.prepare.outputs.build_desktop == 'true'
+    if: needs.prepare.outputs.build_macos == 'true'
     runs-on: macos-15
     continue-on-error: true
     timeout-minutes: 45
@@ -368,7 +390,7 @@ jobs:
   desktop-linux:
     name: Linux Desktop (${{ matrix.arch }} AppImage + DEB)
     needs: prepare
-    if: needs.prepare.outputs.build_desktop == 'true'
+    if: needs.prepare.outputs.build_win_linux == 'true'
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 35
@@ -411,7 +433,7 @@ jobs:
   android:
     name: Android APK
     needs: prepare
-    if: needs.prepare.outputs.build_mobile == 'true'
+    if: needs.prepare.outputs.build_android == 'true'
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 35
@@ -442,6 +464,7 @@ jobs:
               --in app/build/outputs/apk/release/app-release-unsigned.apk \
               --out "../out-artifacts/RokBot-android-v${ANDROID_VER}-release-signed.apk" \
               --key-file "$TMP_KEY"
+            rm -f ../out-artifacts/*.idsig
           else
             echo "No ANDROID_SIGNING_JSON secret configured; uploading unsigned release APK and debug APK."
             cp -f app/build/outputs/apk/release/app-release-unsigned.apk \
@@ -461,7 +484,7 @@ jobs:
   ios:
     name: iOS IPA
     needs: prepare
-    if: needs.prepare.outputs.build_mobile == 'true'
+    if: needs.prepare.outputs.build_ios == 'true'
     runs-on: macos-15
     continue-on-error: true
     timeout-minutes: 40
@@ -523,7 +546,7 @@ jobs:
       - desktop-linux
       - android
       - ios
-    if: always()
+    if: always() && needs.prepare.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -541,6 +564,7 @@ jobs:
           merge-multiple: true
       - name: Generate SHA256SUMS.txt & bilingual release notes
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
           DESKTOP_VER: ${{ needs.prepare.outputs.desktop_version }}
           NOTES: ${{ github.event.inputs.release_notes || '' }}
@@ -550,7 +574,20 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-bundle release-meta
+          rm -f release-bundle/*.idsig
           ls -lh release-bundle/
+          EXTRA_MERGE_ARGS=()
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Found existing release $TAG; preserving already-uploaded assets (e.g. local macOS/iOS)."
+            gh release view "$TAG" --repo "$REPO" --json assets > release-meta/existing-assets.json || true
+            gh release download "$TAG" --repo "$REPO" -p SHA256SUMS.txt -O release-meta/existing-SHA256SUMS.txt 2>/dev/null || true
+            if [ -s release-meta/existing-assets.json ]; then
+              EXTRA_MERGE_ARGS+=(--existing-assets-json release-meta/existing-assets.json)
+            fi
+            if [ -s release-meta/existing-SHA256SUMS.txt ]; then
+              EXTRA_MERGE_ARGS+=(--existing-sums-file release-meta/existing-SHA256SUMS.txt)
+            fi
+          fi
           EXTRA_NOTES_ARGS=()
           NOTES_EN_FILE=""
           NOTES_ZH_FILE=""
@@ -608,6 +645,7 @@ jobs:
             --tag "$TAG" \
             --notes "$NOTES" \
             "${EXTRA_NOTES_ARGS[@]}" \
+            "${EXTRA_MERGE_ARGS[@]}" \
             --repo "$REPO"
           test -s release-meta/SHA256SUMS.txt
           cat release-meta/RELEASE_NOTES.md
@@ -657,19 +695,30 @@ jobs:
 
           mkdir -p cf-baselines
           echo "Fetching live CF update baselines for RBDELTA1 generation..."
+          HAS_SIGNED_APK="$(ls release-bundle/RokBot-android-*-signed.apk 2>/dev/null | head -n 1 || true)"
+          HAS_SIGNED_IPA="$(ls release-bundle/RokBot-ios-*-signed.ipa 2>/dev/null | head -n 1 || true)"
+          HAS_SIGNED_MAC_ZIP="$(ls release-bundle/RokBot-mac-arm64-*-signed.zip 2>/dev/null | head -n 1 || true)"
+          HAS_WIN_ZIP="$(ls release-bundle/RokBot-win-x64-*.zip 2>/dev/null | head -n 1 || true)"
+          HAS_LINUX_X64_AI="$(ls release-bundle/RokBot-linux-x64-*.AppImage 2>/dev/null | head -n 1 || true)"
           curl -fsSL "https://updates.rokbot.cosfoc.com/releases.json?t=$(date +%s)" -o cf-releases.json || true
           if [ -s cf-releases.json ]; then
+            HAS_SIGNED_APK="$HAS_SIGNED_APK" \
+            HAS_SIGNED_IPA="$HAS_SIGNED_IPA" \
+            HAS_SIGNED_MAC_ZIP="$HAS_SIGNED_MAC_ZIP" \
+            HAS_WIN_ZIP="$HAS_WIN_ZIP" \
+            HAS_LINUX_X64_AI="$HAS_LINUX_X64_AI" \
             node -e '
               const fs = require("fs");
               const data = JSON.parse(fs.readFileSync("cf-releases.json", "utf8"));
               const candidates = [
-                { plat: "android", ver: process.env.ANDROID_VER, url: data.android?.apkUrl || data.android?.url, skipMatch: (v) => v === data.android?.versionName },
-                { plat: "ios", ver: process.env.IOS_VER, url: data.ios?.ipaUrl || data.ios?.url, skipMatch: (v) => v === (data.ios?.version || data.ios?.versionName) },
-                { plat: "mac", ver: process.env.DESKTOP_VER, url: data.mac?.zipUrl, skipMatch: (v) => v === (data.mac?.version || data.mac?.versionName) },
-                { plat: "win", ver: process.env.DESKTOP_VER, url: data.win?.zipUrl, skipMatch: (v) => v === (data.win?.version || data.win?.versionName) },
-                { plat: "linux", ver: process.env.DESKTOP_VER, url: data.linux?.appImageUrl, skipMatch: (v) => v === (data.linux?.version || data.linux?.versionName) },
+                { enabled: Boolean(process.env.HAS_SIGNED_APK), plat: "android", ver: process.env.ANDROID_VER, url: data.android?.apkUrl || data.android?.url, skipMatch: (v) => v === data.android?.versionName },
+                { enabled: Boolean(process.env.HAS_SIGNED_IPA), plat: "ios", ver: process.env.IOS_VER, url: data.ios?.ipaUrl || data.ios?.url, skipMatch: (v) => v === (data.ios?.version || data.ios?.versionName) },
+                { enabled: Boolean(process.env.HAS_SIGNED_MAC_ZIP), plat: "mac", ver: process.env.DESKTOP_VER, url: data.mac?.zipUrl, skipMatch: (v) => v === (data.mac?.version || data.mac?.versionName) },
+                { enabled: Boolean(process.env.HAS_WIN_ZIP), plat: "win", ver: process.env.DESKTOP_VER, url: data.win?.zipUrl, skipMatch: (v) => v === (data.win?.version || data.win?.versionName) },
+                { enabled: Boolean(process.env.HAS_LINUX_X64_AI), plat: "linux", ver: process.env.DESKTOP_VER, url: data.linux?.appImageUrl, skipMatch: (v) => v === (data.linux?.version || data.linux?.versionName) },
               ];
               for (const c of candidates) {
+                if (!c.enabled) continue;
                 if (!c.url || !c.url.startsWith("https://")) continue;
                 if (c.skipMatch(c.ver)) continue;
                 const name = c.url.split("/").pop().split("?")[0];
@@ -749,6 +798,16 @@ jobs:
           if [ -n "$NOTES" ]; then
             printf '%s\n' "$NOTES" > cf-release-notes.md
             ARGS+=(--notes-file cf-release-notes.md)
+          elif [ -s "docs/releases/${TAG}.en.md" ] || [ -s "docs/releases/${TAG}.zh.md" ]; then
+            if [ -s "docs/releases/${TAG}.en.md" ]; then
+              ARGS+=(--notes-file "docs/releases/${TAG}.en.md" --notes-en-file "docs/releases/${TAG}.en.md")
+            fi
+            if [ -s "docs/releases/${TAG}.zh.md" ]; then
+              ARGS+=(--notes-zh-file "docs/releases/${TAG}.zh.md")
+              if [ ! -s "docs/releases/${TAG}.en.md" ]; then
+                ARGS+=(--notes-file "docs/releases/${TAG}.zh.md")
+              fi
+            fi
           else
             DESKTOP_VER="$DESKTOP_VER" TAG="$TAG" node -e '
               const fs = require("fs");
@@ -777,4 +836,5 @@ jobs:
             echo "No R2-eligible binaries found; skipping."
             exit 0
           fi
+          ARGS+=(--concurrency 4)
           node scripts/publish-cf-release.mjs "${ARGS[@]}"

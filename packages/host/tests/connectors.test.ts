@@ -174,7 +174,8 @@ describe('Connectors Engine, Local MCPs, Remote SSE MCP, OAuth Accounts & Permis
     });
     const globalResult = await server.connectors.executeTool('global-lan-mcp', 'ping', {});
     expect(globalResult.isError).toBeFalsy();
-    expect(calls).toEqual(['http://192.168.1.170:18790/mcp']);
+    // initialize (lazy MCP session bootstrap) + the tools/call itself
+    expect(calls).toEqual(['http://192.168.1.170:18790/mcp', 'http://192.168.1.170:18790/mcp']);
 
     server.connectors.installConnector({
       id: 'tenant-lan-mcp',
@@ -186,7 +187,7 @@ describe('Connectors Engine, Local MCPs, Remote SSE MCP, OAuth Accounts & Permis
     const tenantResult = await server.connectors.executeTool('tenant-lan-mcp', 'ping', {});
     expect(tenantResult.isError).toBe(true);
     expect(JSON.stringify(tenantResult.output)).toMatch(/SSRF blocked/);
-    expect(calls).toHaveLength(1);
+    expect(calls).toHaveLength(2);
   });
 
   it('discovers and executes remote HTTP/SSE MCP tools, manages OAuth accounts, and imports/exports rokbot-app packages', async () => {

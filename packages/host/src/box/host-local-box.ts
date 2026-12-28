@@ -6,7 +6,7 @@ import path from 'node:path';
 import { sha256Hex, uuid } from '../util/ids.js';
 import type { BoxdExecRequest, BoxdExecResult, BoxdFork } from './client.js';
 import { BoxdError } from './client.js';
-import { classifyShellCommandSafety, resolveHostSandboxMode, wrapCommandWithOsSandbox } from './os-sandbox.js';
+import { classifyShellCommandSafety, resolveHostSandboxMode, sandboxRuntimePath, wrapCommandWithOsSandbox } from './os-sandbox.js';
 import {
   clearHostGuiCapabilityCache,
   createHostOsDriver,
@@ -158,12 +158,15 @@ export function resolveLongestExistingRealPath(targetPath: string): string {
   const parts: string[] = [];
   let cur = abs;
   while (true) {
-    if (fs.existsSync(cur)) {
+    // existsSync follows links and mistakes a dangling link for an absent file.
+    // Never let mkdir/open follow such a link to create a target outside the root.
+    const st = fs.lstatSync(cur, { throwIfNoEntry: false });
+    if (st) {
       try {
-        const real = fs.realpathSync(cur);
+        const real = fs.realpathSync.native(cur);
         return parts.length > 0 ? path.join(real, ...parts.reverse()) : real;
       } catch {
-        return abs;
+        throw new BoxdError(403, 'path_forbidden', 'Access denied to unresolved filesystem entry');
       }
     }
     const parent = path.dirname(cur);
@@ -255,7 +258,6 @@ export class HostLocalBoxClient implements BoxClientLike {
     const rawRoots = [
       this.cfg.workspaceRoot,
       this.cfg.agentHomeDir,
-      os.tmpdir(),
       ...this.cfg.allowedRoots,
     ];
     const dedup = new Set<string>();
@@ -371,8 +373,11 @@ export class HostLocalBoxClient implements BoxClientLike {
     return real;
   }
 
-  private buildChildEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
-    const env: NodeJS.ProcessEnv = sanitizeHostChildEnv(process.env);
+  private buildChildEnv(extra: Record<string, string> | undefined, confined: boolean): NodeJS.ProcessEnv {
+    // A scoped child should not inherit Host credentials or a user-level startup script.
+    const env: NodeJS.ProcessEnv = confined
+      ? { PATH: process.env.PATH, LANG: process.env.LANG, LC_ALL: process.env.LC_ALL, TZ: process.env.TZ }
+      : sanitizeHostChildEnv(process.env);
     if (extra) {
       for (const [k, v] of Object.entries(extra)) {
         if (!SCRUBBED_HOST_ENV_KEYS.includes(k) && !/^ROKBOT_.*(KEY|SECRET|TOKEN|PASSWORD)$/i.test(k)) {
@@ -382,8 +387,53 @@ export class HostLocalBoxClient implements BoxClientLike {
     }
     env.ROKBOT_WORKSPACE = this.cfg.workspaceRoot;
     env.ROKBOT_BOX_MODE = 'host';
-    env.HOME = env.HOME || this.cfg.agentHomeDir;
+    if (confined) {
+      // Keep temporary files private to this agent. Ignore session overrides of these
+      // paths and dynamic loader variables that could affect the sandbox launcher.
+      const home = this.resolvePath('/home/box');
+      env.PATH = sandboxRuntimePath(env.PATH);
+      env.HOME = home;
+      env.TMPDIR = env.TMP = env.TEMP = home;
+      for (const key of Object.keys(env)) {
+        if (/^(?:DYLD_|LD_|GCONV_PATH$|GLIBC_TUNABLES$)/.test(key)) delete env[key];
+      }
+    } else {
+      env.HOME ||= this.cfg.agentHomeDir;
+    }
     return env;
+  }
+
+  /** All local launches, including managed jobs, use the same roots, environment and OS policy. */
+  prepareExec(req: BoxdExecRequest, opts: { managed?: boolean } = {}) {
+    const cwd = this.resolvePath(req.cwd?.trim() || this.cfg.workspaceRoot);
+    const argv = Array.isArray(req.cmd)
+      ? req.cmd.map(String)
+      : process.platform === 'win32'
+        ? [process.env.ComSpec || 'cmd.exe', '/c', req.cmd]
+        : ['/bin/sh', '-c', req.cmd];
+    if (!argv[0]) throw new BoxdError(400, 'bad_request', 'Empty command array');
+    const mode = req.sandbox ??
+      (resolveHostSandboxMode() === 'off' &&
+       process.env.ROKBOT_HOST_SANDBOX_AUTO_READONLY === '1' &&
+       typeof req.cmd === 'string' && classifyShellCommandSafety(req.cmd).readOnly
+        ? 'read-only'
+        : undefined);
+    // Roots were canonicalized when the client was created. Never follow a root
+    // replaced with a symlink between launches into a newly granted directory.
+    if (!this.cfg.fullFs && this.allowedRoots.some((r) => resolveLongestExistingRealPath(r) !== r)) {
+      throw new BoxdError(403, 'path_forbidden', 'Workspace access denied: allowed root changed');
+    }
+    const wrapped = wrapCommandWithOsSandbox(argv[0], argv.slice(1), {
+      mode,
+      workspaceRoot: this.resolvePath(this.cfg.workspaceRoot),
+      allowedRoots: this.allowedRoots,
+      blockedPaths: this.blockedPaths,
+      fullFs: this.cfg.fullFs,
+    });
+    const env = this.buildChildEnv(req.env, wrapped.applied);
+    // Managed jobs report spawn failure for an explicit nonexistent cwd.
+    if (!opts.managed || !req.cwd || cwd === this.resolvePath(this.cfg.workspaceRoot)) fs.mkdirSync(cwd, { recursive: true });
+    return { cmd: wrapped.cmd, args: wrapped.args, cwd, env };
   }
 
   async health(_authenticated = true, _timeoutMs = 2500): Promise<Record<string, unknown>> {
@@ -437,56 +487,22 @@ export class HostLocalBoxClient implements BoxClientLike {
       };
     }
 
-    let cwd = this.cfg.workspaceRoot;
-    if (req.cwd && req.cwd.trim()) {
-      cwd = this.resolvePath(req.cwd);
+    if (Array.isArray(req.cmd) && req.cmd.length === 0) {
+      return {
+        id,
+        stdout: '',
+        stderr: 'Empty command array',
+        stdoutBase64: false,
+        stderrBase64: false,
+        exitCode: -1,
+        signal: null,
+        timedOut: false,
+        cancelled: false,
+        truncated: false,
+        durationMs: Date.now() - started,
+      };
     }
-    fs.mkdirSync(cwd, { recursive: true });
-
-    const env = this.buildChildEnv(req.env);
-    let cmd: string;
-    let args: string[];
-    if (Array.isArray(req.cmd)) {
-      if (req.cmd.length === 0) {
-        return {
-          id,
-          stdout: '',
-          stderr: 'Empty command array',
-          stdoutBase64: false,
-          stderrBase64: false,
-          exitCode: -1,
-          signal: null,
-          timedOut: false,
-          cancelled: false,
-          truncated: false,
-          durationMs: Date.now() - started,
-        };
-      }
-      cmd = String(req.cmd[0]);
-      args = req.cmd.slice(1).map(String);
-    } else if (process.platform === 'win32') {
-      cmd = process.env.ComSpec || 'cmd.exe';
-      args = ['/c', String(req.cmd ?? '')];
-    } else {
-      cmd = '/bin/sh';
-      args = ['-c', String(req.cmd ?? '')];
-    }
-
-    const effectiveSandbox =
-      req.sandbox ??
-      (resolveHostSandboxMode() === 'off' &&
-      process.env.ROKBOT_HOST_SANDBOX_AUTO_READONLY === '1' &&
-      !Array.isArray(req.cmd) &&
-      classifyShellCommandSafety(String(req.cmd ?? '')).readOnly
-        ? 'read-only'
-        : undefined);
-    const wrapped = wrapCommandWithOsSandbox(cmd, args, {
-      mode: effectiveSandbox,
-      workspaceRoot: this.cfg.workspaceRoot,
-      allowedRoots: this.allowedRoots,
-    });
-    cmd = wrapped.cmd;
-    args = wrapped.args;
+    const { cmd, args, cwd, env } = this.prepareExec(req);
 
     return await new Promise<BoxdExecResult>((resolve) => {
       let stdoutBytes = 0;
@@ -631,33 +647,7 @@ export class HostLocalBoxClient implements BoxClientLike {
     const id = req.id?.trim() || `hexec-${uuid().slice(0, 12)}`;
     const started = Date.now();
     const timeoutMs = Math.max(100, Math.min(MAX_TIMEOUT_MS_LIMIT, req.timeoutMs ?? DEFAULT_TIMEOUT_MS));
-    let cwd = this.cfg.workspaceRoot;
-    if (req.cwd && req.cwd.trim()) {
-      cwd = this.resolvePath(req.cwd);
-    }
-    fs.mkdirSync(cwd, { recursive: true });
-
-    const env = this.buildChildEnv(req.env);
-    let cmd: string;
-    let args: string[];
-    if (Array.isArray(req.cmd)) {
-      cmd = String(req.cmd[0] ?? '');
-      args = req.cmd.slice(1).map(String);
-    } else if (process.platform === 'win32') {
-      cmd = process.env.ComSpec || 'cmd.exe';
-      args = ['/c', String(req.cmd ?? '')];
-    } else {
-      cmd = '/bin/sh';
-      args = ['-c', String(req.cmd ?? '')];
-    }
-
-    const wrappedStream = wrapCommandWithOsSandbox(cmd, args, {
-      mode: req.sandbox,
-      workspaceRoot: this.cfg.workspaceRoot,
-      allowedRoots: this.allowedRoots,
-    });
-    cmd = wrappedStream.cmd;
-    args = wrappedStream.args;
+    const { cmd, args, cwd, env } = this.prepareExec(req);
 
     const queue: Record<string, unknown>[] = [];
     let notify: (() => void) | null = null;
@@ -847,7 +837,7 @@ export class HostLocalBoxClient implements BoxClientLike {
     }
     const toRead = Math.min(safeLength, st.size - safeOffset);
     const buf = Buffer.alloc(toRead);
-    const fd = fs.openSync(resolved, 'r');
+    const fd = fs.openSync(resolved, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     try {
       fs.readSync(fd, buf, 0, toRead, safeOffset);
     } finally {
@@ -887,8 +877,7 @@ export class HostLocalBoxClient implements BoxClientLike {
       fs.mkdirSync(path.dirname(resolved), { recursive: true });
     }
     const safeOffset = Math.max(0, Math.floor(params.offset ?? 0));
-    const existed = fs.existsSync(resolved);
-    const fd = fs.openSync(resolved, existed ? 'r+' : 'w+');
+    const fd = fs.openSync(resolved, fs.constants.O_RDWR | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0));
     try {
       if (params.truncate) {
         fs.ftruncateSync(fd, safeOffset);

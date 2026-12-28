@@ -1338,7 +1338,12 @@ private fun BotMemorySheet(
 
     var content by remember(agentId) { mutableStateOf("") }
     var entries by remember(agentId) { mutableStateOf<List<dev.rokbot.app.data.model.BotMemoryEntry>>(emptyList()) }
-    var learnEnabled by remember(agentId) { mutableStateOf(true) }
+    var learnEnabled by remember(agentId) { mutableStateOf(false) }
+    var sharedMemoryAccess by remember(agentId) { mutableStateOf("read_write") }
+    var externalProviderEnabled by remember(agentId) { mutableStateOf(true) }
+    var externalProviderLabel by remember(agentId) { mutableStateOf<String?>(null) }
+    var budgetChars by remember(agentId) { mutableStateOf<Int?>(null) }
+    var usedChars by remember(agentId) { mutableStateOf<Int?>(null) }
     var readOnly by remember(agentId) { mutableStateOf(false) }
     var loading by remember(agentId) { mutableStateOf(true) }
     var saving by remember(agentId) { mutableStateOf(false) }
@@ -1354,7 +1359,12 @@ private fun BotMemorySheet(
             .onSuccess { mem ->
                 content = mem.resolvedContent
                 entries = mem.allEntries
-                learnEnabled = mem.learnEnabled
+                learnEnabled = mem.policy?.learnEnabled ?: mem.learnEnabled
+                sharedMemoryAccess = mem.policy?.sharedMemoryAccess ?: "read_write"
+                externalProviderEnabled = mem.policy?.externalProviderEnabled ?: true
+                externalProviderLabel = mem.externalProviderLabel?.takeIf { it.isNotBlank() } ?: mem.externalProviderKind
+                budgetChars = mem.budgetChars
+                usedChars = mem.usedChars
                 readOnly = mem.readOnly
             }
             .onFailure { err ->
@@ -1383,6 +1393,8 @@ private fun BotMemorySheet(
         } else null,
         loadError = loadError,
         memoryEntries = entries,
+        budgetChars = budgetChars,
+        usedChars = usedChars,
         learnEnabled = learnEnabled,
         onToggleLearnEnabled = { next ->
             learnEnabled = next
@@ -1393,6 +1405,34 @@ private fun BotMemorySheet(
                         learnEnabled = !next
                         haptics.reject()
                         context.detailToast(if (isZh) "切换自动学习失败" else "Failed to toggle auto-learn")
+                    }
+            }
+        },
+        sharedMemoryAccess = sharedMemoryAccess,
+        onChangeSharedMemoryAccess = { next ->
+            val prev = sharedMemoryAccess
+            sharedMemoryAccess = next
+            scope.launch {
+                runCatching { repository.api.updateAgentMemoryPolicy(agentId, sharedMemoryAccess = next) }
+                    .onSuccess { sharedMemoryAccess = it.sharedMemoryAccess }
+                    .onFailure {
+                        sharedMemoryAccess = prev
+                        haptics.reject()
+                        context.detailToast(if (isZh) "更新全局记忆权限失败" else "Failed to update shared memory policy")
+                    }
+            }
+        },
+        externalProviderEnabled = externalProviderEnabled,
+        externalProviderLabel = externalProviderLabel,
+        onToggleExternalProviderEnabled = { next ->
+            externalProviderEnabled = next
+            scope.launch {
+                runCatching { repository.api.updateAgentMemoryPolicy(agentId, externalProviderEnabled = next) }
+                    .onSuccess { externalProviderEnabled = it.externalProviderEnabled }
+                    .onFailure {
+                        externalProviderEnabled = !next
+                        haptics.reject()
+                        context.detailToast(if (isZh) "切换外部插件失败" else "Failed to toggle external provider")
                     }
             }
         },

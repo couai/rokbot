@@ -1230,6 +1230,8 @@ private fun VoiceCallSessionContent(
     val audioTrackRef = remember { mutableStateOf<AudioTrack?>(null) }
     val mediaPlayerRef = remember { mutableStateOf<MediaPlayer?>(null) }
     val mp3PlaybackJobRef = remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val remoteHangupEndingRef = remember { mutableStateOf<String?>(null) }
+    val remoteHangupJobRef = remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     val audioQueueGate = remember { VoiceAudioQueueGate() }
     val cancelledResponseTracker = remember { VoiceCancelledResponseTracker() }
     val audioChunkQueue = remember { Channel<QueuedVoiceAudioChunk>(Channel.UNLIMITED) }
@@ -1490,20 +1492,6 @@ private fun VoiceCallSessionContent(
         return okCreate && okResp
     }
 
-    fun sendPlaybackDoneIfNeeded(webSocket: WebSocket?) {
-        val itemId = currentResponseItemIdRef.value
-        if (!itemId.isNullOrBlank() && webSocket != null) {
-            runCatching {
-                webSocket.send(
-                    buildJsonObject {
-                        put("type", "response.playback.done")
-                        put("item_id", itemId)
-                    }.toString()
-                )
-            }
-        }
-    }
-
     fun recordCallReceiptOnce(ending: String) {
         if (receiptRecorded) return
         if (liveTurns.isEmpty() && elapsedSec <= 0) return
@@ -1530,8 +1518,65 @@ private fun VoiceCallSessionContent(
         )
     }
 
+    fun finalizeRemoteHangup(ending: String = "agent-ended", showToast: Boolean = true) {
+        if (userEndedCall) return
+        userEndedCall = true
+        remoteHangupJobRef.value?.cancel()
+        remoteHangupJobRef.value = null
+        remoteHangupEndingRef.value = null
+        phase = VoiceCallPhase.ENDING
+        activity = VoiceCallActivity.QUIET
+        commitPendingAssistantTranscriptIfNeeded()
+        scope.launch(Dispatchers.IO) { playVoiceCallChime(isConnect = false) }
+        stopActivePlayback()
+        runCatching {
+            wsRef.value?.close(
+                1000,
+                if (ending == "agent-ended") "Ended by assistant" else "Remote closed"
+            )
+        }
+        wsRef.value = null
+        VoiceCallService.stop(context)
+        recordCallReceiptOnce(ending = ending)
+        if (showToast && ending == "agent-ended") {
+            val botName = currentAgent.name
+            val msg = if (isZh) "$botName 已挂断通话" else "$botName ended the call"
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
+        controller.minimizeSheet()
+        latestOnDismiss()
+    }
+
+    fun sendPlaybackDoneIfNeeded(webSocket: WebSocket?) {
+        val itemId = currentResponseItemIdRef.value
+        if (!itemId.isNullOrBlank() && webSocket != null) {
+            runCatching {
+                webSocket.send(
+                    buildJsonObject {
+                        put("type", "response.playback.done")
+                        put("item_id", itemId)
+                    }.toString()
+                )
+            }
+        }
+        val pendingEnding = remoteHangupEndingRef.value
+        if (pendingEnding != null) {
+            remoteHangupJobRef.value?.cancel()
+            remoteHangupJobRef.value = scope.launch(Dispatchers.Main) {
+                delay(200L)
+                finalizeRemoteHangup(
+                    ending = pendingEnding,
+                    showToast = pendingEnding == "agent-ended"
+                )
+            }
+        }
+    }
+
     fun triggerHangup() {
         if (userEndedCall) return
+        remoteHangupJobRef.value?.cancel()
+        remoteHangupJobRef.value = null
+        remoteHangupEndingRef.value = null
         userEndedCall = true
         phase = VoiceCallPhase.ENDING
         activity = VoiceCallActivity.QUIET
@@ -2311,6 +2356,27 @@ private fun VoiceCallSessionContent(
                                             handleTransferredEvent(toId, toName, greeting)
                                         }
                                     }
+                                    "voice.ended" -> {
+                                        val endedBy = obj["endedBy"]?.jsonPrimitive?.contentOrNull ?: "agent"
+                                        val ending = if (endedBy == "agent") "agent-ended" else "remote-closed"
+                                        val waitForPlayback = obj["waitForPlayback"]?.jsonPrimitive?.booleanOrNull ?: true
+                                        commitPendingAssistantTranscriptIfNeeded()
+                                        remoteHangupEndingRef.value = ending
+                                        remoteHangupJobRef.value?.cancel()
+                                        val audioStillPlaying = activity == VoiceCallActivity.AGENT_SPEAKING ||
+                                            mediaPlayerRef.value != null ||
+                                            mp3PlaybackJobRef.value?.isActive == true ||
+                                            !audioChunkQueue.isEmpty ||
+                                            !pcmChunkQueue.isEmpty
+                                        val delayMs = if (waitForPlayback && audioStillPlaying) 15_000L else 200L
+                                        remoteHangupJobRef.value = scope.launch(Dispatchers.Main) {
+                                            delay(delayMs)
+                                            finalizeRemoteHangup(
+                                                ending = ending,
+                                                showToast = ending == "agent-ended"
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2335,14 +2401,27 @@ private fun VoiceCallSessionContent(
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                         scope.launch(Dispatchers.Main) {
                             if (userEndedCall) return@launch
+                            val pendingEnding = remoteHangupEndingRef.value
+                            if (pendingEnding != null) {
+                                val audioStillPlaying = activity == VoiceCallActivity.AGENT_SPEAKING ||
+                                    mediaPlayerRef.value != null ||
+                                    mp3PlaybackJobRef.value?.isActive == true ||
+                                    !audioChunkQueue.isEmpty ||
+                                    !pcmChunkQueue.isEmpty
+                                if (!audioStillPlaying) {
+                                    finalizeRemoteHangup(
+                                        ending = pendingEnding,
+                                        showToast = pendingEnding == "agent-ended"
+                                    )
+                                }
+                                return@launch
+                            }
                             activity = VoiceCallActivity.QUIET
                             if (code != 1000 && reconnectAttempt < 2) {
                                 phase = VoiceCallPhase.RECONNECTING
                                 reconnectAttempt += 1
                             } else if (phase != VoiceCallPhase.FAILED) {
-                                phase = VoiceCallPhase.ENDING
-                                recordCallReceiptOnce(ending = "remote-closed")
-                                latestOnDismiss()
+                                finalizeRemoteHangup(ending = "remote-closed", showToast = false)
                             }
                         }
                     }
@@ -2364,6 +2443,9 @@ private fun VoiceCallSessionContent(
         }
 
         onDispose {
+            remoteHangupJobRef.value?.cancel()
+            remoteHangupJobRef.value = null
+            remoteHangupEndingRef.value = null
             wsJob.cancel()
             audioQueueGate.advanceGeneration()
             cancelledResponseTracker.reset()
@@ -2410,17 +2492,18 @@ private fun VoiceCallSessionContent(
             withContext(Dispatchers.IO) {
                 streamMicPcmWithEffects(
                     sampleRate = sampleRate,
-                    isMutedProvider = { isMuted },
+                    isMutedProvider = { isMuted || remoteHangupEndingRef.value != null },
                     onLevel = { lvl, frameMs ->
+                        val effectiveMuted = isMuted || remoteHangupEndingRef.value != null
                         val botSpeaking = activity == VoiceCallActivity.AGENT_SPEAKING ||
                             mediaPlayerRef.value != null ||
                             mp3PlaybackJobRef.value?.isActive == true ||
                             !pcmChunkQueue.isEmpty
-                        val vadResult = vadRef.onAudioFrame(lvl, frameMs, isMuted, isBotSpeaking = botSpeaking)
+                        val vadResult = vadRef.onAudioFrame(lvl, frameMs, effectiveMuted, isBotSpeaking = botSpeaking)
                         scope.launch(Dispatchers.Main) {
                             micRmsLevel = lvl
                             hasUncommittedSpeech = vadRef.hasUncommittedSpeech
-                            if (activity == VoiceCallActivity.CALLER_SPEAKING || (!isMuted && vadRef.isSpeechActive)) {
+                            if (activity == VoiceCallActivity.CALLER_SPEAKING || (!effectiveMuted && vadRef.isSpeechActive)) {
                                 pushWaveformSample(lvl)
                             }
                             if (vadResult.speechStarted) {
@@ -2433,7 +2516,7 @@ private fun VoiceCallSessionContent(
                                 activity = VoiceCallActivity.CALLER_SPEAKING
                             } else if (vadResult.speechStoppedCommit) {
                                 commitVoiceAudioBuffer(manual = false)
-                            } else if ((isMuted || (!vadRef.isSpeechActive && lvl <= 0.03f)) &&
+                            } else if ((effectiveMuted || (!vadRef.isSpeechActive && lvl <= 0.03f)) &&
                                 activity == VoiceCallActivity.CALLER_SPEAKING
                             ) {
                                 activity = VoiceCallActivity.QUIET
@@ -2441,12 +2524,14 @@ private fun VoiceCallSessionContent(
                         }
                     },
                     onChunk = { chunk ->
-                        val b64 = Base64.encodeToString(chunk, Base64.NO_WRAP)
-                        val frame = buildJsonObject {
-                            put("type", "input_audio_buffer.append")
-                            put("audio", b64)
-                        }.toString()
-                        ws.send(frame)
+                        if (remoteHangupEndingRef.value == null) {
+                            val b64 = Base64.encodeToString(chunk, Base64.NO_WRAP)
+                            val frame = buildJsonObject {
+                                put("type", "input_audio_buffer.append")
+                                put("audio", b64)
+                            }.toString()
+                            ws.send(frame)
+                        }
                     }
                 )
             }

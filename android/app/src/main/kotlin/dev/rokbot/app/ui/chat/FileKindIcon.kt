@@ -1,6 +1,7 @@
 package dev.rokbot.app.ui.chat
 
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -95,75 +96,87 @@ fun FileKindIcon(
         modifier = modifier.size(size),
         contentAlignment = Alignment.Center
     ) {
-        Canvas(modifier = Modifier.size(size)) {
-            val w = this.size.width
-            val h = this.size.height
-            val docL = w * 0.14f
-            val docR = w * 0.86f
-            val docT = h * 0.08f
-            val docB = h * 0.92f
-            val fold = w * 0.24f
-            val r = w * 0.11f
+        Spacer(
+            modifier = Modifier
+                .size(size)
+                .drawWithCache {
+                    val w = this.size.width
+                    val h = this.size.height
+                    val docL = w * 0.14f
+                    val docR = w * 0.86f
+                    val docT = h * 0.08f
+                    val docB = h * 0.92f
+                    val fold = w * 0.24f
+                    val r = w * 0.11f
 
-            val pagePath = Path().apply {
-                moveTo(docL + r, docT)
-                lineTo(docR - fold, docT)
-                lineTo(docR, docT + fold)
-                lineTo(docR, docB - r)
-                quadraticTo(docR, docB, docR - r, docB)
-                lineTo(docL + r, docB)
-                quadraticTo(docL, docB, docL, docB - r)
-                lineTo(docL, docT + r)
-                quadraticTo(docL, docT, docL + r, docT)
-                close()
-            }
-            drawPath(path = pagePath, color = kind.surfaceTint)
-            drawPath(
-                path = pagePath,
-                color = kind.accent.copy(alpha = 0.28f),
-                style = Stroke(width = (1.1f * scaleFactor).dp.toPx())
-            )
+                    val pagePath = Path().apply {
+                        moveTo(docL + r, docT)
+                        lineTo(docR - fold, docT)
+                        lineTo(docR, docT + fold)
+                        lineTo(docR, docB - r)
+                        quadraticTo(docR, docB, docR - r, docB)
+                        lineTo(docL + r, docB)
+                        quadraticTo(docL, docB, docL, docB - r)
+                        lineTo(docL, docT + r)
+                        quadraticTo(docL, docT, docL + r, docT)
+                        close()
+                    }
+                    val pageStroke = Stroke(width = (1.1f * scaleFactor).dp.toPx())
+                    val pageStrokeColor = kind.accent.copy(alpha = 0.28f)
 
-            // Dog-ear folded corner
-            val cornerPath = Path().apply {
-                moveTo(docR - fold, docT)
-                lineTo(docR - fold, docT + fold - (r * 0.35f))
-                quadraticTo(docR - fold, docT + fold, docR - fold + (r * 0.35f), docT + fold)
-                lineTo(docR, docT + fold)
-                close()
-            }
-            drawPath(path = cornerPath, color = kind.foldTint)
+                    // Dog-ear folded corner
+                    val cornerPath = Path().apply {
+                        moveTo(docR - fold, docT)
+                        lineTo(docR - fold, docT + fold - (r * 0.35f))
+                        quadraticTo(docR - fold, docT + fold, docR - fold + (r * 0.35f), docT + fold)
+                        lineTo(docR, docT + fold)
+                        close()
+                    }
 
-            // Subtle colored ribbon pill near bottom of page
-            val pillW = (docR - docL) * 0.82f
-            val pillH = h * 0.28f
-            val pillL = (w - pillW) * 0.5f
-            val pillT = docB - pillH - h * 0.10f
-            drawRoundRect(
-                color = kind.accent,
-                topLeft = Offset(pillL, pillT),
-                size = Size(pillW, pillH),
-                cornerRadius = CornerRadius(pillH * 0.32f, pillH * 0.32f)
-            )
+                    // Subtle colored ribbon pill near bottom of page
+                    val pillW = (docR - docL) * 0.82f
+                    val pillH = h * 0.28f
+                    val pillL = (w - pillW) * 0.5f
+                    val pillT = docB - pillH - h * 0.10f
+                    val pillTopLeft = Offset(pillL, pillT)
+                    val pillSize = Size(pillW, pillH)
+                    val pillCorner = CornerRadius(pillH * 0.32f, pillH * 0.32f)
 
-            // Decorative subtle lines or icon accent at top-left
-            val lineColor = kind.accent.copy(alpha = 0.45f)
-            val strokeW = (1.4f * scaleFactor).dp.toPx()
-            drawLine(
-                color = lineColor,
-                start = Offset(docL + w * 0.12f, docT + h * 0.24f),
-                end = Offset(docR - fold - w * 0.06f, docT + h * 0.24f),
-                strokeWidth = strokeW,
-                cap = StrokeCap.Round
-            )
-            drawLine(
-                color = lineColor,
-                start = Offset(docL + w * 0.12f, docT + h * 0.36f),
-                end = Offset(docR - w * 0.14f, docT + h * 0.36f),
-                strokeWidth = strokeW,
-                cap = StrokeCap.Round
-            )
-        }
+                    // Decorative subtle lines or icon accent at top-left
+                    val lineColor = kind.accent.copy(alpha = 0.45f)
+                    val strokeW = (1.4f * scaleFactor).dp.toPx()
+                    val line1Start = Offset(docL + w * 0.12f, docT + h * 0.24f)
+                    val line1End = Offset(docR - fold - w * 0.06f, docT + h * 0.24f)
+                    val line2Start = Offset(docL + w * 0.12f, docT + h * 0.36f)
+                    val line2End = Offset(docR - w * 0.14f, docT + h * 0.36f)
+
+                    onDrawBehind {
+                        drawPath(path = pagePath, color = kind.surfaceTint)
+                        drawPath(path = pagePath, color = pageStrokeColor, style = pageStroke)
+                        drawPath(path = cornerPath, color = kind.foldTint)
+                        drawRoundRect(
+                            color = kind.accent,
+                            topLeft = pillTopLeft,
+                            size = pillSize,
+                            cornerRadius = pillCorner
+                        )
+                        drawLine(
+                            color = lineColor,
+                            start = line1Start,
+                            end = line1End,
+                            strokeWidth = strokeW,
+                            cap = StrokeCap.Round
+                        )
+                        drawLine(
+                            color = lineColor,
+                            start = line2Start,
+                            end = line2End,
+                            strokeWidth = strokeW,
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+        )
 
         val labelSize = (8.5f * scaleFactor).coerceIn(6.5f, 14f).sp
         Text(

@@ -118,7 +118,15 @@ describe('Mode-aware prompts, tool schemas & descriptions across box modes and l
     expect(assembled.prompt).toContain('/home/box');
     expect(assembled.prompt).toContain('box_browser_navigate');
     expect(assembled.prompt).toContain('rokbot-office');
-    expect(assembled.prompt).toContain('rokbot://app/v1/computer/<agentId>');
+    expect(assembled.prompt).toContain('load_skill({ skillId: "rokbot-app-ui" })');
+    expect(assembled.prompt).not.toContain('rokbot://app/v1/computer/<agentId>');
+    const uiSkillRes = await ctx.server.kernel.tools.execute('main', ctx.adminUser.id, 'load_skill', {
+      skillId: 'rokbot-app-ui',
+    });
+    expect(uiSkillRes.isError).toBeFalsy();
+    const uiSkillContent = String((uiSkillRes.output as { content?: string }).content ?? '');
+    expect(uiSkillContent).toContain('rokbot://app/v1/computer/<agentId>');
+    expect(uiSkillContent).toContain('`main`');
 
     const tools = ctx.server.kernel.tools.getToolsForAgent('main', { userId: ctx.adminUser.id });
     const names = tools.map((t) => t.name);
@@ -223,6 +231,13 @@ describe('Mode-aware prompts, tool schemas & descriptions across box modes and l
     expect(baseSection).not.toContain('rokbot-office');
     expect(baseSection).not.toContain('rokbot-stealth');
     expect(baseSection).not.toContain('[打开电脑](rokbot://app/v1/computer/<agentId>)');
+    const noneUiSkillRes = await ctx.server.kernel.tools.execute('main', ctx.adminUser.id, 'load_skill', {
+      skillId: 'rokbot-app-ui',
+    });
+    expect(noneUiSkillRes.isError).toBeFalsy();
+    const noneUiContent = String((noneUiSkillRes.output as { content?: string }).content ?? '');
+    expect(noneUiContent).not.toContain('rokbot://app/v1/computer/<agentId>');
+    expect(noneUiContent).toContain('rokbot://app/v1/voice/<agentId>');
     expect(baseSection).toContain('render_pdf');
     expect(baseSection).toContain('canvas_create');
     expect(assembled.prompt).toContain('boxMode=none');

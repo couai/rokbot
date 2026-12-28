@@ -3,6 +3,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CodingWorkbenchView } from '@/components/coding-workbench';
+import { useSessionStore } from '@/stores/session-store';
 import { DESKTOP_BRIDGE_VERSION } from '@/transport/desktop-bridge';
 
 describe('CodingWorkbenchView', () => {
@@ -12,6 +13,7 @@ describe('CodingWorkbenchView', () => {
   });
 
   it('shows desktop-only notice in plain browser', () => {
+    useSessionStore.setState({ lang: 'zh-CN', localeMode: 'zh-CN' });
     render(<CodingWorkbenchView />);
     expect(screen.getByTestId('coding-workbench-desktop-only')).toBeInTheDocument();
     expect(screen.getByText(/需在桌面端使用/)).toBeInTheDocument();

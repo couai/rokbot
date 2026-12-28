@@ -701,6 +701,16 @@ export const VoiceRealtimeServerEventSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     event_id: z.string(),
+    type: z.literal('voice.ended'),
+    callId: z.string().optional(),
+    agentId: z.string().optional(),
+    endedBy: z.enum(['agent', 'user', 'system']).optional(),
+    reason: z.string().optional(),
+    waitForPlayback: z.boolean().optional(),
+    item_id: z.string().optional(),
+  }),
+  z.object({
+    event_id: z.string(),
     type: z.literal('error'),
     error: z.object({
       type: z.string(),

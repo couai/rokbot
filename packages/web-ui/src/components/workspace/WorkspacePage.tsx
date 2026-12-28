@@ -937,7 +937,10 @@ export const WorkspacePage: React.FC = () => {
                 data-testid="mobile-pane-list"
                 data-active={mobileView === 'list' ? 'true' : 'false'}
                 aria-hidden={mobileView !== 'list' || undefined}
-                style={{ transform: listTransform }}
+                style={{
+                  transform: listTransform,
+                  contentVisibility: !isSwipingHorizontal && mobileView !== 'list' ? 'hidden' : undefined,
+                }}
                 className={`absolute inset-0 z-10 w-full h-full bg-[var(--rok-bg-paper)] ${paneMotionCls} ${
                   mobileView !== 'list' ? 'pointer-events-none' : ''
                 }`}
@@ -987,7 +990,10 @@ export const WorkspacePage: React.FC = () => {
                   data-testid="mobile-pane-chat"
                   data-active={mobileView === 'chat' ? 'true' : 'false'}
                   aria-hidden={mobileView !== 'chat' || undefined}
-                  style={{ transform: chatTransform }}
+                  style={{
+                    transform: chatTransform,
+                    contentVisibility: !isSwipingHorizontal && mobileView !== 'chat' ? 'hidden' : undefined,
+                  }}
                   className={`absolute inset-0 z-20 w-full h-full flex flex-col bg-[var(--rok-bg-paper)] shadow-[-8px_0_24px_rgba(0,0,0,0.08)] ${paneMotionCls} ${
                     mobileView !== 'chat' ? 'pointer-events-none' : ''
                   }`}
@@ -1002,7 +1008,10 @@ export const WorkspacePage: React.FC = () => {
                   data-testid="mobile-pane-detail"
                   data-active={mobileView === 'detail' ? 'true' : 'false'}
                   aria-hidden={mobileView !== 'detail' || undefined}
-                  style={{ transform: detailTransform }}
+                  style={{
+                    transform: detailTransform,
+                    contentVisibility: !isSwipingHorizontal && mobileView !== 'detail' ? 'hidden' : undefined,
+                  }}
                   className={`absolute inset-0 z-30 w-full h-full bg-[var(--rok-bg-paper)] shadow-[-8px_0_24px_rgba(0,0,0,0.1)] ${paneMotionCls} ${
                     mobileView !== 'detail' ? 'pointer-events-none' : ''
                   }`}

@@ -179,4 +179,36 @@ struct VoiceCallAECEchoGuardTests {
         #expect(engine.userTranscript == "停一下")
         #expect(engine.recordedTurns.contains { $0.speaker == "user" && $0.text == "停一下" })
     }
+
+    @MainActor
+    @Test("voice.ended waits for MP3 drain, suppresses mic upload, and finishes with agent-ended receipt")
+    func voiceEndedWaitsForMP3DrainAndEndsCleanly() async throws {
+        let engine = VoiceCallEngine(http: RokBotHTTPClient())
+        var events: [[String: Any]] = []
+        engine.onOutboundEventForTesting = { events.append($0) }
+        engine.mp3PlaybackFactoryForTesting = { _ in true }
+        engine.setCallIdentityForTesting(agentId: "bot-1", callId: "call-end-1", state: .listening)
+
+        let mp3B64 = Data([0x49, 0x44, 0x33, 0x01]).base64EncodedString()
+        engine.handleServerJSON(#"{"type":"response.created","response":{"id":"resp-bye"}}"#)
+        engine.handleServerJSON(#"{"type":"response.audio_transcript.delta","response_id":"resp-bye","item_id":"item-bye","delta":"拜拜"}"#)
+        engine.handleServerJSON(#"{"type":"response.audio.mp3","response_id":"resp-bye","item_id":"item-bye","audio":"\#(mp3B64)"}"#)
+        engine.handleServerJSON(#"{"type":"response.done","response":{"id":"resp-bye"}}"#)
+        engine.handleServerJSON(#"{"type":"voice.ended","callId":"call-end-1","agentId":"bot-1","endedBy":"agent","reason":"caller_said_bye","waitForPlayback":true,"item_id":"item-bye"}"#)
+
+        // While farewell audio is still playing, call stays active and mic upload is suppressed
+        #expect(engine.state == .botSpeaking)
+        let uploadedDuringDrain = engine.handleCapturedMicAudio(rms: 0.45, pcmData: makeDummyPCM16Data(), nowMs: 2_000)
+        #expect(uploadedDuringDrain == false)
+
+        // Finish MP3 playback -> triggers response.playback.done and schedules finalization (~200ms)
+        engine.finishCurrentMP3ChunkForTesting()
+        #expect(events.contains { ($0["type"] as? String) == "response.playback.done" })
+
+        try await Task.sleep(nanoseconds: 450_000_000)
+        #expect(engine.state == .ended)
+        #expect(engine.remoteEndEnding == "agent-ended")
+        #expect(engine.remoteEndReason == "caller_said_bye")
+        #expect(engine.lastCompletedReceipt?.ending == "agent-ended")
+    }
 }

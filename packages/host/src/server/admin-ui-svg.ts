@@ -1,4 +1,4 @@
-export const BOT_AVATAR_STYLE_ORDER = ['orb', 'chassis', 'antenna', 'visor', 'pixel'] as const;
+export const BOT_AVATAR_STYLE_ORDER = ['orb', 'chassis', 'antenna', 'visor', 'pixel', 'official'] as const;
 export type BotAvatarStyleId = (typeof BOT_AVATAR_STYLE_ORDER)[number];
 
 export const ROKBOT_FAVICON_SVG =
@@ -180,7 +180,8 @@ export const ADMIN_SVG_JS = `
     chassis: '#2563EB',
     antenna: '#7C3AED',
     visor: '#F97316',
-    pixel: '#10B981'
+    pixel: '#10B981',
+    official: '#1084FE'
   };
 
   var NAMED_COLORS = {
@@ -286,6 +287,17 @@ export const ADMIN_SVG_JS = `
         '<circle cx="50" cy="11" r="6.8" fill="' + highlight + '" fill-opacity="0.34"/>' +
         '<circle cx="50" cy="11" r="2.9" fill="#FFFFFF"/>' +
         '</g>' +
+        '</svg>'
+      );
+    }
+
+    if (style === 'official') {
+      return (
+        '<svg viewBox="0 0 100 100" width="' + size + '" height="' + size + '" data-avatar-style="official" data-avatar-shape="' + shapeId + '" aria-hidden="true">' +
+        '<path d="' + shapePath + '" fill="' + accent + '"/>' +
+        '<path d="' + shapePath + '" fill="none" stroke="rgba(0,0,0,0.06)" stroke-width="1.2" stroke-linejoin="round"/>' +
+        '<rect x="31" y="34" width="12" height="26.4" rx="6" fill="#FFFFFF"/>' +
+        '<rect x="57" y="34" width="12" height="26.4" rx="6" fill="#FFFFFF"/>' +
         '</svg>'
       );
     }
@@ -693,7 +705,7 @@ export const ADMIN_SVG_JS = `
     botAvatar: botAvatar,
     icon: icon,
     qrSvg: qrSvg,
-    styleOrder: ['orb', 'chassis', 'antenna', 'visor', 'pixel']
+    styleOrder: ['orb', 'chassis', 'antenna', 'visor', 'pixel', 'official']
   };
 })();
 `;

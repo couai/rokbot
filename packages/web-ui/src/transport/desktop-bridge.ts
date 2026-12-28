@@ -248,6 +248,7 @@ export interface DesktopBootSnapshot {
     openAtLogin: boolean;
   };
   activeAccountId?: string | null;
+  systemLocales?: string[];
   windowRole?: 'main' | 'popout' | 'spotlight' | 'desktop-mount' | 'call-bar' | 'workbench-popout' | 'cua-indicator' | 'screen-pick-overlay' | 'floating-approval' | 'teach-bar' | 'teach-annotate';
   popoutAgentId?: string | null;
   popoutWorkbenchTabId?: string | null;

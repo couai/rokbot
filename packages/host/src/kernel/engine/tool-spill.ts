@@ -36,6 +36,7 @@ const DEFAULT_MAX_BYTES_PER_AGENT = 64 * 1024 * 1024;
 const DEFAULT_MAX_FILES_PER_AGENT = 200;
 const DEFAULT_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
 const SPILL_READ_MAX_BYTES = 32 * 1024;
+const SPILL_PAGE_BYTES = SPILL_READ_MAX_BYTES - 256;
 const SPILL_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
 
 function sanitizeSegment(raw: string): string {
@@ -46,10 +47,89 @@ function sanitizeSegment(raw: string): string {
 function countLines(text: string): number {
   if (!text) return 0;
   let count = 1;
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) === 10) count += 1;
-  }
+  for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) count += 1;
   return count;
+}
+
+// Keep command streams searchable by physical line without losing exit/session metadata.
+export function formatSpillText(raw: unknown, serialized: string): string {
+  if (!raw || typeof raw !== 'object' || !('stdout' in raw || 'stderr' in raw)) return serialized;
+  const metadata: Record<string, unknown> = { ...raw };
+  const streams: string[] = [];
+  for (const key of ['stdout', 'stderr']) {
+    if (typeof metadata[key] !== 'string') continue;
+    streams.push(`${key}:\n${metadata[key]}`);
+    delete metadata[key];
+  }
+  return streams.length ? [JSON.stringify(metadata), ...streams].join('\n') : serialized;
+}
+
+// Reserve room for the result metadata. Count JSON escapes too, or the kernel will
+// spill the response to ReadSpilledOutput again. Two quotes cover each escaped LF.
+class SpillPage {
+  readonly rows: string[] = [];
+  truncated = false;
+  private remaining = SPILL_PAGE_BYTES;
+
+  append(row: string): boolean {
+    const bytes = row.length > this.remaining ? Infinity : Buffer.byteLength(JSON.stringify(row));
+    if (bytes <= this.remaining) {
+      this.rows.push(row);
+      this.remaining -= bytes;
+      return true;
+    }
+    this.truncated = true;
+    // Leave subsequent lines intact for the next page. A huge first line must
+    // still yield a nonempty, valid UTF-8 prefix, even for escape-heavy content.
+    if (!this.rows.length) {
+      let low = 0;
+      let high = Math.min(this.remaining, row.length);
+      while (low < high) {
+        const mid = Math.ceil((high + low) / 2);
+        if (Buffer.byteLength(JSON.stringify(truncateUtf16Safe(row, mid))) <= this.remaining) low = mid;
+        else high = mid - 1;
+      }
+      this.rows.push(truncateUtf16Safe(row, low));
+    }
+    return false;
+  }
+}
+
+const GREP_CONTEXT = 1000;
+
+function grepContext(match: string): number {
+  // A code unit costs at most six bytes escaped. For large regex matches,
+  // give up surrounding context before cutting into the actual match.
+  if ((match.length + 2 * GREP_CONTEXT) * 6 + 32 <= SPILL_PAGE_BYTES) return GREP_CONTEXT;
+  if (match.length >= SPILL_PAGE_BYTES) return 0;
+  const available = SPILL_PAGE_BYTES - 32 - Buffer.byteLength(JSON.stringify(match));
+  return Math.max(0, Math.min(GREP_CONTEXT, Math.floor(available / 12)));
+}
+
+// Coalesce overlapping windows, but retain distant matches on the same JSON line.
+function* grepWindows(line: string, re: RegExp, first: RegExpExecArray) {
+  let hit: RegExpExecArray | null = first;
+  while (hit) {
+    const context = grepContext(hit[0]);
+    const start = Math.max(0, hit.index - context);
+    let end = hit.index + hit[0].length + context;
+    while (end < line.length && end - start < SPILL_READ_MAX_BYTES) {
+      if (!hit[0].length) re.lastIndex++; // zero-width regex
+      hit = re.exec(line);
+      if (!hit || hit.index - GREP_CONTEXT > end) break;
+      end = hit.index + hit[0].length + GREP_CONTEXT;
+    }
+    const left = sliceEndUtf16Safe(line, line.length - start);
+    const text = truncateUtf16Safe(left, end - (line.length - left.length));
+    yield `${start ? '…' : ''}${text}${end < line.length ? '…' : ''}`;
+    if (end >= line.length || end - start >= SPILL_READ_MAX_BYTES) break;
+  }
+}
+
+interface SpillDirectory {
+  scannedAt: number;
+  entries: Map<string, { mtimeMs: number; size: number }>;
+  totalBytes: number;
 }
 
 export class ToolSpillStore {
@@ -57,6 +137,7 @@ export class ToolSpillStore {
   private readonly maxBytesPerAgent: number;
   private readonly maxFilesPerAgent: number;
   private readonly maxAgeMs: number;
+  private readonly directories = new Map<string, SpillDirectory>();
 
   constructor(baseDir: string, opts: SpillStoreOptions = {}) {
     this.baseDir = path.resolve(baseDir);
@@ -73,36 +154,21 @@ export class ToolSpillStore {
     const dir = this.agentDir(agentId);
     fs.mkdirSync(dir, { recursive: true });
     const safeTool = String(toolName || 'tool');
+    const buf = Buffer.from(rawText, 'utf8');
     const contentHash = createHash('sha256')
       .update(safeTool)
       .update('\0')
-      .update(rawText)
+      .update(buf)
       .digest('hex')
       .slice(0, 16);
     const spillId = `sp-${contentHash}`;
     const filePath = path.join(dir, `${spillId}.txt`);
-    const byteLength = Buffer.byteLength(rawText, 'utf8');
-    if (fs.existsSync(filePath)) {
-      let createdAtMs = Date.now();
-      try {
-        createdAtMs = fs.statSync(filePath).mtimeMs;
-      } catch {
-        // fallback to now
-      }
-      return {
-        spillId,
-        path: filePath,
-        byteLength,
-        lineCount: countLines(rawText),
-        charLength: rawText.length,
-        toolName: safeTool,
-        createdAtMs,
-      };
+    const existing = fs.statSync(filePath, { throwIfNoEntry: false });
+    const createdAtMs = existing?.mtimeMs ?? Date.now();
+    if (!existing) {
+      fs.writeFileSync(filePath, buf);
+      this.pruneAgentDir(dir, filePath, buf.byteLength, createdAtMs);
     }
-    const buf = Buffer.from(rawText, 'utf8');
-    fs.writeFileSync(filePath, buf);
-    const createdAtMs = Date.now();
-    this.pruneAgentDir(dir, createdAtMs);
     return {
       spillId,
       path: filePath,
@@ -160,110 +226,105 @@ export class ToolSpillStore {
     const raw = fs.readFileSync(realCandidate, 'utf8');
     const lines = raw.split('\n');
     const totalLines = lines.length;
-    const totalBytes = Buffer.byteLength(raw, 'utf8');
+    const totalBytes = st.size;
+    const page = new SpillPage();
+    const limit = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 200)));
 
     const grepQuery = typeof opts.grep === 'string' && opts.grep.length > 0 ? opts.grep : '';
     if (grepQuery) {
-      let matcher: (line: string) => boolean;
+      const flags = opts.caseInsensitive === false ? 'g' : 'gi';
+      let re: RegExp;
       try {
-        const re = new RegExp(grepQuery, opts.caseInsensitive === false ? '' : 'i');
-        matcher = (line) => re.test(line);
+        re = new RegExp(grepQuery, flags);
       } catch {
-        const needle = opts.caseInsensitive === false ? grepQuery : grepQuery.toLowerCase();
-        matcher = (line) =>
-          (opts.caseInsensitive === false ? line : line.toLowerCase()).includes(needle);
+        re = new RegExp(grepQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags);
       }
-      const matched: string[] = [];
       let matchCount = 0;
-      let bytesUsed = 0;
-      let truncated = false;
-      const maxResults = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 200)));
+      let full = false;
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
-        if (!matcher(line)) continue;
-        matchCount += 1;
-        if (matched.length >= maxResults) {
-          truncated = true;
+        re.lastIndex = 0;
+        const first = re.exec(line);
+        if (!first) continue;
+        matchCount++; // Preserve grep's count of matching physical lines.
+        if (full || page.rows.length >= limit) {
+          page.truncated = true;
           continue;
         }
-        const entry = `${i + 1}: ${line.length > 2000 ? `${truncateUtf16Safe(line, 2000)}…` : line}`;
-        const entryBytes = Buffer.byteLength(entry, 'utf8') + 1;
-        if (bytesUsed + entryBytes > SPILL_READ_MAX_BYTES) {
-          truncated = true;
-          continue;
+        for (const window of grepWindows(line, re, first)) {
+          if (page.rows.length >= limit || !page.append(`${i + 1}: ${window}`)) {
+            full = page.truncated = true;
+            break;
+          }
+          if (window !== line) page.truncated = true;
         }
-        matched.push(entry);
-        bytesUsed += entryBytes;
       }
       return {
         ok: true,
         spillId: id,
-        content: matched.join('\n'),
+        content: page.rows.join('\n'),
         totalLines,
         totalBytes,
         matchCount,
-        truncated,
+        truncated: page.truncated,
       };
     }
 
     const offset = Math.max(1, Math.floor(opts.offset ?? 1));
-    const limit = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 200)));
     const startIdx = offset - 1;
     const endIdx = Math.min(totalLines, startIdx + limit);
-    const sliceLines: string[] = [];
-    let bytesUsed = 0;
-    let truncated = endIdx < totalLines;
     for (let i = startIdx; i < endIdx; i++) {
-      const entry = `${i + 1}: ${lines[i] ?? ''}`;
-      const entryBytes = Buffer.byteLength(entry, 'utf8') + 1;
-      if (sliceLines.length > 0 && bytesUsed + entryBytes > SPILL_READ_MAX_BYTES) {
-        truncated = true;
-        break;
-      }
-      sliceLines.push(entry);
-      bytesUsed += entryBytes;
+      if (!page.append(`${i + 1}: ${lines[i]}`)) break;
     }
     return {
       ok: true,
       spillId: id,
-      content: sliceLines.join('\n'),
+      content: page.rows.join('\n'),
       totalLines,
       totalBytes,
       offset,
       limit,
-      truncated,
+      truncated: page.truncated || endIdx < totalLines,
     };
   }
 
-  private pruneAgentDir(dir: string, now: number): void {
+  private pruneAgentDir(dir: string, full: string, size: number, now: number): void {
+    // Bound the cache and periodically reconcile external changes. Between scans
+    // each write appends once and only touches disk again for actual evictions.
     try {
-      const entries = fs
-        .readdirSync(dir)
-        .filter((f) => f.endsWith('.txt'))
-        .map((name) => {
-          const full = path.join(dir, name);
-          const stat = fs.statSync(full);
-          return { full, mtimeMs: stat.mtimeMs, size: stat.size };
-        })
-        .sort((a, b) => a.mtimeMs - b.mtimeMs);
-
-      let totalBytes = entries.reduce((sum, e) => sum + e.size, 0);
-      let remaining = entries.length;
-      for (const e of entries) {
-        const expired = this.maxAgeMs > 0 && now - e.mtimeMs > this.maxAgeMs;
-        const tooMany = remaining > this.maxFilesPerAgent;
-        const tooBig = totalBytes > this.maxBytesPerAgent;
-        if (!expired && !tooMany && !tooBig) continue;
-        try {
-          fs.unlinkSync(e.full);
-          totalBytes -= e.size;
-          remaining -= 1;
-        } catch {
-          // best effort
-        }
+      let state = this.directories.get(dir);
+      if (!state || now - state.scannedAt >= 60_000) {
+        const files = fs.readdirSync(dir)
+          .filter((name) => name.endsWith('.txt'))
+          .map((name) => {
+            const file = path.join(dir, name);
+            const { mtimeMs, size } = fs.lstatSync(file);
+            return { file, mtimeMs, size };
+          })
+          .sort((a, b) => a.mtimeMs - b.mtimeMs);
+        state = {
+          entries: new Map(files.map((entry) => [entry.file, entry])),
+          totalBytes: files.reduce((sum, e) => sum + e.size, 0),
+          scannedAt: now,
+        };
+        if (this.directories.size >= 64) this.directories.delete(this.directories.keys().next().value!);
+        this.directories.set(dir, state);
+      } else {
+        // A removed file may have just been recreated with the same content ID.
+        const previous = state.entries.get(full);
+        if (previous) state.entries.delete(full);
+        state.entries.set(full, { mtimeMs: now, size });
+        state.totalBytes += size - (previous?.size ?? 0);
+      }
+      for (const [file, oldest] of state.entries) {
+        const expired = this.maxAgeMs > 0 && now - oldest.mtimeMs > this.maxAgeMs;
+        if (!expired && state.entries.size <= this.maxFilesPerAgent && state.totalBytes <= this.maxBytesPerAgent) break;
+        fs.rmSync(file, { force: true });
+        state.entries.delete(file);
+        state.totalBytes -= oldest.size;
       }
     } catch {
-      // best effort
+      this.directories.delete(dir); // Retry with a fresh disk inventory on the next write.
     }
   }
 }

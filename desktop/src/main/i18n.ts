@@ -5,10 +5,98 @@ import {
   isRtlLocale,
   isSimplifiedChinese,
   normalizeLocaleCode,
+  resolvePreferredLocale,
   type SupportedLocale,
 } from '@rokbot/protocol';
 
 export type DesktopLang = SupportedLocale;
+
+export interface SystemLocaleDetectionOptions {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  preferredLanguages?: readonly string[];
+  appLocale?: string | null;
+}
+
+function parsePosixLocaleToken(raw: string): { isC: boolean; tag?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { isC: false };
+  const withoutModifier = trimmed.split('@')[0]?.trim() ?? '';
+  const base = withoutModifier.split('.')[0]?.trim() ?? '';
+  if (!base) return { isC: false };
+  const lower = base.toLowerCase();
+  if (lower === 'c' || lower === 'posix') return { isC: true };
+  return { isC: false, tag: base.replace(/_/g, '-') };
+}
+
+function dedupePreserveOrder(items: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const key = item.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+export function detectSystemLocales(opts: SystemLocaleDetectionOptions = {}): string[] {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const osCandidates = [...(opts.preferredLanguages ?? []), ...(opts.appLocale ? [opts.appLocale] : [])];
+
+  if (platform !== 'darwin' && platform !== 'win32') {
+    const lcAllRaw = env.LC_ALL?.trim() ?? '';
+    if (lcAllRaw) {
+      const parsed = parsePosixLocaleToken(lcAllRaw);
+      if (parsed.isC) return ['en'];
+      if (parsed.tag) return [parsed.tag];
+    }
+
+    const effectiveRaw = env.LC_MESSAGES?.trim() || env.LANG?.trim() || '';
+    const effectiveParsed = effectiveRaw ? parsePosixLocaleToken(effectiveRaw) : null;
+    if (effectiveParsed?.isC) {
+      return ['en'];
+    }
+
+    const envCandidates: string[] = [];
+    const languageListRaw = env.LANGUAGE?.trim() ?? '';
+    if (languageListRaw) {
+      for (const part of languageListRaw.split(':')) {
+        const parsed = parsePosixLocaleToken(part);
+        if (parsed.isC) {
+          envCandidates.push('en');
+          break;
+        }
+        if (parsed.tag) envCandidates.push(parsed.tag);
+      }
+    }
+    if (effectiveParsed?.tag) {
+      envCandidates.push(effectiveParsed.tag);
+    }
+    if (envCandidates.length > 0) {
+      return dedupePreserveOrder(envCandidates);
+    }
+  }
+
+  const cleaned: string[] = [];
+  for (const raw of osCandidates) {
+    if (!raw || typeof raw !== 'string') continue;
+    const parsed = parsePosixLocaleToken(raw);
+    if (parsed.isC) {
+      cleaned.push('en');
+    } else if (parsed.tag) {
+      cleaned.push(parsed.tag);
+    }
+  }
+  const deduped = dedupePreserveOrder(cleaned);
+  return deduped.length > 0 ? deduped : ['en'];
+}
+
+export function detectSystemLanguage(opts: SystemLocaleDetectionOptions = {}): DesktopLang {
+  return resolvePreferredLocale('auto', detectSystemLocales(opts));
+}
 
 const cache = new Map<SupportedLocale, Record<string, string>>();
 

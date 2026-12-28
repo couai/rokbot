@@ -45,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -305,6 +306,8 @@ private fun buildWaveformBars(seedSource: String, count: Int = 36): List<Float> 
     }
 }
 
+private val WHITESPACE_SPLIT_REGEX = Regex("\\s+")
+
 private fun resamplePeaks(source: List<Float>, targetCount: Int): List<Float> {
     if (source.isEmpty() || targetCount <= 0) return emptyList()
     if (source.size == targetCount) return source.map { it.coerceIn(0.18f, 1.0f) }
@@ -394,7 +397,7 @@ fun estimateSpokenDurationMs(text: String?): Long {
             nonCjkChars++
         }
     }
-    val wordCount = if (nonCjkChars > 0) clean.split(Regex("\\s+")).count { it.any { c -> c.code < 0x2E80 && c.isLetterOrDigit() } } else 0
+    val wordCount = if (nonCjkChars > 0) clean.split(WHITESPACE_SPLIT_REGEX).count { it.any { c -> c.code < 0x2E80 && c.isLetterOrDigit() } } else 0
     val cjkMs = cjkCount * 240L
     val wordMs = maxOf(wordCount * 380L, (nonCjkChars * 75L))
     return (cjkMs + wordMs).coerceIn(1000L, 600_000L)
@@ -1055,41 +1058,50 @@ fun AudioWaveformBubble(
                     } else {
                         1f
                     }
-                    Canvas(
+                    var cachedBarCount = -1
+                    var cachedBars: List<Float> = emptyList()
+                    Spacer(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(20.dp)
-                    ) {
-                        val totalW = size.width
-                        val totalH = size.height
-                        val barW = 2.dp.toPx()
-                        val gap = 2.dp.toPx()
-                        val step = barW + gap
-                        val count = ((totalW + gap) / step).toInt().coerceIn(12, 72)
-                        val bars = resamplePeaks(waveformBars, count)
-                        val corner = CornerRadius(barW / 2f, barW / 2f)
-
-                        for (i in bars.indices) {
-                            val amp = bars[i]
-                            val barH = (totalH * amp).coerceAtLeast(3.dp.toPx())
-                            val x = i * step
-                            val y = (totalH - barH) * 0.5f
-                            val barFrac = (i + 0.5f) / bars.size.toFloat()
-                            val color = if (isSynthesizing) {
-                                colors.textPrimary.copy(alpha = synthBarAlpha)
-                            } else if (barFrac <= displayProgress) {
-                                activeBarColor
-                            } else {
-                                inactiveBarColor
+                            .drawWithCache {
+                                val totalW = size.width
+                                val totalH = size.height
+                                val barW = 2.dp.toPx()
+                                val gap = 2.dp.toPx()
+                                val step = barW + gap
+                                val count = ((totalW + gap) / step).toInt().coerceIn(12, 72)
+                                if (count != cachedBarCount) {
+                                    cachedBarCount = count
+                                    cachedBars = resamplePeaks(waveformBars, count)
+                                }
+                                val bars = cachedBars
+                                val corner = CornerRadius(barW / 2f, barW / 2f)
+                                val minBarH = 3.dp.toPx()
+                                onDrawBehind {
+                                    for (i in bars.indices) {
+                                        val amp = bars[i]
+                                        val barH = (totalH * amp).coerceAtLeast(minBarH)
+                                        val x = i * step
+                                        val y = (totalH - barH) * 0.5f
+                                        val barFrac = (i + 0.5f) / bars.size.toFloat()
+                                        val color = if (isSynthesizing) {
+                                            colors.textPrimary.copy(alpha = synthBarAlpha)
+                                        } else if (barFrac <= displayProgress) {
+                                            activeBarColor
+                                        } else {
+                                            inactiveBarColor
+                                        }
+                                        drawRoundRect(
+                                            color = color,
+                                            topLeft = Offset(x, y),
+                                            size = Size(barW, barH),
+                                            cornerRadius = corner
+                                        )
+                                    }
+                                }
                             }
-                            drawRoundRect(
-                                color = color,
-                                topLeft = Offset(x, y),
-                                size = Size(barW, barH),
-                                cornerRadius = corner
-                            )
-                        }
-                    }
+                    )
                 }
 
                 // Vertical VoiceMemoSpeedStack: 38.dp borderless quaternaryFill chip + 1.dp gap + footnote-1sp tertiary countdown

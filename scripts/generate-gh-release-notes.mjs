@@ -75,8 +75,63 @@ export function scanArtifacts(artifactsDir) {
 
 const PLATFORM_ORDER = ['macOS', 'Windows', 'Linux', 'Android', 'iOS', 'Web & Host', 'Tailcat Helper', 'Other'];
 
+export function parseSha256Sums(text) {
+  const map = new Map();
+  if (!text) return map;
+  for (const line of String(text).split(/\r?\n/)) {
+    const m = /^([a-fA-F0-9]{64})\s+\*?(.+)$/.exec(line.trim());
+    if (!m) continue;
+    map.set(m[2].trim(), m[1].toLowerCase());
+  }
+  return map;
+}
+
+export function mergeArtifacts(localArtifacts, { existingAssets = [], existingSumsText = '' } = {}) {
+  const byName = new Map(localArtifacts.map((a) => [a.name, a]));
+  const sumsMap = parseSha256Sums(existingSumsText);
+  const assetsList = Array.isArray(existingAssets)
+    ? existingAssets
+    : Array.isArray(existingAssets?.assets)
+      ? existingAssets.assets
+      : [];
+
+  if (assetsList.length > 0) {
+    for (const asset of assetsList) {
+      if (!asset?.name || !isInstallerFile(asset.name) || byName.has(asset.name)) continue;
+      const digestHash =
+        typeof asset.digest === 'string' && /^sha256:[a-fA-F0-9]{64}$/.test(asset.digest)
+          ? asset.digest.slice(7).toLowerCase()
+          : '';
+      const sha256 = sumsMap.get(asset.name) || digestHash;
+      const size = Number.isFinite(asset.size) && asset.size >= 0 ? asset.size : null;
+      const sizeHuman = size !== null ? formatBytes(size) : '—';
+      byName.set(asset.name, {
+        name: asset.name,
+        platform: classifyArtifact(asset.name),
+        size,
+        sizeHuman,
+        sha256,
+      });
+    }
+  } else if (sumsMap.size > 0) {
+    for (const [name, sha256] of sumsMap) {
+      if (!isInstallerFile(name) || byName.has(name)) continue;
+      byName.set(name, {
+        name,
+        platform: classifyArtifact(name),
+        size: null,
+        sizeHuman: '—',
+        sha256,
+      });
+    }
+  }
+
+  return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
+}
+
 export function buildSha256Sums(artifacts) {
-  return artifacts.map((a) => `${a.sha256}  ${a.name}`).join('\n') + (artifacts.length ? '\n' : '');
+  const valid = artifacts.filter((a) => a.sha256 && /^[a-f0-9]{64}$/i.test(a.sha256));
+  return valid.map((a) => `${a.sha256.toLowerCase()}  ${a.name}`).join('\n') + (valid.length ? '\n' : '');
 }
 
 export function buildReleaseMarkdown({
@@ -188,8 +243,8 @@ export function buildReleaseMarkdown({
       lines.push('| File | Size | SHA-256 |');
       lines.push('| :--- | ---: | :--- |');
       for (const item of list) {
-        const shortHash = item.sha256.slice(0, 16);
-        lines.push(`| [${item.name}](${releaseBaseUrl}/${encodeURIComponent(item.name)}) | ${item.sizeHuman} | \`${shortHash}…\` |`);
+        const hashCell = item.sha256 ? `\`${item.sha256.slice(0, 16)}…\`` : '—';
+        lines.push(`| [${item.name}](${releaseBaseUrl}/${encodeURIComponent(item.name)}) | ${item.sizeHuman} | ${hashCell} |`);
       }
       lines.push('');
     }
@@ -208,6 +263,8 @@ function parseArgs(argv) {
     notesZh: '',
     notesEnFile: null,
     notesZhFile: null,
+    existingAssetsJson: null,
+    existingSumsFile: null,
     repo: 'hongfaqiu/rokbot',
   };
   for (let i = 0; i < argv.length; i++) {
@@ -221,6 +278,8 @@ function parseArgs(argv) {
     else if (k === '--notes-zh' && v !== undefined) { opts.notesZh = v; i++; }
     else if (k === '--notes-en-file' && v) { opts.notesEnFile = path.resolve(v); i++; }
     else if (k === '--notes-zh-file' && v) { opts.notesZhFile = path.resolve(v); i++; }
+    else if (k === '--existing-assets-json' && v) { opts.existingAssetsJson = path.resolve(v); i++; }
+    else if (k === '--existing-sums-file' && v) { opts.existingSumsFile = path.resolve(v); i++; }
     else if (k === '--repo' && v) { opts.repo = v; i++; }
   }
   return opts;
@@ -230,14 +289,26 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   const opts = parseArgs(process.argv.slice(2));
   if (!opts.dir) {
-    console.error('Usage: node scripts/generate-gh-release-notes.mjs --dir <artifacts-dir> --tag <tag> [--out-dir <dir>] [--notes <text>] [--notes-en <text>] [--notes-zh <text>] [--notes-en-file <path>] [--notes-zh-file <path>] [--repo <owner/repo>]');
+    console.error('Usage: node scripts/generate-gh-release-notes.mjs --dir <artifacts-dir> --tag <tag> [--out-dir <dir>] [--notes <text>] [--notes-en <text>] [--notes-zh <text>] [--notes-en-file <path>] [--notes-zh-file <path>] [--existing-assets-json <path>] [--existing-sums-file <path>] [--repo <owner/repo>]');
     process.exit(2);
   }
   const notesEn = opts.notesEnFile ? fs.readFileSync(opts.notesEnFile, 'utf8') : opts.notesEn;
   const notesZh = opts.notesZhFile ? fs.readFileSync(opts.notesZhFile, 'utf8') : opts.notesZh;
   const outDir = opts.outDir || opts.dir;
   fs.mkdirSync(outDir, { recursive: true });
-  const artifacts = scanArtifacts(opts.dir);
+  const localArtifacts = scanArtifacts(opts.dir);
+  let existingAssets = [];
+  if (opts.existingAssetsJson && fs.existsSync(opts.existingAssetsJson)) {
+    const rawAssets = fs.readFileSync(opts.existingAssetsJson, 'utf8').trim();
+    if (rawAssets) {
+      existingAssets = JSON.parse(rawAssets);
+    }
+  }
+  let existingSumsText = '';
+  if (opts.existingSumsFile && fs.existsSync(opts.existingSumsFile)) {
+    existingSumsText = fs.readFileSync(opts.existingSumsFile, 'utf8');
+  }
+  const artifacts = mergeArtifacts(localArtifacts, { existingAssets, existingSumsText });
   const sumsText = buildSha256Sums(artifacts);
   const notesText = buildReleaseMarkdown({
     tag: opts.tag,
@@ -251,7 +322,7 @@ if (isMain) {
   const notesPath = path.join(outDir, 'RELEASE_NOTES.md');
   fs.writeFileSync(sumsPath, sumsText, 'utf8');
   fs.writeFileSync(notesPath, notesText, 'utf8');
-  console.log(`Scanned ${artifacts.length} installer artifact(s).`);
+  console.log(`Scanned ${localArtifacts.length} local artifact(s); merged total ${artifacts.length} installer artifact(s).`);
   console.log(`Wrote ${sumsPath}`);
   console.log(`Wrote ${notesPath}`);
 }

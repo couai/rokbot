@@ -507,8 +507,9 @@ public final class AppUpdater {
             msg.append(Localize.t(activity, "下载大小：", "Download size: ")).append(UpdateManager.formatBytes(size)).append('\n');
         }
         String localizedNotes = info.localizedReleaseNotes(activity);
-        if (localizedNotes != null && !localizedNotes.trim().isEmpty()) {
-            msg.append('\n').append(Localize.t(activity, "更新说明：\n", "What's new:\n")).append(localizedNotes.trim());
+        String formattedNotes = UpdateManager.formatReleaseNotesPlainText(localizedNotes);
+        if (!formattedNotes.isEmpty()) {
+            msg.append('\n').append(Localize.t(activity, "更新说明：\n", "What's new:\n")).append(formattedNotes);
         }
         try {
             AlertDialog dlg = new AlertDialog.Builder(activity, dialogTheme(activity))

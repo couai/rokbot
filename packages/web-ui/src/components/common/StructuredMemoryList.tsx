@@ -229,7 +229,7 @@ export const StructuredMemoryList: React.FC<StructuredMemoryListProps> = ({
       {visible.length === 0 ? (
         <div className="py-3 text-center text-[11.5px] text-[var(--rok-text-muted)] rounded-[10px] border border-dashed border-[var(--rok-border)]">
           {tab === 'active'
-            ? bi('暂无结构化活跃记忆条目，对话后将自动提炼', 'No structured active memories yet', lang)
+            ? bi('暂无活跃记忆条目。可手动新增，或让 AI 通过 ManageMemory 记录。', 'No active memory entries yet. Add one manually or ask the Bot to remember it.', lang)
             : bi('暂无已归档或被替代的历史条目', 'No archived or superseded entries', lang)}
         </div>
       ) : (
@@ -297,6 +297,11 @@ export const StructuredMemoryList: React.FC<StructuredMemoryListProps> = ({
                         <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)]">
                           {bi(catMeta.zh, catMeta.en, lang)}
                         </span>
+                        {id && (
+                          <span className="text-[9.5px] font-mono px-1 py-0.5 rounded bg-[var(--rok-bg-surface-2)]/70 text-[var(--rok-text-muted)]">
+                            {id}
+                          </span>
+                        )}
                         {item.pinned && (
                           <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[var(--rok-accent)]/12 text-[var(--rok-text-primary)]">
                             {bi('置顶', 'Pinned', lang)}

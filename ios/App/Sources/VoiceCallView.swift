@@ -321,6 +321,15 @@ struct VoiceCallView: View {
             } else if oldVal == .botSpeaking && newVal == .listening {
                 isThinkingAfterTurn = false
                 triggerFallbackTTSIfNoRealtimeAudio()
+            } else if newVal == .ended && !didEndCall {
+                didEndCall = true
+                isExpandedPage = false
+                liveSpeechPlayer.stop()
+                if engine.remoteEndEnding == "agent-ended" {
+                    let botName = agent?.name ?? "Bot"
+                    session.showToast(L10n.t("\(botName) 已挂断通话", "\(botName) ended the call"))
+                }
+                onEndCall()
             } else if newVal == .error && !didEndCall && reconnectAttempts < 2 {
                 reconnectAttempts += 1
                 Task {

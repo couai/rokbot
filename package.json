@@ -12,6 +12,8 @@
   "scripts": {
     "build": "pnpm -r build",
     "test": "pnpm -r test",
-    "typecheck": "pnpm -r typecheck"
+    "typecheck": "pnpm -r typecheck",
+    "bench:arch": "pnpm --filter @rokbot/host bench:arch",
+    "bench:host": "pnpm --filter @rokbot/host bench --"
   }
 }

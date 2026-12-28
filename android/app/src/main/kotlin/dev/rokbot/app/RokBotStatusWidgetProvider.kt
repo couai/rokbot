@@ -84,13 +84,15 @@ class RokBotStatusWidgetProvider : AppWidgetProvider() {
             }
 
             val visible = agents.filter { !it.isHiddenFromSidebar }
-            val mainBot = visible.firstOrNull { it.id.equals("main", ignoreCase = true) }
+            val primaryBot = visible.firstOrNull { TranscriptNormalizer.classifyGroup(it) == HomeGroupKey.PENDING }
+                ?: visible.firstOrNull { TranscriptNormalizer.classifyGroup(it) == HomeGroupKey.RUNNING }
+                ?: visible.firstOrNull { it.id.equals("main", ignoreCase = true) }
                 ?: visible.firstOrNull()
-            val runningCount = visible.count { it.isRunning || it.isComposingMessage }
+            val runningCount = visible.count { TranscriptNormalizer.classifyGroup(it) == HomeGroupKey.RUNNING }
             val unreadCount = visible.count { TranscriptNormalizer.classifyGroup(it) == HomeGroupKey.UNREAD }
             val attentionCount = visible.count { TranscriptNormalizer.classifyGroup(it) == HomeGroupKey.PENDING }
 
-            val title = mainBot?.name?.ifBlank { mainBot.id } ?: "RokBot"
+            val title = primaryBot?.name?.ifBlank { primaryBot.id } ?: "RokBot"
             val statusLine = buildString {
                 if (visible.isEmpty()) {
                     append(if (isZh) "暂无活跃 Bot" else "No active Bots")
@@ -106,21 +108,31 @@ class RokBotStatusWidgetProvider : AppWidgetProvider() {
                     }
                 }
             }
-            val preview = mainBot?.lastMessagePreview
-                ?.takeIf { it.isNotBlank() }
-                ?.let { TranscriptNormalizer.stripMarkdownForPreview(it) }
-                ?.takeIf { it.isNotBlank() }
-                ?: if (isZh) "点按打开对话或直接发起语音通话" else "Tap to open chat or start voice call"
+            val preview = if (primaryBot != null && TranscriptNormalizer.classifyGroup(primaryBot) == HomeGroupKey.RUNNING) {
+                val (hl, dt) = dev.rokbot.app.live.TaskDescriptionFormatter.formatProgressHeadlineAndDetail(
+                    progress = primaryBot.activeProgress,
+                    fallbackUserTask = null,
+                    isRunning = primaryBot.isRunning || primaryBot.isComposingMessage,
+                    isZh = isZh
+                )
+                if (dt != null && hl.length <= 30 && dt.length <= 30) "$hl · $dt" else hl
+            } else {
+                primaryBot?.lastMessagePreview
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { TranscriptNormalizer.stripMarkdownForPreview(it) }
+                    ?.takeIf { it.isNotBlank() }
+                    ?: if (isZh) "点按打开对话或直接发起语音通话" else "Tap to open chat or start voice call"
+            }
 
             val badge = when {
                 attentionCount > 0 -> if (isZh) "$attentionCount 待处理" else "$attentionCount!"
                 unreadCount > 0 -> if (isZh) "$unreadCount 未读" else "$unreadCount new"
-                runningCount > 0 -> if (isZh) "运行中" else "LIVE"
+                runningCount > 0 -> if (isZh) "处理中" else "LIVE"
                 else -> null
             }
 
             return WidgetStatusSummary(
-                primaryAgentId = mainBot?.id,
+                primaryAgentId = primaryBot?.id,
                 title = title,
                 statusLine = statusLine,
                 previewLine = preview,

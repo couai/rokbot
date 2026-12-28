@@ -43,6 +43,7 @@ export const SseChannelSchema = z.enum([
   'desktop-update-command',
   'box-updating',
   'agents-changed',
+  'memory-updated',
 ]);
 export type SseChannel = z.infer<typeof SseChannelSchema>;
 export const SseEventTypeSchema = SseChannelSchema;
@@ -94,6 +95,16 @@ export const HostSseEnvelopeSchema = z.discriminatedUnion('channel', [
     channel: z.literal('agent-deleted'),
     payload: z.object({
       id: z.string().min(1),
+    }).passthrough(),
+  }),
+  z.object({
+    channel: z.literal('memory-updated'),
+    payload: z.object({
+      agentId: optNullableStr(),
+      userId: optNullableStr(),
+      scope: z.string().optional(),
+      action: z.string().optional(),
+      source: z.string().optional(),
     }).passthrough(),
   }),
   z.object({

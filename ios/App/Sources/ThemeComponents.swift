@@ -1391,7 +1391,7 @@ func makeStreamingAVPlayer(url: URL, headers: [String: String]) -> AVPlayer {
 }
 
 enum ProgressiveImageLoader {
-    static func load(
+    nonisolated static func load(
         url: URL,
         headers: [String: String],
         maxPixelSize: CGFloat,
@@ -1399,57 +1399,29 @@ enum ProgressiveImageLoader {
     ) async -> (image: UIImage, rawData: Data)? {
         var req = URLRequest(url: url, timeoutInterval: 25)
         headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
-        guard let (asyncBytes, response) = try? await URLSession.shared.bytes(for: req) else {
+        guard let (data, response) = try? await URLSession.shared.data(for: req) else {
             return nil
         }
         if let httpResp = response as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
             return nil
         }
-        let expectedLen = max(0, Int(response.expectedContentLength))
-        var buffer = Data()
-        if expectedLen > 0 && expectedLen <= 32 * 1024 * 1024 {
-            buffer.reserveCapacity(expectedLen)
-        }
-        let source = CGImageSourceCreateIncremental(nil)
-        var lastYieldBytes = 0
-        var lastYieldAt = Date.distantPast
-        let thumbOpts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-        ]
-        do {
-            for try await byte in asyncBytes {
-                if Task.isCancelled { return nil }
-                buffer.append(byte)
-                let delta = buffer.count - lastYieldBytes
-                if onProgressiveUpdate != nil && delta >= 32 * 1024 {
-                    let now = Date()
-                    if now.timeIntervalSince(lastYieldAt) >= 0.08 {
-                        lastYieldBytes = buffer.count
-                        lastYieldAt = now
-                        CGImageSourceUpdateData(source, buffer as CFData, false)
-                        if let partialCg = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-                            let partialImg = UIImage(cgImage: partialCg)
-                            await onProgressiveUpdate?(partialImg)
-                        }
-                    }
-                }
+        guard !data.isEmpty, !Task.isCancelled else { return nil }
+        let image = await Task.detached(priority: .utility) { () -> UIImage? in
+            let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            if let source = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary),
+               let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) {
+                return UIImage(cgImage: cg)
             }
-        } catch {
-            return nil
-        }
-        guard !buffer.isEmpty else { return nil }
-        CGImageSourceUpdateData(source, buffer as CFData, true)
-        let finalImg: UIImage?
-        if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) {
-            finalImg = UIImage(cgImage: cg)
-        } else {
-            finalImg = UIImage(data: buffer)
-        }
-        guard let image = finalImg else { return nil }
-        return (image, buffer)
+            return UIImage(data: data)
+        }.value
+        guard let image, !Task.isCancelled else { return nil }
+        return (image, data)
     }
 }
 
@@ -2513,7 +2485,10 @@ struct VoiceMemoPellet: View {
         if hasAudioFile && player == nil {
             if let ms = att?.durationMs, ms > 0 {
                 duration = ms / 1000.0
+                return
             }
+            await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 140_000_000)
+            guard !Task.isCancelled else { return }
             await preloadDurationIfNeeded()
             return
         }
@@ -2523,6 +2498,8 @@ struct VoiceMemoPellet: View {
             duration = TranscriptEntry.estimateSpokenDurationMs(txt) / 1000.0
         }
         if duration <= 0 {
+            await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 140_000_000)
+            guard !Task.isCancelled else { return }
             await preloadDurationIfNeeded()
         }
     }

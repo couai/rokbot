@@ -42,7 +42,12 @@ function buildSessionScopeTuple(
   if (agentId) {
     const botId = typeof metadata?.botId === 'string' ? metadata.botId : '';
     const mode = metadata?.voiceCall ? 'voice' : 'chat';
-    const subagentId = typeof metadata?.subagentId === 'string' ? metadata.subagentId.trim() : '';
+    const subagentId =
+      metadata?.forkShareParentCache === true
+        ? ''
+        : typeof metadata?.subagentId === 'string'
+          ? metadata.subagentId.trim()
+          : '';
     return subagentId
       ? [model, agentId, botId, mode, subagentId, instructions ?? '']
       : [model, agentId, botId, mode, instructions ?? ''];

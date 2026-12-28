@@ -252,6 +252,7 @@ fun AgentAvatar(
                         avatarUrl = customAvatarUrl,
                         coilModel = coilModel,
                         stableCacheKey = stableCacheKey,
+                        size = size,
                         dimmed = dimmed,
                         modifier = Modifier
                             .fillMaxSize()
@@ -397,10 +398,13 @@ private fun RetryableAvatarAsyncImage(
     avatarUrl: String,
     coilModel: Any,
     stableCacheKey: String?,
+    size: Dp,
     dimmed: Boolean,
+    onLoadedChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val sizePx = with(androidx.compose.ui.platform.LocalDensity.current) { size.roundToPx().coerceAtLeast(32) }
     var loadFailed by remember(avatarUrl) { mutableStateOf(false) }
     var retryEpoch by remember(avatarUrl) { mutableIntStateOf(0) }
     LaunchedEffect(dimmed, loadFailed, avatarUrl) {
@@ -410,24 +414,30 @@ private fun RetryableAvatarAsyncImage(
             retryEpoch++
         }
     }
-    val requestModel = remember(coilModel, stableCacheKey, retryEpoch, context) {
-        if (coilModel is ByteArray || stableCacheKey == null) {
-            coilModel
-        } else {
-            ImageRequest.Builder(context)
-                .data(coilModel)
-                .memoryCacheKey(stableCacheKey)
-                .diskCacheKey(stableCacheKey)
-                .build()
+    val memKey = stableCacheKey ?: "avatar_mem:${avatarUrl.hashCode()}"
+    val requestModel = remember(coilModel, memKey, sizePx, retryEpoch, context) {
+        val b = ImageRequest.Builder(context)
+            .data(coilModel)
+            .size(sizePx, sizePx)
+            .memoryCacheKey(memKey)
+        if (coilModel !is ByteArray && stableCacheKey != null) {
+            b.diskCacheKey(stableCacheKey)
         }
+        b.build()
     }
     key(avatarUrl, retryEpoch) {
         AsyncImage(
             model = requestModel,
             contentDescription = null,
             contentScale = ContentScale.Crop,
-            onSuccess = { loadFailed = false },
-            onError = { loadFailed = true },
+            onSuccess = {
+                loadFailed = false
+                onLoadedChange(true)
+            },
+            onError = {
+                loadFailed = true
+                onLoadedChange(false)
+            },
             modifier = modifier
         )
     }
@@ -476,38 +486,48 @@ private fun BotAvatarLeaf(
         buildStableAvatarCacheKey(agent.id, agent.avatarVersion, avatarUrl)
     }
     val hasRemoteAvatar = !avatarUrl.isNullOrBlank() && coilModel != null
+    var remoteLoaded by remember(avatarUrl) { mutableStateOf(false) }
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .graphicsLayer {
-                val wigglePhase = wigglePhaseState?.value ?: 0f
+            .then(
                 if (shouldWiggle) {
-                    val s = kotlin.math.sin(wigglePhase.toDouble()).toFloat()
-                    val s2 = kotlin.math.sin((wigglePhase * 2f).toDouble()).toFloat()
-                    rotationZ = s * 6.5f
-                    translationY = -kotlin.math.abs(s) * (this.size.minDimension * 0.045f)
-                    scaleX = 1f + s2 * 0.035f
-                    scaleY = 1f - s2 * 0.035f
+                    Modifier.graphicsLayer {
+                        val wigglePhase = wigglePhaseState?.value ?: 0f
+                        val s = kotlin.math.sin(wigglePhase.toDouble()).toFloat()
+                        val s2 = kotlin.math.sin((wigglePhase * 2f).toDouble()).toFloat()
+                        rotationZ = s * 6.5f
+                        translationY = -kotlin.math.abs(s) * (this.size.minDimension * 0.045f)
+                        scaleX = 1f + s2 * 0.035f
+                        scaleY = 1f - s2 * 0.035f
+                    }
+                } else {
+                    Modifier
                 }
-            }
+            )
     ) {
-        RokBotLivingAvatar(
-            id = agent.id,
-            style = style,
-            shapeKey = shapeKey,
-            baseColor = baseColor,
-            size = size,
-            isActive = isActive,
-            livingState = livingState,
-            pokeTrigger = pokeTrigger,
-            modifier = Modifier.fillMaxSize()
-        )
+        if (!hasRemoteAvatar || !remoteLoaded) {
+            RokBotLivingAvatar(
+                id = agent.id,
+                style = style,
+                shapeKey = shapeKey,
+                baseColor = baseColor,
+                size = size,
+                isActive = isActive,
+                livingState = livingState,
+                pokeTrigger = pokeTrigger,
+                animateIdleOrb = false,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
         if (hasRemoteAvatar && avatarUrl != null && coilModel != null) {
             RetryableAvatarAsyncImage(
                 avatarUrl = avatarUrl,
                 coilModel = coilModel,
                 stableCacheKey = stableCacheKey,
+                size = size,
                 dimmed = dimmed,
+                onLoadedChange = { remoteLoaded = it },
                 modifier = Modifier
                     .fillMaxSize()
                     .clip(CircleShape)
@@ -557,6 +577,7 @@ fun SingleAvatarCore(
                     avatarUrl = avatarUrl,
                     coilModel = coilModel,
                     stableCacheKey = null,
+                    size = size,
                     dimmed = false,
                     modifier = Modifier.fillMaxSize()
                 )

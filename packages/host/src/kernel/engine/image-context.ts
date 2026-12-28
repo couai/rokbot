@@ -15,6 +15,97 @@ export const OMITTED_IMAGE_NOTE =
 
 export const TOOL_SCREENSHOT_OBSERVATION_PREFIX = '[Visual observation from tool screenshot]';
 
+export const MAX_CONTEXT_IMAGES = 8;
+const CONTEXT_IMAGE_BATCH = 4;
+
+type ImagePart = { mimeType: string; base64: string };
+export interface ContextImageReference {
+  path: string;
+  mimeType: string;
+  sizeBytes: number;
+  mtimeMs?: number;
+  ctimeMs?: number;
+}
+
+// Keep loaders and attachment metadata off provider payloads and out of saved
+// sent-state snapshots. The raw history owns them only until planning finishes.
+const deferredImages = new WeakMap<ChatMessage, {
+  refs: readonly ContextImageReference[];
+  read: (ref: ContextImageReference) => ImagePart | null;
+}>();
+
+export function deferContextImages(
+  content: string,
+  refs: readonly ContextImageReference[],
+  read: (ref: ContextImageReference) => ImagePart | null,
+): ChatMessage {
+  const source: ChatMessage = { role: 'user', content };
+  deferredImages.set(source, { refs, read });
+  return source;
+}
+
+/** A source key can be computed without rereading an unchanged attachment. */
+export function imageSourceIdentity(message: ChatMessage): string | undefined {
+  const pending = deferredImages.get(message);
+  if (!pending) return undefined;
+  return createHash('sha256').update(JSON.stringify([message.role, message.content, pending.refs])).digest('hex');
+}
+
+function withImageOmissions(content: string, images: ImagePart[], omitted: number): ChatMessage {
+  if (omitted) {
+    const notes = new Array<string>(omitted).fill(OMITTED_IMAGE_NOTE).join('\n');
+    content = content ? `${content}\n${notes}` : notes;
+  }
+  return images.length ? { role: 'user', content, images } : { role: 'user', content };
+}
+
+/**
+ * Apply the shared upload/screenshot budget to the reused wire prefix and new
+ * suffix. Simulate each incoming group so a cold rebuild picks the same batches
+ * as incremental planning, even when a single user message contains eight images.
+ * Read pixels only after selection and never rehydrate a previous omission.
+ */
+export function planContextImages(
+  messages: ChatMessage[],
+  options: { maxImages?: number; onEvict?: () => void } = {},
+): ChatMessage[] {
+  const cap = Math.min(MAX_CONTEXT_IMAGES, Math.max(1, Math.floor(options.maxImages ?? MAX_CONTEXT_IMAGES)));
+  const batchSize = Math.min(CONTEXT_IMAGE_BATCH, Math.ceil(cap / 2));
+  let kept = 0;
+  let toOmit = 0;
+  let needsRead = false;
+  for (const message of messages) {
+    if (message.role !== 'user') continue;
+    const pending = deferredImages.get(message);
+    const incoming = pending?.refs.length ?? message.images?.length ?? 0;
+    if (!incoming) continue;
+    if (pending) needsRead = true;
+    kept += incoming;
+    if (kept > cap) {
+      const batch = Math.ceil((kept - cap) / batchSize) * batchSize;
+      // Prefer every image in the newest group up to the absolute cap.
+      const drop = Math.min(batch, kept - Math.min(incoming, cap));
+      kept -= drop;
+      toOmit += drop;
+    }
+  }
+  if (!toOmit && !needsRead) return messages;
+  if (toOmit) options.onEvict?.();
+
+  return messages.map((message) => {
+    if (message.role !== 'user') return message;
+    const pending = deferredImages.get(message);
+    const count = pending?.refs.length ?? message.images?.length ?? 0;
+    if (!count || (!pending && !toOmit)) return message;
+    const skip = Math.min(count, toOmit);
+    toOmit -= skip;
+    const images = pending
+      ? pending.refs.slice(skip).map(pending.read).filter((img): img is ImagePart => img !== null)
+      : message.images!.slice(skip);
+    return withImageOmissions(message.content, images, count - images.length);
+  });
+}
+
 const DEFAULT_KEEP_MIN = 2;
 const DEFAULT_PRUNE_BATCH = 2;
 const DEFAULT_STALE_TURNS = 3;
@@ -294,12 +385,7 @@ export function pruneHistoricalImages(
     const removeSet = byMsg.get(idx);
     if (!removeSet || m.role !== 'user' || !m.images) return m;
     const keptImages = m.images.filter((_, imgIdx) => !removeSet.has(imgIdx));
-    const noteLines = new Array<string>(removeSet.size).fill(OMITTED_IMAGE_NOTE).join('\n');
-    const nextContent = m.content ? `${m.content}\n${noteLines}` : noteLines;
-    if (keptImages.length === 0) {
-      return { role: 'user', content: nextContent };
-    }
-    return { role: 'user', content: nextContent, images: keptImages };
+    return withImageOmissions(m.content, keptImages, removeSet.size);
   });
 }
 

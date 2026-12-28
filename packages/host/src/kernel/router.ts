@@ -151,8 +151,8 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /**
- * Context limits a profile actually sets. The legacy Host stored "auto" as 0, so a non-positive window counts as unset;
- * a 0 threshold (no automatic summary) is only honored next to an explicit window that is not in auto mode.
+ * Keep the configured threshold available for inspection, including in manual mode.
+ * Preserve the legacy 0-window/0-threshold pair, which represented auto detection.
  */
 function configuredContextLimits(profile: {
   contextWindowTokens?: number;
@@ -161,8 +161,7 @@ function configuredContextLimits(profile: {
 }): { contextWindowTokens?: number; summaryThresholdTokens?: number } {
   const { contextWindowTokens: window, summaryThresholdTokens: threshold } = profile;
   const hasWindow = window !== undefined && window > 0;
-  const hasThreshold =
-    threshold !== undefined && (threshold > 0 || (hasWindow && profile.contextMode !== 'auto'));
+  const hasThreshold = threshold !== undefined && (threshold > 0 || (threshold === 0 && window !== 0));
   return {
     ...(hasWindow ? { contextWindowTokens: window } : {}),
     ...(hasThreshold ? { summaryThresholdTokens: threshold } : {}),
@@ -264,6 +263,7 @@ export interface ResolvedCandidate {
   efforts?: readonly string[];
   contextWindowTokens: number;
   summaryThresholdTokens: number;
+  contextMode?: 'auto' | 'manual';
   supportsVision?: boolean;
   inputModalities?: string[];
   provider: LlmProvider;
@@ -1215,7 +1215,10 @@ export class ModelRouter {
     if (next.contextWindowTokens && next.contextWindowTokens > 0) {
       if (next.summaryThresholdTokens && next.summaryThresholdTokens >= next.contextWindowTokens) {
         next.summaryThresholdTokens = Math.max(1_024, Math.floor(next.contextWindowTokens * 0.75));
-      } else if (patch.contextWindowTokens !== undefined && patch.summaryThresholdTokens === undefined && !existing.summaryThresholdTokens) {
+      } else if (
+        patch.contextWindowTokens !== undefined && patch.summaryThresholdTokens === undefined &&
+        configuredContextLimits(existing).summaryThresholdTokens === undefined
+      ) {
         next.summaryThresholdTokens = Math.max(1_024, Math.floor(next.contextWindowTokens * 0.75));
       }
     }
@@ -1814,6 +1817,7 @@ export class ModelRouter {
     const cooled: ResolvedCandidate[] = [];
     const disabledCands: ResolvedCandidate[] = [];
     const seenProfileIds = new Set<string>();
+    let routeSummaryDisabled = false;
     const queue = [...ordered];
     for (let qi = 0; qi < queue.length; qi++) {
       const item = queue[qi]!;
@@ -1856,16 +1860,21 @@ export class ModelRouter {
         configuredLimits.contextWindowTokens ??
         provCfg.defaultContextWindowTokens ??
         128_000;
-      const baseSummary =
-        provCfg.modelSummaryThresholds?.[profile.model] ??
-        configuredLimits.summaryThresholdTokens ??
-        provCfg.defaultSummaryThresholdTokens ??
-        Math.round(baseCtx * 0.75);
+      const baseSummary = configuredLimits.summaryThresholdTokens === 0
+        ? 0
+        : provCfg.modelSummaryThresholds?.[profile.model] ??
+          configuredLimits.summaryThresholdTokens ??
+          provCfg.defaultSummaryThresholdTokens ??
+          Math.round(baseCtx * 0.75);
       const observed = this.getObservedContextCeiling(activeCred.apiFormat, activeCred.baseUrl, profile.model, now);
       const effectiveCtx = observed ? Math.min(baseCtx, observed.contextWindowTokens) : baseCtx;
       const effectiveSummary = observed
         ? Math.min(baseSummary, observed.summaryThresholdTokens, Math.max(1, effectiveCtx - 1))
         : baseSummary;
+      // Resolve the primary's policy before cooldown sorting and fallback pinning.
+      // A temporary failover cannot opt a manual conversation into summarization.
+      const primary = item.profileId === ordered[0]?.profileId;
+      if (primary) routeSummaryDisabled = profile.contextMode === 'manual' || effectiveSummary === 0;
       const syncedList = syncedCatalogs[provCfg.id]?.models;
       const effectiveEfforts = resolveEffectiveProfileEfforts(profile, syncedList);
       const clampedEffort = clampSupportedEffort(item.effort, effectiveEfforts) ?? item.effort;
@@ -1895,6 +1904,7 @@ export class ModelRouter {
         ...(effectiveEfforts.length > 0 ? { efforts: effectiveEfforts } : {}),
         contextWindowTokens: effectiveCtx,
         summaryThresholdTokens: effectiveSummary,
+        contextMode: !primary && routeSummaryDisabled ? 'manual' : profile.contextMode,
         supportsVision,
         ...(refInputModalities && refInputModalities.length > 0 ? { inputModalities: refInputModalities } : {}),
         provider,
@@ -2064,6 +2074,7 @@ export class ModelRouter {
     req: Omit<StreamRequest, 'model' | 'effort'> & { effort?: string },
     scenario?: ScenarioKey,
     snapshot?: TurnRouteSnapshot,
+    selectMessagesForProvider?: (maxImages?: number) => StreamRequest['messages'],
   ): AsyncGenerator<{ event: StreamEvent; candidate: ResolvedCandidate }, void, void> {
     let candidates = this.resolveCandidates(agentId, scenario, snapshot);
     const ownerAgent = this.db.getAgentRecord(agentId);
@@ -2165,6 +2176,8 @@ export class ModelRouter {
             cand.providerConfig?.modelMaxImagesPerRequest?.[cand.model] ??
             cand.providerConfig?.defaultMaxImagesPerRequest;
           const effectiveMessages = (() => {
+            // Planned requests own the final image selection, including on failover.
+            if (selectMessagesForProvider) return selectMessagesForProvider(maxImagesLimit);
             if (!maxImagesLimit || maxImagesLimit <= 0) return req.messages;
             let remaining = maxImagesLimit;
             const out = req.messages.slice();
@@ -2643,7 +2656,19 @@ export class ModelRouter {
           );
     };
 
-    const decisionKind = !useDemo
+    const modelDecisionKind = !useDemo
+      ? detectDecisionProviderKind(
+          {
+            apiFormat,
+            baseUrl: magpieRuntime?.baseUrl || baseUrl,
+            oauthProviderId: savedProvider?.oauthProviderId,
+          },
+          model,
+        )
+      : 'chat-classifier';
+    const isDecisionTest =
+      !useDemo && (classifyModelModality(model) === 'decision' || modelDecisionKind !== 'chat-classifier');
+    const decisionKind = isDecisionTest
       ? detectDecisionProviderKind(
           {
             apiFormat,
@@ -2654,8 +2679,6 @@ export class ModelRouter {
           model,
         )
       : 'chat-classifier';
-    const isDecisionTest =
-      !useDemo && (classifyModelModality(model) === 'decision' || decisionKind !== 'chat-classifier');
 
     try {
       if (isDecisionTest) {
@@ -2921,6 +2944,25 @@ export class ModelRouter {
     this.db.setJsonScope('model_catalog_synced', existingLegacy);
 
     let profileCreated: ModelProfile | undefined;
+    if (modality !== 'chat' && modality !== 'decision' && modality !== 'embedding') {
+      const enabledKey =
+        modality === 'image' || modality === 'video' || modality === 'stt' || modality === 'tts' || modality === 'realtime'
+          ? modality
+          : null;
+      if (enabledKey && Array.isArray(provider.enabledMediaModels?.[enabledKey])) {
+        this.db.mutateModelConfig((cfg) => {
+          const p = cfg.providers.find((x) => x.id === providerId);
+          const list = p?.enabledMediaModels?.[enabledKey];
+          if (p && Array.isArray(list) && !list.includes(modelId)) {
+            p.enabledMediaModels = {
+              ...(p.enabledMediaModels ?? {}),
+              [enabledKey]: [...list, modelId],
+            };
+          }
+          return { config: cfg };
+        });
+      }
+    }
     if (input.enableProfile && (modality === 'chat' || modality === 'decision')) {
       this.db.mutateModelConfig((cfg) => {
         const exists = cfg.profiles.find((pr) => pr.providerId === providerId && pr.model === modelId);
@@ -3088,8 +3130,9 @@ export class ModelRouter {
               p.contextMode !== 'manual' &&
               p.contextWindowTokens !== live.contextWindowTokens
             ) {
+              const disabled = configuredContextLimits(p).summaryThresholdTokens === 0;
               p.contextWindowTokens = live.contextWindowTokens;
-              p.summaryThresholdTokens = Math.round(live.contextWindowTokens * 0.75);
+              if (!disabled) p.summaryThresholdTokens = Math.round(live.contextWindowTokens * 0.75);
               changed = true;
             }
             if (live.efforts && live.efforts.length > 0 && p.effortsMode !== 'manual') {

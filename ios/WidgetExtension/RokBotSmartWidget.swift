@@ -1,3 +1,4 @@
+import AppIntents
 import RokBotCore
 import SwiftUI
 import WidgetKit
@@ -11,13 +12,16 @@ struct RokBotSmartWidgetEntry: TimelineEntry {
     let hero: WidgetDeckItem?
     let quickJump: [WidgetDeckItem]
     let wallItems: [WidgetDeckItem]
+    let rotationIndex: Int
+    let rotationTotal: Int
     let relevance: TimelineEntryRelevance?
 
     static func make(
         date: Date,
         snapshot: WidgetDeckSnapshot,
         style: WidgetStyleConfig = .default,
-        rotationOffset: Int = 0
+        rotationOffset: Int = 0,
+        manual: Bool = false
     ) -> RokBotSmartWidgetEntry {
         let all = snapshot.items
         guard !all.isEmpty else {
@@ -28,27 +32,31 @@ struct RokBotSmartWidgetEntry: TimelineEntry {
                 hero: nil,
                 quickJump: [],
                 wallItems: [],
+                rotationIndex: 0,
+                rotationTotal: 1,
                 relevance: nil
             )
         }
 
-        // Never rotate away from an urgent P0 attention hero or when auto-rotation is disabled.
-        let lockHero = all[0].tier == .attention || !style.autoRotate
-        let effectiveOffset = lockHero ? 0 : (rotationOffset % all.count)
-        let rotated = Array(all[effectiveOffset...]) + Array(all[..<effectiveOffset])
-        let hero = rotated.first
-        let quickJump = Array(rotated.dropFirst().prefix(3))
+        let lockHero = all[0].tier == .attention || (!manual && !style.autoRotate)
+        let rotatedSnap = lockHero
+            ? snapshot.withRotation(offset: 0, manual: false)
+            : snapshot.withRotation(offset: rotationOffset, manual: manual)
+        let hero = rotatedSnap.hero ?? all.first
+        let quickJump = rotatedSnap.quickJump
         let wallItems = Array(all.prefix(4))
 
         let relScore = Float(max(0, min(100, hero?.relevanceScore ?? 20)))
         let relDuration: TimeInterval = lockHero ? 1800 : TimeInterval(max(180, snapshot.suggestedRefreshSec))
         return RokBotSmartWidgetEntry(
             date: date,
-            snapshot: snapshot,
+            snapshot: rotatedSnap,
             style: style,
             hero: hero,
             quickJump: quickJump,
             wallItems: wallItems,
+            rotationIndex: rotatedSnap.rotationIndex,
+            rotationTotal: rotatedSnap.rotationTotal,
             relevance: TimelineEntryRelevance(score: relScore, duration: relDuration)
         )
     }
@@ -149,7 +157,11 @@ struct RokBotSmartWidgetProvider: TimelineProvider {
             return
         }
         let snap = WidgetDeckSharedStore.load() ?? .unpaired()
-        completion(.make(date: Date(), snapshot: snap, style: style))
+        if let manualOffset = WidgetDeckSharedStore.currentManualRotationOffset(for: snap) {
+            completion(.make(date: Date(), snapshot: snap, style: style, rotationOffset: manualOffset, manual: true))
+        } else {
+            completion(.make(date: Date(), snapshot: snap, style: style))
+        }
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<RokBotSmartWidgetEntry>) -> Void) {
@@ -164,15 +176,31 @@ struct RokBotSmartWidgetProvider: TimelineProvider {
             return
         }
 
+        if let manualOffset = WidgetDeckSharedStore.currentManualRotationOffset(for: snap) {
+            let entry = RokBotSmartWidgetEntry.make(date: now, snapshot: snap, style: style, rotationOffset: manualOffset, manual: true)
+            let nextReload = now.addingTimeInterval(TimeInterval(max(300, snap.suggestedRefreshSec)))
+            completion(Timeline(entries: [entry], policy: .after(nextReload)))
+            return
+        }
+
         // Build gentle smart rotation entries without burning background reload budget.
         let lockHero = snap.items[0].tier == .attention || !style.autoRotate
-        let rotatableCount = lockHero ? 1 : min(3, snap.items.count)
+        let carouselSize = min(3, snap.items.count)
+        let runningInTop = snap.items.prefix(carouselSize).filter { $0.tier == .running }.count
+        let rotatableCount: Int
+        if lockHero || runningInTop == 1 {
+            rotatableCount = 1
+        } else if runningInTop >= 2 {
+            rotatableCount = runningInTop
+        } else {
+            rotatableCount = carouselSize
+        }
         let stepSec = TimeInterval(max(180, min(1800, snap.suggestedRefreshSec)))
 
         var entries: [RokBotSmartWidgetEntry] = []
         for idx in 0..<rotatableCount {
             let entryDate = now.addingTimeInterval(Double(idx) * stepSec)
-            entries.append(.make(date: entryDate, snapshot: snap, style: style, rotationOffset: idx))
+            entries.append(.make(date: entryDate, snapshot: snap, style: style, rotationOffset: idx, manual: false))
         }
         let nextReload = now.addingTimeInterval(Double(rotatableCount) * stepSec)
         completion(Timeline(entries: entries, policy: .after(nextReload)))
@@ -278,24 +306,14 @@ private struct RokBotSmartWidgetEntryView: View {
                                     .foregroundStyle(textPrimary)
                                     .lineLimit(1)
 
-                                Text(hero.localizedReason(isChinese: isZh))
+                                Text(hero.displayReason(isChinese: isZh))
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundStyle(reasonTextColor(hero.statusKind))
                                     .lineLimit(1)
-
-                                if let p = hero.progress, (p.total > 0 || (p.runningWorkers ?? 0) + (p.runningJobs ?? 0) > 0) {
-                                    let bgTotal = (p.runningWorkers ?? 0) + (p.runningJobs ?? 0)
-                                    Text(p.total > 0 ? "\(p.done)/\(p.total)" : (isZh ? "\(bgTotal) 后台" : "\(bgTotal) bg"))
-                                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                                        .foregroundStyle(textSecondary)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(surfaceSecondary, in: Capsule())
-                                }
                             }
 
                             if entry.style.showPreview {
-                                Text(hero.preview)
+                                Text(hero.displayPreview(isChinese: isZh))
                                     .font(.system(size: isCompact ? 12.5 : 13.5, weight: .regular))
                                     .foregroundStyle(textSecondary)
                                     .lineLimit(isCompact ? 1 : 2)
@@ -306,6 +324,26 @@ private struct RokBotSmartWidgetEntryView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                }
+
+                if entry.rotationTotal >= 2, entry.snapshot.items.first?.tier != .attention {
+                    Button(intent: CycleSmartWidgetHeroIntent()) {
+                        HStack(spacing: 3) {
+                            ForEach(0..<entry.rotationTotal, id: \.self) { idx in
+                                Capsule()
+                                    .fill(idx == entry.rotationIndex ? textPrimary : textMuted.opacity(0.6))
+                                    .frame(width: idx == entry.rotationIndex ? 10 : 4, height: 4)
+                            }
+                            Text("›")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(textSecondary)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 5)
+                        .background(surfaceSecondary, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isZh ? "切换下一个 Bot" : "Next Bot")
                 }
 
                 // Optional single minimalist circular voice button (non-group only)
@@ -442,7 +480,7 @@ private struct RokBotSmartWidgetEntryView: View {
                 .foregroundStyle(textPrimary)
                 .lineLimit(1)
             if entry.style.showPreview {
-                Text(hero.preview)
+                Text(hero.displayPreview(isChinese: isZh))
                     .font(.system(size: 12.5, weight: .regular))
                     .foregroundStyle(textSecondary)
                     .lineLimit(isCompact ? 1 : 2)
@@ -502,26 +540,7 @@ private struct RokBotSmartWidgetEntryView: View {
     }
 
     private func compactStatusLabel(_ item: WidgetDeckItem) -> String {
-        if item.progress?.planStatus == "awaiting_approval" {
-            return isZh ? "计划待审" : "Review plan"
-        }
-        if item.statusKind == .running {
-            if item.progress?.lane == "worker" {
-                return isZh ? "后台 · 可聊" : "Bg · Ready"
-            }
-            if let r = item.progress?.goalRound, let maxR = item.progress?.goalMaxRounds, maxR > 0 {
-                return "\(r)/\(maxR)"
-            }
-            if let p = item.progress, p.total > 0 {
-                return "\(p.done)/\(p.total)"
-            }
-        }
-        switch item.statusKind {
-        case .pending: return isZh ? "待确认" : "Action"
-        case .running: return isZh ? "进行中" : "Active"
-        case .unread: return isZh ? "未读" : "Unread"
-        case .idle: return item.localizedReason(isChinese: isZh)
-        }
+        item.compactStatusLabel(isChinese: isZh)
     }
 
     private func reasonTextColor(_ status: WidgetDeckStatusKind) -> Color {

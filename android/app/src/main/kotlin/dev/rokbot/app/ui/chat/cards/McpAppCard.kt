@@ -53,6 +53,7 @@ fun McpAppCard(
         }
 
         if (!html.isNullOrBlank()) {
+            val webViewReady = dev.rokbot.app.ui.chat.rememberScrollSettledWebViewReady(item.key, settleMs = 140L)
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = colors.bgSurface2,
@@ -61,20 +62,26 @@ fun McpAppCard(
                     .height(160.dp)
                     .clip(RoundedCornerShape(10.dp))
             ) {
-                AndroidView(
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            settings.apply {
-                                javaScriptEnabled = true
-                                allowFileAccess = false
-                                allowContentAccess = false
-                                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                if (webViewReady) {
+                    AndroidView(
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                settings.apply {
+                                    javaScriptEnabled = true
+                                    allowFileAccess = false
+                                    allowContentAccess = false
+                                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                }
+                                webViewClient = WebViewClient()
+                                loadDataWithBaseURL("https://rokbot.local/", html, "text/html", "utf-8", null)
                             }
-                            webViewClient = WebViewClient()
-                            loadDataWithBaseURL("https://rokbot.local/", html, "text/html", "utf-8", null)
+                        },
+                        onRelease = { wv ->
+                            wv.stopLoading()
+                            wv.destroy()
                         }
-                    }
-                )
+                    )
+                }
             }
         }
 

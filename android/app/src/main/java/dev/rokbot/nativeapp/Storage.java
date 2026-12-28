@@ -31,6 +31,16 @@ public class Storage {
     private static volatile String sLastError = null;
     private static String sCachedTokenCiphertext = null;
     private static String sCachedTokenPlaintext = null;
+    private static final java.util.concurrent.CopyOnWriteArrayList<Runnable> sTaskCapsuleListeners =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    public static void addTaskCapsuleListener(Runnable listener) {
+        if (listener != null) sTaskCapsuleListeners.addIfAbsent(listener);
+    }
+
+    public static void removeTaskCapsuleListener(Runnable listener) {
+        if (listener != null) sTaskCapsuleListeners.remove(listener);
+    }
 
     public static synchronized void init(Context context) {
         try {
@@ -402,6 +412,13 @@ public class Storage {
         ed.commit();
     }
 
+    public static void setStringPrefAsync(Context context, String key, String value) {
+        SharedPreferences.Editor ed = prefs(context).edit();
+        if (value == null) ed.remove(key);
+        else ed.putString(key, value);
+        ed.apply();
+    }
+
     public static long getLongPref(Context context, String key, long defaultValue) {
         try {
             return prefs(context).getLong(key, defaultValue);
@@ -724,6 +741,12 @@ public class Storage {
     public static void setTaskCapsuleEnabled(Context context, boolean enabled) {
         if (context == null) return;
         prefs(context).edit().putBoolean("taskCapsuleEnabled", enabled).commit();
+        for (Runnable listener : sTaskCapsuleListeners) {
+            try {
+                listener.run();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     public static String getStagedUpdateMeta(Context context) {

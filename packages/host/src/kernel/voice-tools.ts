@@ -1,9 +1,50 @@
+import { planContextImages } from './engine/image-context.js';
 import { stripThinkTagBlocks } from './providers/think-tag-filter.js';
+import type { RuntimeContextSection } from './prompt-assembler.js';
 import type { ChatMessage, ToolSpec } from './providers/types.js';
 
 export interface VoiceCallTurnInput {
   speaker: 'user' | 'assistant';
+  /** Display transcript. The live caller envelope must never be written into this field. */
   text: string;
+  modelFacingText?: string;
+}
+
+type CallerMessage = Extract<ChatMessage, { role: 'user' }>;
+type VoiceTextTurn = CallerMessage | { role: 'assistant'; content: string };
+const MAX_CALL_TURNS = 16;
+
+/** Private to the socket. No live instructions or pixels on public transcript records. */
+export class VoiceSidecarState {
+  chat?: VoiceTextTurn[];
+  initialSections?: RuntimeContextSection[];
+  lastRuntimeDigest?: string;
+  readonly callers = new Map<VoiceCallTurnInput, CallerMessage>();
+
+  prepare(prior: VoiceCallTurnInput[]): void {
+    const retained = new Set(sliceSteppedTail(prior, MAX_CALL_TURNS));
+    for (const [turn, message] of this.callers) {
+      if (retained.has(turn)) continue;
+      this.callers.delete(turn);
+      // An evicted reminder (or a failed request) needs a fresh snapshot at the new tail.
+      if (message.content.startsWith('<system-reminder>')) this.lastRuntimeDigest = undefined;
+    }
+  }
+
+  remember(caller: VoiceCallTurnInput, content: string, images?: CallerMessage['images']): void {
+    this.callers.set(caller, { role: 'user', content, ...(images?.length ? { images } : {}) });
+    if (!images?.length) return;
+    // Apply the ordinary eight-image stepped budget once. Evicted frames cannot reappear.
+    const turns = [...this.callers.keys()];
+    const planned = planContextImages([...this.callers.values()]);
+    planned.forEach((message, i) => {
+      if (message.role === 'user') this.callers.set(turns[i]!, message);
+    });
+  }
+
+  clearFrames(): void {
+    for (const message of this.callers.values()) delete message.images;
+  }
 }
 
 export interface NormalizeVoiceSidecarMessagesParams {
@@ -15,6 +56,7 @@ export interface NormalizeVoiceSidecarMessagesParams {
   maxTextLen?: number;
   maxHistoryTurns?: number;
   maxCallTurns?: number;
+  session?: VoiceSidecarState;
 }
 
 /**
@@ -24,7 +66,7 @@ export interface NormalizeVoiceSidecarMessagesParams {
  * - Strips `<think>` / reasoning blocks from historical assistant turns.
  * - Truncates historical turns and replaces historical image payloads with a short note.
  * - Ensures strict user/assistant role alternation (drops leading assistant turns, merges adjacent same-role turns with '\n\n').
- * - Only attaches live screen `visionImages` onto the final user message when the active voice model supports vision.
+ * - Replays the original caller envelope (including any screen frames) within the bounded call window.
  */
 function sliceSteppedTail<T>(items: readonly T[], maxItems: number): T[] {
   if (items.length <= maxItems) return items.slice();
@@ -38,20 +80,20 @@ export function normalizeVoiceSidecarMessages(
 ): ChatMessage[] {
   const maxTextLen = params.maxTextLen ?? 2000;
   const maxHistoryTurns = params.maxHistoryTurns ?? 12;
-  const maxCallTurns = params.maxCallTurns ?? 16;
+  const maxCallTurns = params.maxCallTurns ?? MAX_CALL_TURNS;
 
   const capText = (raw: string): string =>
     raw.length > maxTextLen ? `${raw.slice(0, maxTextLen)}...[truncated]` : raw;
 
   const sysMsgs: ChatMessage[] = [];
-  const convMsgs: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  const convMsgs: VoiceTextTurn[] = [];
 
   for (const m of params.rawMessages) {
     if (m.role === 'system') {
       sysMsgs.push(m);
       continue;
     }
-    if (m.role === 'tool') continue;
+    if (m.role === 'tool' || params.session?.chat) continue;
     if (m.role === 'user') {
       const base = capText((m.content ?? '').trim());
       const imgNote =
@@ -71,13 +113,21 @@ export function normalizeVoiceSidecarMessages(
     }
   }
 
-  const turnMsgs: Array<{ role: 'user' | 'assistant'; content: string }> = sliceSteppedTail(
-    convMsgs,
-    maxHistoryTurns,
-  );
+  // A text-chat update during a call must not get inserted before already-sent speech.
+  const chat = params.session?.chat ?? sliceSteppedTail(convMsgs, maxHistoryTurns);
+  if (params.session) params.session.chat = chat;
+  const turnMsgs = chat.map((turn) => ({ ...turn }));
   if (Array.isArray(params.priorCallTurns) && params.priorCallTurns.length > 0) {
     for (const turn of sliceSteppedTail(params.priorCallTurns, maxCallTurns)) {
-      const text = typeof turn.text === 'string' ? turn.text.trim() : '';
+      const original = params.session?.callers.get(turn);
+      if (original) {
+        turnMsgs.push({
+          role: 'user', content: original.content,
+          ...(params.modelSupportsVision && original.images ? { images: original.images } : {}),
+        });
+        continue;
+      }
+      const text = turn.modelFacingText ?? turn.text?.trim();
       if (!text) continue;
       turnMsgs.push({
         role: turn.speaker === 'user' ? 'user' : 'assistant',
@@ -85,36 +135,30 @@ export function normalizeVoiceSidecarMessages(
       });
     }
   }
-  turnMsgs.push({ role: 'user', content: params.voicePrompt });
+  turnMsgs.push({
+    role: 'user', content: params.voicePrompt,
+    ...(params.modelSupportsVision && params.visionImages?.length ? { images: params.visionImages } : {}),
+  });
 
   let firstUserIdx = 0;
   while (firstUserIdx < turnMsgs.length && turnMsgs[firstUserIdx]!.role !== 'user') {
     firstUserIdx++;
   }
-  const normalizedTurns: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  const normalizedTurns: VoiceTextTurn[] = [];
   for (let i = firstUserIdx; i < turnMsgs.length; i++) {
     const cur = turnMsgs[i]!;
     const prev = normalizedTurns[normalizedTurns.length - 1];
     if (prev && prev.role === cur.role) {
       prev.content = `${prev.content}\n\n${cur.content}`;
+      if (prev.role === 'user' && cur.role === 'user' && cur.images) {
+        prev.images = [...(prev.images ?? []), ...cur.images];
+      }
     } else {
-      normalizedTurns.push({ role: cur.role, content: cur.content });
+      normalizedTurns.push(cur);
     }
   }
 
-  const messages: ChatMessage[] = [...sysMsgs, ...normalizedTurns];
-  if (
-    params.modelSupportsVision === true &&
-    Array.isArray(params.visionImages) &&
-    params.visionImages.length > 0 &&
-    messages.length > 0
-  ) {
-    const last = messages[messages.length - 1];
-    if (last && last.role === 'user') {
-      messages[messages.length - 1] = { ...last, images: params.visionImages };
-    }
-  }
-  return messages;
+  return [...sysMsgs, ...normalizedTurns];
 }
 
 /**
@@ -245,6 +289,26 @@ export function buildVoiceOrchestrationTools(opts: { includeTransfer: boolean })
       },
     });
   }
+
+  tools.push({
+    name: 'EndVoiceCall',
+    description:
+      'Gracefully hang up the active live voice call after saying a brief natural goodbye when the caller says bye, asks to hang up, or the conversation is clearly wrapped up. Never hang up abruptly mid-conversation.',
+    parameters: {
+      type: 'object',
+      properties: {
+        reason: {
+          type: 'string',
+          description: 'Short reason for ending the call (max 240 chars).',
+        },
+        farewell: {
+          type: 'string',
+          description:
+            'Optional brief spoken goodbye (plain natural speech, no markdown, max 600 chars) if you did not already speak a farewell in this turn.',
+        },
+      },
+    },
+  });
 
   return tools;
 }
@@ -383,6 +447,9 @@ export function buildVoiceToolFallbackConfirmation(
     return isChinese
       ? '我刚看了下进度。'
       : 'I just checked on the progress.';
+  }
+  if (toolNames.includes('EndVoiceCall')) {
+    return isChinese ? '好的，那先挂啦，拜拜。' : 'Alright, talk to you later — bye!';
   }
   return isChinese ? '好了。' : 'Done.';
 }

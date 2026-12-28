@@ -443,6 +443,14 @@ public final class AppSessionViewModel {
     }
     public var globalAvatarStyle: BotAvatarStyle = .orb
     public var widgetStyle: WidgetStyleConfig = WidgetDeckSharedStore.loadStyle()
+    public var lastUserTaskHints: [String: String] = [:]
+
+    public func recordUserTaskHint(agentId: String, rawUserText: String) {
+        guard !agentId.isEmpty else { return }
+        if let hint = TaskDescriptionFormatter.summarizeUserPromptForTask(rawUserText, maxLen: 44) {
+            lastUserTaskHints[agentId] = hint
+        }
+    }
     public var botColorInChat: Bool = false
     public var streamingReplies: Bool = false
     public var hapticsEnabled: Bool = true
@@ -2893,7 +2901,8 @@ public final class AppSessionViewModel {
             agents: home.agents,
             pinnedIds: home.settings.pinnedAgentIds,
             isPaired: true,
-            context: ctx
+            context: ctx,
+            userTaskHints: lastUserTaskHints
         )
         WidgetDeckSharedStore.save(localDeck)
         onWidgetDeckUpdated?()

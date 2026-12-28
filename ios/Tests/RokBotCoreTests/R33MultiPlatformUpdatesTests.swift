@@ -102,4 +102,75 @@ struct R33MultiPlatformUpdatesTests {
         let zhOnly = AppUpdateManifest(platform: "ios", versionName: "0.2.0", releaseNotesZh: "只有中文")
         #expect(zhOnly.localizedReleaseNotes(localeCode: "en") == "只有中文")
     }
+
+    @Test("Normalizes release notes markdown and parses headings, table, divider, and bold bullet")
+    func normalizesAndParsesReleaseNotesMarkdown() throws {
+        #expect(
+            AppUpdateManifest.normalizeReleaseNotesMarkdown("- **插件富文本链接识别 (#459) **: 当对")
+                == "- **插件富文本链接识别 (#459)**: 当对"
+        )
+        #expect(AppUpdateManifest.normalizeReleaseNotesMarkdown("**新增与优化**") == "**新增与优化**")
+        #expect(
+            AppUpdateManifest.normalizeReleaseNotesMarkdown("**A ** and **B\t**")
+                == "**A** and **B**"
+        )
+        #expect(
+            AppUpdateManifest.normalizeReleaseNotesMarkdown("保留 `**keep **` 代码")
+                == "保留 `**keep **` 代码"
+        )
+        let fenced = "```md\n- **stay **: raw\n```\n- **fix **: ok"
+        #expect(
+            AppUpdateManifest.normalizeReleaseNotesMarkdown(fenced)
+                == "```md\n- **stay **: raw\n```\n- **fix**: ok"
+        )
+
+        let sample = """
+        ### 组件版本清单
+
+        | 平台 / 组件 | 版本 |
+        | :--- | :--- |
+        | Host 服务端 | `v0.3.2` |
+        | Android 原生端 | `v0.3.2` (`versionCode 72`) |
+
+        ---
+
+        #### 桌面端与 Web 端（`v0.3.2`）
+
+        **新增与优化**
+        - **插件富文本链接识别 (#459) **: 当对
+        """
+
+        let normalized = AppUpdateManifest.normalizeReleaseNotesMarkdown(sample)
+        let blocks = MarkdownBlockParser.parse(normalized, cacheable: false)
+
+        #expect(blocks.contains { block in
+            if case .heading(_, 3, let text) = block { return text == "组件版本清单" }
+            return false
+        })
+        #expect(blocks.contains { block in
+            if case .table(_, let headers, _, let rows) = block {
+                return headers.count == 2 && rows.count == 2
+            }
+            return false
+        })
+        #expect(blocks.contains { block in
+            if case .thematicBreak = block { return true }
+            return false
+        })
+
+        let bulletLine = blocks.compactMap { block -> String? in
+            if case .bulletList(_, let items) = block { return items.first }
+            if case .nestedList(_, let items) = block { return items.first?.content }
+            return nil
+        }.first
+        let unwrappedBullet = try #require(bulletLine)
+        #expect(unwrappedBullet == "**插件富文本链接识别 (#459)**: 当对")
+
+        let attr = try AttributedString(
+            markdown: unwrappedBullet,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        )
+        #expect(!String(attr.characters).contains("**"))
+        #expect(attr.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true })
+    }
 }

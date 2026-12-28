@@ -69,18 +69,12 @@ export async function handlePluginRoutes(
       throw unauthorized('valid plugin UI ticket or authentication required');
     }
     if (pluginId === AGY_REMOTE_PLUGIN_ID) {
-      const target = ticket
-        ? `${AGY_REMOTE_MOUNT_PREFIX}/?ticket=${encodeURIComponent(ticket)}`
-        : `${AGY_REMOTE_MOUNT_PREFIX}/`;
-      res.writeHead(302, { Location: target, 'Cache-Control': 'no-store' });
+      res.writeHead(302, { Location: `${AGY_REMOTE_MOUNT_PREFIX}/${url.search}`, 'Cache-Control': 'no-store' });
       res.end();
       return true;
     }
     if (pluginId === CODING_WORKBENCH_PLUGIN_ID) {
-      const target = ticket
-        ? `${CODING_WORKBENCH_MOUNT_PREFIX}/?ticket=${encodeURIComponent(ticket)}`
-        : `${CODING_WORKBENCH_MOUNT_PREFIX}/`;
-      res.writeHead(302, { Location: target, 'Cache-Control': 'no-store' });
+      res.writeHead(302, { Location: `${CODING_WORKBENCH_MOUNT_PREFIX}/${url.search}`, 'Cache-Control': 'no-store' });
       res.end();
       return true;
     }

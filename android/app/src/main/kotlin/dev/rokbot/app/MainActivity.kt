@@ -84,8 +84,11 @@ import dev.rokbot.app.ui.home.ThreadsScreen
 import dev.rokbot.app.ui.pairing.ConnectDeepLink
 import dev.rokbot.app.ui.pairing.PairingScreen
 import dev.rokbot.app.ui.pairing.WelcomeScreen
+import dev.rokbot.app.ui.plugins.LocalOpenWorkbenchHandler
+import dev.rokbot.app.ui.plugins.LocalWorkbenchWebViewCache
 import dev.rokbot.app.ui.plugins.PluginWebPanelDialog
 import dev.rokbot.app.ui.plugins.PluginWorkbenchScreen
+import dev.rokbot.app.ui.plugins.WorkbenchWebViewCache
 import dev.rokbot.app.ui.settings.*
 import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.RokBotPalette
@@ -120,6 +123,7 @@ class MainActivity : ComponentActivity() {
     private val pendingDeepLink = MutableStateFlow<Uri?>(null)
     private val pendingWorkbenchRoute = MutableStateFlow<String?>(null)
     private val activePluginDeepLinkPanel = MutableStateFlow<Triple<String, String, String>?>(null)
+    private val workbenchWebViewCache = WorkbenchWebViewCache()
     private var resumeRefreshJob: Job? = null
 
     private val repository: ChatRepository
@@ -315,6 +319,11 @@ class MainActivity : ComponentActivity() {
                 LocalVoiceCallController provides voiceCallController,
                 LocalToastController provides toastController,
                 LocalActivePluginDeepLinks provides activePluginDeepLinks,
+                LocalWorkbenchWebViewCache provides workbenchWebViewCache,
+                LocalOpenWorkbenchHandler provides { tabId, machineId, conversationId, prompt ->
+                    pendingWorkbenchRoute.value =
+                        "workbench?tabId=${Uri.encode(tabId.orEmpty())}&machineId=${Uri.encode(machineId.orEmpty())}&conversationId=${Uri.encode(conversationId.orEmpty())}&prompt=${Uri.encode(prompt.orEmpty())}"
+                },
                 LocalInAppLinkHandler provides { rawUrl ->
                     if (isInAppDeepLinkUrl(rawUrl)) {
                         dispatchDeepLink(Uri.parse(rawUrl), navController, voiceCallController, activeGatewayUrl)
@@ -413,6 +422,7 @@ class MainActivity : ComponentActivity() {
                                     gatewayUrl = activeGatewayUrl,
                                     voiceCallController = voiceCallController,
                                     onSignedOut = {
+                                        workbenchWebViewCache.clearAndDestroy()
                                         voiceCallController.clearSession()
                                         repository.onPairingStateChanged()
                                     }
@@ -503,6 +513,20 @@ class MainActivity : ComponentActivity() {
             resumeRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
                 repository.performForegroundResumeRefresh()
             }
+        }
+    }
+
+    override fun onDestroy() {
+        workbenchWebViewCache.clearAndDestroy()
+        super.onDestroy()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+        ) {
+            workbenchWebViewCache.clearAndDestroy()
         }
     }
 
@@ -1858,10 +1882,10 @@ private fun RokBotNavHost(
                 navArgument("conversationId") { type = NavType.StringType; defaultValue = "" },
                 navArgument("prompt") { type = NavType.StringType; defaultValue = "" }
             ),
-            enterTransition = { fadeIn(animationSpec = tween(150)) },
-            exitTransition = { fadeOut(animationSpec = tween(120)) },
-            popEnterTransition = { fadeIn(animationSpec = tween(120)) },
-            popExitTransition = { fadeOut(animationSpec = tween(150)) }
+            enterTransition = { EnterTransition.None },
+            exitTransition = { ExitTransition.None },
+            popEnterTransition = { EnterTransition.None },
+            popExitTransition = { ExitTransition.None }
         ) { entry ->
             val tabId = Uri.decode(entry.arguments?.getString("tabId").orEmpty()).takeIf { it.isNotBlank() }
             val machineId = Uri.decode(entry.arguments?.getString("machineId").orEmpty()).takeIf { it.isNotBlank() }

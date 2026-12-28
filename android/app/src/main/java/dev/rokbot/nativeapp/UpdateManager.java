@@ -27,6 +27,8 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -259,6 +261,133 @@ public final class UpdateManager {
         if (!en.isEmpty()) return en;
         if (!base.isEmpty()) return base;
         return zh;
+    }
+
+    /**
+     * Converts Markdown release notes into clean, readable plain text for native
+     * {@link android.app.AlertDialog} popups so raw syntax such as `###`, `| :--- |`,
+     * `---`, `**`, and backticks never leaks into dialog messages.
+     */
+    public static String formatReleaseNotesPlainText(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return "";
+        final int maxLines = 18;
+        final int maxChars = 900;
+        String[] lines = raw.replace("\r\n", "\n").replace('\r', '\n').trim().split("\n", -1);
+        List<String> out = new ArrayList<>();
+        boolean prevBlank = true;
+        boolean truncated = false;
+
+        for (String rawLine : lines) {
+            String trimmed = rawLine.trim();
+            if (trimmed.isEmpty()) {
+                if (!prevBlank && !out.isEmpty()) {
+                    out.add("");
+                    prevBlank = true;
+                }
+                continue;
+            }
+            if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+                continue;
+            }
+            if (isPlainTextThematicBreak(trimmed)) {
+                continue;
+            }
+            if (isPlainTextTableSeparator(trimmed)) {
+                continue;
+            }
+            String formatted;
+            if (trimmed.contains("|") && !trimmed.startsWith(">")) {
+                String t = trimmed;
+                if (t.startsWith("|")) t = t.substring(1);
+                if (t.endsWith("|")) t = t.substring(0, t.length() - 1);
+                String[] cells = t.split("\\|", -1);
+                StringBuilder row = new StringBuilder();
+                for (String cell : cells) {
+                    String c = stripInlineMarkdown(cell.trim());
+                    if (c.isEmpty()) continue;
+                    if (row.length() > 0) row.append(" · ");
+                    row.append(c);
+                }
+                formatted = row.toString();
+            } else if (trimmed.matches("^#{1,6}\\s+.*$")) {
+                formatted = stripInlineMarkdown(trimmed.replaceFirst("^#{1,6}\\s+", "").trim());
+            } else if (rawLine.matches("^\\s*[-*+]\\s+.*$")) {
+                int indent = 0;
+                while (indent < rawLine.length() && rawLine.charAt(indent) == ' ') indent++;
+                String prefix = indent >= 2 ? "  • " : "• ";
+                String body = rawLine.replaceFirst("^\\s*[-*+]\\s+", "").trim();
+                formatted = prefix + stripInlineMarkdown(body);
+            } else {
+                formatted = stripInlineMarkdown(trimmed);
+            }
+            if (formatted.trim().isEmpty()) {
+                continue;
+            }
+            if (out.size() >= maxLines) {
+                truncated = true;
+                break;
+            }
+            out.add(formatted);
+            prevBlank = false;
+        }
+
+        while (!out.isEmpty() && out.get(out.size() - 1).isEmpty()) {
+            out.remove(out.size() - 1);
+        }
+        String joined = String.join("\n", out).trim();
+        if (joined.length() > maxChars) {
+            joined = joined.substring(0, maxChars).trim() + "…";
+        } else if (truncated && !joined.isEmpty()) {
+            joined = joined + "\n…";
+        }
+        return joined;
+    }
+
+    private static boolean isPlainTextThematicBreak(String trimmed) {
+        if (trimmed.length() < 3) return false;
+        char ch = trimmed.charAt(0);
+        if (ch != '-' && ch != '*' && ch != '_') return false;
+        int count = 0;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c == ch) {
+                count++;
+            } else if (c != ' ' && c != '\t') {
+                return false;
+            }
+        }
+        return count >= 3;
+    }
+
+    private static boolean isPlainTextTableSeparator(String trimmed) {
+        if (!trimmed.contains("|") || !trimmed.contains("-")) return false;
+        String t = trimmed;
+        if (t.startsWith("|")) t = t.substring(1);
+        if (t.endsWith("|")) t = t.substring(0, t.length() - 1);
+        String[] cells = t.split("\\|", -1);
+        if (cells.length == 0) return false;
+        for (String cell : cells) {
+            if (!cell.trim().matches("^:?-{3,}:?$")) return false;
+        }
+        return true;
+    }
+
+    private static String stripInlineMarkdown(String text) {
+        if (text == null || text.isEmpty()) return "";
+        String s = text;
+        // [label](url) -> label
+        s = s.replaceAll("\\[([^\\]]+)\\]\\([^)]+\\)", "$1");
+        // `code` -> code
+        s = s.replaceAll("`([^`]+)`", "$1");
+        // **bold** / **bold ** -> bold
+        s = s.replaceAll("\\*\\*([^*\n]+?)\\s*\\*\\*", "$1");
+        // __bold__ -> bold
+        s = s.replaceAll("__([^_\n]+?)\\s*__", "$1");
+        // ~~strike~~ -> strike
+        s = s.replaceAll("~~([^~\n]+?)~~", "$1");
+        // Fallback stray ** or `` markers
+        s = s.replace("**", "").replace("`", "");
+        return s.trim();
     }
 
     /** Non-2xx answer from the update feed or download endpoint (404 = nothing published yet). */

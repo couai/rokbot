@@ -7,15 +7,20 @@ import android.content.Intent
 import android.net.Uri
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -34,6 +39,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -44,6 +50,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.mikepenz.markdown.m3.Markdown
 import com.mikepenz.markdown.m3.markdownColor
 import com.mikepenz.markdown.m3.markdownTypography
@@ -274,6 +281,8 @@ internal fun resolvePluginIcon(name: String?): ImageVector = when (name?.trim()?
     else -> Icons.Rounded.Extension
 }
 
+val LocalOpenWorkbenchHandler = staticCompositionLocalOf<((tabId: String?, machineId: String?, conversationId: String?, prompt: String?) -> Unit)?> { null }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PluginSlotHost(
@@ -291,8 +300,10 @@ fun PluginSlotHost(
 
     val context = LocalContext.current
     val isZh = LocalIsChinese.current
+    val colors = RokBotPalette
     val haptics = rememberRokBotHaptics()
     val scope = rememberCoroutineScope()
+    val openWorkbenchHandler = LocalOpenWorkbenchHandler.current
 
     val widgetOverrides = remember(slotName, agentId) { mutableStateMapOf<String, JsonObject>() }
     var sheetWidgetState by remember { mutableStateOf<Triple<String, PluginI18nText, JsonObject>?>(null) }
@@ -312,17 +323,33 @@ fun PluginSlotHost(
         if (!result.insertText.isNullOrBlank()) {
             onInsertText?.invoke(result.insertText)
         }
-        val rawPanelUrl = result.openPanelUrl?.trim().orEmpty()
-        if (rawPanelUrl.isNotEmpty()) {
-            scope.launch {
-                val base = repository.api.currentGatewayUrl()?.trimEnd('/')
-                    ?: repository.api.resolveGatewayUrl()?.trimEnd('/')
-                val resolved = when {
-                    rawPanelUrl.startsWith("http://") || rawPanelUrl.startsWith("https://") -> rawPanelUrl
-                    !base.isNullOrBlank() -> if (rawPanelUrl.startsWith("/")) "$base$rawPanelUrl" else "$base/$rawPanelUrl"
-                    else -> rawPanelUrl
+        val openWb = result.openWorkbenchTab
+        if (openWb != null && openWorkbenchHandler != null) {
+            val targetTab = openWb.tabId.takeIf { it.isNotBlank() } ?: openWb.pluginId?.takeIf { it.isNotBlank() } ?: pluginId
+            openWorkbenchHandler(targetTab, openWb.machineId, openWb.conversationId, openWb.prompt)
+        } else {
+            val rawPanelUrl = result.openPanelUrl?.trim().orEmpty()
+            if (rawPanelUrl.isNotEmpty()) {
+                scope.launch {
+                    val base = repository.api.currentGatewayUrl()?.trimEnd('/')
+                        ?: repository.api.resolveGatewayUrl()?.trimEnd('/')
+                    val resolved = when {
+                        rawPanelUrl.startsWith("http://") || rawPanelUrl.startsWith("https://") -> rawPanelUrl
+                        !base.isNullOrBlank() -> if (rawPanelUrl.startsWith("/")) "$base$rawPanelUrl" else "$base/$rawPanelUrl"
+                        else -> rawPanelUrl
+                    }
+                    val themeParam = if (colors.isDark) "dark" else "light"
+                    val langParam = if (isZh) "zh" else "en"
+                    val withTheme = runCatching {
+                        val u = Uri.parse(resolved)
+                        val b = u.buildUpon()
+                        if (u.getQueryParameter("theme") == null) b.appendQueryParameter("theme", themeParam)
+                        if (u.getQueryParameter("hostTheme") == null) b.appendQueryParameter("hostTheme", themeParam)
+                        if (u.getQueryParameter("lang") == null) b.appendQueryParameter("lang", langParam)
+                        b.build().toString()
+                    }.getOrDefault(resolved)
+                    webPanelState = title.resolve(isZh).ifBlank { pluginId } to withTheme
                 }
-                webPanelState = title.resolve(isZh).ifBlank { pluginId } to resolved
             }
         }
         if (result.widget != null) {
@@ -697,6 +724,8 @@ fun PluginWebPanelDialog(
     val colors = RokBotPalette
     val isZh = LocalIsChinese.current
     var isLoading by remember(url) { mutableStateOf(true) }
+    var pageCommitted by remember(url) { mutableStateOf(false) }
+    var errorMsg by remember(url) { mutableStateOf<String?>(null) }
     var canGoBack by remember(url) { mutableStateOf(false) }
     var currentUrl by remember(url) { mutableStateOf(url) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
@@ -712,10 +741,21 @@ fun PluginWebPanelDialog(
             } else null
         }.getOrNull()
     }
+    LaunchedEffect(url) {
+        kotlinx.coroutines.delay(4_500L)
+        if (!pageCommitted && errorMsg == null) {
+            pageCommitted = true
+            isLoading = false
+        }
+    }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false)
     ) {
+        val dialogWindow = (androidx.compose.ui.platform.LocalView.current.parent as? DialogWindowProvider)?.window
+        SideEffect {
+            dialogWindow?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(colors.bgPaper.toArgb()))
+        }
         androidx.activity.compose.BackHandler(enabled = true) {
             val wv = webViewRef
             if (wv != null && wv.canGoBack()) {
@@ -734,6 +774,8 @@ fun PluginWebPanelDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp)
+                        .zIndex(2f)
+                        .background(colors.bgPaper)
                         .padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -769,83 +811,163 @@ fun PluginWebPanelDialog(
                         Icon(Icons.Rounded.OpenInBrowser, contentDescription = tr("在浏览器打开", "Open in browser"), tint = colors.textPrimary)
                     }
                 }
-                HorizontalDivider(color = colors.borderSubtle, thickness = 0.5.dp)
+                HorizontalDivider(color = colors.borderSubtle, thickness = 0.5.dp, modifier = Modifier.zIndex(2f))
                 if (isLoading) {
                     LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth().height(2.dp),
+                        modifier = Modifier.fillMaxWidth().height(2.dp).zIndex(2f),
                         color = colors.blueAccent,
                         trackColor = Color.Transparent
                     )
                 }
-                AndroidView(
-                    modifier = Modifier.fillMaxSize().imePadding(),
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            webViewRef = this
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT
-                            )
-                            setBackgroundColor(colors.bgPaper.toArgb())
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.databaseEnabled = true
-                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                            settings.useWideViewPort = true
-                            settings.loadWithOverviewMode = true
-                            settings.setSupportZoom(true)
-                            settings.builtInZoomControls = true
-                            settings.displayZoomControls = false
-                            CookieManager.getInstance().setAcceptCookie(true)
-                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                            WebViewDownloadHelper.attach(
-                                context = ctx,
-                                webView = this,
-                                gatewayUrlProvider = { gatewayOrigin },
-                                authTokenProvider = { authToken },
-                                isZh = isZh
-                            )
-                            webViewClient = object : WebViewClient() {
-                                override fun shouldOverrideUrlLoading(
-                                    view: WebView?,
-                                    request: WebResourceRequest?
-                                ): Boolean = false
-
-                                override fun onPageFinished(view: WebView?, pageUrl: String?) {
-                                    super.onPageFinished(view, pageUrl)
-                                    isLoading = false
-                                    canGoBack = view?.canGoBack() == true
-                                    if (!pageUrl.isNullOrBlank()) currentUrl = pageUrl
-                                    WebViewDownloadHelper.injectBlobInterceptor(view)
-                                }
-
-                                override fun doUpdateVisitedHistory(view: WebView?, pageUrl: String?, isReload: Boolean) {
-                                    canGoBack = view?.canGoBack() == true
-                                    if (!pageUrl.isNullOrBlank()) currentUrl = pageUrl
-                                }
-                            }
-                            webChromeClient = WebChromeClient()
-                            tag = url
-                            if (initialHeaders.isNotEmpty()) {
-                                loadUrl(url, initialHeaders)
-                            } else {
-                                loadUrl(url)
+                Box(modifier = Modifier.weight(1f).fillMaxWidth().clipToBounds().background(colors.bgPaper).imePadding()) {
+                    if (errorMsg != null) {
+                        Column(
+                            modifier = Modifier.align(Alignment.Center).padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(errorMsg.orEmpty(), color = colors.textMuted, fontSize = 13.sp)
+                            OutlinedButton(onClick = {
+                                errorMsg = null
+                                pageCommitted = false
+                                isLoading = true
+                                webViewRef?.reload()
+                            }) {
+                                Text(tr("重试", "Retry"))
                             }
                         }
-                    },
-                    update = { view ->
-                        if (view.tag != url) {
-                            view.tag = url
-                            isLoading = true
-                            currentUrl = url
-                            if (initialHeaders.isNotEmpty()) {
-                                view.loadUrl(url, initialHeaders)
-                            } else {
-                                view.loadUrl(url)
+                    } else {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                val wv = WebView(ctx).apply {
+                                    webViewRef = this
+                                    layoutParams = FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                    setBackgroundColor(colors.bgPaper.toArgb())
+                                    settings.javaScriptEnabled = true
+                                    settings.domStorageEnabled = true
+                                    settings.databaseEnabled = true
+                                    settings.cacheMode = WebSettings.LOAD_DEFAULT
+                                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                    settings.mediaPlaybackRequiresUserGesture = false
+                                    settings.useWideViewPort = true
+                                    settings.loadWithOverviewMode = true
+                                    settings.setSupportZoom(true)
+                                    settings.builtInZoomControls = true
+                                    settings.displayZoomControls = false
+                                    CookieManager.getInstance().setAcceptCookie(true)
+                                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                                    WebViewDownloadHelper.attach(
+                                        context = ctx,
+                                        webView = this,
+                                        gatewayUrlProvider = { gatewayOrigin },
+                                        authTokenProvider = { authToken },
+                                        isZh = isZh
+                                    )
+                                    webViewClient = object : WebViewClient() {
+                                        override fun shouldOverrideUrlLoading(
+                                            view: WebView?,
+                                            request: WebResourceRequest?
+                                        ): Boolean = false
+
+                                        override fun onPageCommitVisible(view: WebView?, pageUrl: String?) {
+                                            pageCommitted = true
+                                            canGoBack = view?.canGoBack() == true
+                                            if (!pageUrl.isNullOrBlank()) currentUrl = pageUrl
+                                        }
+
+                                        override fun onPageFinished(view: WebView?, pageUrl: String?) {
+                                            super.onPageFinished(view, pageUrl)
+                                            isLoading = false
+                                            pageCommitted = true
+                                            canGoBack = view?.canGoBack() == true
+                                            if (!pageUrl.isNullOrBlank()) currentUrl = pageUrl
+                                            WebViewDownloadHelper.injectBlobInterceptor(view)
+                                            runCatching { CookieManager.getInstance().flush() }
+                                        }
+
+                                        override fun doUpdateVisitedHistory(view: WebView?, pageUrl: String?, isReload: Boolean) {
+                                            canGoBack = view?.canGoBack() == true
+                                            if (!pageUrl.isNullOrBlank()) currentUrl = pageUrl
+                                        }
+
+                                        override fun onReceivedError(
+                                            view: WebView?,
+                                            request: WebResourceRequest?,
+                                            error: WebResourceError?
+                                        ) {
+                                            if (request?.isForMainFrame != true) return
+                                            val desc = error?.description?.toString().orEmpty()
+                                            if (desc.contains("ERR_ABORTED", ignoreCase = true)) return
+                                            isLoading = false
+                                            pageCommitted = true
+                                            errorMsg = desc.ifBlank { if (isZh) "页面加载失败，请重试。" else "Failed to load page." }
+                                        }
+
+                                        override fun onRenderProcessGone(
+                                            view: WebView?,
+                                            detail: RenderProcessGoneDetail?
+                                        ): Boolean {
+                                            webViewRef = null
+                                            runCatching { view?.destroy() }
+                                            isLoading = false
+                                            pageCommitted = true
+                                            errorMsg = if (isZh) "渲染进程已退出，请关闭后重试。" else "Renderer exited. Please retry."
+                                            return true
+                                        }
+                                    }
+                                    webChromeClient = object : WebChromeClient() {
+                                        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                            if (newProgress >= 80 && !pageCommitted) pageCommitted = true
+                                            if (newProgress >= 100) isLoading = false
+                                        }
+                                    }
+                                    tag = url
+                                    if (initialHeaders.isNotEmpty()) {
+                                        loadUrl(url, initialHeaders)
+                                    } else {
+                                        loadUrl(url)
+                                    }
+                                }
+                                FrameLayout(ctx).apply {
+                                    clipChildren = true
+                                    clipToPadding = true
+                                    layoutParams = ViewGroup.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                    addView(wv)
+                                }
+                            },
+                            update = { container ->
+                                val view = (container.getChildAt(0) as? WebView) ?: return@AndroidView
+                                if (view.tag != url) {
+                                    view.tag = url
+                                    isLoading = true
+                                    pageCommitted = false
+                                    errorMsg = null
+                                    currentUrl = url
+                                    if (initialHeaders.isNotEmpty()) {
+                                        view.loadUrl(url, initialHeaders)
+                                    } else {
+                                        view.loadUrl(url)
+                                    }
+                                }
                             }
+                        )
+                    }
+                    if (!pageCommitted && errorMsg == null) {
+                        Box(
+                            modifier = Modifier.fillMaxSize().background(colors.bgPaper),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.2.dp)
                         }
                     }
-                )
+                }
             }
         }
     }

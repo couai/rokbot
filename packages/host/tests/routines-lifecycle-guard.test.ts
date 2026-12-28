@@ -312,4 +312,169 @@ describe('AutomationScheduler in-flight guard, runId status scoping, and timeout
     expect(run.durationMs).toBe(DEFAULT_AUTOMATION_RUN_TIMEOUT_MS);
     expect(run.error).toContain('timed out');
   });
+
+  it('7. closes 59 orphaned startup rows plus deleted-routine orphan without emitting tray or activity alerts', () => {
+    const { db, scheduler } = setup();
+    const auto = scheduler.createAutomation('bot-rt', {
+      name: '小红书私信与通知监控',
+      cron: '* * * * *',
+      prompt: 'check',
+      enabled: true,
+    });
+    const startedAt = Date.now() - 60_000;
+    db.db
+      .prepare("UPDATE automations SET last_status = 'running', last_run_at_ms = ? WHERE id = ?")
+      .run(startedAt, auto.id);
+    const insertRun = db.db.prepare(
+      `INSERT INTO automation_runs (id, automation_id, agent_id, trigger, status, started_at_ms, finished_at_ms, duration_ms, error, output_preview)
+       VALUES (?, ?, 'bot-rt', 'cron', 'running', ?, NULL, NULL, NULL, '')`,
+    );
+    for (let i = 0; i < 59; i += 1) {
+      insertRun.run(`run-burst-${i}`, auto.id, startedAt + i);
+    }
+    // Simulate a pre-existing orphan row from a legacy DB without FK enforcement
+    db.db.pragma('foreign_keys = OFF');
+    try {
+      insertRun.run('run-deleted-orphan', 'missing-auto-id', startedAt);
+    } finally {
+      db.db.pragma('foreign_keys = ON');
+    }
+
+    scheduler.start(60_000);
+    scheduler.stop();
+
+    expect(scheduler.getAutomation('bot-rt', auto.id)?.lastStatus).toBe('error');
+    const runs = scheduler.listRuns(auto.id, { limit: 100 }).runs;
+    expect(runs).toHaveLength(59);
+    for (const r of runs) {
+      expect(r.status).toBe('failed');
+      expect(r.error).toBe('Host restarted before routine run completed');
+    }
+    const deletedRow = db.db
+      .prepare('SELECT status, error FROM automation_runs WHERE id = ?')
+      .get('run-deleted-orphan') as { status: string; error: string } | undefined;
+    expect(deletedRow?.status).toBe('failed');
+    expect(deletedRow?.error).toBe('Host restarted before routine run completed');
+    expect(db.listTrays('u-rt')).toHaveLength(0);
+    expect(db.listActivityInbox('u-rt')).toHaveLength(0);
+  });
+
+  it('8. coalesces repeated runtime failures into one active tray and one unread activity item per routine', async () => {
+    const { db, scheduler } = setup();
+    let nextErr = 'err-1';
+    scheduler.setTriggerHandler(async () => {
+      throw new Error(nextErr);
+    });
+
+    const autoA = scheduler.createAutomation('bot-rt', {
+      name: 'routine A',
+      triggerType: 'manual',
+      prompt: 'fail',
+      enabled: true,
+    });
+    const autoB = scheduler.createAutomation('bot-rt', {
+      name: 'routine B',
+      triggerType: 'manual',
+      prompt: 'fail',
+      enabled: true,
+    });
+
+    nextErr = 'err-1';
+    await expect(scheduler.triggerNow('bot-rt', autoA.id)).rejects.toThrow('err-1');
+    nextErr = 'err-2';
+    await expect(scheduler.triggerNow('bot-rt', autoA.id)).rejects.toThrow('err-2');
+    nextErr = 'err-3';
+    await expect(scheduler.triggerNow('bot-rt', autoA.id)).rejects.toThrow('err-3');
+
+    const traysAfterA = db.listTrays('u-rt');
+    expect(traysAfterA).toHaveLength(1);
+    expect(traysAfterA[0]!.resourceId).toBe(autoA.id);
+    expect(traysAfterA[0]!.body).toBe('err-3');
+
+    const unreadAfterA = db.listActivityInbox('u-rt', { status: 'unread' });
+    expect(unreadAfterA).toHaveLength(1);
+    expect(unreadAfterA[0]!.body).toBe('err-3');
+    expect(unreadAfterA[0]!.payload.failureCount).toBe(3);
+
+    // Distinct routine keeps its own tray
+    nextErr = 'err-b';
+    await expect(scheduler.triggerNow('bot-rt', autoB.id)).rejects.toThrow('err-b');
+    expect(db.listTrays('u-rt')).toHaveLength(2);
+
+    // Dismissing routine A's tray allows a fresh tray on subsequent failure
+    db.dismissTray('u-rt', traysAfterA[0]!.id);
+    expect(db.listTrays('u-rt')).toHaveLength(1);
+    nextErr = 'err-4';
+    await expect(scheduler.triggerNow('bot-rt', autoA.id)).rejects.toThrow('err-4');
+    expect(db.listTrays('u-rt')).toHaveLength(2);
+
+    // Legacy duplicate undismissed trays collapse to one on next addTray
+    const insertDup = db.db.prepare(
+      `INSERT INTO trays (id, user_id, agent_id, title, body, kind, category, severity, resource_id, action_label, deep_link, dismissed, created_at_ms)
+       VALUES (?, 'u-rt', 'bot-rt', 'dup', 'dup', 'automation_failure', 'automation_failure', 'error', ?, 'Inspect', NULL, 0, ?)`,
+    );
+    insertDup.run('tray-legacy-dup-1', autoA.id, Date.now() - 2000);
+    insertDup.run('tray-legacy-dup-2', autoA.id, Date.now() - 1000);
+    expect(db.listTrays('u-rt').filter((t) => t.resourceId === autoA.id).length).toBeGreaterThanOrEqual(3);
+
+    db.addTray({
+      userId: 'u-rt',
+      agentId: 'bot-rt',
+      category: 'automation_failure',
+      severity: 'error',
+      title: 'Routine failed: routine A',
+      body: 'err-5',
+      resourceId: autoA.id,
+    });
+    const collapsed = db.listTrays('u-rt').filter((t) => t.resourceId === autoA.id);
+    expect(collapsed).toHaveLength(1);
+    expect(collapsed[0]!.body).toBe('err-5');
+  });
+
+  it('9. closes running rows on deleteAutomation and skips alerts for deleted automations in sweepStaleRuns', () => {
+    const { db, scheduler } = setup();
+    const auto = scheduler.createAutomation('bot-rt', {
+      name: 'to delete',
+      cron: '0 * * * *',
+      prompt: 'ping',
+      enabled: true,
+    });
+    const t0 = Date.UTC(2026, 11, 28, 8, 0, 0);
+    db.db
+      .prepare(
+        `INSERT INTO automation_runs (id, automation_id, agent_id, trigger, status, started_at_ms, finished_at_ms, duration_ms, error, output_preview)
+         VALUES ('run-del-1', ?, 'bot-rt', 'cron', 'running', ?, NULL, NULL, NULL, '')`,
+      )
+      .run(auto.id, t0);
+
+    expect(scheduler.deleteAutomation('bot-rt', auto.id)).toBe(true);
+    const closedRow = db.db
+      .prepare('SELECT status, error FROM automation_runs WHERE id = ?')
+      .get('run-del-1') as { status: string; error: string } | undefined;
+    // With FK ON DELETE CASCADE, the automation's running rows are removed completely; no stale row remains.
+    expect(closedRow).toBeUndefined();
+    expect(db.listTrays('u-rt')).toHaveLength(0);
+    expect(db.listActivityInbox('u-rt')).toHaveLength(0);
+
+    // Pre-existing DB-only stale running row for an already-deleted automation (e.g. legacy DB with FK off)
+    db.db.pragma('foreign_keys = OFF');
+    try {
+      db.db
+        .prepare(
+          `INSERT INTO automation_runs (id, automation_id, agent_id, trigger, status, started_at_ms, finished_at_ms, duration_ms, error, output_preview)
+           VALUES ('run-stale-deleted-1', 'gone-auto-id', 'bot-rt', 'cron', 'running', ?, NULL, NULL, NULL, '')`,
+        )
+        .run(t0);
+    } finally {
+      db.db.pragma('foreign_keys = ON');
+    }
+    expect(scheduler.sweepStaleRuns(t0 + DEFAULT_AUTOMATION_RUN_TIMEOUT_MS)).toBe(1);
+    const staleDeleted = db.db
+      .prepare('SELECT status, error FROM automation_runs WHERE id = ?')
+      .get('run-stale-deleted-1') as { status: string; error: string } | undefined;
+    expect(staleDeleted?.status).toBe('failed');
+    expect(staleDeleted?.error).toContain('timed out');
+    expect(db.listTrays('u-rt')).toHaveLength(0);
+    expect(db.listActivityInbox('u-rt')).toHaveLength(0);
+  });
 });

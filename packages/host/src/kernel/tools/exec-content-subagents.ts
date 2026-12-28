@@ -1,0 +1,849 @@
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { compileCanvasTsx } from '../../server/canvas-compiler.js';
+import { extractDocumentText } from '../../util/doc-extract.js';
+import { uuid } from '../../util/ids.js';
+import { makeDemoPng } from '../../util/png.js';
+import { buildRokBotAppUiDirective, isBuiltinRokBotAppUiSkillRef, ROKBOT_APP_UI_SKILL_ID, type PromptLocale, type PromptRole } from '../prompt-assembler.js';
+import type { ToolExecutionResult, ToolExecOpts, ToolRunnerAccess } from './types.js';
+
+export async function execContentSubagentsTool(
+  runner: ToolRunnerAccess,
+  agentId: string,
+  userId: string,
+  convId: string,
+  toolName: string,
+  args: Record<string, unknown>,
+  opts?: ToolExecOpts,
+): Promise<ToolExecutionResult | null> {
+  const hooks = runner.getHooks();
+  if (toolName === 'message_agent') {
+    if (!runner.agentMessageFn) {
+      return { output: { error: 'Inter-agent messaging is not configured' }, isError: true };
+    }
+    const rawMessage = typeof args.message === 'string' ? args.message.trim() : '';
+    const rawContent = typeof args.content === 'string' ? args.content.trim() : '';
+    const rawText = typeof args.text === 'string' ? args.text.trim() : '';
+    const message = rawMessage || rawContent || rawText;
+    const fallbackContent = rawMessage && rawContent && rawMessage !== rawContent ? rawContent : undefined;
+    if (!message) {
+      return { output: { error: 'message is required' }, isError: true };
+    }
+    const toAgentId =
+      typeof args.toAgentId === 'string' && args.toAgentId.trim()
+        ? args.toAgentId.trim()
+        : typeof args.targetAgentId === 'string' && args.targetAgentId.trim()
+          ? args.targetAgentId.trim()
+          : typeof args.agentId === 'string' && args.agentId.trim()
+            ? args.agentId.trim()
+            : undefined;
+    const toAgentName =
+      typeof args.toAgentName === 'string' && args.toAgentName.trim()
+        ? args.toAgentName.trim()
+        : typeof args.name === 'string' && args.name.trim()
+          ? args.name.trim()
+          : undefined;
+    const dispatchTurn = args.dispatchTurn !== false;
+    const res = runner.agentMessageFn({
+      fromAgentId: agentId,
+      userId,
+      toAgentId,
+      toAgentName,
+      message,
+      ...(fallbackContent ? { fallbackContent } : {}),
+      dispatchTurn,
+      conversationAgentId: convId,
+    });
+    return { output: res, isError: !res.ok };
+  }
+
+  if (toolName === 'render_card') {
+    const RENDER_CARD_ALIASES: Record<string, string> = {
+      stock: 'finance-quote',
+      stock_quote: 'finance-quote',
+      portfolio: 'finance-holdings',
+      holdings: 'finance-holdings',
+      travel: 'places',
+      place: 'places',
+      flight: 'flights',
+      hotel: 'hotels',
+      rental_car: 'rental-cars',
+      'rental-car': 'rental-cars',
+      x_post: 'x-post',
+      calendar: 'calendar-event',
+      draft_message: 'draft-message',
+      mcp_app: 'mcp-app',
+    };
+    const rawCardType = String(args.cardType ?? 'mcp-app').trim() || 'mcp-app';
+    const cardType = RENDER_CARD_ALIASES[rawCardType.toLowerCase()] ?? rawCardType;
+    const data =
+      args.data && typeof args.data === 'object' && !Array.isArray(args.data)
+        ? (args.data as Record<string, unknown>)
+        : {};
+    const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined;
+    const subtitle = typeof args.subtitle === 'string' && args.subtitle.trim() ? args.subtitle.trim() : undefined;
+    const summary = typeof args.summary === 'string' && args.summary.trim() ? args.summary.trim() : undefined;
+    return {
+      output: { ok: true, rendered: true, cardType },
+      renderedCard: {
+        cardType,
+        ...(title ? { title } : {}),
+        ...(subtitle ? { subtitle } : {}),
+        ...(summary ? { summary } : {}),
+        data,
+      },
+    };
+  }
+
+  if (toolName === 'ProposeSkillUpdate') {
+    const skillName = String(args.skillName ?? '').trim();
+    const proposedContent = String(args.content ?? args.proposedContent ?? '');
+    if (!skillName) {
+      return { output: { error: 'skillName is required' }, isError: true };
+    }
+    const callerUser = runner.db.getUserById(userId);
+    const isAdmin = callerUser?.role === 'admin';
+    const explicitSkillId = typeof args.skillId === 'string' && args.skillId.trim() ? args.skillId.trim() : null;
+    if ((explicitSkillId && isBuiltinRokBotAppUiSkillRef(explicitSkillId)) || isBuiltinRokBotAppUiSkillRef(skillName)) {
+      return { output: { error: `Built-in read-only skill cannot be modified: ${ROKBOT_APP_UI_SKILL_ID}` }, isError: true };
+    }
+    const existing = explicitSkillId
+      ? (runner.db.db
+          .prepare(
+            `SELECT id, agent_id, name, description, content, published
+             FROM skills
+             WHERE id = ? AND (agent_id = ? OR (agent_id IS NULL AND (published = 1 OR ? = 1)))`,
+          )
+          .get(explicitSkillId, agentId, isAdmin ? 1 : 0) as Record<string, unknown> | undefined)
+      : (runner.db.db
+          .prepare(
+            `SELECT id, agent_id, name, description, content, published
+             FROM skills
+             WHERE name = ? AND (agent_id = ? OR (agent_id IS NULL AND (published = 1 OR ? = 1)))
+             ORDER BY CASE WHEN agent_id = ? THEN 0 ELSE 1 END, published DESC, updated_at_ms DESC
+             LIMIT 1`,
+          )
+          .get(skillName, agentId, isAdmin ? 1 : 0, agentId) as Record<string, unknown> | undefined);
+    const reviewId = `srev-${uuid().slice(0, 12)}`;
+    const now = Date.now();
+    runner.db.db
+      .prepare(
+        `INSERT INTO skill_reviews (id, skill_id, agent_id, skill_name, description, proposed_content, previous_content, reason, author_type, turn_id, status, created_at_ms, resolved_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'agent', NULL, 'pending', ?, NULL)`,
+      )
+      .run(
+        reviewId,
+        existing ? String(existing.id) : null,
+        agentId,
+        skillName,
+        typeof args.description === 'string' ? args.description : existing ? String(existing.description ?? '') : '',
+        proposedContent,
+        existing ? String(existing.content ?? '') : '',
+        typeof args.reason === 'string' ? args.reason : '',
+        now,
+      );
+    hooks.onSkillReview?.(agentId, reviewId);
+    const isGlobal = Boolean(existing && existing.agent_id == null);
+    return {
+      output: {
+        ok: true,
+        queued: true,
+        reviewId,
+        skillId: existing ? String(existing.id) : null,
+        skillName,
+        scope: isGlobal ? 'global' : 'agent',
+        requiresAdminApproval: isGlobal,
+        status: 'pending',
+      },
+    };
+  }
+
+  if (toolName === 'library_list') {
+    const rows = runner.db.db
+      .prepare('SELECT name, size_bytes, content_type, updated_at_ms FROM library_files WHERE agent_id = ? ORDER BY name ASC')
+      .all(agentId);
+    return { output: { files: rows } };
+  }
+
+  if (toolName === 'ListAttachments' || toolName === 'list_attachments') {
+    const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
+      ? Math.max(1, Math.min(50, Math.round(args.limit)))
+      : 20;
+    const kindFilter = typeof args.kind === 'string' && args.kind.trim() ? args.kind.trim().toLowerCase() : 'all';
+    const fetchLimit = kindFilter === 'all' ? limit : 200;
+    const rows = runner.db.db
+      .prepare(
+        'SELECT id, file_name, file_path, mime_type, size_bytes, created_at_ms FROM attachments WHERE agent_id = ? ORDER BY created_at_ms DESC LIMIT ?',
+      )
+      .all(convId, fetchLimit) as Array<{
+      id: string;
+      file_name: string;
+      file_path: string;
+      mime_type: string;
+      size_bytes: number;
+      created_at_ms: number;
+    }>;
+    const classifyKind = (fileName: string, mimeType: string): 'audio' | 'image' | 'video' | 'document' => {
+      const m = mimeType.toLowerCase();
+      const ext = path.extname(fileName).toLowerCase();
+      if (m.startsWith('audio/') || ['.mp3', '.wav', '.m4a', '.ogg', '.opus', '.webm', '.aac', '.flac'].includes(ext)) {
+        return 'audio';
+      }
+      if (m.startsWith('image/') || ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic', '.avif'].includes(ext)) {
+        return 'image';
+      }
+      if (m.startsWith('video/') || ['.mp4', '.mov', '.mkv', '.avi'].includes(ext)) {
+        return 'video';
+      }
+      return 'document';
+    };
+    const items = rows
+      .map((r) => {
+        const itemKind = classifyKind(r.file_name, r.mime_type);
+        return {
+          id: r.id,
+          fileName: r.file_name,
+          path: r.file_path,
+          mimeType: r.mime_type,
+          kind: itemKind,
+          sizeBytes: r.size_bytes,
+          createdAtMs: r.created_at_ms,
+          exists: fs.existsSync(r.file_path),
+        };
+      })
+      .filter((it) => kindFilter === 'all' || it.kind === kindFilter)
+      .slice(0, limit);
+    return { output: { ok: true, attachments: items } };
+  }
+
+  if (toolName === 'generate_demo_image') {
+    const rawName = String(args.fileName ?? 'demo-preview.png').replace(/[^A-Za-z0-9._-]/g, '_');
+    const fileName = rawName.endsWith('.png') ? rawName : `${rawName}.png`;
+    const png = makeDemoPng(96, 96);
+    const att = await runner.saveImageAttachment(
+      convId,
+      userId,
+      fileName,
+      png,
+      'image/png',
+      96,
+      96,
+      typeof args.caption === 'string' ? args.caption : undefined,
+    );
+    return {
+      output: { path: att.path, fileName, width: 96, height: 96, sizeBytes: png.length },
+      imageAttachment: att,
+    };
+  }
+
+  if (toolName === 'load_skill') {
+    const skillId = typeof (args.skillId ?? args.id) === 'string' ? String(args.skillId ?? args.id).trim() : '';
+    const name = typeof args.name === 'string' ? args.name.trim() : '';
+    if (!skillId && !name) return { output: { error: 'skillId or name is required' }, isError: true };
+    if (isBuiltinRokBotAppUiSkillRef(skillId) || isBuiltinRokBotAppUiSkillRef(name)) {
+      const hostSettingsForUrl = runner.db.getHostSettings(userId) as { publicUrl?: string };
+      const livePublicUrl =
+        String(hostSettingsForUrl?.publicUrl || process.env.ROKBOT_PUBLIC_URL || '')
+          .trim()
+          .replace(/\/+$/, '') || undefined;
+      const resolvedBox = runner.boxManager.resolveBoxForAgent(convId, userId);
+      const locale: PromptLocale = hooks.getPromptLocale?.() ?? 'en';
+      const guide = buildRokBotAppUiDirective(livePublicUrl, { boxMode: resolvedBox.mode, locale });
+      const agentHint =
+        locale === 'zh'
+          ? `\n\n> 当前会话 \`agentId\` 为 \`${agentId}\`（链接中出现 \`<agentId>\` 时请直接替换为 \`${agentId}\`）。`
+          : `\n\n> Current session \`agentId\`: \`${agentId}\` (replace \`<agentId>\` with \`${agentId}\` where applicable).`;
+      return {
+        output: {
+          ok: true,
+          id: ROKBOT_APP_UI_SKILL_ID,
+          name: 'RokBot App UI & Settings Links',
+          description: 'Live verified RokBot Desktop/Web settings, drawer, connector, action, and Admin Console links.',
+          readOnly: true,
+          builtin: true,
+          locale,
+          boxMode: resolvedBox.mode,
+          content: `${guide}${agentHint}`,
+        },
+      };
+    }
+    type SkillRow = { id: string; name: string; description: string; content: string };
+    let row: SkillRow | undefined;
+    if (skillId) {
+      row = runner.db.db
+        .prepare(
+          `SELECT id, name, description, content FROM skills
+           WHERE (agent_id = ? OR (agent_id IS NULL AND published = 1))
+             AND (id = ? OR LOWER(name) = LOWER(?))
+           ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END,
+                    CASE WHEN agent_id = ? THEN 0 ELSE 1 END
+           LIMIT 1`,
+        )
+        .get(agentId, skillId, skillId, skillId, agentId) as SkillRow | undefined;
+    }
+    if (!row && name) {
+      row = runner.db.db
+        .prepare(
+          `SELECT id, name, description, content FROM skills
+           WHERE (agent_id = ? OR (agent_id IS NULL AND published = 1))
+             AND (LOWER(name) = LOWER(?) OR id = ?)
+           ORDER BY CASE WHEN LOWER(name) = LOWER(?) THEN 0 ELSE 1 END,
+                    CASE WHEN agent_id = ? THEN 0 ELSE 1 END
+           LIMIT 1`,
+        )
+        .get(agentId, name, name, name, agentId) as SkillRow | undefined;
+    }
+    if (!row) return { output: { error: 'skill not found' }, isError: true };
+    return { output: { ok: true, id: row.id, name: row.name, description: row.description, content: row.content } };
+  }
+
+  if (toolName === 'vault_list_secrets') {
+    const rows = runner.db.db
+      .prepare(
+        "SELECT id, name, scope, agent_id, env_var_name, description, updated_at_ms FROM vault_secrets WHERE user_id = ? AND (scope = 'global' OR agent_id = ?) ORDER BY updated_at_ms DESC",
+      )
+      .all(userId, convId) as Record<string, unknown>[];
+    return {
+      output: {
+        secrets: rows.map((r) => ({
+          id: String(r.id),
+          name: String(r.name),
+          scope: String(r.scope),
+          agentId: r.agent_id ? String(r.agent_id) : null,
+          envVarName: r.env_var_name ? String(r.env_var_name) : null,
+          description: String(r.description ?? ''),
+        })),
+      },
+    };
+  }
+
+  if (toolName === 'vault_get_secret_meta') {
+    const name = String(args.name ?? '').trim();
+    const row = runner.db.db
+      .prepare("SELECT id, name, scope, agent_id, env_var_name, description, updated_at_ms FROM vault_secrets WHERE user_id = ? AND name = ? AND (scope = 'global' OR agent_id = ?)")
+      .get(userId, name, convId) as Record<string, unknown> | undefined;
+    if (!row) return { output: { error: `secret not found: ${name}` }, isError: true };
+    return {
+      output: {
+        id: String(row.id),
+        name: String(row.name),
+        scope: String(row.scope),
+        envVarName: row.env_var_name ? String(row.env_var_name) : null,
+        description: String(row.description ?? ''),
+        redacted: true,
+      },
+    };
+  }
+
+  if (toolName === 'canvas_create' || toolName === 'canvas_update' || toolName === 'canvas_read' || toolName === 'canvas_list') {
+    const now = Date.now();
+    if (toolName === 'canvas_list') {
+      const rows = runner.db.db
+        .prepare('SELECT id, title, version, visibility, updated_at_ms FROM canvases WHERE agent_id = ? ORDER BY updated_at_ms DESC LIMIT 50')
+        .all(convId) as Array<Record<string, unknown>>;
+      return {
+        output: {
+          canvases: rows.map((r) => ({
+            id: String(r.id),
+            title: String(r.title ?? 'Canvas'),
+            version: Number(r.version ?? 1),
+            visibility: String(r.visibility ?? 'private'),
+            updatedAtMs: Number(r.updated_at_ms ?? 0),
+            appUrl: `/canvas/app/${String(r.id)}`,
+            canvasUrl: `rokbot://app/v1/canvas/${String(r.id)}`,
+          })),
+        },
+      };
+    }
+    if (toolName === 'canvas_read') {
+      const canvasId = String(args.canvasId ?? '').trim();
+      const row = runner.db.db.prepare('SELECT * FROM canvases WHERE id = ? AND agent_id = ?').get(canvasId, convId) as Record<string, unknown> | undefined;
+      if (!row) return { output: { error: `canvas not found: ${canvasId}` }, isError: true };
+      return {
+        output: {
+          id: String(row.id),
+          title: String(row.title ?? 'Canvas'),
+          html: String(row.html ?? ''),
+          sourceTsx: typeof row.source_tsx === 'string' ? row.source_tsx : null,
+          version: Number(row.version ?? 1),
+          visibility: String(row.visibility ?? 'private'),
+          appUrl: `/canvas/app/${String(row.id)}`,
+          canvasUrl: `rokbot://app/v1/canvas/${String(row.id)}`,
+        },
+      };
+    }
+    if (toolName === 'canvas_create') {
+      const id = uuid();
+      const title = String(args.title ?? 'Interactive Canvas').trim() || 'Interactive Canvas';
+      const requestedVis = args.visibility === 'public' ? 'public' : 'private';
+      const settings = runner.db.getHostSettings(userId) as Record<string, unknown>;
+      const coercedPrivate = requestedVis === 'public' && settings.publicCanvasSharingEnabled === false;
+      const visibility = coercedPrivate ? 'private' : requestedVis;
+      const sourceTsx = typeof args.sourceTsx === 'string' && args.sourceTsx.trim() ? args.sourceTsx : null;
+      let html = typeof args.html === 'string' ? args.html : '';
+      if (sourceTsx) {
+        try {
+          const compiled = await compileCanvasTsx(sourceTsx, title);
+          html = compiled.html;
+        } catch (err) {
+          return {
+            output: { error: `TSX compile error: ${err instanceof Error ? err.message : String(err)}` },
+            isError: true,
+          };
+        }
+      }
+      if (!html.trim()) {
+        return { output: { error: 'canvas_create requires non-empty html or sourceTsx' }, isError: true };
+      }
+      const publicToken = visibility === 'public' ? randomBytes(32).toString('base64url') : null;
+      const publishedAtMs = visibility === 'public' ? now : null;
+      runner.db.db
+        .prepare(
+          `INSERT INTO canvases (id, agent_id, user_id, title, html, source_tsx, version, published_at_ms, visibility, public_token, created_at_ms, updated_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+        )
+        .run(id, convId, userId, title, html, sourceTsx, publishedAtMs, visibility, publicToken, now, now);
+      hooks.onCanvasUpdated?.({
+        agentId: convId,
+        userId,
+        canvasId: id,
+        title,
+        version: 1,
+        visibility,
+        updatedAtMs: now,
+      });
+      return {
+        output: {
+          ok: true,
+          id,
+          title,
+          visibility,
+          ...(publicToken ? { publicUrl: `/canvas/${publicToken}` } : {}),
+          ...(coercedPrivate ? { visibilityNotice: 'Public canvas sharing is disabled by host settings' } : {}),
+          appUrl: `/canvas/app/${id}`,
+          canvasUrl: `rokbot://app/v1/canvas/${id}`,
+        },
+      };
+    }
+    const canvasId = String(args.canvasId ?? '').trim();
+    const row = runner.db.db.prepare('SELECT * FROM canvases WHERE id = ? AND agent_id = ?').get(canvasId, convId) as Record<string, unknown> | undefined;
+    if (!row) return { output: { error: `canvas not found: ${canvasId}` }, isError: true };
+    const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : String(row.title);
+    const requestedVis = args.visibility === 'public' || args.visibility === 'private' ? args.visibility : String(row.visibility ?? 'private');
+    const settings = runner.db.getHostSettings(userId) as Record<string, unknown>;
+    const coercedPrivate = requestedVis === 'public' && settings.publicCanvasSharingEnabled === false;
+    const visibility = coercedPrivate ? 'private' : requestedVis;
+    const hasNewTsx = typeof args.sourceTsx === 'string' && args.sourceTsx.trim().length > 0;
+    const nextSourceTsx = hasNewTsx ? String(args.sourceTsx) : (typeof row.source_tsx === 'string' ? row.source_tsx : null);
+    let html = typeof args.html === 'string' ? args.html : String(row.html ?? '');
+    if (hasNewTsx) {
+      try {
+        const compiled = await compileCanvasTsx(nextSourceTsx!, title);
+        html = compiled.html;
+      } catch (err) {
+        return {
+          output: { error: `TSX compile error: ${err instanceof Error ? err.message : String(err)}` },
+          isError: true,
+        };
+      }
+    }
+    const publicToken =
+      visibility === 'public'
+        ? typeof row.public_token === 'string' && row.public_token
+          ? row.public_token
+          : randomBytes(32).toString('base64url')
+        : null;
+    const publishedAtMs =
+      visibility === 'public'
+        ? typeof row.published_at_ms === 'number'
+          ? row.published_at_ms
+          : now
+        : null;
+    const nextVersion = Number(row.version ?? 1) + 1;
+    runner.db.db
+      .prepare(
+        'UPDATE canvases SET title = ?, html = ?, source_tsx = ?, visibility = ?, public_token = ?, published_at_ms = ?, version = ?, updated_at_ms = ? WHERE id = ?',
+      )
+      .run(title, html, nextSourceTsx, visibility, publicToken, publishedAtMs, nextVersion, now, canvasId);
+    hooks.onCanvasUpdated?.({
+      agentId: convId,
+      userId,
+      canvasId,
+      title,
+      version: nextVersion,
+      visibility,
+      updatedAtMs: now,
+    });
+    return {
+      output: {
+        ok: true,
+        id: canvasId,
+        title,
+        visibility,
+        ...(publicToken ? { publicUrl: `/canvas/${publicToken}` } : {}),
+        ...(coercedPrivate ? { visibilityNotice: 'Public canvas sharing is disabled by host settings' } : {}),
+        appUrl: `/canvas/app/${canvasId}`,
+        canvasUrl: `rokbot://app/v1/canvas/${canvasId}`,
+      },
+    };
+  }
+
+  if (toolName === 'canvas_delete') {
+    const canvasId = String(args.canvasId ?? '').trim();
+    if (!canvasId) return { output: { ok: false, error: 'canvasId is required' }, isError: true };
+    const res = runner.db.db.prepare('DELETE FROM canvases WHERE id = ? AND agent_id = ?').run(canvasId, convId);
+    if (res.changes === 0) {
+      return { output: { ok: false, error: `canvas not found: ${canvasId}` }, isError: true };
+    }
+    return { output: { ok: true, deleted: true, canvasId } };
+  }
+
+  if (toolName === 'notes_list') {
+    return { output: { docs: runner.db.listLibraryDocs(convId) } };
+  }
+
+  if (toolName === 'notes_save') {
+    const title = String(args.title ?? 'Note').trim() || 'Note';
+    const content = String(args.content ?? '');
+    const docId = typeof args.docId === 'string' && args.docId.trim() ? args.docId.trim() : undefined;
+    const format = typeof args.format === 'string' ? args.format : 'markdown';
+    const existing = docId ? runner.db.getLibraryDoc(docId) : null;
+    const saved =
+      existing && existing.agentId === convId
+        ? runner.db.updateLibraryDoc(existing.id, { title, content, format }) ??
+          runner.db.createLibraryDoc({ agentId: convId, userId, title, content, format })
+        : runner.db.createLibraryDoc({ agentId: convId, userId, title, content, format });
+    return { output: { ok: true, doc: saved } };
+  }
+
+  if (toolName === 'doc_extract_text') {
+    const rawPath = String(args.path ?? '').trim();
+    if (!rawPath) return { output: { error: 'path required' }, isError: true };
+    const resolved = path.resolve(rawPath);
+    const agentRoot = path.resolve(runner.db.agentsDir, convId);
+    const realRoot = fs.existsSync(agentRoot) ? fs.realpathSync(agentRoot) : agentRoot;
+    const realPath = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+    if (!realPath.startsWith(realRoot + path.sep)) {
+      return { output: { error: 'path outside agent storage' }, isError: true };
+    }
+    if (!fs.existsSync(realPath)) return { output: { error: 'file not found' }, isError: true };
+    const extLower = path.extname(realPath).toLowerCase();
+    if (['.mp3', '.wav', '.m4a', '.ogg', '.opus', '.webm', '.aac', '.flac'].includes(extLower)) {
+      return {
+        output: {
+          ok: false,
+          error: 'Binary audio file detected; call TranscribeAudio to transcribe audio attachments.',
+        },
+        isError: true,
+      };
+    }
+    const buf = fs.readFileSync(realPath);
+    const extracted = extractDocumentText(buf, realPath);
+    const maxChars = typeof args.maxChars === 'number' ? Math.max(200, Math.min(200_000, args.maxChars)) : 32_768;
+    if (extracted) {
+      return {
+        output: {
+          ok: true,
+          path: rawPath,
+          text: extracted.text.slice(0, maxChars),
+          truncated: extracted.truncated || extracted.text.length > maxChars,
+        },
+      };
+    }
+    const utf = buf.toString('utf8');
+    return { output: { ok: true, path: rawPath, text: utf.slice(0, maxChars), truncated: utf.length > maxChars } };
+  }
+
+  if (toolName === 'search_transcripts') {
+    const query = String(args.query ?? '').trim();
+    const targetAgentId = typeof args.agentId === 'string' && args.agentId ? args.agentId : undefined;
+    let agents: NonNullable<ReturnType<typeof runner.db.getAgentRecord>>[];
+    if (targetAgentId) {
+      const rec = runner.db.canUserAccessAgent(userId, 'member', targetAgentId);
+      if (!rec) {
+        return { output: { error: 'agent not found or inaccessible' }, isError: true };
+      }
+      agents = [rec];
+    } else {
+      agents = runner.db.listOwnedAgentRecords(userId);
+    }
+    const res = runner.db.searchTranscriptEntries({
+      agents,
+      query,
+      limit: typeof args.limit === 'number' ? Math.max(1, Math.min(50, args.limit)) : 15,
+      cursorOffset: 0,
+      singleAgentId: targetAgentId,
+    });
+    return { output: res };
+  }
+
+  if (toolName === 'spawn_subagent') {
+    const prompt = String(args.prompt ?? '').trim();
+    if (!prompt) return { output: { error: 'prompt required' }, isError: true };
+    const rawType = String(args.subagentType ?? 'generalPurpose');
+    const subagentType: PromptRole = (
+      ['generalPurpose', 'computerUse', 'browserUse', 'automation'].includes(rawType)
+        ? rawType
+        : 'generalPurpose'
+    ) as PromptRole;
+    const mode = hooks.getExecutionMode?.(convId, userId);
+    const effectiveFork =
+      typeof args.fork === 'boolean'
+        ? args.fork
+        : mode === 'adaptive' && rawType !== 'explore' && subagentType !== 'computerUse';
+    if (hooks.spawnBackgroundSubagentFn) {
+      const bg = hooks.spawnBackgroundSubagentFn({
+        parentAgentId: agentId,
+        conversationAgentId: convId,
+        userId,
+        prompt,
+        subagentType,
+        ...(effectiveFork ? { fork: true } : {}),
+        ...(args.worktree === true ? { worktree: true } : {}),
+        bubbleApprovals: typeof args.bubbleApprovals === 'boolean' ? args.bubbleApprovals : true,
+      });
+      return {
+        output: {
+          ok: bg.ok,
+          taskId: bg.subagentId,
+          subagentId: bg.subagentId,
+          status: bg.status ?? 'running',
+          subagentType,
+          ...(bg.error ? { error: bg.error } : {}),
+        },
+        isError: !bg.ok,
+      };
+    }
+    const taskId = `sub-${uuid().slice(0, 10)}`;
+    if (hooks.runSubagentFn) {
+      const res = await hooks.runSubagentFn({
+        parentAgentId: agentId,
+        conversationAgentId: convId,
+        userId,
+        prompt,
+        subagentType,
+        ...(effectiveFork ? { fork: true } : {}),
+        ...(args.worktree === true ? { worktree: true } : {}),
+        ...(args.bubbleApprovals === true ? { bubbleApprovals: true } : {}),
+      });
+      return { output: { taskId, status: 'completed', ...res } };
+    }
+    return { output: { ok: true, taskId, status: 'queued' } };
+  }
+
+  if (toolName === 'message_subagent') {
+    const subagentId = String(args.subagentId ?? '').trim();
+    const message = String(args.message ?? '').trim();
+    if (!subagentId || !message) {
+      return { output: { error: 'subagentId and message are required' }, isError: true };
+    }
+    if (!hooks.messageSubagentFn) {
+      return { output: { error: 'Subagent messaging not configured' }, isError: true };
+    }
+    const res = await hooks.messageSubagentFn({
+      subagentId,
+      message,
+      parentAgentId: agentId,
+      conversationAgentId: convId,
+      userId,
+      awaitResult: args.awaitResult === true,
+      ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}),
+      ...(typeof args.bubbleApprovals === 'boolean' ? { bubbleApprovals: args.bubbleApprovals } : {}),
+    });
+    return { output: res, isError: res.ok === false };
+  }
+
+  if (toolName === 'await_subagent') {
+    const subagentId = String(args.subagentId ?? '').trim();
+    if (!subagentId) return { output: { error: 'subagentId required' }, isError: true };
+    if (!hooks.awaitSubagentFn) return { output: { error: 'Subagent runtime unavailable' }, isError: true };
+    const timeoutMs = typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) ? args.timeoutMs : undefined;
+    const outcome = await hooks.awaitSubagentFn(subagentId, timeoutMs, agentId);
+    if (outcome === null) {
+      return { output: { ok: false, subagentId, status: 'unknown_or_timeout' }, isError: false };
+    }
+    return { output: { ok: true, subagentId, outcome } };
+  }
+
+  if (toolName === 'steer_subagent') {
+    const subagentId = String(args.subagentId ?? '').trim();
+    const message = String(args.message ?? '').trim();
+    if (!subagentId || !message) return { output: { error: 'subagentId and message required' }, isError: true };
+    if (!hooks.steerSubagentFn) return { output: { error: 'Subagent runtime unavailable' }, isError: true };
+    const res = hooks.steerSubagentFn(subagentId, message, agentId);
+    return { output: res, isError: !res.ok };
+  }
+
+  if (toolName === 'stop_subagent') {
+    const subagentId = String(args.subagentId ?? '').trim();
+    if (!subagentId) return { output: { error: 'subagentId required' }, isError: true };
+    if (!hooks.stopSubagentFn) return { output: { error: 'Subagent runtime unavailable' }, isError: true };
+    const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined;
+    const stopped = hooks.stopSubagentFn(subagentId, reason, agentId);
+    return { output: { ok: stopped, subagentId, status: stopped ? 'aborted' : 'not-running' } };
+  }
+
+  if (toolName === 'list_subagents') {
+    const items = hooks.listSubagentsFn ? hooks.listSubagentsFn(agentId) : [];
+    return { output: { items } };
+  }
+
+  if (toolName === 'DispatchWorkerTask') {
+    const prompt = String(args.prompt ?? '').trim();
+    if (!prompt) return { output: { error: 'prompt required' }, isError: true };
+    const rawType = String(args.subagentType ?? 'generalPurpose');
+    const subagentType: PromptRole = (
+      ['generalPurpose', 'computerUse', 'browserUse', 'automation'].includes(rawType)
+        ? rawType
+        : 'generalPurpose'
+    ) as PromptRole;
+    if (hooks.dispatchWorkerTaskFn) {
+      const res = await hooks.dispatchWorkerTaskFn({
+        parentAgentId: agentId,
+        conversationAgentId: convId,
+        userId,
+        prompt,
+        subagentType,
+        ...(args.fork === true ? { fork: true } : {}),
+        ...(args.worktree === true ? { worktree: true } : {}),
+        ...(args.background !== undefined ? { background: args.background === true } : { background: true }),
+        ...(args.reuseSticky === true ? { reuseSticky: true } : {}),
+        ...(typeof args.maxSteps === 'number' ? { maxSteps: args.maxSteps } : {}),
+        ...(typeof args.bubbleApprovals === 'boolean' ? { bubbleApprovals: args.bubbleApprovals } : {}),
+      });
+      return { output: res, isError: res.ok === false };
+    }
+    if (hooks.spawnBackgroundSubagentFn) {
+      const bg = hooks.spawnBackgroundSubagentFn({
+        parentAgentId: agentId,
+        conversationAgentId: convId,
+        userId,
+        prompt,
+        subagentType,
+        ...(args.fork === true ? { fork: true } : {}),
+        ...(args.worktree === true ? { worktree: true } : {}),
+        bubbleApprovals: typeof args.bubbleApprovals === 'boolean' ? args.bubbleApprovals : true,
+      });
+      return {
+        output: {
+          ok: bg.ok,
+          subagentId: bg.subagentId,
+          status: bg.status ?? 'running',
+          ...(bg.error ? { error: bg.error } : {}),
+        },
+        isError: !bg.ok,
+      };
+    }
+    return { output: { error: 'Worker runtime unavailable' }, isError: true };
+  }
+
+  if (toolName === 'CheckWorkerStatus') {
+    const subagentId = typeof args.subagentId === 'string' && args.subagentId.trim() ? args.subagentId.trim() : undefined;
+    if (hooks.checkWorkerStatusFn) {
+      return {
+        output: hooks.checkWorkerStatusFn({
+          parentAgentId: agentId,
+          conversationAgentId: convId,
+          ...(subagentId ? { subagentId } : {}),
+        }),
+      };
+    }
+    const items = hooks.listSubagentsFn ? hooks.listSubagentsFn(agentId) : [];
+    return { output: { items } };
+  }
+
+  if (toolName === 'MessageWorker') {
+    const message = String(args.message ?? '').trim();
+    if (!message) return { output: { error: 'message required' }, isError: true };
+    const subagentId = typeof args.subagentId === 'string' && args.subagentId.trim() ? args.subagentId.trim() : undefined;
+    if (hooks.messageWorkerFn) {
+      const res = await hooks.messageWorkerFn({
+        parentAgentId: agentId,
+        conversationAgentId: convId,
+        userId,
+        ...(subagentId ? { subagentId } : {}),
+        message,
+        awaitResult: args.awaitResult === true,
+        ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}),
+        ...(typeof args.bubbleApprovals === 'boolean' ? { bubbleApprovals: args.bubbleApprovals } : {}),
+      });
+      return { output: res, isError: res.ok === false };
+    }
+    if (subagentId && hooks.messageSubagentFn) {
+      const res = await hooks.messageSubagentFn({
+        subagentId,
+        message,
+        parentAgentId: agentId,
+        conversationAgentId: convId,
+        userId,
+        awaitResult: args.awaitResult === true,
+        ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}),
+        ...(typeof args.bubbleApprovals === 'boolean' ? { bubbleApprovals: args.bubbleApprovals } : {}),
+      });
+      return { output: res, isError: res.ok === false };
+    }
+    return { output: { error: 'No worker target available' }, isError: true };
+  }
+
+  if (toolName === 'CancelWorker') {
+    const subagentId = typeof args.subagentId === 'string' && args.subagentId.trim() ? args.subagentId.trim() : undefined;
+    const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined;
+    if (hooks.cancelWorkerFn) {
+      return {
+        output: hooks.cancelWorkerFn({
+          parentAgentId: agentId,
+          conversationAgentId: convId,
+          ...(subagentId ? { subagentId } : {}),
+          ...(reason ? { reason } : {}),
+        }),
+      };
+    }
+    if (subagentId && hooks.stopSubagentFn) {
+      const stopped = hooks.stopSubagentFn(subagentId, reason, agentId);
+      return { output: { ok: stopped, subagentId, status: stopped ? 'aborted' : 'not-running' } };
+    }
+    return { output: { ok: false, status: 'not-running' } };
+  }
+
+  if (toolName === 'wake_parent') {
+    const parentId = String(args.parentAgentId ?? '').trim();
+    const summary = String(args.summary ?? '').trim();
+    if (!parentId || !summary) return { output: { error: 'parentAgentId and summary required' }, isError: true };
+    if (runner.agentMessageFn) {
+      const res = await runner.agentMessageFn({ fromAgentId: convId, userId, toAgentId: parentId, message: summary });
+      return { output: { ok: true, delivered: res.ok } };
+    }
+    return { output: { error: 'inter-agent relay unavailable' }, isError: true };
+  }
+
+
+
+  if (toolName === 'group_broadcast_note') {
+    const note = String(args.note ?? '').trim();
+    if (!note) return { output: { error: 'note required' }, isError: true };
+    const cur = runner.db.getAgentMemory(convId).content;
+    const next = cur.trim() ? `${cur.trimEnd()}\n- [Group Note] ${note}` : `- [Group Note] ${note}`;
+    runner.db.setAgentMemory(convId, next);
+    return { output: { ok: true, convId, recorded: true } };
+  }
+
+  if (toolName === 'proactive_schedule_hint') {
+    const promptHint = String(args.promptHint ?? '').trim();
+    const enabled = args.enabled !== false;
+    const now = Date.now();
+    runner.db.db
+      .prepare(
+        `INSERT INTO proactive_configs (agent_id, enabled, cooldown_minutes, custom_hint, updated_at_ms)
+         VALUES (?, ?, 60, ?, ?)
+         ON CONFLICT(agent_id) DO UPDATE SET
+           enabled = excluded.enabled,
+           custom_hint = excluded.custom_hint,
+           updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(convId, enabled ? 1 : 0, promptHint, now);
+    return { output: { ok: true, agentId: convId, enabled, promptHint } };
+  }
+
+  return null;
+}

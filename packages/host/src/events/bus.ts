@@ -5,16 +5,25 @@ import { uuid } from '../util/ids.js';
 const MAX_SSE_BACKPRESSURE_BYTES = 4 * 1024 * 1024;
 const MAX_REPLAY_EVENTS = 150;
 const MAX_REPLAY_BYTES = 512 * 1024;
+const MAX_RETIRED_ANCHORS = 4096;
 
 export interface BufferedEvent {
   id: string;
+  seq: number;
   channel: string;
   payload: unknown;
-  /** Optional owner user id for scoping; admins see all, members see matching userId or undefined. */
+  /** Personal events are owner-scoped even for admins. */
   ownerUserId?: string;
   /** Optional agentId for per-user agent visibility checks. */
   agentId?: string;
   createdAtMs: number;
+}
+
+type ReplayAnchor = Pick<BufferedEvent, 'seq' | 'channel' | 'ownerUserId' | 'agentId'>;
+type SseFrame = Pick<BufferedEvent, 'id' | 'channel' | 'payload'>;
+
+function serializeFrame({ id, channel, payload }: SseFrame): string {
+  return `id: ${id}\ndata: ${JSON.stringify({ channel, payload })}\n\n`;
 }
 
 interface EventSubscriber {
@@ -47,6 +56,8 @@ interface SimpleSseSubscriber {
 export class EventBus {
   private readonly buffer: BufferedEvent[] = [];
   private readonly maxBuffer = 2000;
+  private currentSeq = 0;
+  private readonly retiredAnchors = new Map<string, ReplayAnchor>();
   private readonly subscribers = new Set<EventSubscriber>();
   private readonly notifSubscribers = new Set<NotificationSubscriber>();
   private readonly pluginSubscribers = new Set<SimpleSseSubscriber>();
@@ -148,6 +159,27 @@ export class EventBus {
     return ids;
   }
 
+  private rememberAnchor(id: string, { seq, channel, ownerUserId, agentId }: ReplayAnchor): void {
+    // Never retain the superseded transcript payload. Even a single streaming
+    // entry or a burst of connections can generate many more IDs than events.
+    this.retiredAnchors.set(id, { seq, channel, ownerUserId, agentId });
+    if (this.retiredAnchors.size > MAX_RETIRED_ANCHORS) {
+      this.retiredAnchors.delete(this.retiredAnchors.keys().next().value!);
+    }
+  }
+
+  private appendEvent(evt: BufferedEvent): void {
+    this.buffer.push(evt);
+    if (this.buffer.length <= this.maxBuffer) return;
+    const evicted = this.buffer.shift()!;
+    // Anchors are inserted in sequence order. Gaps from coalescing are safe,
+    // but once a real event after an anchor is evicted, replay is incomplete.
+    for (const [id, anchor] of this.retiredAnchors) {
+      if (anchor.seq >= evicted.seq) break;
+      this.retiredAnchors.delete(id);
+    }
+  }
+
   publish(
     channel: string,
     payload: unknown,
@@ -159,6 +191,7 @@ export class EventBus {
     const id = uuid();
     const evt: BufferedEvent = {
       id,
+      seq: ++this.currentSeq,
       channel,
       payload,
       ownerUserId: opts.ownerUserId,
@@ -178,6 +211,8 @@ export class EventBus {
       isStreamingTranscriptUpdate &&
       lastEvt &&
       lastEvt.channel === 'transcript' &&
+      lastEvt.ownerUserId === evt.ownerUserId &&
+      lastEvt.agentId === evt.agentId &&
       lastEvt.payload !== null &&
       typeof lastEvt.payload === 'object' &&
       (lastEvt.payload as { type?: unknown }).type === 'updated' &&
@@ -186,18 +221,16 @@ export class EventBus {
       (lastEvt.payload as { entry?: { id?: unknown } }).entry?.id ===
         (payload as { entry?: { id?: unknown } }).entry?.id
     ) {
+      this.rememberAnchor(lastEvt.id, lastEvt);
       this.buffer[this.buffer.length - 1] = evt;
     } else {
-      this.buffer.push(evt);
-      if (this.buffer.length > this.maxBuffer) {
-        this.buffer.shift();
-      }
+      this.appendEvent(evt);
     }
 
     for (const sub of this.subscribers) {
       if (!this.canSeeEvent(sub, evt)) continue;
       const outPayload = this.transformPayloadForSubscriber(sub, channel, payload);
-      this.writeSseFrame(sub.res, id, { channel, payload: outPayload });
+      this.writeSseFrame(sub.res, { id, channel, payload: outPayload });
     }
     return id;
   }
@@ -207,19 +240,25 @@ export class EventBus {
     const id = uuid();
     const evt: BufferedEvent = {
       id,
+      seq: ++this.currentSeq,
       channel: 'agents',
       payload: { __dynamicAgents: true },
       ownerUserId: forUserId,
       createdAtMs: Date.now(),
     };
-    this.buffer.push(evt);
-    if (this.buffer.length > this.maxBuffer) this.buffer.shift();
+    this.appendEvent(evt);
 
+    const frames = new Map<string, string>();
     for (const sub of this.subscribers) {
-      if (sub.channels && !sub.channels.has('agents')) continue;
-      if (forUserId && sub.role !== 'admin' && sub.userId !== forUserId) continue;
-      const payload = this.buildAgentsPayloadForUser(sub.userId, sub.role, sub.slimAvatars);
-      this.writeSseFrame(sub.res, id, { channel: 'agents', payload });
+      if (!this.canSeeEvent(sub, evt)) continue;
+      const scope = `${sub.role}:${sub.slimAvatars}:${sub.userId}`;
+      let frame = frames.get(scope);
+      if (!frame) {
+        const payload = this.buildAgentsPayloadForUser(sub.userId, sub.role, sub.slimAvatars);
+        frame = serializeFrame({ id, channel: 'agents', payload });
+        frames.set(scope, frame);
+      }
+      this.writeSseFrame(sub.res, frame);
     }
   }
 
@@ -334,89 +373,53 @@ export class EventBus {
       this.subscribers.delete(sub);
     });
 
-    const replayEnd = this.buffer.length;
-
-    // Initial box-disk-pressure frame if subscribed (recorded in buffer so Last-Event-ID can anchor to it)
-    const anchorId = uuid();
-    if (!channels || channels.has('box-disk-pressure')) {
-      this.buffer.push({
-        id: anchorId,
-        channel: 'box-disk-pressure',
-        payload: null,
-        ownerUserId: userId,
-        createdAtMs: Date.now(),
-      });
-      if (this.buffer.length > this.maxBuffer) this.buffer.shift();
-      this.writeSseFrame(res, anchorId, { channel: 'box-disk-pressure', payload: null });
-    }
-
-    const sendFreshSnapshots = () => {
-      if (!channels || channels.has('agents')) {
-        const payload = this.buildAgentsPayloadForUser(userId, role, slimAvatars);
-        this.writeSseFrame(res, uuid(), { channel: 'agents', payload });
-      }
-      if (!channels || channels.has('tray')) {
-        this.writeSseFrame(res, uuid(), {
-          channel: 'tray',
-          payload: { trays: this.db.listTrays(userId) },
-        });
-      }
-    };
-
-    // Replay missed frames if Last-Event-ID is provided
-    if (lastEventId && lastEventId.trim().length > 0) {
-      const trimmedId = lastEventId.trim();
-      const shifted = this.buffer.length < replayEnd + (channels && !channels.has('box-disk-pressure') ? 0 : 1) ? 1 : 0;
-      const effectiveReplayEnd = Math.max(0, replayEnd - shifted);
-      let idx = -1;
-      for (let i = 0; i < effectiveReplayEnd; i++) {
-        if (this.buffer[i]!.id === trimmedId) {
-          idx = i;
-          break;
-        }
-      }
-      const anchorEvt = idx >= 0 ? this.buffer[idx] : undefined;
-      const anchorVisible =
-        anchorEvt !== undefined && this.canSeeEvent({ ...sub, channels: null }, anchorEvt);
-      if (idx >= 0 && anchorVisible) {
-        const frames: string[] = [];
-        let count = 0;
-        let totalBytes = 0;
-        let overflowed = false;
-        for (let i = idx + 1; i < effectiveReplayEnd; i++) {
-          const evt = this.buffer[i]!;
-          if (!this.canSeeEvent(sub, evt)) continue;
-          const outPayload = this.transformPayloadForSubscriber(sub, evt.channel, evt.payload);
-          const chunk = `id: ${evt.id}\ndata: ${JSON.stringify({ channel: evt.channel, payload: outPayload })}\n\n`;
-          count += 1;
-          totalBytes += Buffer.byteLength(chunk, 'utf8');
-          if (count > MAX_REPLAY_EVENTS || totalBytes > MAX_REPLAY_BYTES) {
-            overflowed = true;
-            break;
-          }
-          frames.push(chunk);
-        }
-        if (overflowed) {
-          sendFreshSnapshots();
-        } else {
-          for (const frame of frames) {
-            try {
-              if (res.writableEnded || res.destroyed) return;
-              if (res.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
-                res.destroy();
-                return;
-              }
-              res.write(frame);
-            } catch {
-              return;
-            }
-          }
+    const after = lastEventId?.trim();
+    if (after) {
+      const frames = this.replayFrames(sub, after);
+      if (frames) {
+        for (const frame of frames) {
+          if (!this.writeSseFrame(res, frame)) return;
         }
       } else {
-        // Evicted, unknown, or cross-user Last-Event-ID: send fresh snapshots
-        sendFreshSnapshots();
+        // Unknown, evicted, unauthorized or over budget. Never send a partial replay.
+        if (!channels || channels.has('agents')) {
+          const payload = this.buildAgentsPayloadForUser(userId, role, slimAvatars);
+          if (!this.writeSseFrame(res, { id: uuid(), channel: 'agents', payload })) return;
+        }
+        if (!channels || channels.has('tray')) {
+          const payload = { trays: this.db.listTrays(userId) };
+          if (!this.writeSseFrame(res, { id: uuid(), channel: 'tray', payload })) return;
+        }
       }
     }
+
+    // A connection marker describes the current cursor. Sending it before
+    // replay would let a disconnect skip undelivered frames on the next resume.
+    if (!channels || channels.has('box-disk-pressure')) {
+      const id = uuid();
+      const channel = 'box-disk-pressure';
+      this.rememberAnchor(id, { seq: this.currentSeq, channel, ownerUserId: userId });
+      this.writeSseFrame(res, { id, channel, payload: null });
+    }
+  }
+
+  private replayFrames(sub: EventSubscriber, after: string): string[] | null {
+    const anchor = this.retiredAnchors.get(after) ?? this.buffer.find((evt) => evt.id === after);
+    // A subscriber may narrow its channel list on reconnect. Check ownership
+    // of the cursor, then enforce the new filter on every delivered event.
+    if (!anchor || !this.canSeeEvent({ ...sub, channels: null }, anchor)) return null;
+    const frames: string[] = [];
+    let totalBytes = 0;
+    for (const evt of this.buffer) {
+      if (evt.seq <= anchor.seq || !this.canSeeEvent(sub, evt)) continue;
+      if (frames.length >= MAX_REPLAY_EVENTS) return null;
+      const payload = this.transformPayloadForSubscriber(sub, evt.channel, evt.payload);
+      const frame = serializeFrame({ id: evt.id, channel: evt.channel, payload });
+      totalBytes += Buffer.byteLength(frame, 'utf8');
+      if (totalBytes > MAX_REPLAY_BYTES) return null;
+      frames.push(frame);
+    }
+    return frames;
   }
 
   subscribeNotifications(params: {
@@ -524,7 +527,7 @@ export class EventBus {
     });
   }
 
-  private canSeeEvent(sub: EventSubscriber, evt: BufferedEvent): boolean {
+  private canSeeEvent(sub: EventSubscriber, evt: ReplayAnchor & { payload?: unknown }): boolean {
     if (sub.channels && !sub.channels.has(evt.channel)) return false;
     // Fail-closed operational channels: admin-only unless explicitly owned by subscriber
     if (evt.channel === 'forever-box' || evt.channel === 'desktop-update-command' || evt.channel === 'desktop-update-status') {
@@ -648,16 +651,18 @@ export class EventBus {
     return scoped;
   }
 
-  private writeSseFrame(res: ServerResponse, id: string, data: unknown): void {
+  private writeSseFrame(res: ServerResponse, frame: SseFrame | string): boolean {
     try {
-      if (res.writableEnded || res.destroyed) return;
+      if (res.writableEnded || res.destroyed) return false;
       if (res.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
         res.destroy();
-        return;
+        return false;
       }
-      res.write(`id: ${id}\ndata: ${JSON.stringify(data)}\n\n`);
+      res.write(typeof frame === 'string' ? frame : serializeFrame(frame));
+      return true;
     } catch {
-      // closed socket handled on close listener
+      // Closed socket handled on close listener.
+      return false;
     }
   }
 }

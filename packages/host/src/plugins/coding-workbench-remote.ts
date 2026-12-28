@@ -586,6 +586,7 @@ export async function handleCodingWorkbenchHttp(
     const lower = k.toLowerCase();
     if (
       lower === 'host' ||
+      lower === 'origin' ||
       lower === 'connection' ||
       lower === 'keep-alive' ||
       lower === 'transfer-encoding' ||

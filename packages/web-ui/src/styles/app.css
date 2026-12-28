@@ -139,6 +139,22 @@ html.rok-transparent-shell #root {
   }
 }
 
+@media (hover: none) and (pointer: coarse) {
+  .rok-header-pill {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background-color: rgba(255, 255, 255, 0.96);
+  }
+  :is([data-theme="dark"], .dark) .rok-header-pill {
+    background-color: rgba(30, 30, 36, 0.95);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .rok-header-pill {
+      background-color: rgba(30, 30, 36, 0.95);
+    }
+  }
+}
+
 .rok-transcript-fade-overlay {
   position: absolute;
   top: 0;
@@ -397,6 +413,11 @@ html.rok-transparent-shell #root {
 
 .rok-orb-satellite-active {
   animation-duration: 2.2s;
+}
+
+.rok-orb-satellite-static {
+  animation: none;
+  will-change: auto;
 }
 
 .rok-living-sway {
@@ -1586,11 +1607,11 @@ html.rok-transparent-shell #root {
 /* Compact mobile 240ms slide + -30% parallax transition */
 .rok-mobile-pane {
   transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: transform;
 }
 
 .rok-mobile-pane-dragging {
   transition: none !important;
+  will-change: transform;
 }
 
 @media (prefers-reduced-motion: reduce) {

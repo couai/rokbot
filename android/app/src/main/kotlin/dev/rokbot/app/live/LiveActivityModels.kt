@@ -144,7 +144,8 @@ object LiveActivityModels {
         agent: AgentSummary,
         existingStartedAtMs: Long? = null,
         nowMs: Long = System.currentTimeMillis(),
-        isZh: Boolean = true
+        isZh: Boolean = true,
+        fallbackTaskHint: String? = null
     ): LiveActivitySnapshot? {
         val prog = agent.activeProgress
         val runningWorkers = ((prog?.runningWorkers ?: 0) + (prog?.runningJobs ?: 0)).coerceAtLeast(0)
@@ -162,7 +163,8 @@ object LiveActivityModels {
             nowMs = nowMs,
             isZh = isZh,
             avatarShape = agent.avatarShape,
-            avatarColor = agent.avatarColor
+            avatarColor = agent.avatarColor,
+            fallbackTaskHint = fallbackTaskHint
         )
     }
 
@@ -175,14 +177,16 @@ object LiveActivityModels {
         nowMs: Long = System.currentTimeMillis(),
         isZh: Boolean = true,
         avatarShape: String? = null,
-        avatarColor: String? = null
+        avatarColor: String? = null,
+        fallbackTaskHint: String? = null
     ): LiveActivitySnapshot {
         val workers = ((progress?.runningWorkers ?: 0) + (progress?.runningJobs ?: 0)).coerceAtLeast(0)
         val goalActive = progress?.goalStatus == "active"
-        val goalMax = progress?.goalMaxRounds?.takeIf { it > 0 }
-        val goalRound = (progress?.goalRound ?: 0).coerceAtLeast(0)
-        val total = progress?.total?.takeIf { it > 0 }
-        val done = progress?.done?.coerceAtLeast(0)
+        val hasGenuineRatio = TaskDescriptionFormatter.hasGenuineOpenTaskRatio(
+            done = progress?.done,
+            total = progress?.total,
+            open = progress?.open
+        )
         val rawPhase = (progress?.phase ?: progress?.status).orEmpty().lowercase()
 
         val phase = when {
@@ -198,42 +202,36 @@ object LiveActivityModels {
             else -> LiveActivityPhase.THINKING
         }
 
-        val shortText = when (phase) {
-            LiveActivityPhase.DONE -> if (isZh) "已完成" else "Done"
-            LiveActivityPhase.ERROR -> if (isZh) "出错" else "Error"
-            LiveActivityPhase.WAITING_APPROVAL -> if (isZh) "待确认" else "Review"
-            else -> when {
-                total != null -> truncateShortText("${done ?: 0}/$total")
-                goalMax != null && goalActive -> truncateShortText("$goalRound/$goalMax")
-                workers > 0 -> truncateShortText(if (isZh) "${workers}后台" else "${workers} bg")
-                else -> if (isZh) "运行中" else "Live"
-            }
+        val (formattedHeadline, formattedCaption) = TaskDescriptionFormatter.formatProgressHeadlineAndDetail(
+            progress = progress,
+            fallbackUserTask = fallbackTaskHint,
+            isRunning = isRunning,
+            isZh = isZh
+        )
+
+        val headline = when (phase) {
+            LiveActivityPhase.DONE ->
+                TaskDescriptionFormatter.cleanNaturalTaskText(progress?.title ?: progress?.goalObjective ?: fallbackTaskHint, isZh, maxLen = 60)
+                    ?: if (isZh) "任务已完成" else "Task completed"
+            LiveActivityPhase.ERROR ->
+                TaskDescriptionFormatter.cleanNaturalTaskText(progress?.title ?: progress?.goalObjective ?: fallbackTaskHint, isZh, maxLen = 60)
+                    ?: if (isZh) "任务执行出错" else "Task failed"
+            else -> formattedHeadline
         }
 
-        val rawHeadline = listOfNotNull(
-            progress?.currentStep?.takeIf { it.isNotBlank() },
-            progress?.summary?.takeIf { it.isNotBlank() },
-            progress?.title?.takeIf { it.isNotBlank() }
-        ).firstOrNull()
-
-        val headline = rawHeadline
-            ?: when (phase) {
-                LiveActivityPhase.DONE -> if (isZh) "任务已完成" else "Task completed"
-                LiveActivityPhase.ERROR -> if (isZh) "任务执行出错" else "Task failed"
-                LiveActivityPhase.WAITING_APPROVAL -> if (isZh) "等待你的确认" else "Waiting for approval"
-                else -> if (isZh) "正在处理中…" else "Working…"
-            }
-
-        val caption = when {
-            phase == LiveActivityPhase.DONE -> null
-            workers > 0 && !isRunning ->
-                if (isZh) "后台执行 · 主聊可用" else "Background · Chat ready"
-            workers > 0 && isRunning ->
-                if (isZh) "主聊 + 后台协同 ($workers)" else "Main + $workers background"
-            goalMax != null && goalActive ->
-                if (isZh) "目标轮次 $goalRound/$goalMax" else "Goal round $goalRound/$goalMax"
-            else -> null
+        val caption = when (phase) {
+            LiveActivityPhase.DONE -> if (isZh) "已完成" else "Completed"
+            LiveActivityPhase.ERROR -> if (isZh) "执行遇到问题" else "Encountered an issue"
+            else -> formattedCaption
         }
+
+        val liveActionHint = progress?.workersPreview?.firstOrNull()?.activity ?: progress?.currentStep
+        val shortText = TaskDescriptionFormatter.extractCapsuleShortText(
+            headline = headline,
+            liveAction = liveActionHint,
+            phase = phase,
+            isZh = isZh
+        )
 
         return LiveActivitySnapshot(
             activityId = "run:$agentId",
@@ -246,8 +244,8 @@ object LiveActivityModels {
             shortText = truncateShortText(shortText),
             headline = headline.take(140),
             caption = caption,
-            done = if (total != null) (done ?: 0).coerceIn(0, total) else done,
-            total = total,
+            done = if (hasGenuineRatio) (progress?.done ?: 0) else null,
+            total = if (hasGenuineRatio) progress?.total else null,
             runningWorkers = workers,
             startedAtMs = startedAtMs.coerceAtLeast(0L),
             updatedAtMs = nowMs.coerceAtLeast(0L),
@@ -322,7 +320,8 @@ object LiveActivityModels {
             return true
         }
         if (isAppInBackground) return true
-        if ((snapshot.total ?: 0) > 0 || snapshot.runningWorkers > 0) return true
+        if ((snapshot.total ?: 0) > 0 && (snapshot.done ?: 0) < (snapshot.total ?: 0)) return true
+        if (snapshot.runningWorkers > 0) return true
         return false
     }
 

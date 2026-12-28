@@ -119,6 +119,7 @@ export const READ_ONLY_CONCURRENT_TOOLS: ReadonlySet<string> = new Set([
   'computer_permissions',
   'ReadSpilledOutput',
   'ToolSearch',
+  'load_skill',
   'ListBackgroundJobs',
   'ReadBackgroundJob',
 ]);

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
+import { VoiceSidecarState, type VoiceCallTurnInput } from '../src/kernel/voice-tools.js';
 import { ScenarioKeySchema } from '@rokbot/protocol';
 import { createHostServer, type HostServer } from '../src/server/app.js';
 
@@ -222,6 +223,7 @@ describe('voice frontdesk architecture & dedicated voice call model routing', ()
     expect(toolNames).toContain('SteerVoiceTask');
     expect(toolNames).toContain('CheckVoiceTaskStatus');
     expect(toolNames).toContain('CancelVoiceTask');
+    expect(toolNames).toContain('EndVoiceCall');
     expect(toolNames).not.toContain('HostSystemInfo');
     expect(toolNames).not.toContain('box_exec');
     // Tool history must be stripped in voice frontdesk mode
@@ -239,6 +241,52 @@ describe('voice frontdesk architecture & dedicated voice call model routing', ()
       .all() as Array<{ model: string; kind: string }>;
     expect(usageRows).toHaveLength(1);
     expect(usageRows[0]?.model).toBe('voice-fast-chat');
+  });
+
+  it('replays full caller envelopes and anchors a runtime change once, even during concurrent chat activity', async () => {
+    const mock = await startMockOpenAi();
+    const { server, admin } = createServerAndAdmin();
+    server.db.saveModelConfig({
+      version: 1,
+      providers: [{ id: 'p-mock', name: 'Mock', apiFormat: 'openai', baseUrl: mock.url, apiKey: 'sk-test' }],
+      profiles: [{ id: 'mock', name: 'Mock', providerId: 'p-mock', model: 'mock' }],
+      defaultRoute: { profileId: 'mock', effort: 'default', fallbacks: [] },
+      botRoutes: {}, scenarioRoutes: {},
+    }, 'ok', null);
+    const session = new VoiceSidecarState();
+    const prior: VoiceCallTurnInput[] = [];
+    const speak = async (text: string) => {
+      const caller: VoiceCallTurnInput = { speaker: 'user', text };
+      const result = await server.kernel.streamVoiceTurn('main', admin.id, text, () => {}, undefined, prior,
+        undefined, { responseId: 'voice-' + prior.length, session, caller });
+      expect(result.ok).toBe(true);
+      prior.push(caller, { speaker: 'assistant', text: result.text });
+    };
+    server.db.setHostSettings(admin.id, 'admin', { userTimeZone: 'Asia/Shanghai' });
+    await speak('First question');
+    const key = 'main:main:parent:voice';
+    const first = server.db.getPromptBaseline(key)!;
+    server.db.setHostSettings(admin.id, 'admin', { userTimeZone: 'America/Toronto' });
+    server.db.appendTranscriptEntry('main', {
+      kind: 'message', id: 'parallel', role: 'user', content: 'parallel text chat', timestampMs: Date.now(),
+    } as never);
+    await speak('Second question');
+    const updated = server.db.getPromptBaseline(key)!;
+    expect(updated.lastRuntimeDigest).not.toBe(first.lastRuntimeDigest);
+    expect(updated.lastRuntimeSectionsJson).toContain('America/Toronto');
+    expect(updated.pinnedSystemPrompt).toBe(first.pinnedSystemPrompt);
+    await speak('Third question');
+    for (let i = 1; i < mock.calls.length; i++) {
+      const prev = mock.calls[i - 1]!.messages;
+      const current = mock.calls[i]!.messages;
+      expect(JSON.stringify(current.slice(0, prev.length))).toBe(JSON.stringify(prev));
+      expect(JSON.stringify(current)).not.toContain('parallel text chat');
+      expect(current.filter((m) => m.role === 'user' && String(m.content).includes('<system-reminder>'))).toHaveLength(1);
+    }
+    expect(mock.calls[1]!.messages.at(-1)?.content).toContain('Time zone: America/Toronto');
+    expect(mock.calls[2]!.messages.at(-1)?.content).not.toContain('<system-reminder>');
+    expect(JSON.stringify(prior)).not.toContain('Voice call live status');
+    expect(server.db.getActiveTranscriptAfterSeq('main', 0, 100).some((e) => e.kind === 'runtime-context')).toBe(false);
   });
 
   it('defaults to Bot model (with sanitized history and lightweight tools) when no voice model is set', async () => {

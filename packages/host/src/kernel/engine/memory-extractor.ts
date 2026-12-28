@@ -4,30 +4,18 @@ import type { HostDatabase, MemoryItemRow } from '../../storage/db.js';
 import { scrubSecrets } from '../../util/vault-crypto.js';
 import { truncateUtf16Safe } from '../../util/text-safe.js';
 import type { HybridMemoryEngine, HybridMemoryHit } from './memory-engine.js';
+import { containsSensitiveCredential, evaluateMemoryWrite, sanitizeExternalMemoryHits } from './memory-guard.js';
+import type { MemoryRuntimeManager } from './memory-manager.js';
 import {
   createExternalMemoryProvider,
   type ExternalMemoryHit,
   type ExternalMemoryRetainItem,
 } from './memory-providers.js';
 
+export { containsSensitiveCredential };
+
 const EXPLICIT_MEMORY_SIGNAL_RE =
   /(?:记住|以后都|以后请|永远不要|不要再|我更喜欢|我偏好|我的(?:时区|名字|语言|邮箱|职业|习惯)|请始终|remember\s+(?:that|to)|always\s+|never\s+|prefer\s+|my\s+(?:timezone|name|language|email|role)\s+is)/i;
-
-const CREDENTIAL_PATTERNS = [
-  /sk-[A-Za-z0-9_-]{16,}/,
-  /ghp_[A-Za-z0-9]{20,}/,
-  /gho_[A-Za-z0-9]{20,}/,
-  /github_pat_[A-Za-z0-9_]{20,}/,
-  /AIza[0-9A-Za-z_-]{20,}/,
-  /xox[baprs]-[A-Za-z0-9-]{16,}/,
-  /Bearer\s+[A-Za-z0-9._-]{24,}/i,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-];
-
-export function containsSensitiveCredential(text: string): boolean {
-  if (!text) return false;
-  return CREDENTIAL_PATTERNS.some((re) => re.test(text));
-}
 
 export interface MemoryOperation {
   op: 'ADD' | 'SUPERSEDE' | 'REINFORCE' | 'ARCHIVE';
@@ -134,6 +122,7 @@ export class MemoryExtractionController {
       db: HostDatabase;
       bus: EventBus;
       memoryEngine: HybridMemoryEngine;
+      memoryManager?: MemoryRuntimeManager;
       streamMemoryLlmFn: (params: MemoryLlmStreamParams) => Promise<string | null>;
       isDemoLlmMode: () => boolean;
       getVaultPlaintexts: (userId: string, agentId: string) => string[];
@@ -156,8 +145,8 @@ export class MemoryExtractionController {
     userText?: string;
   }): void {
     const cfg = this.deps.db.getMemoryConfigRaw();
-    if (!cfg.enabled) return;
-    if (cfg.perBotDisabledAgentIds.includes(params.agentId)) return;
+    const policy = this.deps.db.getAgentMemoryPolicy(params.agentId);
+    if (!policy.learnEnabled) return;
     if (params.isCronTurn && !cfg.extractFromCron) return;
     if (params.isGroupChat && !cfg.extractFromGroupChat) return;
 
@@ -165,23 +154,10 @@ export class MemoryExtractionController {
     const nextTurns = (this.turnsSinceExtract.get(params.agentId) ?? 0) + 1;
     this.turnsSinceExtract.set(params.agentId, nextTurns);
 
+    // Memory v3: NEVER fall back to blind regex auto-capture in demo mode either.
+    if (this.deps.isDemoLlmMode()) return;
+
     const hasExplicitSignal = Boolean(params.userText && EXPLICIT_MEMORY_SIGNAL_RE.test(params.userText));
-
-    if (this.deps.isDemoLlmMode()) {
-      if (params.userText) {
-        try {
-          this.deps.memoryEngine.consolidateTurnFacts({
-            agentId: params.agentId,
-            userId: params.userId,
-            userText: scrubSecrets(params.userText, this.deps.getVaultPlaintexts(params.userId, params.agentId)),
-          });
-        } catch {
-          // non-fatal
-        }
-      }
-      return;
-    }
-
     if (!hasExplicitSignal && nextTurns < cfg.minNewTurns) return;
 
     const existingTimer = this.debounceTimers.get(params.agentId);
@@ -244,6 +220,9 @@ export class MemoryExtractionController {
     entryIds: string[];
     vaultSecrets: string[];
     existingIds: Set<string>;
+    isGroup?: boolean;
+    allowUserWrite?: boolean;
+    writeGuardEnabled?: boolean;
   }): {
     added: number;
     superseded: number;
@@ -259,6 +238,7 @@ export class MemoryExtractionController {
     const retainedAgent: ExternalMemoryRetainItem[] = [];
     const retainedUser: ExternalMemoryRetainItem[] = [];
     const now = Date.now();
+    const guardEnabled = params.writeGuardEnabled !== false;
 
     for (const op of params.ops.slice(0, 16)) {
       if (op.op === 'REINFORCE' && op.targetId && params.existingIds.has(op.targetId)) {
@@ -269,7 +249,9 @@ export class MemoryExtractionController {
 
       if (op.op === 'ARCHIVE' && op.targetId && params.existingIds.has(op.targetId)) {
         const target = this.deps.db.getMemoryItemById(op.targetId);
-        if (target && !target.pinned && target.source !== 'manual') {
+        // Only explicitly pinned manual items are protected from automated archiving;
+        // stale feedback rules CAN be archived/superseded so bad rules never lock permanently.
+        if (target && !(target.pinned && target.source === 'manual')) {
           const updated = this.deps.db.updateMemoryItem(op.targetId, { status: 'archived', invalidAtMs: now });
           if (updated) archived += 1;
         }
@@ -277,29 +259,41 @@ export class MemoryExtractionController {
       }
 
       if ((op.op === 'ADD' || op.op === 'SUPERSEDE') && op.content) {
-        const scrubbed = scrubSecrets(op.content, params.vaultSecrets).trim();
-        if (!scrubbed || scrubbed.length < 4 || containsSensitiveCredential(scrubbed)) continue;
+        const verdict = evaluateMemoryWrite({
+          content: op.content,
+          title: op.title,
+          source: params.source,
+          vaultPlaintexts: params.vaultSecrets,
+          enforceAntiPoisoning: guardEnabled,
+        });
+        if (!verdict.allowed) continue;
+
         const category = op.category ?? 'fact';
-        const scope: 'agent' | 'user' =
+        let scope: 'agent' | 'user' =
           op.scope ?? (category === 'profile' || category === 'preference' ? 'user' : 'agent');
+        // Never allow group chats or read-only Bots to pollute cross-Bot global user memory
+        if (scope === 'user' && (params.isGroup || params.allowUserWrite === false)) {
+          scope = 'agent';
+        }
         const ownerId = scope === 'user' ? params.userId : params.agentId;
         const saved = this.deps.memoryEngine.upsertItem({
           scope,
           ownerId,
           category,
-          title: op.title ? scrubSecrets(op.title, params.vaultSecrets) : '',
-          content: scrubbed,
+          title: verdict.sanitizedTitle,
+          content: verdict.sanitizedContent,
           tags: op.tags ?? [],
-          importance: op.importance ?? (category === 'feedback' ? 1.4 : 1.0),
+          importance: Math.min(1.5, op.importance ?? 1.0),
           confidence: op.confidence ?? 0.85,
-          pinned: Boolean(op.pinned),
+          // Never allow background extractors to auto-pin items
+          pinned: false,
           source: params.source,
           sourceEntryIds: params.entryIds,
         });
         if (!saved) continue;
         if (op.op === 'SUPERSEDE' && op.targetId && params.existingIds.has(op.targetId)) {
           const target = this.deps.db.getMemoryItemById(op.targetId);
-          if (target && (target.pinned || target.source === 'manual')) {
+          if (target && target.pinned && target.source === 'manual') {
             added += 1;
           } else {
             const ok = this.deps.db.supersedeMemoryItem(op.targetId, saved.id, now);
@@ -330,6 +324,17 @@ export class MemoryExtractionController {
     retainedUser: ExternalMemoryRetainItem[],
   ): Promise<void> {
     if (retainedAgent.length === 0 && retainedUser.length === 0) return;
+    if (this.deps.memoryManager) {
+      await Promise.allSettled([
+        retainedAgent.length > 0
+          ? this.deps.memoryManager.retainBestEffort({ agentId, userId, scope: 'agent', items: retainedAgent })
+          : Promise.resolve(),
+        retainedUser.length > 0
+          ? this.deps.memoryManager.retainBestEffort({ agentId, userId, scope: 'user', items: retainedUser })
+          : Promise.resolve(),
+      ]);
+      return;
+    }
     const cfg = this.deps.db.getMemoryConfigPublic().externalProvider;
     if (cfg.provider === 'none' || cfg.mode !== 'recall_and_write') return;
     const adapter = createExternalMemoryProvider(cfg, this.deps.db.getExternalMemoryApiKey(), this.deps.fetchImpl);
@@ -352,7 +357,8 @@ export class MemoryExtractionController {
       return { ok: false, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'agent_not_found' };
     }
     const cfg = this.deps.db.getMemoryConfigRaw();
-    if (!opts.force && (!cfg.enabled || cfg.perBotDisabledAgentIds.includes(agentId))) {
+    const policy = this.deps.db.getAgentMemoryPolicy(agentId);
+    if (!opts.force && !policy.learnEnabled) {
       return { ok: true, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'disabled' };
     }
 
@@ -396,13 +402,17 @@ export class MemoryExtractionController {
       const systemPrompt = [
         'You are RokBot\'s background long-term memory extractor (strict JSON only).',
         `Today\'s absolute date is ${today}. Convert relative dates like "tomorrow"/"yesterday"/"next week" into absolute YYYY-MM-DD.`,
-        'Extract ONLY durable, reusable knowledge worth remembering across future sessions:',
+        'Extract ONLY durable, reusable knowledge explicitly worth remembering across future sessions:',
         '- profile / preference (scope="user"): user identity, language, timezone, communication style, lasting habits.',
-        '- feedback (scope="agent"): explicit corrections, dos/don\'ts, workflows the user approved or rejected.',
+        '- feedback (scope="agent"): explicit user style corrections or approved workflows (NOT tool errors or platform limits).',
         '- project / fact / reference (scope="agent"): enduring architecture decisions, active deadlines, external system pointers.',
-        'NEVER store: API keys, passwords, tokens, ephemeral debugging logs, raw tool dumps, greetings, or unconfirmed guesses.',
+        'STRICTLY FORBIDDEN (never store):',
+        '- Negative claims about RokBot capabilities, built-in tools (box_exec, box_browser, CUA, computer_act, voice, etc.), or "never call tool X".',
+        '- Transient runtime/network errors (timeouts, HTTP 5xx/429, connection refused, sandbox glitches, permission-not-yet-granted).',
+        '- API keys, passwords, tokens, ephemeral debugging logs, raw tool dumps, greetings, or unconfirmed guesses.',
+        'Default to scope="agent" unless a fact clearly applies across ALL Bots for this user. Never set pinned=true.',
         'Resolve pronouns to concrete entities. Prefer SUPERSEDE over duplicating when a fact changes. Use REINFORCE when an existing memory is confirmed again.',
-        'Respond ONLY with JSON: {"operations":[{"op":"ADD"|"SUPERSEDE"|"REINFORCE"|"ARCHIVE","targetId":"optional existing id","scope":"user"|"agent","category":"profile"|"preference"|"feedback"|"project"|"fact"|"reference","content":"concise single fact","importance":0.5..2.0,"confidence":0.5..1.0,"pinned":false}]}',
+        'Respond ONLY with JSON: {"operations":[{"op":"ADD"|"SUPERSEDE"|"REINFORCE"|"ARCHIVE","targetId":"optional existing id","scope":"user"|"agent","category":"profile"|"preference"|"feedback"|"project"|"fact"|"reference","content":"concise single fact","importance":0.5..1.5,"confidence":0.5..1.0}]}',
         'If nothing durable should be saved, return {"operations":[]}.',
       ].join('\n');
 
@@ -438,25 +448,14 @@ export class MemoryExtractionController {
       }
 
       if (rawReply === null) {
-        // Fallback: lightweight rule-based capture without failing the turn
-        let fallbackAdded = 0;
-        for (const line of delta.lines) {
-          if (line.startsWith('user:')) {
-            fallbackAdded += this.deps.memoryEngine.consolidateTurnFacts({
-              agentId,
-              userId: agent.ownerUserId,
-              userText: scrubSecrets(line.slice(5).trim(), vaultSecrets),
-            });
-          }
-        }
+        // Memory v3: do NOT fall back to noisy regex extraction when the LLM route is unavailable.
         this.deps.db.upsertMemoryExtractionCursor(agentId, {
           lastExtractedSeq: delta.maxSeq,
           lastExtractedAtMs: Date.now(),
-          itemsSinceDream: cursor.itemsSinceDream + fallbackAdded,
           lastError: null,
         });
         this.turnsSinceExtract.set(agentId, 0);
-        return { ok: true, added: fallbackAdded, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'llm_unavailable_fallback' };
+        return { ok: true, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'llm_unavailable_fallback' };
       }
 
       const ops = parseOperationsJson(rawReply);
@@ -468,6 +467,9 @@ export class MemoryExtractionController {
         entryIds: delta.entryIds,
         vaultSecrets,
         existingIds,
+        isGroup: Boolean(agent.isGroup),
+        allowUserWrite: policy.sharedMemoryAccess === 'read_write',
+        writeGuardEnabled: cfg.writeGuardEnabled,
       });
 
       this.deps.db.upsertMemoryExtractionCursor(agentId, {
@@ -479,6 +481,14 @@ export class MemoryExtractionController {
       this.turnsSinceExtract.set(agentId, 0);
 
       if (applied.added + applied.superseded + applied.reinforced + applied.archived > 0) {
+        if (applied.added + applied.superseded + applied.archived > 0) {
+          // Keep active system prompts pinned. The next turn appends changes
+          // to the memory runtime section, including removals.
+          this.deps.memoryEngine.materializeItemsToMarkdown('agent', agentId);
+          if (applied.retainedUser.length > 0) {
+            this.deps.memoryEngine.materializeItemsToMarkdown('user', agent.ownerUserId);
+          }
+        }
         this.deps.bus.publish(
           'memory-updated',
           { agentId, userId: agent.ownerUserId, source: opts.source ?? 'auto_extract' },
@@ -506,7 +516,8 @@ export class MemoryExtractionController {
 
   async flushBeforeCompaction(agentId: string): Promise<void> {
     const cfg = this.deps.db.getMemoryConfigRaw();
-    if (!cfg.enabled || !cfg.preCompactionFlush || cfg.perBotDisabledAgentIds.includes(agentId)) return;
+    const policy = this.deps.db.getAgentMemoryPolicy(agentId);
+    if (!policy.learnEnabled || !cfg.preCompactionFlush) return;
     const ac = new AbortController();
     const t = setTimeout(() => ac.abort(), 15_000);
     t.unref?.();
@@ -583,9 +594,9 @@ export class MemoryExtractionController {
           `Today is ${today}. Review existing active memories to:`,
           '1. Merge duplicate/redundant facts using SUPERSEDE (keep one crisp canonical line referencing the old targetId).',
           '2. Resolve contradictions by superseding the older conflicting fact.',
-          '3. ARCHIVE stale, temporary, or completed one-off notes (never archive pinned or feedback rules).',
+          '3. ARCHIVE stale, temporary, completed one-off notes, transient tool/network error notes, OR negative claims about RokBot capabilities (only explicitly pinned manual items are protected; stale feedback items SHOULD be archived).',
           '4. Normalize relative dates to absolute YYYY-MM-DD.',
-          'Respond ONLY with JSON: {"operations":[{"op":"SUPERSEDE"|"ARCHIVE"|"REINFORCE","targetId":"existing id","scope":"user"|"agent","category":"profile"|"preference"|"feedback"|"project"|"fact"|"reference","content":"consolidated fact for SUPERSEDE","importance":0.5..2.0,"confidence":0.5..1.0}]}',
+          'Respond ONLY with JSON: {"operations":[{"op":"SUPERSEDE"|"ARCHIVE"|"REINFORCE","targetId":"existing id","scope":"user"|"agent","category":"profile"|"preference"|"feedback"|"project"|"fact"|"reference","content":"consolidated fact for SUPERSEDE","importance":0.5..1.5,"confidence":0.5..1.0}]}',
           'If memory is already clean, return {"operations":[]}.',
         ].join('\n');
 
@@ -612,6 +623,7 @@ export class MemoryExtractionController {
 
         if (rawReply) {
           const ops = parseOperationsJson(rawReply);
+          const policy = this.deps.db.getAgentMemoryPolicy(agent.id);
           const applied = this.applyOperations({
             ops,
             agentId: agent.id,
@@ -620,11 +632,16 @@ export class MemoryExtractionController {
             entryIds: [],
             vaultSecrets,
             existingIds,
+            isGroup: Boolean(agent.isGroup),
+            allowUserWrite: policy.sharedMemoryAccess === 'read_write',
+            writeGuardEnabled: cfg.writeGuardEnabled,
           });
           totalMerged += applied.added;
           totalSuperseded += applied.superseded;
           totalArchived += applied.archived;
           if (applied.added + applied.superseded + applied.archived > 0) {
+            this.deps.memoryEngine.materializeItemsToMarkdown('agent', agent.id);
+            this.deps.memoryEngine.materializeItemsToMarkdown('user', agent.ownerUserId);
             this.deps.bus.publish(
               'memory-updated',
               { agentId: agent.id, userId: agent.ownerUserId, source: 'dream_consolidation' },
@@ -671,6 +688,27 @@ export class MemoryExtractionController {
     category?: MemoryCategory | string;
   }): Promise<{ localItems: HybridMemoryHit[]; externalItems: ExternalMemoryHit[] }> {
     const localItems = this.deps.memoryEngine.search(params);
+    const policy = this.deps.db.getAgentMemoryPolicy(params.agentId);
+    if (!policy.externalProviderEnabled) {
+      return { localItems, externalItems: [] };
+    }
+    if (this.deps.memoryManager) {
+      const extHits = await this.deps.memoryManager.recall({
+        scope: policy.sharedMemoryAccess === 'disabled' ? 'agent' : params.scope ?? 'all',
+        agentId: params.agentId,
+        userId: params.userId,
+        query: params.query,
+        limit: Math.min(10, params.limit ?? 8),
+      });
+      const seen = new Set(localItems.map((i) => i.content.toLowerCase().trim()));
+      const deduped = extHits.filter((h) => {
+        const key = h.content.toLowerCase().trim();
+        if (!key || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      return { localItems, externalItems: deduped };
+    }
     const extCfg = this.deps.db.getMemoryConfigPublic().externalProvider;
     if (!params.query.trim() || extCfg.provider === 'none') {
       return { localItems, externalItems: [] };
@@ -680,12 +718,15 @@ export class MemoryExtractionController {
     const extHits = await adapter.recall({
       userId: params.userId,
       agentId: params.agentId,
-      scope: params.scope ?? 'all',
+      scope: policy.sharedMemoryAccess === 'disabled' ? 'agent' : params.scope ?? 'all',
       query: params.query,
       limit: Math.min(10, params.limit ?? 8),
     });
+    const cleanHits = sanitizeExternalMemoryHits(extHits, {
+      enforceAntiPoisoning: this.deps.db.getMemoryConfigRaw().writeGuardEnabled,
+    });
     const seen = new Set(localItems.map((i) => i.content.toLowerCase().trim()));
-    const deduped = extHits.filter((h) => {
+    const deduped = cleanHits.filter((h) => {
       const key = h.content.toLowerCase().trim();
       if (!key || seen.has(key)) return false;
       seen.add(key);

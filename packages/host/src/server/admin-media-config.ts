@@ -291,6 +291,63 @@ function normalizeCustomHeaders(raw: unknown): Record<string, string> | undefine
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function resolveOAuthAccountIdForProvider(db: HostDatabase, prov: ModelProvider): string {
+  if (prov.authType !== 'oauth') return '';
+  const direct = typeof prov.oauthAccountId === 'string' ? prov.oauthAccountId.trim() : '';
+  if (direct) return direct;
+  try {
+    const row = db.db
+      .prepare(
+        `SELECT id FROM model_oauth_accounts
+         WHERE provider_id = ? AND status IN ('connected', 'expiring')
+         ORDER BY is_active DESC, updated_at_ms DESC LIMIT 1`,
+      )
+      .get(prov.id) as { id?: string } | undefined;
+    return typeof row?.id === 'string' ? row.id.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+function isStaleUnkeyedAdminDefaultProvider(p: MediaProviderConfig | undefined): boolean {
+  if (!p) return false;
+  return (
+    p.id === 'admin-image-default' &&
+    p.baseUrl.replace(/\/+$/, '').toLowerCase() === 'https://api.openai.com/v1' &&
+    !p.apiKey?.trim() &&
+    !p.oauthAccountId?.trim()
+  );
+}
+
+function pickCodexDriverModelFromDb(db: HostDatabase, providerId?: string): string | null {
+  try {
+    const synced = db.getJsonScope<
+      Record<string, { models?: Array<{ id?: string; modality?: string; hidden?: boolean }> }>
+    >('model_catalog_synced_v2', {});
+    const cfg = db.getModelConfigRow().config;
+    const targetProv =
+      (providerId ? cfg.providers.find((p) => p.id === providerId) : undefined) ??
+      cfg.providers.find(
+        (p) =>
+          p.oauthProviderId === 'openai-codex' ||
+          p.baseUrl.toLowerCase().includes('chatgpt.com/backend-api/codex'),
+      );
+    const pid = targetProv?.id || providerId || 'prov-oauth-openai-codex';
+    const entries = Array.isArray(synced[pid]?.models) ? synced[pid]!.models! : [];
+    const chatIds = entries
+      .filter((m) => m && !m.hidden && (!m.modality || m.modality === 'chat') && typeof m.id === 'string' && m.id.trim())
+      .map((m) => m.id!.trim());
+    if (chatIds.includes('gpt-5.4')) return 'gpt-5.4';
+    const nonMini = chatIds.find((id) => !/(?:mini|nano)$/i.test(id));
+    if (nonMini) return nonMini;
+    if (chatIds[0]) return chatIds[0];
+    const prof = cfg.profiles.find((pr) => pr.providerId === pid && pr.model?.trim());
+    return prof?.model?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 function resolveSingleConnectionFromModelProvider(
   db: HostDatabase,
   kind: MediaSectionKey,
@@ -425,8 +482,9 @@ function resolveSingleConnectionFromModelProvider(
   if (provHeaders) merged.headers = provHeaders;
   else delete merged.headers;
 
-  if (prov.authType === 'oauth' && prov.oauthAccountId) {
-    merged.oauthAccountId = prov.oauthAccountId;
+  const resolvedOAuthAcctId = resolveOAuthAccountIdForProvider(db, prov);
+  if (prov.authType === 'oauth' && resolvedOAuthAcctId) {
+    merged.oauthAccountId = resolvedOAuthAcctId;
     delete merged.apiKey;
   } else {
     merged.oauthAccountId = '';
@@ -930,6 +988,10 @@ export function buildExternalAdminMediaResolver(db: HostDatabase): ExternalAdmin
       };
     },
 
+    getCodexDriverModel(providerId?: string): string | null {
+      return pickCodexDriverModelFromDb(db, providerId);
+    },
+
     getMediaConfig(fileFallback: MediaFileConfig | null): MediaFileConfig | null {
       const raw = db.getJsonScope<Record<string, unknown>>('media_config', {});
       const hasImg = Boolean(raw?.imageGen && typeof raw.imageGen === 'object' && !Array.isArray(raw.imageGen));
@@ -937,14 +999,21 @@ export function buildExternalAdminMediaResolver(db: HostDatabase): ExternalAdmin
       if (!hasImg && !hasVid) return fileFallback;
 
       const cur = normalizeMediaConfig(raw);
-      let providers: MediaProviderConfig[] = Array.isArray(fileFallback?.providers)
+      const rawProviders: MediaProviderConfig[] = Array.isArray(fileFallback?.providers)
         ? [...fileFallback!.providers!]
         : [];
-      let models: MediaModelConfig[] = Array.isArray(fileFallback?.models)
-        ? [...fileFallback!.models!]
-        : [];
+      const staleDefaultProvIds = new Set(
+        rawProviders.filter((p) => isStaleUnkeyedAdminDefaultProvider(p)).map((p) => p.id),
+      );
+      let providers: MediaProviderConfig[] = rawProviders.filter((p) => !staleDefaultProvIds.has(p?.id));
+      let models: MediaModelConfig[] = (Array.isArray(fileFallback?.models) ? fileFallback!.models! : []).filter(
+        (m) => m && !(staleDefaultProvIds.has(m.providerId) && m.id.startsWith('admin-img:admin-image-default:')),
+      );
       const defaults: NonNullable<MediaFileConfig['defaults']> = { ...(fileFallback?.defaults ?? {}) };
-      let changed = false;
+      if (defaults.image && defaults.image.startsWith('admin-img:admin-image-default:') && !models.some((m) => m?.id === defaults.image)) {
+        delete defaults.image;
+      }
+      let changed = staleDefaultProvIds.size > 0;
 
       if (hasImg) {
         const imgSec = resolveMediaSectionFromModelProvider(
@@ -965,7 +1034,7 @@ export function buildExternalAdminMediaResolver(db: HostDatabase): ExternalAdmin
           const resolvedImg = resolveImageProviderEntry(img);
           const oauthAcctId = typeof img.oauthAccountId === 'string' ? img.oauthAccountId.trim() : '';
           const apiKey = typeof img.apiKey === 'string' ? img.apiKey.trim() : '';
-          if (!imgModel || (!resolvedImg.baseUrl && !oauthAcctId)) continue;
+          if (resolvedImg.providerKind === 'demo' || !imgModel || (!resolvedImg.baseUrl && !oauthAcctId)) continue;
 
           const baseProvId = resolvedImg.providerId;
           const connKey = img.id || `img-${i + 1}`;

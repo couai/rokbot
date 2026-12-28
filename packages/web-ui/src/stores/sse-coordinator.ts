@@ -392,6 +392,12 @@ export function startRealtimeSync(): Unsub {
           syncUnreadBadge();
           break;
         }
+        case 'memory-updated': {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('rokbot:memory-updated', { detail: env.payload }));
+          }
+          break;
+        }
         case 'transcript': {
           const p = env.payload;
           if (p.type === 'appended' || p.type === 'updated') {

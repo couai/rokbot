@@ -17,6 +17,7 @@ export const MemorySettingsPanel: React.FC = () => {
   const [savedContent, setSavedContent] = useState('');
   const [entries, setEntries] = useState<BotMemoryEntry[]>([]);
   const [meta, setMeta] = useState<BotMemoryResponse['settings']>();
+  const [budget, setBudget] = useState<{ usedChars: number; budgetChars: number; usagePct: number } | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [dreaming, setDreaming] = useState(false);
@@ -31,6 +32,15 @@ export const MemorySettingsPanel: React.FC = () => {
       setSavedContent(res.content ?? '');
       setEntries(res.entries ?? []);
       setMeta(res.settings);
+      if (typeof res.budgetChars === 'number' && typeof res.usedChars === 'number') {
+        setBudget({
+          usedChars: res.usedChars,
+          budgetChars: res.budgetChars,
+          usagePct: typeof res.usagePct === 'number' ? res.usagePct : Math.round((res.usedChars / Math.max(1, res.budgetChars)) * 100),
+        });
+      } else {
+        setBudget(null);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : bi('读取共享记忆失败', 'Failed to load shared memory', lang));
     } finally {
@@ -40,6 +50,17 @@ export const MemorySettingsPanel: React.FC = () => {
 
   useEffect(() => {
     void load();
+  }, [load]);
+
+  useEffect(() => {
+    const onMemUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ scope?: string }>).detail;
+      if (!detail || detail.scope === 'user' || !detail.scope) {
+        void load();
+      }
+    };
+    window.addEventListener('rokbot:memory-updated', onMemUpdated);
+    return () => window.removeEventListener('rokbot:memory-updated', onMemUpdated);
   }, [load]);
 
   const handleSave = async () => {
@@ -121,19 +142,31 @@ export const MemorySettingsPanel: React.FC = () => {
         <div className="text-[12px] text-[var(--rok-text-secondary)] flex items-center justify-between gap-2 flex-wrap">
           <span>
             {bi(
-              '记录跨所有 Bot 共享的个人画像、沟通偏好与全局规则。自动提炼不会覆盖上方手写内容。',
-              'Shared across all your Bots. Auto-extraction never overwrites your manual notes.',
+              '跨所有 Bot 共享的个人画像、沟通偏好与全局规则；UI 所见即注入模型的全部内容，AI 可按 ID 精准增删改查。',
+              'Shared across all your Bots. What you see here is exactly what is injected; AI can list, edit, archive, and remove items transparently.',
               lang,
             )}
           </span>
-          {meta && (
-            <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] font-mono">
-              {meta.enabled ? bi('自动提炼已开', 'Auto-extract ON', lang) : bi('自动提炼已关', 'Auto-extract OFF', lang)}
-              {meta.externalProviderKind && meta.externalProviderKind !== 'none'
-                ? ` · ${meta.externalProviderKind}`
-                : ''}
-            </span>
-          )}
+          <div className="flex items-center gap-2 flex-wrap">
+            {budget && (
+              <span
+                data-testid="shared-memory-budget"
+                className={`text-[11px] px-2 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] font-mono ${
+                  budget.usagePct >= 85 ? 'text-[var(--rok-warning)]' : 'text-[var(--rok-text-muted)]'
+                }`}
+              >
+                {budget.usedChars}/{budget.budgetChars} chars
+              </span>
+            )}
+            {meta && (
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] font-mono">
+                {meta.enabled ? bi('自动提炼已开', 'Auto-extract ON', lang) : bi('显式管理模式', 'Explicit-first', lang)}
+                {meta.externalProviderKind && meta.externalProviderKind !== 'none'
+                  ? ` · ${meta.externalProviderLabel || meta.externalProviderKind}`
+                  : ''}
+              </span>
+            )}
+          </div>
         </div>
 
         {isAdmin && adminMemoryUrl && (
@@ -146,8 +179,8 @@ export const MemorySettingsPanel: React.FC = () => {
             <ExternalLink className="w-3 h-3" />
             <span>
               {bi(
-                '前往 Host 管理后台配置自动提炼阈值与外部提供商（Mem0 / Supermemory / Honcho / Hindsight）',
-                'Configure extraction thresholds & external providers in Host Admin',
+                '前往 Host 管理后台配置预算、防毒防火墙与外部记忆插件（Mem0 / Supermemory / Honcho / Hindsight / HTTP / Plugin / MCP）',
+                'Configure budgets, Write Guard & external memory plugins in Host Admin',
                 lang,
               )}
             </span>

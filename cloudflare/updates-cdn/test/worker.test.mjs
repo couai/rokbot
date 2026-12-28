@@ -401,3 +401,210 @@ test('missing key returns 404', async () => {
   assert.equal(res.status, 404);
   assert.equal(res.headers.get('X-RokBot-CDN'), 'cf-r2-404');
 });
+
+test('dynamic /latest/* GET resolves manifest target with short cache and preserves Content-Disposition', async () => {
+  const encoder = new TextEncoder();
+  const bucket = createMockBucket({
+    'android.json': {
+      body: encoder.encode(JSON.stringify({
+        versionName: '0.3.3',
+        apkUrl: 'https://updates.rokbot.cosfoc.com/releases/android/v0.3.3/RokBot-android-v0.3.3-release-signed.apk',
+      })),
+      etag: '"m-and"',
+      contentType: 'application/json; charset=utf-8',
+    },
+    'releases/android/v0.3.3/RokBot-android-v0.3.3-release-signed.apk': {
+      body: encoder.encode('APK-BINARY-PAYLOAD-033'),
+      etag: '"apk-033"',
+      contentType: 'application/vnd.android.package-archive',
+      contentDisposition: 'attachment; filename="RokBot-android-v0.3.3-release-signed.apk"',
+      cacheControl: 'public, max-age=31536000, immutable',
+    },
+  });
+  const cache = createMockCache();
+  const ctx = makeCtx();
+
+  const res1 = await handleRequest(
+    new Request('https://updates.rokbot.cosfoc.com/latest/RokBot-android-latest.apk'),
+    { UPDATES_BUCKET: bucket },
+    ctx,
+    { cache },
+  );
+  await ctx.flush();
+
+  assert.equal(res1.status, 200);
+  assert.equal(res1.headers.get('X-RokBot-CDN'), 'cf-edge-miss');
+  assert.equal(res1.headers.get('X-RokBot-Latest-Target'), 'releases/android/v0.3.3/RokBot-android-v0.3.3-release-signed.apk');
+  assert.equal(res1.headers.get('Cache-Control'), 'public, max-age=300, s-maxage=300');
+  assert.equal(res1.headers.get('Content-Disposition'), 'attachment; filename="RokBot-android-v0.3.3-release-signed.apk"');
+  assert.equal(await res1.text(), 'APK-BINARY-PAYLOAD-033');
+
+  const res2 = await handleRequest(
+    new Request('https://updates.rokbot.cosfoc.com/latest/RokBot-android-latest.apk'),
+    { UPDATES_BUCKET: bucket },
+    makeCtx(),
+    { cache },
+  );
+  assert.equal(res2.status, 200);
+  assert.equal(res2.headers.get('X-RokBot-CDN'), 'cf-edge-hit');
+  assert.equal(res2.headers.get('X-RokBot-Latest-Target'), 'releases/android/v0.3.3/RokBot-android-v0.3.3-release-signed.apk');
+  assert.equal(await res2.text(), 'APK-BINARY-PAYLOAD-033');
+});
+
+test('dynamic /latest/* resolves nested linux arm64 target from linux.json', async () => {
+  const encoder = new TextEncoder();
+  const bucket = createMockBucket({
+    'linux.json': {
+      body: encoder.encode(JSON.stringify({
+        version: '0.3.3',
+        appImageUrl: 'https://updates.rokbot.cosfoc.com/releases/linux/v0.3.3/RokBot-linux-x64-v0.3.3.AppImage',
+        arm64: {
+          appImageUrl: 'https://updates.rokbot.cosfoc.com/releases/linux/v0.3.3/RokBot-linux-arm64-v0.3.3.AppImage',
+        },
+      })),
+      etag: '"m-lin"',
+      contentType: 'application/json; charset=utf-8',
+    },
+    'releases/linux/v0.3.3/RokBot-linux-arm64-v0.3.3.AppImage': {
+      body: encoder.encode('LINUX-ARM64-APPIMAGE'),
+      etag: '"lin-arm64"',
+      contentType: 'application/octet-stream',
+      contentDisposition: 'attachment; filename="RokBot-linux-arm64-v0.3.3.AppImage"',
+    },
+  });
+  const cache = createMockCache();
+  const ctx = makeCtx();
+
+  const res = await handleRequest(
+    new Request('https://updates.rokbot.cosfoc.com/latest/RokBot-linux-arm64-latest.AppImage'),
+    { UPDATES_BUCKET: bucket },
+    ctx,
+    { cache },
+  );
+  await ctx.flush();
+
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('X-RokBot-Latest-Target'), 'releases/linux/v0.3.3/RokBot-linux-arm64-v0.3.3.AppImage');
+  assert.equal(res.headers.get('Cache-Control'), 'public, max-age=300, s-maxage=300');
+  assert.equal(await res.text(), 'LINUX-ARM64-APPIMAGE');
+});
+
+test('dynamic /latest/* supports HEAD, Range 206, and If-None-Match 304', async () => {
+  const encoder = new TextEncoder();
+  const bucket = createMockBucket({
+    'mac.json': {
+      body: encoder.encode(JSON.stringify({
+        dmgUrl: 'https://updates.rokbot.cosfoc.com/releases/mac/v0.3.3/RokBot-mac-arm64-v0.3.3-signed.dmg',
+      })),
+      etag: '"m-mac"',
+      contentType: 'application/json; charset=utf-8',
+    },
+    'releases/mac/v0.3.3/RokBot-mac-arm64-v0.3.3-signed.dmg': {
+      body: encoder.encode('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'),
+      etag: '"dmg-033"',
+      contentType: 'application/x-apple-diskimage',
+      contentDisposition: 'attachment; filename="RokBot-mac-arm64-v0.3.3-signed.dmg"',
+    },
+  });
+  const cache = createMockCache();
+
+  const headRes = await handleRequest(
+    new Request('https://updates.rokbot.cosfoc.com/latest/RokBot-mac-arm64-latest.dmg', { method: 'HEAD' }),
+    { UPDATES_BUCKET: bucket },
+    makeCtx(),
+    { cache },
+  );
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.headers.get('Content-Length'), '36');
+  assert.equal(headRes.headers.get('X-RokBot-Latest-Target'), 'releases/mac/v0.3.3/RokBot-mac-arm64-v0.3.3-signed.dmg');
+  assert.equal(headRes.headers.get('Cache-Control'), 'public, max-age=300, s-maxage=300');
+
+  const notModRes = await handleRequest(
+    new Request('https://updates.rokbot.cosfoc.com/latest/RokBot-mac-arm64-latest.dmg', {
+      method: 'HEAD',
+      headers: { 'If-None-Match': 'W/"dmg-033"' },
+    }),
+    { UPDATES_BUCKET: bucket },
+    makeCtx(),
+    { cache },
+  );
+  assert.equal(notModRes.status, 304);
+
+  const rangeRes = await handleRequest(
+    new Request('https://updates.rokbot.cosfoc.com/latest/RokBot-mac-arm64-latest.dmg', {
+      headers: { Range: 'bytes=10-15' },
+    }),
+    { UPDATES_BUCKET: bucket },
+    makeCtx(),
+    { cache },
+  );
+  assert.equal(rangeRes.status, 206);
+  assert.equal(rangeRes.headers.get('Content-Range'), 'bytes 10-15/36');
+  assert.equal(rangeRes.headers.get('X-RokBot-Latest-Target'), 'releases/mac/v0.3.3/RokBot-mac-arm64-v0.3.3-signed.dmg');
+  assert.equal(await rangeRes.text(), 'ABCDEF');
+  assert.equal(cache.puts.length, 0);
+});
+
+test('dynamic /latest/* falls back to literal R2 object when manifest is missing, disabled, or target missing', async () => {
+  const encoder = new TextEncoder();
+  const bucketMissing = createMockBucket({
+    'latest/rokbot-host-latest.tar.gz': {
+      body: encoder.encode('LEGACY-HOST-TAR'),
+      etag: '"legacy-h"',
+      contentType: 'application/gzip',
+    },
+  });
+  const resMissing = await handleRequest(
+    new Request('https://updates.rokbot.cosfoc.com/latest/rokbot-host-latest.tar.gz'),
+    { UPDATES_BUCKET: bucketMissing },
+    makeCtx(),
+    { cache: createMockCache() },
+  );
+  assert.equal(resMissing.status, 200);
+  assert.equal(resMissing.headers.get('X-RokBot-Latest-Target'), null);
+  assert.equal(await resMissing.text(), 'LEGACY-HOST-TAR');
+
+  const bucketDisabled = createMockBucket({
+    'host.json': {
+      body: encoder.encode(JSON.stringify({ disabled: true, url: 'https://updates.rokbot.cosfoc.com/releases/host/v0.3.3/rokbot-host-v0.3.3.tar.gz' })),
+      etag: '"m-dis"',
+      contentType: 'application/json; charset=utf-8',
+    },
+    'latest/rokbot-host-latest.tar.gz': {
+      body: encoder.encode('FALLBACK-DISABLED'),
+      etag: '"legacy-d"',
+      contentType: 'application/gzip',
+    },
+  });
+  const resDisabled = await handleRequest(
+    new Request('https://updates.rokbot.cosfoc.com/latest/rokbot-host-latest.tar.gz'),
+    { UPDATES_BUCKET: bucketDisabled },
+    makeCtx(),
+    { cache: createMockCache() },
+  );
+  assert.equal(resDisabled.status, 200);
+  assert.equal(resDisabled.headers.get('X-RokBot-Latest-Target'), null);
+  assert.equal(await resDisabled.text(), 'FALLBACK-DISABLED');
+
+  const bucketTargetMissing = createMockBucket({
+    'host.json': {
+      body: encoder.encode(JSON.stringify({ url: 'https://updates.rokbot.cosfoc.com/releases/host/v9.9.9/missing.tar.gz' })),
+      etag: '"m-miss"',
+      contentType: 'application/json; charset=utf-8',
+    },
+    'latest/rokbot-host-latest.tar.gz': {
+      body: encoder.encode('FALLBACK-TARGET-MISSING'),
+      etag: '"legacy-m"',
+      contentType: 'application/gzip',
+    },
+  });
+  const resTargetMissing = await handleRequest(
+    new Request('https://updates.rokbot.cosfoc.com/latest/rokbot-host-latest.tar.gz'),
+    { UPDATES_BUCKET: bucketTargetMissing },
+    makeCtx(),
+    { cache: createMockCache() },
+  );
+  assert.equal(resTargetMissing.status, 200);
+  assert.equal(resTargetMissing.headers.get('X-RokBot-Latest-Target'), null);
+  assert.equal(await resTargetMissing.text(), 'FALLBACK-TARGET-MISSING');
+});

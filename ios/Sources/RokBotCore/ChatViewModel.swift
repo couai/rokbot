@@ -176,6 +176,7 @@ public final class ChatViewModel {
         }
     }
     private var cachedVisibleEntries: [TranscriptEntry] = []
+    public private(set) var entriesRevision: Int = 0
     private var entriesById: [String: TranscriptEntry] = [:]
     private var cachedIsStreamingAssistantText: Bool = false
     public var streamingRepliesEnabled: Bool = false {
@@ -300,7 +301,7 @@ public final class ChatViewModel {
 
     // Outbox & link preview & voice replay state
     public private(set) var failedOutboxItems: [OutboxItem] = []
-    public private(set) var linkPreviewsByUrl: [String: LinkPreviewData] = [:]
+    @ObservationIgnored public private(set) var linkPreviewsByUrl: [String: LinkPreviewData] = [:]
     public private(set) var replayingTurnId: String?
 
     // Tool outputs keyed by toolCallId
@@ -576,6 +577,7 @@ public final class ChatViewModel {
         cachedTailUserMessageFailed = tailUserFailed
         cachedQueuedDividerEntryId = queuedDividerId
         pendingApprovalsCount = pendingApprovals
+        entriesRevision &+= 1
     }
 
     private func recomputeQueuedDividerCache() {
@@ -761,6 +763,14 @@ public final class ChatViewModel {
             windowReachesBoundary = page.windowReachesBoundary
             applyTranscriptList(page.entries, replace: true)
             computeFirstNewDivider()
+            let prewarmTexts = page.entries.compactMap { e in
+                (!e.isStreaming && e.role != "user") ? e.content : nil
+            }
+            if !prewarmTexts.isEmpty {
+                Task.detached(priority: .utility) {
+                    MarkdownBlockParser.prewarmBlocks(for: prewarmTexts)
+                }
+            }
             let cleanTail = entries.filter { $0.localSendStatus == nil }
             session.updateTranscriptTailCache(agentId: agentId, entries: cleanTail)
             let readWatermarkMs = max(Date().timeIntervalSince1970 * 1000, cleanTail.last?.timestampMs ?? 0)
@@ -839,6 +849,14 @@ public final class ChatViewModel {
             nextBeforeSeq = page.nextBeforeSeq
             windowReachesBoundary = page.windowReachesBoundary
             prependOlder(page.entries)
+            let prewarmTexts = page.entries.compactMap { e in
+                (!e.isStreaming && e.role != "user") ? e.content : nil
+            }
+            if !prewarmTexts.isEmpty {
+                Task.detached(priority: .utility) {
+                    MarkdownBlockParser.prewarmBlocks(for: prewarmTexts)
+                }
+            }
         } catch {
             // Ignore transient load error.
         }
@@ -879,6 +897,9 @@ public final class ChatViewModel {
             attachments: attRefs,
             localSendStatus: .sending
         )
+        if !finalPrompt.isEmpty {
+            session.recordUserTaskHint(agentId: agentId, rawUserText: finalPrompt)
+        }
         entries.append(optimistic)
         explicitManualUnreadEntryId = nil
         lastViewedAtOnOpen = 0

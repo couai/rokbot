@@ -738,9 +738,11 @@ export function createOpenAiResponsesProvider(
         const cachedTurnState =
           isCodexBackend && turnStateKey ? getCachedCodexTurnState(turnStateKey) : undefined;
         const subagent =
-          typeof req.metadata?.subagentType === 'string' && req.metadata.subagentType.trim()
-            ? req.metadata.subagentType.trim()
-            : undefined;
+          req.metadata?.forkShareParentCache === true
+            ? undefined
+            : typeof req.metadata?.subagentType === 'string' && req.metadata.subagentType.trim()
+              ? req.metadata.subagentType.trim()
+              : undefined;
 
         if (isCodexOAuth && cfg.apiKey) {
           const codexHeaders = buildCodexOAuthHeaders(cfg.apiKey, cfgAccountId, {

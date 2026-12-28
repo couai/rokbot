@@ -229,16 +229,16 @@ export function buildProactiveWakePrompt(params: {
 
   const triggerRules =
     trigger === 'milestone'
-      ? 'Send a concise progress update (1-3 short sentences): what is done, what is running, and next step. If nothing new happened, stay completely silent.'
+      ? 'Send a concise progress update (1-3 short sentences): what is done, what is running, and next step. If nothing new happened, stay completely silent (output no text or exact NO_REPLY — fully suppressed).'
       : trigger === 'blocked'
         ? 'Reach out concisely explaining what is blocked and ask the user for the needed decision or input.'
         : params.manualTest
           ? 'The user explicitly triggered a preview test of your proactive voice. Reach out with one natural, persona-authentic message relevant to their tasks, memory, or your role.'
-          : `Idle time since last exchange: ~${Math.max(1, Math.round(params.idleMinutes ?? 1))} min. SILENCE-FIRST RULE: Only reply if you have something genuinely valuable, timely, or natural to your persona (open tasks, goal check-in, concrete signal, or warm memory-grounded check-in). If nothing warrants interrupting the user right now, end this turn silently with NO text.`;
+          : `Idle time since last exchange: ~${Math.max(1, Math.round(params.idleMinutes ?? 1))} min. SILENCE-FIRST RULE: Only reply if you have something genuinely valuable, timely, or natural to your persona (open tasks, goal check-in, concrete signal, or warm memory-grounded check-in). If nothing warrants interrupting the user right now, stay completely silent (output no text or exact NO_REPLY — fully suppressed).`;
 
   const unansweredNote =
     !params.manualTest && (params.unansweredCount ?? 0) >= 1
-      ? `IMPORTANT (ANTI-SPAM BACKOFF): Your previous ${params.unansweredCount} proactive check-in(s) received NO reply from the user. Stay COMPLETELY SILENT with NO text unless there is an urgent, concrete blocker or time-critical update.`
+      ? `IMPORTANT (ANTI-SPAM BACKOFF): Your previous ${params.unansweredCount} proactive check-in(s) received NO reply from the user. Stay COMPLETELY SILENT (output no text or exact NO_REPLY — fully suppressed) unless there is an urgent, concrete blocker or time-critical update.`
       : '';
 
   const callGuidance = params.proactiveCallEnabled

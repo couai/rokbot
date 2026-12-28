@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_TIMEOUT_MS } from '../src/box/host-local-box.js';
 import { detectHostSecretScanCommand } from '../src/box/os-sandbox.js';
 import {
@@ -280,14 +280,13 @@ describe('turn responsiveness, SendVoiceNote summary delivery, convergence guard
     expect(server.kernel.turnSteer.getTurnSnapshot('main')?.activeTool?.toolName).toBe('box_exec');
 
     // 1. Instant non-blocking status reply (zero LLM call, does NOT cancel sleep)
-    server.kernel.sendPrompt({ agentId: 'main', userId, prompt: '进展如何', clientNonce: 'nonce-status-1' });
+    server.kernel.sendPrompt({ agentId: 'main', userId, prompt: '现在到哪一步了？', clientNonce: 'nonce-status-1' });
     const afterStatus = server.db.getTranscriptTail('main', undefined, 30).entries;
-    const statusMsg = afterStatus.find(
-      (e) =>
-        e.kind === 'send-message' &&
-        String((e as { message?: { content?: string } }).message?.content ?? '').includes('box_exec'),
-    );
-    expect(statusMsg).toBeDefined();
+    const statusMsgs = afterStatus.filter((e) => e.kind === 'send-message' && e.id.startsWith('status-'));
+    expect(statusMsgs).toHaveLength(1);
+    expect(statusMsgs[0]).toMatchObject({ message: { content: expect.stringContaining('正在执行命令') } });
+    expect(JSON.stringify(statusMsgs[0])).not.toMatch(/box_exec|sleep 30|exec-hang/);
+    expect(call).toBe(1);
     expect(server.kernel.turnSteer.getTurnSnapshot('main')?.activeTool?.toolName).toBe('box_exec');
 
     // 2. Explicit stop/redirect immediately interrupts the hanging sleep 30
@@ -304,6 +303,40 @@ describe('turn responsiveness, SendVoiceNote summary delivery, convergence guard
           String((e as { message?: { content?: string } }).message?.content ?? '').includes('已停止扫描并改为直接测试'),
       ),
     ).toBe(true);
+  });
+
+  it('recognizes short progress checks in both languages without swallowing tasks or redirects', () => {
+    for (const prompt of [
+      '现在到哪一步了？', '目前进展如何', '做到哪了', '跑得怎么样', '做到第几步了？', '请问，现在进行到哪一步了？', '进度怎么样？',
+      'how far along', 'How far along are you?', 'what step are you on', 'Status update, please.', 'Any updates?',
+    ]) expect(isStatusCheckMessage(prompt), prompt).toBe(true);
+    for (const prompt of [
+      '现在到哪一步了？顺便修改超时', '停止执行', '停一下，改成查进度', '帮我查一下小王的进度', '测试新的进度条',
+      'status update for task B', 'update the status page', 'stop and send a status update', 'how far along is the build?',
+      'what step are you on?\nCancel that', 'status update and run tests',
+    ]) expect(isStatusCheckMessage(prompt), prompt).toBe(false);
+  });
+
+  it.each([
+    ['box_read_file', '正在读取文件', 'Reading file'],
+    ['box_apply_patch', '正在修改代码', 'Editing file'],
+    ['box_browser_open', '正在操作浏览器', 'Using browser'],
+    ['unknown_private_tool', '正在执行操作', 'Running action'],
+  ])('uses fixed public vocabulary for %s despite untrusted activity metadata', (toolName, zh, en) => {
+    const snapshot = {
+      stepIndex: 2,
+      turnElapsedMs: 10_000,
+      activeTool: {
+        toolName, toolCallId: 'tc-112233', label: 'box_exec · run SECRET', detail: 'cat /private/data.csv',
+        startedAtMs: 0, elapsedMs: 8_000, stepIndex: 2,
+      },
+    };
+    for (const [prompt, label] of [['目前进展如何', zh], ['what step are you on?', en]] as const) {
+      const status = formatLiveStatusReply(snapshot, prompt);
+      expect(status).toContain(label);
+      expect(status).not.toContain(toolName);
+      expect(status).not.toMatch(/112233|box_exec|SECRET|private|data.csv/);
+    }
   });
 
   it('classifies status/cancel phrases, triggers ExplorationBudgetTracker reminders, and blocks credential-scanning commands', () => {
@@ -326,7 +359,8 @@ describe('turn responsiveness, SendVoiceNote summary delivery, convergence guard
       '进展如何',
     );
     expect(formatted).toContain('第 12 步');
-    expect(formatted).toContain('box_exec');
+    expect(formatted).toContain('正在执行命令');
+    expect(formatted).not.toMatch(/box_exec|ssh|mbp|换方式/);
     expect(formatted).toContain('25 秒');
 
     // ExplorationBudgetTracker
@@ -378,9 +412,19 @@ describe('turn responsiveness, SendVoiceNote summary delivery, convergence guard
     });
     const admin = server.auth.setupFirstRun({ username: 'admin', password: 'password123' });
 
-    // GenerateImage returns latencyMs
+    // Hold the real save long enough to detect a timer stopped before PNG persistence.
+    const tools = server.kernel.tools;
+    const save = tools.saveImageAttachment.bind(tools);
+    const persistence = vi.spyOn(tools, 'saveImageAttachment').mockImplementationOnce(async (...args) => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      return save(...args);
+    });
     const imgRes = await server.kernel.tools.execute('main', admin.id, 'GenerateImage', { prompt: 'blue sky' });
+    expect(persistence).toHaveBeenCalledOnce();
+    persistence.mockRestore();
     expect(imgRes.isError).toBeFalsy();
+    expect(imgRes.output).toMatchObject({ source: 'fallback-procedural' });
+    expect((imgRes.output as { latencyMs: number }).latencyMs).toBeGreaterThanOrEqual(25);
     expect((imgRes.output as { latencyMs?: number }).latencyMs).toBeGreaterThanOrEqual(1);
 
     // activeProgress.liveStep is preserved while isRunning=true even with zero tracked tasks

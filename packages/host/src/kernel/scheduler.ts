@@ -509,7 +509,7 @@ export class AutomationScheduler {
       const rows = this.db.db
         .prepare(
           `SELECT r.id, r.automation_id, r.agent_id, r.trigger, r.started_at_ms,
-                  a.name AS automation_name, a.last_run_at_ms
+                  a.id AS existing_automation_id, a.name AS automation_name, a.last_run_at_ms
            FROM automation_runs r
            LEFT JOIN automations a ON a.id = r.automation_id
            WHERE r.status = 'running'`,
@@ -520,6 +520,7 @@ export class AutomationScheduler {
         agent_id: string;
         trigger: string | null;
         started_at_ms: number;
+        existing_automation_id: string | null;
         automation_name: string | null;
         last_run_at_ms: number | null;
       }>;
@@ -542,8 +543,9 @@ export class AutomationScheduler {
           undefined,
           trigger,
           now,
+          { emitNotifications: false },
         );
-        if (finished && !this.hasInFlightRun(automationId) && this.db.db.open) {
+        if (finished && row.existing_automation_id && !this.hasInFlightRun(automationId) && this.db.db.open) {
           const upd = this.db.db
             .prepare("UPDATE automations SET last_status = 'error', updated_at_ms = ? WHERE id = ? AND last_status = 'running'")
             .run(now, automationId);
@@ -594,7 +596,7 @@ export class AutomationScheduler {
       const staleRows = this.db.db
         .prepare(
           `SELECT r.id, r.automation_id, r.agent_id, r.trigger, r.started_at_ms,
-                  a.name AS automation_name, a.last_run_at_ms
+                  a.id AS existing_automation_id, a.name AS automation_name, a.last_run_at_ms
            FROM automation_runs r
            LEFT JOIN automations a ON a.id = r.automation_id
            WHERE r.status = 'running' AND r.started_at_ms <= ?`,
@@ -605,6 +607,7 @@ export class AutomationScheduler {
         agent_id: string;
         trigger: string | null;
         started_at_ms: number;
+        existing_automation_id: string | null;
         automation_name: string | null;
         last_run_at_ms: number | null;
       }>;
@@ -627,11 +630,12 @@ export class AutomationScheduler {
           undefined,
           trigger,
           now,
+          { emitNotifications: Boolean(row.existing_automation_id) },
         );
         if (finished) {
           timedOutCount += 1;
           timedOutAutomationIds.add(automationId);
-          if (!this.hasInFlightRun(automationId) && this.db.db.open) {
+          if (row.existing_automation_id && !this.hasInFlightRun(automationId) && this.db.db.open) {
             const upd = this.db.db
               .prepare("UPDATE automations SET last_status = 'error', updated_at_ms = ? WHERE id = ? AND last_status = 'running'")
               .run(now, automationId);
@@ -696,6 +700,7 @@ export class AutomationScheduler {
     outputPreview?: string,
     trigger?: string,
     finishedAtMs = Date.now(),
+    opts: { emitNotifications?: boolean } = {},
   ): boolean {
     if (!this.db.db.open) return false;
     const durationMs = Math.max(0, finishedAtMs - startedAtMs);
@@ -711,7 +716,7 @@ export class AutomationScheduler {
         .run(status, finishedAtMs, durationMs, errMsg ?? null, cleanPreview, runId);
       if (res.changes === 0) return false;
       const ag = this.db.getAgentRecord(agentId);
-      if (status === 'failed' && ag) {
+      if (status === 'failed' && ag && opts.emitNotifications !== false) {
         this.db.addTray({
           userId: ag.ownerUserId,
           agentId,
@@ -724,17 +729,18 @@ export class AutomationScheduler {
           deepLink: `/agents/${agentId}/automations/${automationId}`,
         });
         this.bus.publish('tray', { trays: this.db.listTrays(ag.ownerUserId) }, { ownerUserId: ag.ownerUserId });
-        const actItem = this.db.createActivityItem({
+        const actRes = this.db.upsertAutomationFailureActivity({
           userId: ag.ownerUserId,
           agentId,
-          kind: 'automation-failed',
+          automationId,
+          runId,
+          trigger: trigger ?? 'cron',
           title: `Routine failed: ${automationName}`,
           body: errMsg || 'Execution failed',
-          payload: { automationId, runId, trigger: trigger ?? 'cron' },
         });
         this.bus.publish(
           'activity-inbox',
-          { action: 'created', itemId: actItem.id, agentId },
+          { action: actRes.action, itemId: actRes.id, agentId },
           { ownerUserId: ag.ownerUserId, agentId },
         );
       } else if (status === 'succeeded' && trigger === 'webhook' && ag) {
@@ -1091,6 +1097,14 @@ export class AutomationScheduler {
 
   deleteAutomation(agentId: string, automationId: string): boolean {
     const tx = this.db.db.transaction(() => {
+      const now = Date.now();
+      this.db.db
+        .prepare(
+          `UPDATE automation_runs
+           SET status = 'failed', finished_at_ms = ?, duration_ms = CASE WHEN ? > started_at_ms THEN ? - started_at_ms ELSE 0 END, error = 'Automation deleted'
+           WHERE automation_id = ? AND status = 'running'`,
+        )
+        .run(now, now, now, automationId);
       this.db.db.prepare('DELETE FROM webhooks WHERE automation_id = ?').run(automationId);
       return this.db.db.prepare('DELETE FROM automations WHERE id = ? AND agent_id = ?').run(automationId, agentId);
     });

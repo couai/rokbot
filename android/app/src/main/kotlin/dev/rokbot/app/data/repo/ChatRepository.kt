@@ -329,12 +329,14 @@ class ChatRepository(
     private val tailPrefetchSemaphore = Semaphore(2)
     private val backgroundTailPersistJobs = ConcurrentHashMap<String, Job>()
     private var openChatRetryJob: Job? = null
+    internal var prewarmRenderJob: Job? = null
     private var activeChatRefreshJob: Job? = null
     private var deferredHomePhase2Job: Job? = null
     @Volatile private var openChatInitialInFlightAgentId: String? = null
     private val explicitlyUnreadAgents = ConcurrentHashMap.newKeySet<String>()
     private val localReadWatermarks = ConcurrentHashMap<String, Long>()
     private val lastMarkReadSentAt = ConcurrentHashMap<String, Long>()
+    private val lastUserTaskHints = ConcurrentHashMap<String, String>()
     private val pendingDraftSyncJobs = ConcurrentHashMap<String, Job>()
     private val unsupportedTranscriptMethodsByHost = ConcurrentHashMap<String, MutableSet<String>>()
 
@@ -1580,7 +1582,8 @@ class ChatRepository(
                 agents = st.agents,
                 pinnedIds = st.hostSettings.pinnedAgentIds,
                 isPaired = st.isPaired,
-                nowMs = now
+                nowMs = now,
+                userTaskHints = lastUserTaskHints
             )
             val existingDeck = WidgetDeckStore.load(context)
             val skipLocalOverwrite =
@@ -2971,6 +2974,9 @@ class ChatRepository(
                     isSuggestionsLoading = preserveLoading,
                     suggestionsDismissed = false
                 )
+                if (normalized.isNotEmpty()) {
+                    prewarmActiveChatRenderCaches(agentId, normalized)
+                }
             } else if (existingChat.isLoadingInitial || existingChat.unreadAnchorEntryId != initialUnreadAnchor) {
                 _chatState.update {
                     it.copy(
@@ -3144,6 +3150,9 @@ class ChatRepository(
                 }
             }
             // Secondary metadata runs AFTER the chat window is already rendered so openAgentWindowed has zero contention.
+            if (normalizedMerged.isNotEmpty()) {
+                prewarmActiveChatRenderCaches(agentId, normalizedMerged)
+            }
             scope.launch(Dispatchers.IO) {
                 refreshSuggestionSettingsIfStale()
             }
@@ -3219,6 +3228,8 @@ class ChatRepository(
         val closingId = closingAgentId ?: currentActiveId
         if (isClosingActive) {
             activeAgentId = null
+            prewarmRenderJob?.cancel()
+            prewarmRenderJob = null
             deferredOpenHomeReadSyncJob?.cancel()
             coalesceFlushJob?.cancel()
             streamFlushPacer.reset()
@@ -3264,6 +3275,77 @@ class ChatRepository(
         }
     }
 
+    private fun resolveEffectiveIsDark(): Boolean {
+        return when (_homeState.value.appearance.lowercase(java.util.Locale.US)) {
+            "dark" -> true
+            "light" -> false
+            else -> {
+                val mask = context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
+                mask == android.content.res.Configuration.UI_MODE_NIGHT_YES
+            }
+        }
+    }
+
+    private fun resolveEffectiveIsZh(): Boolean {
+        val lang = _homeState.value.language.lowercase(java.util.Locale.US)
+        if (lang.startsWith("zh")) return true
+        if (lang.startsWith("en")) return false
+        return java.util.Locale.getDefault().language.startsWith("zh")
+    }
+
+    private fun prewarmActiveChatRenderCaches(
+        agentId: String,
+        items: List<NormalizedChatItem>
+    ) {
+        prewarmRenderJob?.cancel()
+        val isDarkTheme = resolveEffectiveIsDark()
+        val isZh = resolveEffectiveIsZh()
+        val agentsSnapshot = _homeState.value.agents
+        val pluginRuntimeSnapshot = _homeState.value.pluginRuntime
+        val hostKey = api.currentHostStorageKey()
+        prewarmRenderJob = scope.launch(Dispatchers.Default) {
+            val mentionLookup = dev.rokbot.app.ui.chat.AgentMentionLookup.fromAgents(agentsSnapshot)
+            val pluginRules = dev.rokbot.app.ui.chat.buildActivePluginDeepLinkRules(pluginRuntimeSnapshot)
+            val slice = items.asReversed().take(60)
+            for (item in slice) {
+                ensureActive()
+                if (activeAgentId != agentId) return@launch
+                if (item is NormalizedChatItem.MessageBubble && item.content.isNotBlank()) {
+                    val sanitized = if (item.isUser) {
+                        item.content
+                    } else {
+                        TranscriptNormalizer.stripThinkingTags(item.content)
+                    }
+                    val lifted = if (!item.isStreaming) {
+                        dev.rokbot.app.ui.chat.applyLinkLift(sanitized, isStreaming = false).displayContent
+                    } else {
+                        sanitized
+                    }
+                    if (lifted.isNotBlank()) {
+                        dev.rokbot.app.ui.chat.prewarmRichInlineParagraphs(
+                            rawMarkdown = lifted,
+                            isDark = isDarkTheme,
+                            isZh = isZh,
+                            isUserBubble = item.isUser,
+                            mentionLookup = mentionLookup,
+                            activePluginDeepLinks = pluginRules
+                        )
+                    }
+                }
+            }
+            ensureActive()
+            if (activeAgentId != agentId) return@launch
+            dev.rokbot.app.ui.chat.prewarmAttachmentImages(
+                context = context,
+                agentId = agentId,
+                hostKey = hostKey,
+                items = items,
+                maxImages = 24,
+                targetPx = 540
+            )
+        }
+    }
+
     suspend fun loadOlderMessages() {
         val current = _chatState.value
         val beforeSeq = current.nextBeforeSeq ?: return
@@ -3271,30 +3353,41 @@ class ChatRepository(
 
         _chatState.update { it.copy(isLoadingOlder = true) }
         try {
-            val res = runCatching { api.getAgentTranscriptWindow(current.agentId, beforeSeq = beforeSeq, limit = 80) }
-                .getOrElse { api.getAgentTranscriptTail(current.agentId, beforeSeq = beforeSeq, limit = 80) }
-            if (activeAgentId != current.agentId) return
-            synchronized(pendingEntriesLock) {
-                val combined = (res.entries + pendingTranscriptMap.values)
-                    .distinctBy { it.id }
-                    .sortedBy { it.seq }
-                pendingTranscriptMap.clear()
-                combined.forEach { pendingTranscriptMap[it.id] = it }
-                val list = pendingTranscriptMap.values.toList()
-                val nextCounts = _chatState.value.threadCounts + res.threadCounts
-                val lastViewed = _chatState.value.initialLastViewedAt
-                val reachesBoundary = TranscriptNormalizer.windowReachesBoundary(list, res.nextBeforeSeq, lastViewed)
-                _chatState.update {
-                    it.copy(
-                        entries = list,
-                        normalizedItems = TranscriptNormalizer.normalizeTranscript(list, threadCounts = nextCounts),
-                        nextBeforeSeq = res.nextBeforeSeq,
-                        threadCounts = nextCounts,
-                        windowReachesBoundary = reachesBoundary,
-                        isLoadingOlder = false
-                    )
+            withContext(Dispatchers.IO) {
+                val res = runCatching { api.getAgentTranscriptWindow(current.agentId, beforeSeq = beforeSeq, limit = 80) }
+                    .getOrElse { api.getAgentTranscriptTail(current.agentId, beforeSeq = beforeSeq, limit = 80) }
+                if (activeAgentId != current.agentId) return@withContext
+                val updatedItems = synchronized(pendingEntriesLock) {
+                    val combined = (res.entries + pendingTranscriptMap.values)
+                        .distinctBy { it.id }
+                        .sortedBy { it.seq }
+                    pendingTranscriptMap.clear()
+                    combined.forEach { pendingTranscriptMap[it.id] = it }
+                    val list = pendingTranscriptMap.values.toList()
+                    val nextCounts = _chatState.value.threadCounts + res.threadCounts
+                    val lastViewed = _chatState.value.initialLastViewedAt
+                    val reachesBoundary = TranscriptNormalizer.windowReachesBoundary(list, res.nextBeforeSeq, lastViewed)
+                    val rawNormalized = TranscriptNormalizer.normalizeTranscript(list, threadCounts = nextCounts)
+                    val normalized = TranscriptNormalizer.reuseUnchangedItems(current.normalizedItems, rawNormalized)
+                    _chatState.update {
+                        it.copy(
+                            entries = list,
+                            normalizedItems = normalized,
+                            nextBeforeSeq = res.nextBeforeSeq,
+                            threadCounts = nextCounts,
+                            windowReachesBoundary = reachesBoundary,
+                            isLoadingOlder = false
+                        )
+                    }
+                    normalized
+                }
+                if (activeAgentId == current.agentId && updatedItems.isNotEmpty()) {
+                    prewarmActiveChatRenderCaches(current.agentId, updatedItems)
                 }
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            _chatState.update { it.copy(isLoadingOlder = false) }
+            throw ce
         } catch (_: Throwable) {
             _chatState.update { it.copy(isLoadingOlder = false) }
         }
@@ -3489,6 +3582,10 @@ class ChatRepository(
         val nonce = UUID.randomUUID().toString()
         val outboxId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
+        dev.rokbot.app.live.TaskDescriptionFormatter.summarizeUserPromptForTask(promptText, 44)?.let { hint ->
+            lastUserTaskHints[agentId] = hint
+        }
+        runCatching { dev.rokbot.app.live.LiveActivityManager.onUserTaskHint(agentId, promptText) }
         val committedPaths = attachments.mapNotNull { it.committedPath }.toMutableList()
         val names = attachments.map { it.name }.toMutableList()
         val pendingItems = attachments.filter { it.committedPath == null }.map {
@@ -4876,6 +4973,13 @@ class ChatRepository(
                         _deletedAgentEvents.tryEmit(ev.id)
                     }
                     is HostEvent.TranscriptAppended -> {
+                        if (ev.entry.role == "user" && !ev.entry.content.isNullOrBlank()) {
+                            val userText = ev.entry.content
+                            dev.rokbot.app.live.TaskDescriptionFormatter.summarizeUserPromptForTask(userText, 44)?.let { hint ->
+                                lastUserTaskHints[ev.agentId] = hint
+                            }
+                            runCatching { dev.rokbot.app.live.LiveActivityManager.onUserTaskHint(ev.agentId, userText) }
+                        }
                         if (activeAgentId == ev.agentId) {
                             applyEntryToActiveTranscript(ev.entry, coalesce = false)
                             if (!ev.entry.id.startsWith("local-") && ev.entry.role != "user") {
@@ -5015,6 +5119,7 @@ class ChatRepository(
                             )
                         }
                         runCatching { dev.rokbot.app.live.LiveActivityManager.onTaskProgress(context, ev.agentId, ev.progress) }
+                        scheduleHomeSnapshotSave()
                     }
                     is HostEvent.ModelConfigChanged -> {
                         scope.launch { refreshModelSummary() }

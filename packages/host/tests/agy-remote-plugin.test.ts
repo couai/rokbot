@@ -217,6 +217,20 @@ describe('agy-remote built-in RokBot plugin', () => {
     const sessionCookie = setCookie.split(';')[0]!;
     const html = await htmlRes.text();
     expect(html).toContain('__rokbotAgyMountShim');
+    expect(html).toContain('rokbot-agy-theme-boot');
+    expect(html).toContain('colorScheme = theme');
+    expect(html).toContain("initParams.get('theme') || initParams.get('hostTheme')");
+    expect(html).toContain('isEmbeddedSurface');
+    expect(html).toContain('normalizeHistoryUrl');
+    expect(html).toContain('stripBase(parsed.pathname)');
+    expect(html).toContain('WebViewDownloadBridge');
+    expect(html).toContain('window.self !== window.top');
+    expect(html).toContain("document.getElementById('__agy_boot')");
+    expect(html).toContain("rootEl.childElementCount > 0");
+    expect(html).not.toContain('}, 800);');
+    const shimMatch = html.match(/<script[^>]*>([\s\S]*?__rokbotAgyMountShim[\s\S]*?)<\/script>/);
+    expect(shimMatch?.[1]).toBeTruthy();
+    expect(() => new Function(shimMatch![1]!)).not.toThrow();
     expect(html).toContain('src="/plugins/agy-remote/main.js?v=1"');
 
     // 5. Subsequent asset, health, manifest, and /__lan/ calls work with ONLY the session cookie

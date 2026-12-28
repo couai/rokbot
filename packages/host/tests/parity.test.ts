@@ -114,6 +114,62 @@ describe('Schema Migration, Admin Analytics, Skills/Automations/Proactive & Andr
       body: { id: created.agent.id, avatarStyle: 'antenna' },
     })) as { avatarStyle: string };
     expect(rpcRes.avatarStyle).toBe('antenna');
+
+    const patchOfficialRes = await fetch(`${server.url}/local/agents/${created.agent.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ avatarStyle: 'official' }),
+    });
+    expect(patchOfficialRes.status).toBe(200);
+    const patchOfficialJson = (await patchOfficialRes.json()) as { ok: boolean; agent: { avatarStyle: string } };
+    expect(patchOfficialJson.agent.avatarStyle).toBe('official');
+
+    const rpcOfficialRes = (await client.request('POST', '/api/agents.setAvatarStyle', {
+      body: { id: created.agent.id, avatarStyle: 'official' },
+    })) as { avatarStyle: string };
+    expect(rpcOfficialRes.avatarStyle).toBe('official');
+
+    const updateOfficialRes = await client.updateAgent({
+      id: created.agent.id,
+      profile: { avatarStyle: 'official' },
+      avatarStyle: 'official',
+    });
+    expect(updateOfficialRes.avatarStyle).toBe('official');
+
+    const settingsUpdated = (await client.request('POST', '/api/setHostSettings', {
+      body: { defaultBotAvatarStyle: 'official' },
+    })) as { defaultBotAvatarStyle?: string };
+    expect(settingsUpdated.defaultBotAvatarStyle).toBe('official');
+
+    const inherited = await client.createAgent({ name: 'InheritedOfficialBot' });
+    expect((inherited.agent as { avatarStyle?: string }).avatarStyle).toBe('official');
+
+    // Verify member user can also persist user-scoped defaultBotAvatarStyle
+    const memberCreate = await fetch(`${server.url}/admin/api/users`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, 'x-rokbot-csrf': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'style-member', password: 'MemberPassword!123', role: 'member' }),
+    });
+    expect([200, 201]).toContain(memberCreate.status);
+    const memberPaired = server.auth.pair(
+      {
+        username: 'style-member',
+        password: 'MemberPassword!123',
+        deviceName: 'Member Test',
+        platform: 'web',
+        clientDeviceId: 'web-member-1',
+      },
+      server.url,
+    );
+    const memberToken = memberPaired.token;
+    const memberSettingsRes = await fetch(`${server.url}/api/setHostSettings`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${memberToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ defaultBotAvatarStyle: 'official' }),
+    });
+    expect(memberSettingsRes.status).toBe(200);
+    const memberSettingsJson = (await memberSettingsRes.json()) as { defaultBotAvatarStyle?: string };
+    expect(memberSettingsJson.defaultBotAvatarStyle).toBe('official');
   });
 
   it('supports admin overview, auto-approve rules/audit, media-config, backup export/import, users/:id, and webhooks/:id/logs|test', async () => {

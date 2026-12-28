@@ -78,11 +78,53 @@ private final class ChatScrollHUDState {
     var showJumpToBottom: Bool = false
 }
 
+private struct RowBotVisualIdentity: Equatable {
+    let id: String
+    let name: String
+    let avatarUrl: String?
+    let avatarVersion: String?
+    let avatarColor: String?
+    let avatarShape: String?
+    let avatarDataUrlCount: Int
+    let explicitAvatarStyle: BotAvatarStyle?
+
+    init(from agent: AgentSummary) {
+        self.id = agent.id
+        self.name = agent.name
+        self.avatarUrl = agent.avatarUrl
+        self.avatarVersion = agent.avatarVersion
+        self.avatarColor = agent.avatarColor
+        self.avatarShape = agent.avatarShape
+        self.avatarDataUrlCount = agent.avatarDataUrl?.count ?? 0
+        self.explicitAvatarStyle = agent.explicitAvatarStyle
+    }
+}
+
+private struct PreparedRenderRow<Item> {
+    let item: Item
+    let prevEntry: TranscriptEntry?
+    let nextEntry: TranscriptEntry?
+    let showTs: Bool
+    let timestampLabel: String?
+    let firstInRun: Bool
+    let lastInRun: Bool
+    let showGroupAuthor: Bool
+}
+
 private final class RenderItemsCacheBox<Item> {
     var signature: Int = 0
+    var entriesRevision: Int = -1
     var hasValue: Bool = false
-    var items: [Item] = []
+    var items: [PreparedRenderRow<Item>] = []
     var pendingApprovals: [TranscriptEntry] = []
+}
+
+private final class FindMatchesCacheBox {
+    var showFindBar: Bool = false
+    var query: String = ""
+    var entriesRevision: Int = -1
+    var searchHitsCount: Int = -1
+    var matches: [ChatFindMatch] = []
 }
 
 private struct ChatBottomScrollAnchorModifier: ViewModifier {
@@ -282,133 +324,342 @@ private struct TrackTranscriptScrollPhaseModifier: ViewModifier {
     }
 }
 
-private struct ChatContentView: View {
-    private static let unreadUpperMiddleAnchor = UnitPoint(x: 0.5, y: 0.28)
-    let agentId: String
-    @Bindable var session: AppSessionViewModel
-    let onBack: () -> Void
-    let onOpenDetail: (String) -> Void
+// MARK: - Reference-Type Chat State & Controller (keeps SwiftUI value frames minimal)
 
-    @State private var vm: ChatViewModel
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.botTint) private var botTint
+private enum TranscriptRenderItem: Identifiable {
+    case single(TranscriptEntry)
+    case approvalStack(id: String, entries: [TranscriptEntry])
+    case cuaMedia(id: String, entry: TranscriptEntry, attachments: [AttachmentRef])
 
-    @State private var showPhotosPicker = false
-    @State private var showCameraPicker = false
-    @State private var selectedPhotoItems: [PhotosPickerItem] = []
-    @State private var showFileImporter = false
-    @State private var previewQueuedAttachment: ComposerAttachment? = nil
-    @State private var showTaskProgressCard = false
-    @State private var showActivityProgressPopover = false
-    @State private var sessionProjection: SessionProjection? = nil
-    @State private var activityActionBusy: String? = nil
-    @State private var showStartFreshConfirm = false
-    @State private var showDeleteConfirm = false
-    @State private var singleDeleteCandidate: TranscriptEntry?
-    @State private var selectTextContent: String?
-    @State private var editingEntry: TranscriptEntry?
-    @State private var activeVoiceReceipt: VoiceCallReceipt?
-    @State private var memberQuickMenuAgent: AgentSummary?
-    @State private var vncPayload: VNCLaunchPayload? = nil
-    @State private var isOpeningVNC = false
-    @State private var showContextSheet = false
-    @State private var lightboxSession: LightboxSessionState?
-    @State private var timestampPeekOffset: CGFloat = 0
-    @State private var measuredBottomDockHeight: CGFloat = 76
-    @State private var scrollMetricsBox = ScrollMetricsBox()
-    @State private var scrollHUD = ChatScrollHUDState()
-    @State private var renderItemsCache = RenderItemsCacheBox<TranscriptRenderItem>()
-    @State private var isPinnedToBottom: Bool = true
-    @State private var forceScrollTrigger: Int = 0
-    @State private var overlayEntryId: String?
-    @State private var liftedHiddenEntryId: String? = nil
-    @State private var rowFrameRegistry = RowFrameRegistry()
-    @State private var pasteboardHasImages: Bool = false
-    @State private var autoJumpedUnreadId: String? = nil
-    @State private var userScrolledSinceOpen: Bool = false
-    @State private var jumpTargetId: String?
-    @State private var jumpPulseDelayNs: UInt64 = 0
-    @State private var jumpHighlightTask: Task<Void, Never>? = nil
-    @State private var highlightedEntryId: String?
-    @State private var exchangePeerAgentId: IdentifiableString?
+    var id: String {
+        switch self {
+        case .single(let e): return e.id
+        case .approvalStack(let id, _): return id
+        case .cuaMedia(let id, _, _): return id
+        }
+    }
 
-    // In-transcript Activity Pacing State Machine (5s working / 2.5s thinking / 0ms tool / 800ms debounce / 140ms exit)
-    @State private var showInTranscriptActivity: Bool = false
-    @State private var activityLivingState: ActivityLivingState = .working
-    @State private var activityDisplayTool: String? = nil
-    @State private var activityStartedAt: Date = Date()
-    @State private var activityStepChangedAt: Date = .distantPast
-    @State private var activityGraceTask: Task<Void, Never>? = nil
-    @State private var activityToolDebounceTask: Task<Void, Never>? = nil
-    @State private var headerFinishedHold: Bool = false
-    @State private var headerFinishedTask: Task<Void, Never>? = nil
-    @State private var settledTracker = SettledEntryTracker()
+    var representativeEntry: TranscriptEntry {
+        switch self {
+        case .single(let e): return e
+        case .approvalStack(_, let list): return list[0]
+        case .cuaMedia(_, let e, _): return e
+        }
+    }
+}
 
-    // Inline docked ChatFindBar state
-    @State private var showFindBar = false
-    @State private var findQuery = ""
-    @State private var findMatchIndex = 0
-    @State private var isFindingRemote = false
+private struct ComposerSuggestionChip: Identifiable {
+    enum Kind { case phrase, ai, frequent, localMatch }
+    let id: String
+    let text: String
+    let kind: Kind
+}
 
-    // Focus-gated Suggestions & Unified Ghost Completion (single source of truth in ChatViewModel)
-    @State private var suggestionSettings = SuggestionSettings()
-    @State private var suppressSuggestionsUntilRefocus = false
-    @State private var showSuggestionSkeletons = false
-    @State private var dismissedMatchDraft: String? = nil
-    @State private var showMicDeniedAlert = false
-    @State private var isHoldDictating = false
-    @State private var isDictationLocked = false
-    @State private var dictationDragTranslation: CGSize = .zero
-    @State private var dictationCancelHapticFired = false
-    @State private var dictationLockHapticFired = false
-    @State private var fullScreenReaderEntry: TranscriptEntry? = nil
-    @State private var showMultiSelectForwardSheet = false
-    @State private var holdOverlayDragPoint: CGPoint? = nil
-    @State private var holdOverlayEndedNonce: Int = 0
-    @State private var composerTextFieldWidth: CGFloat = 240
-    @State private var composerCaretOffset: Int = 0
-    @State private var composerHasMarkedText: Bool = false
-    @State private var composerMeasuredHeight: CGFloat = 36
-    @State private var isComposerExpanded: Bool = false
-    @State private var activeApprovalDetail: NormalisedApproval? = nil
-    @State private var tappedCanvasRef: CanvasLinkExtractor.CanvasRef? = nil
-    @State private var isTableDragActive: Bool = false
-    @State private var isMediaDragActive: Bool = false
-    @State private var gestureCoordinator = ChatGestureCoordinator()
-    @State private var swipeReplyEntryId: String? = nil
-    @State private var swipeReplyOffset: CGFloat = 0
-    @State private var unreadDividerVisible: Bool = false
-    @State private var seenUnreadAnchorKey: String? = nil
-    @State private var bottomSafeInset: CGFloat = 0
+private enum TrailingComposerMode: Equatable {
+    case edit(canSave: Bool)
+    case sendAndStop(canSend: Bool)
+    case send(canSend: Bool)
+    case stop
+    case dictation
+}
 
-    @State private var composerFocused: Bool = false
+@MainActor
+@Observable
+private final class ChatPresentationState {
+    var showPhotosPicker = false
+    var showCameraPicker = false
+    var selectedPhotoItems: [PhotosPickerItem] = []
+    var showFileImporter = false
+    var previewQueuedAttachment: ComposerAttachment? = nil
+    var showTaskProgressCard = false
+    var showActivityProgressPopover = false
+    var sessionProjection: SessionProjection? = nil
+    var activityActionBusy: String? = nil
+    var showStartFreshConfirm = false
+    var showDeleteConfirm = false
+    var singleDeleteCandidate: TranscriptEntry? = nil
+    var selectTextContent: String? = nil
+    var activeVoiceReceipt: VoiceCallReceipt? = nil
+    var memberQuickMenuAgent: AgentSummary? = nil
+    var vncPayload: VNCLaunchPayload? = nil
+    var isOpeningVNC = false
+    var showContextSheet = false
+    var lightboxSession: LightboxSessionState? = nil
+    var exchangePeerAgentId: IdentifiableString? = nil
+    var showMicDeniedAlert = false
+    var fullScreenReaderEntry: TranscriptEntry? = nil
+    var showMultiSelectForwardSheet = false
+    var activeApprovalDetail: NormalisedApproval? = nil
+    var tappedCanvasRef: CanvasLinkExtractor.CanvasRef? = nil
+}
 
-    init(agentId: String, session: AppSessionViewModel, onBack: @escaping () -> Void, onOpenDetail: @escaping (String) -> Void) {
+@MainActor
+@Observable
+private final class ChatUIState {
+    var editingEntry: TranscriptEntry? = nil
+    @inline(never) var isEditingMessage: Bool { editingEntry != nil }
+    @inline(never) var editingEntryId: String? { editingEntry?.id }
+    @inline(never) var editingEntryContent: String? { editingEntry?.content }
+    var timestampPeekOffset: CGFloat = 0
+    var measuredBottomDockHeight: CGFloat = 76
+    var isPinnedToBottom: Bool = true
+    var forceScrollTrigger: Int = 0
+    var overlayEntryId: String? = nil
+    var liftedHiddenEntryId: String? = nil
+    var pasteboardHasImages: Bool = false
+    var autoJumpedUnreadId: String? = nil
+    var userScrolledSinceOpen: Bool = false
+    var jumpTargetId: String? = nil
+    var jumpPulseDelayNs: UInt64 = 0
+    var highlightedEntryId: String? = nil
+    var showInTranscriptActivity: Bool = false
+    var activityLivingState: ActivityLivingState = .working
+    var activityDisplayTool: String? = nil
+    var activityStartedAt: Date = Date()
+    var activityStepChangedAt: Date = .distantPast
+    var headerFinishedHold: Bool = false
+    var showFindBar: Bool = false
+    var findQuery: String = ""
+    var findMatchIndex: Int = 0
+    var isFindingRemote: Bool = false
+    var suggestionSettings = SuggestionSettings()
+    var suppressSuggestionsUntilRefocus: Bool = false
+    var showSuggestionSkeletons: Bool = false
+    var dismissedMatchDraft: String? = nil
+    var isHoldDictating: Bool = false
+    var isDictationLocked: Bool = false
+    var dictationDragTranslation: CGSize = .zero
+    var dictationCancelHapticFired: Bool = false
+    var dictationLockHapticFired: Bool = false
+    var holdOverlayDragPoint: CGPoint? = nil
+    var holdOverlayEndedNonce: Int = 0
+    var composerTextFieldWidth: CGFloat = 240
+    var composerCaretOffset: Int = 0
+    var composerHasMarkedText: Bool = false
+    var composerMeasuredHeight: CGFloat = 36
+    var isComposerExpanded: Bool = false
+    var isTableDragActive: Bool = false
+    var isMediaDragActive: Bool = false
+    var swipeReplyEntryId: String? = nil
+    var swipeReplyOffset: CGFloat = 0
+    var unreadDividerVisible: Bool = false
+    var seenUnreadAnchorKey: String? = nil
+    var bottomSafeInset: CGFloat = 0
+    var composerFocused: Bool = false
+
+    @ObservationIgnored let scrollMetricsBox = ScrollMetricsBox()
+    @ObservationIgnored let scrollHUD = ChatScrollHUDState()
+    @ObservationIgnored let renderItemsCache = RenderItemsCacheBox<TranscriptRenderItem>()
+    @ObservationIgnored let findMatchesCache = FindMatchesCacheBox()
+    @ObservationIgnored let rowFrameRegistry = RowFrameRegistry()
+    @ObservationIgnored let settledTracker = SettledEntryTracker()
+    @ObservationIgnored let gestureCoordinator = ChatGestureCoordinator()
+    @ObservationIgnored var jumpHighlightTask: Task<Void, Never>? = nil
+    @ObservationIgnored var activityGraceTask: Task<Void, Never>? = nil
+    @ObservationIgnored var activityToolDebounceTask: Task<Void, Never>? = nil
+    @ObservationIgnored var headerFinishedTask: Task<Void, Never>? = nil
+}
+
+@MainActor
+private final class TranscriptRowActionHandler {
+    static let noop = TranscriptRowActionHandler(controller: nil)
+
+    private weak var controller: ChatScreenController?
+    private var latestPendingApprovals: [TranscriptEntry] = []
+
+    init(controller: ChatScreenController?) {
+        self.controller = controller
+    }
+
+    func updatePendingApprovals(_ list: [TranscriptEntry]) {
+        latestPendingApprovals = list
+    }
+
+    func entranceAnimated(entryId: String) {
+        controller?.ui.settledTracker.ids.insert(entryId)
+    }
+
+    func toggleSelect(_ entry: TranscriptEntry) {
+        controller?.vm.toggleSelect(entry)
+    }
+
+    func quote(_ entry: TranscriptEntry) {
+        guard let c = controller else { return }
+        c.vm.quoteEntry(entry)
+        c.ui.composerFocused = true
+    }
+
+    func tapReplyQuote(_ targetId: String) {
+        guard let c = controller else { return }
+        Task { await c.jumpToEntryId(targetId) }
+    }
+
+    func doubleTapHeart(_ entry: TranscriptEntry) {
+        guard let c = controller, entry.localSendStatus == nil else { return }
+        RokBotHaptics.emojiPop()
+        Task { await c.vm.toggleReaction(entryId: entry.id, emoji: "❤️") }
+    }
+
+    func tapMemberAvatar(_ member: AgentSummary) {
+        guard let c = controller else { return }
+        RokBotHaptics.lightClick()
+        c.presentations.memberQuickMenuAgent = member
+    }
+
+    func tapBotChip(_ bot: AgentSummary) {
+        controller?.session.activeChatAgentId = bot.id
+    }
+
+    func openDeepLink(_ url: URL) {
+        controller?.session.handleMarkdownDeepLink(url)
+    }
+
+    func tableDragActive(_ active: Bool) {
+        controller?.ui.isTableDragActive = active
+    }
+
+    func mediaDragActive(_ active: Bool) {
+        controller?.ui.isMediaDragActive = active
+    }
+
+    func openExchange(_ peerId: String) {
+        controller?.presentations.exchangePeerAgentId = IdentifiableString(id: peerId)
+    }
+
+    func openVoiceReceipt(_ receipt: VoiceCallReceipt) {
+        controller?.presentations.activeVoiceReceipt = receipt
+    }
+
+    func toggleReaction(entryId: String, emoji: String) {
+        guard let c = controller else { return }
+        Task { await c.vm.toggleReaction(entryId: entryId, emoji: emoji) }
+    }
+
+    func longPress(entryId: String) {
+        guard let c = controller else { return }
+        c.ui.holdOverlayDragPoint = nil
+        c.ui.liftedHiddenEntryId = entryId
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
+            c.ui.overlayEntryId = entryId
+        }
+    }
+
+    func holdDragChanged(_ pt: CGPoint) {
+        controller?.ui.holdOverlayDragPoint = pt
+    }
+
+    func holdDragEnded() {
+        guard let c = controller else { return }
+        c.ui.holdOverlayDragPoint = nil
+        c.ui.holdOverlayEndedNonce += 1
+    }
+
+    func retryFailed(_ entry: TranscriptEntry) {
+        guard let c = controller else { return }
+        Task { await c.vm.retryFailedEntry(entry) }
+    }
+
+    func cancelSending(_ entry: TranscriptEntry) {
+        guard let c = controller else { return }
+        Task { await c.vm.cancelSendingEntry(entry) }
+    }
+
+    func resolveApproval(_ entry: TranscriptEntry, decision: String) async -> Bool {
+        guard let c = controller else { return false }
+        return await c.vm.resolveApproval(entry, decision: decision)
+    }
+
+    func resolveAllApprovals(decision: String) async {
+        guard let c = controller else { return }
+        await c.vm.resolveAllApprovals(latestPendingApprovals, decision: decision)
+    }
+
+    func expireApproval(entryId: String) {
+        guard let c = controller else { return }
+        withAnimation(.easeOut(duration: 0.26)) {
+            c.vm.expireApproval(entryId: entryId)
+        }
+    }
+
+    func openApprovalDetail(_ apr: NormalisedApproval) {
+        controller?.presentations.activeApprovalDetail = apr
+    }
+
+    func respondWidget(_ entry: TranscriptEntry, value: String) async -> Bool {
+        guard let c = controller else { return false }
+        return await c.vm.respondWidget(entry, value: value)
+    }
+
+    func dismissWidget(_ entry: TranscriptEntry) async -> Bool {
+        guard let c = controller else { return false }
+        return await c.vm.dismissWidget(entry)
+    }
+
+    func submitForm(_ entry: TranscriptEntry, values: [String: String]) async -> Bool {
+        guard let c = controller else { return false }
+        return await c.vm.submitForm(entry, values: values)
+    }
+
+    func takeOverComputer() {
+        guard let c = controller else { return }
+        Task { await c.openComputerVNC(interactive: true) }
+    }
+
+    func openImage(entryId: String, attachment: AttachmentRef, tappedImage: UIImage) {
+        controller?.openImageLightbox(entryId: entryId, attachment: attachment, tappedImage: tappedImage)
+    }
+
+    func copyUrlToast() {
+        controller?.session.showToast(L10n.t("已复制链接", "Link copied"))
+    }
+}
+
+@MainActor
+@Observable
+private final class ChatScreenController {
+    static let unreadUpperMiddleAnchor = UnitPoint(x: 0.5, y: 0.28)
+
+    @ObservationIgnored let agentId: String
+    @ObservationIgnored let session: AppSessionViewModel
+    @ObservationIgnored let onBack: () -> Void
+    @ObservationIgnored let onOpenDetail: (String) -> Void
+    @ObservationIgnored let ui = ChatUIState()
+    @ObservationIgnored let presentations = ChatPresentationState()
+    @ObservationIgnored lazy var rowActions = TranscriptRowActionHandler(controller: self)
+
+    var vm: ChatViewModel
+
+    init(
+        agentId: String,
+        session: AppSessionViewModel,
+        onBack: @escaping () -> Void,
+        onOpenDetail: @escaping (String) -> Void
+    ) {
         self.agentId = agentId
         self.session = session
         self.onBack = onBack
         self.onOpenDetail = onOpenDetail
-        _vm = State(initialValue: ChatViewModel(agentId: agentId, session: session))
+        self.vm = ChatViewModel(agentId: agentId, session: session)
     }
 
-    private var agent: AgentSummary? { session.home.agent(for: agentId) }
+    var agent: AgentSummary? { session.home.agent(for: agentId) }
+    @inline(never) var lastEntryId: String? { vm.entries.last?.id }
 
-    private var otherUnreadCount: Int {
+    var otherUnreadCount: Int {
         session.home.agents.filter {
             !$0.isHiddenFromSidebar && $0.id != agentId && HomeArrangement.matchesUnreadFilter($0, filter: .unread)
         }.count
     }
 
-    private var resolvedActiveProgress: AgentActiveProgress? {
+    var resolvedActiveProgress: AgentActiveProgress? {
         vm.activeProgress ?? agent?.activeProgress
     }
 
-    private var isAgentActiveRunning: Bool {
+    var isAgentActiveRunning: Bool {
         vm.isRunning || (agent?.isRunning ?? false) || (agent?.isComposingMessage ?? false)
     }
 
-    private var hasActiveBackgroundWorkers: Bool {
+    var hasActiveBackgroundWorkers: Bool {
         guard let prog = resolvedActiveProgress else { return false }
         if max(0, prog.runningWorkers) + max(0, prog.runningJobs) > 0 { return true }
         if !prog.workersPreview.isEmpty { return true }
@@ -419,7 +670,7 @@ private struct ChatContentView: View {
         return false
     }
 
-    private var headerBotLivingState: BotLivingState {
+    var headerBotLivingState: BotLivingState {
         if isAgentActiveRunning {
             if vm.isStreamingAssistantText { return .streaming }
             if let tool = vm.activeToolName?.lowercased(), !tool.isEmpty {
@@ -433,11 +684,11 @@ private struct ChatContentView: View {
             }
             return .thinking
         }
-        if headerFinishedHold { return .finished }
+        if ui.headerFinishedHold { return .finished }
         return .idle
     }
 
-    private var shouldShowTaskCapsule: Bool {
+    var shouldShowTaskCapsule: Bool {
         if vm.activeBackgroundTasks > 0 || hasActiveBackgroundWorkers { return true }
         if let prog = resolvedActiveProgress {
             if prog.pendingApprovals > 0 || prog.planStatus == "awaiting_approval" || prog.goalStatus == "blocked" || prog.goalStatus == "active" {
@@ -450,32 +701,41 @@ private struct ChatContentView: View {
         return false
     }
 
-    private var currentUnreadAnchorKey: String? {
+    var currentUnreadAnchorKey: String? {
         guard let firstNewId = vm.firstNewEntryId else { return nil }
         return "\(agentId)::\(firstNewId)"
     }
 
-    private var canShowJumpToUnreadAnchor: Bool {
+    var canShowJumpToUnreadAnchor: Bool {
         guard let anchorKey = currentUnreadAnchorKey,
-              seenUnreadAnchorKey != anchorKey,
-              !unreadDividerVisible,
+              ui.seenUnreadAnchorKey != anchorKey,
+              !ui.unreadDividerVisible,
               !vm.isMultiSelectMode,
-              !showFindBar else {
+              !ui.showFindBar else {
             return false
         }
         return true
     }
 
-    private var resolvedTaskHeadline: String {
-        if let act = resolvedActiveProgress?.workersPreview.first?.activity, !act.isEmpty { return act }
-        if let step = resolvedActiveProgress?.currentStep, !step.isEmpty { return step }
-        if let title = resolvedActiveProgress?.title, !title.isEmpty { return title }
-        if let summary = resolvedActiveProgress?.summary, !summary.isEmpty { return summary }
-        if let txt = vm.taskProgressText, !txt.isEmpty { return txt }
-        return L10n.t("正在处理…", "Working…")
+    var resolvedTaskHeadline: String {
+        let prog = resolvedActiveProgress
+        let fallbackHint = session.lastUserTaskHints[agentId]
+        let formatted = TaskDescriptionFormatter.formatProgressHeadlineAndDetail(
+            progress: prog,
+            fallbackUserTask: fallbackHint,
+            isRunning: isAgentActiveRunning,
+            isChinese: L10n.isChinese
+        )
+        if !formatted.headline.isEmpty {
+            return formatted.headline
+        }
+        if let txt = TaskDescriptionFormatter.cleanNaturalTaskText(vm.taskProgressText, isChinese: L10n.isChinese) {
+            return txt
+        }
+        return L10n.t("正在处理你的请求", "Working on your request")
     }
 
-    private var resolvedTaskSubtitle: String {
+    var resolvedTaskSubtitle: String {
         if let prog = resolvedActiveProgress {
             if prog.planStatus == "awaiting_approval" {
                 return L10n.t("待你确认 · 计划评审", "Needs you · Plan review")
@@ -484,59 +744,192 @@ private struct ChatContentView: View {
                 return L10n.t("待确认 (\(prog.pendingApprovals))", "Needs approval (\(prog.pendingApprovals))")
             }
             if prog.goalStatus == "blocked" {
-                return L10n.t("目标受阻", "Goal blocked")
+                return L10n.t("任务受阻", "Goal blocked")
             }
             let bgTotal = max(0, prog.runningWorkers) + max(0, prog.runningJobs)
             if prog.lane == "worker" || (bgTotal > 0 && !isAgentActiveRunning) {
-                return L10n.t("后台子线程 · 主聊可用", "Background · Chat ready")
+                return L10n.t("后台处理中 · 主聊可用", "Background · Chat ready")
             }
             if bgTotal > 0 && isAgentActiveRunning {
-                return L10n.t("主聊 + 后台协同", "Main + Background")
-            }
-            if let stepIdx = prog.liveStepIndex, isAgentActiveRunning {
-                return L10n.t("第 \(stepIdx) 步", "Step \(stepIdx)")
+                return L10n.t("多路并行处理", "Main + Background")
             }
             if let maxR = prog.goalMaxRounds, maxR > 0, prog.goalStatus == "active" {
-                return L10n.t("目标 \(prog.goalRound ?? 0)/\(maxR)", "Goal \(prog.goalRound ?? 0)/\(maxR)")
+                return L10n.t("推进目标", "Working on goal")
             }
-            if prog.total > 0 {
-                return "\(prog.done)/\(prog.total) · \(isAgentActiveRunning ? L10n.t("推进中", "Running") : L10n.t("任务进度", "Progress"))"
+            if TaskDescriptionFormatter.hasGenuineOpenTaskRatio(done: prog.done, total: prog.total, open: TaskDescriptionFormatter.effectiveOpenCount(for: prog)) {
+                return "\(prog.done)/\(prog.total) · \(isAgentActiveRunning ? L10n.t("处理中", "Working") : L10n.t("任务进度", "Progress"))"
             }
         }
         if isAgentActiveRunning {
-            return "• \(L10n.t("运行中", "Running"))"
+            return "• \(L10n.t("处理中", "Working"))"
         }
         return L10n.t("任务进度", "Task progress")
     }
 
-    private var effectiveGhostCompletion: String {
-        guard !composerHasMarkedText else { return "" }
+    var isInteractivePopEnabled: Bool {
+        ui.overlayEntryId == nil
+            && !(session.isVoiceCallPresented && session.isVoiceCallExpanded)
+            && presentations.lightboxSession == nil
+            && !ui.showFindBar
+            && !presentations.showTaskProgressCard
+            && !ui.isHoldDictating
+            && !ui.isTableDragActive
+            && !ui.isMediaDragActive
+    }
+
+    var effectiveGhostCompletion: String {
+        guard !ui.composerHasMarkedText else { return "" }
         return vm.ghostCompletion ?? ""
     }
 
-    private enum TranscriptRenderItem: Identifiable {
-        case single(TranscriptEntry)
-        case approvalStack(id: String, entries: [TranscriptEntry])
-        case cuaMedia(id: String, entry: TranscriptEntry, attachments: [AttachmentRef])
+    var activeMentionTrigger: (prefix: String, query: String)? {
+        guard let result = BotMentionBoundaryHelper.activeMentionQuery(in: vm.composerText, caretUTF16Offset: ui.composerCaretOffset) else {
+            return nil
+        }
+        return ("@", result.query)
+    }
 
-        var id: String {
-            switch self {
-            case .single(let e): return e.id
-            case .approvalStack(let id, _): return id
-            case .cuaMedia(let id, _, _): return id
+    var activeSlashQuery: String? {
+        let trimmed = vm.composerText.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("/"), !trimmed.contains(" "), !trimmed.contains("\n") else { return nil }
+        return String(trimmed.dropFirst()).lowercased()
+    }
+
+    var emptyModeChips: [ComposerSuggestionChip] {
+        guard ui.suggestionSettings.enabled else { return [] }
+        var out: [ComposerSuggestionChip] = []
+        var seen = Set<String>()
+
+        let phrasesFromVM = vm.suggestions.filter { $0.kind == "phrase" || $0.kind == "quick_phrase" }.map(\.text)
+        let phrasesFromSettings = ui.suggestionSettings.quickPhrases.map(\.text)
+        for raw in (phrasesFromVM.isEmpty ? phrasesFromSettings : phrasesFromVM) {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && seen.insert(clean).inserted {
+                out.append(.init(id: "p-\(clean)", text: clean, kind: .phrase))
             }
         }
 
-        var representativeEntry: TranscriptEntry {
-            switch self {
-            case .single(let e): return e
-            case .approvalStack(_, let list): return list[0]
-            case .cuaMedia(_, let e, _): return e
+        if !isAgentActiveRunning && ui.suggestionSettings.aiEnabled {
+            var count = 0
+            for chip in vm.suggestions where chip.kind != "phrase" && chip.kind != "quick_phrase" {
+                let clean = chip.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if clean.isEmpty || GhostCompletionHelper.isAssistantOfferPhrase(clean) { continue }
+                if seen.insert(clean).inserted {
+                    out.append(.init(id: "ai-\(clean)", text: clean, kind: chip.kind == "frequent" ? .frequent : .ai))
+                    count += 1
+                    if count >= 3 { break }
+                }
             }
+        }
+        return out
+    }
+
+    var localMatchChips: [ComposerSuggestionChip] {
+        guard ui.suggestionSettings.enabled, ui.suggestionSettings.localCompletionEnabled else { return [] }
+        let q = vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, effectiveGhostCompletion.isEmpty else { return [] }
+        var pool: [String] = []
+        var seen = Set<String>()
+        for s in ui.suggestionSettings.quickPhrases.map(\.text) + vm.completionCandidates + vm.suggestions.map(\.text) {
+            let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && seen.insert(clean).inserted { pool.append(clean) }
+        }
+        let lowerQ = q.lowercased()
+        var prefix: [String] = []
+        var substr: [String] = []
+        var fuzzy: [String] = []
+        for cand in pool {
+            let lowerC = cand.lowercased()
+            if lowerC == lowerQ { continue }
+            if lowerC.hasPrefix(lowerQ) { prefix.append(cand) }
+            else if lowerC.contains(lowerQ) { substr.append(cand) }
+            else if isOrderedFuzzyMatch(query: lowerQ, target: lowerC) { fuzzy.append(cand) }
+        }
+        return (prefix + substr + fuzzy).prefix(3).map {
+            ComposerSuggestionChip(id: "lm-\($0)", text: $0, kind: .localMatch)
         }
     }
 
-    private func cuaAttachments(for entry: TranscriptEntry, seenCallIds: inout Set<String>) -> [AttachmentRef] {
+    var hasFloatingComposerOverlay: Bool {
+        let showGhost = !effectiveGhostCompletion.isEmpty && !ui.isEditingMessage
+        let showStrip = !ui.isEditingMessage && shouldShowSuggestionsStrip
+        return activeMentionTrigger != nil || activeSlashQuery != nil || showGhost || showStrip
+    }
+
+    var shouldShowSuggestionsStrip: Bool {
+        guard ui.composerFocused, !ui.suppressSuggestionsUntilRefocus, activeMentionTrigger == nil else { return false }
+        if vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let showShimmer = ui.showSuggestionSkeletons && ui.suggestionSettings.aiEnabled && !isAgentActiveRunning && !vm.entries.isEmpty
+            return !vm.isSuggestionsDismissed && ui.suggestionSettings.enabled && (!emptyModeChips.isEmpty || showShimmer)
+        }
+        return vm.composerText != ui.dismissedMatchDraft && !localMatchChips.isEmpty
+    }
+
+    var isComposerTextSingleLine: Bool {
+        let text = vm.composerText
+        guard !text.contains("\n"), !text.isEmpty else { return !text.contains("\n") }
+        let width = (text as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: RokBotType.inputSize)]).width
+        return width + 18 < max(80, ui.composerTextFieldWidth)
+    }
+
+    var findMatches: [ChatFindMatch] {
+        let q = ui.findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ui.showFindBar, !q.isEmpty else { return [] }
+        let cache = ui.findMatchesCache
+        if cache.showFindBar == ui.showFindBar
+            && cache.query == q
+            && cache.entriesRevision == vm.entriesRevision
+            && cache.searchHitsCount == vm.searchHits.count {
+            return cache.matches
+        }
+        var localMatches: [ChatFindMatch] = []
+        var localIds = Set<String>()
+        for entry in vm.visibleEntries {
+            localIds.insert(entry.id)
+            let searchable = searchableText(for: entry)
+            guard !searchable.isEmpty else { continue }
+            var searchStart = searchable.startIndex
+            var occ = 0
+            while searchStart < searchable.endIndex,
+                  let range = searchable.range(of: q, options: [.caseInsensitive, .diacriticInsensitive], range: searchStart..<searchable.endIndex) {
+                localMatches.append(ChatFindMatch(entryId: entry.id, occurrenceInEntry: occ, isRemoteOlder: false))
+                occ += 1
+                searchStart = range.upperBound
+            }
+        }
+        var out = Array(localMatches.reversed())
+        var seenRemote = Set<String>()
+        for hit in vm.searchHits {
+            guard let eid = hit.entryId, !eid.isEmpty, !localIds.contains(eid), seenRemote.insert(eid).inserted else { continue }
+            out.append(ChatFindMatch(entryId: eid, occurrenceInEntry: 0, isRemoteOlder: true))
+        }
+        cache.showFindBar = ui.showFindBar
+        cache.query = q
+        cache.entriesRevision = vm.entriesRevision
+        cache.searchHitsCount = vm.searchHits.count
+        cache.matches = out
+        return out
+    }
+
+    var activeFindMatch: ChatFindMatch? {
+        guard !findMatches.isEmpty else { return nil }
+        let idx = min(max(0, ui.findMatchIndex), findMatches.count - 1)
+        return findMatches[idx]
+    }
+
+    static func computeKnownBotsHash(_ bots: [AgentSummary]) -> Int {
+        var hasher = Hasher()
+        hasher.combine(bots.count)
+        for b in bots {
+            hasher.combine(b.id)
+            hasher.combine(b.avatarUrl ?? "")
+            hasher.combine(b.avatarVersion ?? "")
+            hasher.combine(b.avatarDataUrl?.count ?? 0)
+        }
+        return hasher.finalize()
+    }
+
+    func cuaAttachments(for entry: TranscriptEntry, seenCallIds: inout Set<String>) -> [AttachmentRef] {
         var found: [AttachmentRef] = []
         var seenKeys = Set<String>()
 
@@ -578,44 +971,50 @@ private struct ChatContentView: View {
         return found
     }
 
-    private func cachedRenderItems(from entries: [TranscriptEntry]) -> (items: [TranscriptRenderItem], pendingApprovals: [TranscriptEntry]) {
-        var hasher = Hasher()
-        hasher.combine(entries.count)
-        for e in entries {
-            hasher.combine(e.id)
-            hasher.combine(e.kind)
-            hasher.combine(e.approval?.status.rawValue ?? "")
-            hasher.combine(e.attachments.count)
+    func cachedRenderItems(from entries: [TranscriptEntry]) -> (items: [PreparedRenderRow<TranscriptRenderItem>], pendingApprovals: [TranscriptEntry]) {
+        let rev = vm.entriesRevision
+        if ui.renderItemsCache.hasValue && ui.renderItemsCache.entriesRevision == rev {
+            rowActions.updatePendingApprovals(ui.renderItemsCache.pendingApprovals)
+            return (ui.renderItemsCache.items, ui.renderItemsCache.pendingApprovals)
         }
-        let sig = hasher.finalize()
-        if renderItemsCache.hasValue && renderItemsCache.signature == sig {
-            return (renderItemsCache.items, renderItemsCache.pendingApprovals)
+        let rawItems = buildRenderItems(from: entries)
+        let cal = Calendar.current
+        var prepared: [PreparedRenderRow<TranscriptRenderItem>] = []
+        prepared.reserveCapacity(rawItems.count)
+        for index in rawItems.indices {
+            let item = rawItems[index]
+            let rep = item.representativeEntry
+            let prev = index > 0 ? rawItems[index - 1].representativeEntry : nil
+            let next = index + 1 < rawItems.count ? rawItems[index + 1].representativeEntry : nil
+            let showTs = shouldShowTimestamp(entry: rep, previous: prev, calendar: cal)
+            let tsLabel = showTs ? RokBotDateFormatter.chatSeparator(rep.timestampMs) : nil
+            let firstInRun = showTs || !isSameSenderRun(rep, prev)
+            let lastInRun = (next.map { shouldShowTimestamp(entry: $0, previous: rep, calendar: cal) } ?? true) || !isSameSenderRun(rep, next)
+            let showGroupAuthor = shouldShowGroupAuthor(entry: rep, previous: prev)
+            prepared.append(
+                PreparedRenderRow(
+                    item: item,
+                    prevEntry: prev,
+                    nextEntry: next,
+                    showTs: showTs,
+                    timestampLabel: tsLabel,
+                    firstInRun: firstInRun,
+                    lastInRun: lastInRun,
+                    showGroupAuthor: showGroupAuthor
+                )
+            )
         }
-        let items = buildRenderItems(from: entries)
         let pending = entries.filter { $0.kind == "approval" && $0.approval?.status == .pending }
-        renderItemsCache.signature = sig
-        renderItemsCache.items = items
-        renderItemsCache.pendingApprovals = pending
-        renderItemsCache.hasValue = true
-        return (items, pending)
+        ui.renderItemsCache.entriesRevision = rev
+        ui.renderItemsCache.signature = rev
+        ui.renderItemsCache.items = prepared
+        ui.renderItemsCache.pendingApprovals = pending
+        ui.renderItemsCache.hasValue = true
+        rowActions.updatePendingApprovals(pending)
+        return (prepared, pending)
     }
 
-    private func loadOlderPreservingPosition(proxy: ScrollViewProxy) async {
-        guard !vm.windowReachesBoundary, !vm.isLoadingOlder, !vm.isLoadingInitial else { return }
-        let anchorId = vm.visibleEntries.first?.id
-        await vm.loadOlderPage()
-        if let anchorId,
-           vm.visibleEntries.first?.id != anchorId,
-           vm.visibleEntries.contains(where: { $0.id == anchorId }) {
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) {
-                proxy.scrollTo(anchorId, anchor: .top)
-            }
-        }
-    }
-
-    private func buildRenderItems(from entries: [TranscriptEntry]) -> [TranscriptRenderItem] {
+    func buildRenderItems(from entries: [TranscriptEntry]) -> [TranscriptRenderItem] {
         var out: [TranscriptRenderItem] = []
         var seenCuaCallIds = Set<String>()
         var i = 0
@@ -647,42 +1046,7 @@ private struct ChatContentView: View {
         return out
     }
 
-    // MARK: Inline Find Matches
-
-    private var findMatches: [ChatFindMatch] {
-        let q = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard showFindBar, !q.isEmpty else { return [] }
-        var localMatches: [ChatFindMatch] = []
-        var localIds = Set<String>()
-        for entry in vm.visibleEntries {
-            localIds.insert(entry.id)
-            let searchable = searchableText(for: entry)
-            guard !searchable.isEmpty else { continue }
-            var searchStart = searchable.startIndex
-            var occ = 0
-            while searchStart < searchable.endIndex,
-                  let range = searchable.range(of: q, options: [.caseInsensitive, .diacriticInsensitive], range: searchStart..<searchable.endIndex) {
-                localMatches.append(ChatFindMatch(entryId: entry.id, occurrenceInEntry: occ, isRemoteOlder: false))
-                occ += 1
-                searchStart = range.upperBound
-            }
-        }
-        var out = Array(localMatches.reversed())
-        var seenRemote = Set<String>()
-        for hit in vm.searchHits {
-            guard let eid = hit.entryId, !eid.isEmpty, !localIds.contains(eid), seenRemote.insert(eid).inserted else { continue }
-            out.append(ChatFindMatch(entryId: eid, occurrenceInEntry: 0, isRemoteOlder: true))
-        }
-        return out
-    }
-
-    private var activeFindMatch: ChatFindMatch? {
-        guard !findMatches.isEmpty else { return nil }
-        let idx = min(max(0, findMatchIndex), findMatches.count - 1)
-        return findMatches[idx]
-    }
-
-    private func searchableText(for entry: TranscriptEntry) -> String {
+    func searchableText(for entry: TranscriptEntry) -> String {
         if let receipt = entry.voiceCallReceipt {
             return ([receipt.summary ?? ""] + receipt.turns.map(\.text)).joined(separator: "\n")
         }
@@ -698,968 +1062,175 @@ private struct ChatContentView: View {
         return entry.content ?? ""
     }
 
-    // MARK: Body
-
-    var body: some View {
-        let _ = session.language
-        withSecondaryPresentations(withLifecycleAndPickers(chatCoreColumn))
+    func shouldShowTimestamp(entry: TranscriptEntry, previous: TranscriptEntry?, calendar: Calendar = Calendar.current) -> Bool {
+        guard let previous else { return true }
+        let d1 = Date(timeIntervalSince1970: previous.timestampMs / 1000)
+        let d2 = Date(timeIntervalSince1970: entry.timestampMs / 1000)
+        if !calendar.isDate(d1, inSameDayAs: d2) { return true }
+        return (entry.timestampMs - previous.timestampMs) > 5 * 60 * 1000
     }
 
-    @ViewBuilder
-    private var chatCoreColumn: some View {
-        let p = RokBotPalette.forScheme(scheme)
-        VStack(spacing: 0) {
-            if vm.isMultiSelectMode {
-                multiSelectHeader(palette: p)
-            }
+    func isSameSenderRun(_ a: TranscriptEntry, _ b: TranscriptEntry?) -> Bool {
+        guard let b else { return false }
+        let aIsUser = a.role == "user" || a.kind == "user-attachment"
+        let bIsUser = b.role == "user" || b.kind == "user-attachment"
+        if aIsUser != bIsUser { return false }
+        if a.author?.id != b.author?.id { return false }
+        return true
+    }
 
-            // Transcript + Floating Frosted Header over Top Scroll Fade + Floating Composer over Bottom Scroll Fade
-            ZStack(alignment: .top) {
-                ZStack(alignment: .bottom) {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(spacing: 0) {
-                                if !vm.isMultiSelectMode {
-                                    Color.clear.frame(height: 74)
-                                }
-                                if !vm.windowReachesBoundary, vm.nextBeforeSeq != nil {
-                                    HStack {
-                                        Spacer()
-                                        if vm.isLoadingOlder {
-                                            ProgressView()
-                                        } else {
-                                            Button(L10n.t("加载更早消息", "Load older")) {
-                                                Task { await loadOlderPreservingPosition(proxy: proxy) }
-                                            }
-                                            .font(.system(size: 13))
-                                            .foregroundStyle(p.textSecondary)
-                                        }
-                                        Spacer()
-                                    }
-                                    .padding(.vertical, 8)
-                                    .onAppear {
-                                        if userScrolledSinceOpen && !vm.isLoadingInitial {
-                                            Task { await loadOlderPreservingPosition(proxy: proxy) }
-                                        }
-                                    }
-                                }
+    func shouldShowGroupAuthor(entry: TranscriptEntry, previous: TranscriptEntry?) -> Bool {
+        guard let authorId = entry.author?.id else { return false }
+        return previous?.author?.id != authorId
+    }
 
-                                if vm.isLoadingInitial && vm.visibleEntries.isEmpty {
-                                    ProgressView()
-                                        .padding(.top, 60)
-                                }
-
-                                let rawItems = vm.visibleEntries
-                                let cachedRender = cachedRenderItems(from: rawItems)
-                                let renderItems = cachedRender.items
-                                let knownBots = session.home.agents.filter { !$0.isHiddenFromSidebar }
-                                let knownBotsRev = Self.computeKnownBotsHash(knownBots)
-                                let pendingApprovals = cachedRender.pendingApprovals
-                                let queuedDividerId = vm.queuedDividerEntryId
-
-                                ForEach(Array(renderItems.enumerated()), id: \.element.id) { index, renderItem in
-                                    renderItemRow(
-                                        renderItem: renderItem,
-                                        index: index,
-                                        renderItems: renderItems,
-                                        knownBots: knownBots,
-                                        knownBotsHash: knownBotsRev,
-                                        pendingApprovals: pendingApprovals,
-                                        queuedDividerId: queuedDividerId,
-                                        palette: p
-                                    )
-                                }
-
-                                // In-Transcript Bottom-Left Living Bot Activity Row (hidden immediately when streaming!)
-                                if !vm.isMultiSelectMode && showInTranscriptActivity && !vm.isStreamingAssistantText && !vm.tailUserMessageFailed {
-                                    let isActivityOccluded = scenePhase != .active
-                                        || overlayEntryId != nil
-                                        || lightboxSession != nil
-                                        || showTaskProgressCard
-                                        || showActivityProgressPopover
-                                        || showContextSheet
-                                        || fullScreenReaderEntry != nil
-                                        || exchangePeerAgentId != nil
-                                        || activeApprovalDetail != nil
-                                        || activeVoiceReceipt != nil
-                                    ActiveThinkingStatusRow(
-                                        agent: agent,
-                                        agentId: agentId,
-                                        members: agent.map { session.home.memberAvatars(for: $0) } ?? [],
-                                        globalStyle: session.globalAvatarStyle,
-                                        http: session.http,
-                                        livingState: activityLivingState,
-                                        isRunning: isAgentActiveRunning,
-                                        toolName: activityDisplayTool,
-                                        activeProgress: resolvedActiveProgress,
-                                        startedAt: activityStartedAt,
-                                        isOccluded: isActivityOccluded,
-                                        palette: p,
-                                        onTap: {
-                                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                                                showTaskProgressCard = false
-                                                showActivityProgressPopover.toggle()
-                                            }
-                                        }
-                                    )
-                                    .padding(.top, 10)
-                                    .transition(
-                                        .asymmetric(
-                                            insertion: .scale(scale: 0.72, anchor: .leading)
-                                                .combined(with: .opacity)
-                                                .animation(.spring(response: 0.34, dampingFraction: 0.72)),
-                                            removal: .opacity.animation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.26))
-                                        )
-                                    )
-                                    .id("in-transcript-activity")
-                                }
-
-                                // Tail anchor with invariant Desktop-parity clearance for floating suggestions strip
-                                Color.clear
-                                    .frame(
-                                        height: ChatTranscriptLayoutRules.computeTranscriptTailHeight(
-                                            measuredDockHeight: measuredBottomDockHeight,
-                                            isMultiSelect: vm.isMultiSelectMode,
-                                            hasFloatingOverlay: hasFloatingComposerOverlay,
-                                            showActivityIndicator: showInTranscriptActivity
-                                        )
-                                    )
-                                    .id("transcript-tail")
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.top, 10)
-                            .padding(.bottom, 12)
-                            .background(
-                                ChatTranscriptGestureBridge(
-                                    coordinator: gestureCoordinator,
-                                    onScrollDragChanged: { dragging, dy in
-                                        scrollMetricsBox.isUserDragging = dragging
-                                        scrollMetricsBox.isUserInteracting = dragging
-                                        if dragging && dy > 4 {
-                                            userScrolledSinceOpen = true
-                                            isPinnedToBottom = false
-                                            vm.isReaderPinnedToBottom = false
-                                        }
-                                    },
-                                    onScrollPositionChanged: { isScrolledPast, isSettledAtBottom, isInteracting in
-                                        scrollMetricsBox.distanceFromBottom = isSettledAtBottom ? 0 : (isScrolledPast ? 260 : 80)
-                                        scrollMetricsBox.isUserInteracting = isInteracting
-                                        if isScrolledPast {
-                                            isPinnedToBottom = false
-                                            vm.isReaderPinnedToBottom = false
-                                        } else if isSettledAtBottom {
-                                            isPinnedToBottom = true
-                                            vm.isReaderPinnedToBottom = true
-                                            if userScrolledSinceOpen, let key = currentUnreadAnchorKey {
-                                                seenUnreadAnchorKey = key
-                                            }
-                                            vm.resetUnreadBelow()
-                                        }
-                                        if scrollHUD.showJumpToBottom != isScrolledPast {
-                                            withAnimation(.easeOut(duration: 0.16)) {
-                                                scrollHUD.showJumpToBottom = isScrolledPast
-                                            }
-                                        }
-                                    },
-                                    onSwipeReplyChanged: { entryId, dampedX in
-                                        swipeReplyEntryId = entryId
-                                        swipeReplyOffset = dampedX
-                                    },
-                                    onSwipeReplyEnded: { entryId, reached in
-                                        if reached, let targetEntry = vm.entry(withId: entryId) {
-                                            vm.quoteEntry(targetEntry)
-                                            composerFocused = true
-                                        }
-                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
-                                            swipeReplyOffset = 0
-                                            swipeReplyEntryId = nil
-                                        }
-                                    },
-                                    onTimestampPeekChanged: { nextOffset in
-                                        if nextOffset == 0 {
-                                            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                                                timestampPeekOffset = 0
-                                            }
-                                        } else {
-                                            timestampPeekOffset = nextOffset
-                                        }
-                                    },
-                                    onLongPress: { entryId, frame in
-                                        rowFrameRegistry.frames[entryId] = frame
-                                        holdOverlayDragPoint = nil
-                                        liftedHiddenEntryId = entryId
-                                        withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
-                                            overlayEntryId = entryId
-                                        }
-                                    },
-                                    onHoldDragChanged: { pt in
-                                        holdOverlayDragPoint = pt
-                                    },
-                                    onHoldDragEnded: {
-                                        holdOverlayDragPoint = nil
-                                        holdOverlayEndedNonce += 1
-                                    }
-                                )
-                            )
-                        }
-                        .coordinateSpace(name: "chat-scroll")
-                        .modifier(ChatBottomScrollAnchorModifier())
-                        .scrollDismissesKeyboard(.interactively)
-                        .onChange(of: overlayEntryId) { _, next in
-                            gestureCoordinator.isOverlayActive = (next != nil)
-                        }
-                        .onChange(of: vm.isMultiSelectMode) { _, next in
-                            gestureCoordinator.isMultiSelectMode = next
-                        }
-                        .onChange(of: isTableDragActive) { _, next in
-                            gestureCoordinator.isTableDragActive = next
-                        }
-                        .onChange(of: isMediaDragActive) { _, next in
-                            gestureCoordinator.isMediaDragActive = next
-                        }
-                        .onChange(of: jumpTargetId) { _, target in
-                            handleJumpTargetChange(target, proxy: proxy)
-                        }
-                        .onChange(of: vm.firstNewEntryId) { _, unreadId in
-                            if let unreadId,
-                               !userScrolledSinceOpen,
-                               vm.pendingJumpEntryId == nil,
-                               jumpTargetId == nil,
-                               autoJumpedUnreadId != unreadId {
-                                performUnreadAutoJump(unreadId: unreadId, proxy: proxy)
-                            }
-                        }
-                        .onChange(of: vm.visibleEntries.last?.id) { _, _ in
-                            if let unreadId = vm.firstNewEntryId,
-                               !userScrolledSinceOpen,
-                               autoJumpedUnreadId != unreadId,
-                               vm.pendingJumpEntryId == nil,
-                               jumpTargetId == nil {
-                                performUnreadAutoJump(unreadId: unreadId, proxy: proxy)
-                            } else if isPinnedToBottom && !scrollMetricsBox.isUserDragging && !scrollMetricsBox.isUserInteracting && !vm.isLoadingOlder && !showFindBar && highlightedEntryId == nil {
-                                proxy.scrollTo("transcript-tail", anchor: .bottom)
-                            }
-                        }
-                        .onChange(of: vm.bottomStreamingLength) { _, _ in
-                            if isPinnedToBottom && !scrollMetricsBox.isUserDragging && !scrollMetricsBox.isUserInteracting && !vm.isLoadingOlder && !showFindBar && highlightedEntryId == nil {
-                                let nowNs = DispatchTime.now().uptimeNanoseconds
-                                if nowNs &- scrollMetricsBox.lastStreamScrollNs >= 150_000_000 {
-                                    scrollMetricsBox.lastStreamScrollNs = nowNs
-                                    var tx = Transaction()
-                                    tx.disablesAnimations = true
-                                    withTransaction(tx) {
-                                        proxy.scrollTo("transcript-tail", anchor: .bottom)
-                                    }
-                                }
-                            }
-                        }
-                        .onChange(of: showInTranscriptActivity) { _, visible in
-                            if !visible {
-                                showActivityProgressPopover = false
-                            }
-                            if isPinnedToBottom && !scrollMetricsBox.isUserDragging && !scrollMetricsBox.isUserInteracting && !vm.isLoadingOlder && !showFindBar && highlightedEntryId == nil {
-                                proxy.scrollTo("transcript-tail", anchor: .bottom)
-                            }
-                        }
-                        .onChange(of: measuredBottomDockHeight) { _, _ in
-                            if isPinnedToBottom && !scrollMetricsBox.isUserDragging && !scrollMetricsBox.isUserInteracting && !vm.isLoadingOlder && !showFindBar && highlightedEntryId == nil {
-                                proxy.scrollTo("transcript-tail", anchor: .bottom)
-                            }
-                        }
-                        .onChange(of: composerFocused) { _, focused in
-                            if focused && isPinnedToBottom {
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                                    proxy.scrollTo("transcript-tail", anchor: .bottom)
-                                }
-                            }
-                        }
-                        .onChange(of: forceScrollTrigger) { _, _ in
-                            isPinnedToBottom = true
-                            vm.isReaderPinnedToBottom = true
-                            vm.resetUnreadBelow()
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo("transcript-tail", anchor: .bottom)
-                            }
-                        }
-                    }
-
-                // Floating Composer Dock: soft fade strictly behind composerBar & docked banners
-                // (floating overlays sit in a sibling ZStack layer so dock height stays invariant)
-                VStack(spacing: 0) {
-                    // Read Aloud Mini Bar (visible with Pause/Stop while loading/playing/paused)
-                    if !vm.isMultiSelectMode && (vm.isLoadingTTS || vm.audioHelper.isPlayingTTS || vm.audioHelper.isTTSPaused) {
-                        ReadAloudMiniBar(
-                            isLoading: vm.isLoadingTTS,
-                            isPlaying: vm.audioHelper.isPlayingTTS,
-                            label: vm.audioHelper.ttsLabel,
-                            palette: p,
-                            onTogglePause: {
-                                RokBotHaptics.tick()
-                                vm.pauseOrResumeReadAloud()
-                            },
-                            onStop: {
-                                RokBotHaptics.lightClick()
-                                vm.stopReadAloud()
-                            }
-                        )
-                        .transition(.opacity.combined(with: .offset(y: 3)))
-                    }
-
-                    // Offline / Reconnecting Retry Banner above composer (only after 8s grace period)
-                    if !vm.isMultiSelectMode && (session.shouldShowOfflineUI || session.isManualReconnecting || session.lastReconnectError != nil) {
-                        OfflineConnectionBanner(
-                            state: session.connectionState,
-                            isManualReconnecting: session.isManualReconnecting,
-                            lastError: session.lastReconnectError,
-                            palette: p,
-                            onRetry: {
-                                RokBotHaptics.lightClick()
-                                session.reconnectNow()
-                            },
-                            onOpenDiagnostics: {
-                                RokBotHaptics.lightClick()
-                                session.settingsDeepLinkAnchor = "diagnostics"
-                                session.isSettingsPresented = true
-                            }
-                        )
-                        .transition(.opacity.combined(with: .offset(y: 3)))
-                    }
-
-                    // Sticky Failed-Sends Banner above composer
-                    if !vm.isMultiSelectMode && vm.failedOutboxCount > 0 {
-                        FailedSendsBanner(
-                            count: vm.failedOutboxCount,
-                            firstError: vm.failedOutboxItems.first?.lastError,
-                            onJump: {
-                                if let firstFailed = vm.visibleEntries.first(where: { $0.localSendStatus == .failed }) {
-                                    jumpTargetId = firstFailed.id
-                                }
-                            },
-                            onRetryAll: {
-                                RokBotHaptics.tick()
-                                Task { await vm.retryAllFailedEntries() }
-                            },
-                            onDiscardAll: {
-                                RokBotHaptics.tick()
-                                Task {
-                                    let failed = vm.entries.filter { $0.localSendStatus == .failed }
-                                    for f in failed { await vm.discardFailedEntry(f) }
-                                }
-                            }
-                        )
-                    }
-
-                    if !vm.isMultiSelectMode {
-                        composerBar(palette: p)
-                            .padding(.bottom, composerFocused ? 2 : max(0, bottomSafeInset > 14 ? 0 : 4))
-                            .background(
-                                LinearGradient(
-                                    gradient: Gradient(stops: [
-                                        .init(color: p.bgPaper.opacity(0.0), location: 0.0),
-                                        .init(color: p.bgPaper.opacity(scheme == .dark ? 0.58 : 0.62), location: 0.18),
-                                        .init(color: p.bgPaper.opacity(scheme == .dark ? 0.88 : 0.90), location: 0.46),
-                                        .init(color: p.bgPaper.opacity(scheme == .dark ? 0.97 : 0.98), location: 0.74),
-                                        .init(color: p.bgPaper, location: 1.0)
-                                    ]),
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                                .ignoresSafeArea(edges: .bottom)
-                                .allowsHitTesting(false)
-                            )
-                    } else {
-                        multiSelectFloatingPill(palette: p)
-                            .padding(.bottom, 10)
-                            .transition(.opacity.combined(with: .offset(y: 6)))
-                    }
-                }
-                .background(
-                    GeometryReader { dockGeo in
-                        Color.clear.preference(key: BottomDockHeightKey.self, value: dockGeo.size.height)
-                    }
-                )
-                .onPreferenceChange(BottomDockHeightKey.self) { nextH in
-                    let clamped = max(56, nextH)
-                    if abs(clamped - measuredBottomDockHeight) > 1 {
-                        measuredBottomDockHeight = clamped
-                    }
-                }
-                .zIndex(12)
-
-                // Floating Overlays (suggestions strip / mention / slash / ghost pill) decoupled
-                // from BottomDockHeightKey so toggling them never shifts transcript clearance
-                if !vm.isMultiSelectMode {
-                    floatingComposerOverlays(palette: p)
-                        .padding(.bottom, measuredBottomDockHeight + 4)
-                        .allowsHitTesting(hasFloatingComposerOverlay)
-                        .zIndex(13)
-                }
-
-                // Floating Jump-to-Bottom & New Arrivals Pill — isolated in its own view so scrolling never invalidates ChatContentView
-                ChatJumpToBottomPill(
-                    scrollHUD: scrollHUD,
-                    unreadBelowCount: vm.unreadBelowCount,
-                    isMultiSelectMode: vm.isMultiSelectMode,
-                    measuredBottomDockHeight: measuredBottomDockHeight,
-                    hasFloatingComposerOverlay: hasFloatingComposerOverlay,
-                    palette: p,
-                    scheme: scheme,
-                    onJumpUnread: {
-                        if let firstId = vm.firstArrivalEntryId,
-                           vm.visibleEntries.contains(where: { $0.id == firstId }) {
-                            jumpTargetId = firstId
-                            vm.resetUnreadBelow()
-                        } else {
-                            vm.resetUnreadBelow()
-                            forceScrollTrigger += 1
-                        }
-                    },
-                    onJumpBottom: {
-                        forceScrollTrigger += 1
-                    }
-                )
-                .zIndex(14)
-
-                if showTaskProgressCard && shouldShowTaskCapsule {
-                    Color.black.opacity(0.001)
-                        .ignoresSafeArea()
-                        .onTapGesture {
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                                showTaskProgressCard = false
-                            }
-                        }
-                        .overlay(alignment: .topTrailing) {
-                            taskProgressCard(palette: p, showControlActions: true)
-                                .padding(.top, 60)
-                                .padding(.trailing, 14)
-                        }
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                        .zIndex(20)
-                }
-
-                if showActivityProgressPopover && showInTranscriptActivity {
-                    Color.black.opacity(0.001)
-                        .ignoresSafeArea()
-                        .onTapGesture {
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                                showActivityProgressPopover = false
-                            }
-                        }
-                        .overlay(alignment: .bottomLeading) {
-                            activityProgressPopover(palette: p)
-                                .padding(.leading, 14)
-                                .padding(.bottom, measuredBottomDockHeight + 14)
-                                .task(id: "\(agentId)-\(showActivityProgressPopover)") {
-                                    while !Task.isCancelled && showActivityProgressPopover {
-                                        if let proj = await session.http.getSessionProjection(agentId: agentId) {
-                                            sessionProjection = proj
-                                            if !isAgentActiveRunning && !hasActiveBackgroundWorkers && !proj.isRunning {
-                                                break
-                                            }
-                                        } else if !isAgentActiveRunning && !hasActiveBackgroundWorkers {
-                                            break
-                                        }
-                                        try? await Task.sleep(nanoseconds: 3_000_000_000)
-                                    }
-                                }
-                        }
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
-                        .zIndex(20)
-                }
-                }
-
-                if !vm.isMultiSelectMode {
-                    VStack(spacing: 0) {
-                        chatHeader(palette: p)
-                            .padding(.bottom, 12)
-                            .background(
-                                LinearGradient(
-                                    gradient: Gradient(stops: [
-                                        .init(color: p.bgPaper.opacity(0.98), location: 0.0),
-                                        .init(color: p.bgPaper.opacity(0.92), location: 0.56),
-                                        .init(color: p.bgPaper.opacity(0.56), location: 0.80),
-                                        .init(color: p.bgPaper.opacity(0.0), location: 1.0)
-                                    ]),
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                                .ignoresSafeArea(edges: .top)
-                                .allowsHitTesting(false)
-                            )
-
-                        if let nudge = session.activeVoiceCallNudge,
-                           !(session.voiceCall.isCallActive && (session.voiceCallAgentId == nudge.agentId || session.voiceCall.activeAgentId == nudge.agentId || (nudge.callId != nil && session.voiceCall.activeCallId == nudge.callId))) {
-                            voiceCallNudgeBanner(nudge, palette: p)
-                                .padding(.horizontal, 14)
-                                .padding(.top, 4)
-                                .transition(.move(edge: .top).combined(with: .opacity))
-                        }
-
-                        if showFindBar {
-                            ChatFindBar(
-                                query: $findQuery,
-                                currentIndex: findMatchIndex,
-                                totalMatches: findMatches.count,
-                                isSearchingOlder: isFindingRemote,
-                                onStepPrevious: { stepFind(delta: 1) },
-                                onStepNext: { stepFind(delta: -1) },
-                                onClose: {
-                                    showFindBar = false
-                                    findQuery = ""
-                                    findMatchIndex = 0
-                                }
-                            )
-                        }
-
-                        ChatJumpToUnreadPill(
-                            scrollHUD: scrollHUD,
-                            isPinnedToBottom: isPinnedToBottom,
-                            anchorVisible: canShowJumpToUnreadAnchor && vm.firstNewEntryId != nil,
-                            palette: p
-                        ) {
-                            if let targetId = vm.firstNewEntryId {
-                                seenUnreadAnchorKey = "\(agentId)::\(targetId)"
-                                isPinnedToBottom = false
-                                vm.isReaderPinnedToBottom = false
-                                jumpTargetId = "unread-divider"
-                                autoJumpedUnreadId = targetId
-                            }
-                        }
-                    }
-                    .zIndex(15)
-                }
-            }
-
-        }
-        .background(
-            GeometryReader { geo in
-                Color.clear
-                    .onAppear { bottomSafeInset = geo.safeAreaInsets.bottom }
-                    .onChange(of: geo.safeAreaInsets.bottom) { _, next in bottomSafeInset = next }
-            }
-        )
-        .background(p.bgPaper.ignoresSafeArea())
-        .onAppear {
-            pasteboardHasImages = UIPasteboard.general.hasImages
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
-            pasteboardHasImages = UIPasteboard.general.hasImages
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
-            pasteboardHasImages = UIPasteboard.general.hasImages
-        }
-        .overlay { messageOverlay }
-        .navigationBarBackButtonHidden(true)
-        .enableInteractivePopGesture(
-            enabled: overlayEntryId == nil
-                && !(session.isVoiceCallPresented && session.isVoiceCallExpanded)
-                && lightboxSession == nil
-                && !showFindBar
-                && !showTaskProgressCard
-                && !isHoldDictating
-                && !isTableDragActive
-                && !isMediaDragActive
-        )
-        .onChange(of: isAgentActiveRunning) { wasRunning, nowRunning in
-            recomputeActivityPacing()
-            headerFinishedTask?.cancel()
-            if nowRunning {
-                headerFinishedHold = false
-            } else if wasRunning {
-                suppressSuggestionsUntilRefocus = false
-                if !vm.tailUserMessageFailed {
-                    headerFinishedHold = true
-                    headerFinishedTask = Task {
-                        try? await Task.sleep(nanoseconds: 8_000_000_000)
-                        guard !Task.isCancelled else { return }
-                        headerFinishedHold = false
-                    }
-                }
+    func isOrderedFuzzyMatch(query: String, target: String) -> Bool {
+        guard query.count >= 2, query.count < target.count else { return false }
+        var qi = query.startIndex
+        for ch in target {
+            if ch == query[qi] {
+                qi = query.index(after: qi)
+                if qi == query.endIndex { return true }
             }
         }
-        .onChange(of: vm.visibleEntries.count) { _, _ in
-            if !settledTracker.hasSeeded && !vm.isLoadingInitial {
-                settledTracker.ids = Set(vm.visibleEntries.map(\.id))
-                settledTracker.hasSeeded = true
-            } else if vm.isLoadingOlder {
-                settledTracker.ids.formUnion(vm.visibleEntries.map(\.id))
+        return false
+    }
+
+    func loadOlderPreservingPosition(proxy: ScrollViewProxy) async {
+        guard !vm.windowReachesBoundary, !vm.isLoadingOlder, !vm.isLoadingInitial else { return }
+        let anchorId = vm.visibleEntries.first?.id
+        await vm.loadOlderPage()
+        if let anchorId,
+           vm.visibleEntries.first?.id != anchorId,
+           vm.visibleEntries.contains(where: { $0.id == anchorId }) {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                proxy.scrollTo(anchorId, anchor: .top)
             }
-        }
-        .onChange(of: vm.isLoadingInitial) { _, loading in
-            if !loading && !settledTracker.hasSeeded {
-                settledTracker.ids = Set(vm.visibleEntries.map(\.id))
-                settledTracker.hasSeeded = true
-            }
-        }
-        .onChange(of: vm.isLoadingOlder) { wasLoading, nowLoading in
-            if wasLoading && !nowLoading {
-                settledTracker.ids.formUnion(vm.visibleEntries.map(\.id))
-            }
-        }
-        .onChange(of: vm.activeToolName) { _, _ in
-            recomputeActivityPacing()
-        }
-        .onChange(of: vm.isThinkingActive) { _, _ in
-            recomputeActivityPacing()
-        }
-        .onChange(of: vm.isStreamingAssistantText) { _, _ in
-            recomputeActivityPacing()
-        }
-        .onChange(of: resolvedActiveProgress?.runningWorkers) { _, _ in
-            recomputeActivityPacing()
-        }
-        .onChange(of: resolvedActiveProgress?.runningJobs) { _, _ in
-            recomputeActivityPacing()
-        }
-        .onChange(of: agent?.activeProgress) { _, nextProgress in
-            vm.syncActiveProgressFromAgent(nextProgress)
-            recomputeActivityPacing()
-        }
-        .onAppear {
-            vm.streamingRepliesEnabled = session.streamingReplies
-        }
-        .onChange(of: session.streamingReplies) { _, enabled in
-            vm.streamingRepliesEnabled = enabled
         }
     }
 
-    @ViewBuilder
-    private func withLifecycleAndPickers<Content: View>(_ content: Content) -> some View {
-        content
-            .sheet(item: $exchangePeerAgentId) { peer in
-                AgentExchangeSheet(
-                    agentId: agentId,
-                    peerAgentId: peer.id,
-                    session: session,
-                    onOpenPeerChat: { targetId in
-                        exchangePeerAgentId = nil
-                        session.activeChatAgentId = targetId
-                    }
-                )
+    func resolvedScrollTargetId(for entryId: String) -> String {
+        let renderItems = buildRenderItems(from: vm.visibleEntries)
+        for item in renderItems {
+            switch item {
+            case .single(let e):
+                if e.id == entryId { return e.id }
+            case .cuaMedia(let id, let e, _):
+                if e.id == entryId { return id }
+            case .approvalStack(_, let list):
+                if list.contains(where: { $0.id == entryId }) { return list[0].id }
             }
-            .onReceive(NotificationCenter.default.publisher(for: .rokbotOpenCanvasLink)) { note in
-                if let cid = note.object as? String, !cid.isEmpty {
-                    tappedCanvasRef = CanvasLinkExtractor.CanvasRef(
-                        id: "id:\(cid)",
-                        canvasId: cid,
-                        publicToken: nil,
-                        title: "Canvas",
-                        inlineHTML: nil
-                    )
-                }
-            }
-            .sheet(item: $tappedCanvasRef) { canvasRef in
-                CanvasInteractiveSheet(
-                    title: canvasRef.title,
-                    initialHTML: canvasRef.inlineHTML,
-                    ref: canvasRef,
-                    http: session.http
-                )
-            }
-            .task(id: agentId) {
-                let client = session.http
-                InlineLinkFaviconStore.shared.hostFaviconFetcher = { url in
-                    try? await client.getLinkPreview(url: url, cacheOnly: false).preview?.faviconDataUrl
-                }
-                await runAgentAppearTask()
-            }
-            .onChange(of: composerFocused) { _, focused in
-                suppressSuggestionsUntilRefocus = false
-                if focused {
-                    let isDraftEmpty = vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    if isDraftEmpty, !isAgentActiveRunning, !vm.isSuggestionsDismissed, suggestionSettings.enabled {
-                        let needsAI = suggestionSettings.aiEnabled && !vm.entries.isEmpty && !vm.hasDisplayableAISuggestions
-                        if vm.suggestions.isEmpty || needsAI {
-                            Task { await vm.loadSuggestionsIfNeeded(force: false) }
-                        }
-                    }
-                }
-            }
-            .onChange(of: vm.entries.last?.id) { _, _ in
-                suppressSuggestionsUntilRefocus = false
-            }
-            .onChange(of: vm.quote?.entryId) { _, _ in
-                suppressSuggestionsUntilRefocus = false
-                if !isAgentActiveRunning {
-                    Task { await vm.loadSuggestionsIfNeeded(force: false, isPrefetch: !composerFocused) }
-                }
-            }
-            .onChange(of: vm.composerText) { _, next in
-                if dismissedMatchDraft != nil && next != dismissedMatchDraft {
-                    dismissedMatchDraft = nil
-                }
-            }
-            .task(id: vm.isSuggestionsLoading && composerFocused && !isAgentActiveRunning && !vm.entries.isEmpty) {
-                let loading = vm.isSuggestionsLoading && composerFocused && !isAgentActiveRunning && !vm.entries.isEmpty
-                if loading {
-                    try? await Task.sleep(nanoseconds: 140_000_000)
-                    guard !Task.isCancelled else { return }
-                    showSuggestionSkeletons = true
-                } else {
-                    showSuggestionSkeletons = false
-                }
-            }
-            .onChange(of: editingEntry?.id) { _, nextId in
-                vm.isEditingMessage = (nextId != nil)
-            }
-            .task(id: "\(showFindBar)|\(findQuery)") {
-                await runFindQueryTask()
-            }
-            .onAppear {
-                if session.pendingChatSearchAgentId == agentId {
-                    session.pendingChatSearchAgentId = nil
-                    showFindBar = true
-                }
-            }
-            .onChange(of: session.pendingChatSearchAgentId) { _, targetId in
-                if targetId == agentId {
-                    session.pendingChatSearchAgentId = nil
-                    showFindBar = true
-                }
-            }
-            .onChange(of: scenePhase) { oldPhase, newPhase in
-                if oldPhase != .active && newPhase == .active {
-                    Task { await vm.refreshTailOnResume() }
-                }
-            }
-            .onDisappear {
-                headerFinishedTask?.cancel()
-                jumpHighlightTask?.cancel()
-                vm.onDisappear()
-            }
-            .photosPicker(isPresented: $showPhotosPicker, selection: $selectedPhotoItems, maxSelectionCount: 6, matching: .any(of: [.images, .videos]))
-            .onChange(of: selectedPhotoItems) { _, items in
-                handleSelectedPhotoItems(items)
-            }
+        }
+        return entryId
     }
 
-    @ViewBuilder
-    private func withSecondaryPresentations<Content: View>(_ content: Content) -> some View {
-        content
-            .fullScreenCover(isPresented: $showCameraPicker) {
-                CameraCapturePicker(
-                    onPicked: { img in
-                        showCameraPicker = false
-                        if let jpeg = img.jpegData(compressionQuality: 0.88) {
-                            let name = "camera-\(UUID().uuidString.prefix(6)).jpg"
-                            vm.addAttachment(data: jpeg, filename: name, mimeType: "image/jpeg")
-                        }
-                    },
-                    onCancel: {
-                        showCameraPicker = false
-                    }
-                )
-                .ignoresSafeArea()
+    func performUnreadAutoJump(unreadId: String, proxy: ScrollViewProxy) {
+        ui.autoJumpedUnreadId = unreadId
+        ui.seenUnreadAnchorKey = "\(agentId)::\(unreadId)"
+        ui.isPinnedToBottom = false
+        vm.isReaderPinnedToBottom = false
+        let fallbackId = resolvedScrollTargetId(for: unreadId)
+        proxy.scrollTo("unread-divider", anchor: Self.unreadUpperMiddleAnchor)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if !self.ui.userScrolledSinceOpen && self.ui.autoJumpedUnreadId == unreadId {
+                proxy.scrollTo(fallbackId, anchor: Self.unreadUpperMiddleAnchor)
+                proxy.scrollTo("unread-divider", anchor: Self.unreadUpperMiddleAnchor)
             }
-            .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-                handleFileImporterResult(result)
-            }
-            .sheet(item: $previewQueuedAttachment) { att in
-                QueuedAttachmentPreviewSheet(att: att)
-            }
-            .fullScreenCover(item: $vncPayload) { payload in
-                VNCWebViewSheet(
-                    title: agent?.name ?? L10n.t("Bot 电脑", "Bot computer"),
-                    payload: payload,
-                    http: session.http,
-                    availableBots: session.home.agents.filter { !$0.isGroup && !$0.isHiddenFromSidebar },
-                    onHandBack: { targetAgentId in
-                        Task {
-                            try? await session.http.handBackForeverBox(id: targetAgentId)
-                            session.showToast(L10n.t("已交还控制权", "Control handed back"))
-                        }
-                    }
-                )
-            }
-            .sheet(isPresented: $showContextSheet) {
-                ContextInspectorSheet(agentId: agentId, session: session)
-            }
-            .sheet(item: $activeVoiceReceipt) { receipt in
-                VoiceCallTranscriptSheet(
-                    agentId: agentId,
-                    agentName: agent?.name ?? agentId,
-                    receipt: receipt,
-                    session: session,
-                    voiceId: vm.voiceCall.selectedVoiceId,
-                    speed: vm.voiceCall.selectedSpeed
-                )
-                .presentationDetents([.medium, .large])
-                .presentationCornerRadius(RokBotRadius.sheet)
-            }
-            .sheet(isPresented: Binding(get: { selectTextContent != nil }, set: { if !$0 { selectTextContent = nil } })) {
-                if let txt = selectTextContent {
-                    SelectMessageTextSheet(text: txt)
-                }
-            }
-            .sheet(item: $fullScreenReaderEntry) { readerEntry in
-                FullScreenMessageReaderSheet(
-                    entry: readerEntry,
-                    knownBots: session.home.agents.filter { !$0.isHiddenFromSidebar },
-                    onTapBot: { bot in
-                        fullScreenReaderEntry = nil
-                        session.activeChatAgentId = bot.id
-                    },
-                    onOpenDeepLink: { url in
-                        fullScreenReaderEntry = nil
-                        session.handleMarkdownDeepLink(url)
-                    },
-                    onReadAloud: {
-                        Task { await vm.readAloud(readerEntry.content ?? "") }
-                    }
-                )
-            }
-            .sheet(item: $activeApprovalDetail) { apr in
-                ApprovalDetailSheet(approval: apr)
-                    .presentationDetents([.medium, .large])
-                    .presentationCornerRadius(RokBotRadius.sheet)
-            }
-            .sheet(isPresented: $showMultiSelectForwardSheet) {
-                MultiSelectForwardTargetSheet(
-                    agents: session.home.agents.filter { !$0.isHiddenFromSidebar && $0.id != agentId },
-                    globalStyle: session.globalAvatarStyle,
-                    http: session.http,
-                    memberAvatars: { session.home.memberAvatars(for: $0) }
-                ) { target in
-                    showMultiSelectForwardSheet = false
-                    Task {
-                        await vm.forwardSelectedMessages(to: target)
-                        RokBotHaptics.confirm()
-                    }
-                }
-                .presentationDetents([.medium, .large])
-                .presentationCornerRadius(RokBotRadius.sheet)
-            }
-            .alert(L10n.t("需要麦克风权限", "Microphone Access Required"), isPresented: $showMicDeniedAlert) {
-                Button(L10n.t("打开设置", "Open Settings")) {
-                    if let url = URL(string: UIApplication.openSettingsURLString) {
-                        UIApplication.shared.open(url)
-                    }
-                }
-                Button(L10n.t("取消", "Cancel"), role: .cancel) {}
-            } message: {
-                Text(L10n.t("请在 iOS 设置中允许 RokBot 使用麦克风以进行语音输入。", "Please allow microphone access in iOS Settings to use voice dictation."))
-            }
-            .confirmationDialog(
-                memberQuickMenuAgent?.name ?? "Bot",
-                isPresented: Binding(get: { memberQuickMenuAgent != nil }, set: { if !$0 { memberQuickMenuAgent = nil } }),
-                titleVisibility: .visible
-            ) {
-                if let member = memberQuickMenuAgent {
-                    Button(L10n.t("@提及 \(member.name)", "@Mention \(member.name)")) {
-                        let token = "@\(member.name) "
-                        if !vm.composerText.contains(token) {
-                            vm.composerText = vm.composerText.isEmpty ? token : "\(vm.composerText) \(token)"
-                        }
-                        memberQuickMenuAgent = nil
-                        composerFocused = true
-                    }
-                    Button(L10n.t("打开单聊", "Open 1:1 Chat")) {
-                        let id = member.id
-                        memberQuickMenuAgent = nil
-                        session.openAgent(id)
-                    }
-                    Button(L10n.t("查看 Bot 详情", "Bot Details")) {
-                        let id = member.id
-                        memberQuickMenuAgent = nil
-                        onOpenDetail(id)
-                    }
-                    Button(L10n.t("取消", "Cancel"), role: .cancel) {
-                        memberQuickMenuAgent = nil
-                    }
-                }
-            }
-            .fullScreenCover(item: $lightboxSession) { lbSession in
-                ZoomableLightboxView(
-                    items: lbSession.items,
-                    initialIndex: lbSession.initialIndex,
-                    sourceAgentId: agentId,
-                    agents: session.home.agents.filter { !$0.isHiddenFromSidebar },
-                    globalStyle: session.globalAvatarStyle,
-                    http: session.http,
-                    memberAvatars: { session.home.memberAvatars(for: $0) },
-                    onSaveStatus: { saved in
-                        session.showToast(
-                            saved
-                                ? L10n.t("已保存到相册", "Saved to Photos")
-                                : L10n.t("保存失败，请检查相册权限", "Failed to save to Photos")
-                        )
-                    },
-                    onSaveMessage: { message in
-                        session.showToast(message)
-                    },
-                    onForwardImage: { targetAgent, item, image in
-                        Task {
-                            await forwardLightboxImage(image: image, item: item, to: targetAgent)
-                        }
-                    },
-                    onSendReply: { item, replyText in
-                        lightboxSession = nil
-                        if let targetEntry = vm.entry(withId: item.entryId) {
-                            vm.quoteEntry(targetEntry)
-                            vm.composerText = replyText
-                        } else {
-                            vm.composerText = "[\(item.displayName)] \(replyText)"
-                        }
-                        sendAndScrollToBottom()
-                    },
-                    onStartVoiceCall: agent?.isGroup != true ? {
-                        lightboxSession = nil
-                        session.startVoiceCall(agentId: agentId)
-                    } : nil,
-                    onDismiss: { lightboxSession = nil }
-                )
-                .presentationBackground(.clear)
-            }
-            .confirmationDialog(
-                L10n.t("开始新对话？", "Start fresh conversation?"),
-                isPresented: $showStartFreshConfirm,
-                titleVisibility: .visible
-            ) {
-                Button(L10n.t("开始新对话", "Start fresh"), role: .destructive) {
-                    Task { await vm.startFreshConversation() }
-                }
-                Button(L10n.t("取消", "Cancel"), role: .cancel) {}
-            }
-            .confirmationDialog(
-                L10n.t("删除 \(vm.selectedIds.count) 条消息？仅从本会话记录中移除，Bot 的记忆不受影响。",
-                       "Delete \(vm.selectedIds.count) messages? They are removed from this conversation history only."),
-                isPresented: $showDeleteConfirm,
-                titleVisibility: .visible
-            ) {
-                Button(L10n.t("删除", "Delete"), role: .destructive) {
-                    Task { await vm.deleteSelectedMessages() }
-                }
-                Button(L10n.t("取消", "Cancel"), role: .cancel) {}
-            }
-            // Single-message delete confirmation WITHOUT multi-select mode!
-            .confirmationDialog(
-                L10n.t("删除此消息？", "Delete this message?"),
-                isPresented: Binding(get: { singleDeleteCandidate != nil }, set: { if !$0 { singleDeleteCandidate = nil } }),
-                titleVisibility: .visible
-            ) {
-                Button(L10n.t("删除", "Delete"), role: .destructive) {
-                    if let target = singleDeleteCandidate {
-                        singleDeleteCandidate = nil
-                        Task { await deleteSingleMessageWithoutMultiSelect(target) }
-                    }
-                }
-                Button(L10n.t("取消", "Cancel"), role: .cancel) {
-                    singleDeleteCandidate = nil
-                }
-            } message: {
-                if let target = singleDeleteCandidate {
-                    let preview = TranscriptNormaliser.stripMarkdownForPreview(target.content ?? target.attachments.first?.name ?? "")
-                    Text(preview.isEmpty
-                         ? L10n.t("仅从本会话记录中移除，Bot 的记忆不受影响。", "Removed from this conversation history only.")
-                         : "「\(String(preview.prefix(80)))」")
-                }
-            }
+        }
     }
 
-    private func runFindQueryTask() async {
-        guard showFindBar else { return }
-        let trimmed = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        findMatchIndex = 0
+    func handleJumpTargetChange(_ target: String?, proxy: ScrollViewProxy) {
+        guard let target else { return }
+        if target == "unread-divider" {
+            let fallbackId = vm.firstNewEntryId.map { resolvedScrollTargetId(for: $0) }
+            ui.isPinnedToBottom = false
+            vm.isReaderPinnedToBottom = false
+            withAnimation(.easeInOut(duration: 0.35)) {
+                if let fallbackId {
+                    proxy.scrollTo(fallbackId, anchor: Self.unreadUpperMiddleAnchor)
+                }
+                proxy.scrollTo("unread-divider", anchor: Self.unreadUpperMiddleAnchor)
+            }
+            ui.jumpTargetId = nil
+            return
+        }
+        let scrollId = resolvedScrollTargetId(for: target)
+        let pulseDelay = ui.jumpPulseDelayNs
+        ui.jumpPulseDelayNs = 0
+        ui.isPinnedToBottom = false
+        vm.isReaderPinnedToBottom = false
+        withAnimation(.easeInOut(duration: 0.42)) {
+            proxy.scrollTo(scrollId, anchor: .center)
+        }
+        ui.jumpTargetId = nil
+        ui.jumpHighlightTask?.cancel()
+        ui.jumpHighlightTask = Task { [weak self] in
+            if pulseDelay > 0 {
+                try? await Task.sleep(nanoseconds: pulseDelay)
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.20)) {
+                    proxy.scrollTo(scrollId, anchor: .center)
+                }
+            }
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.65)) {
+                self?.ui.highlightedEntryId = target
+            }
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.4)) {
+                if self?.ui.highlightedEntryId == target { self?.ui.highlightedEntryId = nil }
+            }
+        }
+    }
+
+    func jumpToEntryId(_ eid: String, expectedAgentId: String? = nil, pushStartedAt: Date? = nil) async {
+        let targetAgent = expectedAgentId ?? agentId
+        guard !Task.isCancelled, !vm.isLoading, vm.agentId == agentId, agentId == targetAgent else { return }
+        if !vm.visibleEntries.contains(where: { $0.id == eid }) {
+            var pages = 0
+            while !vm.visibleEntries.contains(where: { $0.id == eid }), vm.nextBeforeSeq != nil, pages < 12 {
+                guard !Task.isCancelled, vm.agentId == agentId, agentId == targetAgent else { return }
+                await vm.loadOlderPage()
+                pages += 1
+            }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+        }
+        guard !Task.isCancelled, !vm.isLoading, vm.agentId == agentId, agentId == targetAgent else { return }
+        if vm.visibleEntries.contains(where: { $0.id == eid }) {
+            if let pushStartedAt {
+                let pushSettleSeconds = 0.35
+                let elapsed = Date().timeIntervalSince(pushStartedAt)
+                let remainingPushNs = UInt64(max(0, pushSettleSeconds - elapsed) * 1_000_000_000)
+                ui.jumpPulseDelayNs = remainingPushNs + 280_000_000
+            } else {
+                ui.jumpPulseDelayNs = 0
+            }
+            ui.jumpTargetId = eid
+        } else {
+            session.showToast(L10n.t("未找到该消息", "Message not found"))
+        }
+    }
+
+    func stepFind(delta: Int) {
+        let matches = findMatches
+        guard !matches.isEmpty else { return }
+        let next = (ui.findMatchIndex + delta + matches.count) % matches.count
+        ui.findMatchIndex = next
+        let target = matches[next]
+        Task { await jumpToFindMatch(target) }
+    }
+
+    func jumpToFindMatch(_ match: ChatFindMatch) async {
+        await jumpToEntryId(match.entryId)
+    }
+
+    func runFindQueryTask() async {
+        guard ui.showFindBar else { return }
+        let trimmed = ui.findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        ui.findMatchIndex = 0
         if trimmed.isEmpty {
             vm.searchQuery = ""
             await vm.searchInChat()
@@ -1667,16 +1238,16 @@ private struct ChatContentView: View {
         }
         try? await Task.sleep(nanoseconds: 250_000_000)
         guard !Task.isCancelled else { return }
-        isFindingRemote = true
+        ui.isFindingRemote = true
         vm.searchQuery = trimmed
         await vm.searchInChat()
-        isFindingRemote = false
+        ui.isFindingRemote = false
         if let first = findMatches.first {
             await jumpToFindMatch(first)
         }
     }
 
-    private func handleSelectedPhotoItems(_ items: [PhotosPickerItem]) {
+    func handleSelectedPhotoItems(_ items: [PhotosPickerItem]) {
         guard !items.isEmpty else { return }
         Task {
             for item in items {
@@ -1698,13 +1269,11 @@ private struct ChatContentView: View {
                     vm.addAttachment(data: data, filename: name, mimeType: mime)
                 }
             }
-            selectedPhotoItems = []
+            presentations.selectedPhotoItems = []
         }
     }
 
-    // MARK: - Voice Call, Single Delete & Jump Helpers
-
-    private func openImageLightbox(
+    func openImageLightbox(
         entryId: String,
         attachment: AttachmentRef,
         tappedImage: UIImage,
@@ -1751,10 +1320,10 @@ private struct ChatContentView: View {
             )
             initialIdx = 0
         }
-        lightboxSession = LightboxSessionState(items: collected, initialIndex: initialIdx)
+        presentations.lightboxSession = LightboxSessionState(items: collected, initialIndex: initialIdx)
     }
 
-    private func forwardLightboxImage(image: UIImage, item: LightboxImageItem, to target: AgentSummary) async {
+    func forwardLightboxImage(image: UIImage, item: LightboxImageItem, to target: AgentSummary) async {
         guard let data = image.jpegData(compressionQuality: 0.92) ?? image.pngData() else {
             session.showToast(L10n.t("无法导出图片", "Unable to export image"))
             return
@@ -1781,7 +1350,7 @@ private struct ChatContentView: View {
         }
     }
 
-    private func deleteSingleMessageWithoutMultiSelect(_ entry: TranscriptEntry) async {
+    func deleteSingleMessageWithoutMultiSelect(_ entry: TranscriptEntry) async {
         if entry.localSendStatus != nil {
             await vm.discardFailedEntry(entry)
             return
@@ -1795,7 +1364,7 @@ private struct ChatContentView: View {
         }
     }
 
-    private func handleFileImporterResult(_ result: Result<[URL], Error>) {
+    func handleFileImporterResult(_ result: Result<[URL], Error>) {
         guard case .success(let urls) = result else { return }
         for url in urls {
             let secured = url.startAccessingSecurityScopedResource()
@@ -1807,16 +1376,16 @@ private struct ChatContentView: View {
         }
     }
 
-    private func runAgentAppearTask() async {
+    func runAgentAppearTask() async {
         let pushStartedAt = Date()
         if vm.agentId != agentId {
-            jumpHighlightTask?.cancel()
-            jumpTargetId = nil
-            jumpPulseDelayNs = 0
-            highlightedEntryId = nil
-            unreadDividerVisible = false
-            autoJumpedUnreadId = nil
-            userScrolledSinceOpen = false
+            ui.jumpHighlightTask?.cancel()
+            ui.jumpTargetId = nil
+            ui.jumpPulseDelayNs = 0
+            ui.highlightedEntryId = nil
+            ui.unreadDividerVisible = false
+            ui.autoJumpedUnreadId = nil
+            ui.userScrolledSinceOpen = false
             vm.onDisappear()
             vm = ChatViewModel(agentId: agentId, session: session)
         }
@@ -1824,97 +1393,1220 @@ private struct ChatContentView: View {
         guard !Task.isCancelled, vm.agentId == agentId else { return }
         if !vm.isLoading && vm.agentId == agentId,
            let pending = vm.consumePendingJumpEntryId(for: agentId) {
-            isPinnedToBottom = false
+            ui.isPinnedToBottom = false
             vm.isReaderPinnedToBottom = false
             await jumpToEntryId(pending, expectedAgentId: agentId, pushStartedAt: pushStartedAt)
         }
         if let fetched = try? await session.http.fetchSuggestionSettings() {
             guard !Task.isCancelled, vm.agentId == agentId else { return }
-            suggestionSettings = fetched
+            ui.suggestionSettings = fetched
             vm.suggestionSettings = fetched
         }
         await session.refreshPluginRuntime(agentId: agentId)
     }
 
-    private static func computeKnownBotsHash(_ bots: [AgentSummary]) -> Int {
-        var hasher = Hasher()
-        hasher.combine(bots.count)
-        for b in bots {
-            hasher.combine(b.id)
-            hasher.combine(b.avatarUrl ?? "")
-            hasher.combine(b.avatarVersion ?? "")
-            hasher.combine(b.avatarDataUrl?.count ?? 0)
+    func insertMention(_ replacement: String) {
+        RokBotHaptics.tick()
+        let text = vm.composerText
+        let utf16 = text.utf16
+        let safeCaret = max(0, min(ui.composerCaretOffset, utf16.count))
+        if let match = BotMentionBoundaryHelper.activeMentionQuery(in: text, caretUTF16Offset: safeCaret),
+           let swiftRange = Range(match.replacementRangeUTF16, in: text) {
+            let inserted = "\(replacement) "
+            var updated = text
+            updated.replaceSubrange(swiftRange, with: inserted)
+            vm.composerText = updated
+            ui.composerCaretOffset = match.replacementRangeUTF16.location + inserted.utf16.count
+            ui.composerFocused = true
+            return
         }
-        return hasher.finalize()
+        if let idx = text.lastIndex(where: { $0 == " " || $0 == "\n" }) {
+            let head = String(text[...idx])
+            let updated = "\(head)\(replacement) "
+            vm.composerText = updated
+            ui.composerCaretOffset = updated.utf16.count
+        } else {
+            let updated = "\(replacement) "
+            vm.composerText = updated
+            ui.composerCaretOffset = updated.utf16.count
+        }
+        ui.composerFocused = true
     }
 
-    @ViewBuilder
-    private func renderItemRow(
-        renderItem: TranscriptRenderItem,
-        index: Int,
-        renderItems: [TranscriptRenderItem],
+    func insertPluginText(_ text: String) {
+        let trimmed = vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.hasPrefix("/") {
+            vm.composerText = text
+        } else {
+            vm.composerText = "\(vm.composerText) \(text)"
+        }
+        ui.composerFocused = true
+    }
+
+    func pasteImageFromClipboard() {
+        if let img = UIPasteboard.general.image,
+           let data = img.jpegData(compressionQuality: 0.88) ?? img.pngData() {
+            RokBotHaptics.confirm()
+            let name = "paste-\(UUID().uuidString.prefix(6)).jpg"
+            vm.addAttachment(data: data, filename: name, mimeType: "image/jpeg")
+        } else {
+            RokBotHaptics.reject()
+            session.showToast(L10n.t("剪贴板中没有图片", "No image in clipboard"))
+        }
+    }
+
+    func startDictationWithPermissionCheck() {
+        Task {
+            do {
+                try await vm.audioHelper.requestAndStartDictationRecording()
+                vm.startDictationStreaming()
+                RokBotHaptics.lightClick()
+            } catch DictationError.permissionDenied {
+                RokBotHaptics.reject()
+                presentations.showMicDeniedAlert = true
+            } catch {
+                RokBotHaptics.reject()
+                session.showToast(error.localizedDescription)
+            }
+        }
+    }
+
+    func sendAndScrollToBottom() {
+        let trimmedCmd = vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if vm.attachments.isEmpty && vm.quote == nil {
+            if trimmedCmd == "/call" && agent?.isGroup != true {
+                vm.composerText = ""
+                session.startVoiceCall(agentId: agentId)
+                return
+            }
+            if trimmedCmd == "/compact" {
+                vm.composerText = ""
+                Task {
+                    do {
+                        let res = try await session.http.compactContext(agentId: agentId, force: true)
+                        let msg = res["message"]?.text
+                        session.showToast(msg?.isEmpty == false ? msg! : L10n.t("已压缩上下文", "Context compacted"))
+                        await vm.loadInitialWindow()
+                    } catch {
+                        session.showToast(L10n.t("压缩失败: \(error.localizedDescription)", "Compaction failed: \(error.localizedDescription)"))
+                    }
+                }
+                return
+            }
+        }
+        ui.forceScrollTrigger += 1
+        Task { await vm.sendMessage() }
+    }
+
+    func recomputeActivityPacing() {
+        ui.activityGraceTask?.cancel()
+        ui.activityToolDebounceTask?.cancel()
+
+        let exitAnim = Animation.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.26)
+
+        if (!isAgentActiveRunning && !hasActiveBackgroundWorkers) || vm.tailUserMessageFailed {
+            withAnimation(exitAnim) {
+                ui.showInTranscriptActivity = false
+            }
+            ui.activityDisplayTool = nil
+            ui.activityStepChangedAt = .distantPast
+            return
+        }
+
+        if ui.activityStartedAt == .distantPast || (!ui.showInTranscriptActivity && ui.activityDisplayTool == nil && !vm.isStreamingAssistantText) {
+            ui.activityStartedAt = Date()
+        }
+
+        if !isAgentActiveRunning && hasActiveBackgroundWorkers {
+            ui.activityDisplayTool = nil
+            ui.activityLivingState = .working
+            if !ui.showInTranscriptActivity {
+                ui.activityStepChangedAt = Date()
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
+                    ui.showInTranscriptActivity = true
+                }
+            }
+            return
+        }
+
+        if let tool = vm.activeToolName, !tool.isEmpty {
+            if ui.activityDisplayTool == tool {
+                ui.activityLivingState = .working
+                if !ui.showInTranscriptActivity {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
+                        ui.showInTranscriptActivity = true
+                    }
+                }
+                return
+            }
+
+            let elapsedSinceStep = Date().timeIntervalSince(ui.activityStepChangedAt)
+            if ui.showInTranscriptActivity && ui.activityStepChangedAt != .distantPast && elapsedSinceStep < 0.8 {
+                let remainingNs = UInt64(max(0, (0.8 - elapsedSinceStep)) * 1_000_000_000)
+                ui.activityToolDebounceTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: remainingNs)
+                    guard let self, !Task.isCancelled, self.isAgentActiveRunning, !self.vm.isStreamingAssistantText else { return }
+                    self.ui.activityDisplayTool = tool
+                    self.ui.activityStepChangedAt = Date()
+                    self.ui.activityLivingState = .working
+                }
+                return
+            }
+
+            ui.activityDisplayTool = tool
+            ui.activityStepChangedAt = Date()
+            ui.activityLivingState = .working
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
+                ui.showInTranscriptActivity = true
+            }
+            return
+        }
+
+        if ui.activityDisplayTool != nil {
+            let elapsedSinceStep = Date().timeIntervalSince(ui.activityStepChangedAt)
+            let remainingNs = UInt64(max(0, 0.8 - elapsedSinceStep) * 1_000_000_000)
+            ui.activityToolDebounceTask = Task { [weak self] in
+                if remainingNs > 0 {
+                    try? await Task.sleep(nanoseconds: remainingNs)
+                }
+                guard let self, !Task.isCancelled else { return }
+                self.ui.activityDisplayTool = nil
+                self.ui.activityStepChangedAt = Date()
+                self.ui.activityLivingState = self.vm.isThinkingActive ? .thinking : .working
+            }
+            return
+        }
+
+        if vm.isStreamingAssistantText {
+            ui.activityLivingState = .typing
+            withAnimation(exitAnim) {
+                ui.showInTranscriptActivity = false
+            }
+            return
+        }
+
+        if vm.isThinkingActive {
+            ui.activityLivingState = .thinking
+            if ui.showInTranscriptActivity { return }
+            ui.activityGraceTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard let self, !Task.isCancelled, self.isAgentActiveRunning, !self.vm.isStreamingAssistantText else { return }
+                self.ui.activityStepChangedAt = Date()
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
+                    self.ui.showInTranscriptActivity = true
+                }
+            }
+            return
+        }
+
+        ui.activityLivingState = .working
+        if ui.showInTranscriptActivity { return }
+        ui.activityGraceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard let self, !Task.isCancelled, self.isAgentActiveRunning, !self.vm.isStreamingAssistantText else { return }
+            self.ui.activityStepChangedAt = Date()
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
+                self.ui.showInTranscriptActivity = true
+            }
+        }
+    }
+
+    func openComputerVNC(interactive: Bool = false) async {
+        guard !presentations.isOpeningVNC else { return }
+        presentations.isOpeningVNC = true
+        defer { presentations.isOpeningVNC = false }
+        presentations.vncPayload = VNCLaunchPayload(agentId: agentId, interactive: interactive)
+    }
+
+    func handleDisappear() {
+        ui.headerFinishedTask?.cancel()
+        ui.jumpHighlightTask?.cancel()
+        ui.activityGraceTask?.cancel()
+        ui.activityToolDebounceTask?.cancel()
+        vm.onDisappear()
+    }
+}
+
+// MARK: - Thin ChatContentView Shell (tiny value-type footprint)
+
+private struct ChatContentView: View {
+    let agentId: String
+    @Bindable var session: AppSessionViewModel
+    @State private var controller: ChatScreenController
+    @Environment(\.colorScheme) private var scheme
+
+    init(agentId: String, session: AppSessionViewModel, onBack: @escaping () -> Void, onOpenDetail: @escaping (String) -> Void) {
+        self.agentId = agentId
+        self.session = session
+        _controller = State(initialValue: ChatScreenController(agentId: agentId, session: session, onBack: onBack, onOpenDetail: onOpenDetail))
+    }
+
+    var body: some View {
+        let _ = session.language
+        let p = RokBotPalette.forScheme(scheme)
+        VStack(spacing: 0) {
+            if controller.vm.isMultiSelectMode {
+                ChatMultiSelectHeaderView(controller: controller)
+            }
+            ZStack(alignment: .top) {
+                ZStack(alignment: .bottom) {
+                    ChatTranscriptScrollView(controller: controller)
+                    ChatBottomDockHostView(controller: controller)
+                    ChatFloatingOverlaysHostView(controller: controller)
+                    ChatJumpToBottomHostView(controller: controller)
+                    ChatProgressPopoversHostView(controller: controller)
+                }
+                ChatTopBarHostView(controller: controller)
+            }
+        }
+        .background(p.bgPaper.ignoresSafeArea())
+        .background {
+            ZStack {
+                ChatSafeAreaReaderView(ui: controller.ui)
+                ChatLifecycleHostView(controller: controller)
+                ChatActivityLifecycleHostView(controller: controller)
+                ChatPrimaryPresentationsHostView(controller: controller, presentations: controller.presentations)
+                ChatSecondaryPresentationsHostView(controller: controller, presentations: controller.presentations)
+                ChatDialogsHostView(controller: controller, presentations: controller.presentations)
+            }
+        }
+        .overlay {
+            ChatMessageOverlayHostView(controller: controller)
+        }
+        .navigationBarBackButtonHidden(true)
+        .enableInteractivePopGesture(enabled: controller.isInteractivePopEnabled)
+    }
+}
+
+// MARK: - Sibling Lifecycle, Presentation & Dialog Hosts
+
+private struct ChatSafeAreaReaderView: View {
+    let ui: ChatUIState
+
+    var body: some View {
+        GeometryReader { geo in
+            Color.clear
+                .onAppear { ui.bottomSafeInset = geo.safeAreaInsets.bottom }
+                .onChange(of: geo.safeAreaInsets.bottom) { _, next in ui.bottomSafeInset = next }
+        }
+    }
+}
+
+private struct ChatLifecycleHostView: View {
+    let controller: ChatScreenController
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        let ui = controller.ui
+        let vm = controller.vm
+        let session = controller.session
+        Color.clear
+            .onAppear {
+                ui.pasteboardHasImages = UIPasteboard.general.hasImages
+                vm.streamingRepliesEnabled = session.streamingReplies
+                if session.pendingChatSearchAgentId == controller.agentId {
+                    session.pendingChatSearchAgentId = nil
+                    ui.showFindBar = true
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
+                ui.pasteboardHasImages = UIPasteboard.general.hasImages
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                ui.pasteboardHasImages = UIPasteboard.general.hasImages
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .rokbotOpenCanvasLink)) { note in
+                if let cid = note.object as? String, !cid.isEmpty {
+                    controller.presentations.tappedCanvasRef = CanvasLinkExtractor.CanvasRef(
+                        id: "id:\(cid)",
+                        canvasId: cid,
+                        publicToken: nil,
+                        title: "Canvas",
+                        inlineHTML: nil
+                    )
+                }
+            }
+            .task(id: controller.agentId) {
+                let client = session.http
+                InlineLinkFaviconStore.shared.hostFaviconFetcher = { url in
+                    try? await client.getLinkPreview(url: url, cacheOnly: false).preview?.faviconDataUrl
+                }
+                await controller.runAgentAppearTask()
+            }
+            .task(id: "\(ui.showFindBar)|\(ui.findQuery)") {
+                await controller.runFindQueryTask()
+            }
+            .task(id: vm.isSuggestionsLoading && ui.composerFocused && !controller.isAgentActiveRunning && !vm.entries.isEmpty) {
+                let loading = vm.isSuggestionsLoading && ui.composerFocused && !controller.isAgentActiveRunning && !vm.entries.isEmpty
+                if loading {
+                    try? await Task.sleep(nanoseconds: 140_000_000)
+                    guard !Task.isCancelled else { return }
+                    ui.showSuggestionSkeletons = true
+                } else {
+                    ui.showSuggestionSkeletons = false
+                }
+            }
+            .onChange(of: session.streamingReplies) { _, enabled in
+                controller.vm.streamingRepliesEnabled = enabled
+            }
+            .onChange(of: session.pendingChatSearchAgentId) { _, targetId in
+                if targetId == controller.agentId {
+                    session.pendingChatSearchAgentId = nil
+                    ui.showFindBar = true
+                }
+            }
+            .onChange(of: scenePhase) { oldPhase, newPhase in
+                if oldPhase != .active && newPhase == .active {
+                    Task { await controller.vm.refreshTailOnResume() }
+                }
+            }
+            .onDisappear {
+                controller.handleDisappear()
+            }
+    }
+}
+
+private struct ChatActivityLifecycleHostView: View {
+    let controller: ChatScreenController
+
+    var body: some View {
+        let ui = controller.ui
+        let vm = controller.vm
+        let prog = controller.resolvedActiveProgress
+        Color.clear
+            .onChange(of: controller.isAgentActiveRunning) { wasRunning, nowRunning in
+                controller.recomputeActivityPacing()
+                ui.headerFinishedTask?.cancel()
+                if nowRunning {
+                    ui.headerFinishedHold = false
+                } else if wasRunning {
+                    ui.suppressSuggestionsUntilRefocus = false
+                    if !vm.tailUserMessageFailed {
+                        ui.headerFinishedHold = true
+                        ui.headerFinishedTask = Task {
+                            try? await Task.sleep(nanoseconds: 8_000_000_000)
+                            guard !Task.isCancelled else { return }
+                            ui.headerFinishedHold = false
+                        }
+                    }
+                }
+            }
+            .onChange(of: vm.visibleEntries.count) { _, _ in
+                if !ui.settledTracker.hasSeeded && !vm.isLoadingInitial {
+                    ui.settledTracker.ids = Set(vm.visibleEntries.map(\.id))
+                    ui.settledTracker.hasSeeded = true
+                } else if vm.isLoadingOlder {
+                    ui.settledTracker.ids.formUnion(vm.visibleEntries.map(\.id))
+                }
+            }
+            .onChange(of: vm.isLoadingInitial) { _, loading in
+                if !loading && !ui.settledTracker.hasSeeded {
+                    ui.settledTracker.ids = Set(vm.visibleEntries.map(\.id))
+                    ui.settledTracker.hasSeeded = true
+                }
+            }
+            .onChange(of: vm.isLoadingOlder) { wasLoading, nowLoading in
+                if wasLoading && !nowLoading {
+                    ui.settledTracker.ids.formUnion(vm.visibleEntries.map(\.id))
+                }
+            }
+            .onChange(of: vm.activeToolName) { _, _ in
+                controller.recomputeActivityPacing()
+            }
+            .onChange(of: vm.isThinkingActive) { _, _ in
+                controller.recomputeActivityPacing()
+            }
+            .onChange(of: vm.isStreamingAssistantText) { _, _ in
+                controller.recomputeActivityPacing()
+            }
+            .onChange(of: prog?.runningWorkers) { _, _ in
+                controller.recomputeActivityPacing()
+            }
+            .onChange(of: prog?.runningJobs) { _, _ in
+                controller.recomputeActivityPacing()
+            }
+            .onChange(of: controller.agent?.activeProgress) { _, nextProgress in
+                vm.syncActiveProgressFromAgent(nextProgress)
+                controller.recomputeActivityPacing()
+            }
+            .onChange(of: ui.composerFocused) { _, focused in
+                ui.suppressSuggestionsUntilRefocus = false
+                if focused {
+                    let isDraftEmpty = vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if isDraftEmpty, !controller.isAgentActiveRunning, !vm.isSuggestionsDismissed, ui.suggestionSettings.enabled {
+                        let needsAI = ui.suggestionSettings.aiEnabled && !vm.entries.isEmpty && !vm.hasDisplayableAISuggestions
+                        if vm.suggestions.isEmpty || needsAI {
+                            Task { await vm.loadSuggestionsIfNeeded(force: false) }
+                        }
+                    }
+                }
+            }
+            .onChange(of: controller.lastEntryId) { _, _ in
+                ui.suppressSuggestionsUntilRefocus = false
+            }
+            .onChange(of: vm.quote?.entryId) { _, _ in
+                ui.suppressSuggestionsUntilRefocus = false
+                if !controller.isAgentActiveRunning {
+                    Task { await vm.loadSuggestionsIfNeeded(force: false, isPrefetch: !ui.composerFocused) }
+                }
+            }
+            .onChange(of: vm.composerText) { _, next in
+                if ui.dismissedMatchDraft != nil && next != ui.dismissedMatchDraft {
+                    ui.dismissedMatchDraft = nil
+                }
+            }
+            .onChange(of: ui.editingEntryId) { _, nextId in
+                vm.isEditingMessage = (nextId != nil)
+            }
+    }
+}
+
+private struct ChatPrimaryPresentationsHostView: View {
+    let controller: ChatScreenController
+    @Bindable var presentations: ChatPresentationState
+
+    var body: some View {
+        let vm = controller.vm
+        let session = controller.session
+        Color.clear
+            .photosPicker(
+                isPresented: $presentations.showPhotosPicker,
+                selection: $presentations.selectedPhotoItems,
+                maxSelectionCount: 6,
+                matching: .any(of: [.images, .videos])
+            )
+            .onChange(of: presentations.selectedPhotoItems) { _, items in
+                controller.handleSelectedPhotoItems(items)
+            }
+            .fileImporter(
+                isPresented: $presentations.showFileImporter,
+                allowedContentTypes: [.item],
+                allowsMultipleSelection: true
+            ) { result in
+                controller.handleFileImporterResult(result)
+            }
+            .sheet(item: $presentations.exchangePeerAgentId) { peer in
+                AgentExchangeSheet(
+                    agentId: controller.agentId,
+                    peerAgentId: peer.id,
+                    session: session,
+                    onOpenPeerChat: { targetId in
+                        presentations.exchangePeerAgentId = nil
+                        session.activeChatAgentId = targetId
+                    }
+                )
+            }
+            .sheet(item: $presentations.tappedCanvasRef) { canvasRef in
+                CanvasInteractiveSheet(
+                    title: canvasRef.title,
+                    initialHTML: canvasRef.inlineHTML,
+                    ref: canvasRef,
+                    http: session.http
+                )
+            }
+            .sheet(item: $presentations.previewQueuedAttachment) { att in
+                QueuedAttachmentPreviewSheet(att: att)
+            }
+            .sheet(isPresented: $presentations.showContextSheet) {
+                ContextInspectorSheet(agentId: controller.agentId, session: session)
+            }
+            .sheet(item: $presentations.activeVoiceReceipt) { receipt in
+                VoiceCallTranscriptSheet(
+                    agentId: controller.agentId,
+                    agentName: controller.agent?.name ?? controller.agentId,
+                    receipt: receipt,
+                    session: session,
+                    voiceId: vm.voiceCall.selectedVoiceId,
+                    speed: vm.voiceCall.selectedSpeed
+                )
+                .presentationDetents([.medium, .large])
+                .presentationCornerRadius(RokBotRadius.sheet)
+            }
+            .fullScreenCover(isPresented: $presentations.showCameraPicker) {
+                CameraCapturePicker(
+                    onPicked: { img in
+                        presentations.showCameraPicker = false
+                        if let jpeg = img.jpegData(compressionQuality: 0.88) {
+                            let name = "camera-\(UUID().uuidString.prefix(6)).jpg"
+                            vm.addAttachment(data: jpeg, filename: name, mimeType: "image/jpeg")
+                        }
+                    },
+                    onCancel: {
+                        presentations.showCameraPicker = false
+                    }
+                )
+                .ignoresSafeArea()
+            }
+    }
+}
+
+private struct ChatSecondaryPresentationsHostView: View {
+    let controller: ChatScreenController
+    @Bindable var presentations: ChatPresentationState
+
+    var body: some View {
+        let vm = controller.vm
+        let session = controller.session
+        Color.clear
+            .fullScreenCover(item: $presentations.vncPayload) { payload in
+                VNCWebViewSheet(
+                    title: controller.agent?.name ?? L10n.t("Bot 电脑", "Bot computer"),
+                    payload: payload,
+                    http: session.http,
+                    availableBots: session.home.agents.filter { !$0.isGroup && !$0.isHiddenFromSidebar },
+                    onHandBack: { targetAgentId in
+                        Task {
+                            try? await session.http.handBackForeverBox(id: targetAgentId)
+                            session.showToast(L10n.t("已交还控制权", "Control handed back"))
+                        }
+                    }
+                )
+            }
+            .sheet(isPresented: Binding(get: { presentations.selectTextContent != nil }, set: { if !$0 { presentations.selectTextContent = nil } })) {
+                if let txt = presentations.selectTextContent {
+                    SelectMessageTextSheet(text: txt)
+                }
+            }
+            .sheet(item: $presentations.fullScreenReaderEntry) { readerEntry in
+                FullScreenMessageReaderSheet(
+                    entry: readerEntry,
+                    knownBots: session.home.agents.filter { !$0.isHiddenFromSidebar },
+                    onTapBot: { bot in
+                        presentations.fullScreenReaderEntry = nil
+                        session.activeChatAgentId = bot.id
+                    },
+                    onOpenDeepLink: { url in
+                        presentations.fullScreenReaderEntry = nil
+                        session.handleMarkdownDeepLink(url)
+                    },
+                    onReadAloud: {
+                        Task { await vm.readAloud(readerEntry.content ?? "") }
+                    }
+                )
+            }
+            .sheet(item: $presentations.activeApprovalDetail) { apr in
+                ApprovalDetailSheet(approval: apr)
+                    .presentationDetents([.medium, .large])
+                    .presentationCornerRadius(RokBotRadius.sheet)
+            }
+            .sheet(isPresented: $presentations.showMultiSelectForwardSheet) {
+                MultiSelectForwardTargetSheet(
+                    agents: session.home.agents.filter { !$0.isHiddenFromSidebar && $0.id != controller.agentId },
+                    globalStyle: session.globalAvatarStyle,
+                    http: session.http,
+                    memberAvatars: { session.home.memberAvatars(for: $0) }
+                ) { target in
+                    presentations.showMultiSelectForwardSheet = false
+                    Task {
+                        await vm.forwardSelectedMessages(to: target)
+                        RokBotHaptics.confirm()
+                    }
+                }
+                .presentationDetents([.medium, .large])
+                .presentationCornerRadius(RokBotRadius.sheet)
+            }
+            .fullScreenCover(item: $presentations.lightboxSession) { lbSession in
+                ZoomableLightboxView(
+                    items: lbSession.items,
+                    initialIndex: lbSession.initialIndex,
+                    sourceAgentId: controller.agentId,
+                    agents: session.home.agents.filter { !$0.isHiddenFromSidebar },
+                    globalStyle: session.globalAvatarStyle,
+                    http: session.http,
+                    memberAvatars: { session.home.memberAvatars(for: $0) },
+                    onSaveStatus: { saved in
+                        session.showToast(
+                            saved
+                                ? L10n.t("已保存到相册", "Saved to Photos")
+                                : L10n.t("保存失败，请检查相册权限", "Failed to save to Photos")
+                        )
+                    },
+                    onSaveMessage: { message in
+                        session.showToast(message)
+                    },
+                    onForwardImage: { targetAgent, item, image in
+                        Task {
+                            await controller.forwardLightboxImage(image: image, item: item, to: targetAgent)
+                        }
+                    },
+                    onSendReply: { item, replyText in
+                        presentations.lightboxSession = nil
+                        if let targetEntry = vm.entry(withId: item.entryId) {
+                            vm.quoteEntry(targetEntry)
+                            vm.composerText = replyText
+                        } else {
+                            vm.composerText = "[\(item.displayName)] \(replyText)"
+                        }
+                        controller.sendAndScrollToBottom()
+                    },
+                    onStartVoiceCall: controller.agent?.isGroup != true ? {
+                        presentations.lightboxSession = nil
+                        session.startVoiceCall(agentId: controller.agentId)
+                    } : nil,
+                    onDismiss: { presentations.lightboxSession = nil }
+                )
+                .presentationBackground(.clear)
+            }
+    }
+}
+
+private struct ChatDialogsHostView: View {
+    let controller: ChatScreenController
+    @Bindable var presentations: ChatPresentationState
+
+    var body: some View {
+        let vm = controller.vm
+        Color.clear
+            .alert(L10n.t("需要麦克风权限", "Microphone Access Required"), isPresented: $presentations.showMicDeniedAlert) {
+                Button(L10n.t("打开设置", "Open Settings")) {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+                Button(L10n.t("取消", "Cancel"), role: .cancel) {}
+            } message: {
+                Text(L10n.t("请在 iOS 设置中允许 RokBot 使用麦克风以进行语音输入。", "Please allow microphone access in iOS Settings to use voice dictation."))
+            }
+            .confirmationDialog(
+                presentations.memberQuickMenuAgent?.name ?? "Bot",
+                isPresented: Binding(get: { presentations.memberQuickMenuAgent != nil }, set: { if !$0 { presentations.memberQuickMenuAgent = nil } }),
+                titleVisibility: .visible
+            ) {
+                if let member = presentations.memberQuickMenuAgent {
+                    Button(L10n.t("@提及 \(member.name)", "@Mention \(member.name)")) {
+                        let token = "@\(member.name) "
+                        if !vm.composerText.contains(token) {
+                            vm.composerText = vm.composerText.isEmpty ? token : "\(vm.composerText) \(token)"
+                        }
+                        presentations.memberQuickMenuAgent = nil
+                        controller.ui.composerFocused = true
+                    }
+                    Button(L10n.t("打开单聊", "Open 1:1 Chat")) {
+                        let id = member.id
+                        presentations.memberQuickMenuAgent = nil
+                        controller.session.openAgent(id)
+                    }
+                    Button(L10n.t("查看 Bot 详情", "Bot Details")) {
+                        let id = member.id
+                        presentations.memberQuickMenuAgent = nil
+                        controller.onOpenDetail(id)
+                    }
+                    Button(L10n.t("取消", "Cancel"), role: .cancel) {
+                        presentations.memberQuickMenuAgent = nil
+                    }
+                }
+            }
+            .confirmationDialog(
+                L10n.t("开始新对话？", "Start fresh conversation?"),
+                isPresented: $presentations.showStartFreshConfirm,
+                titleVisibility: .visible
+            ) {
+                Button(L10n.t("开始新对话", "Start fresh"), role: .destructive) {
+                    Task { await vm.startFreshConversation() }
+                }
+                Button(L10n.t("取消", "Cancel"), role: .cancel) {}
+            }
+            .confirmationDialog(
+                L10n.t("删除 \(vm.selectedIds.count) 条消息？仅从本会话记录中移除，Bot 的记忆不受影响。",
+                       "Delete \(vm.selectedIds.count) messages? They are removed from this conversation history only."),
+                isPresented: $presentations.showDeleteConfirm,
+                titleVisibility: .visible
+            ) {
+                Button(L10n.t("删除", "Delete"), role: .destructive) {
+                    Task { await vm.deleteSelectedMessages() }
+                }
+                Button(L10n.t("取消", "Cancel"), role: .cancel) {}
+            }
+            .confirmationDialog(
+                L10n.t("删除此消息？", "Delete this message?"),
+                isPresented: Binding(get: { presentations.singleDeleteCandidate != nil }, set: { if !$0 { presentations.singleDeleteCandidate = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button(L10n.t("删除", "Delete"), role: .destructive) {
+                    if let target = presentations.singleDeleteCandidate {
+                        presentations.singleDeleteCandidate = nil
+                        Task { await controller.deleteSingleMessageWithoutMultiSelect(target) }
+                    }
+                }
+                Button(L10n.t("取消", "Cancel"), role: .cancel) {
+                    presentations.singleDeleteCandidate = nil
+                }
+            } message: {
+                if let target = presentations.singleDeleteCandidate {
+                    let preview = TranscriptNormaliser.stripMarkdownForPreview(target.content ?? target.attachments.first?.name ?? "")
+                    Text(preview.isEmpty
+                         ? L10n.t("仅从本会话记录中移除，Bot 的记忆不受影响。", "Removed from this conversation history only.")
+                         : "「\(String(preview.prefix(80)))」")
+                }
+            }
+    }
+}
+
+// MARK: - Transcript Scroll & Render Item Subviews
+
+private struct ChatTranscriptActivitySlotView: View {
+    let controller: ChatScreenController
+    let palette: RokBotPalette
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        let vm = controller.vm
+        let ui = controller.ui
+        let presentations = controller.presentations
+        if !vm.isMultiSelectMode && ui.showInTranscriptActivity && !vm.isStreamingAssistantText && !vm.tailUserMessageFailed {
+            let isActivityOccluded = scenePhase != .active
+                || ui.overlayEntryId != nil
+                || presentations.lightboxSession != nil
+                || presentations.showTaskProgressCard
+                || presentations.showActivityProgressPopover
+                || presentations.showContextSheet
+                || presentations.fullScreenReaderEntry != nil
+                || presentations.exchangePeerAgentId != nil
+                || presentations.activeApprovalDetail != nil
+                || presentations.activeVoiceReceipt != nil
+            ActiveThinkingStatusRow(
+                agent: controller.agent,
+                agentId: controller.agentId,
+                members: controller.agent.map { controller.session.home.memberAvatars(for: $0) } ?? [],
+                globalStyle: controller.session.globalAvatarStyle,
+                http: controller.session.http,
+                livingState: ui.activityLivingState,
+                isRunning: controller.isAgentActiveRunning,
+                toolName: ui.activityDisplayTool,
+                activeProgress: controller.resolvedActiveProgress,
+                startedAt: ui.activityStartedAt,
+                isOccluded: isActivityOccluded,
+                palette: palette,
+                onTap: {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        presentations.showTaskProgressCard = false
+                        presentations.showActivityProgressPopover.toggle()
+                    }
+                }
+            )
+            .padding(.top, 10)
+            .transition(
+                .asymmetric(
+                    insertion: .scale(scale: 0.72, anchor: .leading)
+                        .combined(with: .opacity)
+                        .animation(.spring(response: 0.34, dampingFraction: 0.72)),
+                    removal: .opacity.animation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.26))
+                )
+            )
+            .id("in-transcript-activity")
+        }
+    }
+}
+
+private struct ChatTranscriptTailSpacerView: View {
+    let controller: ChatScreenController
+
+    var body: some View {
+        Color.clear
+            .frame(
+                height: ChatTranscriptLayoutRules.computeTranscriptTailHeight(
+                    measuredDockHeight: controller.ui.measuredBottomDockHeight,
+                    isMultiSelect: controller.vm.isMultiSelectMode,
+                    hasFloatingOverlay: controller.hasFloatingComposerOverlay,
+                    showActivityIndicator: controller.ui.showInTranscriptActivity
+                )
+            )
+            .id("transcript-tail")
+    }
+}
+
+private struct ChatTranscriptScrollView: View {
+    let controller: ChatScreenController
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let p = RokBotPalette.forScheme(scheme)
+        let vm = controller.vm
+        let ui = controller.ui
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    if !vm.isMultiSelectMode {
+                        Color.clear.frame(height: 74)
+                    }
+                    if !vm.windowReachesBoundary, vm.nextBeforeSeq != nil {
+                        HStack {
+                            Spacer()
+                            if vm.isLoadingOlder {
+                                ProgressView()
+                            } else {
+                                Button(L10n.t("加载更早消息", "Load older")) {
+                                    Task { await controller.loadOlderPreservingPosition(proxy: proxy) }
+                                }
+                                .font(.system(size: 13))
+                                .foregroundStyle(p.textSecondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 8)
+                        .onAppear {
+                            if ui.userScrolledSinceOpen && !vm.isLoadingInitial {
+                                Task { await controller.loadOlderPreservingPosition(proxy: proxy) }
+                            }
+                        }
+                    }
+
+                    if vm.isLoadingInitial && vm.visibleEntries.isEmpty {
+                        ProgressView()
+                            .padding(.top, 60)
+                    }
+
+                    let _ = controller.session.home.visibleBotsAppearanceVersion
+                    let cachedRender = controller.cachedRenderItems(from: vm.visibleEntries)
+                    let renderItems = cachedRender.items
+                    let knownBots = controller.session.home.cachedVisibleBotsSnapshot()
+                    let knownBotsRev = controller.session.home.visibleBotsAppearanceVersion
+                    let pendingApprovals = cachedRender.pendingApprovals
+                    let queuedDividerId = vm.queuedDividerEntryId
+
+                    ForEach(renderItems, id: \.item.id) { prepared in
+                        ChatRenderItemRowView(
+                            controller: controller,
+                            input: ChatRenderRowInput(
+                                prepared: prepared,
+                                knownBots: knownBots,
+                                knownBotsHash: knownBotsRev,
+                                pendingApprovalsCount: pendingApprovals.count,
+                                queuedDividerId: queuedDividerId
+                            )
+                        )
+                    }
+
+                    ChatTranscriptActivitySlotView(controller: controller, palette: p)
+                    ChatTranscriptTailSpacerView(controller: controller)
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
+                .padding(.bottom, 12)
+                .background(
+                    ChatTranscriptGestureBridge(
+                        coordinator: ui.gestureCoordinator,
+                        onScrollDragChanged: { dragging, dy in
+                            ui.scrollMetricsBox.isUserDragging = dragging
+                            ui.scrollMetricsBox.isUserInteracting = dragging
+                            if dragging && dy > 4 {
+                                ui.userScrolledSinceOpen = true
+                                ui.isPinnedToBottom = false
+                                vm.isReaderPinnedToBottom = false
+                            }
+                        },
+                        onScrollPositionChanged: { isScrolledPast, isSettledAtBottom, isInteracting in
+                            ui.scrollMetricsBox.distanceFromBottom = isSettledAtBottom ? 0 : (isScrolledPast ? 260 : 80)
+                            ui.scrollMetricsBox.isUserInteracting = isInteracting
+                            if isScrolledPast {
+                                ui.isPinnedToBottom = false
+                                vm.isReaderPinnedToBottom = false
+                            } else if isSettledAtBottom {
+                                ui.isPinnedToBottom = true
+                                vm.isReaderPinnedToBottom = true
+                                if ui.userScrolledSinceOpen, let key = controller.currentUnreadAnchorKey {
+                                    ui.seenUnreadAnchorKey = key
+                                }
+                                vm.resetUnreadBelow()
+                            }
+                            if ui.scrollHUD.showJumpToBottom != isScrolledPast {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    ui.scrollHUD.showJumpToBottom = isScrolledPast
+                                }
+                            }
+                        },
+                        onSwipeReplyChanged: { entryId, dampedX in
+                            ui.swipeReplyEntryId = entryId
+                            ui.swipeReplyOffset = dampedX
+                        },
+                        onSwipeReplyEnded: { entryId, reached in
+                            if reached, let targetEntry = vm.entry(withId: entryId) {
+                                vm.quoteEntry(targetEntry)
+                                ui.composerFocused = true
+                            }
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                                ui.swipeReplyOffset = 0
+                                ui.swipeReplyEntryId = nil
+                            }
+                        },
+                        onTimestampPeekChanged: { nextOffset in
+                            if nextOffset == 0 {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                    ui.timestampPeekOffset = 0
+                                }
+                            } else {
+                                ui.timestampPeekOffset = nextOffset
+                            }
+                        },
+                        onLongPress: { entryId, frame in
+                            ui.rowFrameRegistry.frames[entryId] = frame
+                            ui.holdOverlayDragPoint = nil
+                            ui.liftedHiddenEntryId = entryId
+                            withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
+                                ui.overlayEntryId = entryId
+                            }
+                        },
+                        onHoldDragChanged: { pt in
+                            ui.holdOverlayDragPoint = pt
+                        },
+                        onHoldDragEnded: {
+                            ui.holdOverlayDragPoint = nil
+                            ui.holdOverlayEndedNonce += 1
+                        }
+                    )
+                )
+            }
+            .coordinateSpace(name: "chat-scroll")
+            .modifier(ChatBottomScrollAnchorModifier())
+            .scrollDismissesKeyboard(.interactively)
+            .background(ChatScrollSyncObserverView(controller: controller, proxy: proxy))
+        }
+    }
+}
+
+private struct ChatScrollSyncObserverView: View {
+    let controller: ChatScreenController
+    let proxy: ScrollViewProxy
+
+    var body: some View {
+        let ui = controller.ui
+        let vm = controller.vm
+        Color.clear
+            .onChange(of: ui.overlayEntryId) { _, next in
+                ui.gestureCoordinator.isOverlayActive = (next != nil)
+            }
+            .onChange(of: vm.isMultiSelectMode) { _, next in
+                ui.gestureCoordinator.isMultiSelectMode = next
+            }
+            .onChange(of: ui.isTableDragActive) { _, next in
+                ui.gestureCoordinator.isTableDragActive = next
+            }
+            .onChange(of: ui.isMediaDragActive) { _, next in
+                ui.gestureCoordinator.isMediaDragActive = next
+            }
+            .onChange(of: ui.jumpTargetId) { _, target in
+                controller.handleJumpTargetChange(target, proxy: proxy)
+            }
+            .onChange(of: vm.firstNewEntryId) { _, unreadId in
+                if let unreadId,
+                   !ui.userScrolledSinceOpen,
+                   vm.pendingJumpEntryId == nil,
+                   ui.jumpTargetId == nil,
+                   ui.autoJumpedUnreadId != unreadId {
+                    controller.performUnreadAutoJump(unreadId: unreadId, proxy: proxy)
+                }
+            }
+            .onChange(of: vm.visibleEntries.last?.id) { _, _ in
+                if let unreadId = vm.firstNewEntryId,
+                   !ui.userScrolledSinceOpen,
+                   ui.autoJumpedUnreadId != unreadId,
+                   vm.pendingJumpEntryId == nil,
+                   ui.jumpTargetId == nil {
+                    controller.performUnreadAutoJump(unreadId: unreadId, proxy: proxy)
+                } else if ui.isPinnedToBottom && !ui.scrollMetricsBox.isUserDragging && !ui.scrollMetricsBox.isUserInteracting && !vm.isLoadingOlder && !ui.showFindBar && ui.highlightedEntryId == nil {
+                    proxy.scrollTo("transcript-tail", anchor: .bottom)
+                }
+            }
+            .onChange(of: vm.bottomStreamingLength) { _, _ in
+                if ui.isPinnedToBottom && !ui.scrollMetricsBox.isUserDragging && !ui.scrollMetricsBox.isUserInteracting && !vm.isLoadingOlder && !ui.showFindBar && ui.highlightedEntryId == nil {
+                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                    if nowNs &- ui.scrollMetricsBox.lastStreamScrollNs >= 150_000_000 {
+                        ui.scrollMetricsBox.lastStreamScrollNs = nowNs
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) {
+                            proxy.scrollTo("transcript-tail", anchor: .bottom)
+                        }
+                    }
+                }
+            }
+            .onChange(of: ui.showInTranscriptActivity) { _, visible in
+                if !visible {
+                    controller.presentations.showActivityProgressPopover = false
+                }
+                if ui.isPinnedToBottom && !ui.scrollMetricsBox.isUserDragging && !ui.scrollMetricsBox.isUserInteracting && !vm.isLoadingOlder && !ui.showFindBar && ui.highlightedEntryId == nil {
+                    proxy.scrollTo("transcript-tail", anchor: .bottom)
+                }
+            }
+            .onChange(of: ui.measuredBottomDockHeight) { _, _ in
+                if ui.isPinnedToBottom && !ui.scrollMetricsBox.isUserDragging && !ui.scrollMetricsBox.isUserInteracting && !vm.isLoadingOlder && !ui.showFindBar && ui.highlightedEntryId == nil {
+                    proxy.scrollTo("transcript-tail", anchor: .bottom)
+                }
+            }
+            .onChange(of: ui.composerFocused) { _, focused in
+                if focused && ui.isPinnedToBottom {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        proxy.scrollTo("transcript-tail", anchor: .bottom)
+                    }
+                }
+            }
+            .onChange(of: ui.forceScrollTrigger) { _, _ in
+                ui.isPinnedToBottom = true
+                vm.isReaderPinnedToBottom = true
+                vm.resetUnreadBelow()
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo("transcript-tail", anchor: .bottom)
+                }
+            }
+    }
+}
+
+private final class ChatRenderRowInput {
+    let renderItem: TranscriptRenderItem
+    let prevEntry: TranscriptEntry?
+    let nextEntry: TranscriptEntry?
+    let showTs: Bool
+    let timestampLabel: String?
+    let firstInRun: Bool
+    let lastInRun: Bool
+    let showGroupAuthor: Bool
+    let knownBots: [AgentSummary]
+    let knownBotsHash: Int
+    let pendingApprovalsCount: Int
+    let queuedDividerId: String?
+    let entryId: String
+    let timestampMs: Double
+    let hasPrevEntry: Bool
+    let itemId: String
+
+    init(
+        prepared: PreparedRenderRow<TranscriptRenderItem>,
         knownBots: [AgentSummary],
         knownBotsHash: Int,
-        pendingApprovals: [TranscriptEntry],
-        queuedDividerId: String?,
-        palette p: RokBotPalette
-    ) -> some View {
-        let entry = renderItem.representativeEntry
-        let prev = index > 0 ? renderItems[index - 1].representativeEntry : nil
-        let next = index + 1 < renderItems.count ? renderItems[index + 1].representativeEntry : nil
-        let showTs = shouldShowTimestamp(entry: entry, previous: prev)
-        let firstInRun = showTs || !isSameSenderRun(entry, prev)
-        let lastInRun = (next.map { shouldShowTimestamp(entry: $0, previous: entry) } ?? true) || !isSameSenderRun(entry, next)
+        pendingApprovalsCount: Int,
+        queuedDividerId: String?
+    ) {
+        self.renderItem = prepared.item
+        self.prevEntry = prepared.prevEntry
+        self.nextEntry = prepared.nextEntry
+        self.showTs = prepared.showTs
+        self.timestampLabel = prepared.timestampLabel
+        self.firstInRun = prepared.firstInRun
+        self.lastInRun = prepared.lastInRun
+        self.showGroupAuthor = prepared.showGroupAuthor
+        self.knownBots = knownBots
+        self.knownBotsHash = knownBotsHash
+        self.pendingApprovalsCount = pendingApprovalsCount
+        self.queuedDividerId = queuedDividerId
+        let rep = prepared.item.representativeEntry
+        self.entryId = rep.id
+        self.timestampMs = rep.timestampMs
+        self.hasPrevEntry = (prepared.prevEntry != nil)
+        self.itemId = prepared.item.id
+    }
+}
 
-        if showTs {
-            Text(RokBotDateFormatter.chatSeparator(entry.timestampMs))
-                .font(.system(size: 13.5))
-                .foregroundStyle(p.textMuted)
-                .padding(.top, prev == nil ? 8 : 22)
-                .padding(.bottom, 16)
-        } else {
-            Spacer().frame(height: firstInRun ? 20 : 12)
+private struct ChatRenderItemRowView: View {
+    let controller: ChatScreenController
+    let input: ChatRenderRowInput
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let p = RokBotPalette.forScheme(scheme)
+        let vm = controller.vm
+        let ui = controller.ui
+
+        Group {
+            if input.showTs, let label = input.timestampLabel {
+                Text(label)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(p.textMuted)
+                    .padding(.top, input.hasPrevEntry ? 22 : 8)
+                    .padding(.bottom, 16)
+            } else {
+                Spacer().frame(height: input.firstInRun ? 20 : 12)
+            }
+
+            if vm.firstNewEntryId == input.entryId {
+                ChatUnreadDividerView()
+                    .id("unread-divider")
+                    .padding(.vertical, 8)
+                    .onAppear {
+                        ui.unreadDividerVisible = true
+                        ui.seenUnreadAnchorKey = "\(controller.agentId)::\(input.entryId)"
+                    }
+                    .onDisappear { ui.unreadDividerVisible = false }
+            }
+
+            if input.queuedDividerId == input.entryId {
+                ChatQueuedDividerView()
+                    .padding(.vertical, 6)
+            }
+
+            ChatRenderItemSwitchView(
+                controller: controller,
+                input: input,
+                firstInRun: input.firstInRun,
+                lastInRun: input.lastInRun
+            )
         }
+    }
+}
 
-        if vm.firstNewEntryId == entry.id {
-            newDivider(palette: p)
-                .id("unread-divider")
-                .padding(.vertical, 8)
-                .onAppear {
-                    unreadDividerVisible = true
-                    seenUnreadAnchorKey = "\(agentId)::\(entry.id)"
-                }
-                .onDisappear { unreadDividerVisible = false }
+private struct ChatRenderItemSwitchView: View {
+    let controller: ChatScreenController
+    let input: ChatRenderRowInput
+    let firstInRun: Bool
+    let lastInRun: Bool
+
+    var body: some View {
+        switch input.renderItem {
+        case .cuaMedia:
+            ChatCuaMediaRowView(controller: controller, input: input)
+        case .approvalStack:
+            ChatApprovalStackRowView(controller: controller, input: input)
+        case .single:
+            ChatSingleTranscriptRowView(
+                controller: controller,
+                input: input,
+                firstInRun: firstInRun,
+                lastInRun: lastInRun
+            )
         }
+    }
+}
 
-        if queuedDividerId == entry.id {
-            queuedDivider(palette: p)
-                .padding(.vertical, 6)
-        }
+private struct ChatCuaMediaRowView: View {
+    let controller: ChatScreenController
+    let input: ChatRenderRowInput
+    @Environment(\.colorScheme) private var scheme
 
-        switch renderItem {
-        case .cuaMedia(_, let cuaEntry, let cuaAtts):
+    var body: some View {
+        if case .cuaMedia(_, let cuaEntry, let cuaAtts) = input.renderItem {
+            let p = RokBotPalette.forScheme(scheme)
+            let ui = controller.ui
             HStack {
                 AttachmentBubbleList(
                     attachments: cuaAtts,
-                    agentId: agentId,
+                    agentId: controller.agentId,
                     isUser: false,
-                    http: session.http,
+                    http: controller.session.http,
                     palette: p,
-                    gestureCoordinator: gestureCoordinator,
+                    gestureCoordinator: ui.gestureCoordinator,
                     onMediaDragActive: { active in
-                        isMediaDragActive = active
+                        ui.isMediaDragActive = active
                     },
                     onOpenImage: { att, img in
-                        openImageLightbox(entryId: cuaEntry.id, attachment: att, tappedImage: img, cardAttachments: cuaAtts)
+                        controller.openImageLightbox(entryId: cuaEntry.id, attachment: att, tappedImage: img, cardAttachments: cuaAtts)
                     }
                 )
                 Spacer(minLength: 36)
             }
-            .padding(.leading, (agent?.isGroup ?? false) ? 36 : 0)
-            .id(renderItem.id)
+            .padding(.leading, (controller.agent?.isGroup ?? false) ? 36 : 0)
+            .id(input.itemId)
+        }
+    }
+}
 
-        case .approvalStack(_, let stackEntries):
+private struct ChatApprovalStackRowView: View {
+    let controller: ChatScreenController
+    let input: ChatRenderRowInput
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        if case .approvalStack(_, let stackEntries) = input.renderItem {
+            let p = RokBotPalette.forScheme(scheme)
+            let vm = controller.vm
             ApprovalStackCard(
                 entries: stackEntries,
                 resolvingIds: vm.resolvingApprovalIds,
@@ -1935,415 +2627,244 @@ private struct ChatContentView: View {
                     }
                 },
                 onOpenDetail: { apr in
-                    activeApprovalDetail = apr
+                    controller.presentations.activeApprovalDetail = apr
                 }
             )
             .id(stackEntries[0].id)
-
-        case .single:
-            let speakerAgent = entry.author.flatMap { session.home.agent(for: $0.id) }
-                ?? entry.senderName.flatMap { name in session.home.agents.first { $0.name == name } }
-            let isGroup = agent?.isGroup ?? false
-            let quotedEntry = entry.replyTo.flatMap { vm.entry(withId: $0) }
-            let activeMatch = activeFindMatch
-
-            TranscriptRowView(
-                entry: entry,
-                agent: agent,
-                authorAgent: speakerAgent,
-                quotedEntry: quotedEntry,
-                knownBots: knownBots,
-                knownBotsHash: knownBotsHash,
-                globalStyle: session.globalAvatarStyle,
-                isGroup: isGroup,
-                isFirstInRun: firstInRun,
-                isLastInRun: lastInRun,
-                showGroupAuthor: shouldShowGroupAuthor(entry: entry, previous: prev),
-                toolResult: entry.toolCallId.flatMap { vm.toolResultsByCallId[$0] },
-                pendingApprovalsCount: pendingApprovals.count,
-                isResolvingApproval: vm.resolvingApprovalIds.contains(entry.id),
-                approvalError: vm.approvalErrorByEntryId[entry.id],
-                isMultiSelect: vm.isMultiSelectMode,
-                isSelected: vm.selectedIds.contains(entry.id),
-                timestampPeekOffset: timestampPeekOffset,
-                swipeReplyOffsetX: swipeReplyEntryId == entry.id ? swipeReplyOffset : 0,
-                gestureCoordinator: gestureCoordinator,
-                findQuery: showFindBar ? findQuery : "",
-                isActiveFindEntry: activeMatch?.entryId == entry.id,
-                activeFindOccurrence: activeMatch?.entryId == entry.id ? activeMatch?.occurrenceInEntry ?? 0 : 0,
-                animateEntrance: settledTracker.hasSeeded && !settledTracker.ids.contains(entry.id),
-                vm: vm,
-                http: session.http,
-                onEntranceAnimated: { settledTracker.ids.insert(entry.id) },
-                onToggleSelect: { vm.toggleSelect(entry) },
-                onQuote: {
-                    vm.quoteEntry(entry)
-                    composerFocused = true
-                },
-                onTapReplyQuote: { targetId in
-                    Task { await jumpToEntryId(targetId) }
-                },
-                onDoubleTapHeart: {
-                    guard entry.localSendStatus == nil else { return }
-                    RokBotHaptics.emojiPop()
-                    Task { await vm.toggleReaction(entryId: entry.id, emoji: "❤️") }
-                },
-                onTapMemberAvatar: { member in
-                    RokBotHaptics.lightClick()
-                    memberQuickMenuAgent = member
-                },
-                onTapBotChip: { bot in
-                    session.activeChatAgentId = bot.id
-                },
-                onOpenDeepLink: { url in
-                    session.handleMarkdownDeepLink(url)
-                },
-                onTableDragActive: { active in
-                    isTableDragActive = active
-                },
-                onMediaDragActive: { active in
-                    isMediaDragActive = active
-                },
-                onOpenExchange: { peerId in
-                    exchangePeerAgentId = IdentifiableString(id: peerId)
-                },
-                onOpenVoiceReceipt: { receipt in
-                    activeVoiceReceipt = receipt
-                },
-                myReactorId: vm.myReactorId,
-                isHighlighted: highlightedEntryId == entry.id,
-                onToggleReaction: { emoji in Task { await vm.toggleReaction(entryId: entry.id, emoji: emoji) } },
-                onLongPress: {
-                    holdOverlayDragPoint = nil
-                    liftedHiddenEntryId = entry.id
-                    withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
-                        overlayEntryId = entry.id
-                    }
-                },
-                onHoldDragChanged: { pt in
-                    holdOverlayDragPoint = pt
-                },
-                onHoldDragEnded: {
-                    holdOverlayDragPoint = nil
-                    holdOverlayEndedNonce += 1
-                },
-                onRetryFailed: { Task { await vm.retryFailedEntry(entry) } },
-                onCancelSending: { Task { await vm.cancelSendingEntry(entry) } },
-                onResolveApproval: { decision in await vm.resolveApproval(entry, decision: decision) },
-                onResolveAllApprovals: { decision in await vm.resolveAllApprovals(pendingApprovals, decision: decision) },
-                onExpireApproval: {
-                    withAnimation(.easeOut(duration: 0.26)) {
-                        vm.expireApproval(entryId: entry.id)
-                    }
-                },
-                onOpenApprovalDetail: { apr in
-                    activeApprovalDetail = apr
-                },
-                onRespondWidget: { val in await vm.respondWidget(entry, value: val) },
-                onDismissWidget: { await vm.dismissWidget(entry) },
-                onSubmitForm: { vals in await vm.submitForm(entry, values: vals) },
-                onTakeOverComputer: { Task { await openComputerVNC(interactive: true) } },
-                onOpenImage: { att, img in
-                    openImageLightbox(entryId: entry.id, attachment: att, tappedImage: img)
-                },
-                onCopyUrlToast: { session.showToast(L10n.t("已复制链接", "Link copied")) }
-            )
-            .equatable()
-            .authorTintScope(speaker: speakerAgent, enabled: isGroup)
-            .opacity(liftedHiddenEntryId == entry.id ? 0 : 1)
-            .id(entry.id)
         }
     }
+}
 
-    private func resolvedScrollTargetId(for entryId: String) -> String {
-        let renderItems = buildRenderItems(from: vm.visibleEntries)
-        for item in renderItems {
-            switch item {
-            case .single(let e):
-                if e.id == entryId { return e.id }
-            case .cuaMedia(let id, let e, _):
-                if e.id == entryId { return id }
-            case .approvalStack(_, let list):
-                if list.contains(where: { $0.id == entryId }) { return list[0].id }
-            }
-        }
-        return entryId
-    }
+private struct ChatSingleTranscriptRowView: View {
+    let controller: ChatScreenController
+    let input: ChatRenderRowInput
+    let firstInRun: Bool
+    let lastInRun: Bool
 
-    private func performUnreadAutoJump(unreadId: String, proxy: ScrollViewProxy) {
-        autoJumpedUnreadId = unreadId
-        seenUnreadAnchorKey = "\(agentId)::\(unreadId)"
-        isPinnedToBottom = false
-        vm.isReaderPinnedToBottom = false
-        let fallbackId = resolvedScrollTargetId(for: unreadId)
-        proxy.scrollTo("unread-divider", anchor: Self.unreadUpperMiddleAnchor)
-        DispatchQueue.main.async {
-            if !userScrolledSinceOpen && autoJumpedUnreadId == unreadId {
-                proxy.scrollTo(fallbackId, anchor: Self.unreadUpperMiddleAnchor)
-                proxy.scrollTo("unread-divider", anchor: Self.unreadUpperMiddleAnchor)
-            }
-        }
-    }
-
-    private func handleJumpTargetChange(_ target: String?, proxy: ScrollViewProxy) {
-        guard let target else { return }
-        if target == "unread-divider" {
-            let fallbackId = vm.firstNewEntryId.map { resolvedScrollTargetId(for: $0) }
-            isPinnedToBottom = false
-            vm.isReaderPinnedToBottom = false
-            withAnimation(.easeInOut(duration: 0.35)) {
-                if let fallbackId {
-                    proxy.scrollTo(fallbackId, anchor: Self.unreadUpperMiddleAnchor)
-                }
-                proxy.scrollTo("unread-divider", anchor: Self.unreadUpperMiddleAnchor)
-            }
-            jumpTargetId = nil
-            return
-        }
-        let scrollId = resolvedScrollTargetId(for: target)
-        let pulseDelay = jumpPulseDelayNs
-        jumpPulseDelayNs = 0
-        isPinnedToBottom = false
-        vm.isReaderPinnedToBottom = false
-        withAnimation(.easeInOut(duration: 0.42)) {
-            proxy.scrollTo(scrollId, anchor: .center)
-        }
-        jumpTargetId = nil
-        jumpHighlightTask?.cancel()
-        jumpHighlightTask = Task {
-            if pulseDelay > 0 {
-                try? await Task.sleep(nanoseconds: pulseDelay)
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeOut(duration: 0.20)) {
-                    proxy.scrollTo(scrollId, anchor: .center)
-                }
-            }
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.65)) {
-                highlightedEntryId = target
-            }
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.4)) {
-                if highlightedEntryId == target { highlightedEntryId = nil }
-            }
-        }
-    }
-
-    private func jumpToEntryId(_ eid: String, expectedAgentId: String? = nil, pushStartedAt: Date? = nil) async {
-        let targetAgent = expectedAgentId ?? agentId
-        guard !Task.isCancelled, !vm.isLoading, vm.agentId == agentId, agentId == targetAgent else { return }
-        if !vm.visibleEntries.contains(where: { $0.id == eid }) {
-            var pages = 0
-            while !vm.visibleEntries.contains(where: { $0.id == eid }), vm.nextBeforeSeq != nil, pages < 12 {
-                guard !Task.isCancelled, vm.agentId == agentId, agentId == targetAgent else { return }
-                await vm.loadOlderPage()
-                pages += 1
-            }
-            try? await Task.sleep(nanoseconds: 120_000_000)
-        }
-        guard !Task.isCancelled, !vm.isLoading, vm.agentId == agentId, agentId == targetAgent else { return }
-        if vm.visibleEntries.contains(where: { $0.id == eid }) {
-            if let pushStartedAt {
-                let pushSettleSeconds = 0.35
-                let elapsed = Date().timeIntervalSince(pushStartedAt)
-                let remainingPushNs = UInt64(max(0, pushSettleSeconds - elapsed) * 1_000_000_000)
-                jumpPulseDelayNs = remainingPushNs + 280_000_000
-            } else {
-                jumpPulseDelayNs = 0
-            }
-            jumpTargetId = eid
-        } else {
-            session.showToast(L10n.t("未找到该消息", "Message not found"))
-        }
-    }
-
-    private func stepFind(delta: Int) {
-        let matches = findMatches
-        guard !matches.isEmpty else { return }
-        let next = (findMatchIndex + delta + matches.count) % matches.count
-        findMatchIndex = next
-        let target = matches[next]
-        Task { await jumpToFindMatch(target) }
-    }
-
-    private func jumpToFindMatch(_ match: ChatFindMatch) async {
-        await jumpToEntryId(match.entryId)
-    }
-
-    // MARK: - Long-press message overlay (`MessageLiftMenu`)
-
-    @ViewBuilder
-    private var messageOverlay: some View {
-        if let id = overlayEntryId, let entry = vm.entry(withId: id) {
-            let text = entry.content?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let deletable = TranscriptNormaliser.isDeletable(entry)
-            let isUser = entry.role == "user" || entry.kind == "user-attachment"
-            let failed = entry.localSendStatus == .failed
-            let pending = entry.localSendStatus == .sending
-
-            MessageActionOverlay(
-                entry: entry,
-                myReactorId: vm.myReactorId,
-                actions: MessageOverlayActions(
-                    canReply: deletable && !failed && !pending,
-                    canMarkUnread: entry.localSendStatus == nil,
-                    canBranchThread: entry.localSendStatus == nil && deletable && agent?.isGroup != true,
-                    canCopy: !text.isEmpty,
-                    canSelectText: !text.isEmpty,
-                    canOpenFullScreen: !text.isEmpty,
-                    canReadAloud: !isUser && !text.isEmpty,
-                    canEdit: isUser && !text.isEmpty && entry.localSendStatus == nil,
-                    canRegenerate: !isUser && entry.localSendStatus == nil && deletable,
-                    canResend: failed,
-                    canCancelSend: failed || pending,
-                    canSelect: deletable && !failed && !pending,
-                    canDelete: deletable && !failed && !pending,
-                    canReact: entry.localSendStatus == nil,
-                    onReact: { emoji in Task { await vm.toggleReaction(entryId: entry.id, emoji: emoji) } },
-                    onReply: {
-                        vm.quoteEntry(entry)
-                        composerFocused = true
-                    },
-                    onMarkUnread: {
-                        Task { await vm.markAsUnread(from: entry) }
-                    },
-                    onBranchThread: {
-                        Task {
-                            if let branched = await vm.branchConversation(toEntryId: entry.id) {
-                                session.openAgent(branched.id)
-                            }
-                        }
-                    },
-                    onCopy: {
-                        UIPasteboard.general.string = entry.content ?? ""
-                        session.showToast(L10n.t("已复制", "Copied"))
-                    },
-                    onSelectText: {
-                        selectTextContent = entry.content ?? ""
-                    },
-                    onOpenFullScreen: {
-                        fullScreenReaderEntry = entry
-                    },
-                    onReadAloud: { Task { await vm.readAloud(entry.content ?? "") } },
-                    onEdit: {
-                        editingEntry = entry
-                        vm.composerText = entry.content ?? ""
-                        composerFocused = true
-                    },
-                    onRegenerate: {
-                        Task { _ = await vm.regenerateMessage(entryId: entry.id) }
-                    },
-                    onResend: { Task { await vm.retryFailedEntry(entry) } },
-                    onCancelSend: { Task { await vm.cancelFailedEntry(entry) } },
-                    onSelect: { vm.enterMultiSelect(initialId: entry.id) },
-                    onDelete: {
-                        singleDeleteCandidate = entry
-                    }
-                ),
-                sourceFrame: rowFrameRegistry.frames[entry.id],
-                holdDragLocation: holdOverlayDragPoint,
-                holdEndedNonce: holdOverlayEndedNonce,
-                onDismiss: {
-                    holdOverlayDragPoint = nil
-                    overlayEntryId = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                        if overlayEntryId == nil {
-                            liftedHiddenEntryId = nil
-                        }
-                    }
-                }
-            ) {
-                overlayPreviewRow(for: entry)
-            }
-            .transition(.opacity)
-            .zIndex(50)
-        }
-    }
-
-    @ViewBuilder
-    private func overlayPreviewRow(for entry: TranscriptEntry) -> some View {
-        let speakerAgent = entry.author.flatMap { session.home.agent(for: $0.id) }
-            ?? entry.senderName.flatMap { name in session.home.agents.first { $0.name == name } }
-        let isGroup = agent?.isGroup ?? false
+    @inline(never)
+    private func makeRowPayload() -> TranscriptRowPayload {
+        let vm = controller.vm
+        let ui = controller.ui
+        let entry = input.renderItem.representativeEntry
+        let speakerAgent = entry.author.flatMap { controller.session.home.agent(for: $0.id) }
+            ?? entry.senderName.flatMap { name in controller.session.home.agents.first { $0.name == name } }
+        let isGroup = controller.agent?.isGroup ?? false
         let quotedEntry = entry.replyTo.flatMap { vm.entry(withId: $0) }
-        let knownBots = session.home.agents.filter { !$0.isHiddenFromSidebar }
+        let activeMatch = controller.activeFindMatch
 
-        TranscriptRowView(
+        return TranscriptRowPayload(
             entry: entry,
-            agent: agent,
+            agent: controller.agent,
             authorAgent: speakerAgent,
             quotedEntry: quotedEntry,
-            knownBots: knownBots,
-            knownBotsHash: Self.computeKnownBotsHash(knownBots),
-            globalStyle: session.globalAvatarStyle,
+            knownBots: input.knownBots,
+            knownBotsHash: input.knownBotsHash,
+            globalStyle: controller.session.globalAvatarStyle,
             isGroup: isGroup,
-            isFirstInRun: true,
-            isLastInRun: true,
-            showGroupAuthor: isGroup && entry.role != "user",
+            isFirstInRun: firstInRun,
+            isLastInRun: lastInRun,
+            showGroupAuthor: input.showGroupAuthor,
             toolResult: entry.toolCallId.flatMap { vm.toolResultsByCallId[$0] },
-            pendingApprovalsCount: 0,
-            isResolvingApproval: false,
-            approvalError: nil,
-            isMultiSelect: false,
-            isSelected: false,
-            timestampPeekOffset: 0,
-            findQuery: "",
-            isActiveFindEntry: false,
-            activeFindOccurrence: 0,
-            animateEntrance: false,
+            pendingApprovalsCount: input.pendingApprovalsCount,
+            isResolvingApproval: vm.resolvingApprovalIds.contains(entry.id),
+            approvalError: vm.approvalErrorByEntryId[entry.id],
+            isMultiSelect: vm.isMultiSelectMode,
+            isSelected: vm.selectedIds.contains(entry.id),
+            timestampPeekOffset: ui.timestampPeekOffset,
+            swipeReplyOffsetX: ui.swipeReplyEntryId == entry.id ? ui.swipeReplyOffset : 0,
+            gestureCoordinator: ui.gestureCoordinator,
+            findQuery: ui.showFindBar ? ui.findQuery : "",
+            isActiveFindEntry: activeMatch?.entryId == entry.id,
+            activeFindOccurrence: activeMatch?.entryId == entry.id ? activeMatch?.occurrenceInEntry ?? 0 : 0,
+            animateEntrance: ui.settledTracker.hasSeeded && !ui.settledTracker.ids.contains(entry.id),
             vm: vm,
-            http: session.http,
-            onEntranceAnimated: {},
-            onToggleSelect: {},
-            onQuote: {},
-            onTapReplyQuote: { _ in },
-            onDoubleTapHeart: {},
-            onTapMemberAvatar: { _ in },
-            onTapBotChip: { _ in },
-            onOpenDeepLink: { _ in },
-            onTableDragActive: { _ in },
-            onMediaDragActive: { _ in },
-            onOpenExchange: { _ in },
-            onOpenVoiceReceipt: { _ in },
+            http: controller.session.http,
             myReactorId: vm.myReactorId,
-            isHighlighted: false,
-            onToggleReaction: { _ in },
-            onLongPress: {},
-            onHoldDragChanged: { _ in },
-            onHoldDragEnded: {},
-            onRetryFailed: {},
-            onCancelSending: {},
-            onResolveApproval: { _ in false },
-            onResolveAllApprovals: { _ in },
-            onExpireApproval: {},
-            onOpenApprovalDetail: { _ in },
-            onRespondWidget: { _ in false },
-            onDismissWidget: { false },
-            onSubmitForm: { _ in false },
-            onTakeOverComputer: {},
-            onOpenImage: { _, _ in },
-            onCopyUrlToast: {}
+            isHighlighted: ui.highlightedEntryId == entry.id,
+            actions: controller.rowActions
         )
-        .authorTintScope(speaker: speakerAgent, enabled: isGroup)
-        .allowsHitTesting(false)
     }
 
-    // MARK: - Top Bars
+    var body: some View {
+        TranscriptRowView(data: makeRowPayload())
+            .equatable()
+            .opacity(controller.ui.liftedHiddenEntryId == input.entryId ? 0 : 1)
+            .id(input.entryId)
+    }
+}
 
-    private func chatHeader(palette p: RokBotPalette) -> some View {
+private struct ChatUnreadDividerView: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.botTint) private var botTint
+
+    var body: some View {
+        let p = RokBotPalette.forScheme(scheme)
+        let color = botTint.enabled ? botTint.strong : p.blueAccent
+        HStack(spacing: 10) {
+            Rectangle().fill(color.opacity(0.6)).frame(height: 1)
+            Text(L10n.t("新消息", "NEW"))
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(color)
+            Rectangle().fill(color.opacity(0.6)).frame(height: 1)
+        }
+        .padding(.vertical, 6)
+    }
+}
+
+private struct ChatQueuedDividerView: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let p = RokBotPalette.forScheme(scheme)
+        HStack(spacing: 10) {
+            Rectangle().fill(p.warning.opacity(0.45)).frame(height: 1)
+            Text(L10n.t("排队中", "QUEUED"))
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundStyle(p.warning)
+            Rectangle().fill(p.warning.opacity(0.45)).frame(height: 1)
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+// MARK: - Top Bar, Jump Pills, Progress Popovers & Message Overlay Hosts
+
+private struct ChatMultiSelectHeaderView: View {
+    let controller: ChatScreenController
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let p = RokBotPalette.forScheme(scheme)
+        let vm = controller.vm
+        HStack(spacing: 12) {
+            CircleIconButton(systemName: "xmark", accessibilityLabel: L10n.t("取消多选", "Cancel selection")) {
+                vm.exitMultiSelect()
+            }
+            Text(L10n.t("已选 \(vm.selectedIds.count) 条", "\(vm.selectedIds.count) selected"))
+                .font(.system(size: 17, weight: .bold))
+                .foregroundStyle(p.textPrimary)
+            Spacer()
+            Button(L10n.t("全选", "Select all")) {
+                vm.selectAllDeletable()
+            }
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(p.blueAccent)
+
+            CircleIconButton(systemName: "trash", accessibilityLabel: L10n.t("删除", "Delete"), tint: p.danger) {
+                controller.presentations.showDeleteConfirm = true
+            }
+            .disabled(vm.selectedIds.isEmpty)
+        }
+        .padding(.horizontal, RokBotPad.headerHorizontal)
+        .padding(.vertical, RokBotPad.headerVertical)
+    }
+}
+
+private struct ChatJumpToUnreadHostView: View {
+    let controller: ChatScreenController
+    let palette: RokBotPalette
+
+    var body: some View {
+        let ui = controller.ui
+        let vm = controller.vm
+        ChatJumpToUnreadPill(
+            scrollHUD: ui.scrollHUD,
+            isPinnedToBottom: ui.isPinnedToBottom,
+            anchorVisible: controller.canShowJumpToUnreadAnchor && vm.firstNewEntryId != nil,
+            palette: palette
+        ) {
+            if let targetId = vm.firstNewEntryId {
+                ui.seenUnreadAnchorKey = "\(controller.agentId)::\(targetId)"
+                ui.isPinnedToBottom = false
+                vm.isReaderPinnedToBottom = false
+                ui.jumpTargetId = "unread-divider"
+                ui.autoJumpedUnreadId = targetId
+            }
+        }
+    }
+}
+
+private struct ChatTopBarHostView: View {
+    let controller: ChatScreenController
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let p = RokBotPalette.forScheme(scheme)
+        let ui = controller.ui
+        let vm = controller.vm
+        let session = controller.session
+        if !vm.isMultiSelectMode {
+            VStack(spacing: 0) {
+                ChatHeaderBarView(controller: controller, palette: p, scheme: scheme)
+                    .padding(.bottom, 12)
+                    .background(
+                        LinearGradient(
+                            gradient: Gradient(stops: [
+                                .init(color: p.bgPaper.opacity(0.98), location: 0.0),
+                                .init(color: p.bgPaper.opacity(0.92), location: 0.56),
+                                .init(color: p.bgPaper.opacity(0.56), location: 0.80),
+                                .init(color: p.bgPaper.opacity(0.0), location: 1.0)
+                            ]),
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .ignoresSafeArea(edges: .top)
+                        .allowsHitTesting(false)
+                    )
+
+                if let nudge = session.activeVoiceCallNudge,
+                   !(session.voiceCall.isCallActive && (session.voiceCallAgentId == nudge.agentId || session.voiceCall.activeAgentId == nudge.agentId || (nudge.callId != nil && session.voiceCall.activeCallId == nudge.callId))) {
+                    ChatVoiceCallNudgeBannerView(nudge: nudge, session: session, palette: p)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 4)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                if ui.showFindBar {
+                    ChatFindBar(
+                        query: Binding(get: { ui.findQuery }, set: { ui.findQuery = $0 }),
+                        currentIndex: ui.findMatchIndex,
+                        totalMatches: controller.findMatches.count,
+                        isSearchingOlder: ui.isFindingRemote,
+                        onStepPrevious: { controller.stepFind(delta: 1) },
+                        onStepNext: { controller.stepFind(delta: -1) },
+                        onClose: {
+                            ui.showFindBar = false
+                            ui.findQuery = ""
+                            ui.findMatchIndex = 0
+                        }
+                    )
+                }
+
+                ChatJumpToUnreadHostView(controller: controller, palette: p)
+            }
+            .zIndex(15)
+        }
+    }
+}
+
+private struct ChatHeaderBarView: View {
+    let controller: ChatScreenController
+    let palette: RokBotPalette
+    private var p: RokBotPalette { palette }
+    let scheme: ColorScheme
+
+    var body: some View {
         let controlH: CGFloat = 46
-        return HStack(spacing: 8) {
-            // Back pill with unread badge count (46pt frosted glass matching Android ChatTopBar)
+        let agent = controller.agent
+        let session = controller.session
+        let otherUnread = controller.otherUnreadCount
+        HStack(spacing: 8) {
             Button {
                 RokBotHaptics.lightClick()
-                onBack()
+                controller.onBack()
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundStyle(p.textPrimary)
-                    if otherUnreadCount > 0 {
-                        Text("\(otherUnreadCount)")
+                    if otherUnread > 0 {
+                        Text("\(otherUnread)")
                             .font(.system(size: 12.5, weight: .bold).monospacedDigit())
                             .foregroundStyle(p.accentText)
                             .padding(.horizontal, 6)
@@ -2352,7 +2873,7 @@ private struct ChatContentView: View {
                             .clipShape(Capsule())
                     }
                 }
-                .padding(.horizontal, otherUnreadCount > 0 ? 11 : 0)
+                .padding(.horizontal, otherUnread > 0 ? 11 : 0)
                 .frame(minWidth: controlH, minHeight: controlH)
                 .rokBotGlassPill(in: Capsule(), palette: p, scheme: scheme)
             }
@@ -2363,7 +2884,7 @@ private struct ChatContentView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    onOpenDetail(agentId)
+                    controller.onOpenDetail(controller.agentId)
                 } label: {
                     HStack(spacing: 8) {
                         if let agent {
@@ -2371,14 +2892,14 @@ private struct ChatContentView: View {
                                 agent: agent,
                                 members: session.home.memberAvatars(for: agent),
                                 size: 32,
-                                showRunningDot: isAgentActiveRunning,
+                                showRunningDot: controller.isAgentActiveRunning,
                                 globalStyle: session.globalAvatarStyle,
                                 http: session.http,
-                                livingState: headerBotLivingState
+                                livingState: controller.headerBotLivingState
                             )
                         }
                         VStack(alignment: .leading, spacing: 0) {
-                            Text(agent?.name ?? agentId)
+                            Text(agent?.name ?? controller.agentId)
                                 .font(.system(size: 17, weight: .semibold))
                                 .foregroundStyle(p.textPrimary)
                                 .lineLimit(1)
@@ -2398,8 +2919,8 @@ private struct ChatContentView: View {
                 }
                 .buttonStyle(RokBotTactileButtonStyle())
 
-                if shouldShowTaskCapsule {
-                    taskProgressCapsuleButton(palette: p)
+                if controller.shouldShowTaskCapsule {
+                    ChatTaskProgressCapsuleButton(controller: controller, palette: p, scheme: scheme)
                         .transition(.scale(scale: 0.92).combined(with: .opacity))
                 }
             }
@@ -2408,19 +2929,19 @@ private struct ChatContentView: View {
 
             PluginSlotRenderer(
                 slot: PluginSlotLocation.chatHeaderActions,
-                agentId: agentId,
+                agentId: controller.agentId,
                 session: session,
                 compact: true,
-                onInsertText: { insertPluginText($0) }
+                onInsertText: { controller.insertPluginText($0) }
             )
 
             if session.isVoiceCallPresented && !session.isVoiceCallExpanded {
                 ChatHeaderCallTimerPill(session: session)
             } else if agent?.isGroup != true {
-                let isCallingThisBot = session.isVoiceCallPresented && session.voiceCallAgentId == agentId
+                let isCallingThisBot = session.isVoiceCallPresented && session.voiceCallAgentId == controller.agentId
                 Button {
                     RokBotHaptics.lightClick()
-                    session.startVoiceCall(agentId: agentId)
+                    session.startVoiceCall(agentId: controller.agentId)
                 } label: {
                     Image(systemName: "phone.fill")
                         .font(.system(size: 21, weight: .medium))
@@ -2441,17 +2962,25 @@ private struct ChatContentView: View {
         .padding(.horizontal, RokBotPad.headerHorizontal)
         .padding(.vertical, 8)
     }
+}
 
-    private func taskProgressCapsuleButton(palette p: RokBotPalette) -> some View {
+private struct ChatTaskProgressCapsuleButton: View {
+    let controller: ChatScreenController
+    let palette: RokBotPalette
+    private var p: RokBotPalette { palette }
+    let scheme: ColorScheme
+
+    var body: some View {
+        let presentations = controller.presentations
         Button {
             RokBotHaptics.tick()
             withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                showActivityProgressPopover = false
-                showTaskProgressCard.toggle()
+                presentations.showActivityProgressPopover = false
+                presentations.showTaskProgressCard.toggle()
             }
         } label: {
             HStack(spacing: 6) {
-                if isAgentActiveRunning || hasActiveBackgroundWorkers {
+                if controller.isAgentActiveRunning || controller.hasActiveBackgroundWorkers {
                     ProgressView()
                         .scaleEffect(0.72)
                         .tint(p.textPrimary)
@@ -2462,11 +2991,11 @@ private struct ChatContentView: View {
                         .foregroundStyle(p.success)
                 }
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(resolvedTaskHeadline)
+                    Text(controller.resolvedTaskHeadline)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(p.textPrimary)
                         .lineLimit(1)
-                    Text(resolvedTaskSubtitle)
+                    Text(controller.resolvedTaskSubtitle)
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(p.textSecondary)
                         .lineLimit(1)
@@ -2474,7 +3003,7 @@ private struct ChatContentView: View {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(p.textMuted)
-                    .rotationEffect(.degrees(showTaskProgressCard ? 180 : 0))
+                    .rotationEffect(.degrees(presentations.showTaskProgressCard ? 180 : 0))
             }
             .padding(.horizontal, 10)
             .frame(height: 46)
@@ -2484,12 +3013,188 @@ private struct ChatContentView: View {
         .buttonStyle(RokBotTactileButtonStyle())
         .accessibilityLabel(L10n.t("任务进度", "Task progress"))
     }
+}
 
-    private func activityProgressPopover(palette p: RokBotPalette) -> some View {
-        let ap = resolvedActiveProgress
+private struct ChatVoiceCallNudgeBannerView: View {
+    let nudge: VoiceCallNudge
+    let session: AppSessionViewModel
+    let palette: RokBotPalette
+    private var p: RokBotPalette { palette }
+
+    var body: some View {
+        let targetName = session.home.agent(for: nudge.agentId)?.name ?? nudge.agentId
+        let bannerText = (nudge.label?.isEmpty == false)
+            ? nudge.label!
+            : L10n.t("加入与 \(targetName) 的语音通话", "Join Voice Call with \(targetName)")
+
+        HStack(spacing: 10) {
+            Image(systemName: "phone.wave.2.fill")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 28, height: 28)
+                .background(p.blueAccent)
+                .clipShape(Circle())
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(bannerText)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(p.textPrimary)
+                    .lineLimit(1)
+                if let reason = nudge.reason, !reason.isEmpty {
+                    Text(reason)
+                        .font(.system(size: 11))
+                        .foregroundStyle(p.textSecondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                RokBotHaptics.confirm()
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                    session.joinVoiceCallFromNudge(nudge)
+                }
+            } label: {
+                Text(L10n.t("加入语音通话", "Join Voice Call"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(p.blueAccent)
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                RokBotHaptics.tick()
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                    session.dismissVoiceCallNudge()
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(p.textMuted)
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.t("忽略提示", "Dismiss"))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(p.isDark ? Color(rokHex: "#1F1F1F").opacity(0.94) : Color.white.opacity(0.95), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(p.blueAccent.opacity(0.32), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.10), radius: 8, y: 3)
+        .animation(.spring(response: 0.34, dampingFraction: 0.82), value: session.activeVoiceCallNudge?.id)
+    }
+}
+
+private struct ChatJumpToBottomHostView: View {
+    let controller: ChatScreenController
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let p = RokBotPalette.forScheme(scheme)
+        let vm = controller.vm
+        let ui = controller.ui
+        ChatJumpToBottomPill(
+            scrollHUD: ui.scrollHUD,
+            unreadBelowCount: vm.unreadBelowCount,
+            isMultiSelectMode: vm.isMultiSelectMode,
+            measuredBottomDockHeight: ui.measuredBottomDockHeight,
+            hasFloatingComposerOverlay: controller.hasFloatingComposerOverlay,
+            palette: p,
+            scheme: scheme,
+            onJumpUnread: {
+                if let firstId = vm.firstArrivalEntryId,
+                   vm.visibleEntries.contains(where: { $0.id == firstId }) {
+                    ui.jumpTargetId = firstId
+                    vm.resetUnreadBelow()
+                } else {
+                    vm.resetUnreadBelow()
+                    ui.forceScrollTrigger += 1
+                }
+            },
+            onJumpBottom: {
+                ui.forceScrollTrigger += 1
+            }
+        )
+        .zIndex(14)
+    }
+}
+
+private struct ChatProgressPopoversHostView: View {
+    let controller: ChatScreenController
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let p = RokBotPalette.forScheme(scheme)
+        let presentations = controller.presentations
+        Group {
+            if presentations.showTaskProgressCard && controller.shouldShowTaskCapsule {
+                Color.black.opacity(0.001)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            presentations.showTaskProgressCard = false
+                        }
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        ChatTaskProgressCardView(controller: controller, palette: p, showControlActions: true)
+                            .padding(.top, 60)
+                            .padding(.trailing, 14)
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .zIndex(20)
+            }
+
+            if presentations.showActivityProgressPopover && controller.ui.showInTranscriptActivity {
+                Color.black.opacity(0.001)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            presentations.showActivityProgressPopover = false
+                        }
+                    }
+                    .overlay(alignment: .bottomLeading) {
+                        ChatActivityProgressPopoverView(controller: controller, palette: p)
+                            .padding(.leading, 14)
+                            .padding(.bottom, controller.ui.measuredBottomDockHeight + 14)
+                            .task(id: "\(controller.agentId)-\(presentations.showActivityProgressPopover)") {
+                                while !Task.isCancelled && presentations.showActivityProgressPopover {
+                                    if let proj = await controller.session.http.getSessionProjection(agentId: controller.agentId) {
+                                        presentations.sessionProjection = proj
+                                        if !controller.isAgentActiveRunning && !controller.hasActiveBackgroundWorkers && !proj.isRunning {
+                                            break
+                                        }
+                                    } else if !controller.isAgentActiveRunning && !controller.hasActiveBackgroundWorkers {
+                                        break
+                                    }
+                                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                                }
+                            }
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .zIndex(20)
+            }
+        }
+    }
+}
+
+private struct ChatActivityProgressPopoverView: View {
+    let controller: ChatScreenController
+    let palette: RokBotPalette
+    private var p: RokBotPalette { palette }
+
+    var body: some View {
+        let ap = controller.resolvedActiveProgress
+        let proj = controller.presentations.sessionProjection
         let nowMs = Date().timeIntervalSince1970 * 1000
         let subagents: [SessionProjectionSubagent] = {
-            if let fromProj = sessionProjection?.activeSubagents, !fromProj.isEmpty {
+            if let fromProj = proj?.activeSubagents, !fromProj.isEmpty {
                 return Array(fromProj.prefix(8))
             }
             return (ap?.workersPreview ?? [])
@@ -2507,7 +3212,7 @@ private struct ChatContentView: View {
                 }
         }()
         let jobs: [SessionProjectionBackgroundJob] = {
-            if let fromProj = sessionProjection?.backgroundJobs, !fromProj.isEmpty {
+            if let fromProj = proj?.backgroundJobs, !fromProj.isEmpty {
                 return fromProj.filter { $0.status == "running" }
             }
             return (ap?.workersPreview ?? [])
@@ -2521,22 +3226,21 @@ private struct ChatContentView: View {
                     )
                 }
         }()
-        let planStatus = sessionProjection?.plan?.status ?? ap?.planStatus
-        let planTitle = (sessionProjection?.plan?.title).flatMap { $0.isEmpty ? nil : $0 } ?? ap?.planTitle
-        let goalStatus = sessionProjection?.goal?.status ?? ap?.goalStatus
-        let goalObjective = (sessionProjection?.goal?.objective).flatMap { $0.isEmpty ? nil : $0 } ?? ap?.goalObjective
-        let goalRound = sessionProjection?.goal?.roundsCompleted ?? ap?.goalRound ?? 0
-        let goalMaxRounds = sessionProjection?.goal?.maxRounds ?? ap?.goalMaxRounds
-        let touchedFilesCount = sessionProjection?.touchedFilesCount ?? ap?.touchedFilesCount ?? 0
-        let lastVerificationPassed = sessionProjection?.lastVerificationPassed ?? ap?.lastVerificationPassed
+        let planStatus = proj?.plan?.status ?? ap?.planStatus
+        let planTitle = (proj?.plan?.title).flatMap { $0.isEmpty ? nil : $0 } ?? ap?.planTitle
+        let goalStatus = proj?.goal?.status ?? ap?.goalStatus
+        let goalObjective = (proj?.goal?.objective).flatMap { $0.isEmpty ? nil : $0 } ?? ap?.goalObjective
+        let goalRound = proj?.goal?.roundsCompleted ?? ap?.goalRound ?? 0
+        let goalMaxRounds = proj?.goal?.maxRounds ?? ap?.goalMaxRounds
+        let touchedFilesCount = proj?.touchedFilesCount ?? ap?.touchedFilesCount ?? 0
+        let lastVerificationPassed = proj?.lastVerificationPassed ?? ap?.lastVerificationPassed
 
-        let hasMainStep = isAgentActiveRunning && (activityDisplayTool != nil || ap?.liveStepIndex != nil)
+        let hasMainStep = controller.isAgentActiveRunning && (controller.ui.activityDisplayTool != nil || ap?.liveStepIndex != nil)
         let hasPlan = (planStatus?.isEmpty == false) && planStatus != "inactive"
         let hasGoal = goalStatus == "active" || goalStatus == "paused" || goalStatus == "blocked"
         let hasAnySection = hasMainStep || !subagents.isEmpty || !jobs.isEmpty || hasPlan || hasGoal
 
-        return VStack(alignment: .leading, spacing: 10) {
-            // Header row matching Desktop BotActivityRow
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 ProgressView()
                     .scaleEffect(0.68)
@@ -2549,12 +3253,11 @@ private struct ChatContentView: View {
                 Spacer(minLength: 0)
             }
 
-            // Main thread live step
             if hasMainStep {
                 let stepIdx = max(1, ap?.liveStepIndex ?? 1)
                 let stepTitle: String = {
                     if let step = ap?.currentStep, !step.isEmpty { return step }
-                    if let tool = activityDisplayTool ?? ap?.liveStepToolName, !tool.isEmpty { return tool }
+                    if let tool = controller.ui.activityDisplayTool ?? ap?.liveStepToolName, !tool.isEmpty { return tool }
                     return L10n.t("执行中", "Running")
                 }()
                 VStack(alignment: .leading, spacing: 3) {
@@ -2587,7 +3290,6 @@ private struct ChatContentView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
-            // Background tasks (subagents + background jobs)
             if !subagents.isEmpty || !jobs.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(L10n.t("后台任务", "Background Tasks"))
@@ -2652,104 +3354,19 @@ private struct ChatContentView: View {
                 }
             }
 
-            // Plan compact card
-            if hasPlan {
-                HStack(spacing: 8) {
-                    Text(planTitle ?? L10n.t("执行计划", "Plan"))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(p.textPrimary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if planStatus == "awaiting_approval" {
-                        Button {
-                            Task {
-                                activityActionBusy = "plan-approve"
-                                _ = await session.http.resolvePlanMode(agentId: agentId, decision: "approve")
-                                if let proj = await session.http.getSessionProjection(agentId: agentId) {
-                                    sessionProjection = proj
-                                }
-                                activityActionBusy = nil
-                            }
-                        } label: {
-                            Text(L10n.t("批准", "Approve"))
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(p.accent)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(activityActionBusy == "plan-approve")
-
-                        Button {
-                            Task {
-                                activityActionBusy = "plan-reject"
-                                _ = await session.http.resolvePlanMode(agentId: agentId, decision: "reject")
-                                if let proj = await session.http.getSessionProjection(agentId: agentId) {
-                                    sessionProjection = proj
-                                }
-                                activityActionBusy = nil
-                            }
-                        } label: {
-                            Text(L10n.t("驳回", "Reject"))
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(p.textSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(p.borderSubtle, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(activityActionBusy == "plan-reject")
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(p.bgCard.opacity(0.65))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(p.borderSubtle, lineWidth: 1))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-
-            // Goal compact card
-            if hasGoal {
-                let isGoalActive = goalStatus == "active"
-                let action = isGoalActive ? "pause" : "resume"
-                HStack(spacing: 8) {
-                    Text(goalMaxRounds.map { $0 > 0 ? "\(goalObjective ?? L10n.t("长期目标", "Goal"))  \(goalRound)/\($0)" : (goalObjective ?? L10n.t("长期目标", "Goal")) } ?? (goalObjective ?? L10n.t("长期目标", "Goal")))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(p.textPrimary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Button {
-                        Task {
-                            activityActionBusy = "goal-\(action)"
-                            _ = await session.http.controlAgentGoal(agentId: agentId, action: action)
-                            if let proj = await session.http.getSessionProjection(agentId: agentId) {
-                                sessionProjection = proj
-                            }
-                            activityActionBusy = nil
-                        }
-                    } label: {
-                        Text(isGoalActive ? L10n.t("暂停", "Pause") : L10n.t("恢复", "Resume"))
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(isGoalActive ? p.textPrimary : p.accent)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(isGoalActive ? Color.clear : p.accent.opacity(0.14))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .stroke(isGoalActive ? p.borderSubtle : Color.clear, lineWidth: 1)
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(activityActionBusy == "goal-\(action)")
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(p.bgCard.opacity(0.65))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(p.borderSubtle, lineWidth: 1))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            if hasPlan || hasGoal {
+                ChatActivityPlanGoalView(
+                    controller: controller,
+                    hasPlan: hasPlan,
+                    planStatus: planStatus,
+                    planTitle: planTitle,
+                    hasGoal: hasGoal,
+                    goalStatus: goalStatus,
+                    goalObjective: goalObjective,
+                    goalRound: goalRound,
+                    goalMaxRounds: goalMaxRounds,
+                    palette: p
+                )
             }
 
             if !hasAnySection {
@@ -2781,16 +3398,143 @@ private struct ChatContentView: View {
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(p.border, lineWidth: 1))
         .shadow(color: p.shadowAmbient.opacity(1.6), radius: 14, y: 6)
     }
+}
 
-    private func taskProgressCard(palette p: RokBotPalette, showControlActions: Bool = true) -> some View {
-        let progress = resolvedActiveProgress
-        let isEffectivelyActive = isAgentActiveRunning || hasActiveBackgroundWorkers
-        let hasOpenRatio = (progress?.total ?? 0) > 0 && (!hasActiveBackgroundWorkers || (progress?.done ?? 0) < (progress?.total ?? 0))
-        let fraction: Double? = (hasActiveBackgroundWorkers && !hasOpenRatio) ? nil : progress?.progressFraction
+private struct ChatActivityPlanGoalView: View {
+    let controller: ChatScreenController
+    let hasPlan: Bool
+    let planStatus: String?
+    let planTitle: String?
+    let hasGoal: Bool
+    let goalStatus: String?
+    let goalObjective: String?
+    let goalRound: Int
+    let goalMaxRounds: Int?
+    let palette: RokBotPalette
+    private var p: RokBotPalette { palette }
+
+    var body: some View {
+        let presentations = controller.presentations
+        VStack(alignment: .leading, spacing: 8) {
+            if hasPlan {
+                HStack(spacing: 8) {
+                    Text(planTitle ?? L10n.t("执行计划", "Plan"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(p.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if planStatus == "awaiting_approval" {
+                        Button {
+                            Task {
+                                presentations.activityActionBusy = "plan-approve"
+                                _ = await controller.session.http.resolvePlanMode(agentId: controller.agentId, decision: "approve")
+                                if let proj = await controller.session.http.getSessionProjection(agentId: controller.agentId) {
+                                    presentations.sessionProjection = proj
+                                }
+                                presentations.activityActionBusy = nil
+                            }
+                        } label: {
+                            Text(L10n.t("批准", "Approve"))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(p.accent)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(presentations.activityActionBusy == "plan-approve")
+
+                        Button {
+                            Task {
+                                presentations.activityActionBusy = "plan-reject"
+                                _ = await controller.session.http.resolvePlanMode(agentId: controller.agentId, decision: "reject")
+                                if let proj = await controller.session.http.getSessionProjection(agentId: controller.agentId) {
+                                    presentations.sessionProjection = proj
+                                }
+                                presentations.activityActionBusy = nil
+                            }
+                        } label: {
+                            Text(L10n.t("驳回", "Reject"))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(p.textSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(p.borderSubtle, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(presentations.activityActionBusy == "plan-reject")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(p.bgCard.opacity(0.65))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(p.borderSubtle, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            if hasGoal {
+                let isGoalActive = goalStatus == "active"
+                let action = isGoalActive ? "pause" : "resume"
+                HStack(spacing: 8) {
+                    Text(goalMaxRounds.map { $0 > 0 ? "\(goalObjective ?? L10n.t("长期目标", "Goal"))  \(goalRound)/\($0)" : (goalObjective ?? L10n.t("长期目标", "Goal")) } ?? (goalObjective ?? L10n.t("长期目标", "Goal")))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(p.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button {
+                        Task {
+                            presentations.activityActionBusy = "goal-\(action)"
+                            _ = await controller.session.http.controlAgentGoal(agentId: controller.agentId, action: action)
+                            if let proj = await controller.session.http.getSessionProjection(agentId: controller.agentId) {
+                                presentations.sessionProjection = proj
+                            }
+                            presentations.activityActionBusy = nil
+                        }
+                    } label: {
+                        Text(isGoalActive ? L10n.t("暂停", "Pause") : L10n.t("恢复", "Resume"))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(isGoalActive ? p.textPrimary : p.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(isGoalActive ? Color.clear : p.accent.opacity(0.14))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(isGoalActive ? p.borderSubtle : Color.clear, lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(presentations.activityActionBusy == "goal-\(action)")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(p.bgCard.opacity(0.65))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(p.borderSubtle, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+        }
+    }
+}
+
+private struct ChatTaskProgressCardView: View {
+    let controller: ChatScreenController
+    let palette: RokBotPalette
+    private var p: RokBotPalette { palette }
+    let showControlActions: Bool
+    @Environment(\.botTint) private var botTint
+
+    var body: some View {
+        let progress = controller.resolvedActiveProgress
+        let hasBg = controller.hasActiveBackgroundWorkers
+        let isRunning = controller.isAgentActiveRunning
+        let isEffectivelyActive = isRunning || hasBg
+        let hasOpenRatio = (progress?.total ?? 0) > 0 && (!hasBg || (progress?.done ?? 0) < (progress?.total ?? 0))
+        let fraction: Double? = (hasBg && !hasOpenRatio) ? nil : progress?.progressFraction
         let steps = progress?.steps ?? []
         let previewWorkers = progress?.workersPreview ?? []
 
-        return VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 if isEffectivelyActive {
                     ProgressView()
@@ -2801,7 +3545,7 @@ private struct ChatContentView: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(p.success)
                 }
-                Text(showControlActions ? (progress?.cardTitle ?? resolvedTaskHeadline) : resolvedTaskHeadline)
+                Text(showControlActions ? (progress?.cardTitle ?? controller.resolvedTaskHeadline) : controller.resolvedTaskHeadline)
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(p.textPrimary)
                     .lineLimit(2)
@@ -2809,9 +3553,9 @@ private struct ChatContentView: View {
                 Button {
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
                         if showControlActions {
-                            showTaskProgressCard = false
+                            controller.presentations.showTaskProgressCard = false
                         } else {
-                            showActivityProgressPopover = false
+                            controller.presentations.showActivityProgressPopover = false
                         }
                     }
                 } label: {
@@ -2918,7 +3662,7 @@ private struct ChatContentView: View {
             } else {
                 HStack(spacing: 8) {
                     MiniProgressOrb(size: 16)
-                    Text(progress?.summary ?? vm.taskProgressText ?? L10n.t("正在处理当前请求并推进子步骤…", "Executing active run steps…"))
+                    Text(progress?.summary ?? controller.vm.taskProgressText ?? L10n.t("正在处理当前请求并推进子步骤…", "Executing active run steps…"))
                         .font(.system(size: 12.5))
                         .foregroundStyle(p.textSecondary)
                         .lineLimit(3)
@@ -2931,10 +3675,10 @@ private struct ChatContentView: View {
             }
 
             HStack(spacing: 10) {
-                if showControlActions, let agent {
+                if showControlActions, let agent = controller.agent {
                     Button {
                         RokBotHaptics.tick()
-                        Task { try? await session.home.toggleNotifications(agent) }
+                        Task { try? await controller.session.home.toggleNotifications(agent) }
                     } label: {
                         Image(systemName: agent.notifyOnUpdatesEnabled ? "bell.fill" : "bell")
                             .font(.system(size: 13, weight: .semibold))
@@ -2946,10 +3690,10 @@ private struct ChatContentView: View {
                     .buttonStyle(.plain)
                 }
 
-                if showControlActions, isAgentActiveRunning, resolvedActiveProgress?.liveStepIndex != nil {
+                if showControlActions, isRunning, controller.resolvedActiveProgress?.liveStepIndex != nil {
                     Button {
                         RokBotHaptics.tick()
-                        Task { await vm.skipActiveStep() }
+                        Task { await controller.vm.skipActiveStep() }
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "forward.end.fill").font(.system(size: 10))
@@ -2964,11 +3708,11 @@ private struct ChatContentView: View {
                     .buttonStyle(.plain)
                 }
 
-                if showControlActions, isAgentActiveRunning {
+                if showControlActions, isRunning {
                     Button {
                         RokBotHaptics.heavyClick()
-                        showTaskProgressCard = false
-                        Task { await vm.stopRun() }
+                        controller.presentations.showTaskProgressCard = false
+                        Task { await controller.vm.stopRun() }
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "stop.fill").font(.system(size: 10))
@@ -3003,135 +3747,200 @@ private struct ChatContentView: View {
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(p.border, lineWidth: 1))
         .shadow(color: p.shadowAmbient.opacity(1.6), radius: 14, y: 6)
     }
+}
 
-    private func multiSelectHeader(palette p: RokBotPalette) -> some View {
-        HStack(spacing: 12) {
-            CircleIconButton(systemName: "xmark", accessibilityLabel: L10n.t("取消多选", "Cancel selection")) {
-                vm.exitMultiSelect()
-            }
-            Text(L10n.t("已选 \(vm.selectedIds.count) 条", "\(vm.selectedIds.count) selected"))
-                .font(.system(size: 17, weight: .bold))
-                .foregroundStyle(p.textPrimary)
-            Spacer()
-            Button(L10n.t("全选", "Select all")) {
-                vm.selectAllDeletable()
-            }
-            .font(.system(size: 15, weight: .medium))
-            .foregroundStyle(p.blueAccent)
+private struct ChatMessageOverlayHostView: View {
+    let controller: ChatScreenController
 
-            CircleIconButton(systemName: "trash", accessibilityLabel: L10n.t("删除", "Delete"), tint: p.danger) {
-                showDeleteConfirm = true
-            }
-            .disabled(vm.selectedIds.isEmpty)
-        }
-        .padding(.horizontal, RokBotPad.headerHorizontal)
-        .padding(.vertical, RokBotPad.headerVertical)
-    }
+    var body: some View {
+        let ui = controller.ui
+        let vm = controller.vm
+        let presentations = controller.presentations
+        let session = controller.session
+        if let id = ui.overlayEntryId, let entry = vm.entry(withId: id) {
+            let text = entry.content?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let deletable = TranscriptNormaliser.isDeletable(entry)
+            let isUser = entry.role == "user" || entry.kind == "user-attachment"
+            let failed = entry.localSendStatus == .failed
+            let pending = entry.localSendStatus == .sending
+            let speakerAgent = entry.author.flatMap { session.home.agent(for: $0.id) }
+                ?? entry.senderName.flatMap { name in session.home.agents.first { $0.name == name } }
+            let isGroup = controller.agent?.isGroup ?? false
+            let quotedEntry = entry.replyTo.flatMap { vm.entry(withId: $0) }
+            let knownBots = session.home.agents.filter { !$0.isHiddenFromSidebar }
 
-    private func newDivider(palette p: RokBotPalette) -> some View {
-        let color = botTint.enabled ? botTint.strong : p.blueAccent
-        return HStack(spacing: 10) {
-            Rectangle().fill(color.opacity(0.6)).frame(height: 1)
-            Text(L10n.t("新消息", "NEW"))
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(color)
-            Rectangle().fill(color.opacity(0.6)).frame(height: 1)
-        }
-        .padding(.vertical, 6)
-    }
-
-    private func queuedDivider(palette p: RokBotPalette) -> some View {
-        HStack(spacing: 10) {
-            Rectangle().fill(p.warning.opacity(0.45)).frame(height: 1)
-            Text(L10n.t("排队中", "QUEUED"))
-                .font(.system(size: 10.5, weight: .bold))
-                .foregroundStyle(p.warning)
-            Rectangle().fill(p.warning.opacity(0.45)).frame(height: 1)
-        }
-        .padding(.vertical, 4)
-    }
-
-    private func multiSelectFloatingPill(palette p: RokBotPalette) -> some View {
-        let hasSel = !vm.selectedIds.isEmpty
-        return HStack(spacing: 6) {
-            Button {
-                RokBotHaptics.lightClick()
-                let copied = vm.copySelectedMessagesText()
-                if !copied.isEmpty {
-                    UIPasteboard.general.string = copied
-                    session.showToast(L10n.t("已复制 \(vm.selectedIds.count) 条消息", "Copied \(vm.selectedIds.count) messages"))
+            MessageActionOverlay(
+                entry: entry,
+                myReactorId: vm.myReactorId,
+                actions: MessageOverlayActions(
+                    canReply: deletable && !failed && !pending,
+                    canMarkUnread: entry.localSendStatus == nil,
+                    canBranchThread: entry.localSendStatus == nil && deletable && controller.agent?.isGroup != true,
+                    canCopy: !text.isEmpty,
+                    canSelectText: !text.isEmpty,
+                    canOpenFullScreen: !text.isEmpty,
+                    canReadAloud: !isUser && !text.isEmpty,
+                    canEdit: isUser && !text.isEmpty && entry.localSendStatus == nil,
+                    canRegenerate: !isUser && entry.localSendStatus == nil && deletable,
+                    canResend: failed,
+                    canCancelSend: failed || pending,
+                    canSelect: deletable && !failed && !pending,
+                    canDelete: deletable && !failed && !pending,
+                    canReact: entry.localSendStatus == nil,
+                    onReact: { emoji in Task { await vm.toggleReaction(entryId: entry.id, emoji: emoji) } },
+                    onReply: {
+                        vm.quoteEntry(entry)
+                        ui.composerFocused = true
+                    },
+                    onMarkUnread: {
+                        Task { await vm.markAsUnread(from: entry) }
+                    },
+                    onBranchThread: {
+                        Task {
+                            if let branched = await vm.branchConversation(toEntryId: entry.id) {
+                                session.openAgent(branched.id)
+                            }
+                        }
+                    },
+                    onCopy: {
+                        UIPasteboard.general.string = entry.content ?? ""
+                        session.showToast(L10n.t("已复制", "Copied"))
+                    },
+                    onSelectText: {
+                        presentations.selectTextContent = entry.content ?? ""
+                    },
+                    onOpenFullScreen: {
+                        presentations.fullScreenReaderEntry = entry
+                    },
+                    onReadAloud: { Task { await vm.readAloud(entry.content ?? "") } },
+                    onEdit: {
+                        ui.editingEntry = entry
+                        vm.composerText = entry.content ?? ""
+                        ui.composerFocused = true
+                    },
+                    onRegenerate: {
+                        Task { _ = await vm.regenerateMessage(entryId: entry.id) }
+                    },
+                    onResend: { Task { await vm.retryFailedEntry(entry) } },
+                    onCancelSend: { Task { await vm.cancelFailedEntry(entry) } },
+                    onSelect: { vm.enterMultiSelect(initialId: entry.id) },
+                    onDelete: {
+                        presentations.singleDeleteCandidate = entry
+                    }
+                ),
+                sourceFrame: ui.rowFrameRegistry.frames[entry.id],
+                holdDragLocation: ui.holdOverlayDragPoint,
+                holdEndedNonce: ui.holdOverlayEndedNonce,
+                onDismiss: {
+                    ui.holdOverlayDragPoint = nil
+                    ui.overlayEntryId = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        if ui.overlayEntryId == nil {
+                            ui.liftedHiddenEntryId = nil
+                        }
+                    }
                 }
-                vm.exitMultiSelect()
-            } label: {
-                Label(L10n.t("复制", "Copy"), systemImage: "doc.on.doc")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(hasSel ? p.textPrimary : p.textMuted)
-                    .padding(.horizontal, 14)
-                    .frame(height: 38)
+            ) {
+                TranscriptRowView(
+                    data: TranscriptRowPayload(
+                        entry: entry,
+                        agent: controller.agent,
+                        authorAgent: speakerAgent,
+                        quotedEntry: quotedEntry,
+                        knownBots: knownBots,
+                        knownBotsHash: ChatScreenController.computeKnownBotsHash(knownBots),
+                        globalStyle: session.globalAvatarStyle,
+                        isGroup: isGroup,
+                        isFirstInRun: true,
+                        isLastInRun: true,
+                        showGroupAuthor: isGroup && entry.role != "user",
+                        toolResult: entry.toolCallId.flatMap { vm.toolResultsByCallId[$0] },
+                        pendingApprovalsCount: 0,
+                        isResolvingApproval: false,
+                        approvalError: nil,
+                        isMultiSelect: false,
+                        isSelected: false,
+                        timestampPeekOffset: 0,
+                        findQuery: "",
+                        isActiveFindEntry: false,
+                        activeFindOccurrence: 0,
+                        animateEntrance: false,
+                        vm: vm,
+                        http: session.http,
+                        myReactorId: vm.myReactorId,
+                        isHighlighted: false,
+                        actions: .noop
+                    )
+                )
+                .allowsHitTesting(false)
             }
-            .buttonStyle(.plain)
-            .disabled(!hasSel)
-
-            Rectangle().fill(p.border).frame(width: 0.7, height: 20)
-
-            Button {
-                RokBotHaptics.lightClick()
-                showMultiSelectForwardSheet = true
-            } label: {
-                Label(L10n.t("转发", "Forward"), systemImage: "arrowshape.turn.up.right")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(hasSel ? p.textPrimary : p.textMuted)
-                    .padding(.horizontal, 14)
-                    .frame(height: 38)
-            }
-            .buttonStyle(.plain)
-            .disabled(!hasSel)
-
-            Rectangle().fill(p.border).frame(width: 0.7, height: 20)
-
-            Button {
-                RokBotHaptics.tick()
-                showDeleteConfirm = true
-            } label: {
-                Label(L10n.t("删除", "Delete"), systemImage: "trash")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(hasSel ? p.danger : p.textMuted)
-                    .padding(.horizontal, 14)
-                    .frame(height: 38)
-            }
-            .buttonStyle(.plain)
-            .disabled(!hasSel)
+            .transition(.opacity)
+            .zIndex(50)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(p.glassStroke, lineWidth: 0.75))
-        .shadow(color: Color.black.opacity(scheme == .dark ? 0.20 : 0.10), radius: 14, y: 4)
     }
+}
 
-    // MARK: - Group @ Mention Popup (1:1 r7-android-group-chat.png)
+// MARK: - Floating Composer Overlays
 
-    private var activeMentionTrigger: (prefix: String, query: String)? {
-        guard let result = BotMentionBoundaryHelper.activeMentionQuery(in: vm.composerText, caretUTF16Offset: composerCaretOffset) else {
-            return nil
+private struct ChatFloatingOverlaysHostView: View {
+    let controller: ChatScreenController
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        if !controller.vm.isMultiSelectMode {
+            let p = RokBotPalette.forScheme(scheme)
+            let ui = controller.ui
+            let overlayTransition = AnyTransition.opacity.combined(with: .offset(y: 3))
+            let ghost = controller.effectiveGhostCompletion
+            let showGhostPill = !ghost.isEmpty && !ui.isEditingMessage
+
+            VStack(spacing: 4) {
+                if let trigger = controller.activeMentionTrigger {
+                    ChatMentionPopupView(controller: controller, query: trigger.query, palette: p)
+                        .transition(overlayTransition)
+                } else if let slashQuery = controller.activeSlashQuery {
+                    ChatSlashCommandPopupView(controller: controller, query: slashQuery, palette: p)
+                        .transition(overlayTransition)
+                }
+
+                if showGhostPill {
+                    ChatGhostAcceptPillView(controller: controller, ghost: ghost, palette: p)
+                        .transition(overlayTransition)
+                }
+
+                if !ui.isEditingMessage {
+                    ChatSuggestionsStripView(controller: controller, palette: p)
+                        .transition(overlayTransition)
+                }
+            }
+            .animation(.easeOut(duration: RokBotMotion.suggestionBarFade), value: controller.shouldShowSuggestionsStrip)
+            .animation(.easeOut(duration: RokBotMotion.suggestionBarFade), value: showGhostPill)
+            .animation(.easeOut(duration: RokBotMotion.suggestionBarFade), value: controller.activeMentionTrigger?.query)
+            .animation(.easeOut(duration: RokBotMotion.suggestionBarFade), value: controller.activeSlashQuery)
+            .padding(.bottom, ui.measuredBottomDockHeight + 4)
+            .allowsHitTesting(controller.hasFloatingComposerOverlay)
+            .zIndex(13)
         }
-        return ("@", result.query)
     }
+}
 
-    @ViewBuilder
-    private func mentionPopup(prefix: String, query: String, palette p: RokBotPalette) -> some View {
-        let isGroup = agent?.isGroup == true
+private struct ChatMentionPopupView: View {
+    let controller: ChatScreenController
+    let query: String
+    let palette: RokBotPalette
+    private var p: RokBotPalette { palette }
+
+    var body: some View {
+        let session = controller.session
+        let isGroup = controller.agent?.isGroup == true
         let groupMembers: [AgentSummary] = {
-            guard isGroup, let agent else { return [] }
+            guard isGroup, let agent = controller.agent else { return [] }
             return session.home.groupMembers(for: agent)
         }()
         let memberIdSet = Set(groupMembers.map(\.id))
-        let scopedCandidates: [AgentSummary] = {
-            if isGroup {
-                return groupMembers
-            }
-            return session.home.agents.filter { !$0.isGroup && !$0.isHiddenFromSidebar }
-        }()
+        let scopedCandidates: [AgentSummary] = isGroup
+            ? groupMembers
+            : session.home.agents.filter { !$0.isGroup && !$0.isHiddenFromSidebar }
         let filtered = scopedCandidates.filter {
             query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.id.localizedCaseInsensitiveContains(query)
         }
@@ -3141,7 +3950,7 @@ private struct ChatContentView: View {
             VStack(spacing: 0) {
                 if showEveryone {
                     Button {
-                        insertMention("@everyone")
+                        controller.insertMention("@everyone")
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "person.3.fill")
@@ -3165,7 +3974,7 @@ private struct ChatContentView: View {
                 ForEach(filtered.prefix(6)) { candidate in
                     Rectangle().fill(p.border.opacity(0.65)).frame(height: 0.6).padding(.leading, 52)
                     Button {
-                        insertMention("@\(candidate.name)")
+                        controller.insertMention("@\(candidate.name)")
                     } label: {
                         HStack(spacing: 10) {
                             AgentAvatarView(
@@ -3210,56 +4019,20 @@ private struct ChatContentView: View {
             .padding(.bottom, 6)
         }
     }
+}
 
-    private func insertMention(_ replacement: String) {
-        RokBotHaptics.tick()
-        let text = vm.composerText
-        let utf16 = text.utf16
-        let safeCaret = max(0, min(composerCaretOffset, utf16.count))
-        if let match = BotMentionBoundaryHelper.activeMentionQuery(in: text, caretUTF16Offset: safeCaret),
-           let swiftRange = Range(match.replacementRangeUTF16, in: text) {
-            let inserted = "\(replacement) "
-            var updated = text
-            updated.replaceSubrange(swiftRange, with: inserted)
-            vm.composerText = updated
-            composerCaretOffset = match.replacementRangeUTF16.location + inserted.utf16.count
-            composerFocused = true
-            return
-        }
-        if let idx = text.lastIndex(where: { $0 == " " || $0 == "\n" }) {
-            let head = String(text[...idx])
-            let updated = "\(head)\(replacement) "
-            vm.composerText = updated
-            composerCaretOffset = updated.utf16.count
-        } else {
-            let updated = "\(replacement) "
-            vm.composerText = updated
-            composerCaretOffset = updated.utf16.count
-        }
-        composerFocused = true
-    }
+private struct ChatSlashCommandPopupView: View {
+    let controller: ChatScreenController
+    let query: String
+    let palette: RokBotPalette
+    private var p: RokBotPalette { palette }
 
-    private func insertPluginText(_ text: String) {
-        let trimmed = vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed.hasPrefix("/") {
-            vm.composerText = text
-        } else {
-            vm.composerText = "\(vm.composerText) \(text)"
-        }
-        composerFocused = true
-    }
-
-    private var activeSlashQuery: String? {
-        let trimmed = vm.composerText.trimmingCharacters(in: .whitespaces)
-        guard trimmed.hasPrefix("/"), !trimmed.contains(" "), !trimmed.contains("\n") else { return nil }
-        return String(trimmed.dropFirst()).lowercased()
-    }
-
-    @ViewBuilder
-    private func slashCommandPopup(query: String, palette p: RokBotPalette) -> some View {
+    var body: some View {
+        let session = controller.session
+        let vm = controller.vm
         let builtIn: [(id: String, command: String, title: String, desc: String)] = {
             var list: [(id: String, command: String, title: String, desc: String)] = []
-            if agent?.isGroup != true {
+            if controller.agent?.isGroup != true {
                 list.append(("builtin-call", "/call", L10n.t("发起语音通话", "Start voice call"), L10n.t("与当前 Bot 开启实时语音通话", "Start a live voice call with this Bot")))
             }
             list.append(("builtin-compact", "/compact", L10n.t("压缩上下文", "Compact context"), L10n.t("将历史对话压缩为摘要以释放窗口空间", "Summarize older turns to free context space")))
@@ -3284,11 +4057,11 @@ private struct ChatContentView: View {
                         RokBotHaptics.tick()
                         vm.composerText = ""
                         if item.command == "/call" {
-                            session.startVoiceCall(agentId: agentId)
+                            session.startVoiceCall(agentId: controller.agentId)
                         } else if item.command == "/compact" {
                             Task {
                                 do {
-                                    let res = try await session.http.compactContext(agentId: agentId, force: true)
+                                    let res = try await session.http.compactContext(agentId: controller.agentId, force: true)
                                     let msg = res["message"]?.text
                                     session.showToast(msg?.isEmpty == false ? msg! : L10n.t("已压缩上下文", "Context compacted"))
                                     await vm.loadInitialWindow()
@@ -3327,21 +4100,21 @@ private struct ChatContentView: View {
                         RokBotHaptics.tick()
                         if let insert = cmd.insertText, !insert.isEmpty {
                             vm.composerText = insert
-                            composerFocused = true
+                            controller.ui.composerFocused = true
                         } else if let actionId = cmd.actionId {
                             vm.composerText = ""
                             Task {
                                 if let res = try? await session.executePluginAction(
                                     pluginId: cmd.pluginId,
                                     actionId: actionId,
-                                    agentId: agentId
+                                    agentId: controller.agentId
                                 ), let insert = res.insertText {
-                                    insertPluginText(insert)
+                                    controller.insertPluginText(insert)
                                 }
                             }
                         } else {
                             vm.composerText = "\(cmd.command) "
-                            composerFocused = true
+                            controller.ui.composerFocused = true
                         }
                     } label: {
                         HStack(spacing: 10) {
@@ -3374,100 +4147,75 @@ private struct ChatContentView: View {
             .padding(.bottom, 6)
         }
     }
+}
 
-    // MARK: - Focus-Gated Suggestions Strip (Quick Phrases + AI + Local-Match)
+private struct ChatGhostAcceptPillView: View {
+    let controller: ChatScreenController
+    let ghost: String
+    let palette: RokBotPalette
+    private var p: RokBotPalette { palette }
+    @Environment(\.colorScheme) private var scheme
 
-    private struct ComposerSuggestionChip: Identifiable {
-        enum Kind { case phrase, ai, frequent, localMatch }
-        let id: String
-        let text: String
-        let kind: Kind
-    }
-
-    private var emptyModeChips: [ComposerSuggestionChip] {
-        guard suggestionSettings.enabled else { return [] }
-        var out: [ComposerSuggestionChip] = []
-        var seen = Set<String>()
-
-        // 1. Pale-blue ⚡ Quick Phrases (always first, tap sends immediately, long-press fills)
-        let phrasesFromVM = vm.suggestions.filter { $0.kind == "phrase" || $0.kind == "quick_phrase" }.map(\.text)
-        let phrasesFromSettings = suggestionSettings.quickPhrases.map(\.text)
-        for raw in (phrasesFromVM.isEmpty ? phrasesFromSettings : phrasesFromVM) {
-            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !clean.isEmpty && seen.insert(clean).inserted {
-                out.append(.init(id: "p-\(clean)", text: clean, kind: .phrase))
-            }
-        }
-
-        // 2. White ✨ AI suggestions & frequent chips (hidden while running)
-        if !isAgentActiveRunning && suggestionSettings.aiEnabled {
-            var count = 0
-            for chip in vm.suggestions where chip.kind != "phrase" && chip.kind != "quick_phrase" {
-                let clean = chip.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if clean.isEmpty || GhostCompletionHelper.isAssistantOfferPhrase(clean) { continue }
-                if seen.insert(clean).inserted {
-                    out.append(.init(id: "ai-\(clean)", text: clean, kind: chip.kind == "frequent" ? .frequent : .ai))
-                    count += 1
-                    if count >= 3 { break }
+    var body: some View {
+        HStack(spacing: 6) {
+            Button {
+                RokBotHaptics.tick()
+                controller.vm.acceptGhostCompletion()
+            } label: {
+                HStack(spacing: 6) {
+                    Text(L10n.t("⇥ 补全", "⇥ Accept"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(p.blueAccent)
+                    Text(ghost.trimmingCharacters(in: .whitespacesAndNewlines))
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.textSecondary)
+                        .lineLimit(1)
                 }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background(scheme == .dark ? Color(rokHex: "#1E293B") : Color(rokHex: "#EFF6FF"))
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(p.blueAccent.opacity(0.4), lineWidth: 1))
             }
-        }
-        return out
-    }
+            .buttonStyle(.plain)
 
-    private var localMatchChips: [ComposerSuggestionChip] {
-        guard suggestionSettings.enabled, suggestionSettings.localCompletionEnabled else { return [] }
-        let q = vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty, effectiveGhostCompletion.isEmpty else { return [] }
-        var pool: [String] = []
-        var seen = Set<String>()
-        for s in suggestionSettings.quickPhrases.map(\.text) + vm.completionCandidates + vm.suggestions.map(\.text) {
-            let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !clean.isEmpty && seen.insert(clean).inserted { pool.append(clean) }
-        }
-        let lowerQ = q.lowercased()
-        var prefix: [String] = []
-        var substr: [String] = []
-        var fuzzy: [String] = []
-        for cand in pool {
-            let lowerC = cand.lowercased()
-            if lowerC == lowerQ { continue }
-            if lowerC.hasPrefix(lowerQ) { prefix.append(cand) }
-            else if lowerC.contains(lowerQ) { substr.append(cand) }
-            else if isOrderedFuzzyMatch(query: lowerQ, target: lowerC) { fuzzy.append(cand) }
-        }
-        return (prefix + substr + fuzzy).prefix(3).map {
-            ComposerSuggestionChip(id: "lm-\($0)", text: $0, kind: .localMatch)
-        }
-    }
+            Button {
+                RokBotHaptics.tick()
+                controller.vm.dismissGhostCompletion()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(p.textMuted)
+                    .frame(width: 22, height: 22)
+                    .background(p.bgCard)
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
 
-    private var hasFloatingComposerOverlay: Bool {
-        let showGhost = !effectiveGhostCompletion.isEmpty && editingEntry == nil
-        let showStrip = editingEntry == nil && shouldShowSuggestionsStrip
-        return activeMentionTrigger != nil || activeSlashQuery != nil || showGhost || showStrip
-    }
-
-    private var shouldShowSuggestionsStrip: Bool {
-        guard composerFocused, !suppressSuggestionsUntilRefocus, activeMentionTrigger == nil else { return false }
-        if vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let showShimmer = showSuggestionSkeletons && suggestionSettings.aiEnabled && !isAgentActiveRunning && !vm.entries.isEmpty
-            return !vm.isSuggestionsDismissed && suggestionSettings.enabled && (!emptyModeChips.isEmpty || showShimmer)
+            Spacer(minLength: 0)
         }
-        return vm.composerText != dismissedMatchDraft && !localMatchChips.isEmpty
+        .padding(.horizontal, 14)
     }
+}
 
-    @ViewBuilder
-    private func focusGatedSuggestionsStrip(palette p: RokBotPalette) -> some View {
-        if shouldShowSuggestionsStrip {
+private struct ChatSuggestionsStripView: View {
+    let controller: ChatScreenController
+    let palette: RokBotPalette
+    private var p: RokBotPalette { palette }
+
+    var body: some View {
+        if controller.shouldShowSuggestionsStrip {
+            let vm = controller.vm
+            let ui = controller.ui
             let isTypingMode = !vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            let chips = isTypingMode ? localMatchChips : emptyModeChips
-            let showShimmer = !isTypingMode && showSuggestionSkeletons && suggestionSettings.aiEnabled && !isAgentActiveRunning && !vm.entries.isEmpty
+            let chips = isTypingMode ? controller.localMatchChips : controller.emptyModeChips
+            let showShimmer = !isTypingMode && ui.showSuggestionSkeletons && ui.suggestionSettings.aiEnabled && !controller.isAgentActiveRunning && !vm.entries.isEmpty
 
             HStack(spacing: 6) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(chips) { chip in
-                            suggestionPillView(chip: chip, palette: p)
+                            ChatSuggestionPillView(controller: controller, chip: chip, palette: p)
                         }
                         if showShimmer {
                             ForEach([CGFloat(84), CGFloat(112), CGFloat(68)], id: \.self) { w in
@@ -3485,9 +4233,9 @@ private struct ChatContentView: View {
                 Button {
                     RokBotHaptics.tick()
                     if isTypingMode {
-                        dismissedMatchDraft = vm.composerText
+                        ui.dismissedMatchDraft = vm.composerText
                     } else {
-                        suppressSuggestionsUntilRefocus = true
+                        ui.suppressSuggestionsUntilRefocus = true
                         vm.dismissSuggestions()
                     }
                 } label: {
@@ -3502,8 +4250,17 @@ private struct ChatContentView: View {
             .frame(height: 36)
         }
     }
+}
 
-    private func suggestionPillView(chip: ComposerSuggestionChip, palette p: RokBotPalette) -> some View {
+private struct ChatSuggestionPillView: View {
+    let controller: ChatScreenController
+    let chip: ComposerSuggestionChip
+    let palette: RokBotPalette
+    private var p: RokBotPalette { palette }
+
+    var body: some View {
+        let vm = controller.vm
+        let ui = controller.ui
         let isPhrase = chip.kind == .phrase
         let isLocal = chip.kind == .localMatch
         let iconName: String? = switch chip.kind {
@@ -3513,7 +4270,7 @@ private struct ChatContentView: View {
         case .localMatch: nil
         }
 
-        return HStack(spacing: 5) {
+        HStack(spacing: 5) {
             if let iconName {
                 Image(systemName: iconName)
                     .font(.system(size: 11, weight: .medium))
@@ -3536,219 +4293,282 @@ private struct ChatContentView: View {
             if isLocal {
                 vm.composerText = chip.text
             } else if isPhrase {
-                // Quick Phrase: tap sends immediately!
-                suppressSuggestionsUntilRefocus = true
+                ui.suppressSuggestionsUntilRefocus = true
                 vm.composerText = chip.text
-                sendAndScrollToBottom()
+                controller.sendAndScrollToBottom()
             } else {
-                suppressSuggestionsUntilRefocus = true
+                ui.suppressSuggestionsUntilRefocus = true
                 if let matched = vm.suggestions.first(where: { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == chip.text }) {
                     vm.tapSuggestion(matched)
                 } else {
                     vm.composerText = chip.text
                 }
-                sendAndScrollToBottom()
+                controller.sendAndScrollToBottom()
             }
         }
         .onLongPressGesture(minimumDuration: 0.4) {
-            // Long-press fills composer without sending!
             RokBotHaptics.lightClick()
-            suppressSuggestionsUntilRefocus = true
+            ui.suppressSuggestionsUntilRefocus = true
             vm.composerText = chip.text
-            composerFocused = true
+            ui.composerFocused = true
         }
     }
+}
 
-    // MARK: - Group @Bot Quick-Mention Strip
+// MARK: - Bottom Composer Dock & Split Subviews
 
-    // MARK: - Floating Zero-Jitter Overlays (2pt above composerBar, 0.17s easeOut opacity + 3pt offset)
+private struct ChatBottomDockHostView: View {
+    let controller: ChatScreenController
+    @Environment(\.colorScheme) private var scheme
 
-    @ViewBuilder
-    private func floatingComposerOverlays(palette p: RokBotPalette) -> some View {
-        let overlayTransition = AnyTransition.opacity.combined(with: .offset(y: 3))
-        let ghost = effectiveGhostCompletion
-        let showGhostPill = !ghost.isEmpty && editingEntry == nil
-
-        VStack(spacing: 4) {
-            if let trigger = activeMentionTrigger {
-                mentionPopup(prefix: trigger.prefix, query: trigger.query, palette: p)
-                    .transition(overlayTransition)
-            } else if let slashQuery = activeSlashQuery {
-                slashCommandPopup(query: slashQuery, palette: p)
-                    .transition(overlayTransition)
+    var body: some View {
+        let p = RokBotPalette.forScheme(scheme)
+        let vm = controller.vm
+        let ui = controller.ui
+        let session = controller.session
+        VStack(spacing: 0) {
+            if !vm.isMultiSelectMode && (vm.isLoadingTTS || vm.audioHelper.isPlayingTTS || vm.audioHelper.isTTSPaused) {
+                ReadAloudMiniBar(
+                    isLoading: vm.isLoadingTTS,
+                    isPlaying: vm.audioHelper.isPlayingTTS,
+                    label: vm.audioHelper.ttsLabel,
+                    palette: p,
+                    onTogglePause: {
+                        RokBotHaptics.tick()
+                        vm.pauseOrResumeReadAloud()
+                    },
+                    onStop: {
+                        RokBotHaptics.lightClick()
+                        vm.stopReadAloud()
+                    }
+                )
+                .transition(.opacity.combined(with: .offset(y: 3)))
             }
 
-            if showGhostPill {
-                ghostAcceptPill(ghost: ghost, palette: p)
-                    .transition(overlayTransition)
+            if !vm.isMultiSelectMode && (session.shouldShowOfflineUI || session.isManualReconnecting || session.lastReconnectError != nil) {
+                OfflineConnectionBanner(
+                    state: session.connectionState,
+                    isManualReconnecting: session.isManualReconnecting,
+                    lastError: session.lastReconnectError,
+                    palette: p,
+                    onRetry: {
+                        RokBotHaptics.lightClick()
+                        session.reconnectNow()
+                    },
+                    onOpenDiagnostics: {
+                        RokBotHaptics.lightClick()
+                        session.settingsDeepLinkAnchor = "diagnostics"
+                        session.isSettingsPresented = true
+                    }
+                )
+                .transition(.opacity.combined(with: .offset(y: 3)))
             }
 
-            if editingEntry == nil {
-                focusGatedSuggestionsStrip(palette: p)
-                    .transition(overlayTransition)
+            if !vm.isMultiSelectMode && vm.failedOutboxCount > 0 {
+                FailedSendsBanner(
+                    count: vm.failedOutboxCount,
+                    firstError: vm.failedOutboxItems.first?.lastError,
+                    onJump: {
+                        if let firstFailed = vm.visibleEntries.first(where: { $0.localSendStatus == .failed }) {
+                            ui.jumpTargetId = firstFailed.id
+                        }
+                    },
+                    onRetryAll: {
+                        RokBotHaptics.tick()
+                        Task { await vm.retryAllFailedEntries() }
+                    },
+                    onDiscardAll: {
+                        RokBotHaptics.tick()
+                        Task {
+                            let failed = vm.entries.filter { $0.localSendStatus == .failed }
+                            for f in failed { await vm.discardFailedEntry(f) }
+                        }
+                    }
+                )
+            }
+
+            if !vm.isMultiSelectMode {
+                ChatComposerBarView(controller: controller, palette: p)
+                    .padding(.bottom, ui.composerFocused ? 2 : max(0, ui.bottomSafeInset > 14 ? 0 : 4))
+                    .background(
+                        LinearGradient(
+                            gradient: Gradient(stops: [
+                                .init(color: p.bgPaper.opacity(0.0), location: 0.0),
+                                .init(color: p.bgPaper.opacity(scheme == .dark ? 0.58 : 0.62), location: 0.18),
+                                .init(color: p.bgPaper.opacity(scheme == .dark ? 0.88 : 0.90), location: 0.46),
+                                .init(color: p.bgPaper.opacity(scheme == .dark ? 0.97 : 0.98), location: 0.74),
+                                .init(color: p.bgPaper, location: 1.0)
+                            ]),
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .ignoresSafeArea(edges: .bottom)
+                        .allowsHitTesting(false)
+                    )
+            } else {
+                ChatMultiSelectPillView(controller: controller, palette: p, scheme: scheme)
+                    .padding(.bottom, 10)
+                    .transition(.opacity.combined(with: .offset(y: 6)))
             }
         }
-        .animation(.easeOut(duration: RokBotMotion.suggestionBarFade), value: shouldShowSuggestionsStrip)
-        .animation(.easeOut(duration: RokBotMotion.suggestionBarFade), value: showGhostPill)
-        .animation(.easeOut(duration: RokBotMotion.suggestionBarFade), value: activeMentionTrigger?.query)
-        .animation(.easeOut(duration: RokBotMotion.suggestionBarFade), value: activeSlashQuery)
+        .background(
+            GeometryReader { dockGeo in
+                Color.clear.preference(key: BottomDockHeightKey.self, value: dockGeo.size.height)
+            }
+        )
+        .onPreferenceChange(BottomDockHeightKey.self) { nextH in
+            let clamped = max(56, nextH)
+            if abs(clamped - ui.measuredBottomDockHeight) > 1 {
+                ui.measuredBottomDockHeight = clamped
+            }
+        }
+        .zIndex(12)
     }
+}
 
-    private func ghostAcceptPill(ghost: String, palette p: RokBotPalette) -> some View {
+private struct ChatMultiSelectPillView: View {
+    let controller: ChatScreenController
+    let palette: RokBotPalette
+    private var p: RokBotPalette { palette }
+    let scheme: ColorScheme
+
+    var body: some View {
+        let vm = controller.vm
+        let hasSel = !vm.selectedIds.isEmpty
         HStack(spacing: 6) {
             Button {
-                RokBotHaptics.tick()
-                vm.acceptGhostCompletion()
-            } label: {
-                HStack(spacing: 6) {
-                    Text(L10n.t("⇥ 补全", "⇥ Accept"))
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(p.blueAccent)
-                    Text(ghost.trimmingCharacters(in: .whitespacesAndNewlines))
-                        .font(.system(size: 12))
-                        .foregroundStyle(p.textSecondary)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 5)
-                .background(scheme == .dark ? Color(rokHex: "#1E293B") : Color(rokHex: "#EFF6FF"))
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(p.blueAccent.opacity(0.4), lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                RokBotHaptics.tick()
-                vm.dismissGhostCompletion()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(p.textMuted)
-                    .frame(width: 22, height: 22)
-                    .background(p.bgCard)
-                    .clipShape(Circle())
-            }
-            .buttonStyle(.plain)
-
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 14)
-    }
-
-    // MARK: - Composer Bar (Edit Mode + Quote + Inline Single-Line Ghost + DictationPillBar)
-
-    private var isComposerTextSingleLine: Bool {
-        let text = vm.composerText
-        guard !text.contains("\n"), !text.isEmpty else { return !text.contains("\n") }
-        let width = (text as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: RokBotType.inputSize)]).width
-        return width + 18 < max(80, composerTextFieldWidth)
-    }
-
-    private func pasteImageFromClipboard() {
-        if let img = UIPasteboard.general.image,
-           let data = img.jpegData(compressionQuality: 0.88) ?? img.pngData() {
-            RokBotHaptics.confirm()
-            let name = "paste-\(UUID().uuidString.prefix(6)).jpg"
-            vm.addAttachment(data: data, filename: name, mimeType: "image/jpeg")
-        } else {
-            RokBotHaptics.reject()
-            session.showToast(L10n.t("剪贴板中没有图片", "No image in clipboard"))
-        }
-    }
-
-    private func startDictationWithPermissionCheck() {
-        Task {
-            do {
-                try await vm.audioHelper.requestAndStartDictationRecording()
-                vm.startDictationStreaming()
                 RokBotHaptics.lightClick()
-            } catch DictationError.permissionDenied {
-                RokBotHaptics.reject()
-                showMicDeniedAlert = true
-            } catch {
-                RokBotHaptics.reject()
-                session.showToast(error.localizedDescription)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func voiceCallNudgeBanner(_ nudge: VoiceCallNudge, palette p: RokBotPalette) -> some View {
-        let targetName = session.home.agent(for: nudge.agentId)?.name ?? nudge.agentId
-        let bannerText = (nudge.label?.isEmpty == false)
-            ? nudge.label!
-            : L10n.t("加入与 \(targetName) 的语音通话", "Join Voice Call with \(targetName)")
-
-        HStack(spacing: 10) {
-            Image(systemName: "phone.wave.2.fill")
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 28, height: 28)
-                .background(p.blueAccent)
-                .clipShape(Circle())
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(bannerText)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(p.textPrimary)
-                    .lineLimit(1)
-                if let reason = nudge.reason, !reason.isEmpty {
-                    Text(reason)
-                        .font(.system(size: 11))
-                        .foregroundStyle(p.textSecondary)
-                        .lineLimit(1)
+                let copied = vm.copySelectedMessagesText()
+                if !copied.isEmpty {
+                    UIPasteboard.general.string = copied
+                    controller.session.showToast(L10n.t("已复制 \(vm.selectedIds.count) 条消息", "Copied \(vm.selectedIds.count) messages"))
                 }
-            }
-
-            Spacer(minLength: 4)
-
-            Button {
-                RokBotHaptics.confirm()
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                    session.joinVoiceCallFromNudge(nudge)
-                }
+                vm.exitMultiSelect()
             } label: {
-                Text(L10n.t("加入语音通话", "Join Voice Call"))
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 6)
-                    .background(p.blueAccent)
-                    .clipShape(Capsule())
+                Label(L10n.t("复制", "Copy"), systemImage: "doc.on.doc")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(hasSel ? p.textPrimary : p.textMuted)
+                    .padding(.horizontal, 14)
+                    .frame(height: 38)
             }
             .buttonStyle(.plain)
+            .disabled(!hasSel)
+
+            Rectangle().fill(p.border).frame(width: 0.7, height: 20)
+
+            Button {
+                RokBotHaptics.lightClick()
+                controller.presentations.showMultiSelectForwardSheet = true
+            } label: {
+                Label(L10n.t("转发", "Forward"), systemImage: "arrowshape.turn.up.right")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(hasSel ? p.textPrimary : p.textMuted)
+                    .padding(.horizontal, 14)
+                    .frame(height: 38)
+            }
+            .buttonStyle(.plain)
+            .disabled(!hasSel)
+
+            Rectangle().fill(p.border).frame(width: 0.7, height: 20)
 
             Button {
                 RokBotHaptics.tick()
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                    session.dismissVoiceCallNudge()
-                }
+                controller.presentations.showDeleteConfirm = true
             } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(p.textMuted)
-                    .frame(width: 24, height: 24)
+                Label(L10n.t("删除", "Delete"), systemImage: "trash")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(hasSel ? p.danger : p.textMuted)
+                    .padding(.horizontal, 14)
+                    .frame(height: 38)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(L10n.t("忽略提示", "Dismiss"))
+            .disabled(!hasSel)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(p.blueAccent.opacity(0.32), lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(0.10), radius: 8, y: 3)
-        .animation(.spring(response: 0.34, dampingFraction: 0.82), value: session.activeVoiceCallNudge?.id)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(scheme == .dark ? Color(rokHex: "#1F1F1F").opacity(0.94) : Color.white.opacity(0.95), in: Capsule())
+        .overlay(Capsule().stroke(p.glassStroke, lineWidth: 0.75))
+        .shadow(color: Color.black.opacity(scheme == .dark ? 0.20 : 0.10), radius: 14, y: 4)
     }
+}
 
-    private func composerBar(palette p: RokBotPalette) -> some View {
+private struct ChatComposerBarView: View {
+    let controller: ChatScreenController
+    let palette: RokBotPalette
+    private var p: RokBotPalette { palette }
+    @Environment(\.botTint) private var botTint
+
+    var body: some View {
+        let ui = controller.ui
+        let vm = controller.vm
         let accent = botTint.enabled ? botTint.strong : p.blueAccent
+        let isDictationActive = vm.audioHelper.isRecording || vm.isTranscribingDictation
 
-        return VStack(spacing: 6) {
-            // Edit Mode banner
-            if let editing = editingEntry {
+        VStack(spacing: 6) {
+            ChatComposerBannersView(controller: controller, accent: accent, palette: p)
+
+            if !ui.isEditingMessage {
+                PluginSlotRenderer(
+                    slot: PluginSlotLocation.chatComposerActions,
+                    agentId: controller.agentId,
+                    session: controller.session,
+                    compact: true,
+                    onInsertText: { controller.insertPluginText($0) }
+                )
+            }
+
+            ZStack(alignment: .bottom) {
+                ChatComposerInputPillView(controller: controller, accent: accent, isDictationActive: isDictationActive, palette: p)
+
+                if isDictationActive {
+                    DictationBarHost(
+                        vm: vm,
+                        isHoldMode: ui.isHoldDictating,
+                        isLockedMode: ui.isDictationLocked || !ui.isHoldDictating,
+                        dragTranslation: ui.dictationDragTranslation,
+                        accentColor: accent,
+                        onAccentColor: botTint.enabled ? botTint.onSolid : p.accentText,
+                        palette: p,
+                        onCancel: {
+                            RokBotHaptics.tick()
+                            ui.isHoldDictating = false
+                            ui.isDictationLocked = false
+                            ui.dictationDragTranslation = .zero
+                            vm.cancelDictation()
+                        },
+                        onSend: {
+                            RokBotHaptics.confirm()
+                            ui.isHoldDictating = false
+                            ui.isDictationLocked = false
+                            ui.dictationDragTranslation = .zero
+                            Task {
+                                await vm.stopDictationAndTranscribe(autoSend: true)
+                                ui.forceScrollTrigger += 1
+                            }
+                        }
+                    )
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+                    .allowsHitTesting(!ui.isHoldDictating)
+                    .transition(.opacity.animation(.easeOut(duration: 0.16)))
+                }
+            }
+        }
+    }
+}
+
+private struct ChatComposerBannersView: View {
+    let controller: ChatScreenController
+    let accent: Color
+    let palette: RokBotPalette
+    private var p: RokBotPalette { palette }
+
+    var body: some View {
+        let ui = controller.ui
+        let vm = controller.vm
+        VStack(spacing: 6) {
+            if ui.isEditingMessage {
+                let editingContent = ui.editingEntryContent ?? ""
                 HStack(spacing: 8) {
                     RoundedRectangle(cornerRadius: 2)
                         .fill(accent)
@@ -3757,14 +4577,14 @@ private struct ChatContentView: View {
                         Text(L10n.t("正在编辑消息", "Editing message"))
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(accent)
-                        Text(TranscriptNormaliser.stripMarkdownForPreview(editing.content ?? ""))
+                        Text(TranscriptNormaliser.stripMarkdownForPreview(editingContent))
                             .font(.system(size: 12.5))
                             .foregroundStyle(p.textSecondary)
                             .lineLimit(1)
                     }
                     Spacer()
                     Button {
-                        editingEntry = nil
+                        ui.editingEntry = nil
                         vm.composerText = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -3779,8 +4599,7 @@ private struct ChatContentView: View {
                 .padding(.horizontal, 12)
             }
 
-            // Quote preview strip
-            if let q = vm.quote, editingEntry == nil {
+            if let q = vm.quote, !ui.isEditingMessage {
                 HStack(spacing: 8) {
                     RoundedRectangle(cornerRadius: 2)
                         .fill(accent)
@@ -3805,8 +4624,7 @@ private struct ChatContentView: View {
                 .padding(.horizontal, 12)
             }
 
-            // Attachments tray with real image/video poster thumbnails + tap-to-retry on upload error
-            if !vm.attachments.isEmpty && editingEntry == nil {
+            if !vm.attachments.isEmpty && !ui.isEditingMessage {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
                         ForEach(vm.attachments) { att in
@@ -3816,7 +4634,7 @@ private struct ChatContentView: View {
                                     palette: p,
                                     onTapPreview: {
                                         RokBotHaptics.lightClick()
-                                        previewQueuedAttachment = att
+                                        controller.presentations.previewQueuedAttachment = att
                                     },
                                     onRetry: {
                                         RokBotHaptics.lightClick()
@@ -3841,273 +4659,243 @@ private struct ChatContentView: View {
                     .padding(.top, 4)
                 }
             }
+        }
+    }
+}
 
-            if editingEntry == nil {
-                PluginSlotRenderer(
-                    slot: PluginSlotLocation.chatComposerActions,
-                    agentId: agentId,
-                    session: session,
-                    compact: true,
-                    onInsertText: { insertPluginText($0) }
-                )
-            }
+private struct ChatComposerInputPillView: View {
+    let controller: ChatScreenController
+    let accent: Color
+    let isDictationActive: Bool
+    let palette: RokBotPalette
+    private var p: RokBotPalette { palette }
 
-            let isDictationActive = vm.audioHelper.isRecording || vm.isTranscribingDictation
-            ZStack(alignment: .bottom) {
-                // Keep normal composer & LongPressGesture mic host permanently mounted across recording start!
-                HStack(alignment: .bottom, spacing: 8) {
-                    if editingEntry == nil {
-                        Menu {
-                            Button {
-                                RokBotHaptics.lightClick()
-                                showPhotosPicker = true
-                            } label: {
-                                Label(L10n.t("照片或视频", "Photo or video"), systemImage: "photo.on.rectangle")
-                            }
+    var body: some View {
+        let ui = controller.ui
+        let presentations = controller.presentations
+        let agent = controller.agent
 
-                            Button {
-                                RokBotHaptics.lightClick()
-                                if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                                    showCameraPicker = true
-                                } else {
-                                    session.showToast(L10n.t("当前设备不支持相机", "Camera unavailable on this device"))
-                                }
-                            } label: {
-                                Label(L10n.t("拍照", "Take photo"), systemImage: "camera")
-                            }
-
-                            Button {
-                                RokBotHaptics.lightClick()
-                                showFileImporter = true
-                            } label: {
-                                Label(L10n.t("选择文件", "Choose file"), systemImage: "doc")
-                            }
-
-                            if pasteboardHasImages {
-                                Button {
-                                    pasteImageFromClipboard()
-                                } label: {
-                                    Label(L10n.t("粘贴图片", "Paste image"), systemImage: "doc.on.clipboard")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 20, weight: .medium))
-                                .foregroundStyle(p.textPrimary)
-                                .frame(width: 38, height: 38)
-                                .background(p.bgSurface2)
-                                .clipShape(Circle())
-                        }
-                        .buttonStyle(RokBotTactileButtonStyle())
-                        .accessibilityLabel(L10n.t("添加附件", "Add attachment"))
+        HStack(alignment: .bottom, spacing: 8) {
+            if !ui.isEditingMessage {
+                Menu {
+                    Button {
+                        RokBotHaptics.lightClick()
+                        presentations.showPhotosPicker = true
+                    } label: {
+                        Label(L10n.t("照片或视频", "Photo or video"), systemImage: "photo.on.rectangle")
                     }
 
-                    // Mention/slash-highlighted UITextView with caret tracking, 4-line toggle, and inline ghost suffix
-                    let ghost = effectiveGhostCompletion
-                    let placeholderText: String = {
-                        if editingEntry != nil {
-                            return L10n.t("编辑消息…", "Edit message…")
-                        } else if agent?.isGroup == true {
-                            return L10n.t("向 \(agent?.name ?? "群组") 发消息 · @ 提及成员", "Message \(agent?.name ?? "Group") · @ to mention")
+                    Button {
+                        RokBotHaptics.lightClick()
+                        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                            presentations.showCameraPicker = true
                         } else {
-                            return L10n.t("向 \(agent?.name ?? "Bot") 提问", "Ask \(agent?.name ?? "Bot")")
+                            controller.session.showToast(L10n.t("当前设备不支持相机", "Camera unavailable on this device"))
                         }
-                    }()
-                    let showExpandToggle = isComposerExpanded || composerMeasuredHeight >= 76 || vm.composerText.filter({ $0 == "\n" }).count >= 3
-                    ZStack(alignment: .topTrailing) {
-                        ZStack(alignment: .leading) {
-                            if vm.composerText.isEmpty && !composerHasMarkedText {
-                                Text(placeholderText)
-                                    .font(.system(size: 17))
-                                    .foregroundStyle(p.textMuted.opacity(0.75))
-                                    .padding(.vertical, 8)
-                                    .padding(.leading, 1)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .allowsHitTesting(false)
-                            }
-
-                            MentionAwareComposerTextView(
-                                text: $vm.composerText,
-                                caretUTF16Offset: $composerCaretOffset,
-                                hasMarkedText: $composerHasMarkedText,
-                                isFocused: $composerFocused,
-                                measuredHeight: $composerMeasuredHeight,
-                                maxVisibleLines: isComposerExpanded ? 10 : 4,
-                                accentColor: UIColor(accent),
-                                textColor: UIColor(p.textPrimary),
-                                onTabAcceptGhost: {
-                                    guard !effectiveGhostCompletion.isEmpty else { return false }
-                                    vm.acceptGhostCompletion()
-                                    return true
-                                }
-                            )
-                            .frame(height: max(36, composerMeasuredHeight))
-                            .padding(.trailing, showExpandToggle ? 26 : 0)
-                            .background(
-                                GeometryReader { geo in
-                                    Color.clear
-                                        .onAppear { composerTextFieldWidth = geo.size.width }
-                                        .onChange(of: geo.size.width) { _, w in composerTextFieldWidth = w }
-                                }
-                            )
-                            .simultaneousGesture(
-                                TapGesture().onEnded {
-                                    if composerFocused {
-                                        suppressSuggestionsUntilRefocus = false
-                                        let isDraftEmpty = vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                        if isDraftEmpty, !isAgentActiveRunning, !vm.isSuggestionsDismissed, suggestionSettings.enabled {
-                                            let needsAI = suggestionSettings.aiEnabled && !vm.entries.isEmpty && !vm.hasDisplayableAISuggestions
-                                            if vm.suggestions.isEmpty || needsAI {
-                                                Task { await vm.loadSuggestionsIfNeeded(force: false) }
-                                            }
-                                        }
-                                    }
-                                }
-                            )
-                            .gesture(
-                                DragGesture(minimumDistance: 20).onEnded { val in
-                                    if val.translation.width > 36, !effectiveGhostCompletion.isEmpty {
-                                        RokBotHaptics.tick()
-                                        vm.acceptGhostCompletion()
-                                    }
-                                }
-                            )
-
-                            if !ghost.isEmpty && isComposerTextSingleLine && editingEntry == nil {
-                                HStack(spacing: 0) {
-                                    Text(vm.composerText)
-                                        .font(.system(size: RokBotType.inputSize))
-                                        .foregroundStyle(.clear)
-                                        .lineLimit(1)
-                                        .allowsHitTesting(false)
-                                    Text(ghost)
-                                        .font(.system(size: RokBotType.inputSize))
-                                        .foregroundStyle(p.textMuted.opacity(0.6))
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                        .contentShape(Rectangle())
-                                        .onTapGesture {
-                                            RokBotHaptics.lightClick()
-                                            vm.acceptGhostCompletion()
-                                        }
-                                    Spacer(minLength: 0)
-                                        .allowsHitTesting(false)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .clipped()
-                                .padding(.vertical, 8)
-                                .padding(.trailing, showExpandToggle ? 26 : 0)
-                            }
-                        }
-
-                        if showExpandToggle {
-                            Button {
-                                RokBotHaptics.tick()
-                                withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                                    isComposerExpanded.toggle()
-                                }
-                            } label: {
-                                Image(systemName: isComposerExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(p.textMuted)
-                                    .frame(width: 24, height: 24)
-                                    .background(p.bgSurface2.opacity(0.85))
-                                    .clipShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.top, 4)
-                            .accessibilityLabel(isComposerExpanded ? L10n.t("收起输入框", "Collapse editor") : L10n.t("展开输入框", "Expand editor"))
-                        }
+                    } label: {
+                        Label(L10n.t("拍照", "Take photo"), systemImage: "camera")
                     }
 
-                    trailingComposerButton(palette: p)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .frame(minHeight: 50)
-                .background(p.bgCard)
-                .clipShape(RoundedRectangle(cornerRadius: 25, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 25, style: .continuous).stroke(p.glassStroke, lineWidth: 0.75))
-                .shadow(color: p.shadowAmbient, radius: 6, y: 2)
-                .padding(.horizontal, 12)
-                .padding(.bottom, 8)
-                .opacity(isDictationActive ? 0 : 1)
-                .allowsHitTesting(!isDictationActive || isHoldDictating)
-                .contextMenu {
-                    if pasteboardHasImages {
+                    Button {
+                        RokBotHaptics.lightClick()
+                        presentations.showFileImporter = true
+                    } label: {
+                        Label(L10n.t("选择文件", "Choose file"), systemImage: "doc")
+                    }
+
+                    if ui.pasteboardHasImages {
                         Button {
-                            pasteImageFromClipboard()
+                            controller.pasteImageFromClipboard()
                         } label: {
                             Label(L10n.t("粘贴图片", "Paste image"), systemImage: "doc.on.clipboard")
                         }
                     }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(p.textPrimary)
+                        .frame(width: 38, height: 38)
+                        .background(p.bgSurface2)
+                        .clipShape(Circle())
+                }
+                .buttonStyle(RokBotTactileButtonStyle())
+                .accessibilityLabel(L10n.t("添加附件", "Add attachment"))
+            }
+
+            ChatComposerEditorView(controller: controller, accent: accent, agent: agent, palette: p)
+
+            ChatComposerTrailingButtonView(controller: controller, palette: p)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(minHeight: 50)
+        .background(p.bgCard)
+        .clipShape(RoundedRectangle(cornerRadius: 25, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 25, style: .continuous).stroke(p.glassStroke, lineWidth: 0.75))
+        .shadow(color: p.shadowAmbient, radius: 6, y: 2)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+        .opacity(isDictationActive ? 0 : 1)
+        .allowsHitTesting(!isDictationActive || ui.isHoldDictating)
+        .contextMenu {
+            if ui.pasteboardHasImages {
+                Button {
+                    controller.pasteImageFromClipboard()
+                } label: {
+                    Label(L10n.t("粘贴图片", "Paste image"), systemImage: "doc.on.clipboard")
+                }
+            }
+        }
+    }
+}
+
+private struct ChatComposerEditorView: View {
+    let controller: ChatScreenController
+    let accent: Color
+    let agent: AgentSummary?
+    let palette: RokBotPalette
+    private var p: RokBotPalette { palette }
+
+    var body: some View {
+        let ui = controller.ui
+        let vm = controller.vm
+        let ghost = controller.effectiveGhostCompletion
+        let placeholderText: String = {
+            if ui.isEditingMessage {
+                return L10n.t("编辑消息…", "Edit message…")
+            } else if agent?.isGroup == true {
+                return L10n.t("向 \(agent?.name ?? "群组") 发消息 · @ 提及成员", "Message \(agent?.name ?? "Group") · @ to mention")
+            } else {
+                return L10n.t("向 \(agent?.name ?? "Bot") 提问", "Ask \(agent?.name ?? "Bot")")
+            }
+        }()
+        let showExpandToggle = ui.isComposerExpanded || ui.composerMeasuredHeight >= 76 || vm.composerText.filter({ $0 == "\n" }).count >= 3
+
+        ZStack(alignment: .topTrailing) {
+            ZStack(alignment: .leading) {
+                if vm.composerText.isEmpty && !ui.composerHasMarkedText {
+                    Text(placeholderText)
+                        .font(.system(size: 17))
+                        .foregroundStyle(p.textMuted.opacity(0.75))
+                        .padding(.vertical, 8)
+                        .padding(.leading, 1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .allowsHitTesting(false)
                 }
 
-                if isDictationActive {
-                    DictationBarHost(
-                        vm: vm,
-                        isHoldMode: isHoldDictating,
-                        isLockedMode: isDictationLocked || !isHoldDictating,
-                        dragTranslation: dictationDragTranslation,
-                        accentColor: accent,
-                        onAccentColor: botTint.enabled ? botTint.onSolid : p.accentText,
-                        palette: p,
-                        onCancel: {
-                            RokBotHaptics.tick()
-                            isHoldDictating = false
-                            isDictationLocked = false
-                            dictationDragTranslation = .zero
-                            vm.cancelDictation()
-                        },
-                        onSend: {
-                            RokBotHaptics.confirm()
-                            isHoldDictating = false
-                            isDictationLocked = false
-                            dictationDragTranslation = .zero
-                            Task {
-                                await vm.stopDictationAndTranscribe(autoSend: true)
-                                forceScrollTrigger += 1
+                MentionAwareComposerTextView(
+                    text: Binding(get: { vm.composerText }, set: { vm.composerText = $0 }),
+                    caretUTF16Offset: Binding(get: { ui.composerCaretOffset }, set: { ui.composerCaretOffset = $0 }),
+                    hasMarkedText: Binding(get: { ui.composerHasMarkedText }, set: { ui.composerHasMarkedText = $0 }),
+                    isFocused: Binding(get: { ui.composerFocused }, set: { ui.composerFocused = $0 }),
+                    measuredHeight: Binding(get: { ui.composerMeasuredHeight }, set: { ui.composerMeasuredHeight = $0 }),
+                    maxVisibleLines: ui.isComposerExpanded ? 10 : 4,
+                    accentColor: UIColor(accent),
+                    textColor: UIColor(p.textPrimary),
+                    onTabAcceptGhost: {
+                        guard !controller.effectiveGhostCompletion.isEmpty else { return false }
+                        vm.acceptGhostCompletion()
+                        return true
+                    }
+                )
+                .frame(height: max(36, ui.composerMeasuredHeight))
+                .padding(.trailing, showExpandToggle ? 26 : 0)
+                .background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { ui.composerTextFieldWidth = geo.size.width }
+                            .onChange(of: geo.size.width) { _, w in ui.composerTextFieldWidth = w }
+                    }
+                )
+                .simultaneousGesture(
+                    TapGesture().onEnded {
+                        if ui.composerFocused {
+                            ui.suppressSuggestionsUntilRefocus = false
+                            let isDraftEmpty = vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            if isDraftEmpty, !controller.isAgentActiveRunning, !vm.isSuggestionsDismissed, ui.suggestionSettings.enabled {
+                                let needsAI = ui.suggestionSettings.aiEnabled && !vm.entries.isEmpty && !vm.hasDisplayableAISuggestions
+                                if vm.suggestions.isEmpty || needsAI {
+                                    Task { await vm.loadSuggestionsIfNeeded(force: false) }
+                                }
                             }
                         }
-                    )
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 8)
-                    .allowsHitTesting(!isHoldDictating)
-                    .transition(.opacity.animation(.easeOut(duration: 0.16)))
+                    }
+                )
+                .gesture(
+                    DragGesture(minimumDistance: 20).onEnded { val in
+                        if val.translation.width > 36, !controller.effectiveGhostCompletion.isEmpty {
+                            RokBotHaptics.tick()
+                            vm.acceptGhostCompletion()
+                        }
+                    }
+                )
+
+                if !ghost.isEmpty && controller.isComposerTextSingleLine && !ui.isEditingMessage {
+                    HStack(spacing: 0) {
+                        Text(vm.composerText)
+                            .font(.system(size: RokBotType.inputSize))
+                            .foregroundStyle(.clear)
+                            .lineLimit(1)
+                            .allowsHitTesting(false)
+                        Text(ghost)
+                            .font(.system(size: RokBotType.inputSize))
+                            .foregroundStyle(p.textMuted.opacity(0.6))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                RokBotHaptics.lightClick()
+                                vm.acceptGhostCompletion()
+                            }
+                        Spacer(minLength: 0)
+                            .allowsHitTesting(false)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .clipped()
+                    .padding(.vertical, 8)
+                    .padding(.trailing, showExpandToggle ? 26 : 0)
                 }
             }
-        }
-    }
 
-    private func isOrderedFuzzyMatch(query: String, target: String) -> Bool {
-        guard query.count >= 2, query.count < target.count else { return false }
-        var qi = query.startIndex
-        for ch in target {
-            if ch == query[qi] {
-                qi = query.index(after: qi)
-                if qi == query.endIndex { return true }
+            if showExpandToggle {
+                Button {
+                    RokBotHaptics.tick()
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                        ui.isComposerExpanded.toggle()
+                    }
+                } label: {
+                    Image(systemName: ui.isComposerExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(p.textMuted)
+                        .frame(width: 24, height: 24)
+                        .background(p.bgSurface2.opacity(0.85))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
+                .accessibilityLabel(ui.isComposerExpanded ? L10n.t("收起输入框", "Collapse editor") : L10n.t("展开输入框", "Expand editor"))
             }
         }
-        return false
     }
+}
 
-    private enum TrailingComposerMode: Equatable {
-        case edit(canSave: Bool)
-        case sendAndStop(canSend: Bool)
-        case send(canSend: Bool)
-        case stop
-        case dictation
-    }
+private struct ChatComposerTrailingButtonView: View {
+    let controller: ChatScreenController
+    let palette: RokBotPalette
+    private var p: RokBotPalette { palette }
+    @Environment(\.botTint) private var botTint
 
-    @ViewBuilder
-    private func trailingComposerButton(palette p: RokBotPalette) -> some View {
+    var body: some View {
+        let ui = controller.ui
+        let vm = controller.vm
+        let session = controller.session
         let sendBg = botTint.enabled ? botTint.strong : p.accent
         let sendInk = botTint.enabled ? botTint.onSolid : p.accentText
-        let hasContent = !vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !vm.attachments.isEmpty
         let trimmed = vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasContent = !trimmed.isEmpty || !vm.attachments.isEmpty
 
         let mode: TrailingComposerMode = {
-            if editingEntry != nil { return .edit(canSave: !trimmed.isEmpty) }
+            if ui.isEditingMessage { return .edit(canSave: !trimmed.isEmpty) }
             if hasContent && vm.isRunning { return .sendAndStop(canSend: vm.canSend) }
             if hasContent { return .send(canSend: vm.canSend) }
             if vm.isRunning { return .stop }
@@ -4115,12 +4903,12 @@ private struct ChatContentView: View {
         }()
 
         HStack(spacing: 6) {
-            if let editing = editingEntry {
+            if ui.isEditingMessage {
                 Button {
                     RokBotHaptics.confirm()
-                    let entryId = editing.id
+                    guard let entryId = ui.editingEntryId else { return }
                     let updatedText = trimmed
-                    editingEntry = nil
+                    ui.editingEntry = nil
                     vm.composerText = ""
                     Task { _ = await vm.editMessage(entryId: entryId, content: updatedText, rerun: true) }
                 } label: {
@@ -4157,11 +4945,11 @@ private struct ChatContentView: View {
                     RokBotHaptics.lightClick()
                     vm.dismissGhostCompletion(rememberDraft: false)
                     let text = trimmed
-                    if session.isVoiceCallPresented && session.voiceCallAgentId == agentId && vm.voiceCall.isReadyForTurns && vm.attachments.isEmpty && vm.quote == nil && !text.isEmpty {
+                    if session.isVoiceCallPresented && session.voiceCallAgentId == controller.agentId && vm.voiceCall.isReadyForTurns && vm.attachments.isEmpty && vm.quote == nil && !text.isEmpty {
                         vm.voiceCall.sendVoiceTextTurn(text)
                         vm.composerText = ""
                     } else {
-                        sendAndScrollToBottom()
+                        controller.sendAndScrollToBottom()
                     }
                 } label: {
                     Image(systemName: "arrow.up")
@@ -4192,10 +4980,10 @@ private struct ChatContentView: View {
                 .transition(.scale(scale: 0.78).combined(with: .opacity))
             } else {
                 Button {
-                    isHoldDictating = false
-                    isDictationLocked = true
-                    dictationDragTranslation = .zero
-                    startDictationWithPermissionCheck()
+                    ui.isHoldDictating = false
+                    ui.isDictationLocked = true
+                    ui.dictationDragTranslation = .zero
+                    controller.startDictationWithPermissionCheck()
                 } label: {
                     Image(systemName: "mic")
                         .font(.system(size: 16, weight: .medium))
@@ -4211,31 +4999,31 @@ private struct ChatContentView: View {
                         .onChanged { value in
                             switch value {
                             case .second(true, let drag):
-                                if !isHoldDictating && !isDictationLocked {
-                                    isHoldDictating = true
-                                    isDictationLocked = false
-                                    dictationDragTranslation = .zero
-                                    dictationCancelHapticFired = false
-                                    dictationLockHapticFired = false
-                                    startDictationWithPermissionCheck()
+                                if !ui.isHoldDictating && !ui.isDictationLocked {
+                                    ui.isHoldDictating = true
+                                    ui.isDictationLocked = false
+                                    ui.dictationDragTranslation = .zero
+                                    ui.dictationCancelHapticFired = false
+                                    ui.dictationLockHapticFired = false
+                                    controller.startDictationWithPermissionCheck()
                                 }
-                                if let drag, isHoldDictating {
-                                    dictationDragTranslation = drag.translation
+                                if let drag, ui.isHoldDictating {
+                                    ui.dictationDragTranslation = drag.translation
                                     if drag.translation.width <= -50 {
-                                        if !dictationCancelHapticFired {
-                                            dictationCancelHapticFired = true
+                                        if !ui.dictationCancelHapticFired {
+                                            ui.dictationCancelHapticFired = true
                                             RokBotHaptics.reject()
                                         }
                                     } else if drag.translation.width > -40 {
-                                        dictationCancelHapticFired = false
+                                        ui.dictationCancelHapticFired = false
                                     }
 
-                                    if drag.translation.height <= -50 && drag.translation.width > -45 && !isDictationLocked {
-                                        isDictationLocked = true
-                                        isHoldDictating = false
-                                        dictationDragTranslation = .zero
-                                        if !dictationLockHapticFired {
-                                            dictationLockHapticFired = true
+                                    if drag.translation.height <= -50 && drag.translation.width > -45 && !ui.isDictationLocked {
+                                        ui.isDictationLocked = true
+                                        ui.isHoldDictating = false
+                                        ui.dictationDragTranslation = .zero
+                                        if !ui.dictationLockHapticFired {
+                                            ui.dictationLockHapticFired = true
                                             RokBotHaptics.confirm()
                                         }
                                     }
@@ -4245,20 +5033,20 @@ private struct ChatContentView: View {
                             }
                         }
                         .onEnded { value in
-                            if isDictationLocked {
-                                isHoldDictating = false
-                                dictationDragTranslation = .zero
+                            if ui.isDictationLocked {
+                                ui.isHoldDictating = false
+                                ui.dictationDragTranslation = .zero
                                 return
                             }
-                            guard isHoldDictating else { return }
+                            guard ui.isHoldDictating else { return }
                             let translation: CGSize
                             if case .second(true, let drag?) = value {
                                 translation = drag.translation
                             } else {
-                                translation = dictationDragTranslation
+                                translation = ui.dictationDragTranslation
                             }
-                            isHoldDictating = false
-                            dictationDragTranslation = .zero
+                            ui.isHoldDictating = false
+                            ui.dictationDragTranslation = .zero
                             if translation.width <= -50 {
                                 RokBotHaptics.reject()
                                 vm.cancelDictation()
@@ -4273,180 +5061,6 @@ private struct ChatContentView: View {
             }
         }
         .animation(.spring(response: 0.26, dampingFraction: 0.82), value: mode)
-    }
-
-    private func sendAndScrollToBottom() {
-        let trimmedCmd = vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if vm.attachments.isEmpty && vm.quote == nil {
-            if trimmedCmd == "/call" && agent?.isGroup != true {
-                vm.composerText = ""
-                session.startVoiceCall(agentId: agentId)
-                return
-            }
-            if trimmedCmd == "/compact" {
-                vm.composerText = ""
-                Task {
-                    do {
-                        let res = try await session.http.compactContext(agentId: agentId, force: true)
-                        let msg = res["message"]?.text
-                        session.showToast(msg?.isEmpty == false ? msg! : L10n.t("已压缩上下文", "Context compacted"))
-                        await vm.loadInitialWindow()
-                    } catch {
-                        session.showToast(L10n.t("压缩失败: \(error.localizedDescription)", "Compaction failed: \(error.localizedDescription)"))
-                    }
-                }
-                return
-            }
-        }
-        forceScrollTrigger += 1
-        Task { await vm.sendMessage() }
-    }
-
-    private func recomputeActivityPacing() {
-        activityGraceTask?.cancel()
-        activityToolDebounceTask?.cancel()
-
-        let exitAnim = Animation.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.26)
-
-        if (!isAgentActiveRunning && !hasActiveBackgroundWorkers) || vm.tailUserMessageFailed {
-            withAnimation(exitAnim) {
-                showInTranscriptActivity = false
-            }
-            activityDisplayTool = nil
-            activityStepChangedAt = .distantPast
-            return
-        }
-
-        if activityStartedAt == .distantPast || (!showInTranscriptActivity && activityDisplayTool == nil && !vm.isStreamingAssistantText) {
-            activityStartedAt = Date()
-        }
-
-        if !isAgentActiveRunning && hasActiveBackgroundWorkers {
-            activityDisplayTool = nil
-            activityLivingState = .working
-            if !showInTranscriptActivity {
-                activityStepChangedAt = Date()
-                withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
-                    showInTranscriptActivity = true
-                }
-            }
-            return
-        }
-
-        if let tool = vm.activeToolName, !tool.isEmpty {
-            if activityDisplayTool == tool {
-                activityLivingState = .working
-                if !showInTranscriptActivity {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
-                        showInTranscriptActivity = true
-                    }
-                }
-                return
-            }
-
-            // Enforce 800ms minimum dwell across toolA -> toolB transitions once a step is active
-            let elapsedSinceStep = Date().timeIntervalSince(activityStepChangedAt)
-            if showInTranscriptActivity && activityStepChangedAt != .distantPast && elapsedSinceStep < 0.8 {
-                let remainingNs = UInt64(max(0, (0.8 - elapsedSinceStep)) * 1_000_000_000)
-                activityToolDebounceTask = Task {
-                    try? await Task.sleep(nanoseconds: remainingNs)
-                    guard !Task.isCancelled, isAgentActiveRunning, !vm.isStreamingAssistantText else { return }
-                    activityDisplayTool = tool
-                    activityStepChangedAt = Date()
-                    activityLivingState = .working
-                }
-                return
-            }
-
-            activityDisplayTool = tool
-            activityStepChangedAt = Date()
-            activityLivingState = .working
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
-                showInTranscriptActivity = true
-            }
-            return
-        }
-
-        // Enforce 800ms minimum dwell when transitioning tool -> generic
-        if activityDisplayTool != nil {
-            let elapsedSinceStep = Date().timeIntervalSince(activityStepChangedAt)
-            let remainingNs = UInt64(max(0, 0.8 - elapsedSinceStep) * 1_000_000_000)
-            activityToolDebounceTask = Task {
-                if remainingNs > 0 {
-                    try? await Task.sleep(nanoseconds: remainingNs)
-                }
-                guard !Task.isCancelled else { return }
-                activityDisplayTool = nil
-                activityStepChangedAt = Date()
-                activityLivingState = vm.isThinkingActive ? .thinking : .working
-            }
-            return
-        }
-
-        if vm.isStreamingAssistantText {
-            activityLivingState = .typing
-            withAnimation(exitAnim) {
-                showInTranscriptActivity = false
-            }
-            return
-        }
-
-        if vm.isThinkingActive {
-            activityLivingState = .thinking
-            if showInTranscriptActivity { return }
-            activityGraceTask = Task {
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
-                guard !Task.isCancelled, isAgentActiveRunning, !vm.isStreamingAssistantText else { return }
-                activityStepChangedAt = Date()
-                withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
-                    showInTranscriptActivity = true
-                }
-            }
-            return
-        }
-
-        // 5000ms quiet-onset grace for generic working
-        activityLivingState = .working
-        if showInTranscriptActivity { return }
-        activityGraceTask = Task {
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
-            guard !Task.isCancelled, isAgentActiveRunning, !vm.isStreamingAssistantText else { return }
-            activityStepChangedAt = Date()
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) {
-                showInTranscriptActivity = true
-            }
-        }
-    }
-
-    private func shouldShowTimestamp(entry: TranscriptEntry, previous: TranscriptEntry?) -> Bool {
-        guard let previous else { return true }
-        let cal = Calendar.current
-        let d1 = Date(timeIntervalSince1970: previous.timestampMs / 1000)
-        let d2 = Date(timeIntervalSince1970: entry.timestampMs / 1000)
-        if !cal.isDate(d1, inSameDayAs: d2) { return true }
-        return (entry.timestampMs - previous.timestampMs) > 5 * 60 * 1000
-    }
-
-    private func isSameSenderRun(_ a: TranscriptEntry, _ b: TranscriptEntry?) -> Bool {
-        guard let b else { return false }
-        let aIsUser = a.role == "user" || a.kind == "user-attachment"
-        let bIsUser = b.role == "user" || b.kind == "user-attachment"
-        if aIsUser != bIsUser { return false }
-        if a.author?.id != b.author?.id { return false }
-        return true
-    }
-
-    private func shouldShowGroupAuthor(entry: TranscriptEntry, previous: TranscriptEntry?) -> Bool {
-        guard let authorId = entry.author?.id else { return false }
-        return previous?.author?.id != authorId
-    }
-
-    private func openComputerVNC(interactive: Bool = false) async {
-        guard !isOpeningVNC else { return }
-        isOpeningVNC = true
-        defer { isOpeningVNC = false }
-        // Present the Cloud Computer sheet IMMEDIATELY on tap so BoxScreensaver + live waking status render while polling.
-        vncPayload = VNCLaunchPayload(agentId: agentId, interactive: interactive)
     }
 }
 
@@ -5715,16 +6329,40 @@ private enum LinkHeroDataURLCache {
     @MainActor private static let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.countLimit = 64
+        c.totalCostLimit = 24 * 1024 * 1024
         return c
     }()
 
-    @MainActor static func decode(_ raw: String) -> UIImage? {
-        let key = raw as NSString
-        if let hit = cache.object(forKey: key) {
+    @MainActor static func cached(_ raw: String) -> UIImage? {
+        cache.object(forKey: "\(raw.count):\(MarkdownBlockParser.fastHash64(raw))" as NSString)
+    }
+
+    @MainActor static func store(_ img: UIImage, for raw: String) {
+        let cost = max(1, Int(img.size.width * img.size.height * img.scale * img.scale * 4))
+        cache.setObject(img, forKey: "\(raw.count):\(MarkdownBlockParser.fastHash64(raw))" as NSString, cost: cost)
+    }
+
+    static func decodeDownsampledAsync(_ raw: String, maxPixelSize: CGFloat = 720) async -> UIImage? {
+        if let hit = await MainActor.run(body: { cached(raw) }) {
             return hit
         }
-        guard let img = DataURLImageDecoder.decode(raw) else { return nil }
-        cache.setObject(img, forKey: key)
+        let decoded = await Task.detached(priority: .utility) {
+            DataURLImageDecoder.decodeDownsampled(raw, maxPixelSize: maxPixelSize)
+        }.value
+        if let decoded {
+            await MainActor.run {
+                store(decoded, for: raw)
+            }
+        }
+        return decoded
+    }
+
+    @MainActor static func decode(_ raw: String) -> UIImage? {
+        if let hit = cached(raw) {
+            return hit
+        }
+        guard let img = DataURLImageDecoder.decodeDownsampled(raw, maxPixelSize: 720) else { return nil }
+        store(img, for: raw)
         return img
     }
 }
@@ -5801,15 +6439,17 @@ private struct LinkPreviewCardView: View {
                 }
                 return
             }
+            await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 150_000_000)
+            guard !Task.isCancelled else { return }
             await fetch(force: false)
         }
     }
 
     @ViewBuilder
     private func richOrCompactFace(data: LinkPreviewData, heroRef: String, targetUrl: String, palette p: RokBotPalette) -> some View {
-        if let hero = LinkHeroDataURLCache.decode(heroRef) {
+        if let hero = LinkHeroDataURLCache.cached(heroRef) {
             richFace(data: data, hero: hero, targetUrl: targetUrl, palette: p)
-        } else if heroRef.hasPrefix("https://") || heroRef.hasPrefix("http://") {
+        } else if heroRef.hasPrefix("data:") || heroRef.hasPrefix("https://") || heroRef.hasPrefix("http://") {
             LinkRemoteAssetImage(raw: heroRef) { img in
                 if let img {
                     richFace(data: data, hero: img, targetUrl: targetUrl, palette: p)
@@ -5967,49 +6607,12 @@ private struct LinkCardPressStyle: ButtonStyle {
 
 // MARK: - Transcript Row & Special Cards
 
-private struct TranscriptRowView: View, Equatable {
-    nonisolated static func == (lhs: TranscriptRowView, rhs: TranscriptRowView) -> Bool {
-        lhs.entry == rhs.entry
-            && lhs.agent == rhs.agent
-            && lhs.authorAgent == rhs.authorAgent
-            && lhs.quotedEntry == rhs.quotedEntry
-            && lhs.knownBotsHash == rhs.knownBotsHash
-            && lhs.globalStyle == rhs.globalStyle
-            && lhs.isGroup == rhs.isGroup
-            && lhs.isFirstInRun == rhs.isFirstInRun
-            && lhs.isLastInRun == rhs.isLastInRun
-            && lhs.showGroupAuthor == rhs.showGroupAuthor
-            && lhs.toolResult == rhs.toolResult
-            && lhs.pendingApprovalsCount == rhs.pendingApprovalsCount
-            && lhs.isResolvingApproval == rhs.isResolvingApproval
-            && lhs.approvalError == rhs.approvalError
-            && lhs.isMultiSelect == rhs.isMultiSelect
-            && lhs.isSelected == rhs.isSelected
-            && lhs.timestampPeekOffset == rhs.timestampPeekOffset
-            && lhs.swipeReplyOffsetX == rhs.swipeReplyOffsetX
-            && lhs.findQuery == rhs.findQuery
-            && lhs.isActiveFindEntry == rhs.isActiveFindEntry
-            && lhs.activeFindOccurrence == rhs.activeFindOccurrence
-            && lhs.animateEntrance == rhs.animateEntrance
-            && lhs.myReactorId == rhs.myReactorId
-            && lhs.isHighlighted == rhs.isHighlighted
-    }
-
-    @MainActor static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
-
-    private final class UserBubbleAttrBox: NSObject {
-        let value: AttributedString
-        init(_ value: AttributedString) { self.value = value }
-    }
-
-    @MainActor private static let userBubbleAttrCache: NSCache<NSString, UserBubbleAttrBox> = {
-        let c = NSCache<NSString, UserBubbleAttrBox>()
-        c.countLimit = 256
-        return c
-    }()
+private final class TranscriptRowPayload: @unchecked Sendable {
     let entry: TranscriptEntry
     let agent: AgentSummary?
+    let agentIdentity: RowBotVisualIdentity?
     let authorAgent: AgentSummary?
+    let authorIdentity: RowBotVisualIdentity?
     let quotedEntry: TranscriptEntry?
     let knownBots: [AgentSummary]
     let knownBotsHash: Int
@@ -6025,62 +6628,176 @@ private struct TranscriptRowView: View, Equatable {
     let isMultiSelect: Bool
     let isSelected: Bool
     let timestampPeekOffset: CGFloat
-    var swipeReplyOffsetX: CGFloat = 0
-    var gestureCoordinator: ChatGestureCoordinator? = nil
+    let swipeReplyOffsetX: CGFloat
+    let gestureCoordinator: ChatGestureCoordinator?
     let findQuery: String
     let isActiveFindEntry: Bool
     let activeFindOccurrence: Int
     let animateEntrance: Bool
     let vm: ChatViewModel
     let http: RokBotHTTPClient
-
-    let onEntranceAnimated: () -> Void
-    let onToggleSelect: () -> Void
-    let onQuote: () -> Void
-    let onTapReplyQuote: (String) -> Void
-    let onDoubleTapHeart: () -> Void
-    let onTapMemberAvatar: (AgentSummary) -> Void
-    let onTapBotChip: (AgentSummary) -> Void
-    let onOpenDeepLink: (URL) -> Void
-    let onTableDragActive: (Bool) -> Void
-    let onMediaDragActive: (Bool) -> Void
-    let onOpenExchange: (String) -> Void
-    let onOpenVoiceReceipt: (VoiceCallReceipt) -> Void
     let myReactorId: String
     let isHighlighted: Bool
-    let onToggleReaction: (String) -> Void
-    let onLongPress: () -> Void
-    let onHoldDragChanged: (CGPoint) -> Void
-    let onHoldDragEnded: () -> Void
-    let onRetryFailed: () -> Void
-    let onCancelSending: () -> Void
-    let onResolveApproval: (String) async -> Bool
-    let onResolveAllApprovals: (String) async -> Void
-    let onExpireApproval: () -> Void
-    let onOpenApprovalDetail: (NormalisedApproval) -> Void
-    let onRespondWidget: (String) async -> Bool
-    let onDismissWidget: () async -> Bool
-    let onSubmitForm: ([String: String]) async -> Bool
-    let onTakeOverComputer: () -> Void
-    let onOpenImage: (AttachmentRef, UIImage) -> Void
-    let onCopyUrlToast: () -> Void
+    let actions: TranscriptRowActionHandler
+
+    init(
+        entry: TranscriptEntry,
+        agent: AgentSummary?,
+        authorAgent: AgentSummary?,
+        quotedEntry: TranscriptEntry?,
+        knownBots: [AgentSummary],
+        knownBotsHash: Int,
+        globalStyle: BotAvatarStyle,
+        isGroup: Bool,
+        isFirstInRun: Bool,
+        isLastInRun: Bool,
+        showGroupAuthor: Bool,
+        toolResult: TranscriptEntry?,
+        pendingApprovalsCount: Int,
+        isResolvingApproval: Bool,
+        approvalError: String?,
+        isMultiSelect: Bool,
+        isSelected: Bool,
+        timestampPeekOffset: CGFloat,
+        swipeReplyOffsetX: CGFloat = 0,
+        gestureCoordinator: ChatGestureCoordinator? = nil,
+        findQuery: String,
+        isActiveFindEntry: Bool,
+        activeFindOccurrence: Int,
+        animateEntrance: Bool,
+        vm: ChatViewModel,
+        http: RokBotHTTPClient,
+        myReactorId: String,
+        isHighlighted: Bool,
+        actions: TranscriptRowActionHandler
+    ) {
+        self.entry = entry
+        self.agent = agent
+        self.agentIdentity = agent.map { RowBotVisualIdentity(from: $0) }
+        self.authorAgent = authorAgent
+        self.authorIdentity = authorAgent.map { RowBotVisualIdentity(from: $0) }
+        self.quotedEntry = quotedEntry
+        self.knownBots = knownBots
+        self.knownBotsHash = knownBotsHash
+        self.globalStyle = globalStyle
+        self.isGroup = isGroup
+        self.isFirstInRun = isFirstInRun
+        self.isLastInRun = isLastInRun
+        self.showGroupAuthor = showGroupAuthor
+        self.toolResult = toolResult
+        self.pendingApprovalsCount = pendingApprovalsCount
+        self.isResolvingApproval = isResolvingApproval
+        self.approvalError = approvalError
+        self.isMultiSelect = isMultiSelect
+        self.isSelected = isSelected
+        self.timestampPeekOffset = timestampPeekOffset
+        self.swipeReplyOffsetX = swipeReplyOffsetX
+        self.gestureCoordinator = gestureCoordinator
+        self.findQuery = findQuery
+        self.isActiveFindEntry = isActiveFindEntry
+        self.activeFindOccurrence = activeFindOccurrence
+        self.animateEntrance = animateEntrance
+        self.vm = vm
+        self.http = http
+        self.myReactorId = myReactorId
+        self.isHighlighted = isHighlighted
+        self.actions = actions
+    }
+}
+
+private struct TranscriptRowView: View, Equatable {
+    @inline(never) nonisolated private static func entryEquals(_ a: TranscriptEntry, _ b: TranscriptEntry) -> Bool {
+        if a.id != b.id
+            || a.kind != b.kind
+            || a.role != b.role
+            || a.seq != b.seq
+            || a.timestampMs != b.timestampMs
+            || a.content != b.content
+            || a.isStreaming != b.isStreaming
+            || a.editedAtMs != b.editedAtMs
+            || a.localSendStatus != b.localSendStatus
+            || a.voiceMemo != b.voiceMemo
+            || a.replyTo != b.replyTo
+            || a.senderName != b.senderName
+            || a.author != b.author
+            || a.fromAgent != b.fromAgent
+            || a.toAgent != b.toAgent
+            || a.turnStatus != b.turnStatus
+            || a.turnError != b.turnError
+            || a.handoffReason != b.handoffReason
+            || a.handoffPreviewDataUrl != b.handoffPreviewDataUrl
+            || a.attachments != b.attachments
+            || a.reactions != b.reactions
+            || a.approval != b.approval
+            || a.form != b.form
+            || a.routineSuggestion != b.routineSuggestion
+            || a.voiceCallReceipt != b.voiceCallReceipt {
+            return false
+        }
+        if a.kind == "form" || a.kind == "render-card" || a.kind == "approval" {
+            return a.raw == b.raw
+        }
+        return true
+    }
+    @inline(never) nonisolated private static func agentsEqual(_ a: TranscriptRowPayload, _ b: TranscriptRowPayload) -> Bool {
+        a.agentIdentity == b.agentIdentity && a.authorIdentity == b.authorIdentity
+    }
+    @inline(never) nonisolated private static func optEntriesEqual(_ a: TranscriptRowPayload, _ b: TranscriptRowPayload) -> Bool {
+        let qEq: Bool = {
+            switch (a.quotedEntry, b.quotedEntry) {
+            case (nil, nil): return true
+            case let (qa?, qb?): return entryEquals(qa, qb)
+            default: return false
+            }
+        }()
+        let tEq: Bool = {
+            switch (a.toolResult, b.toolResult) {
+            case (nil, nil): return true
+            case let (ta?, tb?): return entryEquals(ta, tb)
+            default: return false
+            }
+        }()
+        return qEq && tEq
+    }
+
+    nonisolated static func == (lhs: TranscriptRowView, rhs: TranscriptRowView) -> Bool {
+        if lhs.data === rhs.data { return true }
+        return lhs.data.knownBotsHash == rhs.data.knownBotsHash
+            && lhs.data.globalStyle == rhs.data.globalStyle
+            && lhs.data.isGroup == rhs.data.isGroup
+            && lhs.data.isFirstInRun == rhs.data.isFirstInRun
+            && lhs.data.isLastInRun == rhs.data.isLastInRun
+            && lhs.data.showGroupAuthor == rhs.data.showGroupAuthor
+            && lhs.data.pendingApprovalsCount == rhs.data.pendingApprovalsCount
+            && lhs.data.isResolvingApproval == rhs.data.isResolvingApproval
+            && lhs.data.approvalError == rhs.data.approvalError
+            && lhs.data.isMultiSelect == rhs.data.isMultiSelect
+            && lhs.data.isSelected == rhs.data.isSelected
+            && lhs.data.timestampPeekOffset == rhs.data.timestampPeekOffset
+            && lhs.data.swipeReplyOffsetX == rhs.data.swipeReplyOffsetX
+            && lhs.data.findQuery == rhs.data.findQuery
+            && lhs.data.isActiveFindEntry == rhs.data.isActiveFindEntry
+            && lhs.data.activeFindOccurrence == rhs.data.activeFindOccurrence
+            && lhs.data.animateEntrance == rhs.data.animateEntrance
+            && lhs.data.myReactorId == rhs.data.myReactorId
+            && lhs.data.isHighlighted == rhs.data.isHighlighted
+            && entryEquals(lhs.data.entry, rhs.data.entry)
+            && agentsEqual(lhs.data, rhs.data)
+            && optEntriesEqual(lhs.data, rhs.data)
+    }
+
+    let data: TranscriptRowPayload
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.botTint) private var botTint
-    @Environment(\.authorTint) private var authorTint
     @State private var entranceAppeared: Bool = true
     @State private var didCheckEntrance = false
 
-    private enum SwipeAxis {
-        case horizontal
-        case vertical
-    }
-
     private var isMessageLike: Bool {
-        guard entry.localSendStatus == nil || entry.localSendStatus == .failed || entry.localSendStatus == .sending else { return false }
-        switch entry.kind {
+        guard data.entry.localSendStatus == nil || data.entry.localSendStatus == .failed || data.entry.localSendStatus == .sending else { return false }
+        switch data.entry.kind {
         case "message", "send-message", "agent-message":
-            return !(entry.content ?? "").isEmpty || !entry.attachments.isEmpty
+            return !(data.entry.content ?? "").isEmpty || !data.entry.attachments.isEmpty
         case "user-attachment":
             return true
         default:
@@ -6088,9 +6805,172 @@ private struct TranscriptRowView: View, Equatable {
         }
     }
 
-    private var isUserSide: Bool { entry.role == "user" || entry.kind == "user-attachment" }
+    private var isUserSide: Bool { data.entry.role == "user" || data.entry.kind == "user-attachment" }
+    private var deletable: Bool { TranscriptNormaliser.isDeletable(data.entry) }
 
-    private var deletable: Bool { TranscriptNormaliser.isDeletable(entry) }
+    var body: some View {
+        let p = RokBotPalette.forScheme(scheme)
+        ZStack(alignment: .trailing) {
+            if data.timestampPeekOffset < -4 {
+                Text(RokBotDateFormatter.exactHourMinute(data.entry.timestampMs))
+                    .font(.system(size: 12))
+                    .monospacedDigit()
+                    .foregroundStyle(p.textMuted)
+                    .padding(.trailing, 4)
+            }
+
+            HStack(spacing: 10) {
+                if data.isMultiSelect {
+                    Image(systemName: data.isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 22))
+                        .foregroundStyle(deletable ? (data.isSelected ? p.blueAccent : p.textMuted) : p.textMuted.opacity(0.3))
+                        .opacity(deletable ? 1.0 : 0.4)
+                }
+
+                ZStack(alignment: .leading) {
+                    if data.swipeReplyOffsetX > 2 {
+                        let progress = min(1.0, max(0.0, (data.swipeReplyOffsetX - 6.0) / 28.0))
+                        let reached = data.swipeReplyOffsetX >= 34.0
+                        Circle()
+                            .fill(reached ? p.blueAccent : p.bgSurface2)
+                            .frame(width: 28, height: 28)
+                            .overlay(
+                                Image(systemName: "arrowshape.turn.up.left.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(reached ? Color.white : p.textSecondary)
+                            )
+                            .scaleEffect(reached ? 1.08 : (0.45 + 0.55 * progress))
+                            .opacity(progress)
+                            .padding(.leading, 4)
+                            .animation(.spring(response: 0.22, dampingFraction: 0.72), value: reached)
+                    }
+
+                    VStack(alignment: isUserSide ? .trailing : .leading, spacing: 4) {
+                        if let peerId = data.entry.fromAgent ?? data.entry.toAgent, !peerId.isEmpty {
+                            AgentCommEventRow(
+                                peerId: peerId,
+                                isIncoming: data.entry.fromAgent != nil,
+                                data: data,
+                                onTap: {
+                                    RokBotHaptics.lightClick()
+                                    data.actions.openExchange(peerId)
+                                }
+                            )
+                        }
+
+                        TranscriptRowContentView(
+                            data: data,
+                            isMessageLike: isMessageLike
+                        )
+
+                        if isMessageLike, !data.entry.reactions.isEmpty {
+                            ReactionPillsRow(
+                                summaries: data.entry.reactionSummaries,
+                                myReactorId: data.myReactorId,
+                                alignTrailing: isUserSide,
+                                onToggle: { emoji in data.actions.toggleReaction(entryId: data.entry.id, emoji: emoji) }
+                            )
+                            .padding(.horizontal, 4)
+                        }
+                    }
+                    .scaleEffect(data.isHighlighted ? 1.02 : 1.0, anchor: isUserSide ? .trailing : .leading)
+                    .animation(.spring(response: 0.28, dampingFraction: 0.65), value: data.isHighlighted)
+                    .background(
+                        RoundedRectangle(cornerRadius: RokBotRadius.bubble, style: .continuous)
+                            .fill((botTint.enabled ? botTint.strong : p.blueAccent).opacity(data.isHighlighted ? 0.18 : 0))
+                            .padding(-4)
+                    )
+                    .animation(.easeInOut(duration: 0.24), value: data.isHighlighted)
+                    .offset(x: data.swipeReplyOffsetX)
+                }
+            }
+            .offset(x: data.timestampPeekOffset)
+            .background {
+                if let gestureCoordinator = data.gestureCoordinator {
+                    ChatRowAnchorView(
+                        coordinator: gestureCoordinator,
+                        entryId: data.entry.id,
+                        isMessageLike: isMessageLike,
+                        deletable: deletable
+                    )
+                }
+            }
+            .overlay {
+                if data.isMultiSelect {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            data.actions.toggleSelect(data.entry)
+                        }
+                }
+            }
+        }
+        .offset(y: (data.animateEntrance && !didCheckEntrance) ? 12 : (entranceAppeared ? 0 : 12))
+        .opacity((data.animateEntrance && !didCheckEntrance) ? 0 : (entranceAppeared ? 1 : 0))
+        .onAppear {
+            guard data.animateEntrance, !didCheckEntrance else { return }
+            didCheckEntrance = true
+            entranceAppeared = false
+            withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.26)) {
+                entranceAppeared = true
+            }
+            data.actions.entranceAnimated(entryId: data.entry.id)
+        }
+    }
+}
+
+private struct TranscriptRowContentView: View {
+    @MainActor static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
+    private final class UserBubbleAttrBox: NSObject {
+        let source: String
+        let value: AttributedString
+        init(source: String, value: AttributedString) {
+            self.source = source
+            self.value = value
+        }
+    }
+
+    @MainActor private static let userBubbleAttrCache: NSCache<NSString, UserBubbleAttrBox> = {
+        let c = NSCache<NSString, UserBubbleAttrBox>()
+        c.countLimit = 256
+        return c
+    }()
+
+    let data: TranscriptRowPayload
+    let isMessageLike: Bool
+
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.botTint) private var botTint
+
+    private var resolvedAuthorTint: BotTint? {
+        guard data.isGroup, let speaker = data.authorAgent else { return nil }
+        let pair = BotHueTokens.forAgent(speaker, isDark: scheme == .dark)
+        return BotTint(hueId: pair.id, strong: pair.strong, onSolid: pair.onSolid, pale: pair.pale, enabled: true)
+    }
+
+    private var p: RokBotPalette { RokBotPalette.forScheme(scheme) }
+    @inline(__always) private var entry: TranscriptEntry { data.entry }
+    @inline(__always) private var agent: AgentSummary? { data.agent }
+    @inline(__always) private var authorAgent: AgentSummary? { data.authorAgent }
+    @inline(__always) private var quotedEntry: TranscriptEntry? { data.quotedEntry }
+    @inline(__always) private var knownBots: [AgentSummary] { data.knownBots }
+    @inline(__always) private var globalStyle: BotAvatarStyle { data.globalStyle }
+    @inline(__always) private var isGroup: Bool { data.isGroup }
+    @inline(__always) private var isFirstInRun: Bool { data.isFirstInRun }
+    @inline(__always) private var isLastInRun: Bool { data.isLastInRun }
+    @inline(__always) private var showGroupAuthor: Bool { data.showGroupAuthor }
+    @inline(__always) private var toolResult: TranscriptEntry? { data.toolResult }
+    @inline(__always) private var pendingApprovalsCount: Int { data.pendingApprovalsCount }
+    @inline(__always) private var isResolvingApproval: Bool { data.isResolvingApproval }
+    @inline(__always) private var approvalError: String? { data.approvalError }
+    @inline(__always) private var gestureCoordinator: ChatGestureCoordinator? { data.gestureCoordinator }
+    @inline(__always) private var findQuery: String { data.findQuery }
+    @inline(__always) private var isActiveFindEntry: Bool { data.isActiveFindEntry }
+    @inline(__always) private var activeFindOccurrence: Int { data.activeFindOccurrence }
+    @inline(__always) private var vm: ChatViewModel { data.vm }
+    @inline(__always) private var http: RokBotHTTPClient { data.http }
+    @inline(__always) private var actions: TranscriptRowActionHandler { data.actions }
 
     private var userBubbleShape: UnevenRoundedRectangle {
         UnevenRoundedRectangle(
@@ -6113,121 +6993,9 @@ private struct TranscriptRowView: View, Equatable {
     }
 
     var body: some View {
-        let p = RokBotPalette.forScheme(scheme)
-        ZStack(alignment: .trailing) {
-            if timestampPeekOffset < -4 {
-                Text(RokBotDateFormatter.exactHourMinute(entry.timestampMs))
-                    .font(.system(size: 12))
-                    .monospacedDigit()
-                    .foregroundStyle(p.textMuted)
-                    .padding(.trailing, 4)
-            }
-
-            HStack(spacing: 10) {
-                if isMultiSelect {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 22))
-                        .foregroundStyle(deletable ? (isSelected ? p.blueAccent : p.textMuted) : p.textMuted.opacity(0.3))
-                        .opacity(deletable ? 1.0 : 0.4)
-                }
-
-                ZStack(alignment: .leading) {
-                    if swipeReplyOffsetX > 2 {
-                        let progress = min(1.0, max(0.0, (swipeReplyOffsetX - 6.0) / 28.0))
-                        let reached = swipeReplyOffsetX >= 34.0
-                        Circle()
-                            .fill(reached ? p.blueAccent : p.bgSurface2)
-                            .frame(width: 28, height: 28)
-                            .overlay(
-                                Image(systemName: "arrowshape.turn.up.left.fill")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(reached ? Color.white : p.textSecondary)
-                            )
-                            .scaleEffect(reached ? 1.08 : (0.45 + 0.55 * progress))
-                            .opacity(progress)
-                            .padding(.leading, 4)
-                            .animation(.spring(response: 0.22, dampingFraction: 0.72), value: reached)
-                    }
-
-                    VStack(alignment: isUserSide ? .trailing : .leading, spacing: 4) {
-                        if let peerId = entry.fromAgent ?? entry.toAgent, !peerId.isEmpty {
-                            AgentCommEventRow(
-                                peerId: peerId,
-                                isIncoming: entry.fromAgent != nil,
-                                agent: agent,
-                                authorAgent: authorAgent,
-                                knownBots: knownBots,
-                                globalStyle: globalStyle,
-                                http: http,
-                                palette: p,
-                                onTap: {
-                                    RokBotHaptics.lightClick()
-                                    onOpenExchange(peerId)
-                                }
-                            )
-                        }
-
-                        contentBody(palette: p)
-                        if isMessageLike, !entry.reactions.isEmpty {
-                            ReactionPillsRow(
-                                summaries: entry.reactionSummaries,
-                                myReactorId: myReactorId,
-                                alignTrailing: isUserSide,
-                                onToggle: onToggleReaction
-                            )
-                            .padding(.horizontal, 4)
-                        }
-                    }
-                    .scaleEffect(isHighlighted ? 1.02 : 1.0, anchor: isUserSide ? .trailing : .leading)
-                    .animation(.spring(response: 0.28, dampingFraction: 0.65), value: isHighlighted)
-                    .background(
-                        RoundedRectangle(cornerRadius: RokBotRadius.bubble, style: .continuous)
-                            .fill((botTint.enabled ? botTint.strong : p.blueAccent).opacity(isHighlighted ? 0.18 : 0))
-                            .padding(-4)
-                    )
-                    .animation(.easeInOut(duration: 0.24), value: isHighlighted)
-                    .offset(x: swipeReplyOffsetX)
-                }
-            }
-            .offset(x: timestampPeekOffset)
-            .background {
-                if let gestureCoordinator {
-                    ChatRowAnchorView(
-                        coordinator: gestureCoordinator,
-                        entryId: entry.id,
-                        isMessageLike: isMessageLike,
-                        deletable: deletable
-                    )
-                }
-            }
-            .overlay {
-                if isMultiSelect {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            onToggleSelect()
-                        }
-                }
-            }
-        }
-        .offset(y: (animateEntrance && !didCheckEntrance) ? 12 : (entranceAppeared ? 0 : 12))
-        .opacity((animateEntrance && !didCheckEntrance) ? 0 : (entranceAppeared ? 1 : 0))
-        .onAppear {
-            guard animateEntrance, !didCheckEntrance else { return }
-            didCheckEntrance = true
-            entranceAppeared = false
-            withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.26)) {
-                entranceAppeared = true
-            }
-            onEntranceAnimated()
-        }
-    }
-
-    @ViewBuilder
-    private func contentBody(palette p: RokBotPalette) -> some View {
         if let receipt = entry.voiceCallReceipt {
             VoiceCallReceiptCard(receipt: receipt) {
-                onOpenVoiceReceipt(receipt)
+                actions.openVoiceReceipt(receipt)
             }
         } else {
             switch entry.kind {
@@ -6240,7 +7008,7 @@ private struct TranscriptRowView: View, Equatable {
                     agentId: vm.agentId,
                     http: http,
                     palette: p,
-                    onOpenImage: onOpenImage
+                    onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
                 )
             case "approval":
                 if let apr = entry.approval {
@@ -6250,11 +7018,11 @@ private struct TranscriptRowView: View, Equatable {
                         isBusy: isResolvingApproval,
                         inlineError: approvalError,
                         palette: p,
-                        onResolve: onResolveApproval,
-                        onResolveAll: onResolveAllApprovals,
+                        onResolve: { decision in await actions.resolveApproval(entry, decision: decision) },
+                        onResolveAll: { decision in await actions.resolveAllApprovals(decision: decision) },
                         onSubmitSecret: { secret in await vm.submitSecret(entry, value: secret) },
-                        onExpire: onExpireApproval,
-                        onOpenDetail: { onOpenApprovalDetail(apr) }
+                        onExpire: { actions.expireApproval(entryId: entry.id) },
+                        onOpenDetail: { actions.openApprovalDetail(apr) }
                     )
                 }
             case "form":
@@ -6265,9 +7033,9 @@ private struct TranscriptRowView: View, Equatable {
                         raw: entry.raw,
                         vm: vm,
                         palette: p,
-                        onRespondWidget: onRespondWidget,
-                        onDismiss: onDismissWidget,
-                        onSubmitForm: onSubmitForm
+                        onRespondWidget: { val in await actions.respondWidget(entry, value: val) },
+                        onDismiss: { await actions.dismissWidget(entry) },
+                        onSubmitForm: { vals in await actions.submitForm(entry, values: vals) }
                     )
                 }
             case "routine-suggestion":
@@ -6284,7 +7052,7 @@ private struct TranscriptRowView: View, Equatable {
                     reason: entry.handoffReason ?? L10n.t("接管电脑", "Take over computer"),
                     previewDataUrl: entry.handoffPreviewDataUrl,
                     palette: p,
-                    onTap: onTakeOverComputer
+                    onTap: { actions.takeOverComputer() }
                 )
             case "subagent":
                 AgentCommChip(
@@ -6293,7 +7061,7 @@ private struct TranscriptRowView: View, Equatable {
                     globalStyle: globalStyle,
                     http: http,
                     palette: p,
-                    onOpenExchange: onOpenExchange
+                    onOpenExchange: { peerId in actions.openExchange(peerId) }
                 )
             case "context-compaction":
                 HStack(spacing: 10) {
@@ -6329,20 +7097,20 @@ private struct TranscriptRowView: View, Equatable {
                         http: http,
                         palette: p,
                         fallbackTranscript: entry.voiceMemo ? entry.content : nil,
-                        onLongPress: isMessageLike ? onLongPress : nil,
+                        onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil,
                         gestureCoordinator: gestureCoordinator,
-                        onMediaDragActive: onMediaDragActive,
-                        onOpenImage: onOpenImage
+                        onMediaDragActive: { active in actions.mediaDragActive(active) },
+                        onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
                     )
                 }
             default:
-                messageBubble(palette: p)
+                messageBubble
             }
         }
     }
 
     @ViewBuilder
-    private func replyToQuotePill(replyId: String, isUser: Bool, palette p: RokBotPalette) -> some View {
+    private func replyToQuotePill(replyId: String, isUser: Bool) -> some View {
         let excerpt: String = {
             if let q = quotedEntry {
                 let cleaned = TranscriptNormaliser.stripMarkdownForPreview(q.content ?? "")
@@ -6355,7 +7123,7 @@ private struct TranscriptRowView: View, Equatable {
 
         Button {
             RokBotHaptics.tick()
-            onTapReplyQuote(replyId)
+            actions.tapReplyQuote(replyId)
         } label: {
             HStack(spacing: 6) {
                 RoundedRectangle(cornerRadius: 1.5)
@@ -6383,7 +7151,7 @@ private struct TranscriptRowView: View, Equatable {
                 let isLone = urls.count == 1 && text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: urls[0], with: "").replacingOccurrences(of: "<>", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "[]().,;:!?。，！？ \n\t")).isEmpty
                 VStack(spacing: 6) {
                     ForEach(urls, id: \.self) { url in
-                        LinkPreviewCardView(url: url, vm: vm, onCopyUrl: onCopyUrlToast, fallbackToCompactUrl: isLone)
+                        LinkPreviewCardView(url: url, vm: vm, onCopyUrl: { actions.copyUrlToast() }, fallbackToCompactUrl: isLone)
                     }
                 }
             }
@@ -6391,19 +7159,18 @@ private struct TranscriptRowView: View, Equatable {
     }
 
     @ViewBuilder
-    private func userBubbleTextView(_ raw: String, userInk: Color, palette p: RokBotPalette) -> some View {
+    private func userBubbleTextView(_ raw: String, userInk: Color) -> some View {
         let baseAttr: AttributedString = {
             let q = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            let botsKey = knownBots.count
+            let botsKey = data.knownBotsHash
             let cacheKey: NSString? = (!isActiveFindEntry && raw.count <= 2000)
-                ? "\(p.isDark ? 1 : 0)|\(botsKey)|\(q)|\(raw)" as NSString
+                ? "\(p.isDark ? 1 : 0)|\(botsKey)|\(q)|\(raw.count):\(MarkdownBlockParser.fastHash64(raw))" as NSString
                 : nil
-            if let cacheKey, let hit = Self.userBubbleAttrCache.object(forKey: cacheKey) {
+            if let cacheKey, let hit = Self.userBubbleAttrCache.object(forKey: cacheKey), hit.source == raw {
                 return hit.value
             }
             var a = AttributedString(raw)
             a.foregroundColor = userInk
-            // Auto-detect clickable HTTP(S) URLs cleanly in user bubbles
             if raw.contains("://") || raw.contains("www."), let detector = Self.linkDetector {
                 let ns = raw as NSString
                 let matches = detector.matches(in: raw, range: NSRange(location: 0, length: ns.length))
@@ -6428,7 +7195,7 @@ private struct TranscriptRowView: View, Equatable {
                 )
             }
             if let cacheKey {
-                Self.userBubbleAttrCache.setObject(UserBubbleAttrBox(a), forKey: cacheKey)
+                Self.userBubbleAttrCache.setObject(UserBubbleAttrBox(source: raw, value: a), forKey: cacheKey)
             }
             return a
         }()
@@ -6442,7 +7209,7 @@ private struct TranscriptRowView: View, Equatable {
                    let host = url.host?.removingPercentEncoding,
                    let bot = knownBots.first(where: { $0.id == host }) {
                     RokBotHaptics.lightClick()
-                    onTapBotChip(bot)
+                    actions.tapBotChip(bot)
                     return .handled
                 }
                 if let canvasId = CanvasLinkExtractor.extractCanvasId(from: url) {
@@ -6455,7 +7222,7 @@ private struct TranscriptRowView: View, Equatable {
     }
 
     @ViewBuilder
-    private func assistantProseAndTables(text: String, mdAccent: Color, palette p: RokBotPalette) -> some View {
+    private func assistantProseAndTables(text: String, mdAccent: Color) -> some View {
         let isCacheable = !entry.isStreaming
         let segments = MarkdownBlockParser.segmentBlocks(from: text, cacheable: isCacheable)
         if segments.isEmpty && entry.isStreaming {
@@ -6470,9 +7237,9 @@ private struct TranscriptRowView: View, Equatable {
                 activeFindOccurrence: activeFindOccurrence,
                 knownBots: knownBots,
                 wrapContentWidth: true,
-                onTapBotMention: onTapBotChip,
-                onOpenDeepLink: onOpenDeepLink,
-                onTableDragActive: onTableDragActive,
+                onTapBotMention: { bot in actions.tapBotChip(bot) },
+                onOpenDeepLink: { url in actions.openDeepLink(url) },
+                onTableDragActive: { active in actions.tableDragActive(active) },
                 cacheable: false
             )
             .padding(.horizontal, 15)
@@ -6495,9 +7262,9 @@ private struct TranscriptRowView: View, Equatable {
                         activeFindOccurrence: activeFindOccurrence,
                         knownBots: knownBots,
                         wrapContentWidth: true,
-                        onTapBotMention: onTapBotChip,
-                        onOpenDeepLink: onOpenDeepLink,
-                        onTableDragActive: onTableDragActive,
+                        onTapBotMention: { bot in actions.tapBotChip(bot) },
+                        onOpenDeepLink: { url in actions.openDeepLink(url) },
+                        onTableDragActive: { active in actions.tableDragActive(active) },
                         cacheable: isCacheable
                     )
                     .padding(.horizontal, 15)
@@ -6515,7 +7282,7 @@ private struct TranscriptRowView: View, Equatable {
                         findQuery: findQuery,
                         isActiveFindEntry: isActiveFindEntry,
                         activeFindOccurrence: activeFindOccurrence,
-                        onTableDragActive: onTableDragActive
+                        onTableDragActive: { active in actions.tableDragActive(active) }
                     )
                 }
             }
@@ -6523,7 +7290,7 @@ private struct TranscriptRowView: View, Equatable {
     }
 
     @ViewBuilder
-    private func canvasPreviewSection(for text: String, palette p: RokBotPalette) -> some View {
+    private func canvasPreviewSection(for text: String) -> some View {
         if !entry.isStreaming {
             RichCardRouter(text: text, raw: entry.raw, palette: p)
             let canvasRefs = CanvasLinkExtractor.extractRefs(from: text, raw: entry.raw)
@@ -6537,7 +7304,7 @@ private struct TranscriptRowView: View, Equatable {
     }
 
     @ViewBuilder
-    private func messageBubble(palette p: RokBotPalette) -> some View {
+    private var messageBubble: some View {
         let isUser = entry.role == "user"
         let text = entry.content ?? ""
         let userBg = botTint.enabled ? botTint.strong : p.userBubble
@@ -6551,7 +7318,7 @@ private struct TranscriptRowView: View, Equatable {
                 Spacer(minLength: 44)
                 VStack(alignment: .trailing, spacing: 8) {
                     if let rid = entry.replyTo, !rid.isEmpty {
-                        replyToQuotePill(replyId: rid, isUser: true, palette: p)
+                        replyToQuotePill(replyId: rid, isUser: true)
                     }
 
                     if entry.voiceMemo {
@@ -6565,7 +7332,7 @@ private struct TranscriptRowView: View, Equatable {
                             http: http,
                             palette: p,
                             fallbackTranscript: text,
-                            onLongPress: isMessageLike ? onLongPress : nil
+                            onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil
                         )
                         if !otherAtts.isEmpty {
                             AttachmentBubbleList(
@@ -6575,8 +7342,8 @@ private struct TranscriptRowView: View, Equatable {
                                 isVoiceMemoMessage: false,
                                 http: http,
                                 palette: p,
-                                onLongPress: isMessageLike ? onLongPress : nil,
-                                onOpenImage: onOpenImage
+                                onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil,
+                                onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
                             )
                         }
                     } else {
@@ -6589,13 +7356,13 @@ private struct TranscriptRowView: View, Equatable {
                                 http: http,
                                 palette: p,
                                 fallbackTranscript: nil,
-                                onLongPress: isMessageLike ? onLongPress : nil,
-                                onOpenImage: onOpenImage
+                                onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil,
+                                onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
                             )
                         }
 
                         if !text.isEmpty {
-                            userBubbleTextView(text, userInk: userInk, palette: p)
+                            userBubbleTextView(text, userInk: userInk)
                                 .padding(.horizontal, 15)
                                 .padding(.vertical, 10)
                                 .background(userBg)
@@ -6603,10 +7370,17 @@ private struct TranscriptRowView: View, Equatable {
                         }
                     }
 
-                    // AfterBubbleImages OUTSIDE below bubble (6pt gap)
                     if !imageAtts.isEmpty {
-                        AttachmentBubbleList(attachments: imageAtts, agentId: vm.agentId, isUser: true, http: http, palette: p, onMediaDragActive: onMediaDragActive, onOpenImage: onOpenImage)
-                            .padding(.top, text.isEmpty ? 0 : 2)
+                        AttachmentBubbleList(
+                            attachments: imageAtts,
+                            agentId: vm.agentId,
+                            isUser: true,
+                            http: http,
+                            palette: p,
+                            onMediaDragActive: { active in actions.mediaDragActive(active) },
+                            onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
+                        )
+                        .padding(.top, text.isEmpty ? 0 : 2)
                     }
 
                     if entry.editedAtMs != nil {
@@ -6616,7 +7390,7 @@ private struct TranscriptRowView: View, Equatable {
                     }
                     linkPreviewsSection(for: text)
                     if entry.localSendStatus == .failed {
-                        Button(action: onRetryFailed) {
+                        Button { actions.retryFailed(entry) } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                 Text(L10n.t("点按重试", "Tap to retry"))
@@ -6628,7 +7402,6 @@ private struct TranscriptRowView: View, Equatable {
                 }
             }
         } else if isGroup {
-            // Group chat 20pt avatar to the left of AuthorTint speaker label
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     if showGroupAuthor, let speakerName = authorAgent?.name ?? entry.author?.name ?? entry.senderName, !speakerName.isEmpty {
@@ -6637,8 +7410,10 @@ private struct TranscriptRowView: View, Equatable {
                                 AgentAvatarView(
                                     agent: authorAgent,
                                     size: 20,
+                                    showRunningDot: false,
                                     globalStyle: globalStyle,
-                                    http: http
+                                    http: http,
+                                    livingState: .idle
                                 )
                             } else if let author = entry.author {
                                 RokBotLivingAvatar(
@@ -6650,12 +7425,12 @@ private struct TranscriptRowView: View, Equatable {
                             }
                             Text(speakerName)
                                 .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(authorTint?.strong ?? p.textSecondary)
+                                .foregroundStyle(resolvedAuthorTint?.strong ?? p.textSecondary)
                         }
                         .padding(.leading, 2)
                         if let authorAgent {
                             Button {
-                                onTapMemberAvatar(authorAgent)
+                                actions.tapMemberAvatar(authorAgent)
                             } label: {
                                 headerContent
                             }
@@ -6665,7 +7440,7 @@ private struct TranscriptRowView: View, Equatable {
                         }
                     }
                     if let rid = entry.replyTo, !rid.isEmpty {
-                        replyToQuotePill(replyId: rid, isUser: false, palette: p)
+                        replyToQuotePill(replyId: rid, isUser: false)
                     }
                     if entry.voiceMemo {
                         let audioAtt = nonImageAtts.first(where: { attachmentKindResolved($0) == "audio" })
@@ -6678,7 +7453,7 @@ private struct TranscriptRowView: View, Equatable {
                             http: http,
                             palette: p,
                             fallbackTranscript: text,
-                            onLongPress: isMessageLike ? onLongPress : nil
+                            onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil
                         )
                         if !otherAtts.isEmpty {
                             AttachmentBubbleList(
@@ -6688,8 +7463,8 @@ private struct TranscriptRowView: View, Equatable {
                                 isVoiceMemoMessage: false,
                                 http: http,
                                 palette: p,
-                                onLongPress: isMessageLike ? onLongPress : nil,
-                                onOpenImage: onOpenImage
+                                onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil,
+                                onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
                             )
                         }
                     } else {
@@ -6702,18 +7477,26 @@ private struct TranscriptRowView: View, Equatable {
                                 http: http,
                                 palette: p,
                                 fallbackTranscript: nil,
-                                onLongPress: isMessageLike ? onLongPress : nil,
-                                onOpenImage: onOpenImage
+                                onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil,
+                                onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
                             )
                         }
-                        assistantProseAndTables(text: text, mdAccent: authorTint?.strong ?? p.blueAccent, palette: p)
+                        assistantProseAndTables(text: text, mdAccent: resolvedAuthorTint?.strong ?? p.blueAccent)
                     }
                     if !imageAtts.isEmpty {
-                        AttachmentBubbleList(attachments: imageAtts, agentId: vm.agentId, isUser: false, http: http, palette: p, onMediaDragActive: onMediaDragActive, onOpenImage: onOpenImage)
-                            .padding(.top, 2)
+                        AttachmentBubbleList(
+                            attachments: imageAtts,
+                            agentId: vm.agentId,
+                            isUser: false,
+                            http: http,
+                            palette: p,
+                            onMediaDragActive: { active in actions.mediaDragActive(active) },
+                            onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
+                        )
+                        .padding(.top, 2)
                     }
                     linkPreviewsSection(for: text)
-                    canvasPreviewSection(for: text, palette: p)
+                    canvasPreviewSection(for: text)
                 }
                 Spacer(minLength: 44)
             }
@@ -6721,7 +7504,7 @@ private struct TranscriptRowView: View, Equatable {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     if let rid = entry.replyTo, !rid.isEmpty {
-                        replyToQuotePill(replyId: rid, isUser: false, palette: p)
+                        replyToQuotePill(replyId: rid, isUser: false)
                     }
                     if entry.voiceMemo {
                         let audioAtt = nonImageAtts.first(where: { attachmentKindResolved($0) == "audio" })
@@ -6734,7 +7517,7 @@ private struct TranscriptRowView: View, Equatable {
                             http: http,
                             palette: p,
                             fallbackTranscript: text,
-                            onLongPress: isMessageLike ? onLongPress : nil
+                            onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil
                         )
                         if !otherAtts.isEmpty {
                             AttachmentBubbleList(
@@ -6744,8 +7527,8 @@ private struct TranscriptRowView: View, Equatable {
                                 isVoiceMemoMessage: false,
                                 http: http,
                                 palette: p,
-                                onLongPress: isMessageLike ? onLongPress : nil,
-                                onOpenImage: onOpenImage
+                                onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil,
+                                onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
                             )
                         }
                     } else {
@@ -6758,18 +7541,26 @@ private struct TranscriptRowView: View, Equatable {
                                 http: http,
                                 palette: p,
                                 fallbackTranscript: nil,
-                                onLongPress: isMessageLike ? onLongPress : nil,
-                                onOpenImage: onOpenImage
+                                onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil,
+                                onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
                             )
                         }
-                        assistantProseAndTables(text: text, mdAccent: mdAccent, palette: p)
+                        assistantProseAndTables(text: text, mdAccent: mdAccent)
                     }
                     if !imageAtts.isEmpty {
-                        AttachmentBubbleList(attachments: imageAtts, agentId: vm.agentId, isUser: false, http: http, palette: p, onMediaDragActive: onMediaDragActive, onOpenImage: onOpenImage)
-                            .padding(.top, 2)
+                        AttachmentBubbleList(
+                            attachments: imageAtts,
+                            agentId: vm.agentId,
+                            isUser: false,
+                            http: http,
+                            palette: p,
+                            onMediaDragActive: { active in actions.mediaDragActive(active) },
+                            onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
+                        )
+                        .padding(.top, 2)
                     }
                     linkPreviewsSection(for: text)
-                    canvasPreviewSection(for: text, palette: p)
+                    canvasPreviewSection(for: text)
                 }
                 Spacer(minLength: 44)
             }
@@ -6782,21 +7573,17 @@ private struct TranscriptRowView: View, Equatable {
 private struct AgentCommEventRow: View {
     let peerId: String
     let isIncoming: Bool
-    let agent: AgentSummary?
-    let authorAgent: AgentSummary?
-    let knownBots: [AgentSummary]
-    let globalStyle: BotAvatarStyle
-    let http: RokBotHTTPClient
-    let palette: RokBotPalette
+    let data: TranscriptRowPayload
     let onTap: () -> Void
+    @Environment(\.colorScheme) private var scheme
 
     private var stackBots: [AgentSummary] {
         var result: [AgentSummary] = []
         var seen = Set<String>()
         let candidates: [AgentSummary?] = [
-            knownBots.first(where: { $0.id == peerId }),
-            authorAgent,
-            agent
+            data.knownBots.first(where: { $0.id == peerId }),
+            data.authorAgent,
+            data.agent
         ]
         for bot in candidates.compactMap({ $0 }) {
             guard seen.insert(bot.id).inserted else { continue }
@@ -6807,6 +7594,10 @@ private struct AgentCommEventRow: View {
     }
 
     var body: some View {
+        let palette = RokBotPalette.forScheme(scheme)
+        let knownBots = data.knownBots
+        let globalStyle = data.globalStyle
+        let http = data.http
         let peerBot = knownBots.first(where: { $0.id == peerId })
         let peerName = peerBot?.name ?? peerId
         let label = isIncoming
@@ -6832,8 +7623,10 @@ private struct AgentCommEventRow: View {
                                 AgentAvatarView(
                                     agent: bot,
                                     size: 18,
+                                    showRunningDot: false,
                                     globalStyle: globalStyle,
-                                    http: http
+                                    http: http,
+                                    livingState: .idle
                                 )
                                 .overlay(Circle().stroke(palette.bgPaper, lineWidth: 1.5))
                             }
@@ -8983,10 +9776,13 @@ private struct BoxHandoffCard: View {
     private var p: RokBotPalette { palette }
     let onTap: () -> Void
 
+    @State private var previewImage: UIImage? = nil
+
     var body: some View {
+        let displayImg = previewImage ?? previewDataUrl.flatMap { LinkHeroDataURLCache.cached($0) }
         VStack(alignment: .leading, spacing: 10) {
-            if let previewDataUrl, let img = DataURLImageDecoder.decode(previewDataUrl) {
-                Image(uiImage: img)
+            if let displayImg {
+                Image(uiImage: displayImg)
                     .resizable()
                     .scaledToFill()
                     .frame(maxWidth: .infinity)
@@ -8996,6 +9792,11 @@ private struct BoxHandoffCard: View {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .stroke(p.borderSubtle, lineWidth: 0.75)
                     )
+            } else if previewDataUrl != nil {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(p.bgSurface2)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 140)
             }
 
             HStack(spacing: 12) {
@@ -9022,6 +9823,15 @@ private struct BoxHandoffCard: View {
         .background(p.bgCard)
         .clipShape(RoundedRectangle(cornerRadius: RokBotRadius.card, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: RokBotRadius.card, style: .continuous).stroke(p.border, lineWidth: 1))
+        .task(id: previewDataUrl) {
+            guard let url = previewDataUrl, !url.isEmpty else { return }
+            if LinkHeroDataURLCache.cached(url) != nil { return }
+            await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 120_000_000)
+            guard !Task.isCancelled else { return }
+            if let img = await LinkHeroDataURLCache.decodeDownsampledAsync(url, maxPixelSize: 720) {
+                previewImage = img
+            }
+        }
     }
 }
 
@@ -9198,6 +10008,7 @@ private enum LinkRemoteAssetCache {
     static let shared: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.countLimit = 80
+        c.totalCostLimit = 24 * 1024 * 1024
         return c
     }()
 }
@@ -9210,18 +10021,28 @@ private struct LinkRemoteAssetImage<Content: View>: View {
     @State private var settled = false
 
     var body: some View {
-        content(image)
+        let display = image ?? LinkHeroDataURLCache.cached(raw) ?? LinkRemoteAssetCache.shared.object(forKey: raw as NSString)
+        content(display)
             .task(id: raw) {
-                if let decoded = DataURLImageDecoder.decode(raw) {
-                    image = decoded
+                if raw.hasPrefix("data:") {
+                    if LinkHeroDataURLCache.cached(raw) != nil {
+                        settled = true
+                        return
+                    }
+                    await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 120_000_000)
+                    guard !Task.isCancelled else { return }
+                    if let decoded = await LinkHeroDataURLCache.decodeDownsampledAsync(raw, maxPixelSize: 720) {
+                        image = decoded
+                    }
                     settled = true
                     return
                 }
-                if let cached = LinkRemoteAssetCache.shared.object(forKey: raw as NSString) {
-                    image = cached
+                if LinkRemoteAssetCache.shared.object(forKey: raw as NSString) != nil {
                     settled = true
                     return
                 }
+                await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 120_000_000)
+                guard !Task.isCancelled else { return }
                 guard let url = URL(string: raw),
                       let scheme = url.scheme?.lowercased(),
                       scheme == "https" || scheme == "http" else {
@@ -9233,9 +10054,26 @@ private struct LinkRemoteAssetImage<Content: View>: View {
                 if let (data, resp) = try? await URLSession.shared.data(for: req),
                    let http = resp as? HTTPURLResponse,
                    (200...299).contains(http.statusCode),
-                   let loaded = UIImage(data: data) {
-                    LinkRemoteAssetCache.shared.setObject(loaded, forKey: raw as NSString)
-                    image = loaded
+                   !Task.isCancelled {
+                    let loaded = await Task.detached(priority: .utility) { () -> UIImage? in
+                        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+                        let thumbOpts: [CFString: Any] = [
+                            kCGImageSourceCreateThumbnailFromImageAlways: true,
+                            kCGImageSourceShouldCacheImmediately: true,
+                            kCGImageSourceCreateThumbnailWithTransform: true,
+                            kCGImageSourceThumbnailMaxPixelSize: 720,
+                        ]
+                        if let src = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary),
+                           let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
+                            return UIImage(cgImage: cg)
+                        }
+                        return UIImage(data: data)
+                    }.value
+                    if let loaded {
+                        let cost = max(1, Int(loaded.size.width * loaded.size.height * loaded.scale * loaded.scale * 4))
+                        LinkRemoteAssetCache.shared.setObject(loaded, forKey: raw as NSString, cost: cost)
+                        image = loaded
+                    }
                 }
                 settled = true
             }
@@ -11217,25 +12055,33 @@ private struct VideoAttachmentBubbleView: View {
             }
         }
         .task(id: cacheKey) {
-            if let cached = VideoThumbnailCache.shared.memoryImage(for: cacheKey) {
-                thumbnail = cached
-            } else if let diskCached = await VideoThumbnailCache.shared.loadImage(for: cacheKey) {
-                thumbnail = diskCached
+            let memThumb = VideoThumbnailCache.shared.memoryImage(for: cacheKey)
+            let knownDuration = durationSeconds ?? att.durationMs.map { $0 / 1000.0 }
+            if memThumb != nil && knownDuration != nil {
+                return
             }
-            if thumbnail == nil && isListScrolling {
-                try? await Task.sleep(nanoseconds: 120_000_000)
+            if memThumb == nil {
+                await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 140_000_000)
                 if Task.isCancelled { return }
+                if let diskCached = await VideoThumbnailCache.shared.loadImage(for: cacheKey) {
+                    thumbnail = diskCached
+                }
             }
+            if (thumbnail ?? memThumb) != nil && knownDuration != nil {
+                return
+            }
+            await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 140_000_000)
+            if Task.isCancelled { return }
             let spec = await resolveAttachmentStreamRequest(att: att, agentId: agentId, http: http)
             streamSpec = spec
-            if thumbnail == nil || durationSeconds == nil {
+            if (thumbnail ?? memThumb) == nil || durationSeconds == nil {
                 guard let asset = await makeCachedStreamingAVAsset(
                     att: att,
                     agentId: agentId,
                     http: http,
                     streamSpec: spec
                 ) else { return }
-                if thumbnail == nil, let generated = await generateVideoPosterThumbnail(asset: asset) {
+                if (thumbnail ?? memThumb) == nil, let generated = await generateVideoPosterThumbnail(asset: asset) {
                     VideoThumbnailCache.shared.setImage(generated, for: cacheKey)
                     thumbnail = generated
                 }
@@ -12198,11 +13044,12 @@ private struct RemoteAttachmentImage: View {
             loadFailed = false
             let key = cacheKey
             if retryNonce == 0 {
-                if let cached = ChatAttachmentImageCache.shared.memoryImage(forKey: key)
-                    ?? ChatAttachmentImageCache.shared.memoryBestImage(agentId: agentId, attachment: att) {
-                    image = cached
+                if (ChatAttachmentImageCache.shared.memoryImage(forKey: key)
+                    ?? ChatAttachmentImageCache.shared.memoryBestImage(agentId: agentId, attachment: att)) != nil {
                     return
                 }
+                await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 120_000_000)
+                if Task.isCancelled { return }
                 if let diskCached = await ChatAttachmentImageCache.shared.loadImage(forKey: key) {
                     image = diskCached
                     return
@@ -12211,14 +13058,6 @@ private struct RemoteAttachmentImage: View {
                     image = diskBest
                     return
                 }
-            }
-            if retryNonce == 0 {
-                if isListScrolling {
-                    try? await Task.sleep(nanoseconds: 120_000_000)
-                } else if #unavailable(iOS 18.0) {
-                    try? await Task.sleep(nanoseconds: 70_000_000)
-                }
-                if Task.isCancelled { return }
             }
             if let urlStr = att.dataUrl {
                 let decoded = await Task.detached(priority: .userInitiated) {
@@ -12236,15 +13075,11 @@ private struct RemoteAttachmentImage: View {
                     url: spec.url,
                     headers: spec.headers,
                     maxPixelSize: 960,
-                    onProgressiveUpdate: { partial in
-                        if image == nil {
-                            image = partial
-                        }
-                    }
+                    onProgressiveUpdate: nil
                 )
                 if let loaded {
                     ChatAttachmentImageCache.shared.store(loaded.image, forKey: key, rawData: loaded.rawData)
-                    ChatAttachmentImageCache.shared.storeBest(loaded.image, agentId: agentId, attachment: att, rawData: loaded.rawData)
+                    ChatAttachmentImageCache.shared.storeBest(loaded.image, agentId: agentId, attachment: att)
                     image = loaded.image
                     return
                 }

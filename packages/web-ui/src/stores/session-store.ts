@@ -883,6 +883,20 @@ export const useSessionStore = create<SessionState>((set, get) => {
           lastSyncedHostLocaleKey = syncKey;
           void api.setHostSettings({ osLocale: currentLang }).catch(() => undefined);
         }
+        const remoteStyle =
+          typeof settingsRes.value?.defaultBotAvatarStyle === 'string'
+            ? settingsRes.value.defaultBotAvatarStyle.trim().toLowerCase()
+            : '';
+        if (
+          remoteStyle === 'orb' ||
+          remoteStyle === 'chassis' ||
+          remoteStyle === 'antenna' ||
+          remoteStyle === 'visor' ||
+          remoteStyle === 'pixel' ||
+          remoteStyle === 'official'
+        ) {
+          useUiStore.getState().setDefaultBotAvatarStyle(remoteStyle);
+        }
       }
       if (latest.cache) {
         const curAgents = useRosterStore.getState().agents;
@@ -1059,7 +1073,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
       const nextLang = resolveLanguage(localeMode);
       applyDocumentLocale(nextLang);
       set({ localeMode, lang: nextLang });
-      void getDesktopBridge()?.app?.setLanguage?.(nextLang);
+      void getDesktopBridge()?.app?.setLanguage?.(localeMode === 'auto' ? 'auto' : nextLang);
       if (get().authenticated) {
         lastSyncedHostLocaleKey = `${get().hostId ?? ''}:${nextLang}`;
         void api.setHostSettings({ osLocale: nextLang }).catch(() => undefined);

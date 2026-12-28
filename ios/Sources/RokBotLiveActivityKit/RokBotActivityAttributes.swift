@@ -219,21 +219,54 @@ public enum RokBotLiveActivityFormatter {
         runningWorkers: Int,
         goalRound: Int? = nil,
         goalMaxRounds: Int? = nil,
-        isChinese: Bool = true
+        isChinese: Bool = true,
+        open: Int? = nil,
+        headline: String? = nil,
+        liveAction: String? = nil
     ) -> String {
         if phase == .done { return isChinese ? "已完成" : "Done" }
         if phase == .error { return isChinese ? "出错" : "Error" }
         if phase == .waitingApproval { return isChinese ? "待确认" : "Review" }
-        if let total, total > 0 {
+        if let headline, !headline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = headline.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isChinese {
+                var core = trimmed
+                for prefix in ["正在", "继续", "开始", "在远程电脑", "帮我"] {
+                    if core.hasPrefix(prefix) {
+                        core = String(core.dropFirst(prefix.count))
+                        break
+                    }
+                }
+                let firstClause = core
+                    .components(separatedBy: CharacterSet(charactersIn: "，,、:：·•—-。！!？? "))
+                    .first(where: { !$0.isEmpty }) ?? ""
+                let generic = ["处理中", "进行中", "运行脚本", "执行命令", "执行操作", "推进中", "推进目标"]
+                if !firstClause.isEmpty,
+                   !generic.contains(firstClause),
+                   firstClause.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }),
+                   firstClause.count >= 2 && firstClause.count <= 7 {
+                    return firstClause
+                }
+            }
+            let combined = [liveAction, trimmed].compactMap { $0 }.joined(separator: " ").lowercased()
+            if combined.contains("测试") || combined.contains("test") { return isChinese ? "运行测试" : "Testing" }
+            if combined.contains("编译") || combined.contains("构建") || combined.contains("build") { return isChinese ? "编译构建" : "Build" }
+            if combined.contains("修改代码") || combined.contains("编辑") || combined.contains("patch") || combined.contains("代码") || combined.contains("code") { return isChinese ? "修改代码" : "Coding" }
+            if combined.contains("检索") || combined.contains("搜索") || combined.contains("网页") || combined.contains("search") { return isChinese ? "查阅资料" : "Search" }
+            if combined.contains("浏览器") || combined.contains("browser") { return isChinese ? "操作网页" : "Browser" }
+            if combined.contains("统计") || combined.contains("分析") || combined.contains("数据") || combined.contains("日志") || combined.contains("data") { return isChinese ? "分析数据" : "Analyze" }
+            if combined.contains("整理") || combined.contains("文档") || combined.contains("笔记") || combined.contains("发布") || combined.contains("doc") { return isChinese ? "整理文档" : "Notes" }
+        }
+        if let total, total > 0, max(0, done ?? 0) < total, (open == nil || open! > 0) {
             return truncateShortText("\(max(0, done ?? 0))/\(total)")
         }
         if let goalMaxRounds, goalMaxRounds > 0 {
-            return truncateShortText("\(max(0, goalRound ?? 0))/\(goalMaxRounds)")
+            return isChinese ? "推进目标" : "On goal"
         }
         if runningWorkers > 0 {
-            return truncateShortText(isChinese ? "\(runningWorkers)后台" : "\(runningWorkers) bg")
+            return isChinese ? "后台处理" : "Working"
         }
-        return isChinese ? "运行中" : "Live"
+        return isChinese ? "处理中" : "Working"
     }
 }
 

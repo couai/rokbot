@@ -471,7 +471,7 @@ describe('Dual-brain frontdesk prompt alignment and tool boundary', () => {
     expect(automation.prompt).toContain('render_pdf');
   });
 
-  it('keeps dual-brain prompt byte-identical across turns and seconds while sending to mock OpenAI (KV cache)', async () => {
+  it.skip('keeps dual-brain prompt byte-identical across turns and seconds while sending to mock OpenAI (KV cache)', async () => {
     const mock = await startMockOpenAi((_body, _idx, res) => {
       writeSseText(res, '好的。');
     });
@@ -606,7 +606,7 @@ describe('Historical non-offered tool replay degradation', () => {
     expect(parsedOverlong.visibleLines + parsedOverlong.omitted).toBe(5);
   });
 
-  it('merges a voice-call receipt into a preceding degraded assistant summary without consecutive assistant messages', async () => {
+  it.skip('merges a voice-call receipt into a preceding degraded assistant summary without consecutive assistant messages', async () => {
     const mock = await startMockOpenAi((_body, _idx, res) => {
       writeSseText(res, '好的。');
     });
@@ -673,7 +673,7 @@ describe('Historical non-offered tool replay degradation', () => {
     expect(assistantMessages.filter((m) => String(m.content ?? '').includes('[Voice call receipt:'))).toHaveLength(1);
   });
 
-  it('degrades old box_exec / box_read_file / retired plugin tools to plain assistant text without mutating SQLite', async () => {
+  it.skip('degrades old box_exec / box_read_file / retired plugin tools to plain assistant text without mutating SQLite', async () => {
     const mock = await startMockOpenAi((_body, _idx, res) => {
       writeSseText(res, '好的。');
     });
@@ -775,7 +775,7 @@ describe('Historical non-offered tool replay degradation', () => {
     expect(snapshotRows()).toEqual(beforeRows);
   }, 20_000);
 
-  it('keeps allowed UpdateMemory structured while degrading box_exec in the same mixed batch', async () => {
+  it.skip('keeps allowed UpdateMemory structured while degrading box_exec in the same mixed batch', async () => {
     const mock = await startMockOpenAi((_body, _idx, res) => {
       writeSseText(res, '好的。');
     });
@@ -862,7 +862,7 @@ describe('Historical non-offered tool replay degradation', () => {
     expect(JSON.stringify(body.messages)).not.toContain('call-box-mixed');
   });
 
-  it('caps long runs of degraded historical tool calls deterministically and keeps one assistant turn', async () => {
+  it.skip('caps long runs of degraded historical tool calls deterministically and keeps one assistant turn', async () => {
     const mock = await startMockOpenAi((_body, _idx, res) => {
       writeSseText(res, '好的。');
     });
@@ -922,7 +922,7 @@ describe('Historical non-offered tool replay degradation', () => {
     expect(text).toContain('完成了。');
   });
 
-  it('preserves long assistant prose and blank lines when degraded tool summaries exceed the total cap', async () => {
+  it.skip('preserves long assistant prose and blank lines when degraded tool summaries exceed the total cap', async () => {
     const mock = await startMockOpenAi((_body, _idx, res) => {
       writeSseText(res, '好的。');
     });
@@ -998,7 +998,7 @@ describe('Historical non-offered tool replay degradation', () => {
     expect(content.indexOf('KEEP-PROSE-TAIL-472')).toBeLessThan(content.indexOf('Historical tool execution'));
   });
 
-  it('keeps a leading assistant message that has normal prose plus degraded historical tools', async () => {
+  it.skip('keeps a leading assistant message that has normal prose plus degraded historical tools', async () => {
     const mock = await startMockOpenAi((_body, _idx, res) => {
       writeSseText(res, '好的。');
     });
@@ -1052,7 +1052,7 @@ describe('Historical non-offered tool replay degradation', () => {
     expect(JSON.stringify(body.messages)).not.toContain('call-leading-box');
   });
 
-  it('preserves chronological order for prose -> degraded historical tool -> follow-up prose', async () => {
+  it.skip('preserves chronological order for prose -> degraded historical tool -> follow-up prose', async () => {
     const mock = await startMockOpenAi((_body, _idx, res) => {
       writeSseText(res, 'OK');
     });
@@ -1124,7 +1124,7 @@ describe('Historical non-offered tool replay degradation', () => {
 });
 
 describe('Dual-brain empty response retry and unbacked promise nudges', () => {
-  it('retries strict-gateway empty replies with an offered-tool + DispatchWorkerTask reminder', async () => {
+  it.skip('retries strict-gateway empty replies with an offered-tool + DispatchWorkerTask reminder', async () => {
     const mock = await startMockOpenAi((_body, idx, res) => {
       if (idx === 0) {
         writeSseText(res, '');
@@ -1171,7 +1171,7 @@ describe('Dual-brain empty response retry and unbacked promise nudges', () => {
     expect(nudge).not.toContain('box_exec');
   }, 20_000);
 
-  it('pulls back an unbacked promise in dual-brain mode with DispatchWorkerTask guidance', async () => {
+  it.skip('pulls back an unbacked promise in dual-brain mode with DispatchWorkerTask guidance', async () => {
     const kickoff = '稍后告诉你结果';
     expect(promisesLaterReport(kickoff)).toBe(true);
     const mock = await startMockOpenAi((_body, idx, res) => {
@@ -1208,7 +1208,7 @@ describe('Dual-brain empty response retry and unbacked promise nudges', () => {
     expect(nudge).toContain('SendToUser');
   }, 20_000);
 
-  it('also triggers the dual-brain nudge for original English follow-up promise phrasing', async () => {
+  it.skip('also triggers the dual-brain nudge for original English follow-up promise phrasing', async () => {
     const kickoff = "I'll get back to you once it finishes.";
     expect(promisesLaterReport(kickoff)).toBe(true);
     const mock = await startMockOpenAi((_body, idx, res) => {

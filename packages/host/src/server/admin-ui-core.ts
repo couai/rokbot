@@ -61,7 +61,8 @@ export const ADMIN_UI_CORE_JS = `
     { id: 'chassis', zh: '机甲灵偶', en: 'Mecha Chassis', accent: '#2563EB' },
     { id: 'antenna', zh: '双天线波波', en: 'Twin Antenna', accent: '#7C3AED' },
     { id: 'visor', zh: '赛博护目镜', en: 'Cyber Visor', accent: '#F97316' },
-    { id: 'pixel', zh: '像素精灵', en: 'Pixel Sprite', accent: '#10B981' }
+    { id: 'pixel', zh: '像素精灵', en: 'Pixel Sprite', accent: '#10B981' },
+    { id: 'official', zh: 'Grok Bot 样式', en: 'Grok Bot Style', accent: '#1084FE' }
   ];
 
   var CATEGORY_LABELS = [
@@ -198,7 +199,7 @@ export const ADMIN_UI_CORE_JS = `
     chartGranularity: 'hour',
     overview: null,
     usageReport: null,
-    usageFilters: { range: '7d', agentId: '', model: '', providerId: '', status: '' },
+    usageFilters: { agentId: '', model: '', providerId: '', kind: '', role: '', status: '' },
     tasksOverview: null,
     proactiveSettings: null,
     proactiveHistory: [],
@@ -665,13 +666,20 @@ export const ADMIN_UI_CORE_JS = `
           closeAllCustomSelects();
           if (alreadyOpen) return;
 
+          var isMobile = (typeof window !== 'undefined' ? (window.innerWidth || 1024) : 1024) <= 640;
           var rect = btn.getBoundingClientRect();
           var menu = document.createElement('div');
-          menu.className = 'rok-select-menu';
+          menu.className = 'rok-select-menu' + (isMobile ? ' is-mobile-sheet' : '');
           menu.setAttribute('role', 'listbox');
           var minW = Math.max(150, Math.round(rect.width));
-          menu.style.minWidth = minW + 'px';
-          menu.style.maxWidth = Math.min(340, window.innerWidth - 16) + 'px';
+          if (!isMobile) {
+            menu.style.minWidth = minW + 'px';
+            menu.style.maxWidth = Math.min(340, window.innerWidth - 16) + 'px';
+          } else {
+            var sheetHandle = document.createElement('div');
+            sheetHandle.className = 'mp-sheet-handle';
+            menu.appendChild(sheetHandle);
+          }
 
           var totalOpts = sel.options.length;
           var searchInput = null;
@@ -745,10 +753,33 @@ export const ADMIN_UI_CORE_JS = `
           };
 
           renderOpts('');
-          document.body.appendChild(menu);
+          var selectBackdrop = null;
+          if (isMobile) {
+            selectBackdrop = document.createElement('div');
+            selectBackdrop.className = 'rok-select-backdrop';
+            selectBackdrop.appendChild(menu);
+            document.body.appendChild(selectBackdrop);
+            acquireBodyScrollLock();
+            var downOnSelBd = false;
+            selectBackdrop.onmousedown = function (ev) {
+              downOnSelBd = Boolean(ev && ev.target === selectBackdrop);
+            };
+            selectBackdrop.ontouchstart = function (ev) {
+              downOnSelBd = Boolean(ev && ev.target === selectBackdrop);
+            };
+            selectBackdrop.onclick = function (ev) {
+              if (ev && ev.target === selectBackdrop && (downOnSelBd || ev.detail === 0)) {
+                closeAllCustomSelects();
+              }
+              downOnSelBd = false;
+            };
+          } else {
+            document.body.appendChild(menu);
+          }
           btn.setAttribute('aria-expanded', 'true');
 
           var positionMenu = function () {
+            if (isMobile) return;
             var r = btn.getBoundingClientRect();
             var spaceBelow = window.innerHeight - r.bottom - 10;
             var spaceAbove = r.top - 10;
@@ -776,7 +807,7 @@ export const ADMIN_UI_CORE_JS = `
             selectedEl.scrollIntoView({ block: 'nearest' });
           }
           if (searchInput) {
-            searchInput.focus();
+            if (!isMobile) searchInput.focus();
             searchInput.oninput = function () {
               renderOpts(searchInput.value);
               positionMenu();
@@ -813,14 +844,18 @@ export const ADMIN_UI_CORE_JS = `
               visibleBtns[activeIdx].click();
             }
           };
-          var onResize = function () { closeAllCustomSelects(); };
+          var onResize = function () {
+            if (!isMobile) closeAllCustomSelects();
+          };
           var onScroll = function (ev) {
+            if (isMobile) return;
             if (ev && menu.contains(ev.target)) return;
             positionMenu();
           };
 
           setTimeout(function () {
             document.addEventListener('mousedown', onDocClick, true);
+            document.addEventListener('touchstart', onDocClick, true);
           }, 0);
           document.addEventListener('keydown', onKey, true);
           window.addEventListener('resize', onResize);
@@ -829,10 +864,16 @@ export const ADMIN_UI_CORE_JS = `
           activeCustomSelectCleanup = function () {
             btn.setAttribute('aria-expanded', 'false');
             document.removeEventListener('mousedown', onDocClick, true);
+            document.removeEventListener('touchstart', onDocClick, true);
             document.removeEventListener('keydown', onKey, true);
             window.removeEventListener('resize', onResize);
             window.removeEventListener('scroll', onScroll, true);
-            if (menu.parentNode) menu.parentNode.removeChild(menu);
+            if (selectBackdrop) {
+              releaseBodyScrollLock();
+              if (selectBackdrop.parentNode) selectBackdrop.parentNode.removeChild(selectBackdrop);
+            } else if (menu.parentNode) {
+              menu.parentNode.removeChild(menu);
+            }
           };
         };
 
@@ -909,10 +950,33 @@ export const ADMIN_UI_CORE_JS = `
     return true;
   }
 
+  var _bodyScrollLockCount = 0;
+  var _prevBodyOverflow = '';
+  function acquireBodyScrollLock() {
+    if (typeof document === 'undefined' || !document.body || !document.body.style) return;
+    if (_bodyScrollLockCount === 0) {
+      _prevBodyOverflow = document.body.style.overflow || '';
+      document.body.style.overflow = 'hidden';
+    }
+    _bodyScrollLockCount += 1;
+  }
+  function releaseBodyScrollLock() {
+    if (typeof document === 'undefined' || !document.body || !document.body.style) return;
+    if (_bodyScrollLockCount <= 0) return;
+    _bodyScrollLockCount -= 1;
+    if (_bodyScrollLockCount === 0) {
+      document.body.style.overflow = _prevBodyOverflow;
+      _prevBodyOverflow = '';
+    }
+  }
+
   function bindModalBackdropClose(backdrop, onClose) {
     if (!backdrop || typeof onClose !== 'function') return;
     var downOnBackdrop = false;
     backdrop.onmousedown = function (e) {
+      downOnBackdrop = Boolean(e && e.target && e.target.id === 'modalBackdrop');
+    };
+    backdrop.ontouchstart = function (e) {
       downOnBackdrop = Boolean(e && e.target && e.target.id === 'modalBackdrop');
     };
     backdrop.onclick = function (e) {
@@ -939,25 +1003,30 @@ export const ADMIN_UI_CORE_JS = `
     root.innerHTML =
       '<div class="modal-backdrop" id="modalBackdrop">' +
       '<div class="modal-card' + wideCls + '" role="dialog" aria-modal="true">' +
-      '<div class="row" style="margin-bottom:14px;gap:10px;align-items:center">' +
+      '<div class="row modal-header-row" style="margin-bottom:14px;gap:10px;align-items:center;flex-wrap:nowrap">' +
       headerContent +
-      '<span class="spacer"></span>' +
-      '<button type="button" class="btn btn-ghost btn-sm" id="modalCloseBtn" aria-label="Close">&times;</button>' +
+      (modalOpts.titleHtml ? '' : '<span class="spacer"></span>') +
+      '<button type="button" class="btn btn-ghost btn-sm" id="modalCloseBtn" aria-label="Close" style="flex-shrink:0">&times;</button>' +
       '</div>' +
       '<div id="modalBody">' + bodyHtml + '</div>' +
       '</div>' +
       '</div>';
     root.classList.remove('hidden');
+    acquireBodyScrollLock();
     enhanceCustomSelects(root);
     enhanceCustomFileInputs(root);
 
+    var modalClosed = false;
     var close = function () {
+      if (modalClosed) return;
+      modalClosed = true;
       if (typeof closeModelPickerPopover === 'function') closeModelPickerPopover();
       if (state.modalEscHandler) {
         document.removeEventListener('keydown', state.modalEscHandler);
         state.modalEscHandler = null;
       }
       closeAllCustomSelects();
+      releaseBodyScrollLock();
       if (typeof modalOpts.onClose === 'function') {
         try { modalOpts.onClose(); } catch (e) {}
       }
@@ -1095,7 +1164,8 @@ export const ADMIN_UI_CORE_JS = `
 
       var showLabel = buckets.length <= 12 || idx % Math.ceil(buckets.length / 10) === 0;
       if (showLabel) {
-        var lbl = b.label || String(b.start || '').slice(11, 16) || String(b.start || '').slice(5, 10) || String(idx);
+        var startStr = String(b.start || '');
+        var lbl = b.label || (startStr.length === 7 ? startStr : (startStr.slice(11, 16) || startStr.slice(5, 10))) || String(idx);
         barsSvg += '<text x="' + (cx + barW / 2).toFixed(1) + '" y="' + (h - 8) + '" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">' + esc(lbl) + '</text>';
       }
     });
@@ -1521,25 +1591,31 @@ export const ADMIN_UI_CORE_JS = `
     }
   }
 
-  function openModelPickerPopover(triggerEl, opts) {
-    if (!triggerEl) return;
-    opts = opts || {};
+  function mountModelPickerOverlay(triggerEl, providers, opts) {
     closeAllCustomSelects();
     closeModelPickerPopover();
 
-    var cfg = (state.modelResp && state.modelResp.config) || {};
-    var providers = cfg.providers || [];
-    var profiles = cfg.profiles || [];
-    var syncedMap = state.syncedCatalogs || (state.modelResp && state.modelResp.syncedCatalogs) || {};
-    var defProfId = (cfg.defaultRoute && cfg.defaultRoute.profileId) || '';
-    var allowInherit = Boolean(opts.allowInherit || triggerEl.getAttribute('data-mp-inherit') === '1');
-    var selectedId = opts.selectedProfileId != null ? opts.selectedProfileId : (triggerEl.getAttribute('data-mp-selected') || '');
+    var isMobile = (typeof window !== 'undefined' ? (window.innerWidth || 1024) : 1024) <= 640;
     var activeScope = 'all';
     var searchVal = '';
+    var onUpdate = (opts && opts.onUpdate) || function () {};
+    var sheetTitle = (opts && opts.title) || t('选择模型', 'Select model');
 
     var pop = document.createElement('div');
-    pop.className = 'mp-popover';
+    pop.className = 'mp-popover' + (isMobile ? ' is-mobile-sheet' : '');
+    if (isMobile) {
+      pop.setAttribute('role', 'dialog');
+      pop.setAttribute('aria-modal', 'true');
+      pop.setAttribute('aria-label', sheetTitle);
+    }
     pop.innerHTML =
+      (isMobile
+        ? '<div class="mp-sheet-handle"></div>' +
+          '<div class="mp-sheet-header">' +
+          '<strong class="mp-sheet-title">' + esc(sheetTitle) + '</strong>' +
+          '<button type="button" class="mp-sheet-close" id="mpSheetCloseBtn" aria-label="' + esc(t('关闭', 'Close')) + '">&times;</button>' +
+          '</div>'
+        : '') +
       '<div class="mp-search-wrap">' +
       '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--text-muted)" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
       '<input type="text" id="mpSearchInput" placeholder="' + esc(t('筛选，或输入任意模型 ID...', 'Filter, or enter any model ID...')) + '" autocomplete="off" />' +
@@ -1549,9 +1625,34 @@ export const ADMIN_UI_CORE_JS = `
       '<div class="mp-list" id="mpList"></div>' +
       '</div>';
 
-    document.body.appendChild(pop);
+    var backdrop = null;
+    if (isMobile) {
+      backdrop = document.createElement('div');
+      backdrop.className = 'mp-sheet-backdrop';
+      backdrop.appendChild(pop);
+      document.body.appendChild(backdrop);
+      acquireBodyScrollLock();
+      var downOnBackdrop = false;
+      backdrop.onmousedown = function (ev) {
+        downOnBackdrop = Boolean(ev && ev.target === backdrop);
+      };
+      backdrop.ontouchstart = function (ev) {
+        downOnBackdrop = Boolean(ev && ev.target === backdrop);
+      };
+      backdrop.onclick = function (ev) {
+        if (ev && ev.target === backdrop && (downOnBackdrop || ev.detail === 0)) {
+          closeModelPickerPopover();
+        }
+        downOnBackdrop = false;
+      };
+      var closeBtn = pop.querySelector('#mpSheetCloseBtn');
+      if (closeBtn) closeBtn.onclick = function () { closeModelPickerPopover(); };
+    } else {
+      document.body.appendChild(pop);
+    }
 
     var positionPop = function () {
+      if (isMobile) return;
       var rect = triggerEl.getBoundingClientRect();
       var vw = window.innerWidth;
       var vh = window.innerHeight;
@@ -1571,13 +1672,8 @@ export const ADMIN_UI_CORE_JS = `
     };
     positionPop();
 
-    var cleanup = function () {
-      document.removeEventListener('mousedown', onDocDown, true);
-      document.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('resize', positionPop);
-      if (pop.parentNode) pop.parentNode.removeChild(pop);
-    };
     var onDocDown = function (ev) {
+      if (isMobile) return;
       if (pop.contains(ev.target) || triggerEl.contains(ev.target)) return;
       closeModelPickerPopover();
     };
@@ -1587,9 +1683,31 @@ export const ADMIN_UI_CORE_JS = `
         closeModelPickerPopover();
       }
     };
-    document.addEventListener('mousedown', onDocDown, true);
+    var onScroll = function (ev) {
+      if (isMobile) return;
+      if (ev && pop.contains(ev.target)) return;
+      positionPop();
+    };
+    var cleanup = function () {
+      document.removeEventListener('mousedown', onDocDown, true);
+      document.removeEventListener('touchstart', onDocDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('resize', positionPop);
+      window.removeEventListener('scroll', onScroll, true);
+      if (backdrop) {
+        releaseBodyScrollLock();
+        if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+      } else if (pop.parentNode) {
+        pop.parentNode.removeChild(pop);
+      }
+    };
+    if (!isMobile) {
+      document.addEventListener('mousedown', onDocDown, true);
+      document.addEventListener('touchstart', onDocDown, true);
+      window.addEventListener('resize', positionPop);
+      window.addEventListener('scroll', onScroll, true);
+    }
     document.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('resize', positionPop);
     activeModelPickerCleanup = cleanup;
 
     var gridSvg = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></svg>';
@@ -1612,10 +1730,54 @@ export const ADMIN_UI_CORE_JS = `
         rBtns[i].onclick = function () {
           activeScope = this.getAttribute('data-mp-scope') || 'all';
           renderRail();
-          renderList();
+          onUpdate(activeScope, searchVal);
         };
       }
     };
+
+    var sInput = pop.querySelector('#mpSearchInput');
+    if (sInput) {
+      var composing = false;
+      sInput.addEventListener('compositionstart', function () { composing = true; });
+      sInput.addEventListener('compositionend', function () {
+        composing = false;
+        searchVal = sInput.value;
+        onUpdate(activeScope, searchVal);
+      });
+      sInput.oninput = function () {
+        if (composing) return;
+        searchVal = sInput.value;
+        onUpdate(activeScope, searchVal);
+      };
+      if (!isMobile) {
+        setTimeout(function () { sInput.focus(); }, 10);
+      }
+    }
+
+    return {
+      pop: pop,
+      renderRail: renderRail,
+      getState: function () { return { activeScope: activeScope, searchVal: searchVal }; }
+    };
+  }
+
+  function openModelPickerPopover(triggerEl, opts) {
+    if (!triggerEl) return;
+    opts = opts || {};
+
+    var cfg = (state.modelResp && state.modelResp.config) || {};
+    var providers = cfg.providers || [];
+    var profiles = cfg.profiles || [];
+    var syncedMap = state.syncedCatalogs || (state.modelResp && state.modelResp.syncedCatalogs) || {};
+    var defProfId = (cfg.defaultRoute && cfg.defaultRoute.profileId) || '';
+    var allowInherit = Boolean(opts.allowInherit || triggerEl.getAttribute('data-mp-inherit') === '1');
+    var selectedId = opts.selectedProfileId != null ? opts.selectedProfileId : (triggerEl.getAttribute('data-mp-selected') || '');
+
+    var shell = mountModelPickerOverlay(triggerEl, providers, {
+      title: opts.title || t('选择模型', 'Select model'),
+      onUpdate: function (nextScope, nextSearch) { renderList(nextScope, nextSearch); }
+    });
+    var pop = shell.pop;
 
     var enableAndSelect = async function (providerId, modelId, displayName, ctxTokens) {
       try {
@@ -1649,11 +1811,16 @@ export const ADMIN_UI_CORE_JS = `
       }
     };
 
-    var renderList = function () {
+    var renderList = function (activeScope, searchVal) {
+      if (activeScope == null) {
+        var st = shell.getState();
+        activeScope = st.activeScope;
+        searchVal = st.searchVal;
+      }
       var listEl = pop.querySelector('#mpList');
       if (!listEl) return;
       var favs = loadFavoriteModels();
-      var q = searchVal.trim().toLowerCase();
+      var q = String(searchVal || '').trim().toLowerCase();
       var html = '';
 
       if (allowInherit && !q && activeScope === 'all') {
@@ -1745,9 +1912,9 @@ export const ADMIN_UI_CORE_JS = `
         if (targetProv) {
           html +=
             '<div class="mp-group-title">' + esc(t('自定义模型 ID', 'Custom model ID')) + '</div>' +
-            '<div class="mp-item" data-mp-enable-prov="' + esc(targetProv.id) + '" data-mp-enable-model="' + esc(searchVal.trim()) + '" data-mp-enable-name="' + esc(searchVal.trim()) + '" data-mp-enable-ctx="128000">' +
+            '<div class="mp-item" data-mp-enable-prov="' + esc(targetProv.id) + '" data-mp-enable-model="' + esc(String(searchVal || '').trim()) + '" data-mp-enable-name="' + esc(String(searchVal || '').trim()) + '" data-mp-enable-ctx="128000">' +
             '<span class="mp-item-badge">+ ' + esc(t('添加', 'Use')) + '</span>' +
-            '<span class="mp-item-name">' + esc(t('使用自定义模型 ID: ', 'Use custom model ID: ') + '"' + searchVal.trim() + '"') + '</span>' +
+            '<span class="mp-item-name">' + esc(t('使用自定义模型 ID: ', 'Use custom model ID: ') + '"' + String(searchVal || '').trim() + '"') + '</span>' +
             '<span class="mp-item-id">' + esc(targetProv.name) + '</span>' +
             '</div>';
         }
@@ -1765,7 +1932,7 @@ export const ADMIN_UI_CORE_JS = `
           ev.stopPropagation();
           var fk = this.getAttribute('data-mp-fav');
           toggleFavoriteModel(fk);
-          renderList();
+          renderList(activeScope, searchVal);
         };
       }
 
@@ -1792,26 +1959,9 @@ export const ADMIN_UI_CORE_JS = `
       }
     };
 
-    renderRail();
-    renderList();
-
-      var sInput = pop.querySelector('#mpSearchInput');
-      if (sInput) {
-        var composing = false;
-        sInput.addEventListener('compositionstart', function () { composing = true; });
-        sInput.addEventListener('compositionend', function () {
-          composing = false;
-          searchVal = sInput.value;
-          renderList();
-        });
-        sInput.oninput = function () {
-          if (composing) return;
-          searchVal = sInput.value;
-          renderList();
-        };
-        setTimeout(function () { sInput.focus(); }, 10);
-      }
-    }
+    shell.renderRail();
+    renderList('all', '');
+  }
 
   /* ==================== MAGPIE-STYLE SEARCHABLE MEDIA MODEL PICKER ==================== */
   function collectMediaModelsForProvider(prov, modality) {
@@ -1920,17 +2070,13 @@ export const ADMIN_UI_CORE_JS = `
   function openMediaModelPickerPopover(triggerEl, opts) {
     if (!triggerEl) return;
     opts = opts || {};
-    closeAllCustomSelects();
-    closeModelPickerPopover();
 
     var modality = opts.modality || triggerEl.getAttribute('data-media-model-picker') || 'tts';
     var cfg = (state.modelResp && state.modelResp.config) || {};
-    var providers = (cfg.providers || []).slice();
+    var providers = (cfg.providers || []).filter(function (p) { return p && p.baseUrl !== 'demo://local'; });
     var selectedProvId = opts.providerId != null ? opts.providerId : (triggerEl.getAttribute('data-mmp-prov') || '');
     var selectedModelId = opts.model != null ? opts.model : (triggerEl.getAttribute('data-mmp-model') || '');
     var builtinLabel = opts.builtinLabel || triggerEl.getAttribute('data-mmp-builtin') || t('内置默认', 'Built-in Default');
-    var activeScope = 'all';
-    var searchVal = '';
 
     // Sort providers: matching modality first, active provider first, dedicated media providers before aggregators
     var isAggregatorProv = function (p) {
@@ -1955,62 +2101,11 @@ export const ADMIN_UI_CORE_JS = `
       return String(a.name || a.id).localeCompare(String(b.name || b.id));
     });
 
-    var pop = document.createElement('div');
-    pop.className = 'mp-popover';
-    pop.innerHTML =
-      '<div class="mp-search-wrap">' +
-      '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--text-muted)" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
-      '<input type="text" id="mpSearchInput" placeholder="' + esc(t('筛选，或输入任意模型 ID...', 'Filter, or enter any model ID...')) + '" autocomplete="off" />' +
-      '</div>' +
-      '<div class="mp-body">' +
-      '<div class="mp-rail" id="mpRail"></div>' +
-      '<div class="mp-list" id="mpList"></div>' +
-      '</div>';
-    document.body.appendChild(pop);
-
-    var positionPop = function () {
-      var rect = triggerEl.getBoundingClientRect();
-      var vw = window.innerWidth;
-      var vh = window.innerHeight;
-      var popW = Math.min(510, vw - 16);
-      var popH = Math.min(430, vh - 24);
-      var left = Math.max(8, Math.min(rect.left, vw - popW - 8));
-      var top = rect.bottom + 6;
-      if (top + popH > vh - 8 && rect.top - popH - 6 >= 8) {
-        top = rect.top - popH - 6;
-      } else if (top + popH > vh - 8) {
-        top = Math.max(8, vh - popH - 8);
-      }
-      pop.style.left = Math.round(left) + 'px';
-      pop.style.top = Math.round(top) + 'px';
-      pop.style.width = Math.round(popW) + 'px';
-      pop.style.maxHeight = Math.round(popH) + 'px';
-    };
-    positionPop();
-
-    var cleanup = function () {
-      document.removeEventListener('mousedown', onDocDown, true);
-      document.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('resize', positionPop);
-      if (pop.parentNode) pop.parentNode.removeChild(pop);
-    };
-    var onDocDown = function (ev) {
-      if (pop.contains(ev.target) || triggerEl.contains(ev.target)) return;
-      closeModelPickerPopover();
-    };
-    var onKeyDown = function (ev) {
-      if (ev.key === 'Escape') {
-        ev.stopPropagation();
-        closeModelPickerPopover();
-      }
-    };
-    document.addEventListener('mousedown', onDocDown, true);
-    document.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('resize', positionPop);
-    activeModelPickerCleanup = cleanup;
-
-    var gridSvg = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></svg>';
-    var starSvg = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="m12 3.5 2.6 5.3 5.9.8-4.2 4.1 1 5.8-5.3-2.8-5.3 2.8 1-5.8-4.2-4.1 5.9-.8z"/></svg>';
+    var shell = mountModelPickerOverlay(triggerEl, providers, {
+      title: opts.title || t('选择媒体模型', 'Select media model'),
+      onUpdate: function (nextScope, nextSearch) { renderList(nextScope, nextSearch); }
+    });
+    var pop = shell.pop;
 
     var commitPick = function (nextProvId, nextModelId, isCustom) {
       closeModelPickerPopover();
@@ -2019,33 +2114,16 @@ export const ADMIN_UI_CORE_JS = `
       }
     };
 
-    var renderRail = function () {
-      var railEl = pop.querySelector('#mpRail');
-      if (!railEl) return;
-      var html =
-        '<button type="button" class="mp-rail-btn' + (activeScope === 'all' ? ' active' : '') + '" data-mp-scope="all" title="' + esc(t('全部服务商', 'All providers')) + '">' + gridSvg + '</button>' +
-        '<button type="button" class="mp-rail-btn' + (activeScope === 'fav' ? ' active' : '') + '" data-mp-scope="fav" title="' + esc(t('收藏', 'Favorites')) + '">' + starSvg + '</button>' +
-        (providers.length > 0 ? '<div class="mp-rail-sep"></div>' : '');
-      html += providers.map(function (p) {
-        var bKey = resolveModelBrandKey(p.name, p.baseUrl, p.oauthProviderId || '');
-        return '<button type="button" class="mp-rail-btn' + (activeScope === p.id ? ' active' : '') + '" data-mp-scope="' + esc(p.id) + '" title="' + esc(p.name) + '">' + renderProviderIcon(bKey, 17) + '</button>';
-      }).join('');
-      railEl.innerHTML = html;
-      var rBtns = railEl.querySelectorAll('[data-mp-scope]');
-      for (var i = 0; i < rBtns.length; i++) {
-        rBtns[i].onclick = function () {
-          activeScope = this.getAttribute('data-mp-scope') || 'all';
-          renderRail();
-          renderList();
-        };
+    var renderList = function (activeScope, searchVal) {
+      if (activeScope == null) {
+        var st = shell.getState();
+        activeScope = st.activeScope;
+        searchVal = st.searchVal;
       }
-    };
-
-    var renderList = function () {
       var listEl = pop.querySelector('#mpList');
       if (!listEl) return;
       var favs = loadFavoriteModels();
-      var q = searchVal.trim().toLowerCase();
+      var q = String(searchVal || '').trim().toLowerCase();
       var html = '';
 
       if (activeScope === 'all' && !q) {
@@ -2110,9 +2188,9 @@ export const ADMIN_UI_CORE_JS = `
         if (targetProv) {
           html +=
             '<div class="mp-group-title">' + esc(t('自定义模型 ID', 'Custom model ID')) + '</div>' +
-            '<div class="mp-item" data-mmp-pick-prov="' + esc(targetProv.id) + '" data-mmp-pick-model="' + esc(searchVal.trim()) + '">' +
+            '<div class="mp-item" data-mmp-pick-prov="' + esc(targetProv.id) + '" data-mmp-pick-model="' + esc(String(searchVal || '').trim()) + '">' +
             '<span class="mp-item-badge">+ ' + esc(t('使用', 'Use')) + '</span>' +
-            '<span class="mp-item-name">' + esc(t('使用自定义模型 ID: ', 'Use custom model ID: ') + '"' + searchVal.trim() + '"') + '</span>' +
+            '<span class="mp-item-name">' + esc(t('使用自定义模型 ID: ', 'Use custom model ID: ') + '"' + String(searchVal || '').trim() + '"') + '</span>' +
             '<span class="mp-item-id">' + esc(targetProv.name) + '</span>' +
             '</div>';
         }
@@ -2130,7 +2208,7 @@ export const ADMIN_UI_CORE_JS = `
           ev.stopPropagation();
           var fk = this.getAttribute('data-mp-fav');
           toggleFavoriteModel(fk);
-          renderList();
+          renderList(activeScope, searchVal);
         };
       }
 
@@ -2145,26 +2223,9 @@ export const ADMIN_UI_CORE_JS = `
       }
     };
 
-    renderRail();
-    renderList();
-
-      var sInput = pop.querySelector('#mpSearchInput');
-      if (sInput) {
-        var composing = false;
-        sInput.addEventListener('compositionstart', function () { composing = true; });
-        sInput.addEventListener('compositionend', function () {
-          composing = false;
-          searchVal = sInput.value;
-          renderList();
-        });
-        sInput.oninput = function () {
-          if (composing) return;
-          searchVal = sInput.value;
-          renderList();
-        };
-        setTimeout(function () { sInput.focus(); }, 10);
-      }
-    }
+    shell.renderRail();
+    renderList('all', '');
+  }
 
   function _updShortDigest(d) {
     if (!d) return '-';

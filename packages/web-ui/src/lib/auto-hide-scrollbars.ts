@@ -10,6 +10,9 @@ export function installAutoHideScrollbars(hideDelayMs = HIDE_DELAY_MS): () => vo
   if (typeof document === 'undefined' || typeof window === 'undefined') {
     return () => {};
   }
+  if (window.matchMedia?.('(hover: none) and (pointer: coarse)')?.matches) {
+    return () => {};
+  }
 
   const timers = new WeakMap<Element, number>();
   const activeEls = new Set<Element>();

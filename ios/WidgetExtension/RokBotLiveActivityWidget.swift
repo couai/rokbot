@@ -173,9 +173,9 @@ struct RokBotLiveActivityWidget: Widget {
         case .agentRun:
             VStack(alignment: .leading, spacing: 8) {
                 Text(state.headline)
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(.white.opacity(0.94))
-                    .lineLimit(1)
+                    .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
@@ -193,7 +193,7 @@ struct RokBotLiveActivityWidget: Widget {
                 }
 
                 HStack(spacing: 6) {
-                    Text(state.caption ?? (state.phase == .done ? laText("任务已全部完成", "All tasks completed") : laText("正在执行后台步骤", "Running background steps")))
+                    Text(state.caption ?? (state.phase == .done ? laText("任务已全部完成", "All tasks completed") : laText("正在处理你的请求", "Working on your request")))
                         .font(.system(size: 11))
                         .foregroundStyle(.white.opacity(0.58))
                         .lineLimit(1)
@@ -349,9 +349,9 @@ private struct RokBotLockScreenView: View {
                         .foregroundStyle(.white)
                         .lineLimit(1)
                     Text(state.headline)
-                        .font(.system(size: 12, design: state.kind == .voiceCall ? .default : .monospaced))
-                        .foregroundStyle(.white.opacity(0.76))
-                        .lineLimit(1)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.white.opacity(0.82))
+                        .lineLimit(2)
                 }
                 Spacer()
                 if state.kind == .voiceCall {

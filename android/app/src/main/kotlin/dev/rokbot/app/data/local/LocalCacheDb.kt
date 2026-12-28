@@ -604,7 +604,7 @@ object ChatReadStateStore {
         }
         memoryByHost[key] = map
         runCatching {
-            Storage.setStringPref(context, prefKey(key), json.encodeToString<Map<String, PersistedChatPosition>>(map))
+            Storage.setStringPrefAsync(context, prefKey(key), json.encodeToString<Map<String, PersistedChatPosition>>(map))
         }
     }
 

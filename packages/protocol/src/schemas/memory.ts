@@ -47,11 +47,75 @@ export const ExternalMemoryProviderKindSchema = z.enum([
   'supermemory',
   'honcho',
   'hindsight',
+  'http_custom',
+  'plugin',
+  'mcp',
 ]);
 export type ExternalMemoryProviderKind = z.infer<typeof ExternalMemoryProviderKindSchema>;
 
 export const ExternalMemoryProviderModeSchema = z.enum(['recall_only', 'recall_and_write']);
 export type ExternalMemoryProviderMode = z.infer<typeof ExternalMemoryProviderModeSchema>;
+
+export const ExternalMemoryScopePolicySchema = z.enum(['both', 'agent_only', 'user_only']);
+export type ExternalMemoryScopePolicy = z.infer<typeof ExternalMemoryScopePolicySchema>;
+
+export const AgentSharedMemoryAccessSchema = z.enum(['read_write', 'read_only', 'disabled']);
+export type AgentSharedMemoryAccess = z.infer<typeof AgentSharedMemoryAccessSchema>;
+
+export const AgentMemoryPolicySchema = z
+  .object({
+    learnEnabled: z.boolean().default(false),
+    sharedMemoryAccess: AgentSharedMemoryAccessSchema.default('read_write'),
+    externalProviderEnabled: z.boolean().default(true),
+  })
+  .passthrough();
+export type AgentMemoryPolicy = z.infer<typeof AgentMemoryPolicySchema>;
+
+export const ExternalMemoryMcpToolsSchema = z
+  .object({
+    recall: z.string().default(''),
+    retain: z.string().default(''),
+    forget: z.string().default(''),
+    prefetch: z.string().default(''),
+  })
+  .passthrough();
+export type ExternalMemoryMcpTools = z.infer<typeof ExternalMemoryMcpToolsSchema>;
+
+export const ExternalMemoryCustomEndpointsSchema = z
+  .object({
+    health: z.string().default('/health'),
+    prefetch: z.string().default('/prefetch'),
+    recall: z.string().default('/recall'),
+    retain: z.string().default('/retain'),
+    forget: z.string().default('/forget'),
+    syncTurn: z.string().default('/sync-turn'),
+  })
+  .passthrough();
+export type ExternalMemoryCustomEndpoints = z.infer<typeof ExternalMemoryCustomEndpointsSchema>;
+
+export const MemoryProviderDescriptorSchema = z
+  .object({
+    id: z.string().min(1),
+    kind: ExternalMemoryProviderKindSchema,
+    name: z.string(),
+    description: z.string().default(''),
+    available: z.boolean().default(true),
+    scopeSupport: ExternalMemoryScopePolicySchema.default('both'),
+    capabilities: z.array(z.string()).default([]),
+    tools: z.array(z.string()).default([]),
+  })
+  .passthrough();
+export type MemoryProviderDescriptor = z.infer<typeof MemoryProviderDescriptorSchema>;
+
+export const MemoryProvidersListResponseSchema = z
+  .object({
+    ok: z.boolean().default(true),
+    providers: z.array(MemoryProviderDescriptorSchema).default([]),
+    activeKind: ExternalMemoryProviderKindSchema.default('none'),
+    activeLabel: z.string().default(''),
+  })
+  .passthrough();
+export type MemoryProvidersListResponse = z.infer<typeof MemoryProvidersListResponseSchema>;
 
 export const ExternalMemoryProviderConfigSchema = z
   .object({
@@ -64,25 +128,39 @@ export const ExternalMemoryProviderConfigSchema = z
     timeoutMs: z.number().int().min(2000).max(30000).default(15000),
     allowLocalhost: z.boolean().default(true),
     headers: z.record(z.string(), z.string()).default({}),
+    pluginId: z.string().default(''),
+    mcpConnectorId: z.string().default(''),
+    mcpTools: ExternalMemoryMcpToolsSchema.default({ recall: '', retain: '', forget: '', prefetch: '' }),
+    scopePolicy: ExternalMemoryScopePolicySchema.default('both'),
+    prefetchEnabled: z.boolean().default(false),
+    prefetchTimeoutMs: z.number().int().min(200).max(5000).default(1200),
+    syncTurnEnabled: z.boolean().default(false),
+    forgetEnabled: z.boolean().default(true),
+    customEndpoints: ExternalMemoryCustomEndpointsSchema.optional(),
   })
   .passthrough();
 export type ExternalMemoryProviderConfig = z.infer<typeof ExternalMemoryProviderConfigSchema>;
 
 export const MemoryExtractionSettingsSchema = z
   .object({
-    enabled: z.boolean().default(true),
+    enabled: z.boolean().default(false),
     fallbackToChatModel: z.boolean().default(true),
     extractFromCron: z.boolean().default(false),
-    extractFromGroupChat: z.boolean().default(true),
+    extractFromGroupChat: z.boolean().default(false),
     minNewTurns: z.number().int().min(1).max(20).default(3),
     idleSeconds: z.number().int().min(10).max(3600).default(90),
-    preCompactionFlush: z.boolean().default(true),
-    autoDreamEnabled: z.boolean().default(true),
+    preCompactionFlush: z.boolean().default(false),
+    autoDreamEnabled: z.boolean().default(false),
     dreamIdleMinutes: z.number().int().min(5).max(1440).default(120),
     dreamIntervalHours: z.number().int().min(1).max(168).default(24),
     dreamMinNewItems: z.number().int().min(2).max(200).default(12),
-    promptBudgetChars: z.number().int().min(500).max(16000).default(4000),
+    writeGuardEnabled: z.boolean().default(true),
+    agentBudgetChars: z.number().int().min(500).max(16000).default(3000),
+    userBudgetChars: z.number().int().min(500).max(16000).default(2000),
+    promptBudgetChars: z.number().int().min(500).max(16000).default(3000),
     perBotDisabledAgentIds: z.array(z.string()).default([]),
+    perBotEnabledAgentIds: z.array(z.string()).default([]),
+    perBotPolicies: z.record(z.string(), AgentMemoryPolicySchema).default({}),
     externalProvider: ExternalMemoryProviderConfigSchema.default({
       provider: 'none',
       mode: 'recall_only',
@@ -93,6 +171,14 @@ export const MemoryExtractionSettingsSchema = z
       timeoutMs: 15000,
       allowLocalhost: true,
       headers: {},
+      pluginId: '',
+      mcpConnectorId: '',
+      mcpTools: { recall: '', retain: '', forget: '', prefetch: '' },
+      scopePolicy: 'both',
+      prefetchEnabled: false,
+      prefetchTimeoutMs: 1200,
+      syncTurnEnabled: false,
+      forgetEnabled: true,
     }),
   })
   .passthrough();
@@ -146,7 +232,13 @@ export const MemoryDocumentResponseSchema = z
     entries: z.array(MemoryItemSchema).default([]),
     activeCount: z.number().int().default(0),
     archivedCount: z.number().int().default(0),
+    budgetChars: z.number().int().optional(),
+    usedChars: z.number().int().optional(),
+    usagePct: z.number().optional(),
     learnEnabled: z.boolean().optional(),
+    policy: AgentMemoryPolicySchema.optional(),
+    externalProviderKind: z.string().optional(),
+    externalProviderLabel: z.string().optional(),
     lastExtractedAtMs: z.number().nullable().optional(),
     lastDreamAtMs: z.number().nullable().optional(),
     updatedAtMs: z.number().default(0),

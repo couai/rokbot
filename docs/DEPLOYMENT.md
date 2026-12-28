@@ -63,10 +63,10 @@ docker compose up -d --build
 
 #### 每 Bot 工作目录（`workspaceDir`）与 Shell 沙箱
 
-- 显式 `workspaceDir`（Admin UI → Execution → Bot Workspace Override，或 `PUT /admin/api/bots/:id/box`）将该 Bot 的**文件工具**（`box_read_file` / `box_write_file` / `box_grep` 等）与 shell 默认 `cwd` 限制在该目录内（外加该 Bot 自己的 `host-home` 与 `os.tmpdir()`）。
-- **Shell 隔离依赖操作系统沙箱**：必须设置 `ROKBOT_HOST_SANDBOX=workspace-write`（Linux 用 `bwrap`，macOS 用 Seatbelt）。未设置时（默认 `off`），`box_exec` 仍可读写 `workspaceDir` 之外的文件（包括共享根目录），而同样的路径用文件工具访问会返回 403。
-- 即使开启 `workspace-write`，`bwrap` 以 `--ro-bind / /` 启动：**读取**共享目录仍然可行，只拦截**写入**（`Read-only file system`）；`os.tmpdir()` 始终以可写方式 bind，`/tmp` 下仍可写。
-- 前台与后台 `box_exec`（包括 `background: true`）都会被 `wrapCommandWithOsSandbox` 包进操作系统沙箱，因此**两者**同样受 `ROKBOT_HOST_SANDBOX=workspace-write` 与 `workspaceDir` 约束。
+- 在管理后台的 Execution → Bot Workspace Override 中设置 `workspaceDir`，或调用 `PUT /admin/api/bots/:id/box`。独立工作区内，文件工具和 shell 可读写该 Bot 的工作目录和私有 `host-home`。共享工作区模式还可访问管理员明确指定的 `hostAllowedRoots`。
+- 当 `hostFullFs` 关闭时，前台、后台、自动转入后台及流式执行的本机命令默认启用 `workspace-write`。沙箱只额外开放运行所需的系统程序、库和设备，无法读取相邻工作区。临时文件请写入子进程的 `$TMPDIR`，该变量指向 Bot 的私有目录。
+- macOS 使用 Seatbelt（`/usr/bin/sandbox-exec`），Linux 需安装 Bubblewrap（`/usr/bin/bwrap`）并允许创建命名空间。沙箱不可用或启动失败时，Host 会拒绝执行命令。Linux 下未挂载的宿主机路径可能显示为文件不存在。
+- 设置 `ROKBOT_HOST_SANDBOX=read-only` 可进一步禁止 shell 写入工作区。**只有完全信任命令来源时**才可设置 `ROKBOT_HOST_SANDBOX=0` 或 `off` 关闭默认的 shell 沙箱，文件工具仍受工作区限制。启用 `hostFullFs` 还会放宽文件工具的工作区限制。
 
 #### 宿主机模式开启实时桌面（noVNC + 服务端免弹窗自动鉴权）
 

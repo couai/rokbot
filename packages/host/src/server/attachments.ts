@@ -834,6 +834,8 @@ export class AttachmentService {
   resolveAttachmentFile(agentId: string, rawPath: string): {
     absPath: string;
     size: number;
+    mtimeMs: number;
+    ctimeMs: number;
     contentType: string;
     name: string;
   } {
@@ -845,6 +847,8 @@ export class AttachmentService {
     return {
       absPath: resolved,
       size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      ctimeMs: stat.ctimeMs,
       contentType: mimeForFilename(resolved),
       name: path.basename(resolved),
     };

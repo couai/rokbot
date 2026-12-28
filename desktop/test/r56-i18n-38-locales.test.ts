@@ -1,3 +1,6 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({
@@ -10,7 +13,14 @@ vi.mock('electron', () => ({
 }));
 
 import { buildContextMenuDescriptors } from '../src/main/context-menu.js';
-import { isDesktopRtl, normalizeDesktopLang, tMain } from '../src/main/i18n.js';
+import { DesktopRuntimeSettingsStore } from '../src/main/desktop-settings.js';
+import {
+  detectSystemLanguage,
+  detectSystemLocales,
+  isDesktopRtl,
+  normalizeDesktopLang,
+  tMain,
+} from '../src/main/i18n.js';
 import { buildDockMenuTemplate, buildTrayMenuTemplate, deriveTrayAttentionBots } from '../src/main/tray-menu.js';
 
 describe('Desktop main-process 38-locale support', () => {
@@ -55,6 +65,136 @@ describe('Desktop main-process 38-locale support', () => {
       } else {
         expect(tMain('Quit RokBot', 'Quit RokBot', lang).length).toBeGreaterThan(0);
       }
+    }
+  });
+
+  it('detects POSIX and OS system locales with English fallback for C/POSIX/unsupported', () => {
+    expect(
+      detectSystemLocales({
+        platform: 'linux',
+        env: { LC_ALL: 'C', LANG: 'zh_CN.UTF-8', LANGUAGE: 'zh_CN:en' },
+        preferredLanguages: ['zh-CN'],
+        appLocale: 'zh-CN',
+      }),
+    ).toEqual(['en']);
+    expect(
+      detectSystemLanguage({
+        platform: 'linux',
+        env: { LC_ALL: 'C', LANG: 'zh_CN.UTF-8' },
+      }),
+    ).toBe('en');
+
+    expect(
+      detectSystemLanguage({
+        platform: 'linux',
+        env: { LC_ALL: 'POSIX', LANG: 'zh_CN.UTF-8' },
+      }),
+    ).toBe('en');
+    expect(
+      detectSystemLanguage({
+        platform: 'linux',
+        env: { LANG: 'C.UTF-8' },
+        preferredLanguages: ['zh-CN'],
+      }),
+    ).toBe('en');
+    expect(
+      detectSystemLanguage({
+        platform: 'linux',
+        env: { LANG: 'zh_CN.UTF-8' },
+      }),
+    ).toBe('zh-CN');
+    expect(
+      detectSystemLanguage({
+        platform: 'linux',
+        env: { LC_MESSAGES: 'zh_CN.UTF-8', LANG: 'en_US.UTF-8' },
+      }),
+    ).toBe('zh-CN');
+    expect(
+      detectSystemLocales({
+        platform: 'linux',
+        env: { LANGUAGE: 'zh_TW:zh_CN:en', LANG: 'en_US.UTF-8' },
+      }),
+    ).toEqual(['zh-TW', 'zh-CN', 'en', 'en-US']);
+    expect(
+      detectSystemLanguage({
+        platform: 'linux',
+        env: { LANGUAGE: 'zh_TW:zh_CN:en', LANG: 'en_US.UTF-8' },
+      }),
+    ).toBe('zh-TW');
+    expect(
+      detectSystemLanguage({
+        platform: 'linux',
+        env: { LANGUAGE: 'zh_CN:en', LANG: 'C' },
+      }),
+    ).toBe('en');
+    expect(
+      detectSystemLanguage({
+        platform: 'linux',
+        env: { LANG: 'ja_JP.UTF-8' },
+      }),
+    ).toBe('ja');
+    expect(
+      detectSystemLanguage({
+        platform: 'linux',
+        env: { LANG: 'eo.UTF-8' },
+        preferredLanguages: ['zh-CN'],
+      }),
+    ).toBe('en');
+    expect(
+      detectSystemLanguage({
+        platform: 'linux',
+        env: {},
+        preferredLanguages: [],
+        appLocale: '',
+      }),
+    ).toBe('en');
+    expect(
+      detectSystemLocales({
+        platform: 'linux',
+        env: {},
+        preferredLanguages: ['C', 'zh-CN'],
+        appLocale: 'zh-CN',
+      }),
+    ).toEqual(['en', 'zh-CN']);
+
+    // macOS / Windows use preferredLanguages + appLocale directly
+    expect(
+      detectSystemLanguage({
+        platform: 'darwin',
+        env: { LC_ALL: 'C' },
+        preferredLanguages: ['zh-Hans-CN', 'en-US'],
+        appLocale: 'en-US',
+      }),
+    ).toBe('zh-CN');
+    expect(
+      detectSystemLanguage({
+        platform: 'win32',
+        env: { LANG: 'zh_CN.UTF-8' },
+        preferredLanguages: ['de-DE'],
+        appLocale: 'en-US',
+      }),
+    ).toBe('de');
+  });
+
+  it('clears persisted explicit language preference on clearLanguage()', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rokbot-lang-test-'));
+    const settingsPath = path.join(tmpDir, 'desktop-settings.json');
+    try {
+      const store = new DesktopRuntimeSettingsStore(settingsPath);
+      expect(store.getLanguage()).toBeUndefined();
+
+      await store.setLanguage('zh-CN');
+      expect(store.getLanguage()).toBe('zh-CN');
+      expect(store.get().language).toBe('zh-CN');
+
+      await store.clearLanguage();
+      expect(store.getLanguage()).toBeUndefined();
+      expect(store.get().language).toBeUndefined();
+
+      const reloaded = new DesktopRuntimeSettingsStore(settingsPath);
+      expect(reloaded.getLanguage()).toBeUndefined();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
 });

@@ -42,3 +42,7 @@ desktop/release-local/
 desktop/assets/bin/
 tailcat/bin/
 cloudflare/updates-cdn/.wrangler/
+
+# Benchmark cache & generated reports
+packages/host/benchmarks/results/
+packages/host/benchmarks/.cache/

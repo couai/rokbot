@@ -64,6 +64,51 @@ function unsealSecretObject(dataDir: string, raw: unknown): Record<string, unkno
   return parsed;
 }
 
+function isHttpMcp(kind: string): boolean {
+  return kind === 'mcp-http' || kind === 'mcp-sse' || kind === 'mcp' || kind === 'custom';
+}
+
+// Custom headers can contain API keys. Accept legacy config.headers, but only
+// persist them alongside the encrypted token, never in listed/exported config.
+function prepareHttpMcpAuth(
+  config: Record<string, unknown>,
+  input: { headers?: Record<string, string>; config?: Record<string, unknown>; auth?: Record<string, unknown> },
+  current: Record<string, unknown> = {},
+): Record<string, unknown> {
+  const auth = { ...current, ...input.auth };
+  const replacement = input.headers ?? input.config?.headers ?? input.auth?.headers;
+  const values = replacement ?? config.headers ?? auth.headers;
+  delete config.headers;
+  if (values !== undefined) {
+    if (!values || typeof values !== 'object' || Array.isArray(values) ||
+        Object.values(values).some((v) => typeof v !== 'string')) {
+      throw new HttpError(400, 'MCP headers must be a JSON object with string values');
+    }
+    auth.headers = values;
+  }
+  // All token aliases target Authorization. A replacement must outrank any
+  // previously stored alias, while a metadata-only patch preserves credentials.
+  const tokenKeys = ['bearerToken', 'accessToken', 'token', 'apiKey'];
+  const newToken = tokenKeys.some((key) => Boolean(input.auth?.[key]));
+  const isAuthorization = (key: string) => key.toLowerCase() === 'authorization';
+  if (newToken || (replacement && Object.keys(replacement).some(isAuthorization))) {
+    for (const key of tokenKeys) if (input.auth?.[key] === undefined) delete auth[key];
+    if (newToken && values) {
+      auth.headers = Object.fromEntries(Object.entries(values).filter(([key]) => !isAuthorization(key)));
+    }
+  }
+  return auth;
+}
+
+function isAuthRequired(err: unknown): boolean {
+  return (err as { code?: string } | null)?.code === 'AUTH_REQUIRED';
+}
+
+function ignoreUnsupportedInitialize(err: unknown): void {
+  // Stateless servers may omit initialize. An explicit 401 is terminal.
+  if (isAuthRequired(err)) throw err;
+}
+
 export interface ExtendedInstalledConnector extends InstalledConnector {
   config: Record<string, unknown>;
   tools: ConnectorToolDef[];
@@ -77,6 +122,10 @@ export class ConnectorsManager {
   private readonly fetchImpl: FetchLike;
   private readonly lookupFn?: DnsLookupFn;
   private readonly mcpSessions = new Map<string, string>();
+  /** Connectors for which `initialize` has already been attempted (avoids redundant round-trips on stateless servers). */
+  private readonly mcpSessionInitialized = new Set<string>();
+  /** In-flight `initialize` promises per connector, so concurrent calls share one round-trip. */
+  private readonly mcpInitInFlight = new Map<string, Promise<void>>();
   readonly stdioPool: StdioMcpPool;
   readonly pluginRegistry: ConnectorPluginRegistry;
   private bus?: EventBus;
@@ -583,6 +632,8 @@ export class ConnectorsManager {
     const catalogId = r.catalog_id ? String(r.catalog_id) : undefined;
     const cfg = safeJson<Record<string, unknown>>(r.config_json, {});
     const auth = unsealSecretObject(this.db.dataDir, r.auth_json);
+    const hasHeaders = Boolean(Object.keys(auth.headers ?? cfg.headers ?? {}).length);
+    if (isHttpMcp(String(r.kind))) delete cfg.headers;
     const ownerUserId = r.owner_user_id ? String(r.owner_user_id) : null;
     const accounts = viewer
       ? this.listAccountsForUser(id, viewer.viewerUserId, viewer.viewerRole)
@@ -620,7 +671,7 @@ export class ConnectorsManager {
       tools: mappedTools,
       hasAuthCredentials: hideHostAuth
         ? accounts.length > 0
-        : Boolean(auth.apiKey || auth.bearerToken || auth.token || accounts.length > 0),
+        : Boolean(auth.apiKey || auth.bearerToken || auth.accessToken || auth.token || hasHeaders || accounts.length > 0),
       createdAtMs: Number(r.created_at_ms),
       updatedAtMs: Number(r.updated_at_ms),
       ...(ownerUserId ? { ownerUserId } : {}),
@@ -637,6 +688,7 @@ export class ConnectorsManager {
     enabled?: boolean;
     config?: Record<string, unknown>;
     auth?: Record<string, unknown>;
+    headers?: Record<string, string>;
     tools?: ConnectorToolDef[];
     disabledTools?: string[];
     ownerUserId?: string | null;
@@ -653,6 +705,7 @@ export class ConnectorsManager {
         url: input.url,
         config: input.config,
         auth: input.auth,
+        headers: input.headers,
         tools: input.tools,
         ...(input.disabledTools !== undefined ? { disabledTools: input.disabledTools } : {}),
       });
@@ -671,7 +724,7 @@ export class ConnectorsManager {
       ...(input.config ?? {}),
       ...(input.disabledTools !== undefined ? { disabledTools: input.disabledTools } : {}),
     };
-    const auth: Record<string, unknown> = { ...(input.auth ?? {}) };
+    const auth = isHttpMcp(kind) ? prepareHttpMcpAuth(config, input) : { ...input.auth };
     const defaultTools: ConnectorToolDef[] =
       input.tools ??
       (isLocalMcpId(catalogId ?? id)
@@ -744,6 +797,7 @@ export class ConnectorsManager {
       enabled?: boolean;
       config?: Record<string, unknown>;
       auth?: Record<string, unknown>;
+      headers?: Record<string, string>;
       tools?: ConnectorToolDef[];
       customInstructions?: string;
       disabledTools?: string[];
@@ -763,13 +817,12 @@ export class ConnectorsManager {
       ...(patch.customInstructions !== undefined ? { customInstructions: patch.customInstructions } : {}),
       ...(patch.disabledTools !== undefined ? { disabledTools: patch.disabledTools } : {}),
     };
-    const nextAuth: Record<string, unknown> = {
-      ...curAuth,
-      ...(patch.auth ?? {}),
-    };
     const now = Date.now();
     const NEVER_SHARED = new Set(['mcp-filesystem', 'mcp-git', 'mcp-sqlite', 'cua-driver']);
     const nextKind = patch.kind !== undefined ? patch.kind : String(cur.kind);
+    const nextAuth = isHttpMcp(nextKind)
+      ? prepareHttpMcpAuth(nextCfg, patch, curAuth)
+      : { ...curAuth, ...patch.auth };
     const cidLower = String(cur.catalog_id ?? id).toLowerCase();
     const nextOwner = cur.owner_user_id ? String(cur.owner_user_id) : null;
     const rawShared =
@@ -804,6 +857,13 @@ export class ConnectorsManager {
         id,
       );
     const updated = this.getConnector(id)!;
+    // URL / auth changes invalidate a previously established MCP session.
+    const urlChanged = patch.url !== undefined && patch.url !== String(cur.url ?? '');
+    const authChanged = patch.auth !== undefined || patch.headers !== undefined || patch.config?.headers !== undefined;
+    if (urlChanged || authChanged) {
+      this.mcpSessions.delete(id);
+      this.mcpSessionInitialized.delete(id);
+    }
     this.emitConnectorsChanged({ type: 'updated', connectorId: id });
     return updated;
   }
@@ -821,6 +881,7 @@ export class ConnectorsManager {
     const res = this.db.db.prepare('DELETE FROM connectors WHERE id = ?').run(id);
     if (res.changes > 0) {
       this.mcpSessions.delete(id);
+      this.mcpSessionInitialized.delete(id);
       this.emitConnectorsChanged({ type: 'deleted', connectorId: id });
     }
     return res.changes > 0;
@@ -842,9 +903,10 @@ export class ConnectorsManager {
     if (sessionId) {
       headers['Mcp-Session-Id'] = sessionId;
     }
-    if (cfg.headers && typeof cfg.headers === 'object') {
-      for (const [k, v] of Object.entries(cfg.headers as Record<string, unknown>)) {
-        if (typeof v === 'string') headers[k] = v;
+    const customHeaders = auth.headers ?? cfg.headers;
+    if (customHeaders && typeof customHeaders === 'object') {
+      for (const [k, v] of Object.entries(customHeaders)) {
+        if (typeof v === 'string') headers[k.toLowerCase() === 'authorization' ? 'Authorization' : k] = v;
       }
     }
     const token =
@@ -855,7 +917,7 @@ export class ConnectorsManager {
       (typeof auth.apiKey === 'string' && auth.apiKey);
     if (token) {
       headers.Authorization = `Bearer ${token}`;
-    } else {
+    } else if (!headers.Authorization) {
       const accts = this.listAccounts(connectorId);
       const active = accts.find((a) => a.isDefault) ?? accts[0];
       if (active) {
@@ -874,11 +936,18 @@ export class ConnectorsManager {
     endpointUrl: string,
     method: string,
     params: Record<string, unknown> = {},
-    opts?: { accountId?: string; userId?: string; overrideToken?: string; retriedAuth?: boolean; signal?: AbortSignal },
+    opts?: {
+      accountId?: string;
+      userId?: string;
+      overrideToken?: string;
+      retriedAuth?: boolean;
+      retriedSession?: boolean;
+      signal?: AbortSignal;
+    },
   ): Promise<unknown> {
     const connRow = this.db.db
-      .prepare('SELECT owner_user_id FROM connectors WHERE id = ?')
-      .get(connectorId) as { owner_user_id?: string | null } | undefined;
+      .prepare('SELECT owner_user_id, kind FROM connectors WHERE id = ?')
+      .get(connectorId) as { owner_user_id?: string | null; kind: string } | undefined;
     const isAdminGlobalConnector = Boolean(connRow && connRow.owner_user_id == null);
     try {
       await assertSafeFetchUrl(endpointUrl, isAdminGlobalConnector, this.lookupFn, isAdminGlobalConnector);
@@ -903,6 +972,43 @@ export class ConnectorsManager {
       }
     }
 
+    // Streamable-HTTP MCP servers (MCP session spec) issue an Mcp-Session-Id on
+    // `initialize` and reject any later request without it (HTTP 400 "no valid
+    // session ID provided"). The in-memory map is empty after a Host restart,
+    // so establish a session lazily before the first non-initialize call.
+    // `mcpSessionInitialized` prevents a round-trip on every call for stateless
+    // servers (no session header returned / initialize rejected), and the
+    // in-flight map coalesces concurrent callers into a single initialize.
+    if (
+      method !== 'initialize' &&
+      !opts?.retriedSession &&
+      !this.mcpSessions.get(connectorId) &&
+      !this.mcpSessionInitialized.has(connectorId)
+    ) {
+      let initPromise = this.mcpInitInFlight.get(connectorId);
+      if (!initPromise) {
+        initPromise = this.mcpJsonRpc(
+          connectorId,
+          endpointUrl,
+          'initialize',
+          {
+            protocolVersion: '2025-06-18',
+            capabilities: {},
+            clientInfo: { name: 'rokbot-host', version: '0.1.0' },
+          },
+          { ...opts, overrideToken: tokenOverride, retriedSession: true },
+        )
+          .then(() => undefined)
+          .catch(ignoreUnsupportedInitialize)
+          .finally(() => {
+            this.mcpInitInFlight.delete(connectorId);
+          });
+        this.mcpInitInFlight.set(connectorId, initPromise);
+      }
+      await initPromise;
+      this.mcpSessionInitialized.add(connectorId);
+    }
+
     const headers = this.buildConnectorHeaders(connectorId, tokenOverride);
     const body = JSON.stringify({
       jsonrpc: '2.0',
@@ -910,8 +1016,11 @@ export class ConnectorsManager {
       method,
       params,
     });
+    const hadSessionId = Boolean(headers['Mcp-Session-Id']);
     const resp = await this.fetchImpl(endpointUrl, {
       method: 'POST',
+      // Custom API-key headers can survive cross-origin redirects.
+      ...(connRow && isHttpMcp(connRow.kind) ? { redirect: 'error' as const } : {}),
       headers,
       body,
       ...(opts?.signal ? { signal: opts.signal } : {}),
@@ -920,6 +1029,11 @@ export class ConnectorsManager {
     const respSession = resp.headers.get('mcp-session-id');
     if (respSession && respSession.trim()) {
       this.mcpSessions.set(connectorId, respSession.trim());
+    }
+    if (method === 'initialize') {
+      // Remember that initialize already ran for this connector (stateless
+      // servers never return a session id, so this stops repeated round-trips).
+      this.mcpSessionInitialized.add(connectorId);
     }
 
     if (resp.status === 401 && opts?.accountId && opts?.userId && this.oauth && !opts.retriedAuth) {
@@ -943,11 +1057,46 @@ export class ConnectorsManager {
       }
     }
 
+    if (resp.status === 401) {
+      // Never echo an authentication response body into a tool result or status.
+      void resp.body?.cancel().catch(() => undefined);
+      const message = 'Authentication required (HTTP 401). Update credentials and test the connector.';
+      if (connRow && isHttpMcp(connRow.kind)) {
+        this.mcpSessions.delete(connectorId);
+        this.mcpSessionInitialized.delete(connectorId);
+        const now = Date.now();
+        this.db.db
+          .prepare("UPDATE connectors SET status = 'auth-required', last_checked_at_ms = ?, last_error = ?, updated_at_ms = ? WHERE id = ?")
+          .run(now, message, now, connectorId);
+        this.emitConnectorsChanged({ type: 'auth-required', connectorId });
+      }
+      throw Object.assign(new Error(message), { code: 'AUTH_REQUIRED' });
+    }
     const text = await resp.text();
     if (!resp.ok) {
-      const err = new Error(`HTTP ${resp.status}: ${text.slice(0, 200)}`);
-      if (resp.status === 401) (err as Error & { code?: string }).code = 'AUTH_REQUIRED';
-      throw err;
+      // Stale/expired session: re-initialize once and retry the call. Per the
+      // MCP Streamable HTTP spec a terminated session answers 404, and some
+      // servers answer 400 with a "no valid session id" message.
+      const sessionExpired =
+        (resp.status === 400 && /no valid session|session.*(not found|invalid|expired)/i.test(text)) ||
+        (resp.status === 404 && hadSessionId);
+      if (sessionExpired && !opts?.retriedSession && method !== 'initialize') {
+        this.mcpSessions.delete(connectorId);
+        this.mcpSessionInitialized.delete(connectorId);
+        await this.mcpJsonRpc(
+          connectorId,
+          endpointUrl,
+          'initialize',
+          { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'rokbot-host', version: '0.1.0' } },
+          { ...opts, overrideToken: tokenOverride, retriedSession: true },
+        ).catch(ignoreUnsupportedInitialize);
+        return await this.mcpJsonRpc(connectorId, endpointUrl, method, params, {
+          ...opts,
+          overrideToken: tokenOverride,
+          retriedSession: true,
+        });
+      }
+      throw new Error(`HTTP ${resp.status}: ${text.slice(0, 200)}`);
     }
     const ct = resp.headers.get('content-type') ?? '';
     let rpcMsg: Record<string, unknown> | null = null;
@@ -1023,7 +1172,10 @@ export class ConnectorsManager {
       }
 
       const catEntry = this.findCatalogEntry(presetId);
-      const effectiveMcpUrl = conn.url || catEntry?.mcpEndpointUrl || '';
+      const effectiveMcpUrl = conn.url?.trim() || catEntry?.mcpEndpointUrl?.trim() || '';
+      if (!effectiveMcpUrl && (conn.kind === 'mcp-http' || conn.kind === 'mcp-sse' || conn.kind === 'mcp')) {
+        throw new Error('MCP endpoint URL is required');
+      }
       const activeAcctForTest = this.listAccounts(id).find((a) => a.isDefault) ?? this.listAccounts(id)[0];
       const testCreds = activeAcctForTest ? this.getAccountCredentials(activeAcctForTest.id) : {};
       const testToken =
@@ -1034,7 +1186,7 @@ export class ConnectorsManager {
 
       if (
         effectiveMcpUrl &&
-        ((conn.kind === 'mcp-http' || conn.kind === 'mcp-sse' || conn.kind === 'mcp' || conn.kind === 'custom') ||
+        (isHttpMcp(conn.kind) ||
           (conn.kind === 'oauth' &&
             testCreds.authProvider !== 'composio' &&
             Boolean(testToken) &&
@@ -1042,6 +1194,10 @@ export class ConnectorsManager {
             (Boolean(catEntry?.mcpEndpointUrl) || testCreds.authProvider === 'mcp-oauth')))
       ) {
         // Remote HTTP/SSE/Streamable-HTTP MCP discovery
+        // Direct servers must use the same saved credentials for tests and calls.
+        const testAuth = isHttpMcp(conn.kind)
+          ? undefined
+          : { accountId: activeAcctForTest?.id, overrideToken: testToken || undefined };
         try {
           await this.mcpJsonRpc(
             id,
@@ -1052,23 +1208,17 @@ export class ConnectorsManager {
               capabilities: {},
               clientInfo: { name: 'rokbot-host', version: '0.1.0' },
             },
-            {
-              accountId: activeAcctForTest?.id,
-              overrideToken: testToken || undefined,
-            },
+            testAuth,
           );
-        } catch {
-          // Some lightweight MCP servers skip initialize and go straight to tools/list
+        } catch (err) {
+          ignoreUnsupportedInitialize(err);
         }
         const listResult = (await this.mcpJsonRpc(
           id,
           effectiveMcpUrl,
           'tools/list',
           {},
-          {
-            accountId: activeAcctForTest?.id,
-            overrideToken: testToken || undefined,
-          },
+          testAuth,
         )) as {
           tools?: { name: string; description?: string; inputSchema?: Record<string, unknown> }[];
         };
@@ -1084,6 +1234,7 @@ export class ConnectorsManager {
         this.db.db
           .prepare("UPDATE connectors SET tools_json = ?, status = 'connected', last_checked_at_ms = ?, last_error = NULL, updated_at_ms = ? WHERE id = ?")
           .run(JSON.stringify(discovered), now, now, id);
+        if (conn.status === 'auth-required') this.emitConnectorsChanged({ type: 'updated', connectorId: id });
         return {
           connectorId: id,
           ok: true,
@@ -1232,13 +1383,14 @@ export class ConnectorsManager {
     } catch (err) {
       const now = Date.now();
       const errMsg = err instanceof Error ? err.message : String(err);
+      const authRequired = isAuthRequired(err) || (isHttpMcp(conn.kind) && conn.status === 'auth-required');
       this.db.db
-        .prepare("UPDATE connectors SET status = 'error', last_checked_at_ms = ?, last_error = ?, updated_at_ms = ? WHERE id = ?")
-        .run(now, errMsg, now, id);
+        .prepare('UPDATE connectors SET status = ?, last_checked_at_ms = ?, last_error = ?, updated_at_ms = ? WHERE id = ?')
+        .run(authRequired ? 'auth-required' : 'error', now, errMsg, now, id);
       return {
         connectorId: id,
         ok: false,
-        status: 'unreachable',
+        status: authRequired ? 'auth-required' : 'unreachable',
         latencyMs: now - start,
         toolCount: conn.tools.length,
         checkedAtMs: now,
@@ -1256,7 +1408,7 @@ export class ConnectorsManager {
       ? this.listInstalledForUser(caller.userId, caller.role ?? 'member')
       : this.listInstalled();
     for (const conn of list) {
-      if (!conn.enabled) continue;
+      if (!conn.enabled || (isHttpMcp(conn.kind) && conn.status === 'auth-required')) continue;
       for (const tool of conn.tools) {
         if (tool.enabled === false || conn.disabledTools.includes(tool.name)) continue;
         out.push({
@@ -1304,6 +1456,9 @@ export class ConnectorsManager {
         signal: opts?.signal,
         timeoutMs: opts?.timeoutMs,
       });
+    }
+    if (isHttpMcp(conn.kind) && conn.status === 'auth-required') {
+      throw Object.assign(new Error(conn.error || 'Authentication required'), { code: 'AUTH_REQUIRED' });
     }
     const url = conn.url ?? '';
     if (!url) throw new Error(`MCP connector "${conn.id}" has no endpoint URL`);
@@ -1466,16 +1621,16 @@ export class ConnectorsManager {
     }
 
     // 2. Direct custom/remote HTTP/SSE MCP
-    if (conn.url && (conn.kind === 'mcp-http' || conn.kind === 'mcp-sse' || conn.kind === 'mcp' || conn.kind === 'custom')) {
+    if (conn.url && isHttpMcp(conn.kind)) {
       try {
-        const result = await this.mcpJsonRpc(conn.id, conn.url, 'tools/call', {
+        const result = await this.mcpRequest(conn, 'tools/call', {
           name: toolName,
           arguments: args,
         }, { signal });
         return { output: result };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        const isAuth = (err as { code?: string }).code === 'AUTH_REQUIRED';
+        const isAuth = isAuthRequired(err);
         return {
           output: { error: msg, ...(isAuth ? { code: 'AUTH_REQUIRED' } : {}) },
           isError: true,

@@ -3849,12 +3849,41 @@ export const AppearanceSettingsPanel: React.FC = () => {
     useRosterStore.setState((s) => ({
       agents: s.agents.map((a) => (a.isGroup ? a : ({ ...a, avatarStyle: styleId } as typeof a))),
     }));
-    if (nonGroupAgents.length > 0) {
+    void updateHostSettings({ defaultBotAvatarStyle: styleId }).catch(() => undefined);
+    const targets =
+      nonGroupAgents.length > 0
+        ? nonGroupAgents
+        : selectedAgent && !selectedAgent.isGroup
+          ? [selectedAgent]
+          : [];
+    if (targets.length > 0) {
       void Promise.allSettled(
-        nonGroupAgents.map((a) => api.setAgentAvatarStyle(a.id, styleId)),
-      );
-    } else if (selectedAgent && !selectedAgent.isGroup) {
-      void api.setAgentAvatarStyle(selectedAgent.id, styleId).catch(() => undefined);
+        targets.map((a) => api.setAgentAvatarStyle(a.id, styleId)),
+      ).then((results) => {
+        const fulfilled = results.filter(
+          (r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof api.setAgentAvatarStyle>>> =>
+            r.status === 'fulfilled',
+        );
+        if (fulfilled.length > 0) {
+          useRosterStore.setState((s) => {
+            const byId = new Map(
+              fulfilled
+                .map((r) => r.value)
+                .filter((ag): ag is NonNullable<typeof ag> => Boolean(ag && ag.id))
+                .map((ag) => [ag.id, ag]),
+            );
+            if (byId.size === 0) return s;
+            return {
+              agents: s.agents.map((a) => byId.get(a.id) ?? a),
+            };
+          });
+        } else {
+          pushToast(
+            bi('Bot 图标风格同步到 Host 失败', 'Failed to sync Bot icon style to Host', lang),
+            'danger',
+          );
+        }
+      });
     }
     pushToast(bi('Bot 图标风格已更新', 'Bot icon style updated', lang), 'success');
   };

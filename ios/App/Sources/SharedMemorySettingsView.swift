@@ -136,7 +136,9 @@ struct SharedMemorySettingsView: View {
                     // Status pill
                     HStack(spacing: 8) {
                         Label(
-                            L10n.t("自动提炼", "Auto-extract"),
+                            doc.learnEnabled
+                                ? L10n.t("自动提炼: 开", "Auto-extract: On")
+                                : L10n.t("显式管理模式", "Explicit-first"),
                             systemImage: "brain.head.profile"
                         )
                         .font(.system(size: 12, weight: .medium))
@@ -144,8 +146,18 @@ struct SharedMemorySettingsView: View {
 
                         Spacer()
 
+                        if let used = doc.usedChars, let budget = doc.budgetChars, budget > 0 {
+                            Text("\(used)/\(budget)")
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle((doc.usagePct ?? 0) >= 85 ? p.warning : p.textMuted)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(p.bgSurface2)
+                                .clipShape(Capsule())
+                        }
+
                         if let ext = doc.externalProviderKind, !ext.isEmpty, ext != "none" {
-                            Text(ext.uppercased())
+                            Text(doc.externalProviderLabel ?? ext.uppercased())
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(p.textPrimary)
                                 .padding(.horizontal, 8)
@@ -153,7 +165,7 @@ struct SharedMemorySettingsView: View {
                                 .background(p.bgSurface2)
                                 .clipShape(Capsule())
                         } else {
-                            Text(L10n.t("内置 SQLite", "Built-in SQLite"))
+                            Text(L10n.t("核心记忆", "Core"))
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(p.textMuted)
                                 .padding(.horizontal, 8)
@@ -292,7 +304,7 @@ struct SharedMemorySettingsView: View {
                     } else if filteredItems.isEmpty {
                         Text(
                             tab == .active
-                                ? L10n.t("暂无活跃记忆条目。对话后会自动提炼或可手动新增。", "No active memory items yet.")
+                                ? L10n.t("暂无活跃记忆条目。可手动新增，或让 AI 通过 ManageMemory 维护。", "No active memory items yet. Add one manually or via chat.")
                                 : L10n.t("暂无归档或已替代的记忆条目。", "No archived or superseded items.")
                         )
                         .font(.system(size: 13))

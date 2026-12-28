@@ -503,6 +503,9 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
   const [editingSectionId, setEditingSectionId] = useState<string | null>(null);
   const [editingSectionName, setEditingSectionName] = useState('');
   const [sectionMenuId, setSectionMenuId] = useState<string | null>(null);
+  // Section drag-and-drop reordering state (custom sidebar sections)
+  const [draggingSectionId, setDraggingSectionId] = useState<string | null>(null);
+  const [sectionDropHint, setSectionDropHint] = useState<{ id: string; pos: 'before' | 'after' } | null>(null);
   const sectionMenuRef = useRef<HTMLDivElement | null>(null);
   const sidebarListRef = useRef<HTMLDivElement | null>(null);
   const [sectionMenuPlacement, setSectionMenuPlacement] = useState<Record<string, 'up' | 'down'>>({});
@@ -893,6 +896,27 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
     }
   };
 
+  // Drag-and-drop reorder: drop a custom section before/after another one.
+  const handleDropSection = async (draggedId: string, targetId: string, pos: 'before' | 'after') => {
+    setSectionDropHint(null);
+    setDraggingSectionId(null);
+    if (!draggedId || draggedId === targetId) return;
+    const from = sidebarSections.findIndex((s) => s.id === draggedId);
+    if (from === -1) return;
+    const nextSections = [...sidebarSections];
+    const [moved] = nextSections.splice(from, 1);
+    const targetIdx = nextSections.findIndex((s) => s.id === targetId);
+    if (targetIdx === -1 || !moved) return;
+    nextSections.splice(pos === 'before' ? targetIdx : targetIdx + 1, 0, moved);
+    if (nextSections.every((s, i) => s.id === sidebarSections[i]?.id)) return;
+    try {
+      await updateHostSettings({ sidebarSections: nextSections });
+      pushToast(bi('分组顺序已更新', 'Section order updated', lang), 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : bi('排序失败', 'Reorder failed', lang), 'danger');
+    }
+  };
+
   const openEditSectionBots = (section: SidebarSection) => {
     setSectionMenuId(null);
     setEditBotsSection(section);
@@ -992,6 +1016,7 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
         tabIndex={0}
         draggable
         onDragStart={(e) => {
+          e.stopPropagation();
           e.dataTransfer?.setData('text/plain', agent.id);
         }}
         onPointerEnter={() => scheduleHoverPrefetch(agent.id)}
@@ -1123,6 +1148,7 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
         tabIndex={0}
         draggable
         onDragStart={(e) => {
+          e.stopPropagation();
           e.dataTransfer?.setData('text/plain', agent.id);
         }}
         onPointerEnter={() => scheduleHoverPrefetch(agent.id)}
@@ -1898,14 +1924,63 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
               const isMenuOpen = sectionMenuId === section.id;
               const isFirst = secIndex === 0;
               const isLast = secIndex === officialSections.custom.length - 1;
+              const secHasUnread = items.some(
+                (a) => classifyAgentGroup(a) === 'unread' || a.hasUnread || (a.unreadCount ?? 0) > 0,
+              );
 
               return (
                 <section
                   key={section.id}
                   data-testid={`sidebar-section-${section.id}`}
-                  className="mb-1 relative"
+                  onDragOver={(e) => {
+                    if (!draggingSectionId || draggingSectionId === section.id) return;
+                    const types = e.dataTransfer?.types ? Array.from(e.dataTransfer.types) : [];
+                    if (!types.includes('application/x-rok-section')) return;
+                    e.preventDefault();
+                    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pos: 'before' | 'after' = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                    setSectionDropHint((cur) => (cur && cur.id === section.id && cur.pos === pos ? cur : { id: section.id, pos }));
+                  }}
+                  onDragLeave={(e) => {
+                    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                    setSectionDropHint((cur) => (cur && cur.id === section.id ? null : cur));
+                  }}
+                  onDrop={(e) => {
+                    const draggedId = e.dataTransfer?.getData('application/x-rok-section');
+                    if (!draggedId) return;
+                    e.preventDefault();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const fallbackPos: 'before' | 'after' = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                    const pos = sectionDropHint && sectionDropHint.id === section.id ? sectionDropHint.pos : fallbackPos;
+                    void handleDropSection(draggedId, section.id, pos);
+                  }}
+                  className={`mb-1 relative transition-colors rounded-[10px] ${
+                    draggingSectionId === section.id ? 'opacity-50' : ''
+                  } ${
+                    sectionDropHint && sectionDropHint.id === section.id
+                      ? sectionDropHint.pos === 'before'
+                        ? 'before:content-[""] before:absolute before:left-2 before:right-2 before:top-0 before:h-[2px] before:rounded-full before:bg-[var(--rok-blue-accent)]'
+                        : 'after:content-[""] after:absolute after:left-2 after:right-2 after:bottom-0 after:h-[2px] after:rounded-full after:bg-[var(--rok-blue-accent)]'
+                      : ''
+                  }`}
                 >
-                  <div className="group/sec relative flex items-center justify-between gap-1 px-2.5 pt-2 pb-1 min-w-0">
+                  <div
+                    data-testid={`sidebar-section-header-${section.id}`}
+                    draggable={!isEditing}
+                    onDragStart={(e) => {
+                      if (isEditing) return;
+                      e.dataTransfer?.setData('application/x-rok-section', section.id);
+                      if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+                      setDraggingSectionId(section.id);
+                      setSectionMenuId(null);
+                    }}
+                    onDragEnd={() => {
+                      setDraggingSectionId(null);
+                      setSectionDropHint(null);
+                    }}
+                    className="group/sec relative flex items-center justify-between gap-1 px-2.5 pt-2 pb-1 min-w-0"
+                  >
                     {isEditing ? (
                       <form
                         className="flex-1 flex items-center gap-1 min-w-0"
@@ -1971,6 +2046,13 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
                           >
                             {items.length}
                           </span>
+                          {secCollapsed && secHasUnread && (
+                            <span
+                              data-testid={`sidebar-section-unread-dot-${section.id}`}
+                              title={bi('有未读消息', 'Unread messages', lang)}
+                              className="rok-running-pulse w-1.5 h-1.5 rounded-full bg-[#1084FE] shrink-0"
+                            />
+                          )}
                         </button>
                         <div className="flex items-center gap-0.5 opacity-70 sm:opacity-0 sm:group-hover/sec:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
                           <button
@@ -2100,6 +2182,9 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
             {/* Other / Ungrouped Bots section */}
             {officialSections.others.length > 0 && (() => {
               const othersCollapsed = Boolean(collapsedSections.custom?.['__others__']);
+              const othersHasUnread = officialSections.others.some(
+                (a) => classifyAgentGroup(a) === 'unread' || a.hasUnread || (a.unreadCount ?? 0) > 0,
+              );
               const hasTopSections =
                 pinnedAgents.length > 0 || officialSections.custom.length > 0;
               const othersLabel = hasTopSections
@@ -2122,6 +2207,13 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
                       <span className="text-[11px] font-mono px-1.5 py-0 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)] shrink-0 whitespace-nowrap">
                         {officialSections.others.length}
                       </span>
+                      {othersCollapsed && othersHasUnread && (
+                        <span
+                          data-testid="sidebar-section-unread-dot-others"
+                          title={bi('有未读消息', 'Unread messages', lang)}
+                          className="rok-running-pulse w-1.5 h-1.5 rounded-full bg-[#1084FE] shrink-0"
+                        />
+                      )}
                     </span>
                     <ChevronDown
                       className={`w-3.5 h-3.5 shrink-0 transition-transform duration-200 ${

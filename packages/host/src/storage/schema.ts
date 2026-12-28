@@ -1,4 +1,33 @@
 import Database from 'better-sqlite3';
+import { migrateLegacyToolJournal } from './repos/tool-journal.js';
+
+const SEND_NONCES_SQL = `
+CREATE TABLE IF NOT EXISTS send_nonces (
+  client_nonce TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  payload_fingerprint TEXT,
+  response_json TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (user_id, client_nonce, agent_id)
+);`;
+
+// The old global nonce primary key cannot be fixed with ADD COLUMN. Preserve all
+// acknowledgements and reconstruct legacy fingerprints lazily on the first retry.
+function migrateSendNonces(db: Database.Database): void {
+  const migrated = () => db.prepare("SELECT 1 FROM pragma_table_info('send_nonces') WHERE name = 'payload_fingerprint'").get();
+  if (migrated()) return;
+  db.transaction(() => {
+    if (migrated()) return;
+    db.exec(`
+      ALTER TABLE send_nonces RENAME TO send_nonces_legacy;
+      ${SEND_NONCES_SQL}
+      INSERT INTO send_nonces (client_nonce, agent_id, user_id, response_json, created_at_ms)
+        SELECT client_nonce, agent_id, user_id, response_json, created_at_ms FROM send_nonces_legacy;
+      DROP TABLE send_nonces_legacy;
+    `);
+  }).immediate();
+}
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS users (
@@ -76,6 +105,7 @@ CREATE TABLE IF NOT EXISTS agents (
   is_hidden_from_sidebar INTEGER NOT NULL DEFAULT 0,
   origin TEXT NOT NULL DEFAULT 'user',
   is_group INTEGER NOT NULL DEFAULT 0,
+  execution_mode TEXT NOT NULL DEFAULT 'inherit',
   voice_json TEXT NOT NULL DEFAULT '{}',
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
@@ -107,13 +137,7 @@ CREATE INDEX IF NOT EXISTS idx_transcript_agent_seq ON transcript_entries(agent_
 CREATE INDEX IF NOT EXISTS idx_transcript_nonce ON transcript_entries(agent_id, client_nonce);
 CREATE INDEX IF NOT EXISTS idx_transcript_agent_branched_kind_seq ON transcript_entries(agent_id, branched, kind, seq DESC);
 
-CREATE TABLE IF NOT EXISTS send_nonces (
-  client_nonce TEXT PRIMARY KEY,
-  agent_id TEXT NOT NULL,
-  user_id TEXT NOT NULL,
-  response_json TEXT NOT NULL,
-  created_at_ms INTEGER NOT NULL
-);
+${SEND_NONCES_SQL}
 
 CREATE TABLE IF NOT EXISTS attachments (
   id TEXT PRIMARY KEY,
@@ -478,6 +502,25 @@ CREATE TABLE IF NOT EXISTS host_settings (
   updated_at_ms INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS tool_execution_journal (
+  conversation_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  tool_call_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('intent', 'deferred', 'completed')),
+  result_json TEXT,
+  error_json TEXT,
+  completed_seq INTEGER,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (conversation_id, turn_id, tool_call_id)
+);
+CREATE INDEX IF NOT EXISTS idx_tool_journal_completed ON tool_execution_journal(completed_seq)
+  WHERE status = 'completed';
+CREATE INDEX IF NOT EXISTS idx_tool_journal_unresolved ON tool_execution_journal(conversation_id, turn_id)
+  WHERE status IN ('intent', 'deferred');
+
 CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -786,8 +829,11 @@ export function openSqlite(dbPath: string): Database.Database {
   db.pragma('synchronous = NORMAL');
   db.pragma('foreign_keys = ON');
   db.exec(SCHEMA_SQL);
+  migrateLegacyToolJournal(db);
+  migrateSendNonces(db);
   ensureColumn(db, 'agents', 'avatar_style', "TEXT NOT NULL DEFAULT 'orb'");
   ensureColumn(db, 'agents', 'instructions', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'agents', 'execution_mode', "TEXT NOT NULL DEFAULT 'inherit'");
   ensureColumn(db, 'connectors', 'catalog_id', 'TEXT');
   ensureColumn(db, 'connectors', 'category', "TEXT NOT NULL DEFAULT 'custom'");
   ensureColumn(db, 'connectors', 'tools_json', "TEXT NOT NULL DEFAULT '[]'");

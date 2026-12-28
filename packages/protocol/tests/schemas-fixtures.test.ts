@@ -259,11 +259,12 @@ describe('@rokbot/protocol schemas and golden fixtures', () => {
   });
 
   it('validates BotAvatarStyleSchema with orb default and avatarStyle on agent/update schemas', () => {
-    expect(BOT_AVATAR_STYLE_IDS).toEqual(['orb', 'chassis', 'antenna', 'visor', 'pixel']);
+    expect(BOT_AVATAR_STYLE_IDS).toEqual(['orb', 'chassis', 'antenna', 'visor', 'pixel', 'official']);
     expect(BotAvatarStyleSchema.parse(undefined)).toBe('orb');
     for (const style of BOT_AVATAR_STYLE_IDS) {
       expect(BotAvatarStyleSchema.parse(style)).toBe(style);
     }
+    expect(BotAvatarStyleSchema.parse('official')).toBe('official');
     expect(() => BotAvatarStyleSchema.parse('unknown-style')).toThrow();
 
     const parsedGroup = AgentSummarySchema.parse(GOLDEN_GROUP_CHAT.group);
@@ -281,6 +282,9 @@ describe('@rokbot/protocol schemas and golden fixtures', () => {
     const createReq = CreateAgentRequestSchema.parse({ name: 'Orb Bot', avatarStyle: 'visor' });
     expect(createReq.avatarStyle).toBe('visor');
 
+    const createOfficialReq = CreateAgentRequestSchema.parse({ name: 'Grok Style Bot', avatarStyle: 'official' });
+    expect(createOfficialReq.avatarStyle).toBe('official');
+
     const nameOnlyUpdate = UpdateAgentRequestSchema.parse({
       id: 'agent-1',
       profile: { name: 'Renamed' },
@@ -293,6 +297,14 @@ describe('@rokbot/protocol schemas and golden fixtures', () => {
       profile: { avatarStyle: 'antenna' },
     });
     expect(styleUpdate.profile?.avatarStyle).toBe('antenna');
+
+    const officialUpdate = UpdateAgentRequestSchema.parse({
+      id: 'agent-1',
+      profile: { avatarStyle: 'official' },
+      avatarStyle: 'official',
+    });
+    expect(officialUpdate.profile?.avatarStyle).toBe('official');
+    expect(officialUpdate.avatarStyle).toBe('official');
   });
 
   it('validates Wave 3A connectors, MCP, OAuth, and app package schemas', () => {

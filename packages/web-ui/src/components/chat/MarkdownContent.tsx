@@ -462,6 +462,42 @@ export function getHighlighter(): Promise<ShikiHighlighter | null> {
   return highlighterPromise;
 }
 
+const MAX_SHIKI_CACHE = 256;
+const shikiHtmlCache = new Map<string, string>();
+
+function shikiCacheKey(
+  code: string,
+  normLang: string,
+  theme: 'github-light' | 'github-dark',
+): string {
+  return `${theme}|${normLang}|${code.length}|${code}`;
+}
+
+export function getCachedHighlightedHtml(
+  code: string,
+  language: string,
+  theme: 'github-light' | 'github-dark',
+): string | null {
+  const normLang = normalizeCodeLanguage(language);
+  if (normLang === 'text' || code.length > 24_000) return null;
+  const key = shikiCacheKey(code, normLang, theme);
+  const hit = shikiHtmlCache.get(key);
+  if (hit !== undefined) {
+    // Refresh LRU order
+    shikiHtmlCache.delete(key);
+    shikiHtmlCache.set(key, hit);
+    return hit;
+  }
+  return null;
+}
+
+function isCoarseTouchDevice(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(hover: none) and (pointer: coarse)')?.matches)
+  );
+}
+
 export async function highlightCodeToHtml(
   code: string,
   language: string,
@@ -469,6 +505,8 @@ export async function highlightCodeToHtml(
 ): Promise<string | null> {
   const normLang = normalizeCodeLanguage(language);
   if (normLang === 'text') return null;
+  const cached = getCachedHighlightedHtml(code, normLang, theme);
+  if (cached !== null) return cached;
   const hl = await getHighlighter();
   if (!hl) return null;
   try {
@@ -476,7 +514,17 @@ export async function highlightCodeToHtml(
       await hl.loadLanguage(normLang).catch(() => undefined);
     }
     const loaded = hl.getLoadedLanguages().includes(normLang) ? normLang : 'text';
-    return hl.codeToHtml(code, { lang: loaded, theme });
+    const html = hl.codeToHtml(code, { lang: loaded, theme });
+    if (code.length <= 24_000) {
+      const key = shikiCacheKey(code, normLang, theme);
+      shikiHtmlCache.set(key, html);
+      while (shikiHtmlCache.size > MAX_SHIKI_CACHE) {
+        const oldest = shikiHtmlCache.keys().next().value;
+        if (oldest === undefined) break;
+        shikiHtmlCache.delete(oldest);
+      }
+    }
+    return html;
   } catch {
     return null;
   }
@@ -841,19 +889,26 @@ const CodeBlock: React.FC<{
   const appearance = useSessionStore((s) => s.appearance);
   const lang = useSessionStore((s) => s.lang);
   const theme = resolveEffectiveTheme(appearance) === 'dark' ? 'github-dark' : 'github-light';
-  const [highlightedHtml, setHighlightedHtml] = useState<string | null>(null);
+  const meta = parseCodeFenceMeta(language);
+  const normLang = meta.lang;
+  const [highlightedHtml, setHighlightedHtml] = useState<string | null>(() =>
+    normLang === 'text' || streaming ? null : getCachedHighlightedHtml(code, normLang, theme),
+  );
   const [copied, setCopied] = useState(false);
   const [wrapped, setWrapped] = useState(false);
   const [showLineNumbers, setShowLineNumbers] = useState(false);
 
-  const meta = parseCodeFenceMeta(language);
-  const normLang = meta.lang;
   const lines = useMemo(() => code.split('\n'), [code]);
 
   useEffect(() => {
     let cancelled = false;
     if (normLang === 'text' || streaming) {
       if (normLang === 'text') setHighlightedHtml(null);
+      return;
+    }
+    const cached = getCachedHighlightedHtml(code, normLang, theme);
+    if (cached !== null) {
+      setHighlightedHtml(cached);
       return;
     }
     void highlightCodeToHtml(code, normLang, theme).then((html) => {
@@ -1828,11 +1883,12 @@ const WebLinkWithHoverCard: React.FC<{
   const directMediaVideo = safeCanPreview && isDirectVideoUrl(href) ? href : '';
   const rawHeroImage = preview?.imageDataUrl || preview?.imageUrl || directMediaImage || '';
   const heroImage = !heroBroken ? rawHeroImage : '';
+  const isTouch = isCoarseTouchDevice();
   const origin = safeCanPreview ? getSafeOrigin(href) : '';
   const { src: siteIcon, reportError: handleFaviconError } = useVerifiedFavicon(
     origin,
     preview?.faviconDataUrl,
-    { enabled: safeCanPreview, probe: safeCanPreview && !streaming },
+    { enabled: safeCanPreview, probe: safeCanPreview && !streaming && !isTouch },
   );
 
   const clearTimers = () => {
@@ -1864,7 +1920,7 @@ const WebLinkWithHoverCard: React.FC<{
       return;
     }
     setPreview(null);
-    if (streaming) return;
+    if (streaming || isTouch) return;
     if (origin && hasAttemptedOriginAutoPreview(origin)) return;
     if (origin) markOriginAutoPreviewAttempted(origin);
     let cancelled = false;
@@ -1879,7 +1935,7 @@ const WebLinkWithHoverCard: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [href, safeCanPreview, origin, streaming]);
+  }, [href, safeCanPreview, origin, streaming, isTouch]);
 
   const recalcPosition = useCallback(() => {
     const rect = anchorRef.current?.getBoundingClientRect();

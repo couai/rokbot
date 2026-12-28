@@ -48,6 +48,7 @@ describe('Coding Workbench Plugin v2 (proxy tunnel, auth, Bot tools, triggers & 
     const wsUrl = `${server.url.replace('http://', 'ws://')}/local/plugins/coding-workbench/proxy-tunnel?machineId=desk-mac-1`;
     const ws = new WebSocket(wsUrl, { headers: { Authorization: `Bearer ${adminToken}` } });
     const requestsSeen: string[] = [];
+    const headersSeen: Array<{ method: string; path: string; headers: Record<string, unknown> }> = [];
 
     ws.on('message', (raw) => {
       const msg = JSON.parse(String(raw)) as Record<string, unknown>;
@@ -71,6 +72,11 @@ describe('Coding Workbench Plugin v2 (proxy tunnel, auth, Bot tools, triggers & 
         const reqId = String(msg.reqId);
         const reqPath = String(msg.path || '/');
         requestsSeen.push(`${String(msg.method)} ${reqPath}`);
+        headersSeen.push({
+          method: String(msg.method),
+          path: reqPath,
+          headers: (msg.headers && typeof msg.headers === 'object' ? msg.headers : {}) as Record<string, unknown>,
+        });
         let status = 200;
         let headers: Record<string, string> = { 'content-type': 'application/json; charset=utf-8' };
         let body = '';
@@ -123,10 +129,35 @@ describe('Coding Workbench Plugin v2 (proxy tunnel, auth, Bot tools, triggers & 
       // 4. Ticket -> signed cookie -> proxied HTML UI
       const engine = getPluginEngine(server.db, { bus: server.bus });
       const ticketRes = engine.issueUiTicket('coding-workbench', adminUserId);
+      expect(ticketRes.url.startsWith('/plugins/coding-workbench/?ticket=')).toBe(true);
+      const legacyRedirectRes = await fetch(
+        `${server.url}/plugin-ui/coding-workbench/?theme=dark&lang=zh&machine=desk-mac-1&ticket=${encodeURIComponent(ticketRes.ticket)}`,
+        { redirect: 'manual' },
+      );
+      expect(legacyRedirectRes.status).toBe(302);
+      expect(legacyRedirectRes.headers.get('location')).toBe(
+        `/plugins/coding-workbench/?theme=dark&lang=zh&machine=desk-mac-1&ticket=${encodeURIComponent(ticketRes.ticket)}`,
+      );
       const uiRes = await fetch(`${server.url}${ticketRes.url}`, { headers: { Accept: 'text/html' } });
       expect(uiRes.status).toBe(200);
       expect(uiRes.headers.get('x-frame-options')).toBeNull();
       expect(await uiRes.text()).toContain('Mock Workbench UI');
+
+      // 4b. Proxied remote POST strips Origin header before forwarding to loopback tunnel
+      const postRes = await fetch(`${server.url}/plugins/coding-workbench/api/threads`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+          Origin: 'https://mobile.example.com',
+        },
+        body: JSON.stringify({ projectId: 'p1', title: 'Remote thread' }),
+      });
+      expect(postRes.status).toBe(201);
+      const forwardedPost = headersSeen.find((h) => h.method === 'POST' && h.path === '/api/threads');
+      expect(forwardedPost).toBeDefined();
+      const forwardedKeys = Object.keys(forwardedPost!.headers).map((k) => k.toLowerCase());
+      expect(forwardedKeys).not.toContain('origin');
 
       // 5. Bot LLM tools: status, projects, start_task (with notifyOnDone), get_diff
       const statusOut = await engine.executeTool('main', adminUserId, 'plugin_coding_workbench_status', {});

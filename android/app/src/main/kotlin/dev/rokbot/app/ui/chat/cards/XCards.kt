@@ -1,5 +1,6 @@
 package dev.rokbot.app.ui.chat.cards
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -72,17 +73,54 @@ fun XCards(
             }
         }.distinct().take(4)
         if (mediaUrls.isNotEmpty()) {
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+            val scrollingState = dev.rokbot.app.ui.chat.LocalChatListScrollingState.current
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 mediaUrls.forEach { imgUrl ->
-                    AsyncImage(
-                        model = imgUrl,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(110.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                    )
+                    val memKey = "x_media:$imgUrl"
+                    val hasCoilHit = androidx.compose.runtime.remember(memKey, ctx) {
+                        coil3.SingletonImageLoader.get(ctx).memoryCache
+                            ?.get(coil3.memory.MemoryCache.Key(memKey)) != null
+                    }
+                    val decodeGateOpenState = androidx.compose.runtime.remember(memKey, hasCoilHit) {
+                        androidx.compose.runtime.mutableStateOf(
+                            hasCoilHit || !androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation { scrollingState.value }
+                        )
+                    }
+                    androidx.compose.runtime.LaunchedEffect(memKey, hasCoilHit) {
+                        if (!decodeGateOpenState.value) {
+                            dev.rokbot.app.ui.chat.awaitChatScrollSettled(scrollingState, settleMs = 120L)
+                            decodeGateOpenState.value = true
+                        }
+                    }
+                    if (decodeGateOpenState.value) {
+                        val req = androidx.compose.runtime.remember(imgUrl, memKey, ctx) {
+                            coil3.request.ImageRequest.Builder(ctx)
+                                .data(imgUrl)
+                                .size(420, 330)
+                                .precision(coil3.size.Precision.INEXACT)
+                                .memoryCacheKey(memKey)
+                                .build()
+                        }
+                        AsyncImage(
+                            model = req,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(110.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.bgSurface2)
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(110.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.bgSurface2)
+                        )
+                    }
                 }
             }
         }

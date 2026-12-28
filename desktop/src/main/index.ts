@@ -128,7 +128,7 @@ import {
   isVncViewerFrameUrl,
   loadVncEmbedBridgeAssets,
 } from './vnc-bridge.js';
-import { normalizeDesktopLang, type DesktopLang } from './i18n.js';
+import { detectSystemLanguage, detectSystemLocales, type DesktopLang } from './i18n.js';
 import {
   buildDockMenuTemplate,
   createTrayController,
@@ -427,8 +427,19 @@ async function main(): Promise<void> {
   let pendingDeepLink: DesktopDeepLink | null = null;
   let currentBadgeCount = 0;
   let currentAccountIsAdmin = false;
+  const resolveSystemLocales = (): string[] =>
+    detectSystemLocales({
+      preferredLanguages:
+        typeof app.getPreferredSystemLanguages === 'function' ? app.getPreferredSystemLanguages() : [],
+      appLocale: app.getLocale(),
+    });
   let currentLanguage: DesktopLang =
-    runtimeSettingsStore.getLanguage() ?? normalizeDesktopLang(app.getLocale());
+    runtimeSettingsStore.getLanguage() ??
+    detectSystemLanguage({
+      preferredLanguages:
+        typeof app.getPreferredSystemLanguages === 'function' ? app.getPreferredSystemLanguages() : [],
+      appLocale: app.getLocale(),
+    });
   let currentViewingAgentId: string | null = null;
   let latestHostStreamOpen = true;
   let blurIdleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3333,6 +3344,7 @@ async function main(): Promise<void> {
         openAtLogin: getOpenAtLogin(),
       },
       activeAccountId: credentialStore.getActiveAccountIdSync(),
+      systemLocales: resolveSystemLocales(),
       windowRole,
       popoutAgentId,
       popoutWorkbenchTabId,
@@ -3410,7 +3422,16 @@ async function main(): Promise<void> {
     IPC.APP_SET_LANGUAGE,
     IPC_ARG_SCHEMAS[IPC.APP_SET_LANGUAGE],
     async (_event, lang: string) => {
-      currentLanguage = await runtimeSettingsStore.setLanguage(lang);
+      if (lang.trim().toLowerCase() === 'auto') {
+        await runtimeSettingsStore.clearLanguage();
+        currentLanguage = detectSystemLanguage({
+          preferredLanguages:
+            typeof app.getPreferredSystemLanguages === 'function' ? app.getPreferredSystemLanguages() : [],
+          appLocale: app.getLocale(),
+        });
+      } else {
+        currentLanguage = await runtimeSettingsStore.setLanguage(lang);
+      }
       toastManager.setLanguage(currentLanguage);
       currentAttentionBots = deriveTrayAttentionBots(trackedTrayAgents.values(), 3, currentLanguage);
       syncTrayStatus();

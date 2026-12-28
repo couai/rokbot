@@ -1,0 +1,484 @@
+import { CUA_TOOL_PREFIX } from './specs.js';
+import path from 'node:path';
+import type { BoxClientLike, BoxManager } from '../../box/client.js';
+import { CUA_DRIVER_TOOLS } from '../../connectors/catalog.js';
+import type { ConnectorsManager } from '../../connectors/manager.js';
+import type { ExecutionMode } from '@rokbot/protocol';
+import type { HostDatabase } from '../../storage/db.js';
+import type { CuaRelay } from '../cua-relay.js';
+import type { BackgroundJobManager, PersistentShellTracker } from '../engine/background-jobs.js';
+import type { MemoryExtractionController } from '../engine/memory-extractor.js';
+import type { MemoryRuntimeManager } from '../engine/memory-manager.js';
+import type { PlanModeManager } from '../engine/plan-mode.js';
+import type { ToolSpillStore } from '../engine/tool-spill.js';
+import type { WorkingStateProjector } from '../engine/working-state.js';
+import type { FileObservationGuard } from '../engine/fs-guard.js';
+import type { WorkflowResult, WorkflowSpec } from '../engine/workflow-engine.js';
+import type { PromptLocale, PromptRole } from '../prompt-assembler.js';
+import type { FetchLike, ToolSpec } from '../providers/types.js';
+import type { AutomationScheduler } from '../scheduler.js';
+
+export function evalArithmetic(expr: string): number {
+  const cleaned = expr.replace(/\s+/g, '');
+  if (!/^[0-9+\-*/().]+$/.test(cleaned) || cleaned.length > 64) {
+    throw new Error('invalid arithmetic expression');
+  }
+  let pos = 0;
+  function parseExpr(): number {
+    let val = parseTerm();
+    while (pos < cleaned.length && (cleaned[pos] === '+' || cleaned[pos] === '-')) {
+      const op = cleaned[pos++];
+      const rhs = parseTerm();
+      val = op === '+' ? val + rhs : val - rhs;
+    }
+    return val;
+  }
+  function parseTerm(): number {
+    let val = parseFactor();
+    while (pos < cleaned.length && (cleaned[pos] === '*' || cleaned[pos] === '/')) {
+      const op = cleaned[pos++];
+      const rhs = parseFactor();
+      if (op === '/' && rhs === 0) throw new Error('division by zero');
+      val = op === '*' ? val * rhs : val / rhs;
+    }
+    return val;
+  }
+  function parseFactor(): number {
+    if (cleaned[pos] === '(') {
+      pos++;
+      const val = parseExpr();
+      if (cleaned[pos] !== ')') throw new Error('unbalanced parens');
+      pos++;
+      return val;
+    }
+    if (cleaned[pos] === '-') {
+      pos++;
+      return -parseFactor();
+    }
+    const start = pos;
+    while (pos < cleaned.length && /[0-9.]/.test(cleaned[pos]!)) pos++;
+    if (pos === start) throw new Error('unexpected token');
+    const n = Number(cleaned.slice(start, pos));
+    if (!Number.isFinite(n)) throw new Error('invalid number');
+    return n;
+  }
+  const result = parseExpr();
+  if (pos !== cleaned.length) throw new Error('trailing characters');
+  return result;
+}
+
+export interface ApprovalCheck {
+  required: boolean;
+  blocked?: boolean;
+  approvalType: 'auto-review-approval' | 'local-tool-permission' | 'connector-grant';
+  actionSignature: string;
+  reason?: string;
+}
+
+export interface VisionImageRef {
+  path: string;
+  mimeType: string;
+  width?: number;
+  height?: number;
+  sizeBytes?: number;
+  observationNote?: string;
+}
+
+export interface ToolExecutionResult {
+  output: unknown;
+  isError?: boolean;
+  /** Images attached strictly to the model's multimodal visual context (never auto-posted to user chat). */
+  visionAttachments?: VisionImageRef[];
+  imageAttachment?: {
+    path: string;
+    fileName: string;
+    mimeType: string;
+    width: number;
+    height: number;
+    sizeBytes: number;
+    caption?: string;
+  };
+  fileAttachment?: {
+    path: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    caption?: string;
+  };
+  voiceAttachment?: {
+    path: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    durationMs: number;
+    transcript: string;
+  };
+  videoAttachment?: {
+    path: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    caption?: string;
+  };
+  handoffCard?: {
+    boxId: string;
+    vncUrl: string;
+    reason: string;
+  };
+  renderedCard?: {
+    cardType: string;
+    title?: string;
+    subtitle?: string;
+    summary?: string;
+    data: Record<string, unknown>;
+  };
+}
+
+export type AgentMessageDispatchFn = (params: {
+  fromAgentId: string;
+  userId: string;
+  toAgentId?: string;
+  toAgentName?: string;
+  message: string;
+  fallbackContent?: string;
+  dispatchTurn?: boolean;
+  conversationAgentId?: string;
+}) => {
+  ok: boolean;
+  error?: string;
+  fromAgentId?: string;
+  toAgentId?: string;
+  senderEntryId?: string;
+  recipientEntryId?: string;
+  dispatched?: boolean;
+};
+
+export type SendToUserFn = (params: {
+  agentId: string;
+  userId: string;
+  content: string;
+  requestId?: string;
+  author?: { id: string; name: string; kind: 'agent' };
+  replyTo?: string;
+}) => { ok: boolean; entryId?: string; suppressedSilent?: boolean; endTurn?: boolean };
+
+export type RunSubagentFn = (params: {
+  parentAgentId: string;
+  conversationAgentId: string;
+  userId: string;
+  prompt: string;
+  subagentType: PromptRole;
+  maxSteps?: number;
+  fork?: boolean;
+  worktree?: boolean;
+  bubbleApprovals?: boolean;
+}) => Promise<{
+  ok: boolean;
+  result: string;
+  error?: string;
+  subagentId?: string;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  changedFiles?: string[];
+  diffStat?: string;
+}>;
+
+export type SpawnBackgroundSubagentFn = (params: {
+  parentAgentId: string;
+  conversationAgentId: string;
+  userId: string;
+  prompt: string;
+  subagentType: PromptRole;
+  maxSteps?: number;
+  fork?: boolean;
+  worktree?: boolean;
+  bubbleApprovals?: boolean;
+}) => { ok: boolean; subagentId?: string; status?: 'running'; error?: string };
+
+export interface ToolRunnerHooks {
+  scheduler?: AutomationScheduler;
+  sendToUserFn?: SendToUserFn;
+  onTranscriptAppended?: (agentId: string, ownerUserId: string, entry: unknown) => void;
+  onTranscriptUpdated?: (agentId: string, ownerUserId: string, entry: unknown) => void;
+  isDemoLlmMode?: () => boolean;
+  transferVoiceCallFn?: (params: {
+    fromAgentId: string;
+    userId: string;
+    toAgentId?: string;
+    toAgentName?: string;
+    reason?: string;
+  }) => {
+    ok: boolean;
+    error?: string;
+    callId?: string;
+    fromAgentId?: string;
+    toAgentId?: string;
+    toAgentName?: string;
+    handoffGreeting?: string;
+  };
+  endVoiceCallFn?: (params: {
+    agentId: string;
+    userId: string;
+    reason?: string;
+    farewell?: string;
+  }) => {
+    ok: boolean;
+    error?: string;
+    callId?: string;
+    agentId?: string;
+    ending?: string;
+    reason?: string;
+  };
+  initiateIncomingCallFn?: (params: {
+    agentId: string;
+    userId: string;
+    reason?: string;
+    openingLine?: string;
+    urgent?: boolean;
+  }) => { ok: true; call: { callId: string; agentId: string; status: string; reason?: string; expiresAtMs: number } } | { ok: false; status: number; error: string };
+  runSubagentFn?: RunSubagentFn;
+  spawnBackgroundSubagentFn?: SpawnBackgroundSubagentFn;
+  awaitSubagentFn?: (subagentId: string, timeoutMs?: number, parentAgentId?: string) => Promise<unknown>;
+  steerSubagentFn?: (subagentId: string, message: string, parentAgentId?: string) => { ok: boolean; queued: boolean; reason?: string };
+  stopSubagentFn?: (subagentId: string, reason?: string, parentAgentId?: string) => boolean;
+  listSubagentsFn?: (parentAgentId: string) => unknown[];
+  messageSubagentFn?: (params: {
+    subagentId: string;
+    message: string;
+    parentAgentId: string;
+    conversationAgentId: string;
+    userId: string;
+    awaitResult?: boolean;
+    timeoutMs?: number;
+    bubbleApprovals?: boolean;
+  }) => Promise<Record<string, unknown>>;
+  dispatchWorkerTaskFn?: (params: {
+    parentAgentId: string;
+    conversationAgentId: string;
+    userId: string;
+    prompt: string;
+    subagentType: PromptRole;
+    fork?: boolean;
+    worktree?: boolean;
+    background?: boolean;
+    reuseSticky?: boolean;
+    maxSteps?: number;
+    bubbleApprovals?: boolean;
+  }) => Promise<Record<string, unknown>>;
+  checkWorkerStatusFn?: (params: {
+    parentAgentId: string;
+    conversationAgentId: string;
+    subagentId?: string;
+  }) => Record<string, unknown>;
+  messageWorkerFn?: (params: {
+    parentAgentId: string;
+    conversationAgentId: string;
+    userId: string;
+    subagentId?: string;
+    message: string;
+    awaitResult?: boolean;
+    timeoutMs?: number;
+    bubbleApprovals?: boolean;
+  }) => Promise<Record<string, unknown>>;
+  cancelWorkerFn?: (params: {
+    parentAgentId: string;
+    conversationAgentId: string;
+    subagentId?: string;
+    reason?: string;
+  }) => Record<string, unknown>;
+  runRalphLoopFn?: (params: {
+    agentId: string;
+    conversationAgentId: string;
+    userId: string;
+    objective: string;
+    acceptanceCriteria?: string;
+    maxRounds?: number;
+    maxTokenBudget?: number;
+  }) => Promise<Record<string, unknown>>;
+  toolSpills?: ToolSpillStore;
+  backgroundJobs?: BackgroundJobManager;
+  getExecutionMode?: (agentId: string, userId: string) => ExecutionMode;
+  shellSessions?: PersistentShellTracker;
+  planMode?: PlanModeManager;
+  workingState?: WorkingStateProjector;
+  memoryExtractor?: MemoryExtractionController;
+  memoryManager?: MemoryRuntimeManager;
+  fsGuard?: FileObservationGuard;
+  runWorkflowFn?: (params: {
+    agentId: string;
+    conversationAgentId: string;
+    userId: string;
+    spec: WorkflowSpec;
+    signal?: AbortSignal;
+  }) => Promise<WorkflowResult>;
+  activateDeferredToolsFn?: (convId: string, toolNames: string[]) => void;
+  getActivatedDeferredToolsFn?: (conversationAgentId: string) => ReadonlySet<string>;
+  onGoalUpdated?: (agentId: string) => void;
+  onProgressStateChanged?: (agentId: string) => void;
+  onTasksChanged?: (agentId: string) => void;
+  onMemoryUpdated?: (evt: { agentId: string; userId: string; scope: 'agent' | 'user'; action: string }) => void;
+  onSkillReview?: (agentId: string, reviewId: string) => void;
+  onCanvasUpdated?: (evt: {
+    agentId: string;
+    userId: string;
+    canvasId: string;
+    title: string;
+    version: number;
+    visibility: string;
+    updatedAtMs: number;
+  }) => void;
+  createAgentFn?: (params: {
+    userId: string;
+    callerAgentId?: string;
+    workspaceDir?: string | null;
+    name: string;
+    title?: string;
+    description?: string;
+    instructions?: string;
+    avatarShape?: string;
+    avatarColor?: string;
+    avatarStyle?: string;
+    kickstart?: boolean;
+  }) => { ok: boolean; agent?: Record<string, unknown>; error?: string; workspaceDir?: string | null };
+  updateAgentFn?: (params: {
+    userId: string;
+    callerAgentId?: string;
+    workspaceDir?: string | null;
+    agentId: string;
+    name?: string;
+    title?: string;
+    description?: string;
+    instructions?: string;
+    avatarShape?: string;
+    avatarColor?: string;
+    avatarStyle?: string;
+    voiceId?: string;
+    voiceSpeed?: number;
+    voiceLanguage?: string;
+    notifyOnUpdatesEnabled?: boolean;
+    isHiddenFromSidebar?: boolean;
+  }) => { ok: boolean; agent?: Record<string, unknown>; error?: string; workspaceDir?: string | null };
+  deleteAgentFn?: (params: {
+    userId: string;
+    agentId: string;
+  }) => { ok: boolean; deleted?: boolean; error?: string };
+  updateAvatarFn?: (params: {
+    userId: string;
+    agentId: string;
+    imageBytes: Buffer;
+    mimeType: string;
+  }) => { ok: boolean; avatarVersion?: number; error?: string };
+  createGroupFn?: (params: {
+    userId: string;
+    name: string;
+    description?: string;
+    memberAgentIds: string[];
+  }) => { ok: boolean; group?: Record<string, unknown>; error?: string };
+  manageGroupMembersFn?: (params: {
+    userId: string;
+    groupId: string;
+    action: 'add' | 'remove' | 'set';
+    memberAgentIds: string[];
+  }) => { ok: boolean; memberIds?: string[]; error?: string };
+  postToGroupFn?: (params: {
+    fromAgentId: string;
+    userId: string;
+    groupId: string;
+    message: string;
+    replyTo?: string;
+    triggerReplies?: boolean;
+    conversationAgentId?: string;
+  }) => { ok: boolean; entryId?: string; error?: string };
+  onSkillsChanged?: (agentId: string, ownerUserId: string) => void;
+  getModelSummaryLabel?: (agentId: string) => string;
+  getPromptLocale?: () => PromptLocale;
+  fetchImpl?: FetchLike;
+}
+
+export const DEMO_ONLY_TOOL_NAMES = new Set(['demo_calculator', 'generate_demo_image']);
+
+export function extractCommandBinary(command: string): string {
+  const tokens = command.trim().split(/\s+/).filter(Boolean);
+  for (const tok of tokens) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue;
+    const base = path.posix.basename(tok.replace(/^["']|["']$/g, ''));
+    return base || 'exec';
+  }
+  return 'exec';
+}
+
+export function buildActionSignature(toolName: string, args: Record<string, unknown>): string {
+  if (toolName === 'request_approval') {
+    const innerTool = String(args.toolName ?? 'box_exec');
+    return buildActionSignature(innerTool, {
+      command: args.command,
+      action: args.action,
+      path: args.path,
+    });
+  }
+  if (toolName === 'box_exec' || toolName === 'await_shell') {
+    return `${toolName}:${extractCommandBinary(String(args.command ?? ''))}`;
+  }
+  if (toolName === 'box_gui_action') {
+    return `box_gui_action:${String(args.action ?? 'default')}`;
+  }
+  if (
+    toolName === 'box_write_file' ||
+    toolName === 'box_edit_file' ||
+    toolName === 'box_mkdir' ||
+    toolName === 'box_read_file' ||
+    toolName === 'box_list_files' ||
+    toolName === 'box_glob' ||
+    toolName === 'box_grep'
+  ) {
+    const rawPath = String(args.path ?? '/workspace');
+    const dir = path.posix.dirname(rawPath) || '/';
+    return `${toolName}:${dir}`;
+  }
+  if (toolName.startsWith(CUA_TOOL_PREFIX) || CUA_DRIVER_TOOLS.some((t) => t.name === toolName)) {
+    return toolName;
+  }
+  if (typeof args.action === 'string' && args.action.trim()) {
+    return `${toolName}:${args.action.trim()}`;
+  }
+  return toolName;
+}
+
+export interface ToolExecOpts {
+  conversationAgentId?: string;
+  requestId?: string;
+  author?: { id: string; name: string; kind: 'agent' };
+  hostApproved?: boolean;
+  frontdeskOnly?: boolean;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export interface ToolRunnerAccess {
+  readonly db: HostDatabase;
+  readonly boxManager: BoxManager;
+  readonly connectors?: ConnectorsManager;
+  readonly cuaRelay?: CuaRelay;
+  readonly agentMessageFn?: AgentMessageDispatchFn;
+  getHooks(): ToolRunnerHooks;
+  readonly pendingVoiceSyntheses: Map<string, { promise: Promise<void>; abort: AbortController }>;
+  getToolsForAgent(agentId: string, opts?: { conversationAgentId?: string; userId?: string; modelSupportsVision?: boolean }): ToolSpec[];
+  isCuaToolName(toolName: string): boolean;
+  normalizeCuaAction(toolName: string): string;
+  hasConfiguredTtsEndpoint(): boolean;
+  startVoiceMemoSynthesis(params: {
+    convId: string;
+    userId: string;
+    ownerUserId: string;
+    entryId: string;
+    spokenText: string;
+    requestedVoice?: string;
+    speed?: number;
+    hasConfiguredTts: boolean;
+    fetchImpl?: FetchLike;
+  }): Promise<void>;
+  saveImageAttachment(agentId: string, userId: string, fileName: string, buf: Buffer, mimeType?: string, width?: number, height?: number, caption?: string): Promise<NonNullable<ToolExecutionResult['imageAttachment']>>;
+  ensureBoxClient(agentId: string, userId?: string): Promise<BoxClientLike | null>;
+  withBoxClientRetry<T>(agentId: string, userId: string | undefined, fn: (client: BoxClientLike) => Promise<T>): Promise<{ missing: true } | { missing: false; value: T }>;
+  executeBoxGuiAction(client: BoxClientLike, args: Record<string, unknown>, convId?: string, userId?: string): Promise<ToolExecutionResult>;
+}

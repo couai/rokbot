@@ -121,7 +121,7 @@ export function pickToastIdFromScreenPoint(
 function buildToastHtml(appIconDataUrl: string): string {
   const safeIcon = JSON.stringify(appIconDataUrl);
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
@@ -344,9 +344,9 @@ function buildToastHtml(appIconDataUrl: string): string {
     document.documentElement.classList.toggle('dark', Boolean(isDark));
     document.documentElement.classList.toggle('light', !isDark);
   };
-  let __lang = 'zh-CN';
-  let __brandTag = 'RokBot · 刚刚';
-  let __dismissLabel = '关闭';
+  let __lang = 'en';
+  let __brandTag = 'RokBot · Just now';
+  let __dismissLabel = 'Dismiss';
   window.__setLocaleMeta = (meta) => {
     if (!meta || typeof meta !== 'object') return;
     __lang = meta.lang || __lang;
@@ -499,7 +499,7 @@ export class ToastWindowManager {
   private seq = 0;
   private appIconDataUrl = '';
   private appIconPath: string;
-  private language: DesktopLang = 'zh-CN';
+  private language: DesktopLang = 'en';
   private destroyed = false;
   private lastActionAtMs = 0;
   private focusFallbackTimer: ReturnType<typeof setTimeout> | null = null;

@@ -377,7 +377,11 @@ export class RpcRouter {
         const instructions = optStr(args, 'instructions', method) ?? '';
         const avatarShape = optStr(args, 'avatarShape', method) ?? organicShapeFor(name);
         const avatarColor = optStr(args, 'avatarColor', method) ?? organicColorFor(name);
-        const avatarStyle = normalizeAvatarStyle(optStr(args, 'avatarStyle', method));
+        const explicitAvatarStyle = optStr(args, 'avatarStyle', method);
+        const defaultStyleRaw = this.deps.db.getHostSettings(auth.user.id).defaultBotAvatarStyle;
+        const avatarStyle = normalizeAvatarStyle(
+          explicitAvatarStyle ?? (typeof defaultStyleRaw === 'string' ? defaultStyleRaw : undefined),
+        );
         const isIntroductionSuppressed = optBool(args, 'isIntroductionSuppressed', method);
         const isKickstartRequested = optBool(args, 'isKickstartRequested', method);
         const now = Date.now();
@@ -546,11 +550,25 @@ export class RpcRouter {
           if (profile.avatarShape !== undefined) patch.avatarShape = str(profile, 'avatarShape', `${method}.profile`, { min: 1, max: 40 });
           if (profile.avatarColor !== undefined) patch.avatarColor = str(profile, 'avatarColor', `${method}.profile`, { min: 1, max: 40 });
           if (profile.avatarStyle !== undefined) patch.avatarStyle = normalizeAvatarStyle(str(profile, 'avatarStyle', `${method}.profile`));
-        } else if (args.avatarStyle === undefined) {
+          if (profile.executionMode !== undefined) {
+            const em = str(profile, 'executionMode', `${method}.profile`);
+            if (em !== 'inherit' && em !== 'adaptive' && em !== 'single' && em !== 'frontdesk') {
+              throw badRequest(`${method}.profile.executionMode: must be inherit, adaptive, or single`);
+            }
+            patch.executionMode = em === 'frontdesk' ? 'adaptive' : em;
+          }
+        } else if (args.avatarStyle === undefined && args.executionMode === undefined) {
           throw badRequest(`${method}: args.profile: must be object`);
         }
         if (args.avatarStyle !== undefined) {
           patch.avatarStyle = normalizeAvatarStyle(str(args, 'avatarStyle', method));
+        }
+        if (args.executionMode !== undefined) {
+          const em = str(args, 'executionMode', method);
+          if (em !== 'inherit' && em !== 'adaptive' && em !== 'single' && em !== 'frontdesk') {
+            throw badRequest(`${method}: args.executionMode: must be inherit, adaptive, or single`);
+          }
+          patch.executionMode = em === 'frontdesk' ? 'adaptive' : em;
         }
         const updated = this.deps.db.updateAgentFields(id, patch)!;
         const summary = this.deps.db.toAgentSummary(updated, slim);
@@ -614,7 +632,7 @@ export class RpcRouter {
           if (rec) accessible.push(id);
         }
         for (const id of accessible) {
-          this.deps.kernel.interruptAgentRun(id);
+          this.deps.kernel.interruptAgentRun(id, { discardSteers: true });
         }
         const deletedIds = this.deps.db.deleteAgents(accessible);
         for (const id of deletedIds) {
@@ -1068,7 +1086,7 @@ export class RpcRouter {
         const attachmentNames = args.attachmentNames !== undefined ? strArray(args, 'attachmentNames', method) : undefined;
         const replyTo = optStr(args, 'replyTo', method);
         const directAddressedAcceptance = optBool(args, 'directAddressedAcceptance', method);
-        const res = this.deps.kernel.sendPrompt({
+        return this.deps.kernel.sendPrompt({
           agentId,
           userId: auth.user.id,
           clientNonce,
@@ -1077,35 +1095,15 @@ export class RpcRouter {
           attachmentNames,
           replyTo,
           directAddressedAcceptance,
+          clearDraft: true,
         });
-        if (prompt.trim().length > 0 || (attachmentPaths?.length ?? 0) > 0) {
-          this.deps.db.setJsonScope(`draft:${auth.user.id}:${agentId}`, {
-            agentId,
-            text: '',
-            replyTo: null,
-            updatedAtMs: Date.now(),
-          });
-        }
-        return res;
       }
 
       case 'promptAcceptanceStatus': {
         const agentId = optStr(args, 'agentId', method);
         if (agentId) this.deps.auth.assertAgentAccess(auth, agentId);
         const clientNonce = str(args, 'clientNonce', method, { min: 1 });
-        const nonceRow = this.deps.db.db
-          .prepare('SELECT agent_id, user_id FROM send_nonces WHERE client_nonce = ?')
-          .get(clientNonce) as { agent_id?: string; user_id?: string } | undefined;
-        if (!nonceRow || nonceRow.user_id !== auth.user.id) {
-          throw notFound(`unknown clientNonce: ${clientNonce}`);
-        }
-        if (agentId && nonceRow.agent_id !== agentId) {
-          throw notFound(`unknown clientNonce: ${clientNonce}`);
-        }
-        if (nonceRow.agent_id) {
-          this.deps.auth.assertAgentAccess(auth, nonceRow.agent_id);
-        }
-        const st = this.deps.kernel.getPromptAcceptanceStatus(clientNonce);
+        const st = this.deps.kernel.getPromptAcceptanceStatus(clientNonce, auth.user.id, agentId);
         if (!st) throw notFound(`unknown clientNonce: ${clientNonce}`);
         return st;
       }
@@ -1179,7 +1177,7 @@ export class RpcRouter {
       case 'startFreshConversation': {
         const id = str(args, 'id', method, { min: 1 });
         const rec = this.deps.auth.assertAgentAccess(auth, id);
-        this.deps.kernel.interruptAgentRun(id);
+        this.deps.kernel.interruptAgentRun(id, { discardSteers: true });
         this.deps.db.clearTranscript(id);
         this.deps.kernel.invalidateSentPrefixState(id);
         this.deps.db.updateAgentFields(id, { awaitingUserResponse: null, hasUnread: false, unreadCount: 0 });
@@ -1201,7 +1199,7 @@ export class RpcRouter {
         const toEntryId = str(args, 'toEntryId', method, { min: 1 });
         const rollbackFiles = args.rollbackFiles !== false;
         const rec = this.deps.auth.assertAgentAccess(auth, id);
-        this.deps.kernel.interruptAgentRun(id);
+        this.deps.kernel.interruptAgentRun(id, { discardSteers: true });
         const { ok, branchedIds } = this.deps.db.markBranchedAfterReturningIds(id, toEntryId);
         if (!ok) throw notFound(`entry not found: ${toEntryId}`);
         let fileRollback: { restored: string[]; removed: string[]; errors: Array<{ path: string; error: string }> } | undefined;
@@ -1260,7 +1258,7 @@ export class RpcRouter {
         if ((entry as { branched?: boolean }).branched) {
           throw badRequest(`${method}: cannot edit a branched message`);
         }
-        this.deps.kernel.interruptAgentRun(agentId);
+        this.deps.kernel.interruptAgentRun(agentId, { discardSteers: true });
         const prevContent = String(
           (entry as { content?: string; caption?: string }).content ??
             (entry as { caption?: string }).caption ??
@@ -1329,7 +1327,7 @@ export class RpcRouter {
         const agentId = optStr(args, 'agentId', method) ?? str(args, 'id', method, { min: 1 });
         const entryId = optStr(args, 'entryId', method);
         const rec = this.deps.auth.assertAgentAccess(auth, agentId);
-        this.deps.kernel.interruptAgentRun(agentId);
+        this.deps.kernel.interruptAgentRun(agentId, { discardSteers: true });
 
         const all = this.deps.db.getTranscriptTail(agentId, undefined, 2000).entries.filter(
           (e) => !(e as { branched?: boolean }).branched,

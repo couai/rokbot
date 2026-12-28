@@ -14,6 +14,7 @@ import type { ProactiveArchetype } from '../proactive.js';
 import type { DecisionProvider } from '../providers/decision.js';
 import type { ToolSpec } from '../providers/types.js';
 import {
+  formatLiveStatusReply,
   isCancelOrRedirectToolMessage,
   isStatusCheckMessage,
   type ActiveTurnSnapshot,
@@ -51,7 +52,7 @@ export interface TriageClassification<T extends string> {
   value: T;
 }
 
-const DEFAULT_TRIAGE_TIMEOUT_MS = 450;
+const DEFAULT_TRIAGE_TIMEOUT_MS = 1200;
 
 const UNRELATED_CHAT_ZH_RE =
   /^(?:晚安|早安|午安|早上好|晚上好|下午好|在吗|在不在|睡了吗|吃饭了吗|吃了没|今晚吃啥|晚上吃啥|今天吃啥|明天吃啥|中午吃啥|今天天气|明天天气|周末天气|周末去哪|无聊|抱抱|亲亲|谢谢|辛苦了|哈哈+|呵呵+|嘿嘿+|好的谢谢|好呀谢谢|你觉得呢|聊聊天|陪我聊聊|讲个笑话)[？?！!。.~～\s]*$/i;
@@ -142,6 +143,7 @@ export const FRONTDESK_SLIM_TOOLS: ReadonlySet<string> = new Set([
   // Memory, notes, documents & tracked tasks
   'RecallMemory',
   'UpdateMemory',
+  'ManageMemory',
   'ListTrackedTasks',
   'CreateTrackedTasks',
   'UpdateTrackedTasks',
@@ -200,6 +202,7 @@ export const FRONTDESK_ON_DEMAND_TOOLS: ReadonlySet<string> = new Set([
   'ManagePlugin',
   'HostSystemInfo',
   'request_connector_auth',
+  'EndVoiceCall',
 ]);
 
 const WORKER_CORE_KEEP_TOOLS: ReadonlySet<string> = new Set([
@@ -217,6 +220,7 @@ const WORKER_CORE_KEEP_TOOLS: ReadonlySet<string> = new Set([
   'load_skill',
   'RecallMemory',
   'UpdateMemory',
+  'ManageMemory',
   'ListTrackedTasks',
   'CreateTrackedTasks',
   'UpdateTrackedTasks',
@@ -317,6 +321,9 @@ export async function classifyRunningTurnInterjection(params: {
   }
   if (isUnrelatedChatMessage(text)) {
     return { kind: 'UNRELATED_CHAT', source: 'heuristic' };
+  }
+  if (isIndependentNewTaskHeuristic(text)) {
+    return { kind: 'NEW_TASK', source: 'heuristic' };
   }
 
   if (!isUsableDecisionProvider(params.decisionProvider)) {
@@ -611,9 +618,10 @@ export function filterToolsForWorkerDomain(tools: ToolSpec[], domain: WorkerTool
 }
 
 export interface RunningWorkerStatusSummary {
-  id: string;
-  title: string;
   elapsedMs: number;
+  // Older callers may supply diagnostics. The public formatter ignores them.
+  id?: string;
+  title?: string;
   lastActivity?: string;
 }
 
@@ -643,41 +651,21 @@ export function formatPersonaStatusReply(params: {
   }
 
   const lines: string[] = [];
-  if (snap) {
-    const step = Math.max(1, snap.stepIndex);
-    const turnSec = Math.max(1, Math.round(snap.turnElapsedMs / 1000));
-    if (snap.activeTool) {
-      const toolSec = Math.max(1, Math.round(snap.activeTool.elapsedMs / 1000));
-      const detail = snap.activeTool.detail ? `（\`${snap.activeTool.detail}\`）` : '';
-      const detailEn = snap.activeTool.detail ? ` (\`${snap.activeTool.detail}\`)` : '';
-      lines.push(
-        isZh
-          ? `主线第 ${step} 步：正在运行 \`${snap.activeTool.toolName}\`${detail}，已耗时 ${toolSec}s（本轮 ${turnSec}s）。`
-          : `Main step ${step}: running \`${snap.activeTool.toolName}\`${detailEn} (${toolSec}s on step, ${turnSec}s total).`,
-      );
-    } else {
-      lines.push(
-        isZh
-          ? `主线第 ${step} 步（已 ${turnSec}s）：正在等模型生成下一步。`
-          : `Main step ${step} (${turnSec}s elapsed): waiting for the next model response.`,
-      );
-    }
-  }
-
+  if (snap) lines.push(formatLiveStatusReply(snap, params.incomingText));
   if (workers.length > 0) {
-    for (const w of workers.slice(0, 3)) {
-      const sec = Math.max(1, Math.round(w.elapsedMs / 1000));
-      const title = w.title.replace(/\s+/g, ' ').trim().slice(0, 48);
-      const act = w.lastActivity ? ` · ${w.lastActivity}` : '';
-      lines.push(
-        isZh
-          ? `正在处理（${w.id.slice(-6)}）：${title}${act}（已 ${sec}s）`
-          : `Working (${w.id.slice(-6)}): ${title}${act} (${sec}s)`,
-      );
-    }
+    // Titles and last activities can include full prompts, commands or private IDs.
+    const longest = workers.reduce((ms, worker) => Math.max(ms, worker.elapsedMs), 0);
+    const sec = Math.max(1, Math.round(longest / 1000));
+    const count = workers.length;
+    lines.push(
+      isZh
+        ? `正在后台处理 ${count} 项任务，${count > 1 ? '最长' : ''}已用 ${sec} 秒。`
+        : count === 1
+          ? `One task is running in the background (${sec}s elapsed).`
+          : `${count} tasks are running in the background (longest running ${sec}s).`,
+    );
   }
-
-  const detail = lines.join(isZh ? '\n' : '\n');
+  const detail = lines.join('\n');
   if (isZh) {
     switch (archetype) {
       case 'companion':
@@ -746,4 +734,44 @@ export class WorkerResourceLock {
   getHolder(resourceKey: string): string | undefined {
     return this.holders.get(resourceKey);
   }
+}
+
+const NEW_TASK_ZH_RE =
+  /^(?:另外|顺便|顺带|同时|与此同时|对了|顺手|别忘了)[，,、\s]*(?:帮我|请|去|再|查|看|搜|统计|写|跑|检查|问|测|查一下|看一下|搜一下|找一下|拉一下|查查|看看|算一下)/;
+const NEW_TASK_EN_RE =
+  /^(?:also|by the way|btw|meanwhile|separately|in parallel)[,\s]+(?:can you |could you |please )?(?:check|look up|search|inspect|find|run|count|fetch|summarize|investigate|test|query|list)\b/i;
+const MODIFY_ACTIVE_TASK_RE =
+  /(?:改成|换成|修改成|改一下刚才|不对|不是这个|漏了|少了个|加上这个|别用|不要用|取消刚才|先停|停一下|\b(?:instead|change that|modify that|wrong one|not that|add this to it)\b)/i;
+
+/**
+ * Conservative 0ms heuristic for obvious independent new tasks sent while the main turn
+ * is busy, used when no `decisionGate` model is configured.
+ */
+export function isIndependentNewTaskHeuristic(incomingText: string): boolean {
+  const s = String(incomingText ?? '').trim();
+  if (s.length < 6 || s.length > 500) return false;
+  if (isStatusCheckMessage(s) || isCancelOrRedirectToolMessage(s) || isUnrelatedChatMessage(s)) {
+    return false;
+  }
+  if (MODIFY_ACTIVE_TASK_RE.test(s)) return false;
+  return NEW_TASK_ZH_RE.test(s) || NEW_TASK_EN_RE.test(s);
+}
+
+const PHANTOM_DISPATCH_ZH_RE =
+  /(?:我先去|我现在去|我去|这就去|马上去|马上帮你|我来帮你|正在帮你|已派出|已经派出|已转交|重新派一次|先去统计|先去查|先去排查|先去看看).{0,80}(?:再告诉你|稍后|完成后|结果发给你|回复你|查一下|统计|看看|处理|(?<!安)排查|汇报|告诉你|同步给你)/;
+const PHANTOM_DISPATCH_EN_RE =
+  /\b(?:i(?:'ll| will) (?:go |start )?(?:check|investigate|run|count|look into|dispatch|inspect)|dispatched|re-?dispatched|starting that now)\b.{0,80}\b(?:get back to you|let you know|shortly|once done|when it finishes|report back|in a moment)\b/i;
+
+/**
+ * Detect short replies that promise background/deferred execution without delivering a
+ * concrete result, so the kernel guardrail can prevent phantom dispatches when zero tools
+ * and zero background workers were actually started.
+ */
+export function detectPhantomDispatchText(text: string): boolean {
+  const s = String(text ?? '').trim();
+  if (!s || s.length > 260) return false;
+  if (s.includes('```') || /\n\s*[-*]\s+/.test(s) || /\|\s*[^|]+\s*\|/.test(s)) return false;
+  // Exclude questions asking the user for clarification/confirmation
+  if (/[？?]\s*$/.test(s)) return false;
+  return PHANTOM_DISPATCH_ZH_RE.test(s) || PHANTOM_DISPATCH_EN_RE.test(s);
 }

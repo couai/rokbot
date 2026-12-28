@@ -24,11 +24,19 @@ final class LiveActivityController {
     private var debugPreviewIds: Set<String> = []
     #endif
     private var runStartMsByAgent: [String: Int64] = [:]
+    private var lastUserTaskHints: [String: String] = [:]
     private var pendingStartTasks: [String: Task<Void, Never>] = [:]
     private var darwinObserverRegistered = false
     private weak var boundSession: AppSessionViewModel?
     private var lastCallSignature: String = ""
     private var activeCallActivityId: String?
+
+    func recordUserTaskHint(agentId: String, rawUserText: String) {
+        guard !agentId.isEmpty else { return }
+        if let hint = TaskDescriptionFormatter.summarizeUserPromptForTask(rawUserText, maxLen: 44) {
+            lastUserTaskHints[agentId] = hint
+        }
+    }
 
     private init() {
         if UserDefaults.standard.object(forKey: DefaultsKey.enabled) != nil {
@@ -212,43 +220,47 @@ final class LiveActivityController {
 
                 let total = prog?.total ?? 0
                 let done = prog?.done ?? 0
+                let hasGenuineRatio = TaskDescriptionFormatter.hasGenuineOpenTaskRatio(
+                    done: prog?.done,
+                    total: prog?.total,
+                    open: TaskDescriptionFormatter.effectiveOpenCount(for: prog)
+                )
                 let rawPhase = (prog?.phase ?? "").lowercased()
                 let phase: RokBotLiveActivityPhase = workers > 0
                     ? .subagents
                     : (rawPhase.contains("tool") || rawPhase.contains("exec") || prog?.kind == "live_step" ? .tool : .thinking)
-                let shortText = RokBotLiveActivityFormatter.runShortText(
-                    phase: phase,
-                    done: total > 0 ? done : nil,
-                    total: total > 0 ? total : nil,
-                    runningWorkers: workers,
-                    goalRound: prog?.goalRound,
-                    goalMaxRounds: prog?.goalMaxRounds,
+                let fallbackHint = lastUserTaskHints[agent.id] ?? session.lastUserTaskHints[agent.id]
+                let formatted = TaskDescriptionFormatter.formatProgressHeadlineAndDetail(
+                    progress: prog,
+                    fallbackUserTask: fallbackHint,
+                    isRunning: mainRunning,
                     isChinese: L10n.isChinese
                 )
-                let headline = [prog?.currentStep, prog?.summary, prog?.title]
-                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .first { !$0.isEmpty } ?? L10n.t("正在处理中…", "Working…")
+                let headline = formatted.headline
+                let captionText = formatted.detail
+                let liveActionHint = prog?.workersPreview.first?.activity ?? prog?.currentStep
+                let shortText = TaskDescriptionFormatter.extractCapsuleShortText(
+                    headline: headline,
+                    liveAction: liveActionHint,
+                    isDone: phase == .done,
+                    isError: phase == .error,
+                    isApproval: phase == .waitingApproval,
+                    isSubagents: phase == .subagents,
+                    isChinese: L10n.isChinese
+                )
                 let resolvedLane = prog?.lane ?? (mainRunning && workers > 0 ? "hybrid" : (workers > 0 ? "worker" : "main"))
                 let badgeLabel: String = {
                     if workers > 0 && !mainRunning {
                         return L10n.t("后台执行 · 主聊可用", "Background · Chat ready")
                     }
                     if workers > 0 && mainRunning {
-                        return L10n.t("主聊 + 后台协同", "Main + Background")
+                        return L10n.t("多路并行处理", "Main + Background")
                     }
                     if let maxR = prog?.goalMaxRounds, maxR > 0, goalActive {
-                        return L10n.t("目标 \(prog?.goalRound ?? 0)/\(maxR)", "Goal \(prog?.goalRound ?? 0)/\(maxR)")
+                        return L10n.t("推进目标", "Working on goal")
                     }
-                    if prog?.liveStepIndex != nil {
-                        return L10n.t("实时执行", "Live step")
-                    }
-                    return L10n.t("进行中", "In progress")
+                    return L10n.t("处理中", "Working")
                 }()
-                let captionText: String? = workers > 0
-                    ? (mainRunning
-                        ? L10n.t("\(workers) 个后台任务协同", "\(workers) background task(s)")
-                        : L10n.t("主聊可用 · \(workers) 个后台任务", "Chat ready · \(workers) bg task(s)"))
-                    : (prog?.goalMaxRounds.map { $0 > 0 ? L10n.t("目标轮次 \(prog?.goalRound ?? 0)/\($0)", "Round \(prog?.goalRound ?? 0)/\($0)") : nil } ?? nil)
 
                 let attrs = RokBotActivityAttributes(
                     activityId: "run:\(agent.id)",
@@ -263,7 +275,7 @@ final class LiveActivityController {
                     shortText: shortText,
                     headline: headline,
                     caption: captionText,
-                    progress: total > 0 ? RokBotLiveActivityProgress(done: done, total: total) : nil,
+                    progress: hasGenuineRatio ? RokBotLiveActivityProgress(done: done, total: total) : nil,
                     runningWorkers: workers > 0 ? workers : nil,
                     lane: resolvedLane,
                     badgeLabel: badgeLabel,
@@ -275,7 +287,7 @@ final class LiveActivityController {
                 )
 
                 let staleDate = isBackgroundTransition ? Date().addingTimeInterval(180) : nil
-                let showNow = isBackgroundTransition || total > 0 || workers > 0 || goalActive || knownActivityIds.contains("run:\(agent.id)")
+                let showNow = isBackgroundTransition || hasGenuineRatio || workers > 0 || goalActive || knownActivityIds.contains("run:\(agent.id)")
                 if showNow {
                     pendingStartTasks.removeValue(forKey: agent.id)?.cancel()
                     Task { await upsertActivity(id: "run:\(agent.id)", attributes: attrs, state: state, staleDate: staleDate) }
@@ -660,11 +672,10 @@ final class LiveActivityController {
             let state = RokBotLiveActivityContentState(
                 kind: .agentRun,
                 phase: .subagents,
-                shortText: "3/5",
-                headline: "执行命令: pnpm test",
-                caption: "2 个子任务并行",
-                progress: RokBotLiveActivityProgress(done: 3, total: 5),
-                runningWorkers: 2,
+                shortText: "整理文档",
+                headline: "整理本周多端发布说明",
+                caption: "正在核对多端测试结果",
+                runningWorkers: 1,
                 startedAtMs: nowMs - 102_000,
                 updatedAtMs: nowMs,
                 deepLink: RokBotLiveActivityFormatter.deepLink(for: "atlas")

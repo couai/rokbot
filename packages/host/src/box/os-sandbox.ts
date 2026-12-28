@@ -1,47 +1,36 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 
-/**
- * OS-level process confinement for `--box-mode host`.
- * - macOS: `/usr/bin/sandbox-exec` (Seatbelt SBPL profile)
- * - Linux: `bwrap` (bubblewrap) when installed
- * - Fallback: `'none'` (no-op when unavailable or mode is `'off'`)
- *
- * Defaults to `'off'` unless `ROKBOT_HOST_SANDBOX` is configured or a caller
- * passes an explicit per-request `sandbox` mode (e.g. `'read-only'` or `'workspace-write'`).
- */
-
+/** OS file confinement for host boxes. A scoped launch must never fall back to a plain shell. */
 export type HostSandboxMode = 'off' | 'read-only' | 'workspace-write';
 export type OsSandboxBackend = 'seatbelt' | 'bwrap' | 'none';
 
 let cachedBackend: OsSandboxBackend | null = null;
 
-export function resolveHostSandboxMode(requested?: HostSandboxMode): HostSandboxMode {
-  if (requested === 'off' || requested === 'read-only' || requested === 'workspace-write') {
-    return requested;
-  }
-  const envVal = String(process.env.ROKBOT_HOST_SANDBOX ?? 'off').trim().toLowerCase();
-  if (envVal === 'read-only' || envVal === 'readonly') return 'read-only';
-  if (envVal === 'workspace-write' || envVal === 'workspace') return 'workspace-write';
+export function resolveHostSandboxMode(requested?: HostSandboxMode, scoped = false): HostSandboxMode {
+  const env = String(process.env.ROKBOT_HOST_SANDBOX ?? '').trim().toLowerCase();
+  if (requested === 'read-only' || env === 'read-only' || env === 'readonly') return 'read-only';
+  if (requested === 'workspace-write' || env === 'workspace-write' || env === 'workspace') return 'workspace-write';
+  // A box command cannot opt itself out of a boundary set by the Host.
+  if (scoped && env !== '0' && env !== 'off') return 'workspace-write';
   return 'off';
 }
 
+// A persistent shell session or a request can change PATH. Resolve the enforcement
+// executable from trusted installation paths, independently of the child environment.
+const seatbelt = '/usr/bin/sandbox-exec';
+const bubblewrap = '/usr/bin/bwrap';
+
 export function detectOsSandboxBackend(): OsSandboxBackend {
   if (cachedBackend !== null) return cachedBackend;
-  if (process.platform === 'darwin') {
-    cachedBackend = fs.existsSync('/usr/bin/sandbox-exec') ? 'seatbelt' : 'none';
-    return cachedBackend;
-  }
-  if (process.platform === 'linux') {
+  const backend = process.platform === 'darwin' ? 'seatbelt' : process.platform === 'linux' ? 'bwrap' : 'none';
+  if (backend !== 'none') {
     try {
-      execFileSync('which', ['bwrap'], { stdio: 'ignore' });
-      cachedBackend = 'bwrap';
-      return cachedBackend;
+      fs.accessSync(backend === 'seatbelt' ? seatbelt : bubblewrap, fs.constants.X_OK);
+      cachedBackend = backend;
+      return backend;
     } catch {
-      cachedBackend = 'none';
-      return cachedBackend;
+      // A missing or inaccessible backend cannot provide confinement.
     }
   }
   cachedBackend = 'none';
@@ -52,28 +41,79 @@ export function resetOsSandboxBackendCache(): void {
   cachedBackend = null;
 }
 
-function escapeSbplPath(raw: string): string {
-  return path.resolve(raw).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+// Avoid /usr/local/etc, /Library/Preferences, /System/Volumes/Data and all host
+// temp directories. A user-local Node installation only grants the exact binary.
+const runtimeDirs = [
+  '/bin', '/sbin', '/usr/bin', '/usr/sbin', '/usr/lib', '/usr/libexec', '/usr/share',
+  '/usr/local/bin', '/usr/local/sbin', '/usr/local/lib', '/usr/local/share',
+];
+const nodeExecutable = /^(node|nodejs)$/.test(path.basename(process.execPath))
+  ? fs.realpathSync.native(process.execPath) : undefined;
+const appleTools = [
+  '/Applications/Xcode.app/Contents/Developer/usr/bin',
+  '/Library/Developer/CommandLineTools/usr/bin',
+];
+
+/** Apple's /usr/bin dispatchers require xcrun's shared caches. Run the tools
+ * directly instead, preserving any user-selected tools earlier on PATH. */
+export function sandboxRuntimePath(input: string | undefined): string {
+  const search = input || '/usr/bin:/bin';
+  if (process.platform !== 'darwin') return search;
+  const entries = search.split(path.delimiter);
+  const at = entries.indexOf('/usr/bin');
+  if (at >= 0) entries.splice(at, 0, ...appleTools.filter((dir) => !entries.includes(dir)));
+  return entries.join(path.delimiter);
+}
+
+function filter(kind: 'literal' | 'subpath', raw: string): string {
+  const abs = path.resolve(raw);
+  if (/[\x00-\x1f]/.test(abs)) throw new Error('Workspace access denied: invalid sandbox path');
+  return '(' + kind + ' "' + abs.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '")';
 }
 
 export function buildSeatbeltProfile(
   mode: 'read-only' | 'workspace-write',
-  writableRoots: readonly string[] = [],
+  roots: readonly string[] = [],
+  blockedPaths: readonly string[] = [],
 ): string {
+  const dirs = [
+    ...runtimeDirs, '/System/Library', '/System/Cryptexes', '/Library/Developer/CommandLineTools', '/Library/Frameworks',
+    '/Applications/Xcode.app/Contents', '/private/var/select', '/opt/homebrew/bin', '/opt/homebrew/sbin',
+    '/opt/homebrew/Cellar', '/opt/homebrew/lib', '/opt/homebrew/share', '/opt/homebrew/opt',
+  ];
+  const files = [
+    '/', '/Library/Preferences/com.apple.dt.Xcode.plist', '/private/etc/localtime', '/private/etc/hosts',
+    '/private/etc/resolv.conf', '/private/etc/ssl/cert.pem', '/dev/null', '/dev/zero', '/dev/random',
+    '/dev/urandom', '/dev/tty', '/dev/stdin', '/dev/stdout', '/dev/stderr',
+    ...(nodeExecutable ? [nodeExecutable] : []),
+  ];
+  const ancestors = new Set<string>(['/var', '/var/select', '/var/select/developer_dir', '/tmp', '/etc']);
+  for (const entry of [...dirs, ...files, ...roots]) {
+    // Node's realpath walks each ancestor. Allow stat on just those directories,
+    // without granting list or data access to any parent or sibling.
+    for (let p = path.dirname(entry); p !== path.dirname(p); p = path.dirname(p)) ancestors.add(p);
+  }
   const lines = [
     '(version 1)',
     '(allow default)',
+    '(deny file-read*)',
     '(deny file-write*)',
-    '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/stdout") (literal "/dev/stderr") (regex #"^/dev/fd/"))',
+    '(deny process-exec)',
+    // Node searches ancestors for a package scope. An inaccessible package.json
+    // outside the workspace must appear absent rather than fail module startup.
+    '(deny file-read* (with errno ENOENT) (regex #"/package[.]json$"))',
+    '(allow file-read-metadata ' + [...ancestors].map((p) => filter('literal', p)).join(' ') + ')',
+    '(allow file-read* process-exec ' + dirs.map((p) => filter('subpath', p)).join(' ') + ')',
+    '(allow file-read* process-exec ' + files.map((p) => filter('literal', p)).join(' ') + ')',
+    '(allow file-read* file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/stdout") (literal "/dev/stderr") (regex #"^/dev/fd/"))',
   ];
-  if (mode === 'workspace-write') {
-    const tmpDir = os.tmpdir();
-    const roots = new Set<string>([tmpDir, '/private/tmp', ...writableRoots]);
-    for (const r of roots) {
-      if (!r || !r.trim()) continue;
-      const abs = escapeSbplPath(r);
-      lines.push(`(allow file-write* (subpath "${abs}"))`);
-    }
+  for (const root of roots) {
+    const scope = filter('subpath', root);
+    lines.push('(allow file-read* process-exec ' + scope + ')');
+    if (mode === 'workspace-write') lines.push('(allow file-write* ' + scope + ')');
+  }
+  for (const blocked of blockedPaths) {
+    lines.push('(deny file-read* file-write* process-exec ' + filter('subpath', blocked) + ')');
   }
   return lines.join('\n');
 }
@@ -85,66 +125,57 @@ export function wrapCommandWithOsSandbox(
     mode?: HostSandboxMode;
     workspaceRoot?: string;
     allowedRoots?: readonly string[];
+    blockedPaths?: readonly string[];
+    fullFs?: boolean;
     backendOverride?: OsSandboxBackend;
   } = {},
 ): { cmd: string; args: string[]; backend: OsSandboxBackend; applied: boolean; mode: HostSandboxMode } {
-  const mode = resolveHostSandboxMode(opts.mode);
-  if (mode === 'off') {
-    return { cmd, args, backend: 'none', applied: false, mode };
-  }
+  const roots = [...new Set([opts.workspaceRoot, ...(opts.allowedRoots ?? [])]
+    .filter((r): r is string => !!r?.trim()).map((r) => path.resolve(r)))];
+  const mode = resolveHostSandboxMode(opts.mode, opts.fullFs !== true && roots.length > 0);
+  if (mode === 'off') return { cmd, args, backend: 'none', applied: false, mode };
   const backend = opts.backendOverride ?? detectOsSandboxBackend();
-  if (backend === 'none') {
-    return { cmd, args, backend, applied: false, mode };
-  }
+  if (backend === 'none') throw new Error('Workspace access denied: no OS sandbox available');
 
-  const writableRoots: string[] = [];
-  if (mode === 'workspace-write') {
-    if (opts.workspaceRoot) writableRoots.push(path.resolve(opts.workspaceRoot));
-    for (const r of opts.allowedRoots ?? []) {
-      if (r) writableRoots.push(path.resolve(r));
+  // The Host pins canonical roots at client creation. Do not re-authorize a
+  // replacement symlink to an unrelated tree when starting a later command.
+  for (const root of roots) {
+    if (root === path.parse(root).root || (fs.existsSync(root) && fs.realpathSync.native(root) !== root)) {
+      throw new Error('Workspace access denied: invalid or redirected sandbox root');
     }
   }
-
+  const blocked = opts.blockedPaths ?? [];
   if (backend === 'seatbelt') {
-    const profile = buildSeatbeltProfile(mode, writableRoots);
-    return {
-      cmd: '/usr/bin/sandbox-exec',
-      args: ['-p', profile, '--', cmd, ...args],
-      backend,
-      applied: true,
-      mode,
-    };
+    const profile = buildSeatbeltProfile(mode, roots, blocked);
+    return { cmd: seatbelt, args: ['-p', profile, '--', cmd, ...args], backend, applied: true, mode };
   }
 
-  // Linux bubblewrap
-  const bwrapArgs: string[] = [
-    '--unshare-pid',
-    '--die-with-parent',
-    '--ro-bind',
-    '/',
-    '/',
-    '--dev',
-    '/dev',
-    '--proc',
-    '/proc',
+  // Start with an empty mount namespace. Neither the Host root nor its shared
+  // temporary tree is visible. A private procfs only sees sandbox processes.
+  const bwrapArgs = [
+    '--unshare-pid', '--unshare-ipc', '--new-session', '--die-with-parent', '--cap-drop', 'ALL',
+    '--dev', '/dev', '--proc', '/proc',
   ];
-  if (mode === 'workspace-write') {
-    const tmp = os.tmpdir();
-    bwrapArgs.push('--bind', tmp, tmp);
-    for (const r of writableRoots) {
-      if (fs.existsSync(r)) {
-        bwrapArgs.push('--bind', r, r);
-      }
+  const runtime = [
+    ...runtimeDirs, '/lib', '/lib64', '/usr/lib64', '/etc/ld.so.cache', '/etc/localtime',
+    '/etc/hosts', '/etc/resolv.conf', '/etc/nsswitch.conf', '/etc/ssl/certs',
+  ];
+  if (nodeExecutable && !runtime.some((dir) => nodeExecutable.startsWith(dir + '/'))) runtime.push(nodeExecutable);
+  // Masking only existing files would expose any newly created WAL or SHM
+  // companion. Reject ambiguous mounts rather than exposing protected Host data.
+  for (const root of [...runtime, ...roots]) {
+    if (blocked.some((p) => p === root || p.startsWith(root + '/') || root.startsWith(p + '/'))) {
+      throw new Error('Workspace access denied: sandbox root overlaps protected Host data');
     }
   }
-  bwrapArgs.push('--', cmd, ...args);
-  return {
-    cmd: 'bwrap',
-    args: bwrapArgs,
-    backend,
-    applied: true,
-    mode,
-  };
+  for (const dir of runtime) bwrapArgs.push('--ro-bind-try', dir, dir);
+  for (const root of roots) {
+    if (fs.existsSync(root)) bwrapArgs.push(mode === 'workspace-write' ? '--bind' : '--ro-bind', root, root);
+  }
+  // Keep synthetic parents created for the bind mounts read-only. A non-recursive
+  // remount leaves the explicitly granted workspace mounts usable.
+  bwrapArgs.push('--remount-ro', '/', '--', cmd, ...args);
+  return { cmd: bubblewrap, args: bwrapArgs, backend, applied: true, mode };
 }
 
 const MUTATING_SHELL_PATTERNS = [

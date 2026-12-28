@@ -8,6 +8,8 @@ import {
   buildSha256Sums,
   classifyArtifact,
   isInstallerFile,
+  mergeArtifacts,
+  parseSha256Sums,
   scanArtifacts,
 } from './generate-gh-release-notes.mjs';
 
@@ -98,4 +100,68 @@ test('scanArtifacts, buildSha256Sums, and buildReleaseMarkdown emit valid output
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('parseSha256Sums and mergeArtifacts preserve remote Apple assets and let local override', () => {
+  const macSha = 'a'.repeat(64);
+  const iosSha = 'b'.repeat(64);
+  const oldApkSha = 'c'.repeat(64);
+  const newApkSha = 'd'.repeat(64);
+  const digestIosSha = 'e'.repeat(64);
+
+  const parsed = parseSha256Sums(
+    `${macSha}  RokBot-mac-arm64-v0.3.3-signed.dmg\n${oldApkSha} *RokBot-android-v0.3.3-release-signed.apk\nnot-a-hash  ignore.txt\n`,
+  );
+  assert.equal(parsed.get('RokBot-mac-arm64-v0.3.3-signed.dmg'), macSha);
+  assert.equal(parsed.get('RokBot-android-v0.3.3-release-signed.apk'), oldApkSha);
+  assert.equal(parsed.size, 2);
+
+  const localArtifacts = [
+    {
+      name: 'RokBot-android-v0.3.3-release-signed.apk',
+      platform: 'Android',
+      size: 2048,
+      sizeHuman: '2.0 KB',
+      sha256: newApkSha,
+    },
+  ];
+  const existingAssets = {
+    assets: [
+      { name: 'RokBot-mac-arm64-v0.3.3-signed.dmg', size: 1024 * 1024 * 120 },
+      { name: 'RokBot-ios-v0.3.0-signed.ipa', size: 1024 * 1024 * 35, digest: `sha256:${digestIosSha}` },
+      { name: 'RokBot-android-v0.3.3-release-signed.apk', size: 1024 },
+      { name: 'SHA256SUMS.txt', size: 512 },
+      { name: 'RokBot-android-v0.3.3-release-signed.apk.idsig', size: 128 },
+    ],
+  };
+  const existingSumsText = `${macSha}  RokBot-mac-arm64-v0.3.3-signed.dmg\n${oldApkSha}  RokBot-android-v0.3.3-release-signed.apk\n`;
+
+  const merged = mergeArtifacts(localArtifacts, { existingAssets, existingSumsText });
+  assert.equal(merged.length, 3);
+  const byName = new Map(merged.map((m) => [m.name, m]));
+  assert.equal(byName.get('RokBot-android-v0.3.3-release-signed.apk').sha256, newApkSha);
+  assert.equal(byName.get('RokBot-android-v0.3.3-release-signed.apk').size, 2048);
+  assert.equal(byName.get('RokBot-mac-arm64-v0.3.3-signed.dmg').sha256, macSha);
+  assert.equal(byName.get('RokBot-mac-arm64-v0.3.3-signed.dmg').sizeHuman, '120.00 MB');
+  assert.equal(byName.get('RokBot-ios-v0.3.0-signed.ipa').sha256, digestIosSha);
+  assert.equal(byName.get('RokBot-ios-v0.3.0-signed.ipa').platform, 'iOS');
+
+  const sums = buildSha256Sums(merged);
+  assert.match(sums, new RegExp(`^${macSha}  RokBot-mac-arm64-v0\\.3\\.3-signed\\.dmg$`, 'm'));
+  assert.match(sums, new RegExp(`^${newApkSha}  RokBot-android-v0\\.3\\.3-release-signed\\.apk$`, 'm'));
+  assert.match(sums, new RegExp(`^${digestIosSha}  RokBot-ios-v0\\.3\\.0-signed\\.ipa$`, 'm'));
+
+  const sumsOnly = mergeArtifacts(localArtifacts, {
+    existingSumsText: `${iosSha}  RokBot-ios-v0.3.0-signed.ipa\n`,
+  });
+  assert.equal(sumsOnly.length, 2);
+  assert.equal(sumsOnly.find((x) => x.name === 'RokBot-ios-v0.3.0-signed.ipa').sizeHuman, '—');
+
+  const md = buildReleaseMarkdown({
+    tag: 'v0.3.3',
+    artifacts: [
+      { name: 'RokBot-ios-v0.3.0-signed.ipa', platform: 'iOS', size: null, sizeHuman: '—', sha256: '' },
+    ],
+  });
+  assert.match(md, /\| \[RokBot-ios-v0\.3\.0-signed\.ipa\]\([^)]+\) \| — \| — \|/);
 });

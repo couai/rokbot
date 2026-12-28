@@ -105,9 +105,20 @@ public struct MarkdownOrderedItem: Sendable, Equatable {
 }
 
 private final class MarkdownBlockCacheBox: NSObject {
+    let source: String
     let blocks: [MarkdownBlock]
-    init(blocks: [MarkdownBlock]) {
+    init(source: String, blocks: [MarkdownBlock]) {
+        self.source = source
         self.blocks = blocks
+    }
+}
+
+private final class MarkdownSegmentCacheBox: NSObject {
+    let source: String
+    let segments: [MarkdownBlockSegment]
+    init(source: String, segments: [MarkdownBlockSegment]) {
+        self.source = source
+        self.segments = segments
     }
 }
 
@@ -117,18 +128,51 @@ private final class MarkdownParseCache: @unchecked Sendable {
         c.countLimit = 256
         return c
     }()
+    private let segmentCache: NSCache<NSString, MarkdownSegmentCacheBox> = {
+        let c = NSCache<NSString, MarkdownSegmentCacheBox>()
+        c.countLimit = 256
+        return c
+    }()
 
-    func get(_ key: String) -> [MarkdownBlock]? {
-        cache.object(forKey: key as NSString)?.blocks
+    private func compactKey(_ raw: String) -> NSString {
+        "\(raw.count):\(MarkdownBlockParser.fastHash64(raw))" as NSString
     }
 
-    func set(_ blocks: [MarkdownBlock], for key: String) {
-        cache.setObject(MarkdownBlockCacheBox(blocks: blocks), forKey: key as NSString)
+    func get(_ raw: String) -> [MarkdownBlock]? {
+        let key = compactKey(raw)
+        guard let box = cache.object(forKey: key), box.source == raw else { return nil }
+        return box.blocks
+    }
+
+    func set(_ blocks: [MarkdownBlock], for raw: String) {
+        let key = compactKey(raw)
+        cache.setObject(MarkdownBlockCacheBox(source: raw, blocks: blocks), forKey: key)
+    }
+
+    func getSegments(_ raw: String) -> [MarkdownBlockSegment]? {
+        let key = compactKey(raw)
+        guard let box = segmentCache.object(forKey: key), box.source == raw else { return nil }
+        return box.segments
+    }
+
+    func setSegments(_ segments: [MarkdownBlockSegment], for raw: String) {
+        let key = compactKey(raw)
+        segmentCache.setObject(MarkdownSegmentCacheBox(source: raw, segments: segments), forKey: key)
     }
 }
 
 public enum MarkdownBlockParser {
     private static let parseCache = MarkdownParseCache()
+
+    /// Fast deterministic 64-bit FNV-1a hash for compact cache keys (avoids embedding 12KB+ strings in NSString keys).
+    public static func fastHash64(_ text: String) -> UInt64 {
+        var hash: UInt64 = 14695981039346656037
+        for b in text.utf8 {
+            hash ^= UInt64(b)
+            hash &*= 1099511628211
+        }
+        return hash
+    }
 
     public static func parse(_ raw: String, cacheable: Bool = true) -> [MarkdownBlock] {
         if cacheable, let cached = parseCache.get(raw) {
@@ -141,8 +185,20 @@ public enum MarkdownBlockParser {
         return parsed
     }
 
+    /// Pre-warms block and segment caches off the main thread for recently loaded non-streaming messages.
+    public static func prewarmBlocks(for contents: [String], maxItems: Int = 60) {
+        guard !contents.isEmpty else { return }
+        for text in contents.prefix(maxItems) {
+            guard !text.isEmpty, text.count <= 24_000 else { continue }
+            _ = segmentBlocks(from: text, cacheable: true)
+        }
+    }
+
     /// Segments parsed blocks into ordered prose runs and standalone tables so tables stay in exact document position.
     public static func segmentBlocks(from raw: String, cacheable: Bool = true) -> [MarkdownBlockSegment] {
+        if cacheable, let cached = parseCache.getSegments(raw) {
+            return cached
+        }
         let blocks = parse(raw, cacheable: cacheable)
         var segments: [MarkdownBlockSegment] = []
         var currentProse: [MarkdownBlock] = []
@@ -164,6 +220,9 @@ public enum MarkdownBlockParser {
             }
         }
         flushProse()
+        if cacheable {
+            parseCache.setSegments(segments, for: raw)
+        }
         return segments
     }
 

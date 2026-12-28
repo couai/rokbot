@@ -90,6 +90,22 @@ export interface ConnectorsCenterContentProps {
   onClose?: () => void;
 }
 
+function customMcpCredentials(doc: Record<string, unknown>) {
+  const auth = doc.auth;
+  const headers = doc.headers ?? (doc.config as Record<string, unknown> | undefined)?.headers;
+  if (auth !== undefined && (!auth || typeof auth !== 'object' || Array.isArray(auth))) {
+    throw new Error('MCP auth must be a JSON object');
+  }
+  if (headers !== undefined && (!headers || typeof headers !== 'object' || Array.isArray(headers) ||
+      Object.values(headers).some((v) => typeof v !== 'string'))) {
+    throw new Error('MCP headers must be a JSON object with string values');
+  }
+  return {
+    ...(auth ? { auth: auth as Record<string, unknown> } : {}),
+    ...(headers ? { headers: headers as Record<string, string> } : {}),
+  };
+}
+
 export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = ({
   embedded = false,
   initialTab = 'catalog',
@@ -143,6 +159,9 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
   const [computers, setComputers] = useState<ComputerNodeInfo[]>([]);
 
   const [customOpen, setCustomOpen] = useState(false);
+  const [editingMcpId, setEditingMcpId] = useState<string>();
+  const [customAuth, setCustomAuth] = useState<Record<string, unknown>>({});
+  const [customHeaders, setCustomHeaders] = useState('');
   const [customEditorMode, setCustomEditorMode] = useState<'form' | 'json'>('form');
   const [customName, setCustomName] = useState('');
   const [customKind, setCustomKind] = useState<'mcp-http' | 'mcp-stdio'>('mcp-http');
@@ -150,9 +169,7 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
   const [customCmd, setCustomCmd] = useState('');
   const [customArgs, setCustomArgs] = useState('');
   const [customEnvJson, setCustomEnvJson] = useState('{}');
-  const [customJsonText, setCustomJsonText] = useState(
-    '{\n  "name": "",\n  "kind": "mcp-http",\n  "url": "https://mcp.example.com/sse"\n}',
-  );
+  const [customJsonText, setCustomJsonText] = useState('');
 
   const [importOpen, setImportOpen] = useState(false);
   const [importJson, setImportJson] = useState('');
@@ -543,87 +560,98 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
     }
   };
 
+  const resetCustomEditor = (conn?: InstalledConnector) => {
+    setEditingMcpId(conn?.id);
+    setCustomName(conn?.name ?? '');
+    setCustomUrl(conn?.url ?? '');
+    setCustomKind('mcp-http');
+    setCustomAuth({});
+    setCustomHeaders('');
+    setCustomCmd('');
+    setCustomArgs('');
+    setCustomEnvJson('{}');
+    setCustomJsonText('');
+    setCustomEditorMode('form');
+    setCustomOpen(Boolean(conn));
+  };
+
+  const customFormDocument = (): Record<string, unknown> => ({
+    name: customName.trim(),
+    kind: customKind,
+    ...(!editingMcpId ? { category: 'custom', enabled: true } : {}),
+    ...(customKind === 'mcp-http'
+      ? {
+          url: customUrl.trim(),
+          ...(Object.keys(customAuth).length ? { auth: customAuth } : {}),
+          ...(customHeaders.trim() ? { headers: JSON.parse(customHeaders) } : {}),
+        }
+      : {
+          command: customCmd.trim(),
+          ...(customArgs.trim() ? { args: customArgs.trim().split(/\s+/) } : {}),
+          ...(customEnvJson !== '{}' ? { env: JSON.parse(customEnvJson) } : {}),
+        }),
+  });
+
   const switchCustomEditorMode = (nextMode: 'form' | 'json') => {
     if (nextMode === 'json' && customEditorMode === 'form') {
-      let envObj: Record<string, string> | undefined;
       try {
-        const parsed = JSON.parse(customEnvJson || '{}');
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) envObj = parsed;
+        setCustomJsonText(JSON.stringify(customFormDocument(), null, 2));
       } catch {
-        // ignore invalid env
+        pushToast(bi('请求头 JSON 无效', 'Invalid headers JSON', lang), 'warning');
+        return;
       }
-      const doc = {
-        name: customName.trim(),
-        kind: customKind,
-        category: 'custom',
-        ...(customKind === 'mcp-http'
-          ? { url: customUrl.trim() }
-          : {
-              command: customCmd.trim(),
-              ...(customArgs.trim() ? { args: customArgs.trim().split(/\s+/) } : {}),
-            }),
-        ...(envObj && Object.keys(envObj).length > 0 ? { env: envObj } : {}),
-        enabled: true,
-      };
-      setCustomJsonText(JSON.stringify(doc, null, 2));
     } else if (nextMode === 'form' && customEditorMode === 'json') {
       try {
         const parsed = JSON.parse(customJsonText) as Record<string, unknown>;
+        const { auth, headers } = customMcpCredentials(parsed);
+        setCustomAuth(auth ?? {});
+        setCustomHeaders(headers ? JSON.stringify(headers, null, 2) : '');
         if (typeof parsed.name === 'string') setCustomName(parsed.name);
-        if (parsed.kind === 'mcp-stdio' || parsed.kind === 'mcp-http') setCustomKind(parsed.kind);
+        if (!editingMcpId && (parsed.kind === 'mcp-stdio' || parsed.kind === 'mcp-http')) setCustomKind(parsed.kind);
         if (typeof parsed.url === 'string') setCustomUrl(parsed.url);
         if (typeof parsed.command === 'string') setCustomCmd(parsed.command);
         if (Array.isArray(parsed.args)) setCustomArgs(parsed.args.map(String).join(' '));
         if (parsed.env && typeof parsed.env === 'object') setCustomEnvJson(JSON.stringify(parsed.env, null, 2));
       } catch {
         pushToast(bi('JSON 格式无效，已保留表单内容', 'Invalid JSON; keeping form fields', lang), 'warning');
+        return;
       }
     }
     setCustomEditorMode(nextMode);
   };
 
-  const handleCreateCustom = async (e: React.FormEvent) => {
+  const handleSaveCustom = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      if (customEditorMode === 'json') {
-        const parsed = JSON.parse(customJsonText) as Record<string, unknown>;
-        if (!parsed.name || typeof parsed.name !== 'string') {
-          pushToast(bi('JSON 必须包含 name 字段', 'JSON must include name', lang), 'warning');
-          return;
-        }
-        await api.installConnector({
-          name: parsed.name,
-          kind: (parsed.kind as 'mcp-http' | 'mcp-stdio') || 'mcp-http',
-          category: 'custom',
-          ...(typeof parsed.url === 'string' ? { url: parsed.url } : {}),
-          ...(typeof parsed.command === 'string' ? { command: parsed.command } : {}),
-          ...(parsed.env ? { config: { env: parsed.env, args: parsed.args } } : {}),
-          enabled: true,
-        });
-      } else {
-        if (!customName.trim()) return;
-        await api.installConnector({
-          name: customName.trim(),
-          kind: customKind,
-          category: 'custom',
-          ...(customKind === 'mcp-http'
-            ? { url: customUrl.trim() }
-            : {
-                command: customCmd.trim(),
-                ...(customArgs.trim() ? { config: { args: customArgs.trim().split(/\s+/) } } : {}),
-              }),
-          enabled: true,
-        });
+      const doc = customEditorMode === 'json' ? JSON.parse(customJsonText) as Record<string, unknown> : customFormDocument();
+      if (typeof doc?.name !== 'string' || !doc.name.trim()) {
+        pushToast(bi('请填写名称', 'Name is required', lang), 'warning');
+        return;
       }
-      setCustomName('');
-      setCustomUrl('');
-      setCustomCmd('');
-      setCustomArgs('');
-      setCustomOpen(false);
+      const kind = editingMcpId ? 'mcp-http' : String(doc.kind || 'mcp-http');
+      const fields = {
+        name: doc.name.trim(),
+        ...(typeof doc.url === 'string' ? { url: doc.url.trim() } : {}),
+        ...(kind === 'mcp-http'
+          ? customMcpCredentials(doc)
+          : {
+              ...(typeof doc.command === 'string' ? { command: doc.command } : {}),
+              ...(doc.env || doc.args ? { config: { env: doc.env, args: doc.args } } : {}),
+            }),
+      };
+      if (kind === 'mcp-http' && !fields.url) {
+        pushToast(bi('请填写 MCP 服务地址', 'MCP endpoint URL is required', lang), 'warning');
+        return;
+      }
+      if (editingMcpId) await api.updateConnector(editingMcpId, fields);
+      else await api.installConnector({ ...fields, kind, category: 'custom', enabled: true });
+      resetCustomEditor();
       await loadAll();
-      pushToast(bi('已添加自定义 MCP', 'Custom MCP added', lang), 'success');
+      pushToast(editingMcpId ? bi('连接器已保存，请测试连接', 'Connector saved. Test the connection.', lang)
+        : bi('已添加自定义 MCP', 'Custom MCP added', lang), 'success');
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Create failed', 'danger');
+      pushToast(err instanceof SyntaxError ? bi('MCP 配置 JSON 无效', 'Invalid MCP configuration JSON', lang)
+        : err instanceof Error ? err.message : 'Save failed', 'danger');
     }
   };
 
@@ -725,7 +753,7 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
       </button>
       <button
         type="button"
-        onClick={() => setCustomOpen((o) => !o)}
+        onClick={() => customOpen ? resetCustomEditor() : setCustomOpen(true)}
         className={`h-7 px-2.5 rounded-full text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer transition ${
           customOpen
             ? 'bg-[var(--rok-accent)] text-[var(--rok-accent-text)]'
@@ -884,12 +912,12 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
           {customOpen && (
             <form
               data-testid="custom-mcp-editor"
-              onSubmit={handleCreateCustom}
+              onSubmit={handleSaveCustom}
               className="rok-enter-inline-card p-4 rounded-[16px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-3"
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="text-xs font-bold uppercase text-[var(--rok-text-secondary)]">
-                  {bi('添加自定义 MCP 服务', 'Add Custom MCP Server', lang)}
+                  {editingMcpId ? bi('编辑 MCP 服务', 'Edit MCP Server', lang) : bi('添加自定义 MCP 服务', 'Add Custom MCP Server', lang)}
                 </div>
                 <div className="flex items-center gap-1 p-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[11.5px]">
                   <button
@@ -938,6 +966,7 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
                     <RokBotSelect
                       size="sm"
                       testId="custom-mcp-kind-select"
+                      disabled={Boolean(editingMcpId)}
                       value={customKind}
                       options={
                         isAdmin
@@ -952,15 +981,37 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
                     />
                   </div>
                   {customKind === 'mcp-http' ? (
-                    <input
-                      type="url"
-                      required
-                      data-testid="custom-mcp-url-input"
-                      value={customUrl}
-                      onChange={(e) => setCustomUrl(e.target.value)}
-                      placeholder="https://mcp.example.com/sse"
-                      className="w-full h-9 px-3 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-sm outline-none"
-                    />
+                    <>
+                      <input
+                        type="url"
+                        required
+                        data-testid="custom-mcp-url-input"
+                        value={customUrl}
+                        onChange={(e) => setCustomUrl(e.target.value)}
+                        placeholder="https://mcp.example.com/sse"
+                        className="w-full h-9 px-3 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-sm outline-none"
+                      />
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        data-testid="custom-mcp-token-input"
+                        value={String(customAuth.bearerToken ?? '')}
+                        onChange={(e) => setCustomAuth({ ...customAuth, bearerToken: e.target.value.trim() || undefined })}
+                        placeholder={bi('Bearer Token（可选）', 'Bearer token (optional)', lang)}
+                        className="w-full h-9 px-3 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-sm outline-none"
+                      />
+                      <textarea
+                        rows={2}
+                        data-testid="custom-mcp-headers-input"
+                        value={customHeaders}
+                        onChange={(e) => setCustomHeaders(e.target.value)}
+                        placeholder={bi('请求头（JSON，可选）', 'Headers (JSON, optional)', lang)}
+                        className="w-full p-3 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-xs font-mono outline-none"
+                      />
+                      {editingMcpId && <p className="text-xs text-[var(--rok-text-muted)]">
+                        {bi('凭据和请求头留空时保留原值。', 'Leave credentials and headers blank to keep them.', lang)}
+                      </p>}
+                    </>
                   ) : (
                     <div className="space-y-2">
                       <input
@@ -985,7 +1036,7 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
                 </>
               )}
               <div className="flex justify-end gap-2">
-                <button type="button" onClick={() => setCustomOpen(false)} className="h-8 px-3 rounded-full text-xs">
+                <button type="button" onClick={() => resetCustomEditor()} className="h-8 px-3 rounded-full text-xs">
                   {bi('取消', 'Cancel', lang)}
                 </button>
                 <button
@@ -1307,7 +1358,7 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
                                 }`}
                               />
                               <span className="text-[11px] text-[var(--rok-text-muted)] truncate">
-                                {conn.kind}
+                                {conn.status === 'auth-required' ? bi('需要授权', 'Auth required', lang) : conn.kind}
                               </span>
                             </div>
                             {conn.url && (
@@ -1316,11 +1367,22 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
                           </div>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
+                          {conn.kind === 'mcp-http' && (!conn.catalogId || conn.category === 'custom') && (isAdmin || Boolean(conn.ownerUserId)) && (
+                            <button
+                              type="button"
+                              data-testid={`custom-mcp-edit-${conn.id}`}
+                              onClick={() => resetCustomEditor(conn)}
+                              className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] text-xs font-medium cursor-pointer"
+                            >
+                              {bi('编辑', 'Edit', lang)}
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() =>
                               void api
                                 .testConnector(conn.id)
+                                .then(async (r) => { await loadAll(); return r; })
                                 .then((r) =>
                                   pushToast(
                                     r.ok

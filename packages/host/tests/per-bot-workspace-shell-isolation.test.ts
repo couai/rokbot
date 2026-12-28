@@ -5,26 +5,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createHostServer, type HostServer } from '../src/server/app.js';
 import { detectOsSandboxBackend, resetOsSandboxBackendCache } from '../src/box/os-sandbox.js';
 
-/**
- * Pins the shell (`box_exec`) confinement behaviour of an explicit per-bot
- * `workspaceDir` (#455 / PR #458), as confirmed by the maintainer:
- *
- * - `workspaceDir` restricts the file tools and the default `cwd`;
- * - shell confinement requires the OS sandbox: `ROKBOT_HOST_SANDBOX=workspace-write`
- *   (bwrap on Linux / Seatbelt on macOS);
- * - without the sandbox `box_exec` can read and write outside `workspaceDir`
- *   (case (b) below is CURRENT behaviour, NOT desired - it exists to pin it
- *   so a future fix flips the expectation);
- * - with `workspace-write` only writes are confined (`--ro-bind / /`): reads of
- *   shared files still work, and `os.tmpdir()` stays writable;
- * - background `box_exec` (`background: true`) is wrapped in `wrapCommandWithOsSandbox`
- *   as well (packages/host/src/kernel/tools.ts), so both foreground and background
- *   `box_exec` honor `ROKBOT_HOST_SANDBOX=workspace-write`; see
- *   `background-box-exec-sandbox.test.ts` for the background coverage.
- *
- * NOTE: the test root must NOT live under `os.tmpdir()`: bwrap always binds
- * tmpdir writable, which would mask the write boundary being tested.
- */
+// Scoped workspaces default to OS-enforced read and write boundaries. Only an
+// explicit operator opt-out or full-host mode grants access to shared files.
 describe('Per-bot workspaceDir: shell (box_exec) confinement', () => {
   const cleanups: Array<() => Promise<void>> = [];
 
@@ -136,7 +118,7 @@ describe('Per-bot workspaceDir: shell (box_exec) confinement', () => {
     expect(fs.existsSync(leakPath)).toBe(false);
   });
 
-  it('(b) no sandbox: CURRENT behaviour, not desired - box_exec still writes the shared root while file tools are 403', async () => {
+  it('(b) default mode confines shell writes and direct reads without an environment flag', async () => {
     const ctx = await setupHost({ ROKBOT_HOST_SANDBOX: undefined });
     const bot = ctx.createBot('bot-nosbx', 'Bot NoSandbox');
     const scopedDir = path.join(ctx.wsDir, 'scoped-nosbx');
@@ -149,16 +131,15 @@ describe('Per-bot workspaceDir: shell (box_exec) confinement', () => {
     const client = ctx.server.boxManager.getClientForAgent(bot.id, ctx.admin.id)!;
     await expect(client.readFileChunk(path.join(ctx.wsDir, 'shared-root.txt'))).rejects.toMatchObject({ status: 403 });
 
-    // Shell is NOT confined without ROKBOT_HOST_SANDBOX=workspace-write:
-    // this currently succeeds - pinning current behaviour, not desired behaviour.
     const leakPath = path.join(ctx.wsDir, 'leak-no-sandbox.txt');
-    await ctx.server.kernel.tools.execute(bot.id, ctx.admin.id, 'box_exec', {
-      command: `echo x > ${leakPath} && echo LEAKED || echo BLOCKED`,
+    const res = await ctx.server.kernel.tools.execute(bot.id, ctx.admin.id, 'box_exec', {
+      command: `echo x > "${leakPath}" && echo LEAKED || echo BLOCKED`,
     });
-    expect(fs.existsSync(leakPath)).toBe(true);
+    expect(fs.existsSync(leakPath)).toBe(false);
+    expect(JSON.stringify(res.output)).toMatch(/BLOCKED|denied/i);
   });
 
-  it('(c) workspace-write: box_exec can still write inside os.tmpdir()', async () => {
+  it('(c) workspace-write: scratch space is local to the bot and Host temporary paths are denied', async () => {
     if (detectOsSandboxBackend() === 'none') return;
 
     const ctx = await setupHost({ ROKBOT_HOST_SANDBOX: 'workspace-write' });
@@ -173,13 +154,15 @@ describe('Per-bot workspaceDir: shell (box_exec) confinement', () => {
     cleanups.push(async () => { fs.rmSync(tmpFile, { force: true }); });
 
     const res = await ctx.server.kernel.tools.execute(bot.id, ctx.admin.id, 'box_exec', {
-      command: `echo x > ${tmpFile} && echo TMP_OK || echo TMP_BLOCKED`,
+      command: `echo x > "${tmpFile}" || echo TMP_BLOCKED; echo x > "$TMPDIR/private.txt" && echo TMP_OK`,
     });
     expect(JSON.stringify(res.output)).toContain('TMP_OK');
-    expect(fs.existsSync(tmpFile)).toBe(true);
+    expect(JSON.stringify(res.output)).toContain('TMP_BLOCKED');
+    expect(fs.existsSync(tmpFile)).toBe(false);
+    expect(fs.readFileSync(path.join(ctx.tmpRoot, 'data', 'agents', bot.id, 'host-home', 'private.txt'), 'utf8')).toBe('x\n');
   });
 
-  it('(d) workspace-write: reading a shared-root file via box_exec still works (only writes are blocked)', async () => {
+  it('(d) workspace-write denies shared-root reads in foreground and streaming execution', async () => {
     if (detectOsSandboxBackend() === 'none') return;
 
     const ctx = await setupHost({ ROKBOT_HOST_SANDBOX: 'workspace-write' });
@@ -193,6 +176,55 @@ describe('Per-bot workspaceDir: shell (box_exec) confinement', () => {
     const res = await ctx.server.kernel.tools.execute(bot.id, ctx.admin.id, 'box_exec', {
       command: `cat ${path.join(ctx.wsDir, 'shared-root.txt')}`,
     });
-    expect(JSON.stringify(res.output)).toContain('root-shared');
+    expect(res.isError).toBe(true);
+    expect(JSON.stringify(res.output)).not.toContain('root-shared');
+    const client = ctx.server.boxManager.getClientForAgent(bot.id, ctx.admin.id)!;
+    const events = [];
+    for await (const e of client.execStream({ cmd: ['/bin/cat', '../shared-root.txt'], sandbox: 'off' })) {
+      events.push(e);
+    }
+    expect(events.some((e) => e.type === 'exit' && e.exitCode !== 0)).toBe(true);
+    expect(events.some((e) => e.type === 'stdout')).toBe(false);
+  });
+
+  it.each(['opt-out', 'full-fs'])('preserves trusted shell access via %s', async (mode) => {
+    const ctx = await setupHost({ ROKBOT_HOST_SANDBOX: mode === 'opt-out' ? '0' : undefined });
+    const scoped = path.join(ctx.wsDir, 'scoped');
+    fs.mkdirSync(scoped);
+    if (mode === 'full-fs') expect((await ctx.adminJson('PUT', '/box/config', { hostFullFs: true })).status).toBe(200);
+    expect((await ctx.adminJson('PUT', '/bots/main/box', { workspaceDir: scoped })).status).toBe(200);
+    const client = ctx.server.boxManager.getClientForAgent('main', ctx.admin.id)!;
+    const trusted = await client.exec({ cmd: 'cat ../shared-root.txt && echo OK > ../trusted.txt' });
+    expect(trusted.stdout).toBe('root-shared');
+    expect(fs.readFileSync(path.join(ctx.wsDir, 'trusted.txt'), 'utf8')).toBe('OK\n');
+  });
+
+  it('contains auto-promoted jobs for their whole lifetime, including Node reads and symlinks', async () => {
+    if (detectOsSandboxBackend() === 'none') return;
+    const ctx = await setupHost({ ROKBOT_HOST_SANDBOX: undefined, ROKBOT_AUTO_BG_PROMOTE_MS: '50' });
+    const bot = ctx.createBot('bot-promote', 'Promote');
+    const scoped = path.join(ctx.wsDir, 'scoped');
+    fs.mkdirSync(scoped);
+    expect((await ctx.adminJson('PUT', `/bots/${bot.id}/box`, { workspaceDir: scoped })).status).toBe(200);
+    fs.symlinkSync('../shared-root.txt', path.join(scoped, 'link'));
+    fs.writeFileSync(path.join(scoped, 'check.cjs'), [
+      "const fs = require('node:fs');",
+      "setTimeout(() => {",
+      "  try { console.log(fs.readFileSync('link', 'utf8')); } catch { console.log('DENIED'); }",
+      "  fs.writeFileSync('own.txt', 'OK');",
+      "}, 160);",
+    ].join('\n'));
+    const result = await ctx.server.kernel.tools.execute(bot.id, ctx.admin.id, 'box_exec', {
+      command: 'node check.cjs',
+    });
+    const out = result.output as { promotedToBackground?: boolean; job?: { jobId: string } };
+    expect(out.promotedToBackground).toBe(true);
+    const read = () => ctx.server.kernel.backgroundJobs.readJob(bot.id, out.job!.jobId);
+    const until = Date.now() + 5_000;
+    while (read().job?.status === 'running' && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
+    expect(read().job?.status).toBe('completed');
+    expect(read().output).toContain('DENIED');
+    expect(read().output).not.toContain('root-shared');
+    expect(fs.readFileSync(path.join(scoped, 'own.txt'), 'utf8')).toBe('OK');
   });
 });

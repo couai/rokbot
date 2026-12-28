@@ -224,32 +224,58 @@ public class NotificationService extends Service {
         return resolveBuiltinSoundUri(context, norm);
     }
 
+    static boolean isStaleManagedChannel(String id, String activeMsgId, String activeAttId) {
+        if (id == null || id.isEmpty()) return false;
+        if ("voice_call".equals(id)) return true;
+        if ((CHANNEL_MESSAGES.equals(id) || id.startsWith(CHANNEL_MESSAGES + "_"))
+                && !id.equals(activeMsgId)) {
+            return true;
+        }
+        if ((CHANNEL_ATTENTION.equals(id) || id.startsWith(CHANNEL_ATTENTION + "_"))
+                && !id.equals(activeAttId)) {
+            return true;
+        }
+        return false;
+    }
+
     private static void deleteLegacyChannels(NotificationManager nm, String activeMsgId, String activeAttId) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || nm == null) return;
         String[] legacyStatic = {
             CHANNEL_MESSAGES,
             CHANNEL_ATTENTION,
             CHANNEL_MESSAGES + "_silent",
-            CHANNEL_ATTENTION + "_silent"
+            CHANNEL_ATTENTION + "_silent",
+            CHANNEL_MESSAGES + "_" + CHANNEL_VERSION + "_silent",
+            CHANNEL_ATTENTION + "_" + CHANNEL_VERSION + "_silent",
+            "voice_call"
         };
         for (String id : legacyStatic) {
-            try { nm.deleteNotificationChannel(id); } catch (Throwable ignored) {}
+            if (isStaleManagedChannel(id, activeMsgId, activeAttId)) {
+                try { nm.deleteNotificationChannel(id); } catch (Throwable ignored) {}
+            }
         }
         for (String key : BUILTIN_SOUND_KEYS) {
-            try { nm.deleteNotificationChannel(CHANNEL_MESSAGES + "_" + key); } catch (Throwable ignored) {}
-            try { nm.deleteNotificationChannel(CHANNEL_ATTENTION + "_" + key); } catch (Throwable ignored) {}
+            String[] candidates = {
+                CHANNEL_MESSAGES + "_" + key,
+                CHANNEL_ATTENTION + "_" + key,
+                CHANNEL_MESSAGES + "_" + CHANNEL_VERSION + "_" + key,
+                CHANNEL_ATTENTION + "_" + CHANNEL_VERSION + "_" + key
+            };
+            for (String id : candidates) {
+                if (isStaleManagedChannel(id, activeMsgId, activeAttId)) {
+                    try { nm.deleteNotificationChannel(id); } catch (Throwable ignored) {}
+                }
+            }
         }
         try {
             List<NotificationChannel> existing = nm.getNotificationChannels();
-            String msgCustomPrefix = CHANNEL_MESSAGES + "_" + CHANNEL_VERSION + "_custom_";
-            String attCustomPrefix = CHANNEL_ATTENTION + "_" + CHANNEL_VERSION + "_custom_";
-            for (NotificationChannel ch : existing) {
-                if (ch == null) continue;
-                String id = ch.getId();
-                if (id == null) continue;
-                if ((id.startsWith(msgCustomPrefix) && !id.equals(activeMsgId))
-                        || (id.startsWith(attCustomPrefix) && !id.equals(activeAttId))) {
-                    try { nm.deleteNotificationChannel(id); } catch (Throwable ignored) {}
+            if (existing != null) {
+                for (NotificationChannel ch : existing) {
+                    if (ch == null) continue;
+                    String id = ch.getId();
+                    if (isStaleManagedChannel(id, activeMsgId, activeAttId)) {
+                        try { nm.deleteNotificationChannel(id); } catch (Throwable ignored) {}
+                    }
                 }
             }
         } catch (Throwable ignored) {}

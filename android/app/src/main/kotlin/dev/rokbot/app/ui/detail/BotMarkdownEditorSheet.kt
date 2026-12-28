@@ -103,8 +103,15 @@ fun BotMarkdownEditorSheet(
     readOnlyBanner: String? = null,
     loadError: String? = null,
     memoryEntries: List<BotMemoryEntry> = emptyList(),
+    budgetChars: Int? = null,
+    usedChars: Int? = null,
     learnEnabled: Boolean? = null,
     onToggleLearnEnabled: ((Boolean) -> Unit)? = null,
+    sharedMemoryAccess: String? = null,
+    onChangeSharedMemoryAccess: ((String) -> Unit)? = null,
+    externalProviderEnabled: Boolean? = null,
+    onToggleExternalProviderEnabled: ((Boolean) -> Unit)? = null,
+    externalProviderLabel: String? = null,
     extracting: Boolean = false,
     onExtractNow: (() -> Unit)? = null,
     dreaming: Boolean = false,
@@ -496,6 +503,104 @@ fun BotMarkdownEditorSheet(
                                                 Text(
                                                     text = if (dreaming) tr("整理中…", "Dreaming…") else tr("整理", "Dream"),
                                                     fontSize = 11.5.sp
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if ((budgetChars != null && usedChars != null && budgetChars > 0) ||
+                                (sharedMemoryAccess != null && onChangeSharedMemoryAccess != null) ||
+                                (!externalProviderLabel.isNullOrBlank() && externalProviderLabel != "none" && externalProviderEnabled != null && onToggleExternalProviderEnabled != null)
+                            ) {
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 6.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = colors.bgCard,
+                                    border = BorderStroke(1.dp, colors.border)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        if (budgetChars != null && usedChars != null && budgetChars > 0) {
+                                            val pct = (usedChars.toFloat() / budgetChars.toFloat()).coerceIn(0f, 1f)
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Text(
+                                                    text = tr("容量", "Budget"),
+                                                    color = colors.textMuted,
+                                                    fontSize = 11.5.sp
+                                                )
+                                                LinearProgressIndicator(
+                                                    progress = { pct },
+                                                    modifier = Modifier.weight(1f).height(5.dp).clip(RoundedCornerShape(3.dp)),
+                                                    color = if (pct >= 0.85f) colors.warning else colors.accent,
+                                                    trackColor = colors.bgSurface2
+                                                )
+                                                Text(
+                                                    text = "$usedChars/$budgetChars",
+                                                    color = if (pct >= 0.85f) colors.warning else colors.textSecondary,
+                                                    fontSize = 11.sp,
+                                                    fontFamily = FontFamily.Monospace
+                                                )
+                                            }
+                                        }
+                                        if (sharedMemoryAccess != null && onChangeSharedMemoryAccess != null) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = tr("全局记忆", "Shared"),
+                                                    color = colors.textSecondary,
+                                                    fontSize = 12.sp
+                                                )
+                                                Spacer(Modifier.weight(1f))
+                                                listOf(
+                                                    "read_write" to tr("读写", "R/W"),
+                                                    "read_only" to tr("只读", "Read"),
+                                                    "disabled" to tr("停用", "Off")
+                                                ).forEach { (key, label) ->
+                                                    val active = sharedMemoryAccess == key
+                                                    Surface(
+                                                        onClick = { haptics.tick(); onChangeSharedMemoryAccess(key) },
+                                                        shape = RoundedCornerShape(RokBotRadius.pill),
+                                                        color = if (active) colors.accent else colors.bgSurface2
+                                                    ) {
+                                                        Text(
+                                                            text = label,
+                                                            color = if (active) colors.accentText else colors.textSecondary,
+                                                            fontSize = 11.sp,
+                                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (!externalProviderLabel.isNullOrBlank() && externalProviderLabel != "none" &&
+                                            externalProviderEnabled != null && onToggleExternalProviderEnabled != null
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = tr("外部插件: $externalProviderLabel", "Plugin: $externalProviderLabel"),
+                                                    color = colors.textSecondary,
+                                                    fontSize = 12.sp,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Switch(
+                                                    checked = externalProviderEnabled,
+                                                    onCheckedChange = { haptics.tick(); onToggleExternalProviderEnabled(it) }
                                                 )
                                             }
                                         }

@@ -23,6 +23,7 @@
   </p>
 </div>
 
+<h1 align="center">RokBot</h1>
 <h3 align="center">A private, always-on AI team on your own server — with real computers, flagship polish, and six true native apps.</h3>
 
 **RokBot** isn't another thin chat wrapper. It's a cleanroom, self-hosted **multi-bot AI operating system** built from the ground up. Give every bot its own persona, persistent Markdown memory, dedicated model route (**API keys + OAuth hot-reload + up to 12 fallbacks**), and an optional sandboxed Linux computer — then collaborate across **Web, macOS, Windows, Linux, native iOS (SwiftUI), and native Android (Jetpack Compose)** with **Grok Bot–caliber polish**, realtime voice, live screen takeover, and zero vendor lock-in.

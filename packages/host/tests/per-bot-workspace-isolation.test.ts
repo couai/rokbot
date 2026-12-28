@@ -245,12 +245,20 @@ describe('Per-bot host workspace isolation (#455)', () => {
     // Arbitrary outside dir (outside workspaceRoot, agentHomeDir, and os.tmpdir())
     const repoPkg = path.resolve(process.cwd(), 'package.json');
     await expect(clientA.readFileChunk(repoPkg)).rejects.toMatchObject({ status: 403 });
-    // Direct scratch file inside os.tmpdir() remains allowed in isolated mode
+    // Global scratch files are not an implicit grant in isolated mode
     const tmpScratch = path.join(os.tmpdir(), `rokbot-iso-tmp-${Date.now()}.txt`);
     fs.writeFileSync(tmpScratch, 'tmp-ok', 'utf8');
     try {
-      const tmpRead = await clientA.readFileChunk(tmpScratch);
-      expect(Buffer.from(tmpRead.data, 'base64').toString('utf8')).toBe('tmp-ok');
+      await expect(clientA.readFileChunk(tmpScratch)).rejects.toMatchObject({ status: 403 });
+      await expect(clientA.writeFileChunk({ path: tmpScratch, data: 'YQ==', offset: 0 })).rejects.toMatchObject({ status: 403 });
+      expect(fs.readFileSync(tmpScratch, 'utf8')).toBe('tmp-ok');
+      const dangling = path.join(rootA, 'dangling');
+      const outside = path.join(ctx.outsideDir, 'created-via-link');
+      fs.symlinkSync(outside, dangling);
+      await expect(clientA.writeFileChunk({ path: dangling, data: 'YQ==', offset: 0 })).rejects.toMatchObject({ status: 403 });
+      await expect(clientA.mkdir(path.join(dangling, 'nested'))).rejects.toMatchObject({ status: 403 });
+      await expect(clientA.listFiles(path.join(rootA, 'link-to-b'))).rejects.toMatchObject({ status: 403 });
+      expect(fs.existsSync(outside)).toBe(false);
     } finally {
       fs.rmSync(tmpScratch, { force: true });
     }

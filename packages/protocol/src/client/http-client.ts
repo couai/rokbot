@@ -130,6 +130,7 @@ import {
   type UpdateSecretRequest,
 } from '../schemas/vault.js';
 import {
+  type AgentMemoryPolicy,
   type CreateMemoryItemRequest,
   MemoryDocumentResponseSchema,
   type MemoryDocumentResponse,
@@ -141,6 +142,8 @@ import {
   type MemoryItemMutationResponse,
   MemoryItemsListResponseSchema,
   type MemoryItemsListResponse,
+  MemoryProvidersListResponseSchema,
+  type MemoryProvidersListResponse,
   type UpdateMemoryItemRequest,
 } from '../schemas/memory.js';
 import {
@@ -1532,10 +1535,25 @@ export class HostHttpClient {
     agentId: string,
     learnEnabled: boolean,
     options?: RequestOptions,
-  ): Promise<{ ok: boolean; agentId: string; learnEnabled: boolean }> {
+  ): Promise<{ ok: boolean; agentId: string; learnEnabled: boolean; policy?: AgentMemoryPolicy }> {
+    return this.updateAgentMemoryPolicy(agentId, { learnEnabled }, options);
+  }
+
+  updateAgentMemoryPolicy(
+    agentId: string,
+    patch: Partial<AgentMemoryPolicy>,
+    options?: RequestOptions,
+  ): Promise<{ ok: boolean; agentId: string; learnEnabled: boolean; policy?: AgentMemoryPolicy }> {
     return this.request('PATCH', `/local/agents/${encodeURIComponent(agentId)}/memory/settings`, {
       ...options,
-      body: { learnEnabled },
+      body: patch,
+    });
+  }
+
+  listMemoryProviders(options?: RequestOptions): Promise<MemoryProvidersListResponse> {
+    return this.request('GET', '/local/memory/providers', {
+      ...options,
+      schema: MemoryProvidersListResponseSchema,
     });
   }
 

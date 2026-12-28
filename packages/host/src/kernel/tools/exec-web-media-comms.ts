@@ -1,0 +1,837 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { getPluginEngine } from '../../plugins/engine.js';
+import { generateMediaImageWithResult, generateMediaVideoWithResult, isTtsConfigured, readSpeechConfig, runWebFetch, runWebSearch, transcribeAudioDirect } from '../../server/external-services.js';
+import { stripMarkdownForSpeech } from '../../server/voice.js';
+import { mimeForFilename, readImageDimensions } from '../../server/attachments.js';
+import { sha256Hex, uuid } from '../../util/ids.js';
+import { fetchWithTransientRetry } from '../../util/fetch-retry.js';
+import { generateArtisticAvatarPng } from '../../util/png.js';
+import { validateBrowserUrl } from '../box-browser.js';
+import { raceWithAbort } from '../engine/tool-timeout-policy.js';
+import { resolveEffectiveProactiveCallEnabled } from '../proactive.js';
+import type { PromptRole } from '../prompt-assembler.js';
+import { stripThinkTagBlocks } from '../providers/think-tag-filter.js';
+import {
+  containsOnlyInvisibleNonWhitespace,
+  hasVisibleText,
+  isSilentSentinelText,
+  stripLeadingBlankOrInvisible,
+} from '../../util/silent-reply.js';
+import type { FetchLike } from '../providers/types.js';
+import { BOX_DISABLED_MSG, BOX_DISABLED_TOOLS } from './policy.js';
+import type { ToolExecutionResult, ToolExecOpts, ToolRunnerAccess } from './types.js';
+
+export async function execWebMediaCommsTool(
+  runner: ToolRunnerAccess,
+  agentId: string,
+  userId: string,
+  convId: string,
+  toolName: string,
+  args: Record<string, unknown>,
+  opts?: ToolExecOpts,
+): Promise<ToolExecutionResult | null> {
+  const hooks = runner.getHooks();
+  if (toolName === 'WebSearch') {
+    const query = String(args.query ?? '').trim();
+    const maxResults = typeof args.maxResults === 'number' ? Math.max(1, Math.min(20, args.maxResults)) : 8;
+    const res = await runWebSearch(runner.db.dataDir, query, maxResults, hooks.fetchImpl);
+    return { output: res, isError: !res.ok };
+  }
+
+  if (toolName === 'WebFetch') {
+    const rawUrl = String(args.url ?? '').trim();
+    const maxChars = typeof args.maxChars === 'number' ? Math.max(500, Math.min(100_000, args.maxChars)) : 20_000;
+    const res = await raceWithAbort(
+      runWebFetch(runner.db.dataDir, rawUrl, maxChars, hooks.fetchImpl),
+      opts?.signal,
+      'WebFetch',
+    );
+    return { output: res, isError: !res.ok };
+  }
+
+  if (toolName === 'GenerateImage') {
+    const prompt = String(args.prompt ?? '').trim();
+    if (!prompt) return { output: { error: 'prompt is required' }, isError: true };
+    const size = typeof args.size === 'string' && args.size.trim() ? args.size.trim() : undefined;
+    const genStartMs = Date.now();
+    const genRes = await generateMediaImageWithResult(runner.db.dataDir, {
+      prompt,
+      size,
+      signal: opts?.signal,
+      fetchImpl: hooks.fetchImpl,
+    });
+    const elapsedMs = () => Math.max(1, Date.now() - genStartMs);
+    if (!genRes.ok) {
+      const allowDemoFallback = hooks.isDemoLlmMode?.() === true && !genRes.configured;
+      if (!allowDemoFallback) {
+        return { output: { ok: false, error: genRes.error, latencyMs: elapsedMs() }, isError: true };
+      }
+      const buf = generateArtisticAvatarPng(prompt, 256);
+      const rawName = String(args.fileName ?? `generated-${Date.now()}.png`).replace(/[^A-Za-z0-9._-]/g, '_');
+      const fileName = rawName.includes('.') ? rawName : `${rawName}.png`;
+      const att = await runner.saveImageAttachment(
+        convId,
+        userId,
+        fileName,
+        buf,
+        'image/png',
+        256,
+        256,
+        typeof args.caption === 'string' ? args.caption : prompt.slice(0, 120),
+      );
+      return {
+        output: {
+          ok: true,
+          path: att.path,
+          fileName: att.fileName,
+          mimeType: 'image/png',
+          sizeBytes: buf.length,
+          latencyMs: elapsedMs(),
+          source: 'fallback-procedural',
+        },
+        imageAttachment: att,
+      };
+    }
+    const buf = genRes.buffer;
+    const mimeType = genRes.mimeType;
+    const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/webp' ? 'webp' : 'png';
+    const rawName = String(args.fileName ?? `generated-${Date.now()}.png`).replace(/[^A-Za-z0-9._-]/g, '_');
+    const finalName = rawName.includes('.') ? rawName.replace(/\.[^.]+$/, `.${ext}`) : `${rawName}.${ext}`;
+    const dims = readImageDimensions(buf) ?? { width: 1024, height: 1024 };
+    const att = await runner.saveImageAttachment(
+      convId,
+      userId,
+      finalName,
+      buf,
+      mimeType,
+      dims.width,
+      dims.height,
+      typeof args.caption === 'string' ? args.caption : prompt.slice(0, 120),
+    );
+    return {
+      output: {
+        ok: true,
+        path: att.path,
+        fileName: att.fileName,
+        mimeType,
+        sizeBytes: buf.length,
+        latencyMs: elapsedMs(),
+        source: `media:${genRes.model}`,
+      },
+      imageAttachment: att,
+    };
+  }
+
+  if (toolName === 'GenerateVideo') {
+    const prompt = String(args.prompt ?? '').trim();
+    if (!prompt) return { output: { error: 'prompt is required' }, isError: true };
+    const vidGenStartMs = Date.now();
+    const genRes = await generateMediaVideoWithResult(runner.db.dataDir, {
+      prompt,
+      duration: typeof args.duration === 'number' && args.duration > 0 ? Math.round(args.duration) : undefined,
+      resolution: typeof args.resolution === 'string' && args.resolution.trim() ? args.resolution.trim() : undefined,
+      aspectRatio: typeof args.aspectRatio === 'string' && args.aspectRatio.trim() ? args.aspectRatio.trim() : undefined,
+      generateAudio: typeof args.generateAudio === 'boolean' ? args.generateAudio : undefined,
+      fetchImpl: hooks.fetchImpl,
+    });
+    const latencyMs = Math.max(1, Date.now() - vidGenStartMs);
+    if (!genRes.ok) {
+      return {
+        output: { ok: false, error: genRes.error, latencyMs },
+        isError: true,
+      };
+    }
+    const sendToChat = args.sendToChat !== false;
+    const caption = typeof args.caption === 'string' && args.caption.trim() ? args.caption.trim() : undefined;
+    if (genRes.videoUrl && sendToChat) {
+      try {
+        const safeUrl = validateBrowserUrl(genRes.videoUrl);
+        const fetchFn = hooks.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+        const vidSignal = AbortSignal.timeout(90_000);
+        const vidResp = await fetchWithTransientRetry(
+          fetchFn,
+          safeUrl,
+          {
+            method: 'GET',
+            signal: vidSignal,
+          },
+          { delaysMs: [400, 1000], signal: vidSignal, retryOn5xx: true },
+        );
+        if (!vidResp.ok) {
+          return {
+            output: {
+              ...genRes,
+              sentToChat: false,
+              downloadWarning: `Failed to download video URL (HTTP ${vidResp.status})`,
+            },
+          };
+        }
+        const maxVideoBytes = 100 * 1024 * 1024;
+        const declaredLen = Number(vidResp.headers.get('content-length') ?? 0);
+        if (Number.isFinite(declaredLen) && declaredLen > maxVideoBytes) {
+          return {
+            output: {
+              ...genRes,
+              sentToChat: false,
+              downloadWarning: `Video too large (${declaredLen} bytes > 100MB)`,
+            },
+          };
+        }
+        const vidBuf = Buffer.from(await vidResp.arrayBuffer());
+        if (vidBuf.length === 0) {
+          return {
+            output: { ...genRes, sentToChat: false, downloadWarning: 'Downloaded video is empty' },
+          };
+        }
+        if (vidBuf.length > maxVideoBytes) {
+          return {
+            output: {
+              ...genRes,
+              sentToChat: false,
+              downloadWarning: `Video too large (${vidBuf.length} bytes > 100MB)`,
+            },
+          };
+        }
+        const rawCt = (vidResp.headers.get('content-type') ?? '').toLowerCase();
+        const mimeType = rawCt.includes('webm')
+          ? 'video/webm'
+          : rawCt.includes('quicktime')
+            ? 'video/quicktime'
+            : 'video/mp4';
+        const ext = mimeType === 'video/webm' ? 'webm' : mimeType === 'video/quicktime' ? 'mov' : 'mp4';
+        const rawName = String(args.fileName ?? `generated-video-${Date.now()}.${ext}`).replace(/[^A-Za-z0-9._-]/g, '_');
+        const fileName = rawName.toLowerCase().endsWith(`.${ext}`) ? rawName : `${rawName}.${ext}`;
+        const attDir = path.join(runner.db.agentsDir, convId, 'attachments');
+        fs.mkdirSync(attDir, { recursive: true });
+        const absPath = path.join(attDir, `${Date.now()}-${uuid().slice(0, 8)}-${fileName}`);
+        fs.writeFileSync(absPath, vidBuf);
+        runner.db.db
+          .prepare(
+            `INSERT INTO attachments (id, agent_id, user_id, file_name, file_path, mime_type, size_bytes, sha256, created_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(uuid(), convId, userId, fileName, absPath, mimeType, vidBuf.length, sha256Hex(vidBuf), Date.now());
+        return {
+          output: {
+            ...genRes,
+            latencyMs,
+            path: absPath,
+            fileName,
+            mimeType,
+            sizeBytes: vidBuf.length,
+            sentToChat: true,
+          },
+          videoAttachment: {
+            path: absPath,
+            fileName,
+            mimeType,
+            sizeBytes: vidBuf.length,
+            ...(caption ? { caption } : {}),
+          },
+        };
+      } catch (err) {
+        return {
+          output: {
+            ...genRes,
+            sentToChat: false,
+            downloadWarning: err instanceof Error ? err.message : String(err),
+          },
+        };
+      }
+    }
+    return { output: genRes };
+  }
+
+  if (toolName === 'SendVoiceNote' || toolName === 'send_voice_note') {
+    const spokenText = stripMarkdownForSpeech(String(args.text ?? ''));
+    if (!spokenText) {
+      return { output: { ok: false, error: 'text is required' }, isError: true };
+    }
+    if (spokenText.length > 4000) {
+      return {
+        output: { ok: false, error: 'Voice note text is too long (max 4000 characters); keep it concise.' },
+        isError: true,
+      };
+    }
+    const agentRec = runner.db.getAgentRecord(agentId);
+    const botVoice =
+      (typeof agentRec?.voice?.voiceId === 'string' && agentRec.voice.voiceId.trim()) ||
+      (typeof agentRec?.voice?.id === 'string' && agentRec.voice.id.trim()) ||
+      undefined;
+    const botSpeed =
+      typeof agentRec?.voice?.speed === 'number' && Number.isFinite(agentRec.voice.speed)
+        ? Math.round(Math.max(0.5, Math.min(2.0, agentRec.voice.speed)) * 100) / 100
+        : undefined;
+    const requestedVoice =
+      (typeof args.voice === 'string' && args.voice.trim()) || botVoice || undefined;
+    const speed =
+      typeof args.speed === 'number' && Number.isFinite(args.speed)
+        ? Math.round(Math.max(0.5, Math.min(2.0, args.speed)) * 100) / 100
+        : botSpeed;
+
+    const hasConfiguredTts = runner.hasConfiguredTtsEndpoint();
+    if (!hasConfiguredTts && !isTtsConfigured(runner.db.dataDir)) {
+      return {
+        output: { ok: false, error: 'No TTS provider is configured in Voice & Media (/admin/#/media).' },
+        isError: true,
+      };
+    }
+
+    const entryId = `voice-${uuid().slice(0, 12)}`;
+    const ownerUserId = runner.db.getAgentRecord(convId)?.ownerUserId ?? userId;
+    const voiceEntry = runner.db.appendTranscriptEntry(convId, {
+      kind: 'send-message',
+      id: entryId,
+      streaming: false,
+      ...(opts?.requestId ? { requestId: opts.requestId } : {}),
+      voice_memo: true,
+      ...(opts?.author ? { author: opts.author } : {}),
+      message: {
+        type: 'voice',
+        voice_memo: true,
+        content: '',
+        attachments: [
+          {
+            kind: 'audio',
+            fileName: `${entryId}.mp3`,
+            mimeType: 'audio/mpeg',
+            transcript: spokenText,
+            audioStatus: 'synthesizing',
+          },
+        ],
+      },
+      timestampMs: Date.now(),
+    });
+    hooks.onTranscriptAppended?.(convId, ownerUserId, voiceEntry);
+
+    void runner.startVoiceMemoSynthesis({
+      convId,
+      userId,
+      ownerUserId,
+      entryId,
+      spokenText,
+      requestedVoice,
+      speed,
+      hasConfiguredTts,
+      fetchImpl: hooks.fetchImpl,
+    });
+
+    return {
+      output: {
+        ok: true,
+        entryId,
+        status: 'synthesizing',
+        voice: requestedVoice ?? '',
+        transcript: spokenText,
+        sentToChat: true,
+        note: 'Voice note bubble already delivered to chat; TTS audio is synthesizing in the background and will attach automatically. End the turn silently without repeating the spoken text verbatim — unless the user asked for a test report, benchmark, or summary, in which case write that concise text report now.',
+      },
+    };
+  }
+
+  if (toolName === 'TranscribeAudio' || toolName === 'transcribe_audio') {
+    const rawPath = String(args.path ?? '').trim();
+    if (!rawPath) return { output: { ok: false, error: 'path is required' }, isError: true };
+    const resolved = path.resolve(rawPath);
+    const agentRoot = path.resolve(runner.db.agentsDir, convId);
+    const realRoot = fs.existsSync(agentRoot) ? fs.realpathSync(agentRoot) : agentRoot;
+    if (!fs.existsSync(resolved)) {
+      return { output: { ok: false, error: 'file not found' }, isError: true };
+    }
+    const lst = fs.lstatSync(resolved);
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      return { output: { ok: false, error: 'symlinks and non-regular files are forbidden' }, isError: true };
+    }
+    const realPath = fs.realpathSync(resolved);
+    if (!realPath.startsWith(realRoot + path.sep)) {
+      return { output: { ok: false, error: 'path outside agent storage' }, isError: true };
+    }
+    const stat = fs.statSync(realPath);
+    if (stat.size > 25 * 1024 * 1024) {
+      return { output: { ok: false, error: `audio file too large (${stat.size} bytes > 25MB)` }, isError: true };
+    }
+    const speechCfg = readSpeechConfig(runner.db.dataDir);
+    if (!speechCfg || speechCfg.enabled === false || !speechCfg.endpoint?.trim()) {
+      return {
+        output: {
+          ok: false,
+          error: 'No STT (speech-to-text) provider is configured in Voice & Media (/admin/#/media).',
+        },
+        isError: true,
+      };
+    }
+    const audioBuf = fs.readFileSync(realPath);
+    const mimeType = mimeForFilename(realPath);
+    const res = await transcribeAudioDirect(speechCfg, {
+      audio: audioBuf,
+      mimeType,
+      filename: path.basename(realPath),
+      language: typeof args.language === 'string' && args.language.trim() ? args.language.trim() : undefined,
+      dataDir: runner.db.dataDir,
+      fetchImpl: hooks.fetchImpl,
+    });
+    if (!res.ok) {
+      return { output: { ok: false, error: res.error }, isError: true };
+    }
+    return {
+      output: {
+        ok: true,
+        path: rawPath,
+        text: res.text,
+        ...(res.language ? { language: res.language } : {}),
+        provider: res.provider,
+      },
+    };
+  }
+
+  if (toolName === 'TransferVoiceCall' || toolName === 'transfer_voice_call' || toolName === 'transfer_the_call') {
+    if (!hooks.transferVoiceCallFn) {
+      return { output: { ok: false, error: 'Voice call transfer is unavailable' }, isError: true };
+    }
+    const out = hooks.transferVoiceCallFn({
+      fromAgentId: agentId,
+      userId,
+      toAgentId: typeof args.toAgentId === 'string' ? args.toAgentId.trim() : undefined,
+      toAgentName: typeof args.toAgentName === 'string' ? args.toAgentName.trim() : undefined,
+      reason: typeof args.reason === 'string' ? args.reason.trim() : undefined,
+    });
+    return { output: out, isError: !out.ok };
+  }
+
+  if (
+    toolName === 'EndVoiceCall' ||
+    toolName === 'end_voice_call' ||
+    toolName === 'hang_up_voice_call' ||
+    toolName === 'hangup_voice_call' ||
+    toolName === 'hang_up'
+  ) {
+    if (!hooks.endVoiceCallFn) {
+      return { output: { ok: false, error: 'Voice call hangup is unavailable' }, isError: true };
+    }
+    const reason =
+      typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim().slice(0, 240) : undefined;
+    const farewell =
+      typeof args.farewell === 'string' && args.farewell.trim()
+        ? stripMarkdownForSpeech(args.farewell).trim().slice(0, 600)
+        : undefined;
+    const out = hooks.endVoiceCallFn({
+      agentId,
+      userId,
+      ...(reason ? { reason } : {}),
+      ...(farewell ? { farewell } : {}),
+    });
+    return { output: out, isError: !out.ok };
+  }
+
+  if (toolName === 'CallUser' || toolName === 'call_user') {
+    const convRec = runner.db.getAgentRecord(convId);
+    if (!convRec || convRec.isGroup) {
+      return { output: { ok: false, error: 'CallUser is only supported for individual bots' }, isError: true };
+    }
+    if (!resolveEffectiveProactiveCallEnabled(runner.db, agentId, userId)) {
+      return {
+        output: { ok: false, error: 'Proactive Bot calls are disabled in settings' },
+        isError: true,
+      };
+    }
+    if (!hooks.initiateIncomingCallFn) {
+      return { output: { ok: false, error: 'Incoming call service is unavailable' }, isError: true };
+    }
+    const reason = typeof args.reason === 'string' ? args.reason.trim().slice(0, 240) : '';
+    if (!reason) {
+      return { output: { ok: false, error: 'reason is required' }, isError: true };
+    }
+    const openingLine =
+      typeof args.openingLine === 'string' ? stripMarkdownForSpeech(args.openingLine).slice(0, 600) : undefined;
+    const urgent = args.urgent === true;
+    const result = hooks.initiateIncomingCallFn({
+      agentId,
+      userId,
+      reason,
+      openingLine: openingLine || undefined,
+      urgent,
+    });
+    if (!result.ok) {
+      return { output: { ok: false, error: result.error }, isError: true };
+    }
+    try {
+      const ownerId = convRec.ownerUserId ?? userId;
+      const histKey = `proactive_history:${ownerId}`;
+      const curHist = runner.db.getJsonScope<Record<string, unknown>[]>(histKey, []);
+      curHist.unshift({
+        agentId,
+        botName: runner.db.getAgentRecord(agentId)?.name ?? agentId,
+        trigger: 'call',
+        archetype: 'executive',
+        decision: 'sent',
+        preview: reason,
+        atMs: Date.now(),
+      });
+      runner.db.setJsonScope(histKey, curHist.slice(0, 100));
+    } catch {
+      // non-fatal history log
+    }
+    return {
+      output: {
+        ok: true,
+        callId: result.call.callId,
+        status: result.call.status,
+        reason: result.call.reason ?? reason,
+        expiresAtMs: result.call.expiresAtMs,
+      },
+    };
+  }
+
+  if (toolName === 'ListPlugins') {
+    const engine = getPluginEngine(runner.db);
+    const installed = engine.listInstalled();
+    const includeMarketplace = args.includeMarketplace === true;
+    const query = typeof args.query === 'string' ? args.query.trim() : '';
+    return {
+      output: {
+        ok: true,
+        installed,
+        ...(includeMarketplace ? { marketplace: engine.listMarketplace(query) } : {}),
+      },
+    };
+  }
+
+  if (toolName === 'ManagePlugin') {
+    const user = runner.db.getUserById(userId);
+    if (user?.role !== 'admin') {
+      return { output: { ok: false, error: 'Admin role required to manage plugins' }, isError: true };
+    }
+    const action = String(args.action ?? '').trim().toLowerCase();
+    const pluginId = String(args.pluginId ?? '').trim();
+    if (!pluginId) {
+      return { output: { ok: false, error: 'pluginId is required' }, isError: true };
+    }
+    const engine = getPluginEngine(runner.db);
+    try {
+      if (args.config && typeof args.config === 'object' && !Array.isArray(args.config) && action !== 'install') {
+        engine.updateConfig(pluginId, args.config as Record<string, unknown>);
+      }
+      if (action === 'enable') {
+        const plugin = engine.togglePlugin(pluginId, true);
+        return { output: { ok: true, action, pluginId, plugin } };
+      }
+      if (action === 'disable') {
+        const plugin = engine.togglePlugin(pluginId, false);
+        return { output: { ok: true, action, pluginId, plugin } };
+      }
+      if (action === 'reload') {
+        const reloaded = await engine.reloadPlugin(pluginId);
+        return { output: { ...reloaded, action } };
+      }
+      if (action === 'install') {
+        const cfg = args.config && typeof args.config === 'object' && !Array.isArray(args.config)
+          ? (args.config as Record<string, unknown>)
+          : undefined;
+        const plugin = engine.installPlugin({ pluginId, config: cfg });
+        return { output: { ok: true, action, pluginId, plugin } };
+      }
+      if (action === 'uninstall') {
+        const out = engine.uninstallPlugin(pluginId);
+        return { output: { ok: true, action, pluginId, ...out } };
+      }
+      return { output: { ok: false, error: `Unsupported plugin action: ${action}` }, isError: true };
+    } catch (err) {
+      return { output: { ok: false, error: err instanceof Error ? err.message : String(err) }, isError: true };
+    }
+  }
+
+  if (toolName === 'ReactToMessage' || toolName === 'react_to_message' || toolName === 'add_reaction') {
+    const emoji = String(args.emoji ?? args.reaction ?? '').trim();
+    if (emoji.length < 1 || emoji.length > 32) {
+      return { output: { ok: false, error: 'emoji must be 1..32 characters' }, isError: true };
+    }
+    const actionRaw = typeof args.action === 'string' && args.action.trim() ? args.action.trim().toLowerCase() : 'add';
+    if (!['add', 'remove', 'toggle'].includes(actionRaw)) {
+      return { output: { ok: false, error: 'action must be add|remove|toggle' }, isError: true };
+    }
+    const requestedId =
+      (typeof args.entryId === 'string' && args.entryId.trim()) ||
+      (typeof args.messageId === 'string' && args.messageId.trim()) ||
+      '';
+    let entry = requestedId ? runner.db.getTranscriptEntry(convId, requestedId) : null;
+    if (!entry && !requestedId) {
+      const tail = runner.db.getTranscriptTail(convId, undefined, 40).entries;
+      for (let i = tail.length - 1; i >= 0; i--) {
+        const e = tail[i]!;
+        if (
+          (e.kind === 'message' && (e as { role?: string }).role === 'user') ||
+          e.kind === 'user-attachment'
+        ) {
+          entry = e;
+          break;
+        }
+      }
+      if (!entry) {
+        for (let i = tail.length - 1; i >= 0; i--) {
+          const e = tail[i]!;
+          if (e.kind === 'message' || e.kind === 'send-message') {
+            entry = e;
+            break;
+          }
+        }
+      }
+    }
+    if (!entry || !entry.id) {
+      return { output: { ok: false, error: 'Target message not found' }, isError: true };
+    }
+    const reactorId = `agent:${agentId}`;
+    const reactions: Record<string, string[]> = {};
+    const prev = (entry as { reactions?: unknown }).reactions;
+    if (prev && typeof prev === 'object') {
+      for (const [k, v] of Object.entries(prev as Record<string, unknown>)) {
+        if (Array.isArray(v)) reactions[k] = [...new Set(v.filter((x): x is string => typeof x === 'string'))];
+      }
+    }
+    const users = reactions[emoji] ?? [];
+    const has = users.includes(reactorId);
+    const reacted = actionRaw === 'toggle' ? !has : actionRaw === 'add';
+    const next = users.filter((u) => u !== reactorId);
+    if (reacted) next.push(reactorId);
+    if (next.length > 0) reactions[emoji] = next;
+    else delete reactions[emoji];
+
+    const updated = runner.db.updateTranscriptEntry(convId, { ...entry, reactions });
+    const convOwnerUserId = runner.db.getAgentRecord(convId)?.ownerUserId ?? userId;
+    hooks.onTranscriptUpdated?.(convId, convOwnerUserId, updated);
+    return {
+      output: {
+        ok: true,
+        agentId: convId,
+        entryId: entry.id,
+        emoji,
+        reacted,
+        reactions: (updated as { reactions?: Record<string, string[]> }).reactions ?? {},
+      },
+    };
+  }
+
+  if (toolName === 'SendToUser') {
+    const rawCleaned = stripThinkTagBlocks(String(args.content ?? args.message ?? ''));
+    if (!hasVisibleText(rawCleaned)) {
+      if (containsOnlyInvisibleNonWhitespace(rawCleaned)) {
+        return { output: { ok: true, suppressedSilent: true, endTurn: true }, isError: false };
+      }
+      return { output: { error: 'content is required' }, isError: true };
+    }
+    if (isSilentSentinelText(rawCleaned)) {
+      return { output: { ok: true, suppressedSilent: true, endTurn: true }, isError: false };
+    }
+    const content = stripLeadingBlankOrInvisible(rawCleaned).trim();
+    if (hooks.sendToUserFn) {
+      const res = hooks.sendToUserFn({
+        agentId: convId,
+        userId,
+        content,
+        requestId: opts?.requestId,
+        author: opts?.author,
+        ...(typeof args.replyTo === 'string' && args.replyTo.trim() ? { replyTo: args.replyTo.trim() } : {}),
+      });
+      return {
+        output: args.end_turn === true ? { ...res, endTurn: true } : res,
+        isError: !res.ok,
+      };
+    }
+    return {
+      output: {
+        ok: true,
+        content,
+        ...(args.end_turn === true ? { endTurn: true } : {}),
+      },
+    };
+  }
+
+  if (BOX_DISABLED_TOOLS.has(toolName)) {
+    const resolvedBox = runner.boxManager.resolveBoxForAgent(convId, userId);
+    if (resolvedBox.kind === 'none') {
+      return {
+        output: {
+          error: resolvedBox.source === 'global'
+            ? BOX_DISABLED_MSG
+            : `${resolvedBox.errorCode ?? 'E_NO_BOX'}: ${resolvedBox.reason ?? BOX_DISABLED_MSG} (boxMode=none)`,
+          ...(resolvedBox.errorCode ? { code: resolvedBox.errorCode } : {}),
+        },
+        isError: true,
+      };
+    }
+    if (resolvedBox.kind === 'unavailable' && resolvedBox.errorCode === 'E_BOX_UNAVAILABLE') {
+      return {
+        output: {
+          error: `${resolvedBox.errorCode}: ${resolvedBox.reason ?? 'Bound box is unavailable'}`,
+          code: resolvedBox.errorCode,
+          ...(resolvedBox.boxId ? { boxId: resolvedBox.boxId } : {}),
+        },
+        isError: true,
+      };
+    }
+  }
+
+  if (toolName === 'CopyToBox') {
+    const hostPathRaw = String(args.hostPath ?? '').trim();
+    if (!hostPathRaw || hostPathRaw.includes('\0')) {
+      return { output: { error: 'invalid hostPath' }, isError: true };
+    }
+    const normInput = hostPathRaw.replace(/\\/g, '/');
+    if (normInput.split('/').includes('..')) {
+      return { output: { error: 'path traversal forbidden' }, isError: true };
+    }
+    const resolved = path.resolve(hostPathRaw);
+    const agentRoot = path.resolve(runner.db.agentsDir, convId);
+    const userMemRoot = path.resolve(runner.db.userMemoryDir, userId);
+    const userMemFile = path.resolve(runner.db.getUserMemoryPath(userId));
+    const allowedRoots = [
+      fs.existsSync(agentRoot) ? fs.realpathSync(agentRoot) : agentRoot,
+      fs.existsSync(userMemRoot) ? fs.realpathSync(userMemRoot) : userMemRoot,
+      fs.existsSync(userMemFile) ? fs.realpathSync(userMemFile) : userMemFile,
+    ];
+    if (!fs.existsSync(resolved)) {
+      return { output: { error: 'host file not found' }, isError: true };
+    }
+    const lst = fs.lstatSync(resolved);
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      return { output: { error: 'hostPath must be a regular file inside this agent or user memory directory' }, isError: true };
+    }
+    const realResolved = fs.realpathSync(resolved);
+    if (!allowedRoots.some((root) => realResolved.startsWith(root + path.sep) || realResolved === root)) {
+      return { output: { error: 'hostPath outside allowed agent/memory directories' }, isError: true };
+    }
+    const buf = fs.readFileSync(realResolved);
+    const base = path.basename(resolved);
+    const boxPath =
+      typeof args.boxPath === 'string' && args.boxPath.trim()
+        ? args.boxPath.trim()
+        : `/workspace/${base}`;
+    const CHUNK_SIZE = 4 * 1024 * 1024;
+    const writeRes = await runner.withBoxClientRetry(convId, userId, async (client) => {
+      let last: unknown = null;
+      if (buf.length === 0) {
+        return client.writeFileChunk({
+          path: boxPath,
+          offset: 0,
+          data: '',
+          truncate: true,
+          mkdirs: true,
+          final: true,
+        });
+      }
+      for (let offset = 0; offset < buf.length; offset += CHUNK_SIZE) {
+        const end = Math.min(buf.length, offset + CHUNK_SIZE);
+        last = await client.writeFileChunk({
+          path: boxPath,
+          offset,
+          data: buf.subarray(offset, end).toString('base64'),
+          truncate: offset === 0,
+          mkdirs: offset === 0,
+          final: end >= buf.length,
+        });
+      }
+      return last;
+    });
+    if (writeRes.missing) {
+      return { output: { error: 'Cloud computer box is unavailable' }, isError: true };
+    }
+    return { output: { ok: true, hostPath: resolved, boxPath, sizeBytes: buf.length, boxResult: writeRes.value } };
+  }
+
+  if (toolName === 'CopyFromBox') {
+    const boxPath = String(args.boxPath ?? '').trim();
+    if (!boxPath) return { output: { error: 'boxPath is required' }, isError: true };
+    const copyFromRes = await runner.withBoxClientRetry(convId, userId, async (client) => {
+      const chunks: Buffer[] = [];
+      let offset = 0;
+      while (true) {
+        const res = await client.readFileChunk(boxPath, offset, 1048576);
+        const chunkBuf = Buffer.from(res.data, 'base64');
+        chunks.push(chunkBuf);
+        offset += chunkBuf.length;
+        if (res.eof || chunkBuf.length === 0 || offset >= 32 * 1024 * 1024) break;
+      }
+      return Buffer.concat(chunks);
+    });
+    if (copyFromRes.missing) {
+      return { output: { error: 'Cloud computer box is unavailable' }, isError: true };
+    }
+    const assembled = copyFromRes.value;
+    const rawName = String(args.fileName ?? path.posix.basename(boxPath) ?? 'file.bin').replace(/[^A-Za-z0-9._-]/g, '_');
+    const attDir = path.join(runner.db.agentsDir, convId, 'attachments');
+    fs.mkdirSync(attDir, { recursive: true });
+    const storedName = `${Date.now()}-${uuid().slice(0, 8)}-${rawName}`;
+    const absPath = path.join(attDir, storedName);
+    fs.writeFileSync(absPath, assembled);
+    runner.db.db
+      .prepare(
+        `INSERT INTO attachments (id, agent_id, user_id, file_name, file_path, mime_type, size_bytes, sha256, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(uuid(), convId, userId, rawName, absPath, 'application/octet-stream', assembled.length, sha256Hex(assembled), Date.now());
+    return { output: { ok: true, boxPath, path: absPath, fileName: rawName, sizeBytes: assembled.length } };
+  }
+
+  if (toolName === 'Task') {
+    const prompt = String(args.prompt ?? '').trim();
+    if (!prompt) return { output: { error: 'prompt is required' }, isError: true };
+    const rawType = String(args.subagentType ?? 'generalPurpose');
+    const subagentType: PromptRole =
+      rawType === 'computerUse' || rawType === 'browserUse' || rawType === 'automation'
+        ? rawType
+        : 'generalPurpose';
+    const maxSteps = typeof args.maxSteps === 'number' ? Math.max(1, Math.min(64, Math.floor(args.maxSteps))) : 24;
+    const mode = hooks.getExecutionMode?.(convId, userId);
+    const effectiveFork =
+      typeof args.fork === 'boolean'
+        ? args.fork
+        : mode === 'adaptive' && rawType !== 'explore' && subagentType !== 'computerUse';
+    if (args.run_in_background === true && hooks.spawnBackgroundSubagentFn) {
+      const bg = hooks.spawnBackgroundSubagentFn({
+        parentAgentId: agentId,
+        conversationAgentId: convId,
+        userId,
+        prompt,
+        subagentType,
+        maxSteps,
+        ...(effectiveFork ? { fork: true } : {}),
+        ...(args.worktree === true ? { worktree: true } : {}),
+        bubbleApprovals: typeof args.bubbleApprovals === 'boolean' ? args.bubbleApprovals : true,
+      });
+      return {
+        output: { ok: bg.ok, subagentId: bg.subagentId, status: bg.status, subagentType, ...(bg.error ? { error: bg.error } : {}) },
+        isError: !bg.ok,
+      };
+    }
+    if (!hooks.runSubagentFn) {
+      return { output: { error: 'Subagent runner not configured' }, isError: true };
+    }
+    const res = await hooks.runSubagentFn({
+      parentAgentId: agentId,
+      conversationAgentId: convId,
+      userId,
+      prompt,
+      subagentType,
+      maxSteps,
+      ...(effectiveFork ? { fork: true } : {}),
+      ...(args.worktree === true ? { worktree: true } : {}),
+      ...(args.bubbleApprovals === true ? { bubbleApprovals: true } : {}),
+    });
+    return {
+      output: {
+        ok: res.ok,
+        subagentType,
+        ...(res.subagentId ? { subagentId: res.subagentId } : {}),
+        result: res.result,
+        ...(res.worktreePath ? { worktreePath: res.worktreePath } : {}),
+        ...(res.worktreeBranch ? { worktreeBranch: res.worktreeBranch } : {}),
+        ...(res.changedFiles ? { changedFiles: res.changedFiles } : {}),
+        ...(res.diffStat ? { diffStat: res.diffStat } : {}),
+        ...(res.error ? { error: res.error } : {}),
+      },
+      isError: !res.ok,
+    };
+  }
+
+  return null;
+}

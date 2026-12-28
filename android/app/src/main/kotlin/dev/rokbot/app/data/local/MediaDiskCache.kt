@@ -114,7 +114,10 @@ object MediaDiskCache {
     fun peekImageFile(context: Context, cacheKey: String): File? {
         val file = peekImageFileInDir(imagesDir(context), cacheKey)
         if (file != null) {
-            runCatching { file.setLastModified(System.currentTimeMillis()) }
+            val now = System.currentTimeMillis()
+            if (now - file.lastModified() > 60_000L) {
+                runCatching { file.setLastModified(now) }
+            }
         }
         return file
     }
@@ -167,7 +170,10 @@ object MediaDiskCache {
         if (!dir.exists() || !dir.isDirectory) return null
         val file = File(dir, "${sha256Hex(cacheKey).take(32)}.jpg")
         return if (file.exists() && file.isFile && file.length() > 0L) {
-            runCatching { file.setLastModified(System.currentTimeMillis()) }
+            val now = System.currentTimeMillis()
+            if (now - file.lastModified() > 60_000L) {
+                runCatching { file.setLastModified(now) }
+            }
             file
         } else {
             null

@@ -54,7 +54,7 @@ export function estimateMessagesTokens(messages: ChatMessage[]): number {
 
 export function pruneToolMessagesForWindow(
   messages: ChatMessage[],
-  opts: { maxContextTokens?: number; protectTailMessages?: number; maxOldToolChars?: number } = {},
+  opts: { maxContextTokens?: number; protectTailMessages?: number; maxOldToolChars?: number; preserve?: (index: number) => boolean } = {},
 ): { messages: ChatMessage[]; prunedCount: number; estimatedTokens: number } {
   const maxTokens = Math.max(8_000, opts.maxContextTokens ?? 128_000);
   const protectTail = Math.max(4, opts.protectTailMessages ?? 12);
@@ -68,7 +68,7 @@ export function pruneToolMessagesForWindow(
   const cutoff = Math.max(1, messages.length - protectTail);
   let prunedCount = 0;
   const out = messages.map((m, idx) => {
-    if (idx < cutoff && m.role === 'tool' && m.content.length > maxOldChars) {
+    if (idx < cutoff && m.role === 'tool' && m.content.length > maxOldChars && !opts.preserve?.(idx)) {
       prunedCount += 1;
       const head = truncateUtf16Safe(m.content, Math.floor(maxOldChars * 0.7));
       return {
@@ -161,6 +161,7 @@ export interface PruneHistoricalToolResultsOptions {
   previewChars?: number;
   maxContextTokens?: number;
   phase2ActivateRatio?: number;
+  preserve?: (index: number) => boolean;
   onEvictOversized?: (msg: Extract<ChatMessage, { role: 'tool' }>, index: number) => string | undefined;
 }
 
@@ -186,7 +187,7 @@ export function pruneHistoricalToolResults(
   const pageStateIndices: number[] = [];
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]!;
-    if (m.role !== 'tool') continue;
+    if (m.role !== 'tool' || options.preserve?.(i)) continue;
     if (isToolResultError(m)) continue;
     if (!isPageStateTool(m.name)) continue;
     if (m.content.length >= STALE_PAGE_STATE_MIN_CHARS && !isAlreadyOmitted(m.content)) {
@@ -229,7 +230,7 @@ export function pruneHistoricalToolResults(
   const largeIndices: number[] = [];
   for (let i = 0; i < afterPageState.length; i++) {
     const m = afterPageState[i]!;
-    if (m.role !== 'tool') continue;
+    if (m.role !== 'tool' || options.preserve?.(i)) continue;
     if (isToolResultError(m)) continue;
     if (m.content.length > maxChars && !isAlreadyOmitted(m.content)) {
       largeIndices.push(i);

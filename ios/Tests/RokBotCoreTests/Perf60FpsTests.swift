@@ -339,6 +339,42 @@ struct Perf60FpsTests {
         #expect(received[0].payload["text"]?.text == "你好世界🚀")
         #expect(received[1].channel == "ping")
     }
+
+    @Test("MarkdownBlockParser.fastHash64 and segmentBlocks cache stay accurate across repeated calls")
+    func markdownParserFastHashAndSegmentCache() {
+        let md = "Hello **world**\n\n| A | B |\n|---|---|\n| 1 | 2 |"
+        #expect(MarkdownBlockParser.fastHash64(md) == MarkdownBlockParser.fastHash64(md))
+        #expect(MarkdownBlockParser.fastHash64(md) != MarkdownBlockParser.fastHash64(md + "!"))
+
+        let first = MarkdownBlockParser.segmentBlocks(from: md, cacheable: true)
+        let second = MarkdownBlockParser.segmentBlocks(from: md, cacheable: true)
+        #expect(first == second)
+        #expect(first.count == 2)
+    }
+
+    @Test("HomeViewModel.visibleBotsAppearanceVersion ignores volatile runtime updates and bumps on appearance changes")
+    @MainActor
+    func visibleBotsAppearanceVersionOnlyBumpsOnVisualChange() throws {
+        let (session, _) = try makeSession()
+        let home = session.home
+
+        let bot = AgentSummary(id: "b-vis", name: "Alpha", isRunning: false, hasUnread: false, unreadCount: 0)
+        home.upsertAgent(bot)
+        let v1 = home.visibleBotsAppearanceVersion
+
+        var volatileUpdate = bot
+        volatileUpdate.isRunning = true
+        volatileUpdate.hasUnread = true
+        volatileUpdate.unreadCount = 3
+        volatileUpdate.lastMessagePreview = "new preview"
+        home.upsertAgent(volatileUpdate)
+        #expect(home.visibleBotsAppearanceVersion == v1)
+
+        var visualUpdate = volatileUpdate
+        visualUpdate.name = "Alpha Renamed"
+        home.upsertAgent(visualUpdate)
+        #expect(home.visibleBotsAppearanceVersion > v1)
+    }
 }
 
 private final class SplitChunkSSEURLProtocol: URLProtocol, @unchecked Sendable {

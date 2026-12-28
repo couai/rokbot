@@ -46,29 +46,32 @@ describe('Admin /admin/api/tenant-settings persistence across global defaults & 
     expect(body1.timeZone).toBe('Asia/Shanghai');
     expect(body1.suggestions?.enabled).toBe(true);
     expect(body1.dualBrainFrontdesk).toBe(false);
+    expect(body1.executionMode).toBe('adaptive');
     expect(server.kernel.isDualBrainFrontdeskEnabled(admin.id)).toBe(false);
     expect(server.kernel.isDualBrainFrontdeskEnabled(member.id)).toBe(false);
 
-    // 2. PUT updates global userTimeZone, localToolPermission, global notifications, suggestions scope, and dualBrainFrontdesk
-    const putOnRes = await fetch(`${server.url}/admin/api/tenant-settings`, {
+    // 2. Legacy dualBrainFrontdesk: true is safely retired -> adaptive (dualBrainFrontdesk stays false)
+    const putLegacyOn = await fetch(`${server.url}/admin/api/tenant-settings`, {
       method: 'PUT',
       headers,
       body: JSON.stringify({ dualBrainFrontdesk: true }),
     });
-    expect(putOnRes.status).toBe(200);
-    expect(((await putOnRes.json()) as Record<string, any>).dualBrainFrontdesk).toBe(true);
-    expect(server.kernel.isDualBrainFrontdeskEnabled(admin.id)).toBe(true);
-    expect(server.kernel.isDualBrainFrontdeskEnabled(member.id)).toBe(true);
-
-    const putOffRes = await fetch(`${server.url}/admin/api/tenant-settings`, {
-      method: 'PUT',
-      headers,
-      body: JSON.stringify({ dualBrainFrontdesk: false }),
-    });
-    expect(putOffRes.status).toBe(200);
-    expect(((await putOffRes.json()) as Record<string, any>).dualBrainFrontdesk).toBe(false);
+    expect(putLegacyOn.status).toBe(200);
+    const legacyOnBody = (await putLegacyOn.json()) as Record<string, any>;
+    expect(legacyOnBody.dualBrainFrontdesk).toBe(false);
+    expect(legacyOnBody.executionMode).toBe('adaptive');
     expect(server.kernel.isDualBrainFrontdeskEnabled(admin.id)).toBe(false);
     expect(server.kernel.isDualBrainFrontdeskEnabled(member.id)).toBe(false);
+
+    // Switching executionMode to single & back to adaptive works for all users
+    const putSingleRes = await fetch(`${server.url}/admin/api/tenant-settings`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ executionMode: 'single' }),
+    });
+    expect(putSingleRes.status).toBe(200);
+    expect(((await putSingleRes.json()) as Record<string, any>).executionMode).toBe('single');
+    expect(server.kernel.resolveAgentExecutionMode(member.id)).toBe('single');
 
     const putRes = await fetch(`${server.url}/admin/api/tenant-settings`, {
       method: 'PUT',
@@ -76,7 +79,7 @@ describe('Admin /admin/api/tenant-settings persistence across global defaults & 
       body: JSON.stringify({
         timeZone: 'Asia/Tokyo',
         localToolPermission: 'always',
-        dualBrainFrontdesk: true,
+        executionMode: 'adaptive',
         notifications: { isEnabled: false, frequency: 'action-needed' },
         suggestions: { enabled: false, aiEnabled: false },
       }),
@@ -86,7 +89,8 @@ describe('Admin /admin/api/tenant-settings persistence across global defaults & 
     expect(saved.userTimeZone).toBe('Asia/Tokyo');
     expect(saved.timeZone).toBe('Asia/Tokyo');
     expect(saved.localToolPermission).toBe('always');
-    expect(saved.dualBrainFrontdesk).toBe(true);
+    expect(saved.executionMode).toBe('adaptive');
+    expect(saved.dualBrainFrontdesk).toBe(false);
     expect(saved.notifications).toMatchObject({ isEnabled: false, frequency: 'action-needed' });
     expect(saved.suggestions).toMatchObject({ enabled: false, aiEnabled: false });
 
@@ -97,8 +101,9 @@ describe('Admin /admin/api/tenant-settings persistence across global defaults & 
     expect(memberSettings.userTimeZone).toBe('Asia/Tokyo');
     expect(memberSettings.localToolPermission).toBe('always');
     expect(memberSettings.notifications).toMatchObject({ isEnabled: false, frequency: 'action-needed' });
-    expect(server.kernel.isDualBrainFrontdeskEnabled(admin.id)).toBe(true);
-    expect(server.kernel.isDualBrainFrontdeskEnabled(member.id)).toBe(true);
+    expect(server.kernel.resolveAgentExecutionMode(admin.id)).toBe('adaptive');
+    expect(server.kernel.resolveAgentExecutionMode(member.id)).toBe('adaptive');
+    expect(server.kernel.isDualBrainFrontdeskEnabled(admin.id)).toBe(false);
 
     // 4. Non-boolean dualBrainFrontdesk is rejected with 400
     const badRes = await fetch(`${server.url}/admin/api/tenant-settings`, {
@@ -113,18 +118,21 @@ describe('Admin /admin/api/tenant-settings persistence across global defaults & 
     expect(sugScope.enabled).toBe(false);
     expect(sugScope.aiEnabled).toBe(false);
 
-    // 6. No dead `timeZone` key left inside global scope; dualBrainFrontdesk stored globally
+    // 6. No dead `timeZone` key left inside global scope; executionMode stored globally
     const globalRaw = server.db.getJsonScope<Record<string, any>>('global', {});
     expect(globalRaw.userTimeZone).toBe('Asia/Tokyo');
-    expect(globalRaw.dualBrainFrontdesk).toBe(true);
+    expect(globalRaw.executionMode).toBe('adaptive');
+    expect(globalRaw.dualBrainFrontdesk).toBe(false);
     expect(globalRaw.timeZone).toBeUndefined();
     expect(globalRaw.suggestions).toBeUndefined();
 
-    // 7. Admin UI HTML exposes both dualBrainFrontdesk and adaptiveRouting switches
+    // 7. Admin UI HTML exposes only adaptive/single executionMode selector (no frontdesk or tsDualBrainFrontdesk)
     const adminHtml = await (await fetch(`${server.url}/admin/`)).text();
     expect(adminHtml).toContain('dualBrainFrontdeskCard');
-    expect(adminHtml).toContain('dualBrainFrontdeskToggle');
-    expect(adminHtml).toContain('tsDualBrainFrontdesk');
+    expect(adminHtml).toContain('executionModeSelect');
+    expect(adminHtml).toContain('tsExecutionMode');
+    expect(adminHtml).not.toContain('tsDualBrainFrontdesk');
+    expect(adminHtml).not.toContain('value="frontdesk"');
     expect(adminHtml).toContain('adaptiveRoutingCard');
   });
 });

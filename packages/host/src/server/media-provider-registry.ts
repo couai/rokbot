@@ -253,6 +253,7 @@ export const MEDIA_PROVIDER_REGISTRY: readonly MediaProviderDescriptor[] = [
     label: 'OpenAI Codex (OAuth)',
     sections: ['stt', 'tts', 'imageGen'],
     matchOAuthIds: ['openai-codex'],
+    matchIds: ['openai-codex'],
     matchHosts: ['chatgpt.com/backend-api/codex', 'chatgpt.com/backend-api'],
     defaultModels: {
       stt: 'codex-transcribe',
@@ -707,11 +708,30 @@ export function resolveImageProviderEntry(conn: Record<string, unknown>): {
   const rawEndpoint = typeof conn.endpoint === 'string' ? conn.endpoint.trim() : '';
   const rawBase = typeof conn.baseUrl === 'string' ? conn.baseUrl.trim() : '';
   const explicitProv = typeof conn.provider === 'string' ? conn.provider.trim().toLowerCase() : '';
+  const rawProvId = typeof conn.providerId === 'string' ? conn.providerId.trim() : '';
+  const rawOAuthId = typeof conn.oauthAccountId === 'string' ? conn.oauthAccountId.trim() : '';
+  const rawApiKey = typeof conn.apiKey === 'string' ? conn.apiKey.trim() : '';
+  if (
+    (explicitProv === 'demo' || !explicitProv) &&
+    !rawBase &&
+    !rawEndpoint &&
+    !rawProvId &&
+    !rawOAuthId &&
+    !rawApiKey
+  ) {
+    return {
+      providerId: 'demo',
+      providerKind: 'demo',
+      adapter: 'openai-images',
+      baseUrl: '',
+      defaultModel: 'gpt-image-1',
+    };
+  }
   const providerKind = resolveMediaProviderId(
     explicitProv && explicitProv !== 'demo' ? explicitProv : '',
     rawBase || rawEndpoint,
     undefined,
-    typeof conn.providerId === 'string' ? conn.providerId : undefined,
+    rawProvId || undefined,
   );
   const desc = getMediaProviderDescriptor(providerKind) ?? getMediaProviderDescriptor('openai')!;
   const imgSpec = desc.imageGen ?? { adapter: 'openai-images', defaultProviderId: 'admin-image-default' };

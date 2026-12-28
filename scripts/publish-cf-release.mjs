@@ -756,6 +756,48 @@ function urlBasename(rawUrl) {
   }
 }
 
+export function shouldSkipQueuedKey(key, { uploadLatestCopies = false } = {}) {
+  return Boolean(!uploadLatestCopies && String(key || '').startsWith('latest/'));
+}
+
+export function isImmutableArtifactUpload(upload) {
+  return Boolean(
+    upload &&
+      (String(upload.key || '').startsWith('releases/') || String(upload.key || '').startsWith('box/')) &&
+      String(upload.cacheControl || '').includes('immutable'),
+  );
+}
+
+async function remoteObjectMatchesSize(domain, key, expectedSize) {
+  try {
+    const res = await fetch(`${domain}/${key}`, {
+      method: 'HEAD',
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) return false;
+    const rawLen = res.headers.get('content-length');
+    if (rawLen === null || rawLen === '') return false;
+    const remoteSize = Number(rawLen);
+    return Number.isFinite(remoteSize) && remoteSize === expectedSize;
+  } catch {
+    return false;
+  }
+}
+
+async function r2GetJsonAsync(bucket, key) {
+  try {
+    const { stdout } = await execFileAsync(
+      'wrangler',
+      ['r2', 'object', 'get', `${bucket}/${key}`, '--pipe', '--remote'],
+      { timeout: 30_000, maxBuffer: 8 * 1024 * 1024 },
+    );
+    const parsed = JSON.parse(stdout);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 async function fetchExistingManifest(url) {
   try {
     const sep = url.includes('?') ? '&' : '?';
@@ -921,7 +963,7 @@ function renderOtaManifestPlist({ ipaUrl, bundleId, versionName, title = 'RokBot
 `;
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const args = {
     apk: '',
     baselines: [],
@@ -965,6 +1007,8 @@ function parseArgs(argv) {
     boxTar: '',
     assetsDir: '',
     skipSiteAssets: false,
+    uploadLatestCopies: false,
+    skipExisting: true,
     concurrency: 6,
     bucket: 'rokbot-updates',
     domain: 'https://updates.rokbot.cosfoc.com',
@@ -1121,6 +1165,19 @@ function parseArgs(argv) {
         break;
       case '--skip-site-assets':
         args.skipSiteAssets = true;
+        break;
+      case '--upload-latest-copies':
+        args.uploadLatestCopies = true;
+        break;
+      case '--skip-latest-copies':
+        args.uploadLatestCopies = false;
+        break;
+      case '--skip-existing':
+        args.skipExisting = true;
+        break;
+      case '--force-upload':
+      case '--no-skip-existing':
+        args.skipExisting = false;
         break;
       case '--concurrency':
         args.concurrency = Math.max(1, Math.min(12, Math.floor(Number(next()) || 6)));
@@ -2618,6 +2675,9 @@ async function main() {
 
   const artifactUploads = [];
   const queuePut = (key, filePath, contentType, cacheControl, contentDisposition = '') => {
+    if (shouldSkipQueuedKey(key, args)) {
+      return;
+    }
     artifactUploads.push({ key, filePath, contentType, cacheControl, contentDisposition });
   };
   const updatedPlatforms = new Set();
@@ -3820,11 +3880,18 @@ async function main() {
     return;
   }
 
-  // Phase 1: Lock-free parallel artifact uploads (binaries, deltas, latest/*, OTA plist, site assets).
+  // Phase 1: Lock-free parallel artifact uploads (binaries, deltas, optional latest/*, OTA plist, site assets).
   console.log(`[phase 1] Uploading ${artifactUploads.length} artifact(s) with concurrency=${args.concurrency}...`);
-  await runWithConcurrency(artifactUploads, args.concurrency, (u) =>
-    r2PutAsync(args.bucket, u.key, u.filePath, u.contentType, u.cacheControl, u.contentDisposition),
-  );
+  await runWithConcurrency(artifactUploads, args.concurrency, async (u) => {
+    if (args.skipExisting && isImmutableArtifactUpload(u)) {
+      const localSize = fs.statSync(u.filePath).size;
+      if (await remoteObjectMatchesSize(args.domain, u.key, localSize)) {
+        console.log(`[r2 skip existing] ${args.bucket}/${u.key} (${formatBytes(localSize)})`);
+        return;
+      }
+    }
+    await r2PutAsync(args.bucket, u.key, u.filePath, u.contentType, u.cacheControl, u.contentDisposition);
+  });
 
   // Phase 2: Locked manifest merge & parallel commit (CDN-cache-proof local sidecar state).
   const lockDir = path.join(os.tmpdir(), `rokbot-cf-publish-${args.bucket}.lock`);
@@ -3846,7 +3913,9 @@ async function main() {
       allPlats
         .filter((plat) => !updatedPlatforms.has(plat))
         .map(async (plat) => {
-          const remote = await fetchExistingManifest(`${args.domain}/${plat}.json`);
+          const remote =
+            (await r2GetJsonAsync(args.bucket, `${plat}.json`)) ||
+            (await fetchExistingManifest(`${args.domain}/${plat}.json`));
           merged[plat] =
             mergeNewerManifest(remote, localState[plat]) ||
             (plat === 'win' || plat === 'linux' ? makeStubManifest(plat) : null);

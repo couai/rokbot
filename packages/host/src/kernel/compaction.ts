@@ -4,6 +4,14 @@ import type { HostDatabase } from '../storage/db.js';
 import { uuid } from '../util/ids.js';
 import type { SummarizableEntry, SummarizationOrchestrator, WarmCompactionPrefix } from './engine/summarization-orchestrator.js';
 import type { ChatMessage } from './providers/types.js';
+import type { ResolvedCandidate } from './router.js';
+
+/** A configured numeric threshold can be retained while automatic summaries are disabled. */
+export function autoCompactionThreshold(
+  candidate?: Pick<ResolvedCandidate, 'summaryThresholdTokens' | 'contextMode'>,
+): number {
+  return candidate?.contextMode === 'manual' ? 0 : candidate?.summaryThresholdTokens ?? 96_000;
+}
 
 /**
  * Auto-Compaction Controller for `@rokbot/host-native`.
@@ -53,7 +61,8 @@ export class AutoCompactionController {
   ) {}
 
   shouldCompact(agentId: string, estimatedTokens: number, summaryThresholdTokens: number): boolean {
-    if (estimatedTokens < summaryThresholdTokens) return false;
+    // Zero is the router's disabled sentinel, not a threshold every turn crosses.
+    if (summaryThresholdTokens <= 0 || estimatedTokens < summaryThresholdTokens) return false;
     const last = this.lastCompactAtMs.get(agentId) ?? 0;
     return Date.now() - last > 30_000;
   }

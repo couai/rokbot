@@ -2,6 +2,7 @@ import path from 'node:path';
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { EventBus } from '../events/bus.js';
 import type { HostDatabase } from '../storage/db.js';
+import { hasUnresolvedToolIntent } from '../storage/repos/tool-journal.js';
 import { uuid } from '../util/ids.js';
 import { atomicWriteJsonSync } from './engine/atomic-fs.js';
 
@@ -26,6 +27,9 @@ export interface PendingWorkEntry {
   agentId: string;
   kind: PendingWorkKind;
   workId: string;
+  /** Same identity as the parent tool journal, allocated before dispatch. */
+  requestId?: string;
+  admitted?: boolean;
   title: string;
   prompt?: string;
   userId?: string;
@@ -70,6 +74,17 @@ export function classifyWorkSideEffect(entry: Pick<PendingWorkEntry, 'sideEffect
 
 export function isAutoRedispatchRecommended(entry: PendingWorkEntry): boolean {
   return classifyWorkSideEffect(entry) === 'read-only';
+}
+
+interface TurnLedgerOptions {
+  recoveredEntries?: readonly PendingWorkEntry[];
+  requestId?: string;
+  userId?: string;
+  role?: 'parent' | 'automation' | 'subagent';
+  resumeAttempts?: number;
+  speakerIds?: string[];
+  runnerId?: string;
+  sideEffectClass?: WorkSideEffectClass;
 }
 
 interface PendingWorkFileState {
@@ -192,17 +207,25 @@ export class PendingWorkLedger {
     return this.mirrorPath;
   }
 
-  private flush(): void {
-    const payload: PendingWorkFileState = {
+  private snapshot(): PendingWorkFileState {
+    return {
       version: 1,
       ...(this.heartbeatAtMs ? { heartbeatAtMs: this.heartbeatAtMs } : {}),
       pending: [...this.entries.values()],
     };
+  }
+
+  private flush(): void {
+    const payload = this.snapshot();
     try {
       this.db.setJsonScope(PENDING_WORK_SCOPE, payload);
     } catch {
       // ignore persistence failure when DB is closing
     }
+    this.writeMirror(payload);
+  }
+
+  private writeMirror(payload: PendingWorkFileState): void {
     if (this.mirrorPath) {
       try {
         atomicWriteJsonSync(this.mirrorPath, payload);
@@ -227,26 +250,80 @@ export class PendingWorkLedger {
     return out;
   }
 
+  /** Write through the caller's admission transaction. Only install the in-memory
+   * entry and update the best-effort handoff file after the outer COMMIT succeeds. */
+  stageAdmittedTurn(agentId: string, userId: string, prompt: string, now: number) {
+    if (this.shuttingDown) throw new Error('Host is shutting down');
+    const workId = `queued-${uuid().slice(0, 12)}`;
+    const key = workKey(agentId, 'turn', workId);
+    const entry = this.turnEntry(agentId, workId, prompt, now, { userId, role: 'parent' });
+    entry.admitted = true;
+    const payload = this.snapshot();
+    payload.pending.push(entry);
+    this.db.setJsonScope(PENDING_WORK_SCOPE, payload, { requireWrite: true });
+    return {
+      key,
+      commit: () => {
+        this.entries.set(key, entry);
+        this.writeMirror(payload);
+      },
+    };
+  }
+
   beginTurn(
     agentId: string,
     workId: string,
     prompt: string,
     now = Date.now(),
-    opts: {
-      userId?: string;
-      role?: 'parent' | 'automation' | 'subagent';
-      resumeAttempts?: number;
-      speakerIds?: string[];
-      runnerId?: string;
-      sideEffectClass?: WorkSideEffectClass;
-    } = {},
+    opts: TurnLedgerOptions = {},
   ): string {
     const key = workKey(agentId, 'turn', workId);
     if (this.shuttingDown) return key;
-    this.entries.set(key, {
+    const entry = this.turnEntry(agentId, workId, prompt, now, opts);
+    if (opts.recoveredEntries?.length) {
+      // The pending row remains durable during the startup delay. Replace it
+      // with its successor in a single SQLite write before starting the queue.
+      if (opts.recoveredEntries.some((e) => e.admitted)) entry.admitted = true;
+      this.finishRecovery(opts.recoveredEntries, entry);
+    } else {
+      this.entries.set(key, entry);
+      this.flush();
+    }
+    return key;
+  }
+
+  requestIdFor(key: string): string | undefined {
+    return this.entries.get(key)?.requestId;
+  }
+
+  finishRecovery(previous: readonly PendingWorkEntry[], successor?: PendingWorkEntry): void {
+    const keys = new Set<string>();
+    for (const e of previous) {
+      const key = workKey(e.agentId, e.kind, e.workId);
+      if (e.hostBootId !== this.bootId && this.entries.get(key)?.hostBootId === e.hostBootId) keys.add(key);
+    }
+    if (!keys.size && !successor) return;
+    const payload = this.snapshot();
+    payload.pending = payload.pending.filter((e) => !keys.has(workKey(e.agentId, e.kind, e.workId)));
+    if (successor) payload.pending.push(successor);
+    this.db.setJsonScope(PENDING_WORK_SCOPE, payload, { requireWrite: true });
+    for (const key of keys) this.entries.delete(key);
+    if (successor) this.entries.set(workKey(successor.agentId, successor.kind, successor.workId), successor);
+    this.writeMirror(payload);
+  }
+
+  private turnEntry(
+    agentId: string,
+    workId: string,
+    prompt: string,
+    now: number,
+    opts: TurnLedgerOptions,
+  ): PendingWorkEntry {
+    return {
       agentId,
       kind: 'turn',
       workId,
+      requestId: opts.requestId ?? `req-${uuid().slice(0, 12)}`,
       title: clip(prompt, 200),
       prompt: clip(prompt, 1500),
       ...(opts.userId ? { userId: opts.userId } : {}),
@@ -262,9 +339,7 @@ export class PendingWorkLedger {
       lastProgressAtMs: now,
       lastSeenAtMs: now,
       toolCallCount: 0,
-    });
-    this.flush();
-    return key;
+    };
   }
 
   /** Note which group members are working in this turn now. */
@@ -393,8 +468,8 @@ export class PendingWorkLedger {
     }
   }
 
-  /** Drain and remove entries left behind by any previous Host boot. */
-  collectPreviousBootInterrupted(now = Date.now(), staleMs = DEFAULT_STALE_MS): Array<{
+  /** Startup may retain entries until its delayed queue handoff actually commits. */
+  collectPreviousBootInterrupted(now = Date.now(), staleMs = DEFAULT_STALE_MS, retain = false): Array<{
     entry: PendingWorkEntry;
     noticeType: 'interrupted' | 'stale';
     atMs: number;
@@ -411,8 +486,10 @@ export class PendingWorkLedger {
     let changed = false;
     for (const [key, entry] of [...this.entries.entries()]) {
       if (entry.hostBootId === this.bootId) continue;
-      this.entries.delete(key);
-      changed = true;
+      if (!retain) {
+        this.entries.delete(key);
+        changed = true;
+      }
       const atMs = entry.interruptedAtMs ?? entry.lastSeenAtMs ?? this.previousHeartbeatAtMs ?? now;
       const isStale = now - (entry.markedAtMs || entry.startedAtMs || 0) > staleMs;
       const sideEffectClass = classifyWorkSideEffect(entry);
@@ -582,7 +659,8 @@ export function recoverInterruptedRuns(
   const staleMs = opts.staleMs ?? DEFAULT_STALE_MS;
 
   const ledger = opts.ledger ?? new PendingWorkLedger(db);
-  const previousWork = ledger.collectPreviousBootInterrupted(now, staleMs);
+  const previousWork = ledger.collectPreviousBootInterrupted(now, staleMs, true);
+  const awaitingHandoff = new Set<PendingWorkEntry>();
   const itemsByAgent = new Map<string, typeof previousWork>();
   for (const item of previousWork) {
     const arr = itemsByAgent.get(item.entry.agentId) ?? [];
@@ -632,6 +710,7 @@ export function recoverInterruptedRuns(
       }
     }
     const interruptedToolSummaries: string[] = [];
+    let unsafeDanglingCall = false;
     for (const e of recentSlice) {
       if (e.kind !== 'tool-call') continue;
       const tc = e as {
@@ -646,6 +725,10 @@ export function recoverInterruptedRuns(
       const isRunning = tc.status === 'running';
       const missingResult = Boolean(toolCallId) && !resultToolCallIds.has(toolCallId);
       if (!isRunning && !missingResult) continue;
+      // Legacy rows can predate the journal or the first progress update.
+      if (classifyWorkSideEffect({ lastActivity: tc.name, toolCallCount: 1 }) !== 'read-only') {
+        unsafeDanglingCall = true;
+      }
 
       if (tc.id) {
         const tcUpdated = db.updateTranscriptEntry(ag.id, {
@@ -702,7 +785,19 @@ export function recoverInterruptedRuns(
       .get(ag.id) as { kind: string } | undefined;
     const needsTurnEnded = !latestLifecycleRow || latestLifecycleRow.kind !== 'turn-ended';
 
-    const resumable = (items ?? []).filter((item) => item.noticeType === 'interrupted');
+    // Progress is published after a tool returns. A crash during the very first
+    // side effect can therefore leave a misleading 'read-only' ledger entry.
+    // Check the durable intent independently, including the no-ledger fallback.
+    const interrupted = (items ?? []).filter((item) => item.noticeType === 'interrupted');
+    const unsafe = unsafeDanglingCall || interrupted.some((item) =>
+      !item.autoRedispatchRecommended ||
+      hasUnresolvedToolIntent(db.db, ag.id, item.entry.requestId ??
+        (item.entry.kind === 'subagent' ? item.entry.workId : undefined)) ||
+      hasUnresolvedToolIntent(db.db, ag.id, item.entry.workId)) ||
+      (!items && hasUnresolvedToolIntent(db.db, ag.id));
+    // A resume combines the entire conversation, so a safe sibling must not
+    // implicitly re-dispatch a blocked action in the same recovery prompt.
+    const resumable = unsafe ? [] : interrupted;
     let resumeCandidate: {
       userId: string;
       prompt: string;
@@ -743,7 +838,7 @@ export function recoverInterruptedRuns(
             interruptedEntries: resumable.map((i) => i.entry),
           };
         }
-      } else if (!items) {
+      } else if (!items && !unsafe) {
         // Fallback when process crashed with is_running=1 before ledger flush
         const recentTail = db.getTranscriptTail(ag.id, undefined, 100).entries.filter(
           (e) => !(e as { branched?: boolean }).branched,
@@ -799,9 +894,9 @@ export function recoverInterruptedRuns(
         : updated;
 
     if (needsTurnEnded) {
-      const suffix = crashLoopBlocked
-        ? `\n\nAuto-resume skipped after ${maxResumeAttempts} attempts.`
-        : '';
+      const suffix = unsafe
+        ? '\n\nAuto-resume blocked. Verify the outcome of previous actions before retrying.'
+        : crashLoopBlocked ? `\n\nAuto-resume skipped after ${maxResumeAttempts} attempts.` : '';
       const errorText = notes
         ? `Host restarted while run was in progress:\n${notes.join('\n\n')}${suffix}`
         : `Host restarted while run was in progress${suffix}`;
@@ -829,6 +924,7 @@ export function recoverInterruptedRuns(
     }
 
     if (resumeCandidate && opts.resumeAgent) {
+      for (const entry of resumeCandidate.interruptedEntries) awaitingHandoff.add(entry);
       void Promise.resolve(
         opts.resumeAgent({
           agentId: ag.id,
@@ -842,5 +938,6 @@ export function recoverInterruptedRuns(
     recoveredAgentIds.add(ag.id);
   }
 
+  ledger.finishRecovery(previousWork.map(({ entry }) => entry).filter((entry) => !awaitingHandoff.has(entry)));
   return recoveredAgentIds.size;
 }

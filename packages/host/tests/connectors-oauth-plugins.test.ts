@@ -54,6 +54,73 @@ async function bootServer(fetchImpl?: FetchLike) {
 }
 
 describe('Connectors OAuth 2.1 DCR, Composio Gateway, Native Executors, Plugin Hot Reload & Chat Auth Card', () => {
+  it('keeps custom MCP auth and headers private across edits and hides tools after a 401 until a successful retest', async () => {
+    const calls: Array<{ method: string; token: string | null; key: string | null }> = [];
+    let rejectMethod = 'tools/call';
+    const { server, adminToken } = await bootServer(async (_url, init) => {
+      expect(init.redirect).toBe('error');
+      const { method } = JSON.parse(String(init.body));
+      const headers = new Headers(init.headers);
+      calls.push({ method, token: headers.get('authorization'), key: headers.get('x-api-key') });
+      if (method === rejectMethod) return new Response('do-not-echo', { status: 401 });
+      return jsonResponse({ jsonrpc: '2.0', result: { tools: [{ name: 'private_echo' }] } });
+    });
+    const save = async (method: 'POST' | 'PATCH', fields: Record<string, unknown>) => {
+      const res = await fetch(`${server.url}/local/connectors${method === 'PATCH' ? '/private-mcp' : ''}`, {
+        method, headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(fields),
+      });
+      expect(res.ok).toBe(true);
+      expect(await res.text()).not.toMatch(/secret-|do-not-echo/);
+    };
+    const manager = server.connectors;
+    await save('POST', {
+      id: 'private-mcp', name: 'Private MCP', url: 'https://mcp.example.org', kind: 'mcp-http',
+      auth: { bearerToken: 'secret-token' }, config: { headers: { 'X-API-Key': 'secret-key' } },
+    });
+    await save('PATCH', { name: 'Renamed', config: { note: 'retained' } });
+    expect(JSON.stringify(manager.exportPackage('private-mcp'))).not.toContain('secret-');
+    expect(JSON.stringify(server.db.db.prepare('SELECT config_json, auth_json FROM connectors WHERE id = ?').get('private-mcp'))).not.toContain('secret-');
+    expect((await manager.testConnector('private-mcp')).ok).toBe(true);
+    expect(manager.findToolOwner('private_echo')).not.toBeNull();
+    const failed = await manager.executeTool('private-mcp', 'private_echo', {});
+    expect(failed).toMatchObject({ isError: true, output: { code: 'AUTH_REQUIRED' } });
+    expect(JSON.stringify(failed)).not.toContain('do-not-echo');
+    expect(manager.getConnector('private-mcp')?.status).toBe('auth-required');
+    expect(manager.findToolOwner('private_echo')).toBeNull();
+    await manager.executeTool('private-mcp', 'private_echo', {});
+    expect((await manager.listResources('private-mcp')).isError).toBe(true);
+    expect(calls.map((c) => c.method)).toEqual(['initialize', 'tools/list', 'tools/call']);
+    expect(calls.every((c) => c.token === 'Bearer secret-token' && c.key === 'secret-key')).toBe(true);
+
+    rejectMethod = 'initialize';
+    expect(await manager.testConnector('private-mcp')).toMatchObject({ ok: false, status: 'auth-required' });
+    expect(calls).toHaveLength(4); // A rejected initialize must not fall through to tools/list.
+    await save('PATCH', { headers: { 'X-API-Key': 'secret-new-key' } });
+    expect(manager.findToolOwner('private_echo')).toBeNull();
+    rejectMethod = '';
+    expect((await manager.testConnector('private-mcp')).ok).toBe(true);
+    expect(manager.findToolOwner('private_echo')).not.toBeNull();
+    expect(calls.at(-1)).toMatchObject({ token: 'Bearer secret-token', key: 'secret-new-key' });
+
+    rejectMethod = 'initialize';
+    await save('PATCH', { auth: { bearerToken: 'secret-replacement' } });
+    const before = calls.length;
+    expect(await manager.executeTool('private-mcp', 'private_echo', {})).toMatchObject({ isError: true, output: { code: 'AUTH_REQUIRED' } });
+    expect(calls.slice(before)).toEqual([{ method: 'initialize', token: 'Bearer secret-replacement', key: 'secret-new-key' }]);
+    expect(manager.findToolOwner('private_echo')).toBeNull();
+    rejectMethod = '';
+    await save('PATCH', { url: '   ' });
+    expect(await manager.testConnector('private-mcp')).toMatchObject({ ok: false, status: 'auth-required' });
+    expect(manager.findToolOwner('private_echo')).toBeNull();
+    await save('PATCH', { url: 'https://mcp.example.org', auth: { apiKey: 'secret-api-key' } });
+    expect((await manager.testConnector('private-mcp')).ok).toBe(true);
+    expect(calls.at(-1)).toMatchObject({ token: 'Bearer secret-api-key', key: 'secret-new-key' });
+    await save('PATCH', { headers: { authorization: 'Basic secret-authorization' } });
+    await manager.executeTool('private-mcp', 'private_echo', {});
+    expect(calls.at(-1)?.token).toBe('Basic secret-authorization');
+  });
+
   it('returns setup_required without silently installing connector when OAuth is not configured', async () => {
     const mockFetch: FetchLike = async () => new Response('not found', { status: 404 });
     const { server, adminToken } = await bootServer(mockFetch);

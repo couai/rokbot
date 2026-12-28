@@ -59,6 +59,7 @@ fun WidgetStyleSubpage(
     var style by remember { mutableStateOf(WidgetDeckStore.loadStyle(context)) }
     var previewSize by remember { mutableStateOf(WidgetPreviewSize.MEDIUM_4X2) }
     var previewDarkBackdrop by remember { mutableStateOf(colors.isDark) }
+    var previewRotationStep by remember { mutableIntStateOf(0) }
     var placedCount by remember { mutableIntStateOf(RokBotSmartWidgetReceiver.getPlacedWidgetCount(context)) }
     var showManualPinSheet by remember { mutableStateOf(false) }
 
@@ -71,7 +72,7 @@ fun WidgetStyleSubpage(
         placedCount = RokBotSmartWidgetReceiver.getPlacedWidgetCount(context)
     }
 
-    val previewSnapshot = remember(homeState.agents, homeState.hostSettings.pinnedAgentIds, isZh) {
+    val basePreviewSnapshot = remember(homeState.agents, homeState.hostSettings.pinnedAgentIds, isZh) {
         val stored = WidgetDeckStore.load(context)
         if (stored != null && stored.isPaired && stored.items.size >= 2) {
             stored
@@ -83,6 +84,10 @@ fun WidgetStyleSubpage(
             )
             if (local.isPaired && local.items.size >= 2) local else WidgetStylePalette.samplePreviewSnapshot(isZh)
         }
+    }
+    val canRotatePreview = basePreviewSnapshot.items.size >= 2 && basePreviewSnapshot.items.firstOrNull()?.tier != "attention"
+    val previewSnapshot = remember(basePreviewSnapshot, previewRotationStep, canRotatePreview) {
+        if (canRotatePreview) basePreviewSnapshot.withRotation(previewRotationStep, manual = true) else basePreviewSnapshot
     }
 
     fun updateStyle(next: WidgetStyleConfig) {
@@ -193,13 +198,27 @@ fun WidgetStyleSubpage(
                                 snapshot = previewSnapshot,
                                 style = style,
                                 palette = palette,
-                                isZh = isZh
+                                isZh = isZh,
+                                onCycleHero = if (canRotatePreview) {
+                                    {
+                                        haptics.tick()
+                                        previewRotationStep = (previewRotationStep + 1) % minOf(3, basePreviewSnapshot.items.size)
+                                    }
+                                } else null
                             )
                             WidgetPreviewSize.COMPACT_4X1 -> WidgetPreview4x1(
                                 hero = hero,
                                 style = style,
                                 palette = palette,
-                                isZh = isZh
+                                isZh = isZh,
+                                rotationIndex = previewSnapshot.rotationIndex,
+                                rotationTotal = if (canRotatePreview) minOf(3, basePreviewSnapshot.items.size) else 1,
+                                onCycleHero = if (canRotatePreview) {
+                                    {
+                                        haptics.tick()
+                                        previewRotationStep = (previewRotationStep + 1) % minOf(3, basePreviewSnapshot.items.size)
+                                    }
+                                } else null
                             )
                             WidgetPreviewSize.SMALL_2X2 -> WidgetPreview2x2(
                                 items = previewSnapshot.wallItems,
@@ -515,8 +534,8 @@ fun WidgetStyleSubpage(
                 )
                 InsetDivider()
                 WidgetStyleToggleRow(
-                    title = tr("空闲时自动轮换", "Auto-Rotate When Idle"),
-                    subtitle = tr("无紧急待办时温和轮转前 3 个推荐 Bot", "Gently rotate top 3 Bots when nothing is urgent"),
+                    title = tr("自动轮换焦点卡片", "Auto-Rotate Focus Card"),
+                    subtitle = tr("多任务并行或空闲时自动轮换，也可轻触卡片指示点手动切换", "Rotates top Bots when multitasking or idle; tap dots on widget to switch anytime"),
                     checked = style.autoRotate,
                     onCheckedChange = { updateStyle(style.copy(autoRotate = it)) }
                 )
@@ -655,11 +674,49 @@ private fun ManualGuideStep(num: Int, text: String) {
 }
 
 @Composable
+private fun WidgetPreviewRotationControl(
+    rotationIndex: Int,
+    rotationTotal: Int,
+    palette: WidgetResolvedPalette,
+    onClick: () -> Unit
+) {
+    if (rotationTotal < 2) return
+    val safeIdx = rotationIndex.coerceIn(0, rotationTotal - 1)
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(palette.tileBgArgb))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 7.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        for (i in 0 until rotationTotal) {
+            val active = i == safeIdx
+            Box(
+                modifier = Modifier
+                    .width(if (active) 10.dp else 4.dp)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(Color(if (active) palette.textPrimaryArgb else palette.textMutedArgb))
+            )
+        }
+        Text(
+            text = "›",
+            color = Color(palette.textSecondaryArgb),
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
+
+@Composable
 private fun WidgetPreview4x2(
     snapshot: WidgetDeckSnapshot,
     style: WidgetStyleConfig,
     palette: WidgetResolvedPalette,
-    isZh: Boolean
+    isZh: Boolean,
+    onCycleHero: (() -> Unit)? = null
 ) {
     val hero = snapshot.resolvedHero ?: return
     val quickJump = snapshot.resolvedQuickJump
@@ -713,7 +770,7 @@ private fun WidgetPreview4x2(
                         maxLines = 1
                     )
                     Text(
-                        text = hero.localizedReason(isZh),
+                        text = hero.displayReason(isZh),
                         color = previewStatusColor(hero.statusKind, palette),
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
@@ -722,7 +779,7 @@ private fun WidgetPreview4x2(
                 }
                 if (style.showPreview) {
                     Text(
-                        text = hero.preview,
+                        text = hero.displayPreview(isZh),
                         color = Color(palette.textSecondaryArgb),
                         fontSize = if (isCompact) 12.sp else 12.5.sp,
                         lineHeight = 16.sp,
@@ -730,6 +787,14 @@ private fun WidgetPreview4x2(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+            }
+            if (onCycleHero != null && snapshot.items.size >= 2) {
+                WidgetPreviewRotationControl(
+                    rotationIndex = snapshot.rotationIndex,
+                    rotationTotal = minOf(3, snapshot.items.size),
+                    palette = palette,
+                    onClick = onCycleHero
+                )
             }
             if (style.showVoiceButton && hero.voiceEnabled) {
                 Box(
@@ -811,7 +876,10 @@ private fun WidgetPreview4x1(
     hero: WidgetDeckItem,
     style: WidgetStyleConfig,
     palette: WidgetResolvedPalette,
-    isZh: Boolean
+    isZh: Boolean,
+    rotationIndex: Int = 0,
+    rotationTotal: Int = 1,
+    onCycleHero: (() -> Unit)? = null
 ) {
     val isCompact = style.isCompact
     val cardBg by animateColorAsState(Color(palette.cardBgArgb), tween(180), label = "w41Card")
@@ -856,7 +924,7 @@ private fun WidgetPreview4x1(
                     maxLines = 1
                 )
                 Text(
-                    text = hero.localizedReason(isZh),
+                    text = hero.displayReason(isZh),
                     color = previewStatusColor(hero.statusKind, palette),
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.Medium,
@@ -865,13 +933,21 @@ private fun WidgetPreview4x1(
             }
             if (style.showPreview) {
                 Text(
-                    text = hero.preview,
+                    text = hero.displayPreview(isZh),
                     color = Color(palette.textSecondaryArgb),
                     fontSize = 12.sp,
                     maxLines = if (isCompact) 1 else 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
+        }
+        if (onCycleHero != null && rotationTotal >= 2) {
+            WidgetPreviewRotationControl(
+                rotationIndex = rotationIndex,
+                rotationTotal = rotationTotal,
+                palette = palette,
+                onClick = onCycleHero
+            )
         }
         if (style.showVoiceButton && hero.voiceEnabled) {
             Box(

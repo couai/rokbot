@@ -1,11 +1,15 @@
+import { randomUUID } from 'node:crypto';
 import dns from 'node:dns';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
-import { buildCodexOAuthHeaders } from '../kernel/model-catalog.js';
+import { Readable } from 'node:stream';
+import { buildCodexOAuthHeaders, classifyModelModality } from '../kernel/model-catalog.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import { fetchWithTransientRetry, retryTransientAsync } from '../util/fetch-retry.js';
-import { isBlockedIpv4, isBlockedIpv6 } from './link-preview.js';
+import { isBlockedIpv4, isBlockedIpv6, isBlockedWebDnsAddress } from './link-preview.js';
 import {
   deriveMediaEndpointForProvider,
   detectMediaProviderKind,
@@ -20,49 +24,59 @@ import {
   parseSampleRateHeader,
 } from './voice-stream-audio.js';
 
-export type ExternalOAuthResolver = (accountId: string) => Promise<{
+export type ExternalOAuthResolver = (
+  accountId: string,
+  opts?: { forceRefresh?: boolean },
+) => Promise<{
   token: string;
   oauthProviderId: string;
   chatgptAccountId?: string | null;
 }>;
 
-const oauthResolvers = new Map<string, ExternalOAuthResolver>();
-
-export function registerExternalOAuthResolver(dataDir: string, resolver: ExternalOAuthResolver): void {
-  oauthResolvers.set(path.resolve(dataDir), resolver);
+// Registrations belong to live servers, independent of cached configuration files.
+// A replacement may start before its predecessor stops, in either teardown order.
+function resolverRegistry<T>() {
+  const byDir = new Map<string, Array<{ token: symbol; resolver: T }>>();
+  return {
+    register(dataDir: string, resolver: T): symbol {
+      const key = path.resolve(dataDir);
+      const entries = byDir.get(key) ?? [];
+      const token = Symbol();
+      entries.push({ token, resolver });
+      byDir.set(key, entries);
+      return token;
+    },
+    unregister(dataDir: string, token: symbol): void {
+      const key = path.resolve(dataDir);
+      const entries = byDir.get(key);
+      if (!entries) return;
+      const index = entries.findIndex((entry) => entry.token === token);
+      if (index !== -1) entries.splice(index, 1);
+      if (!entries.length) byDir.delete(key);
+    },
+    get(dataDir: string): T | undefined {
+      return byDir.get(path.resolve(dataDir))?.at(-1)?.resolver;
+    },
+  };
 }
 
-export function unregisterExternalOAuthResolver(dataDir: string): void {
-  oauthResolvers.delete(path.resolve(dataDir));
-}
-
-function getExternalOAuthResolver(dataDir: string): ExternalOAuthResolver | undefined {
-  return oauthResolvers.get(path.resolve(dataDir));
-}
+const oauthResolvers = resolverRegistry<ExternalOAuthResolver>();
+export const registerExternalOAuthResolver = oauthResolvers.register;
+export const unregisterExternalOAuthResolver = oauthResolvers.unregister;
+const getExternalOAuthResolver = oauthResolvers.get;
 
 export interface ExternalAdminMediaResolver {
   getVoiceConfig(): VoiceFileConfig | null;
   getSpeechConfig(): SpeechFileConfig | null;
   getMediaConfig(fileFallback: MediaFileConfig | null): MediaFileConfig | null;
   getWebServicesConfig(fileFallback: WebServicesFileConfig | null): WebServicesFileConfig | null;
+  getCodexDriverModel?(providerId?: string): string | null;
 }
 
-const adminMediaResolvers = new Map<string, ExternalAdminMediaResolver>();
-
-export function registerExternalAdminMediaResolver(
-  dataDir: string,
-  resolver: ExternalAdminMediaResolver,
-): void {
-  adminMediaResolvers.set(path.resolve(dataDir), resolver);
-}
-
-export function unregisterExternalAdminMediaResolver(dataDir: string): void {
-  adminMediaResolvers.delete(path.resolve(dataDir));
-}
-
-function getExternalAdminMediaResolver(dataDir: string): ExternalAdminMediaResolver | undefined {
-  return adminMediaResolvers.get(path.resolve(dataDir));
-}
+const adminMediaResolvers = resolverRegistry<ExternalAdminMediaResolver>();
+export const registerExternalAdminMediaResolver = adminMediaResolvers.register;
+export const unregisterExternalAdminMediaResolver = adminMediaResolvers.unregister;
+const getExternalAdminMediaResolver = adminMediaResolvers.get;
 
 interface CachedJsonEntry<T> {
   mtimeMs: number;
@@ -1963,13 +1977,16 @@ export async function generateMediaImageDirect(opts: {
 
   let authToken = provider.apiKey?.trim() || '';
   let chatgptAccountId: string | null = null;
+  const oauthResolver =
+    !authToken && provider.oauthAccountId
+      ? (opts.resolveOAuthToken ?? (opts.dataDir ? getExternalOAuthResolver(opts.dataDir) : undefined))
+      : undefined;
   if (!authToken && provider.oauthAccountId) {
-    const resolver = opts.resolveOAuthToken ?? (opts.dataDir ? getExternalOAuthResolver(opts.dataDir) : undefined);
-    if (!resolver) {
+    if (!oauthResolver) {
       return { ok: false, error: 'OAuth token resolver unavailable' };
     }
     try {
-      const resolved = await resolver(provider.oauthAccountId);
+      const resolved = await oauthResolver(provider.oauthAccountId);
       authToken = resolved.token;
       chatgptAccountId = resolved.chatgptAccountId ?? null;
     } catch (err) {
@@ -2091,66 +2108,133 @@ export async function generateMediaImageDirect(opts: {
     if (!authToken) {
       return { ok: false, error: 'OAuth token missing for chatgpt-codex-images' };
     }
-    try {
-      const resp = await fetchWithTransientRetry(
+    const rawModel = (opts.model || '').trim() || 'gpt-image-1';
+    const cleanModel = rawModel.replace(/^codex\//i, '').trim() || 'gpt-image-1';
+    const isImageOnlyModel = classifyModelModality(cleanModel) === 'image';
+    const paramDriver =
+      (typeof opts.parameters?.responsesModel === 'string' && opts.parameters.responsesModel.trim()) ||
+      (typeof opts.parameters?.driverModel === 'string' && opts.parameters.driverModel.trim()) ||
+      '';
+    const resolverDriver = !isImageOnlyModel
+      ? ''
+      : ((opts.dataDir ? getExternalAdminMediaResolver(opts.dataDir)?.getCodexDriverModel?.(provider.id) : null) || '');
+    const primaryResponsesModel = !isImageOnlyModel ? cleanModel : (paramDriver || resolverDriver || 'gpt-5.4');
+    const imageToolModel = isImageOnlyModel ? cleanModel : undefined;
+
+    const buildCodexHeaders = (tok: string, acctId: string | null): Record<string, string> => {
+      const out: Record<string, string> = {};
+      if (provider.headers) {
+        for (const [hk, hv] of Object.entries(provider.headers)) {
+          const low = hk.toLowerCase();
+          if (
+            low === 'accept' ||
+            low === 'authorization' ||
+            low === 'content-type' ||
+            low === 'session-id' ||
+            low === 'session_id' ||
+            low === 'x-client-request-id'
+          ) {
+            continue;
+          }
+          out[hk] = hv;
+        }
+      }
+      out['Content-Type'] = 'application/json';
+      Object.assign(
+        out,
+        buildCodexOAuthHeaders(tok, acctId, {
+          stream: true,
+          sessionId: randomUUID(),
+          clientRequestId: randomUUID(),
+        }),
+      );
+      return out;
+    };
+
+    const sendCodexImageRequest = async (responsesModel: string, includeToolModel: boolean) =>
+      await fetchWithTransientRetry(
         fetchFn,
         `${base}/responses`,
         {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...buildCodexOAuthHeaders(authToken, chatgptAccountId, { stream: true }),
-            ...(provider.headers ?? {}),
-          },
+          headers: buildCodexHeaders(authToken, chatgptAccountId),
           body: JSON.stringify({
-            model: 'gpt-5.4',
+            model: responsesModel,
             store: false,
             stream: true,
             instructions: 'Generate the requested image using the image_generation tool.',
             input: [{ role: 'user', content: opts.prompt }],
-            tools: [{ type: 'image_generation', ...(opts.size ? { size: opts.size } : {}) }],
+            tools: [
+              {
+                type: 'image_generation',
+                ...(includeToolModel && imageToolModel ? { model: imageToolModel } : {}),
+                ...(opts.size ? { size: opts.size } : {}),
+              },
+            ],
           }),
           signal,
         },
-        { delaysMs: [350, 1000], signal },
+        { delaysMs: [350], signal },
       );
+
+    try {
+      let curResponsesModel = primaryResponsesModel;
+      let includeToolModel = Boolean(imageToolModel);
+      let resp = await sendCodexImageRequest(curResponsesModel, includeToolModel);
+
+      if (resp.status === 401 && oauthResolver && provider.oauthAccountId && !signal.aborted) {
+        await resp.body?.cancel?.().catch(() => {});
+        try {
+          const refreshed = await oauthResolver(provider.oauthAccountId, { forceRefresh: true });
+          if (refreshed.token) {
+            authToken = refreshed.token;
+            chatgptAccountId = refreshed.chatgptAccountId ?? chatgptAccountId;
+            resp = await sendCodexImageRequest(curResponsesModel, includeToolModel);
+          }
+        } catch {
+          // keep original 401 response
+        }
+      }
+
+      if (resp.status === 400 && !signal.aborted) {
+        const detail400 = await readErrorSnippet(resp);
+        if (includeToolModel && /model/i.test(detail400) && /tool|unknown|unrecognized|unsupported|extra_forbidden/i.test(detail400)) {
+          includeToolModel = false;
+          resp = await sendCodexImageRequest(curResponsesModel, false);
+        } else if (
+          isImageOnlyModel &&
+          /model|invalid_model|not found|does not exist|unsupported/i.test(detail400)
+        ) {
+          const nextModel = curResponsesModel !== 'gpt-5.4' ? 'gpt-5.4' : cleanModel;
+          if (nextModel && nextModel !== curResponsesModel) {
+            curResponsesModel = nextModel;
+            if (nextModel === cleanModel) includeToolModel = false;
+            resp = await sendCodexImageRequest(curResponsesModel, includeToolModel);
+          } else {
+            return { ok: false, status: 400, error: detail400 ? `Image HTTP 400: ${detail400}` : 'Image HTTP 400' };
+          }
+        } else {
+          return { ok: false, status: 400, error: detail400 ? `Image HTTP 400: ${detail400}` : 'Image HTTP 400' };
+        }
+      }
+
       if (!resp.ok) {
         const detail = await readErrorSnippet(resp);
         return { ok: false, status: resp.status, error: detail ? `Image HTTP ${resp.status}: ${detail}` : `Image HTTP ${resp.status}` };
       }
-      const sseText = await resp.text();
-      let b64Result = '';
-      for (const line of sseText.split(/\r?\n/)) {
-        if (!line.startsWith('data:')) continue;
-        const dataStr = line.slice(5).trim();
-        if (!dataStr || dataStr === '[DONE]') continue;
-        try {
-          const ev = JSON.parse(dataStr) as {
-            type?: string;
-            result?: string;
-            item?: { type?: string; result?: string };
-            response?: { output?: Array<{ type?: string; result?: string }> };
-          };
-          if (ev.item?.type === 'image_generation_call' && typeof ev.item.result === 'string' && ev.item.result.trim()) {
-            b64Result = ev.item.result.trim();
-          } else if (ev.type?.includes('image_generation_call') && typeof ev.result === 'string' && ev.result.trim()) {
-            b64Result = ev.result.trim();
-          } else if (Array.isArray(ev.response?.output)) {
-            for (const out of ev.response.output) {
-              if (out?.type === 'image_generation_call' && typeof out.result === 'string' && out.result.trim()) {
-                b64Result = out.result.trim();
-              }
-            }
-          }
-        } catch {
-          // ignore non-JSON SSE lines
-        }
-      }
-      if (b64Result) {
-        const buffer = Buffer.from(b64Result, 'base64');
+
+      const parsedSse = await readCodexImageSseStream(resp, signal);
+      if (parsedSse.b64Result) {
+        const buffer = Buffer.from(parsedSse.b64Result, 'base64');
         if (buffer.length > 0) {
           return { ok: true, buffer, mimeType: detectImageMime(buffer), model: opts.model, providerId: provider.id };
         }
+      }
+      if (parsedSse.sseError) {
+        return { ok: false, error: `Codex image generation failed: ${parsedSse.sseError}` };
+      }
+      if (parsedSse.assistantText) {
+        return { ok: false, error: `Codex responses stream returned no image payload: ${parsedSse.assistantText}` };
       }
       return { ok: false, error: 'Codex responses stream returned no image payload' };
     } catch (err) {
@@ -2228,6 +2312,7 @@ export async function generateMediaImageWithResult(
   opts: {
     prompt: string;
     size?: string;
+    timeoutMs?: number;
     signal?: AbortSignal;
     fetchImpl?: FetchLike;
     resolveOAuthToken?: ExternalOAuthResolver;
@@ -2268,17 +2353,28 @@ export async function generateMediaImageWithResult(
       ]
     : eligibleModels;
 
+  const totalBudgetMs = opts.timeoutMs ?? 100_000;
+  const deadlineMs = Date.now() + totalBudgetMs;
   let lastError = 'Image generation failed';
-  for (const model of ordered) {
+  for (let i = 0; i < ordered.length; i++) {
+    const model = ordered[i]!;
     const provider = providersById.get(model.providerId);
     if (!provider) continue;
+    if (opts.signal?.aborted) break;
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 1000) break;
+    const remainingCandidates = ordered.length - i;
+    const attemptTimeoutMs =
+      remainingCandidates <= 1
+        ? Math.min(90_000, remainingMs)
+        : Math.min(75_000, Math.max(25_000, Math.floor(remainingMs * 0.7)));
     const res = await generateMediaImageDirect({
       provider,
       model: model.model,
       prompt: opts.prompt,
       size: opts.size,
       parameters: model.parameters,
-      timeoutMs: 45_000,
+      timeoutMs: attemptTimeoutMs,
       signal: opts.signal,
       fetchImpl: opts.fetchImpl,
       resolveOAuthToken: opts.resolveOAuthToken,
@@ -2290,6 +2386,146 @@ export async function generateMediaImageWithResult(
     lastError = res.error;
   }
   return { ok: false, configured: true, error: lastError };
+}
+
+async function readCodexImageSseStream(
+  resp: Response,
+  signal: AbortSignal,
+): Promise<{ b64Result: string; sseError?: string; assistantText?: string }> {
+  let b64Result = '';
+  let sseError = '';
+  let assistantText = '';
+  let shouldStop = false;
+
+  const handleLine = (line: string) => {
+    if (!line.startsWith('data:')) return;
+    const dataStr = line.slice(5).trim();
+    if (!dataStr) return;
+    if (dataStr === '[DONE]') {
+      shouldStop = true;
+      return;
+    }
+    try {
+      const ev = JSON.parse(dataStr) as {
+        type?: string;
+        result?: string;
+        b64_json?: string;
+        delta?: string;
+        message?: string;
+        error?: { message?: string };
+        item?: { type?: string; result?: string; b64_json?: string; status?: string; error?: { message?: string } };
+        response?: {
+          status?: string;
+          error?: { message?: string };
+          output?: Array<{ type?: string; result?: string; b64_json?: string; status?: string; error?: { message?: string } }>;
+        };
+      };
+      if (ev.item?.type === 'image_generation_call') {
+        const itemB64 = typeof ev.item.result === 'string' && ev.item.result.trim()
+          ? ev.item.result.trim()
+          : typeof ev.item.b64_json === 'string' && ev.item.b64_json.trim()
+            ? ev.item.b64_json.trim()
+            : '';
+        if (itemB64) b64Result = itemB64;
+        if (ev.item.status === 'failed' && ev.item.error?.message) {
+          sseError = ev.item.error.message;
+        }
+      }
+      if (ev.type?.includes('image_generation_call') && !ev.type.includes('partial_image')) {
+        const evB64 = typeof ev.result === 'string' && ev.result.trim()
+          ? ev.result.trim()
+          : typeof ev.b64_json === 'string' && ev.b64_json.trim()
+            ? ev.b64_json.trim()
+            : '';
+        if (evB64) b64Result = evB64;
+      }
+      if (Array.isArray(ev.response?.output)) {
+        for (const out of ev.response.output) {
+          if (out?.type === 'image_generation_call') {
+            const outB64 = typeof out.result === 'string' && out.result.trim()
+              ? out.result.trim()
+              : typeof out.b64_json === 'string' && out.b64_json.trim()
+                ? out.b64_json.trim()
+                : '';
+            if (outB64) b64Result = outB64;
+            if (out.status === 'failed' && out.error?.message) {
+              sseError = out.error.message;
+            }
+          }
+        }
+      }
+      if (ev.type === 'response.output_text.delta' && typeof ev.delta === 'string' && assistantText.length < 300) {
+        assistantText += ev.delta;
+      }
+      if (ev.type === 'error') {
+        sseError = ev.error?.message || ev.message || sseError || 'Codex stream error';
+        shouldStop = true;
+      } else if (ev.type === 'response.failed' || ev.response?.status === 'failed') {
+        sseError = ev.response?.error?.message || ev.error?.message || sseError || 'Codex response failed';
+        shouldStop = true;
+      } else if (ev.type === 'response.completed' || ev.type === 'response.done') {
+        shouldStop = true;
+      }
+    } catch {
+      // ignore non-JSON SSE lines
+    }
+  };
+
+  if (!resp.body || typeof resp.body.getReader !== 'function') {
+    const sseText = await resp.text();
+    for (const line of sseText.split(/\r?\n/)) {
+      handleLine(line);
+      if (shouldStop) break;
+    }
+    return {
+      b64Result,
+      ...(sseError ? { sseError } : {}),
+      ...(assistantText.trim() ? { assistantText: assistantText.trim().slice(0, 300) } : {}),
+    };
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  try {
+    while (!shouldStop && !signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        buffer += decoder.decode(value, { stream: true });
+        let nlIdx = buffer.indexOf('\n');
+        while (nlIdx !== -1) {
+          const line = buffer.slice(0, nlIdx).replace(/\r$/, '');
+          buffer = buffer.slice(nlIdx + 1);
+          handleLine(line);
+          if (shouldStop) break;
+          nlIdx = buffer.indexOf('\n');
+        }
+      }
+    }
+    buffer += decoder.decode();
+    if (!shouldStop && buffer) {
+      for (const line of buffer.split(/\r?\n/)) {
+        handleLine(line);
+        if (shouldStop) break;
+      }
+    }
+  } finally {
+    if (shouldStop) {
+      await reader.cancel().catch(() => {});
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+
+  return {
+    b64Result,
+    ...(sseError ? { sseError } : {}),
+    ...(assistantText.trim() ? { assistantText: assistantText.trim().slice(0, 300) } : {}),
+  };
 }
 
 export async function generateMediaImage(
@@ -3080,7 +3316,48 @@ export async function runWebSearch(
   return lastRes;
 }
 
-async function assertSafePublicUrl(rawUrl: string, skipDns: boolean): Promise<URL> {
+// A second DNS lookup in fetch() would allow rebinding after validation. Keep the
+// original URL for Host and TLS, and use only this hop's checked answers on retries.
+function pinnedWebGet(addresses: dns.LookupAddress[]): FetchLike {
+  return async (url, init) => {
+    const transport = url.startsWith('https:') ? https : http;
+    const requestHeaders: http.OutgoingHttpHeaders = { 'Accept-Encoding': 'gzip, deflate' };
+    new Headers(init.headers).forEach((value, key) => {
+      requestHeaders[key] = value;
+    });
+    const res = await new Promise<http.IncomingMessage>((resolve, reject) => {
+      transport.get(
+        url,
+        {
+          agent: false,
+          signal: init.signal ?? undefined,
+          headers: requestHeaders,
+          lookup: (_host, options, cb) => {
+            if (options.all) cb(null, addresses);
+            else cb(null, addresses[0]!.address, addresses[0]!.family);
+          },
+        },
+        resolve,
+      ).on('error', reject);
+    });
+    const status = res.statusCode ?? 502;
+    const headers = new Headers();
+    if (res.headers.location) headers.set('location', res.headers.location);
+    if (res.headers['content-type']) headers.set('content-type', res.headers['content-type']);
+    if (status >= 300 || status === 204 || status === 205) {
+      res.destroy();
+      return new Response(null, { status, headers });
+    }
+    const encoding = res.headers['content-encoding']?.toLowerCase();
+    const body = Readable.toWeb(res) as ReadableStream<Uint8Array<ArrayBuffer>>;
+    return new Response(
+      encoding === 'gzip' || encoding === 'deflate' ? body.pipeThrough(new DecompressionStream(encoding)) : body,
+      { status, headers },
+    );
+  };
+}
+
+async function assertSafePublicUrl(rawUrl: string, fetchImpl?: FetchLike): Promise<{ url: URL; get: FetchLike }> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -3093,10 +3370,12 @@ async function assertSafePublicUrl(rawUrl: string, skipDns: boolean): Promise<UR
   if (parsed.username || parsed.password) {
     throw new Error('URLs with embedded credentials are not allowed');
   }
-  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
   if (
     !host ||
+    host.endsWith('.') ||
     host === 'localhost' ||
+    host.endsWith('.localhost') ||
     host.endsWith('.local') ||
     host.endsWith('.internal') ||
     host === 'metadata' ||
@@ -3111,18 +3390,15 @@ async function assertSafePublicUrl(rawUrl: string, skipDns: boolean): Promise<UR
   if (ipVer === 6 && isBlockedIpv6(host)) {
     throw new Error(`Blocked private IPv6 address: ${host}`);
   }
-  if (ipVer === 0 && !skipDns) {
-    const addrs = await dns.promises.lookup(host, { all: true });
-    for (const a of addrs) {
-      if (a.family === 4 && isBlockedIpv4(a.address)) {
-        throw new Error(`Blocked resolved private IPv4 address for ${host}`);
-      }
-      if (a.family === 6 && isBlockedIpv6(a.address)) {
-        throw new Error(`Blocked resolved private IPv6 address for ${host}`);
-      }
-    }
+  // A custom transport owns resolution (e.g. offline fixtures). Always pin native requests.
+  if (ipVer === 0 && (!fetchImpl || fetchImpl === globalThis.fetch)) {
+    const addrs = await dns.promises.lookup(parsed.hostname, { all: true });
+    if (!addrs.length) throw new Error(`Unable to resolve host: ${host}`);
+    const blocked = addrs.find(isBlockedWebDnsAddress);
+    if (blocked) throw new Error(`Blocked resolved private IPv${blocked.family} address for ${host}`);
+    return { url: parsed, get: pinnedWebGet(addrs) };
   }
-  return parsed;
+  return { url: parsed, get: fetchImpl ?? globalThis.fetch };
 }
 
 function htmlToCleanText(html: string): { title: string; text: string } {
@@ -3153,13 +3429,14 @@ export async function runWebFetch(
   maxChars = 20_000,
   fetchImpl?: FetchLike,
 ): Promise<{ ok: boolean; url: string; title?: string; content: string; truncated?: boolean; error?: string }> {
-  let targetUrl: URL;
+  let target: { url: URL; get: FetchLike };
   try {
-    targetUrl = await assertSafePublicUrl(rawUrl, Boolean(fetchImpl));
+    target = await assertSafePublicUrl(rawUrl, fetchImpl);
   } catch (err) {
     return { ok: false, url: rawUrl, content: '', error: err instanceof Error ? err.message : String(err) };
   }
 
+  const targetUrl = target.url;
   const fetchFn: FetchLike = fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
   const cfg = readWebServicesConfig(dataDir);
   const provider = resolveWebProvider(cfg, 'fetch');
@@ -3202,12 +3479,12 @@ export async function runWebFetch(
   }
 
   try {
-    let current = targetUrl;
+    let current = target;
     let resp: Response | null = null;
     for (let hops = 0; hops < 4; hops++) {
       resp = await fetchWithTransientRetry(
-        fetchFn,
-        current.toString(),
+        current.get,
+        current.url.toString(),
         {
           method: 'GET',
           headers: {
@@ -3222,13 +3499,13 @@ export async function runWebFetch(
       if (resp.status >= 300 && resp.status < 400) {
         const loc = resp.headers.get('location');
         if (!loc) break;
-        current = await assertSafePublicUrl(new URL(loc, current).toString(), Boolean(fetchImpl));
+        current = await assertSafePublicUrl(new URL(loc, current.url).toString(), fetchImpl);
         continue;
       }
       break;
     }
     if (!resp || !resp.ok) {
-      return { ok: false, url: current.toString(), content: '', error: `HTTP ${resp?.status ?? 0}` };
+      return { ok: false, url: current.url.toString(), content: '', error: `HTTP ${resp?.status ?? 0}` };
     }
     const ct = (resp.headers.get('content-type') ?? '').toLowerCase();
     const raw = (await resp.text()).slice(0, 1024 * 1024);
@@ -3236,7 +3513,7 @@ export async function runWebFetch(
     const truncated = text.length > maxChars;
     return {
       ok: true,
-      url: current.toString(),
+      url: current.url.toString(),
       ...(title ? { title } : {}),
       content: text.slice(0, maxChars),
       truncated,

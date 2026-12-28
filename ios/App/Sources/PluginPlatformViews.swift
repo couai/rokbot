@@ -200,8 +200,7 @@ struct PluginSlotRenderer: View {
             }
             .frame(minWidth: compact ? RokBotSize.circleButton : nil, minHeight: RokBotSize.circleButton, maxHeight: RokBotSize.circleButton)
             .padding(.horizontal, compact ? 0 : 10)
-            .background(.ultraThinMaterial)
-            .background(p.bgGlass.opacity(0.65))
+            .background(p.isDark ? Color(rokHex: "#1F1F1F").opacity(0.94) : Color.white.opacity(0.95))
             .clipShape(Capsule())
             .overlay(Capsule().stroke(p.borderSubtle, lineWidth: RokBotSize.border))
             .shadow(color: p.shadowAmbient, radius: 6, y: 2)

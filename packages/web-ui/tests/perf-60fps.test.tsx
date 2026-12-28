@@ -5,6 +5,8 @@ import { useRosterStore } from '@/stores/roster-store';
 import { useChatStore, syncRosterFromTranscriptEntry } from '@/stores/chat-store';
 import { syncUnreadBadge, resetUnreadBadgeMemoForTests } from '@/stores/sse-coordinator';
 import { RokBotLivingAvatar } from '@/components/common/LivingAvatar';
+import { formatChatDividerTime, formatExactClock } from '@/lib/i18n';
+import { installAutoHideScrollbars } from '@/lib/auto-hide-scrollbars';
 import type { AgentSummary } from '@rokbot/protocol';
 
 const makeAgent = (id: string, overrides: Partial<AgentSummary> = {}): AgentSummary => ({
@@ -109,11 +111,43 @@ describe('Web UI 60fps perf guards', () => {
     expect(container.querySelector('.rok-living-breathe-idle')).toBeNull();
     expect(container.querySelector('.rok-orb-core-drift')).toBeNull();
     expect(container.querySelector('.rok-orb-satellite-active')).toBeNull();
+    expect(container.querySelector('.rok-orb-satellite')).not.toBeNull();
+    expect(container.querySelector('.rok-orb-satellite-static')).not.toBeNull();
 
     const active = render(
       <RokBotLivingAvatar id="work-bot" name="Work" size={40} livingState="working" avatarStyle="orb" />,
     );
     expect(active.container.querySelector('.rok-avatar-wiggle')).not.toBeNull();
     expect(active.container.querySelector('.rok-living-breathe')).not.toBeNull();
+  });
+
+  it('caches Intl.DateTimeFormat output and skips auto-hide scrollbars on coarse touch devices', () => {
+    const ts = Date.UTC(2026, 5, 15, 9, 30);
+    expect(formatExactClock(ts, 'UTC')).toBe('09:30');
+    expect(formatExactClock(ts, 'UTC')).toBe('09:30');
+    expect(formatChatDividerTime(ts, 'en', 'UTC')).toContain('09:30');
+
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes('pointer: coarse'),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    try {
+      const cleanup = installAutoHideScrollbars(100);
+      const el = document.createElement('div');
+      document.body.appendChild(el);
+      el.dispatchEvent(new Event('scroll', { bubbles: false }));
+      expect(el.classList.contains('rok-scrolling')).toBe(false);
+      cleanup();
+      el.remove();
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
   });
 });

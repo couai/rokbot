@@ -367,14 +367,32 @@ public final class BotDetailViewModel {
     }
 
     public func toggleMemoryLearnEnabled(_ enabled: Bool) async {
+        await updateMemoryPolicy(learnEnabled: enabled)
+    }
+
+    public func updateMemoryPolicy(
+        learnEnabled: Bool? = nil,
+        sharedMemoryAccess: String? = nil,
+        externalProviderEnabled: Bool? = nil
+    ) async {
         do {
-            let confirmed = try await http.setAgentMemoryLearnEnabled(agentId: agentId, learnEnabled: enabled)
-            memoryDocument.learnEnabled = confirmed
-            session.showToast(
-                confirmed
-                    ? L10n.t("已开启自动记忆提炼", "Auto-extraction enabled")
-                    : L10n.t("已关闭自动记忆提炼", "Auto-extraction paused")
+            let policy = try await http.updateAgentMemoryPolicy(
+                agentId: agentId,
+                learnEnabled: learnEnabled,
+                sharedMemoryAccess: sharedMemoryAccess,
+                externalProviderEnabled: externalProviderEnabled
             )
+            memoryDocument.policy = policy
+            memoryDocument.learnEnabled = policy.learnEnabled
+            if learnEnabled != nil {
+                session.showToast(
+                    policy.learnEnabled
+                        ? L10n.t("已开启自动记忆提炼", "Auto-extraction enabled")
+                        : L10n.t("已关闭自动记忆提炼", "Auto-extraction paused")
+                )
+            } else {
+                session.showToast(L10n.t("记忆策略已更新", "Memory policy updated"))
+            }
         } catch {
             memoryError = error.localizedDescription
             session.showToast(error.localizedDescription)

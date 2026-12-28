@@ -7,25 +7,27 @@
  */
 
 import { createHash } from 'node:crypto';
+import type Database from 'better-sqlite3';
+import { MAX_COMPLETED_CALLS, openToolJournal, type ToolJournalRecord } from '../../storage/repos/tool-journal.js';
+export type { ToolJournalEntryState, ToolJournalRecord } from '../../storage/repos/tool-journal.js';
 
 export interface ToolJournalStorage {
-  getJsonScope<T>(scope: string, fallback: T): T;
-  setJsonScope(scope: string, value: unknown): void;
+  readonly db: Database.Database;
 }
 
-export type ToolJournalEntryState = 'intent' | 'deferred' | 'completed';
+export class ToolJournalPersistenceError extends Error {
+  readonly code = 'TOOL_JOURNAL_PERSISTENCE_FAILED';
+  readonly executionStatus: 'not_executed' | 'unknown';
+  readonly automaticReplayBlocked: boolean;
 
-export interface ToolJournalRecord<T = unknown> {
-  version: 1;
-  conversationId: string;
-  turnId: string;
-  toolCallId: string;
-  toolName: string;
-  fingerprint: string;
-  state: ToolJournalEntryState;
-  startedAtMs: number;
-  completedAtMs?: number;
-  result?: T;
+  constructor(readonly phase: 'intent' | 'completed' | 'deferred', cause: unknown) {
+    super(phase === 'intent'
+      ? 'Failed to persist tool intent. The tool was not executed.'
+      : 'Failed to persist tool outcome. Verify the external state before retrying.', { cause });
+    this.name = 'ToolJournalPersistenceError';
+    this.executionStatus = phase === 'intent' ? 'not_executed' : 'unknown';
+    this.automaticReplayBlocked = phase !== 'intent';
+  }
 }
 
 export interface UnknownOutcomeResult {
@@ -39,14 +41,11 @@ export type ToolJournalRunResult<T> =
   | { status: 'replayed'; value: T }
   | { status: 'unknown'; value: UnknownOutcomeResult };
 
-const JOURNAL_SCOPE = 'tool_execution_journal';
-const MAX_JOURNAL_ENTRIES = 1000;
-
 function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalize);
   if (value && typeof value === 'object') {
     const rec = value as Record<string, unknown>;
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null);
     for (const k of Object.keys(rec).sort()) {
       if (rec[k] !== undefined) out[k] = canonicalize(rec[k]);
     }
@@ -70,57 +69,70 @@ function unknownOutcome(reason: string): UnknownOutcomeResult {
   };
 }
 
-export class ToolExecutionJournal {
-  private readonly entries = new Map<string, ToolJournalRecord>();
-  private readonly active = new Map<string, Promise<unknown>>();
-
-  constructor(private readonly storage?: ToolJournalStorage) {
-    if (storage) {
-      try {
-        const persisted = storage.getJsonScope<Record<string, ToolJournalRecord>>(JOURNAL_SCOPE, {});
-        for (const [k, v] of Object.entries(persisted)) {
-          if (v && v.version === 1 && v.fingerprint) {
-            this.entries.set(k, v);
-          }
-        }
-      } catch {
-        // start empty if scope unreadable
+// Explicit no-storage mode is useful for standalone engine consumers. Never
+// switch to it in response to a failed durable read or write.
+function memoryJournal(): ReturnType<typeof openToolJournal> {
+  const entries = new Map<string, ToolJournalRecord>();
+  const completed = new Set<string>();
+  const key = (r: ToolJournalRecord) => JSON.stringify([r.conversationId, r.turnId, r.toolCallId]);
+  return {
+    get: (...ids) => entries.get(JSON.stringify(ids)),
+    claim(record) {
+      const id = key(record);
+      const current = entries.get(id);
+      if (current && (current.state !== 'deferred' || current.fingerprint !== record.fingerprint)) return current;
+      entries.set(id, record);
+      return undefined;
+    },
+    settle(record) {
+      const id = key(record);
+      entries.set(id, record);
+      if (record.state !== 'completed') return;
+      completed.add(id);
+      if (completed.size > MAX_COMPLETED_CALLS) {
+        const oldest = completed.values().next().value!;
+        completed.delete(oldest);
+        entries.delete(oldest);
       }
-    }
-  }
+    },
+    clear(conversationId) {
+      let removed = 0;
+      for (const id of completed) {
+        if (entries.get(id)?.conversationId === conversationId) {
+          completed.delete(id);
+          entries.delete(id);
+          removed++;
+        }
+      }
+      return removed;
+    },
+  };
+}
 
-  private keyFor(conversationId: string, turnId: string, toolCallId: string): string {
-    return `${conversationId}\0${turnId}\0${toolCallId}`;
-  }
+export class ToolExecutionJournal {
+  private readonly rows: ReturnType<typeof openToolJournal>;
+  private readonly active = new Map<string, Promise<ToolJournalRunResult<unknown>>>();
 
-  private persist(): void {
-    if (!this.storage) return;
-    while (this.entries.size > MAX_JOURNAL_ENTRIES) {
-      const oldest = this.entries.keys().next().value;
-      if (oldest === undefined) break;
-      this.entries.delete(oldest);
-    }
-    try {
-      this.storage.setJsonScope(JOURNAL_SCOPE, Object.fromEntries(this.entries));
-    } catch {
-      // non-fatal persistence failure
-    }
+  constructor(storage?: ToolJournalStorage) {
+    this.rows = storage ? openToolJournal(storage.db) : memoryJournal();
   }
 
   getRecord(conversationId: string, turnId: string, toolCallId: string): ToolJournalRecord | undefined {
-    return this.entries.get(this.keyFor(conversationId, turnId, toolCallId));
+    return this.rows.get(conversationId, turnId, toolCallId);
   }
 
+  /** Unresolved effects and pending approvals outlive ordinary conversation cleanup. */
   clearForConversation(conversationId: string): number {
-    let removed = 0;
-    for (const [key, rec] of [...this.entries.entries()]) {
-      if (rec.conversationId === conversationId) {
-        this.entries.delete(key);
-        removed++;
-      }
+    return this.rows.clear(conversationId);
+  }
+
+  private settle(record: ToolJournalRecord): void {
+    try {
+      this.rows.settle(record);
+    } catch (cause) {
+      // The committed intent still blocks replay, including after process death.
+      throw new ToolJournalPersistenceError(record.state === 'deferred' ? 'deferred' : 'completed', cause);
     }
-    if (removed > 0) this.persist();
-    return removed;
   }
 
   async run<T>(params: {
@@ -133,90 +145,62 @@ export class ToolExecutionJournal {
     isDeferred?: (err: unknown) => boolean;
     execute: () => Promise<T>;
   }): Promise<ToolJournalRunResult<T>> {
-    const key = this.keyFor(params.conversationId, params.turnId, params.toolCallId);
-    const fingerprint = computeToolFingerprint(params.toolName, params.args);
-    const activeKey = `${key}:${fingerprint}`;
-
-    if (this.active.has(activeKey)) {
-      const value = (await this.active.get(activeKey)) as T;
-      return { status: 'replayed', value };
+    const { conversationId, turnId, toolCallId, toolName } = params;
+    const fingerprint = computeToolFingerprint(toolName, params.args);
+    const activeKey = JSON.stringify([conversationId, turnId, toolCallId, fingerprint]);
+    const running = this.active.get(activeKey);
+    if (running) {
+      // Wait for durable settlement too. A failed completion cannot look like
+      // success to a concurrent caller that shared the original tool invocation.
+      const result = await running;
+      return result.status === 'unknown' ? result : { status: 'replayed', value: result.value as T };
     }
 
-    const existing = this.entries.get(key);
+    const intent: ToolJournalRecord = {
+      version: 1, conversationId, turnId, toolCallId, toolName, fingerprint,
+      state: 'intent', startedAtMs: Date.now(),
+    };
+    let existing: ToolJournalRecord | undefined;
+    try {
+      existing = this.rows.claim(intent);
+    } catch (cause) {
+      throw new ToolJournalPersistenceError('intent', cause);
+    }
     if (existing) {
       if (existing.fingerprint !== fingerprint) {
-        return {
-          status: 'unknown',
-          value: unknownOutcome('This tool-call ID already belongs to different arguments.'),
-        };
+        return { status: 'unknown', value: unknownOutcome('This tool-call ID already belongs to different arguments.') };
       }
       if (existing.state === 'completed') {
+        const result = existing.result as UnknownOutcomeResult | undefined;
+        if (result?.executionStatus === 'unknown' && result.automaticReplayBlocked === true) {
+          return { status: 'unknown', value: result };
+        }
         return { status: 'replayed', value: existing.result as T };
       }
-      if (existing.state === 'intent') {
-        return {
-          status: 'unknown',
-          value: unknownOutcome('A prior execution started but has no durable completed result.'),
-        };
-      }
-      // state === 'deferred': atomically claim resume by transitioning to 'intent'.
-      this.entries.set(key, { ...existing, state: 'intent', startedAtMs: Date.now() });
-      this.persist();
-    } else {
-      if (params.signal?.aborted) {
-        const res = unknownOutcome('Cancellation was observed before invoking the tool body.');
-        this.entries.set(key, {
-          version: 1,
-          conversationId: params.conversationId,
-          turnId: params.turnId,
-          toolCallId: params.toolCallId,
-          toolName: params.toolName,
-          fingerprint,
-          state: 'completed',
-          startedAtMs: Date.now(),
-          completedAtMs: Date.now(),
-          result: res,
-        });
-        this.persist();
-        return { status: 'unknown', value: res };
-      }
-      this.entries.set(key, {
-        version: 1,
-        conversationId: params.conversationId,
-        turnId: params.turnId,
-        toolCallId: params.toolCallId,
-        toolName: params.toolName,
-        fingerprint,
-        state: 'intent',
-        startedAtMs: Date.now(),
-      });
-      this.persist();
+      return { status: 'unknown', value: unknownOutcome('A prior execution started but has no durable completed result.') };
     }
 
-    const op = params.execute();
+    const op = Promise.resolve().then(async (): Promise<ToolJournalRunResult<T>> => {
+      if (params.signal?.aborted) {
+        const value = unknownOutcome('Cancellation was observed before invoking the tool body.');
+        this.settle({ ...intent, state: 'completed', completedAtMs: Date.now(), result: value });
+        return { status: 'unknown', value };
+      }
+      let value: T;
+      try {
+        value = await params.execute();
+      } catch (err) {
+        // Only a recognized pre-execution pause can be explicitly resumed.
+        // Other failures may follow an outward effect, so keep the intent.
+        this.settle({ ...intent, state: params.isDeferred?.(err) ? 'deferred' : 'intent' });
+        throw err;
+      }
+      this.settle({ ...intent, state: 'completed', completedAtMs: Date.now(), result: value });
+      return { status: 'executed', value };
+    });
     this.active.set(activeKey, op);
     try {
-      const value = await op;
-      const cur = this.entries.get(key);
-      if (cur) {
-        this.entries.set(key, {
-          ...cur,
-          state: 'completed',
-          completedAtMs: Date.now(),
-          result: value,
-        });
-        this.persist();
-      }
-      return { status: 'executed', value };
-    } catch (err) {
-      if (params.isDeferred?.(err)) {
-        const cur = this.entries.get(key);
-        if (cur) {
-          this.entries.set(key, { ...cur, state: 'deferred' });
-          this.persist();
-        }
-      }
-      throw err;
+      return await op;
     } finally {
       this.active.delete(activeKey);
     }

@@ -15,6 +15,7 @@ API_KEY_ID="${APPLE_API_KEY:-Q94W878YZC}"
 API_ISSUER="${APPLE_API_ISSUER:-79acf4f0-670c-4152-a7cd-9467e671b1c9}"
 BUNDLE_ID="${ROKBOT_IOS_BUNDLE_ID:-dev.rokbot.app}"
 EXPORT_ONLY="${ROKBOT_EXPORT_ONLY:-0}"
+VALIDATE_FIRST="${ROKBOT_VALIDATE_FIRST:-0}"
 PROFILE_PATH="${ROKBOT_IOS_PROFILE_PATH:-}"
 PROFILE_UUID="${ROKBOT_IOS_PROFILE_UUID:-}"
 WIDGET_PROFILE_PATH="${ROKBOT_IOS_WIDGET_PROFILE_PATH:-}"
@@ -29,6 +30,7 @@ while [ $# -gt 0 ]; do
     --signing-zip) SIGNING_ZIP="$2"; shift 2 ;;
     --bundle-id) BUNDLE_ID="$2"; shift 2 ;;
     --export-only) EXPORT_ONLY=1; shift ;;
+    --validate-first) VALIDATE_FIRST=1; shift ;;
     --profile-path) PROFILE_PATH="$2"; shift 2 ;;
     --profile-uuid) PROFILE_UUID="$2"; shift 2 ;;
     --widget-profile-path) WIDGET_PROFILE_PATH="$2"; shift 2 ;;
@@ -38,7 +40,7 @@ while [ $# -gt 0 ]; do
     --signing-identity) SIGNING_IDENTITY="$2"; shift 2 ;;
     --keychain) KEYCHAIN_PATH="$2"; shift 2 ;;
     *)
-      echo "Usage: $0 [--signing-zip PATH] [--bundle-id ID] [--export-only] [--profile-path PATH] [--profile-uuid UUID] [--widget-profile-path PATH] [--widget-profile-uuid UUID] [--widget-bundle-id ID] [--app-group ID] [--signing-identity ID] [--keychain PATH]" >&2
+      echo "Usage: $0 [--signing-zip PATH] [--bundle-id ID] [--export-only] [--validate-first] [--profile-path PATH] [--profile-uuid UUID] [--widget-profile-path PATH] [--widget-profile-uuid UUID] [--widget-bundle-id ID] [--app-group ID] [--signing-identity ID] [--keychain PATH]" >&2
       exit 2
       ;;
   esac
@@ -328,12 +330,16 @@ EOF
   ls -lh "$OUT_PATH"
 
   if [ "$EXPORT_ONLY" != "1" ]; then
-    echo "==> Validating IPA with altool..."
-    API_PRIVATE_KEYS_DIR="$TMPD/private_keys" xcrun altool --validate-app \
-      -f "$OUT_PATH" \
-      -t ios \
-      --apiKey "$API_KEY_ID" \
-      --apiIssuer "$API_ISSUER"
+    if [ "$VALIDATE_FIRST" = "1" ]; then
+      echo "==> Validating IPA with altool..."
+      API_PRIVATE_KEYS_DIR="$TMPD/private_keys" xcrun altool --validate-app \
+        -f "$OUT_PATH" \
+        -t ios \
+        --apiKey "$API_KEY_ID" \
+        --apiIssuer "$API_ISSUER"
+    else
+      echo "==> Skipping standalone altool --validate-app (single-pass upload; pass --validate-first to enable)."
+    fi
     echo "==> Uploading IPA to TestFlight with altool..."
     API_PRIVATE_KEYS_DIR="$TMPD/private_keys" xcrun altool --upload-app \
       -f "$OUT_PATH" \

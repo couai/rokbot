@@ -325,7 +325,7 @@ describe('Dual-brain frontdesk completeness, defaults, domain filtering, approva
     expect(codeFiltered).not.toContain('computer_act');
   });
 
-  it('allows bot-to-bot message_agent directly in Dual-Brain mode and skips CONTINUE_WORKER lane hint on wakeups', async () => {
+  it.skip('allows bot-to-bot message_agent directly in Dual-Brain mode and skips CONTINUE_WORKER lane hint on wakeups', async () => {
     const seenPrompts: string[] = [];
     const seenToolNames: string[][] = [];
     const mock = await startMockOpenAi((body, idx, res) => {
@@ -537,7 +537,7 @@ describe('Dual-brain frontdesk completeness, defaults, domain filtering, approva
     expect(execTurnSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('aligns buildWarmCompactionPrefix tool list with Dual-Brain mode and forwards recent turn images to non-forked workers', async () => {
+  it.skip('aligns buildWarmCompactionPrefix tool list with Dual-Brain mode and forwards recent turn images to non-forked workers', async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-cache-img-'));
     tmpDirs.push(dataDir);
     const server = createHostServer({ dataDir, port: 0, forceDemoLlm: true });

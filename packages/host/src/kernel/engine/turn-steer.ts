@@ -17,6 +17,7 @@ import type { DecisionProvider } from '../providers/decision.js';
 export interface SteerMessage {
   text: string;
   entryId?: string;
+  pendingWorkKey?: string;
   atMs: number;
 }
 
@@ -37,6 +38,7 @@ export interface ActiveToolInfo {
 export interface ActiveTurnSnapshot {
   stepIndex: number;
   turnElapsedMs: number;
+  taskSummary?: string;
   activeTool: {
     toolCallId: string;
     toolName: string;
@@ -52,8 +54,10 @@ interface ActiveTurnSlot {
   handle: TurnSteerHandle;
   queue: SteerMessage[];
   preemptIdleSample?: () => boolean;
+  pivotStep?: () => void;
   stepIndex: number;
   startedAtMs: number;
+  taskSummary?: string;
   activeTool?: ActiveToolInfo;
 }
 
@@ -136,6 +140,80 @@ function isSimpleCommandPreview(cmd: string): boolean {
   return true;
 }
 
+const INTERNAL_PROMPT_PREFIX_RE =
+  /^\s*(?:\[(?:background command finished|system|message from|voice call|automation|reminder|heartbeat|tool|subagent)\b|<system\b)/i;
+const FORKED_HEADER_RE = /^\[Forked subagent task[^\]]*\]\s*/i;
+const ROUND_OR_STEP_HEADER_RE = /^(?:round\s+\d+(?:\s*\/\s*\d+)?|第\s*\d+\s*[轮步]|step\s*#?\d+)\s*(?:[·•:：—\-]\s*|\s+)/i;
+const POLITE_LEAD_IN_ZH_RE = /^(?:麻烦你?|请)?(?:能不能|可以|能否)?(?:再)?(?:帮我|给我|为我|请你|帮忙|我想让你)\s*/;
+const POLITE_LEAD_IN_EN_RE = /^(?:please\s+)?(?:could\s+you\s+|can\s+you\s+)?(?:help\s+me\s+|please\s+)/i;
+const CHITCHAT_ONLY_RE =
+  /^(?:你好|您好|在吗|在不在|好的?|嗯+|哦+|啊+|谢谢|多谢|辛苦了?|收到|行|可以|ok|okay|hi|hello|hey|thanks?|thx|got it|sure|yes|no|好的谢谢|没问题|知道了|明白)[。！!？?,.，\s]*$/i;
+const BARE_SCRIPT_INVOCATION_RE =
+  /^(?:\/(?:usr\/)?bin\/)?(?:bash|sh|zsh|dash|fish|python3?|node|tsx|ts-node|ruby|perl)\s+(?:-[a-zA-Z]*[ce]|\/c)\b/i;
+const RAW_TOOL_ID_RE = /^[a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+)+$/;
+
+/**
+ * Extracts a concise, user-facing natural-language task intent from a user prompt
+ * or worker prompt. Returns '' for internal system framing, status checks, bare
+ * shell invocations, raw tool IDs, or short greetings/acknowledgments.
+ */
+export function summarizeTaskIntent(raw: string, maxLen = 44): string {
+  const input = String(raw ?? '').trim();
+  if (!input) return '';
+  if (INTERNAL_PROMPT_PREFIX_RE.test(input)) return '';
+  if (isStatusCheckMessage(input)) return '';
+
+  let text = input
+    .replace(FORKED_HEADER_RE, '')
+    .replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, ' ')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/[*_~]+/g, '')
+    .replace(/^\s{0,3}(?:#{1,6}|>|[-*+])\s+/gm, '')
+    .trim();
+
+  // Take first non-empty line
+  const firstLine = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0 && !INTERNAL_PROMPT_PREFIX_RE.test(line));
+  if (!firstLine) return '';
+
+  text = firstLine.replace(/\s+/g, ' ').trim();
+  // Strip repeated round/step prefixes
+  for (let i = 0; i < 2; i++) {
+    const next = text.replace(ROUND_OR_STEP_HEADER_RE, '').trim();
+    if (next === text) break;
+    text = next;
+  }
+  // Take first meaningful sentence before sentence-ending punctuation
+  const sentenceMatch = text.match(/^([^。！？!?；;\n]{2,})/);
+  if (sentenceMatch?.[1]) {
+    text = sentenceMatch[1].trim();
+  }
+  // Strip polite lead-in wrappers
+  text = text
+    .replace(POLITE_LEAD_IN_ZH_RE, '')
+    .replace(POLITE_LEAD_IN_EN_RE, '')
+    .replace(/[。！!？?，,;；:：\s]+$/g, '')
+    .trim();
+
+  if (!text) return '';
+  if (CHITCHAT_ONLY_RE.test(text)) return '';
+  if (isStatusCheckMessage(text)) return '';
+  if (isBareShellToken(text) || BARE_SCRIPT_INVOCATION_RE.test(text)) return '';
+  if (RAW_TOOL_ID_RE.test(text)) return '';
+
+  const cjkCount = (text.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  if (cjkCount > 0 && text.replace(/\s+/g, '').length <= 2) return '';
+  if (cjkCount === 0 && text.length < 4) return '';
+
+  return scrubPreview(text, maxLen);
+}
+
 export function classifyShellCommandIntent(
   cmd: string,
   lang: 'zh' | 'en' = 'zh',
@@ -156,7 +234,16 @@ export function classifyShellCommandIntent(
     return isZh ? '编译构建' : 'Building project';
   }
   if (/\bgit\b/.test(lower)) {
+    if (/\bgit\s+(?:log|diff|show)\b/.test(lower)) {
+      return isZh ? '查阅代码变更' : 'Reviewing code changes';
+    }
+    if (/\bgit\s+(?:status|branch)\b/.test(lower)) {
+      return isZh ? '检查仓库状态' : 'Checking repo status';
+    }
     return isZh ? '执行 Git 操作' : 'Running Git operation';
+  }
+  if (/\b(?:sqlite3|psql|mysql)\b/.test(lower)) {
+    return isZh ? '查询数据' : 'Querying database';
   }
   if (/\b(?:grep|rg|ripgrep|find)\b/.test(lower)) {
     return isZh ? '检索代码与日志' : 'Searching files & logs';
@@ -164,11 +251,26 @@ export function classifyShellCommandIntent(
   if (/\b(?:curl|wget)\b/.test(lower)) {
     return isZh ? '请求网络接口' : 'Calling web API';
   }
+  if (/\b(?:ffmpeg|sips|pdftoppm|pdfinfo|canvas)\b/.test(lower)) {
+    return isZh ? '处理媒体与文档' : 'Processing media & docs';
+  }
+  if (/\b(?:cat|head|tail|wc|ls|du|df)\b/.test(lower)) {
+    return isZh ? '查看文件与日志' : 'Inspecting files & logs';
+  }
   if (/\b(?:diff|jq|awk|sed)\b/.test(lower)) {
     return isZh ? '比对与处理数据' : 'Processing data';
   }
   if (/\b(?:python3?|node|tsx|ts-node|ruby|perl)\b/.test(lower)) {
-    return isZh ? '运行脚本' : 'Running script';
+    if (/\b(?:test|spec|check|verify|assert)\b/.test(lower)) {
+      return isZh ? '运行测试' : 'Running tests';
+    }
+    if (/\b(?:build|release|publish|bundle|compile)\b/.test(lower)) {
+      return isZh ? '编译构建' : 'Building project';
+    }
+    if (/\b(?:fetch|http|requests|crawl|scrape|api|urllib)\b/.test(lower)) {
+      return isZh ? '获取网络数据' : 'Fetching web data';
+    }
+    return isZh ? '分析与处理数据' : 'Processing data';
   }
   return null;
 }
@@ -488,20 +590,26 @@ export function formatSemanticToolStep(
   return isZh ? '执行操作' : 'Running action';
 }
 
-const STATUS_CHECK_ZH_RE =
-  /^(?:现在|目前|请问|喂|嘿)?\s*(?:进展|进度|情况|测试|任务)?\s*(?:如何|怎么样|咋样|咋样了|怎么样了|好了吗|好了没|弄好了吗|做完了吗|搞定了吗|完成了吗|卡住了吗|卡了吗|还在跑吗|还在做吗|还在弄吗|在干嘛|在做什么|什么情况|跑到哪了|哪一步了|还要多久|多久)[？?！!。.\s]*$/i;
+// Match the whole utterance. A progress question followed by a new requirement
+// or a stop directive must still reach the normal steering path.
+const ZH_STATUS_LEAD = /^(?:(?:请问|喂|嘿)[，,]?)?你?(?:现在|目前|当前)?(?:任务|测试)?(?:进展|进度|情况)?/;
+const ZH_STEP_QUESTION = /^(?:哪一步了|(?:跑|做|进行|执行|处理)?到(?:哪(?:儿|里|一步)?|第几步)了?)$/;
+const ZH_PROGRESS_QUESTION =
+  /^(?:(?:(?:跑|做|进行|执行|处理)得)?(?:如何|怎么样|咋样)了?|好了吗|好了没|弄好了吗|做完了吗|搞定了吗|完成了吗|卡住了吗|卡了吗|还在跑吗|还在做吗|还在弄吗|在干嘛|在做什么|什么情况|还要多久|多久)$/;
 
-const STATUS_CHECK_EN_RE =
-  /^(?:status|progress|update|any updates?|how(?:'s| is) it going|how far along|are you done|done yet|still running|still working|stuck|what are you doing|eta)[?!.\s]*$/i;
+const EN_STATUS_QUESTION =
+  /^(?:status(?: update)?|progress(?: update)?|update|any (?:updates?|progress)|how(?:['’]s| is) it (?:going|coming along)|how far along(?: are (?:you|we))?|(?:what|which) step are (?:you|we) on(?: (?:now|right now))?|are you done(?: yet)?|done yet|(?:are you )?still (?:running|working)|stuck|what are you doing|eta)(?:,? please)?$/i;
 
-/**
- * Deterministic zero-LLM detector for short progress/status inquiries during an active turn.
- */
+/** Deterministic zero-LLM detector for short inquiries during an active turn. */
 export function isStatusCheckMessage(text: string): boolean {
   const s = String(text ?? '').trim();
-  if (!s || s.length > 48) return false;
-  if (s.includes('\n')) return false;
-  return STATUS_CHECK_ZH_RE.test(s) || STATUS_CHECK_EN_RE.test(s);
+  if (!s || s.length > 48 || /[\r\n]/.test(s)) return false;
+  const question = s.replace(/[？?！!。.\s]+$/, '');
+  if (/[\u4e00-\u9fff]/.test(question)) {
+    const core = question.replace(/\s+/g, '').replace(ZH_STATUS_LEAD, '');
+    return ZH_STEP_QUESTION.test(core) || ZH_PROGRESS_QUESTION.test(core);
+  }
+  return EN_STATUS_QUESTION.test(question.replace(/\s+/g, ' '));
 }
 
 const CANCEL_OR_REDIRECT_ZH_RE =
@@ -536,6 +644,8 @@ export function isPureStopOnlyMessage(text: string): boolean {
   return PURE_STOP_ONLY_ZH_RE.test(s) || PURE_STOP_ONLY_EN_RE.test(s);
 }
 
+/** Status bubbles expose only fixed activity vocabulary and numeric progress.
+ * The richer task-card label, tool arguments and previews can contain user data. */
 export function formatLiveStatusReply(
   snapshot: ActiveTurnSnapshot | null,
   incomingText: string,
@@ -551,26 +661,28 @@ export function formatLiveStatusReply(
   if (snapshot.activeTool) {
     const tool = snapshot.activeTool;
     const toolSec = Math.max(1, Math.round(tool.elapsedMs / 1000));
-    const detailPart = tool.detail ? (isZh ? `（\`${tool.detail}\`）` : ` (\`${tool.detail}\`)`) : '';
+    const activity = formatSemanticToolStep(tool.toolName, undefined, isZh ? 'zh' : 'en');
     return isZh
-      ? `还在执行中（第 ${step} 步）：正在运行 \`${tool.toolName}\`${detailPart}，该步骤已耗时 ${toolSec} 秒（本轮累计 ${turnSec} 秒）。完成后会继续汇报，如需中止当前步骤可以直接说「停」或「换方式」。`
-      : `Still running (step ${step}): executing \`${tool.toolName}\`${detailPart} — ${toolSec}s elapsed on this step (${turnSec}s total). I will report back when it finishes, or say "stop" / "try another way" to interrupt it immediately.`;
+      ? `第 ${step} 步，正在${activity}。这一步已用 ${toolSec} 秒，累计 ${turnSec} 秒。`
+      : `Main step ${step} · ${activity} (${toolSec}s on this step, ${turnSec}s total).`;
   }
   return isZh
-    ? `还在处理中（第 ${step} 步，本轮已耗时 ${turnSec} 秒），正在等待模型生成下一步。完成后会立刻回复你。`
-    : `Still working (step ${step}, ${turnSec}s elapsed), waiting for the next model response. I will reply as soon as it completes.`;
+    ? `第 ${step} 步，正在准备下一步，已用 ${turnSec} 秒。`
+    : `Main step ${step} · Preparing the next step (${turnSec}s elapsed).`;
 }
 
 export class TurnSteerController {
   private readonly slots = new Map<string, ActiveTurnSlot>();
 
-  registerTurn(agentId: string): TurnSteerHandle {
+  registerTurn(agentId: string, taskSummary?: string): TurnSteerHandle {
     const handle: TurnSteerHandle = { id: Symbol(`steer:${agentId}`) };
+    const cleanSummary = taskSummary?.trim() || undefined;
     this.slots.set(agentId, {
       handle,
       queue: [],
       stepIndex: 0,
       startedAtMs: Date.now(),
+      ...(cleanSummary ? { taskSummary: cleanSummary } : {}),
     });
     return handle;
   }
@@ -624,8 +736,35 @@ export class TurnSteerController {
     return {
       stepIndex: slot.stepIndex,
       turnElapsedMs: Math.max(0, now - slot.startedAtMs),
+      ...(slot.taskSummary ? { taskSummary: slot.taskSummary } : {}),
       activeTool,
     };
+  }
+
+  /** Keep messages in the slot while an asynchronous classification is in progress.
+   * A cancelling generation can transfer them until each is explicitly consumed. */
+  pending(agentId: string, handle: TurnSteerHandle): readonly SteerMessage[] {
+    const slot = this.slots.get(agentId);
+    return slot?.handle.id === handle.id ? slot.queue.slice() : [];
+  }
+
+  consume(agentId: string, handle: TurnSteerHandle, message: SteerMessage): boolean {
+    const slot = this.slots.get(agentId);
+    if (slot?.handle.id !== handle.id || slot.queue[0] !== message) return false;
+    slot.queue.shift();
+    return true;
+  }
+
+  setStepPivot(agentId: string, handle: TurnSteerHandle, pivot: () => void): void {
+    const slot = this.slots.get(agentId);
+    if (slot?.handle.id === handle.id) slot.pivotStep = pivot;
+  }
+
+  /** A redirect stops the entire sampled batch, including parallel reads and pending siblings. */
+  pivot(agentId: string): void {
+    const slot = this.slots.get(agentId);
+    if (slot?.pivotStep) slot.pivotStep();
+    else this.cancelActiveTool(agentId);
   }
 
   cancelActiveTool(agentId: string): boolean {
@@ -651,13 +790,14 @@ export class TurnSteerController {
   /** Enqueue a steer onto an active turn and preempt any idle model sample if possible. */
   trySteer(
     agentId: string,
-    msg: { text: string; entryId?: string },
+    msg: Omit<SteerMessage, 'atMs'>,
   ): { steered: boolean; preemptedIdleSample: boolean } {
     const slot = this.slots.get(agentId);
     if (!slot) return { steered: false, preemptedIdleSample: false };
     slot.queue.push({
       text: msg.text,
       ...(msg.entryId ? { entryId: msg.entryId } : {}),
+      ...(msg.pendingWorkKey ? { pendingWorkKey: msg.pendingWorkKey } : {}),
       atMs: Date.now(),
     });
     let preemptedIdleSample = false;

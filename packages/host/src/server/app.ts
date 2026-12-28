@@ -247,6 +247,8 @@ export class HostServer {
   readonly rpc: RpcRouter;
   readonly httpServer: http.Server;
 
+  private readonly oauthResolverToken: symbol;
+  private readonly mediaResolverToken: symbol;
   private readonly host: string;
   private readonly requestedPort: number;
   private readonly webDistDir: string;
@@ -306,13 +308,6 @@ export class HostServer {
     this.router.setMagpiePlugins(this.magpiePlugins);
     this.oauthQuota = new OAuthQuotaService(this.db, this.modelOAuth, opts.fetchImpl, this.magpiePlugins);
     this.providerPlugins = new ProviderPluginManager(this.db, opts.fetchImpl);
-    registerExternalOAuthResolver(this.db.dataDir, (accountId) =>
-      this.modelOAuth.resolveAccessTokenWithMeta(accountId),
-    );
-    registerExternalAdminMediaResolver(
-      this.db.dataDir,
-      buildExternalAdminMediaResolver(this.db),
-    );
     this.boxManager = new BoxManager(this.db, {
       boxMode: opts.boxMode,
       defaultExecUrl: opts.boxExecUrl,
@@ -431,6 +426,7 @@ export class HostServer {
           clientNonce: uuid(),
           prompt,
           recordHabit: false,
+          role: 'automation',
         });
       } else if (ag.isGroup) {
         const name = this.scheduler.getAutomation(agentId, automationId)?.name;
@@ -446,6 +442,7 @@ export class HostServer {
     this.kernel.setVoiceMainThreadNoticeHandler((notice) => this.voice.notifyMainThreadEvent(notice));
     this.kernel.tools.setHooks({
       transferVoiceCallFn: (p) => this.voice.transferCallForAgent(p),
+      endVoiceCallFn: (p) => this.voice.endCallForAgent(p),
       initiateIncomingCallFn: (p) => this.voice.initiateIncomingCall(p),
     });
     this.vnc = new VncProxy(this.boxManager, this.db);
@@ -780,6 +777,14 @@ export class HostServer {
       socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
       socket.destroy();
     });
+
+    this.oauthResolverToken = registerExternalOAuthResolver(this.db.dataDir, (accountId, opts) =>
+      this.modelOAuth.resolveAccessTokenWithMeta(accountId, opts),
+    );
+    this.mediaResolverToken = registerExternalAdminMediaResolver(
+      this.db.dataDir,
+      buildExternalAdminMediaResolver(this.db),
+    );
   }
 
   get port(): number {
@@ -893,14 +898,18 @@ export class HostServer {
           const recoveredAtMs = Date.now();
           const trigger = () => {
             if (!this.db.db.open || this.kernel.pendingWorkLedger.shuttingDown) return;
-            if (this.recoveryResumeDelayMs > 0) {
-              if (this.kernel.isAgentBusy(agentId)) return;
+            // A pending user admission is a durable obligation. Queue it even if
+            // another turn arrived while the recovery timer was outstanding.
+            if (this.recoveryResumeDelayMs > 0 && !interruptedEntries.some((e) => e.admitted)) {
               const newerUser = this.db.db
                 .prepare(
                   "SELECT 1 FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND kind = 'message' AND timestamp_ms > ? AND payload_json LIKE '%\"role\":\"user\"%' LIMIT 1",
                 )
                 .get(agentId, recoveredAtMs);
-              if (newerUser) return;
+              if (newerUser || this.kernel.isAgentBusy(agentId)) {
+                this.kernel.pendingWorkLedger.finishRecovery(interruptedEntries);
+                return;
+              }
             }
             console.log(
               `[rokbot-host] Resuming interrupted work for agent ${agentId} (attempt ${resumeAttempts}/${DEFAULT_MAX_RESUME_ATTEMPTS})`,
@@ -908,8 +917,9 @@ export class HostServer {
             void this.kernel.runHiddenTurn(agentId, userId, prompt, {
               role,
               resumeAttempts,
+              recoveredEntries: interruptedEntries,
               ...(groupSpeakerIds.length > 0 ? { groupSpeakerIds } : {}),
-            });
+            }).catch((err) => console.warn(`[rokbot-host] Failed to resume ${agentId}:`, err));
           };
           if (this.recoveryResumeDelayMs <= 0) {
             trigger();
@@ -967,8 +977,8 @@ export class HostServer {
     this.workbenchBridge.stop();
     await this.tailcat.close().catch(() => {});
     this.modelOAuth.close();
-    unregisterExternalOAuthResolver(this.db.dataDir);
-    unregisterExternalAdminMediaResolver(this.db.dataDir);
+    unregisterExternalOAuthResolver(this.db.dataDir, this.oauthResolverToken);
+    unregisterExternalAdminMediaResolver(this.db.dataDir, this.mediaResolverToken);
     this.workbenchRuntime.tunnelHub.closeAll();
     this.agyRuntime.tunnelHub.closeAll();
     this.agyRuntime.tailcatForwarder.closeAll();

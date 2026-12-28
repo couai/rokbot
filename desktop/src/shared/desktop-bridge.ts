@@ -265,6 +265,7 @@ export interface DesktopBootSnapshot {
     openAtLogin: boolean;
   };
   activeAccountId?: string | null;
+  systemLocales?: string[];
   windowRole?: 'main' | 'popout' | 'spotlight' | 'desktop-mount' | 'call-bar' | 'workbench-popout' | 'cua-indicator' | 'screen-pick-overlay' | 'floating-approval' | 'teach-bar' | 'teach-annotate';
   popoutAgentId?: string | null;
   popoutWorkbenchTabId?: string | null;
@@ -725,7 +726,7 @@ export interface RokBotDesktopBridge {
     setCuaIndicatorEnabled?(enabled: boolean): Promise<DesktopRuntimePreferences>;
     getOpenAtLogin?(): Promise<boolean>;
     setOpenAtLogin?(enabled: boolean): Promise<boolean>;
-    setLanguage?(lang: 'zh' | 'en'): Promise<'zh' | 'en'>;
+    setLanguage?(lang: string): Promise<string>;
     relaunchDesktop?(): Promise<void>;
     openHostAdmin?(): Promise<boolean>;
     openExternal(url: string): Promise<void>;

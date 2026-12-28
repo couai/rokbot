@@ -35,8 +35,10 @@ export class IdleCompactionScheduler {
   constructor(
     private readonly handlers: {
       isRunning: (agentId: string) => boolean;
-      getContextWindowTokens: (agentId: string) => number;
+      /** Null disables all scheduled work, including bloat-only micro-compaction. */
+      getContextWindowTokens: (agentId: string) => number | null;
       getMinIdleMs?: (agentId: string) => number;
+      hasMicroCompactableBloat?: (agentId: string) => boolean;
       compactAgent: (agentId: string, estimatedTokens: number) => Promise<boolean>;
     },
     config: Partial<IdleCompactionConfig> = {},
@@ -74,14 +76,17 @@ export class IdleCompactionScheduler {
     if (st.lastFailureAtMs > 0 && now - st.lastFailureAtMs < this.cfg.failureCooldownMs) {
       return false;
     }
-    const windowTokens = Math.max(
-      1_000,
-      opts.contextWindowTokens ?? this.handlers.getContextWindowTokens(agentId),
-    );
+    const window = opts.contextWindowTokens ?? this.handlers.getContextWindowTokens(agentId);
+    if (window === null) return false;
+    const windowTokens = Math.max(1_000, window);
     const pct = (st.estimatedTokens / windowTokens) * 100;
     const grewEnough = st.estimatedTokens - st.lastCompactedTokens >= this.cfg.minGrowthTokens;
     if (pct >= this.cfg.capPercent) return true;
     if (grewEnough && pct >= 55) {
+      const ttlIdleMs = Math.max(this.cfg.idleMs, this.handlers.getMinIdleMs?.(agentId) ?? 0);
+      return now - st.lastActivityAtMs >= ttlIdleMs;
+    }
+    if (this.handlers.hasMicroCompactableBloat?.(agentId)) {
       const ttlIdleMs = Math.max(this.cfg.idleMs, this.handlers.getMinIdleMs?.(agentId) ?? 0);
       return now - st.lastActivityAtMs >= ttlIdleMs;
     }

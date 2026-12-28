@@ -11,6 +11,7 @@ import {
 } from '@rokbot/protocol';
 import {
   formatSemanticToolStep,
+  summarizeTaskIntent,
   summarizeToolDetail,
 } from '../src/kernel/engine/turn-steer.js';
 import { buildWidgetDeck } from '../src/kernel/widget-deck.js';
@@ -105,6 +106,20 @@ describe('Unified Task Capsule, Smart Widget, and Live Activity', () => {
 
     const scrubbed = formatSemanticToolStep('box_exec', 'curl -H "Bearer secret-token-123"', 'zh');
     expect(scrubbed).not.toContain('secret-token-123');
+
+    // Never emit generic "运行脚本" / "Running script" for python/node commands
+    const pyStepZh = formatSemanticToolStep('box_exec', 'python3 scripts/analyze.py', 'zh');
+    expect(pyStepZh).not.toContain('运行脚本');
+    expect(pyStepZh).toContain('分析与处理数据');
+    const pyStepEn = formatSemanticToolStep('box_exec', 'python3 scripts/analyze.py', 'en');
+    expect(pyStepEn).not.toContain('Running script');
+
+    // Natural-language task intent extractor strips polite lead-ins & skips chitchat/scaffolding
+    expect(summarizeTaskIntent('请帮我排查安卓重复权限问题。')).toBe('排查安卓重复权限问题');
+    expect(summarizeTaskIntent('你好')).toBe('');
+    expect(summarizeTaskIntent('进度怎么样了？')).toBe('');
+    expect(summarizeTaskIntent('[Background command finished — status=completed]')).toBe('');
+    expect(summarizeTaskIntent('bash -lc "ls -la"')).toBe('');
   });
 
   it('recomputes activeProgress with priority needs_you > workers > goal > plan > live_step > tasks > null', async () => {
@@ -269,6 +284,26 @@ describe('Unified Task Capsule, Smart Widget, and Live Activity', () => {
     expect(Buffer.byteLength(JSON.stringify(payload), 'utf8')).toBeLessThanOrEqual(
       APNS_LIVE_ACTIVITY_MAX_BYTES,
     );
+
+    // Stale 42/42 completed ratio and goal round counters must never appear in Live Activity
+    const staleSnap = buildRunLiveActivitySnapshot({
+      agentId: 'rokbot',
+      agentName: 'RokBot',
+      summary: '排查安卓重复权限',
+      phase: 'tool',
+      done: 42,
+      total: 42,
+      open: 0,
+      goalRound: 3,
+      goalMaxRounds: 10,
+      isRunning: true,
+      startedAtMs: 1_700_000_000_000,
+    });
+    expect(staleSnap.progress).toBeUndefined();
+    expect(staleSnap.shortText).toBe('推进目标');
+    expect(staleSnap.shortText).not.toContain('42/42');
+    expect(staleSnap.shortText).not.toContain('3/10');
+    expect(staleSnap.badgeLabel).toBe('推进目标');
   });
 
   it('exposes getSessionProjection, cancelActiveTool, stopBackgroundJob, resolvePlanMode, controlAgentGoal RPCs', async () => {

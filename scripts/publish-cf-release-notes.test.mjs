@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { buildLocalizedNotesFields, patchManifestNotes } from './publish-cf-release.mjs';
+import {
+  buildLocalizedNotesFields,
+  isImmutableArtifactUpload,
+  parseArgs,
+  patchManifestNotes,
+  shouldSkipQueuedKey,
+} from './publish-cf-release.mjs';
 
 describe('publish-cf-release localized notes helpers', () => {
   it('builds bilingual manifest fields and uses Chinese notes for landing page', () => {
@@ -83,5 +89,71 @@ describe('publish-cf-release localized notes helpers', () => {
     assert.equal('releaseNotesZh' in cleared, false);
     assert.equal('releaseNotesEn' in cleared, false);
     assert.equal('releaseNotesByLocale' in cleared, false);
+  });
+});
+
+describe('publish-cf-release upload optimization flags & helpers', () => {
+  it('defaults to skipping latest/* copies and skipping existing immutable uploads', () => {
+    const defaults = parseArgs([]);
+    assert.equal(defaults.uploadLatestCopies, false);
+    assert.equal(defaults.skipExisting, true);
+
+    assert.equal(parseArgs(['--upload-latest-copies']).uploadLatestCopies, true);
+    assert.equal(parseArgs(['--upload-latest-copies', '--skip-latest-copies']).uploadLatestCopies, false);
+    assert.equal(parseArgs(['--force-upload']).skipExisting, false);
+    assert.equal(parseArgs(['--no-skip-existing']).skipExisting, false);
+    assert.equal(parseArgs(['--force-upload', '--skip-existing']).skipExisting, true);
+  });
+
+  it('skips latest/* keys unless --upload-latest-copies is enabled', () => {
+    assert.equal(shouldSkipQueuedKey('latest/RokBot-android-latest.apk', { uploadLatestCopies: false }), true);
+    assert.equal(shouldSkipQueuedKey('latest/RokBot-android-latest.apk', { uploadLatestCopies: true }), false);
+    assert.equal(shouldSkipQueuedKey('releases/android/v0.3.3/app.apk', { uploadLatestCopies: false }), false);
+    assert.equal(shouldSkipQueuedKey('android.json', { uploadLatestCopies: false }), false);
+  });
+
+  it('identifies immutable release and box artifacts accurately', () => {
+    assert.equal(
+      isImmutableArtifactUpload({
+        key: 'releases/android/v0.3.3/RokBot-android-v0.3.3-release-signed.apk',
+        cacheControl: 'public, max-age=31536000, immutable',
+      }),
+      true,
+    );
+    assert.equal(
+      isImmutableArtifactUpload({
+        key: 'box/0.3.3/rokbot-box-v0.3.3.tar.gz',
+        cacheControl: 'public, max-age=31536000, immutable',
+      }),
+      true,
+    );
+    assert.equal(
+      isImmutableArtifactUpload({
+        key: 'latest/RokBot-android-latest.apk',
+        cacheControl: 'public, max-age=300',
+      }),
+      false,
+    );
+    assert.equal(
+      isImmutableArtifactUpload({
+        key: 'android.json',
+        cacheControl: 'public, max-age=60, must-revalidate',
+      }),
+      false,
+    );
+    assert.equal(
+      isImmutableArtifactUpload({
+        key: 'assets/site/logo.png',
+        cacheControl: 'public, max-age=604800',
+      }),
+      false,
+    );
+    assert.equal(
+      isImmutableArtifactUpload({
+        key: 'install-host.sh',
+        cacheControl: 'public, max-age=300',
+      }),
+      false,
+    );
   });
 });

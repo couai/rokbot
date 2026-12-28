@@ -131,6 +131,13 @@ export function isBlockedIp(ip: string): boolean {
   return true;
 }
 
+/** Clash/Surge TUN uses 198.18.0.0/15 for DNS answers only. Never exempt literal URLs. */
+export function isBlockedWebDnsAddress({ address, family }: LookupAddress): boolean {
+  if (family !== net.isIP(address)) return true;
+  if (family === 4 && (address.startsWith('198.18.') || address.startsWith('198.19.'))) return false;
+  return isBlockedIp(address);
+}
+
 export function validatePreviewUrl(rawUrl: string): URL {
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed.length > 2048) {
@@ -406,12 +413,7 @@ export class LinkPreviewService {
       return null;
     }
     if (!addrs || addrs.length === 0) return null;
-    for (const a of addrs) {
-      // Allow Clash/Surge transparent proxy Fake-IP (198.18.0.0/15) for hostnames only;
-      // literal IP URLs in 198.18.0.0/15 are already rejected by isForbiddenHostname() above.
-      const isFakeIp = a.family === 4 && (a.address.startsWith('198.18.') || a.address.startsWith('198.19.'));
-      if (!isFakeIp && isBlockedIp(a.address)) return null;
-    }
+    if (addrs.some(isBlockedWebDnsAddress)) return null;
     return addrs[0]!;
   }
 

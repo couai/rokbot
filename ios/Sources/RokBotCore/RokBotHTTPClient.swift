@@ -3466,12 +3466,33 @@ public actor RokBotHTTPClient {
     }
 
     public func setAgentMemoryLearnEnabled(agentId: String, learnEnabled: Bool) async throws -> Bool {
+        let policy = try await updateAgentMemoryPolicy(agentId: agentId, learnEnabled: learnEnabled)
+        return policy.learnEnabled
+    }
+
+    public func updateAgentMemoryPolicy(
+        agentId: String,
+        learnEnabled: Bool? = nil,
+        sharedMemoryAccess: String? = nil,
+        externalProviderEnabled: Bool? = nil
+    ) async throws -> AgentMemoryPolicy {
+        var obj: [String: JSONValue] = [:]
+        if let learnEnabled { obj["learnEnabled"] = .bool(learnEnabled) }
+        if let sharedMemoryAccess { obj["sharedMemoryAccess"] = .string(sharedMemoryAccess) }
+        if let externalProviderEnabled { obj["externalProviderEnabled"] = .bool(externalProviderEnabled) }
         let resp = try await sendJSON(
             "PATCH",
             path: "/local/agents/\(urlEscaped(agentId))/memory/settings",
-            body: .object(["learnEnabled": .bool(learnEnabled)])
+            body: .object(obj)
         )
-        return resp["learnEnabled"]?.bool ?? learnEnabled
+        if let polJson = resp["policy"] {
+            return AgentMemoryPolicy(json: polJson)
+        }
+        return AgentMemoryPolicy(
+            learnEnabled: resp["learnEnabled"]?.bool ?? learnEnabled ?? false,
+            sharedMemoryAccess: sharedMemoryAccess ?? "read_write",
+            externalProviderEnabled: externalProviderEnabled ?? true
+        )
     }
 
     public func runMemoryDream(agentId: String? = nil) async throws -> MemoryDreamResult {
@@ -4096,6 +4117,159 @@ public struct AppUpdateManifest: Sendable, Equatable {
             return zh ?? base ?? en
         }
         return en ?? base ?? zh
+    }
+
+    /// Normalizes minor Markdown quirks found in release notes (for example accidental
+    /// horizontal whitespace before a closing `**`, such as `- **标题 (#459) **: 说明`)
+    /// while leaving fenced code blocks, inline backticks, and escaped characters intact.
+    public static func normalizeReleaseNotesMarkdown(_ raw: String) -> String {
+        let cleaned = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "" }
+
+        let lines = cleaned.components(separatedBy: "\n")
+        var out: [String] = []
+        out.reserveCapacity(lines.count)
+        var fenceChar: Character?
+        var fenceLen = 0
+
+        for line in lines {
+            let trimmedStart = line.drop(while: { $0 == " " || $0 == "\t" })
+            if fenceChar == nil {
+                if let first = trimmedStart.first, first == "`" || first == "~" {
+                    let len = trimmedStart.prefix(while: { $0 == first }).count
+                    if len >= 3 {
+                        fenceChar = first
+                        fenceLen = len
+                        out.append(line)
+                        continue
+                    }
+                }
+            } else if let ch = fenceChar {
+                let prefix = String(repeating: String(ch), count: fenceLen)
+                if trimmedStart.hasPrefix(prefix),
+                   trimmedStart.allSatisfy({ $0 == ch || $0 == " " || $0 == "\t" }) {
+                    fenceChar = nil
+                    fenceLen = 0
+                }
+                out.append(line)
+                continue
+            }
+            out.append(normalizeReleaseNotesLine(line))
+        }
+        return out.joined(separator: "\n")
+    }
+
+    private static func normalizeReleaseNotesLine(_ line: String) -> String {
+        guard line.contains("**") else { return line }
+        let chars = Array(line)
+        let n = chars.count
+        var out = ""
+        out.reserveCapacity(n)
+        var i = 0
+
+        while i < n {
+            let ch = chars[i]
+            if ch == "\\", i + 1 < n {
+                out.append(ch)
+                out.append(chars[i + 1])
+                i += 2
+                continue
+            }
+            if ch == "`" {
+                var endRun = i
+                while endRun < n && chars[endRun] == "`" { endRun += 1 }
+                let tickLen = endRun - i
+                var j = endRun
+                var matchStart = -1
+                while j < n {
+                    if chars[j] == "`" {
+                        var k = j
+                        while k < n && chars[k] == "`" { k += 1 }
+                        if k - j == tickLen {
+                            matchStart = j
+                            break
+                        }
+                        j = k
+                    } else {
+                        j += 1
+                    }
+                }
+                if matchStart >= 0 {
+                    out.append(contentsOf: chars[i..<(matchStart + tickLen)])
+                    i = matchStart + tickLen
+                } else {
+                    out.append(contentsOf: chars[i..<endRun])
+                    i = endRun
+                }
+                continue
+            }
+            if ch == "*", i + 1 < n, chars[i + 1] == "*",
+               (i + 2 >= n || chars[i + 2] != "*"),
+               i + 2 < n, !chars[i + 2].isWhitespace {
+                var j = i + 2
+                var closeIdx = -1
+                while j < n {
+                    let c = chars[j]
+                    if c == "\\", j + 1 < n {
+                        j += 2
+                        continue
+                    }
+                    if c == "`" {
+                        var endRun = j
+                        while endRun < n && chars[endRun] == "`" { endRun += 1 }
+                        let tickLen = endRun - j
+                        var p = endRun
+                        var matched = false
+                        while p < n {
+                            if chars[p] == "`" {
+                                var q = p
+                                while q < n && chars[q] == "`" { q += 1 }
+                                if q - p == tickLen {
+                                    j = q
+                                    matched = true
+                                    break
+                                }
+                                p = q
+                            } else {
+                                p += 1
+                            }
+                        }
+                        if !matched { j = endRun }
+                        continue
+                    }
+                    if c == "*", j + 1 < n, chars[j + 1] == "*",
+                       (j + 2 >= n || chars[j + 2] != "*") {
+                        closeIdx = j
+                        break
+                    }
+                    j += 1
+                }
+                if closeIdx > i + 2 {
+                    var endTrim = closeIdx
+                    while endTrim > i + 2 && (chars[endTrim - 1] == " " || chars[endTrim - 1] == "\t") {
+                        endTrim -= 1
+                    }
+                    if endTrim > i + 2 {
+                        out.append("**")
+                        out.append(contentsOf: chars[(i + 2)..<endTrim])
+                        out.append("**")
+                    } else {
+                        out.append(contentsOf: chars[i..<(closeIdx + 2)])
+                    }
+                    i = closeIdx + 2
+                    continue
+                }
+                out.append("**")
+                i += 2
+                continue
+            }
+            out.append(ch)
+            i += 1
+        }
+        return out
     }
 
     public static func compareSemver(_ a: String, _ b: String) -> Int {

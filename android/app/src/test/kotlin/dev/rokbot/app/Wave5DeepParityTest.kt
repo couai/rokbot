@@ -380,5 +380,14 @@ class Wave5DeepParityTest {
         assertEquals("Updated", payload["content"]?.toString()?.trim('"'))
         assertEquals("true", payload["pinned"]?.toString())
         assertTrue(payload["title"] == null)
+
+        val policyPayload = dev.rokbot.app.data.remote.buildUpdateAgentMemoryPolicyPayload(
+            learnEnabled = false,
+            sharedMemoryAccess = "read_only",
+            externalProviderEnabled = false
+        )
+        assertEquals("false", policyPayload["learnEnabled"]?.toString())
+        assertEquals("read_only", policyPayload["sharedMemoryAccess"]?.toString()?.trim('"'))
+        assertEquals("false", policyPayload["externalProviderEnabled"]?.toString())
     }
 }

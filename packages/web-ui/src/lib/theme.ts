@@ -109,7 +109,7 @@ export function readStoredLocale(): LocaleMode {
   } catch {
     // ignore
   }
-  return 'zh-CN';
+  return 'auto';
 }
 
 export function saveLocale(mode: LocaleMode): void {
@@ -123,15 +123,17 @@ export function saveLocale(mode: LocaleMode): void {
 
 export function resolveLanguage(mode: LocaleMode): SupportedLocale {
   if (mode === 'auto') {
+    const bridgeLocales = getDesktopBridge()?.bootSnapshot?.systemLocales;
     const sysLocales =
-      typeof navigator !== 'undefined'
-        ? (Array.isArray(navigator.languages) && navigator.languages.length > 0
-            ? navigator.languages
-            : navigator.language
-              ? [navigator.language]
-              : [])
-        : [];
-    if (sysLocales.length === 0) return 'zh-CN';
+      Array.isArray(bridgeLocales) && bridgeLocales.length > 0
+        ? bridgeLocales
+        : typeof navigator !== 'undefined'
+          ? (Array.isArray(navigator.languages) && navigator.languages.length > 0
+              ? navigator.languages
+              : navigator.language
+                ? [navigator.language]
+                : [])
+          : [];
     return resolvePreferredLocale('auto', sysLocales);
   }
   return normalizeLocaleCode(mode);

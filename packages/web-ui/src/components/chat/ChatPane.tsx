@@ -35,6 +35,7 @@ import { bi } from '@/lib/i18n';
 import { requestComposerFocus } from '@/lib/desktop-focus';
 import { extractEntryAttachments } from '@/lib/entry-attachments';
 import { applyChatFindHighlights, clearChatFindHighlights } from '@/lib/css-highlight';
+import { extractDroppedFiles, hasDraggedFiles, isFileDropHandled } from '@/lib/file-drop';
 import { useTtsStore } from '@/lib/tts-player';
 import { generateNonce, useChatStore } from '@/stores/chat-store';
 import { useOutboxStore } from '@/stores/outbox-store';
@@ -171,6 +172,10 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
   const capsuleContainerRef = useRef<HTMLDivElement>(null);
   const [dragDropActive, setDragDropActive] = useState(false);
   const dragDepthRef = useRef(0);
+  const resetDragDrop = useCallback(() => {
+    dragDepthRef.current = 0;
+    setDragDropActive(false);
+  }, []);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [confirmFreshOpen, setConfirmFreshOpen] = useState(false);
   const [forwardModalOpen, setForwardModalOpen] = useState(false);
@@ -204,6 +209,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
   );
   const lruOrderRef = useRef<string[]>(selectedAgentId ? [selectedAgentId] : []);
 
+  const maxKeepAlive = isCompact ? 2 : MAX_KEEP_ALIVE_CHATS;
   // Stable insertion-ordered keep-alive list so DOM nodes never move (moving resets scrollTop).
   useEffect(() => {
     if (!agent) return;
@@ -217,7 +223,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
       if (!next.includes(agent.id)) {
         next.push(agent.id);
       }
-      while (next.length > MAX_KEEP_ALIVE_CHATS) {
+      while (next.length > maxKeepAlive) {
         let evictIdx = -1;
         let oldestRank = -1;
         for (let i = 0; i < next.length; i += 1) {
@@ -238,7 +244,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
       }
       return next;
     });
-  }, [agent, agents]);
+  }, [agent, agents, maxKeepAlive]);
 
   const mountedChatIds = useMemo(() => {
     const validSet = new Set(agents.map((a) => a.id));
@@ -594,15 +600,32 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
     [],
   );
 
+  const quickActionHandlersRef = useRef<Map<string, (text: string) => void>>(new Map());
+  const getQuickActionHandler = useCallback((targetAgentId: string) => {
+    let fn = quickActionHandlersRef.current.get(targetAgentId);
+    if (!fn) {
+      fn = (text: string) => {
+        void api.sendPrompt({
+          agentId: targetAgentId,
+          clientNonce: generateNonce(),
+          prompt: text,
+        });
+      };
+      quickActionHandlersRef.current.set(targetAgentId, fn);
+    }
+    return fn;
+  }, []);
+
   const handleOpenDetailOrComputerTab = useCallback(
     (tab: RightPanelTab) => {
-      if (tab === 'computer' && agent) {
-        openComputerModal(agent.id, { initialInteractive: true });
+      const currentId = useRosterStore.getState().selectedAgentId;
+      if (tab === 'computer' && currentId) {
+        openComputerModal(currentId, { initialInteractive: true });
       } else {
         openDetailTab(tab);
       }
     },
-    [agent, openComputerModal, openDetailTab],
+    [openComputerModal, openDetailTab],
   );
 
   const activeBackgroundTasks = agent ? computeActiveBackgroundTaskCount(agent) : 0;
@@ -617,6 +640,48 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
       setCapsuleOpen(false);
     }
   }, [activeBackgroundTasks, capsuleOpen]);
+
+  useEffect(() => {
+    resetDragDrop();
+  }, [agent?.id, multiSelectMode, resetDragDrop]);
+
+  useEffect(() => {
+    if (!dragDropActive) return;
+    const onWindowDrop = () => resetDragDrop();
+    const onWindowDragEnd = () => resetDragDrop();
+    const onWindowBlur = () => resetDragDrop();
+    const onWindowKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') resetDragDrop();
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) resetDragDrop();
+    };
+    const onDocumentDragLeave = (ev: DragEvent) => {
+      if (ev.relatedTarget !== null) return;
+      if (
+        ev.clientX <= 0 ||
+        ev.clientY <= 0 ||
+        ev.clientX >= window.innerWidth ||
+        ev.clientY >= window.innerHeight
+      ) {
+        resetDragDrop();
+      }
+    };
+    window.addEventListener('drop', onWindowDrop, true);
+    window.addEventListener('dragend', onWindowDragEnd, true);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('keydown', onWindowKeyDown);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    document.addEventListener('dragleave', onDocumentDragLeave);
+    return () => {
+      window.removeEventListener('drop', onWindowDrop, true);
+      window.removeEventListener('dragend', onWindowDragEnd, true);
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('keydown', onWindowKeyDown);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      document.removeEventListener('dragleave', onDocumentDragLeave);
+    };
+  }, [dragDropActive, resetDragDrop]);
 
   if (!agent) {
     return (
@@ -649,29 +714,52 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
       ref={chatPaneRootRef}
       data-testid="chat-pane"
       onDragEnter={(e) => {
-        if (e.dataTransfer?.types?.includes('Files')) {
+        if (!multiSelectMode && hasDraggedFiles(e.dataTransfer)) {
           e.preventDefault();
           dragDepthRef.current += 1;
           setDragDropActive(true);
         }
       }}
       onDragOver={(e) => {
-        if (e.dataTransfer?.types?.includes('Files')) {
+        if (!multiSelectMode && hasDraggedFiles(e.dataTransfer)) {
           e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+          if (!dragDropActive) setDragDropActive(true);
         }
       }}
-      onDragLeave={() => {
+      onDragLeave={(e) => {
+        if (!dragDropActive && dragDepthRef.current === 0) return;
+        const related = e.relatedTarget as Node | null;
+        if (related && !e.currentTarget.contains(related)) {
+          resetDragDrop();
+          return;
+        }
+        if (related === null) {
+          const rect = e.currentTarget.getBoundingClientRect();
+          if (
+            rect.width > 0 &&
+            rect.height > 0 &&
+            (e.clientX <= rect.left ||
+              e.clientX >= rect.right ||
+              e.clientY <= rect.top ||
+              e.clientY >= rect.bottom)
+          ) {
+            resetDragDrop();
+            return;
+          }
+        }
         dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
         if (dragDepthRef.current === 0) setDragDropActive(false);
       }}
       onDrop={(e) => {
-        dragDepthRef.current = 0;
-        setDragDropActive(false);
-        if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+        resetDragDrop();
+        if (multiSelectMode || isFileDropHandled(e.nativeEvent)) return;
+        const files = extractDroppedFiles(e.dataTransfer);
+        if (files.length > 0) {
           e.preventDefault();
           window.dispatchEvent(
             new CustomEvent('rokbot:composer-drop-files', {
-              detail: { agentId: agent.id, files: e.dataTransfer.files },
+              detail: { agentId: agent.id, files },
             }),
           );
         }
@@ -859,6 +947,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
                 memberAgents={members}
                 showRunningDot={isRunning}
                 thinking={isRunning}
+                idleAnimated={false}
                 size={24}
               />
               <span className="text-[14px] font-semibold truncate text-[var(--rok-text-primary)]">
@@ -1324,6 +1413,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
               aria-hidden={!isActivePane}
               data-keepalive-agent={chatId}
               data-keepalive-active={isActivePane ? 'true' : 'false'}
+              style={isActivePane ? undefined : { contentVisibility: 'hidden' }}
               className={`absolute inset-0 flex flex-col min-h-0 ${
                 isActivePane
                   ? 'visible pointer-events-auto z-[1]'
@@ -1346,17 +1436,12 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
                 activeProgress={paneAgent.activeProgress}
                 isGroup={paneAgent.isGroup}
                 isActive={isActivePane}
+                isMobileViewport={isCompact}
                 highlightQuery={isActivePane && findOpen ? findQuery.trim() : ''}
                 onOpenToolDrawer={handleOpenToolDrawer}
                 onToolStepsChange={isActivePane ? setToolSteps : undefined}
                 onOpenDetailTab={handleOpenDetailOrComputerTab}
-                onQuickAction={(text) => {
-                  void api.sendPrompt({
-                    agentId: paneAgent.id,
-                    clientNonce: generateNonce(),
-                    prompt: text,
-                  });
-                }}
+                onQuickAction={getQuickActionHandler(paneAgent.id)}
               />
             </div>
           );

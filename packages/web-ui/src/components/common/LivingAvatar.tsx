@@ -550,7 +550,13 @@ const LivingStyleSvg: React.FC<{
       {size >= 16 && (
         <g transform="translate(50 50) scale(1 0.88)">
           <g
-            className={isOrbActive ? 'rok-orb-satellite rok-orb-satellite-active' : 'rok-orb-satellite'}
+            className={
+              isOrbActive
+                ? 'rok-orb-satellite rok-orb-satellite-active'
+                : idleAnimated
+                  ? 'rok-orb-satellite'
+                  : 'rok-orb-satellite rok-orb-satellite-static'
+            }
             style={{ transformOrigin: '0px 0px' }}
           >
             <circle

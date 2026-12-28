@@ -4409,6 +4409,53 @@ private struct BotMemorySheet: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 10)
                             RokBotDivider()
+                            HStack {
+                                Text(L10n.t("全局记忆权限", "Shared memory"))
+                                    .font(.system(size: 13.5))
+                                    .foregroundStyle(p.textPrimary)
+                                Spacer()
+                                Picker(
+                                    "",
+                                    selection: Binding(
+                                        get: { vm.memoryDocument.policy?.sharedMemoryAccess ?? "read_write" },
+                                        set: { next in Task { await vm.updateMemoryPolicy(sharedMemoryAccess: next) } }
+                                    )
+                                ) {
+                                    Text(L10n.t("读写", "Read & Write")).tag("read_write")
+                                    Text(L10n.t("只读", "Read-only")).tag("read_only")
+                                    Text(L10n.t("停用", "Disabled")).tag("disabled")
+                                }
+                                .pickerStyle(.menu)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            if let extKind = vm.memoryDocument.externalProviderKind, !extKind.isEmpty, extKind != "none" {
+                                RokBotDivider()
+                                Toggle(
+                                    L10n.t("外部插件 (\(vm.memoryDocument.externalProviderLabel ?? extKind))", "Provider (\(vm.memoryDocument.externalProviderLabel ?? extKind))"),
+                                    isOn: Binding(
+                                        get: { vm.memoryDocument.policy?.externalProviderEnabled ?? true },
+                                        set: { next in Task { await vm.updateMemoryPolicy(externalProviderEnabled: next) } }
+                                    )
+                                )
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                            }
+                            if let used = vm.memoryDocument.usedChars, let budget = vm.memoryDocument.budgetChars, budget > 0 {
+                                RokBotDivider()
+                                HStack {
+                                    Text(L10n.t("记忆容量", "Budget"))
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(p.textMuted)
+                                    Spacer()
+                                    Text("\(used) / \(budget) chars")
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle((vm.memoryDocument.usagePct ?? 0) >= 85 ? p.warning : p.textSecondary)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                            }
+                            RokBotDivider()
                             HStack(spacing: 10) {
                                 Button {
                                     RokBotHaptics.lightClick()

@@ -17,8 +17,24 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
   'Access-Control-Allow-Headers': 'Range, If-None-Match',
-  'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Content-Disposition, ETag, X-RokBot-CDN',
+  'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Content-Disposition, ETag, X-RokBot-CDN, X-RokBot-Latest-Target',
   'Access-Control-Max-Age': '86400',
+};
+
+export const LATEST_ALIAS_MAP = {
+  'latest/RokBot-android-latest.apk': { manifestKey: 'android.json', urlPaths: [['apkUrl'], ['url']] },
+  'latest/RokBot-mac-arm64-latest.dmg': { manifestKey: 'mac.json', urlPaths: [['dmgUrl'], ['url']] },
+  'latest/RokBot-mac-arm64-latest.zip': { manifestKey: 'mac.json', urlPaths: [['zipUrl']] },
+  'latest/RokBot-ios-latest.ipa': { manifestKey: 'ios.json', urlPaths: [['ipaUrl'], ['url']] },
+  'latest/rokbot-web-latest.tar.gz': { manifestKey: 'web.json', urlPaths: [['url'], ['downloadUrl']] },
+  'latest/rokbot-host-latest.tar.gz': { manifestKey: 'host.json', urlPaths: [['url'], ['downloadUrl']] },
+  'latest/RokBot-win-x64-latest-setup.exe': { manifestKey: 'win.json', urlPaths: [['exeUrl'], ['installerUrl'], ['url']] },
+  'latest/RokBot-win-x64-latest-portable.exe': { manifestKey: 'win.json', urlPaths: [['portableUrl']] },
+  'latest/RokBot-win-x64-latest.zip': { manifestKey: 'win.json', urlPaths: [['zipUrl']] },
+  'latest/RokBot-linux-x64-latest.AppImage': { manifestKey: 'linux.json', urlPaths: [['appImageUrl'], ['url']] },
+  'latest/RokBot-linux-x64-latest.deb': { manifestKey: 'linux.json', urlPaths: [['debUrl']] },
+  'latest/RokBot-linux-arm64-latest.AppImage': { manifestKey: 'linux.json', urlPaths: [['arm64', 'appImageUrl']] },
+  'latest/RokBot-linux-arm64-latest.deb': { manifestKey: 'linux.json', urlPaths: [['arm64', 'debUrl']] },
 };
 
 const EXT_CONTENT_TYPES = {
@@ -227,6 +243,57 @@ function cancelBodyQuietly(body) {
   }
 }
 
+export async function resolveLatestAliasTargetKey(aliasKey, bucket) {
+  if (!Object.prototype.hasOwnProperty.call(LATEST_ALIAS_MAP, aliasKey)) {
+    return null;
+  }
+  const spec = LATEST_ALIAS_MAP[aliasKey];
+  const manifestObj = await bucket.get(spec.manifestKey);
+  if (!manifestObj) {
+    return null;
+  }
+  let manifest;
+  try {
+    manifest =
+      typeof manifestObj.text === 'function'
+        ? JSON.parse(await manifestObj.text())
+        : await new Response(manifestObj.body).json();
+  } catch {
+    cancelBodyQuietly(manifestObj.body);
+    return null;
+  }
+  if (!manifest || typeof manifest !== 'object' || manifest.disabled === true) {
+    return null;
+  }
+  for (const urlPath of spec.urlPaths) {
+    let cur = manifest;
+    for (const seg of urlPath) {
+      if (!cur || typeof cur !== 'object') {
+        cur = undefined;
+        break;
+      }
+      cur = cur[seg];
+    }
+    if (typeof cur !== 'string' || !cur.trim()) {
+      continue;
+    }
+    const rawUrl = cur.trim();
+    let pathname = rawUrl;
+    if (/^https?:\/\//i.test(rawUrl)) {
+      try {
+        pathname = new URL(rawUrl).pathname;
+      } catch {
+        continue;
+      }
+    }
+    const targetKey = resolveObjectKey(pathname);
+    if (targetKey && targetKey !== aliasKey && !targetKey.startsWith('latest/')) {
+      return targetKey;
+    }
+  }
+  return null;
+}
+
 function buildNotModifiedResponse(sourceHeaders, cdnStatus) {
   const headers = new Headers();
   for (const name of ['ETag', 'Cache-Control', 'Vary']) {
@@ -336,11 +403,26 @@ export async function handleRequest(request, env, ctx, options = {}) {
     });
   }
 
+  let resolvedAliasTarget = null;
+  if (Object.prototype.hasOwnProperty.call(LATEST_ALIAS_MAP, key)) {
+    resolvedAliasTarget = await resolveLatestAliasTargetKey(key, bucket);
+  }
+
   // 2. HEAD miss -> metadata only from R2
   if (method === 'HEAD') {
-    const headObj = await bucket.head(key);
+    let headObj = null;
+    if (resolvedAliasTarget) {
+      headObj = await bucket.head(resolvedAliasTarget);
+      if (!headObj) resolvedAliasTarget = null;
+    }
+    if (!headObj) {
+      headObj = await bucket.head(key);
+    }
     if (!headObj) return buildNotFoundResponse();
     const headers = buildResponseHeaders(headObj, key, url.searchParams, 'cf-edge-miss');
+    if (resolvedAliasTarget) {
+      headers.set('X-RokBot-Latest-Target', resolvedAliasTarget);
+    }
     headers.set('Content-Length', String(headObj.size));
     if (ifNoneMatchMatches(ifNoneMatch, headObj.httpEtag)) {
       return buildNotModifiedResponse(headers, 'cf-edge-304');
@@ -350,9 +432,19 @@ export async function handleRequest(request, env, ctx, options = {}) {
 
   // 3. Range GET miss -> stream partial content directly from R2 (never cache 206)
   if (rangeHeader) {
-    const obj = await bucket.get(key, { range: request.headers });
+    let obj = null;
+    if (resolvedAliasTarget) {
+      obj = await bucket.get(resolvedAliasTarget, { range: request.headers });
+      if (!obj) resolvedAliasTarget = null;
+    }
+    if (!obj) {
+      obj = await bucket.get(key, { range: request.headers });
+    }
     if (!obj) return buildNotFoundResponse();
     const headers = buildResponseHeaders(obj, key, url.searchParams, 'cf-r2-range');
+    if (resolvedAliasTarget) {
+      headers.set('X-RokBot-Latest-Target', resolvedAliasTarget);
+    }
     if (obj.range) {
       const range = computeByteRange(obj.range, obj.size);
       if (!range.satisfiable) {
@@ -370,9 +462,19 @@ export async function handleRequest(request, env, ctx, options = {}) {
   }
 
   // 4. Full GET miss -> fetch from R2, cache full 200 asynchronously, return response
-  const obj = await bucket.get(key);
+  let obj = null;
+  if (resolvedAliasTarget) {
+    obj = await bucket.get(resolvedAliasTarget);
+    if (!obj) resolvedAliasTarget = null;
+  }
+  if (!obj) {
+    obj = await bucket.get(key);
+  }
   if (!obj) return buildNotFoundResponse();
   const headers = buildResponseHeaders(obj, key, url.searchParams, 'cf-edge-miss');
+  if (resolvedAliasTarget) {
+    headers.set('X-RokBot-Latest-Target', resolvedAliasTarget);
+  }
   headers.set('Content-Length', String(obj.size));
   const fullRes = new Response(obj.body, { status: 200, headers });
 

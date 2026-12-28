@@ -1,11 +1,21 @@
 package dev.rokbot.app
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import dev.rokbot.app.data.model.TranscriptEntry
 import dev.rokbot.app.data.repo.NormalizedChatItem
 import dev.rokbot.app.data.repo.TranscriptNormalizer
+import dev.rokbot.app.ui.chat.AgentMentionLookup
+import dev.rokbot.app.ui.chat.MarkdownBlock
+import dev.rokbot.app.ui.chat.ProseElement
+import dev.rokbot.app.ui.chat.RokBotMarkdownParser
+import dev.rokbot.app.ui.chat.buildInlineAnnotatedString
 import dev.rokbot.app.ui.chat.computeHasPendingChatAction
+import dev.rokbot.app.ui.settings.normalizeReleaseNotesMarkdown
 import dev.rokbot.app.ui.settings.shouldToastUpdateUpToDate
 import dev.rokbot.nativeapp.AppUpdater
+import dev.rokbot.nativeapp.UpdateManager
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -169,5 +179,107 @@ class R37HomeChatUpdatePolishTest {
         assertTrue(shouldToastUpdateUpToDate(true, AppUpdater.STATE_UP_TO_DATE))
         assertFalse(shouldToastUpdateUpToDate(false, AppUpdater.STATE_UP_TO_DATE))
         assertFalse(shouldToastUpdateUpToDate(true, AppUpdater.STATE_AVAILABLE))
+    }
+
+    @Test
+    fun `normalizeReleaseNotesMarkdown trims trailing space inside closing bold markers safely`() {
+        assertEquals(
+            "- **插件富文本链接识别 (#459)**: 当对",
+            normalizeReleaseNotesMarkdown("- **插件富文本链接识别 (#459) **: 当对")
+        )
+        assertEquals("**新增与优化**", normalizeReleaseNotesMarkdown("**新增与优化**"))
+        assertEquals(
+            "**A** and **B**",
+            normalizeReleaseNotesMarkdown("**A ** and **B\t**")
+        )
+        assertEquals(
+            "保留 `**keep **` 代码",
+            normalizeReleaseNotesMarkdown("保留 `**keep **` 代码")
+        )
+        val fenced = "```md\n- **stay **: raw\n```\n- **fix **: ok"
+        assertEquals(
+            "```md\n- **stay **: raw\n```\n- **fix**: ok",
+            normalizeReleaseNotesMarkdown(fenced)
+        )
+    }
+
+    @Test
+    fun `release notes sample parses headings, table, divider, bullets, and bold inline span`() {
+        val raw = """
+            ### 组件版本清单
+
+            | 平台 / 组件 | 版本 |
+            | :--- | :--- |
+            | Host 服务端 | `v0.3.2` |
+            | Android 原生端 | `v0.3.2` (`versionCode 72`) |
+
+            ---
+
+            #### 桌面端与 Web 端（`v0.3.2`）
+
+            **新增与优化**
+            - **插件富文本链接识别 (#459) **: 当对
+        """.trimIndent()
+
+        val normalized = normalizeReleaseNotesMarkdown(raw)
+        val blocks = RokBotMarkdownParser.parseBlocks(normalized)
+        assertTrue(blocks.any { it is MarkdownBlock.Prose })
+        assertTrue(blocks.any { it is MarkdownBlock.ThematicBreak })
+
+        val table = blocks.filterIsInstance<MarkdownBlock.Table>().single()
+        assertEquals(2, table.headers.size)
+        assertEquals(2, table.rows.size)
+
+        val proseElements = blocks.filterIsInstance<MarkdownBlock.Prose>()
+            .flatMap { RokBotMarkdownParser.parseProseElements(it.markdown) }
+        assertTrue(proseElements.any { it is ProseElement.Heading && it.level == 3 && it.text == "组件版本清单" })
+        assertTrue(proseElements.any { it is ProseElement.Heading && it.level == 4 })
+        val bullet = proseElements.filterIsInstance<ProseElement.BulletItem>().single()
+        assertEquals("**插件富文本链接识别 (#459)**: 当对", bullet.text)
+
+        val annotated = buildInlineAnnotatedString(
+            raw = bullet.text,
+            textColor = Color.Black,
+            linkColor = Color.Blue,
+            inlineCodeSize = 12.sp,
+            mentionLookup = AgentMentionLookup.EMPTY,
+            outTargets = LinkedHashMap(),
+            onOpenUrl = {}
+        )
+        assertFalse("Expected no raw ** in rendered text, got: ${annotated.text}", annotated.text.contains("**"))
+        val boldSpan = annotated.spanStyles.firstOrNull { it.item.fontWeight == FontWeight.SemiBold }
+        assertTrue("Expected SemiBold span on bold title", boldSpan != null)
+        assertEquals(
+            "插件富文本链接识别 (#459)",
+            annotated.text.substring(boldSpan!!.start, boldSpan.end)
+        )
+    }
+
+    @Test
+    fun `formatReleaseNotesPlainText strips raw markdown syntax for alert dialogs`() {
+        val raw = """
+            ### 组件版本清单
+
+            | 平台 / 组件 | 版本 |
+            | :--- | :--- |
+            | Host 服务端 | `v0.3.2` |
+
+            ---
+
+            #### 桌面端与 Web 端（`v0.3.2`）
+
+            **新增与优化**
+            - **插件富文本链接识别 (#459) **: 当对
+        """.trimIndent()
+
+        val plain = UpdateManager.formatReleaseNotesPlainText(raw)
+        assertFalse(plain.contains("###"))
+        assertFalse(plain.contains("| :--- |"))
+        assertFalse(plain.contains("---"))
+        assertFalse(plain.contains("**"))
+        assertFalse(plain.contains("`"))
+        assertTrue(plain.contains("组件版本清单"))
+        assertTrue(plain.contains("Host 服务端 · v0.3.2"))
+        assertTrue(plain.contains("• 插件富文本链接识别 (#459): 当对"))
     }
 }

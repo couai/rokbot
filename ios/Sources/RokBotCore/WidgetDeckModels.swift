@@ -20,6 +20,7 @@ public enum WidgetDeckStatusKind: String, Sendable, Codable, Equatable {
 public struct WidgetDeckProgress: Sendable, Codable, Equatable {
     public var done: Int
     public var total: Int
+    public var open: Int?
     public var currentStep: String?
     public var kind: String?
     public var lane: String?
@@ -34,6 +35,7 @@ public struct WidgetDeckProgress: Sendable, Codable, Equatable {
     public init(
         done: Int,
         total: Int,
+        open: Int? = nil,
         currentStep: String? = nil,
         kind: String? = nil,
         lane: String? = nil,
@@ -47,6 +49,7 @@ public struct WidgetDeckProgress: Sendable, Codable, Equatable {
     ) {
         self.done = done
         self.total = total
+        self.open = open
         self.currentStep = currentStep
         self.kind = kind
         self.lane = lane
@@ -148,6 +151,59 @@ public struct WidgetDeckItem: Sendable, Codable, Equatable, Identifiable {
         isChinese ? reasonLabelZh : reasonLabelEn
     }
 
+    public func displayReason(isChinese: Bool) -> String {
+        TaskDescriptionFormatter.sanitizeWidgetReasonLabel(
+            rawZh: reasonLabelZh,
+            rawEn: reasonLabelEn,
+            isChinese: isChinese,
+            statusKind: statusKind,
+            progress: progress
+        )
+    }
+
+    public func displayPreview(isChinese: Bool, fallbackUserTask: String? = nil) -> String {
+        TaskDescriptionFormatter.sanitizeWidgetPreview(
+            raw: preview,
+            progress: progress,
+            fallbackUserTask: fallbackUserTask,
+            statusKind: statusKind,
+            isChinese: isChinese
+        )
+    }
+
+    public func compactStatusLabel(isChinese: Bool) -> String {
+        if progress?.planStatus == "awaiting_approval" {
+            return isChinese ? "计划待审" : "Review plan"
+        }
+        if statusKind == .running {
+            if progress?.lane == "worker" {
+                return isChinese ? "后台处理" : "In bg"
+            }
+            if let p = progress, TaskDescriptionFormatter.hasGenuineOpenTaskRatio(done: p.done, total: p.total, open: p.open) {
+                return "\(p.done)/\(p.total)"
+            }
+            if let maxR = progress?.goalMaxRounds, maxR > 0 {
+                return isChinese ? "推进目标" : "On goal"
+            }
+            let tag = TaskDescriptionFormatter.extractCapsuleShortText(
+                headline: progress?.currentStep ?? preview,
+                liveAction: progress?.currentStep,
+                isChinese: isChinese,
+                maxChars: 5
+            )
+            if !tag.isEmpty && tag != "处理中" && tag != "Working" {
+                return tag
+            }
+            return isChinese ? "处理中" : "Active"
+        }
+        switch statusKind {
+        case .pending: return isChinese ? "待确认" : "Action"
+        case .running: return isChinese ? "处理中" : "Active"
+        case .unread: return isChinese ? "未读" : "Unread"
+        case .idle: return displayReason(isChinese: isChinese)
+        }
+    }
+
     public var chatURL: URL? {
         URL(string: deepLink)
     }
@@ -170,6 +226,8 @@ public struct WidgetDeckSnapshot: Sendable, Codable, Equatable {
     public var hero: WidgetDeckItem?
     public var quickJump: [WidgetDeckItem]
     public var items: [WidgetDeckItem]
+    public var rotationIndex: Int
+    public var rotationTotal: Int
 
     public init(
         v: Int = 1,
@@ -182,7 +240,9 @@ public struct WidgetDeckSnapshot: Sendable, Codable, Equatable {
         counts: WidgetDeckCounts = WidgetDeckCounts(),
         hero: WidgetDeckItem? = nil,
         quickJump: [WidgetDeckItem] = [],
-        items: [WidgetDeckItem] = []
+        items: [WidgetDeckItem] = [],
+        rotationIndex: Int = 0,
+        rotationTotal: Int = 1
     ) {
         self.v = v
         self.isPaired = isPaired
@@ -195,6 +255,63 @@ public struct WidgetDeckSnapshot: Sendable, Codable, Equatable {
         self.hero = hero
         self.quickJump = quickJump
         self.items = items
+        self.rotationIndex = rotationIndex
+        self.rotationTotal = rotationTotal
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.v = try c.decodeIfPresent(Int.self, forKey: .v) ?? 1
+        self.isPaired = try c.decodeIfPresent(Bool.self, forKey: .isPaired) ?? true
+        self.generatedAtMs = try c.decodeIfPresent(Double.self, forKey: .generatedAtMs) ?? (Date().timeIntervalSince1970 * 1000)
+        self.suggestedRefreshSec = try c.decodeIfPresent(Int.self, forKey: .suggestedRefreshSec) ?? 1200
+        self.context = try c.decodeIfPresent(String.self, forKey: .context) ?? "default"
+        self.timeBucket = try c.decodeIfPresent(String.self, forKey: .timeBucket) ?? "workday"
+        self.desktopActive = try c.decodeIfPresent(Bool.self, forKey: .desktopActive) ?? false
+        self.counts = try c.decodeIfPresent(WidgetDeckCounts.self, forKey: .counts) ?? WidgetDeckCounts()
+        self.hero = try c.decodeIfPresent(WidgetDeckItem.self, forKey: .hero)
+        self.quickJump = try c.decodeIfPresent([WidgetDeckItem].self, forKey: .quickJump) ?? []
+        self.items = try c.decodeIfPresent([WidgetDeckItem].self, forKey: .items) ?? []
+        self.rotationIndex = try c.decodeIfPresent(Int.self, forKey: .rotationIndex) ?? 0
+        self.rotationTotal = try c.decodeIfPresent(Int.self, forKey: .rotationTotal) ?? 1
+    }
+
+    /// Rotates the hero slot while keeping `quickJump` and `items` in stable canonical order.
+    /// - P0 `attention` heroes never rotate away.
+    /// - Auto-rotation (`manual == false`) pins a single running Bot, or rotates strictly among 2+ running Bots.
+    /// - Manual tap cycling (`manual == true`) cycles across up to the top 3 Bots.
+    public func withRotation(offset: Int, manual: Bool = false) -> WidgetDeckSnapshot {
+        guard items.count >= 2, items[0].tier != .attention else {
+            var copy = self
+            copy.hero = items.first
+            copy.quickJump = Array(items.dropFirst().prefix(3))
+            copy.rotationIndex = 0
+            copy.rotationTotal = 1
+            return copy
+        }
+        let carouselSize = min(3, items.count)
+        let poolCount: Int
+        if manual {
+            poolCount = carouselSize
+        } else {
+            let runningInTop = items.prefix(carouselSize).filter { $0.tier == .running }.count
+            if runningInTop == 1 {
+                poolCount = 1
+            } else if runningInTop >= 2 {
+                poolCount = runningInTop
+            } else {
+                poolCount = carouselSize
+            }
+        }
+        let effective = poolCount <= 1 ? 0 : ((offset % poolCount) + poolCount) % poolCount
+        let selectedHero = items[effective]
+        let stableQuickJump = Array(items.filter { $0.agentId != selectedHero.agentId }.prefix(3))
+        var copy = self
+        copy.hero = selectedHero
+        copy.quickJump = stableQuickJump
+        copy.rotationIndex = effective
+        copy.rotationTotal = max(1, carouselSize)
+        return copy
     }
 
     public static func unpaired(now: Date = Date()) -> WidgetDeckSnapshot {
@@ -249,6 +366,7 @@ public struct WidgetDeckSnapshot: Sendable, Codable, Equatable {
             progress = WidgetDeckProgress(
                 done: progObj["done"]?.int ?? 0,
                 total: progObj["total"]?.int ?? 0,
+                open: progObj["open"]?.int,
                 currentStep: progObj["currentStep"]?.text,
                 kind: progObj["kind"]?.text,
                 lane: progObj["lane"]?.text,
@@ -328,7 +446,8 @@ public enum WidgetDeckLocalBuilder {
         isPaired: Bool,
         now: Date = Date(),
         limit: Int = 6,
-        context: String = "default"
+        context: String = "default",
+        userTaskHints: [String: String] = [:]
     ) -> WidgetDeckSnapshot {
         guard isPaired else { return .unpaired(now: now) }
         let visible = agents.filter { !$0.isHiddenFromSidebar }
@@ -367,20 +486,35 @@ public enum WidgetDeckLocalBuilder {
             let recencyBonus = lastActivity > 0 ? max(0, 40 - min(40, ageHours * 0.6)) : 0
             let pinBonus: Double = pinOrder[agent.id].map { max(10, 35 - Double($0) * 4) } ?? 0
 
-            let prog: WidgetDeckProgress? = agent.activeProgress.map {
-                WidgetDeckProgress(
-                    done: $0.done,
-                    total: $0.total,
-                    currentStep: $0.currentStep ?? $0.title ?? $0.summary,
-                    kind: $0.kind,
-                    lane: $0.lane,
-                    runningWorkers: $0.runningWorkers > 0 ? $0.runningWorkers : nil,
-                    runningJobs: $0.runningJobs > 0 ? $0.runningJobs : nil,
-                    workerModel: $0.workerModel,
-                    startedAtMs: $0.liveStepStartedAtMs,
-                    planStatus: $0.planStatus,
-                    goalRound: $0.goalRound,
-                    goalMaxRounds: $0.goalMaxRounds
+            let prog: WidgetDeckProgress? = agent.activeProgress.map { ap in
+                let effectiveOpen = TaskDescriptionFormatter.effectiveOpenCount(for: ap)
+                let hasRatio = TaskDescriptionFormatter.hasGenuineOpenTaskRatio(done: ap.done, total: ap.total, open: effectiveOpen)
+                let (hl, dt) = TaskDescriptionFormatter.formatProgressHeadlineAndDetail(
+                    progress: ap,
+                    fallbackUserTask: userTaskHints[agent.id],
+                    isRunning: agent.isRunning || agent.isComposingMessage,
+                    isChinese: true
+                )
+                let composedStep: String
+                if let dt, hl.count <= 36, dt.count <= 36, !dt.hasPrefix("已完成"), !dt.hasPrefix("后台持续") {
+                    composedStep = "\(hl) · \(dt)"
+                } else {
+                    composedStep = hl
+                }
+                return WidgetDeckProgress(
+                    done: hasRatio ? max(0, ap.done) : 0,
+                    total: hasRatio ? max(0, ap.total) : 0,
+                    open: effectiveOpen,
+                    currentStep: composedStep,
+                    kind: ap.kind,
+                    lane: ap.lane,
+                    runningWorkers: ap.runningWorkers > 0 ? ap.runningWorkers : nil,
+                    runningJobs: ap.runningJobs > 0 ? ap.runningJobs : nil,
+                    workerModel: ap.workerModel,
+                    startedAtMs: ap.liveStepStartedAtMs,
+                    planStatus: ap.planStatus,
+                    goalRound: ap.goalRound,
+                    goalMaxRounds: ap.goalMaxRounds
                 )
             }
 
@@ -415,12 +549,19 @@ public enum WidgetDeckLocalBuilder {
                 tier = .running
                 statusKind = .running
                 reasonCode = "running"
-                if let p = prog, p.total > 0 {
+                let bgTotal = (prog?.runningWorkers ?? 0) + (prog?.runningJobs ?? 0)
+                if bgTotal > 0 && !(agent.isRunning || agent.isComposingMessage) {
+                    labelZh = "后台 \(bgTotal) · 主聊可用"
+                    labelEn = "\(bgTotal) bg · Chat ready"
+                } else if let p = prog, TaskDescriptionFormatter.hasGenuineOpenTaskRatio(done: p.done, total: p.total, open: p.open) {
                     labelZh = "进行中 \(p.done)/\(p.total)"
                     labelEn = "Running \(p.done)/\(p.total)"
+                } else if let maxR = prog?.goalMaxRounds, maxR > 0 {
+                    labelZh = "推进目标"
+                    labelEn = "Working on goal"
                 } else {
-                    labelZh = "进行中"
-                    labelEn = "In progress"
+                    labelZh = "处理中"
+                    labelEn = "Working"
                 }
                 score = 750 + recencyBonus + pinBonus
                 relevance = 85
@@ -445,8 +586,17 @@ public enum WidgetDeckLocalBuilder {
             }
 
             let cleanedPreview: String = {
-                if group == .running, let step = prog?.currentStep, !step.isEmpty {
-                    return step
+                if group == .running {
+                    let (hl, dt) = TaskDescriptionFormatter.formatProgressHeadlineAndDetail(
+                        progress: agent.activeProgress,
+                        fallbackUserTask: userTaskHints[agent.id],
+                        isRunning: agent.isRunning || agent.isComposingMessage,
+                        isChinese: true
+                    )
+                    if let dt, hl.count <= 36, dt.count <= 36, !dt.hasPrefix("已完成"), !dt.hasPrefix("后台持续") {
+                        return "\(hl) · \(dt)"
+                    }
+                    return hl
                 }
                 let stripped = stripMarkdown(agent.lastMessagePreview)
                 if !stripped.isEmpty { return stripped }
@@ -455,7 +605,7 @@ public enum WidgetDeckLocalBuilder {
                 }
                 switch group {
                 case .pending: return L10n.t("等待你的确认", "Waiting for your confirmation")
-                case .running: return L10n.t("正在处理中…", "Working on it…")
+                case .running: return L10n.t("正在处理你的请求", "Working on your request")
                 default: return L10n.t("点按开始对话", "Tap to start chatting")
                 }
             }()
@@ -524,6 +674,9 @@ public enum WidgetDeckSharedStore {
     public static let widgetKind = "RokBotSmartWidget"
     private static let snapshotKey = "rokbot.widget.deck.snapshot.v1"
     private static let styleConfigKey = "rokbot.widget.style.config.v1"
+    private static let rotationStepKey = "rokbot.widget.rotation.step.v1"
+    private static let rotationHeroKey = "rokbot.widget.rotation.hero.v1"
+    private static let rotationCtxKey = "rokbot.widget.rotation.ctx.v1"
 
     private static func resolveDefaults(suiteName: String? = appGroupId) -> UserDefaults {
         if let suiteName, let shared = UserDefaults(suiteName: suiteName) {
@@ -532,10 +685,62 @@ public enum WidgetDeckSharedStore {
         return .standard
     }
 
-    public static func save(_ snapshot: WidgetDeckSnapshot, suiteName: String? = appGroupId) {
-        let encoder = JSONEncoder()
-        guard let data = try? encoder.encode(snapshot) else { return }
+    public static func currentManualRotationOffset(for snapshot: WidgetDeckSnapshot, suiteName: String? = appGroupId) -> Int? {
+        guard snapshot.isPaired, snapshot.items.count >= 2, snapshot.items[0].tier != .attention else {
+            return nil
+        }
         let defaults = resolveDefaults(suiteName: suiteName)
+        guard defaults.object(forKey: rotationStepKey) != nil else { return nil }
+        let savedHero = defaults.string(forKey: rotationHeroKey) ?? ""
+        let savedCtx = defaults.string(forKey: rotationCtxKey) ?? ""
+        guard savedHero == snapshot.items[0].agentId, savedCtx == snapshot.context else {
+            return nil
+        }
+        let step = max(0, defaults.integer(forKey: rotationStepKey))
+        return step % min(3, snapshot.items.count)
+    }
+
+    @discardableResult
+    public static func advanceManualRotation(suiteName: String? = appGroupId) -> WidgetDeckSnapshot? {
+        guard let snap = load(suiteName: suiteName), snap.isPaired, snap.items.count >= 2 else {
+            return nil
+        }
+        let canonical = snap.items[0]
+        guard canonical.tier != .attention else { return nil }
+        let defaults = resolveDefaults(suiteName: suiteName)
+        let sameHeroAndCtx = (defaults.string(forKey: rotationHeroKey) == canonical.agentId)
+            && (defaults.string(forKey: rotationCtxKey) == snap.context)
+        let prevStep = sameHeroAndCtx ? max(0, defaults.integer(forKey: rotationStepKey)) : 0
+        let carouselSize = min(3, snap.items.count)
+        let nextStep = (prevStep + 1) % carouselSize
+        let rotated = snap.withRotation(offset: nextStep, manual: true)
+
+        defaults.set(rotated.rotationIndex, forKey: rotationStepKey)
+        defaults.set(canonical.agentId, forKey: rotationHeroKey)
+        defaults.set(snap.context, forKey: rotationCtxKey)
+        if let data = try? JSONEncoder().encode(rotated) {
+            defaults.set(data, forKey: snapshotKey)
+        }
+        return rotated
+    }
+
+    public static func save(_ snapshot: WidgetDeckSnapshot, suiteName: String? = appGroupId) {
+        let defaults = resolveDefaults(suiteName: suiteName)
+        let toSave: WidgetDeckSnapshot
+        if let offset = currentManualRotationOffset(for: snapshot, suiteName: suiteName) {
+            toSave = snapshot.withRotation(offset: offset, manual: true)
+        } else {
+            defaults.removeObject(forKey: rotationStepKey)
+            if let canonical = snapshot.items.first, snapshot.isPaired {
+                defaults.set(canonical.agentId, forKey: rotationHeroKey)
+                defaults.set(snapshot.context, forKey: rotationCtxKey)
+            } else {
+                defaults.removeObject(forKey: rotationHeroKey)
+                defaults.removeObject(forKey: rotationCtxKey)
+            }
+            toSave = snapshot
+        }
+        guard let data = try? JSONEncoder().encode(toSave) else { return }
         defaults.set(data, forKey: snapshotKey)
     }
 
@@ -564,5 +769,8 @@ public enum WidgetDeckSharedStore {
     public static func clear(suiteName: String? = appGroupId) {
         let defaults = resolveDefaults(suiteName: suiteName)
         defaults.removeObject(forKey: snapshotKey)
+        defaults.removeObject(forKey: rotationStepKey)
+        defaults.removeObject(forKey: rotationHeroKey)
+        defaults.removeObject(forKey: rotationCtxKey)
     }
 }

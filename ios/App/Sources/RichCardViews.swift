@@ -110,7 +110,7 @@ private struct RichCardShell<Content: View>: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(palette.border, lineWidth: 0.75)
         )
-        .shadow(color: palette.shadowAmbient, radius: 6, y: 2)
+        .shadow(color: palette.isDark ? .clear : palette.shadowAmbient, radius: 6, y: 2)
     }
 }
 
@@ -1079,7 +1079,7 @@ struct WeatherCardView: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(palette.border, lineWidth: 0.75)
         )
-        .shadow(color: palette.shadowAmbient, radius: 6, y: 2)
+        .shadow(color: palette.isDark ? .clear : palette.shadowAmbient, radius: 6, y: 2)
     }
 
     private func weatherSymbol(for cond: String) -> String {

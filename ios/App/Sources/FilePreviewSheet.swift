@@ -544,8 +544,12 @@ private struct CodeFilePreviewer: View {
 }
 
 private final class HighlightCacheBox: NSObject {
+    let source: String
     let value: AttributedString
-    init(_ value: AttributedString) { self.value = value }
+    init(source: String, value: AttributedString) {
+        self.source = source
+        self.value = value
+    }
 }
 
 private enum HighlightAttributedCache {
@@ -558,9 +562,9 @@ private enum HighlightAttributedCache {
 
 func highlightWithCleanroomTokenizer(code: String, lang: String, palette p: RokBotPalette) -> AttributedString {
     let cacheKey: NSString? = code.count <= 24_000
-        ? "\(p.isDark ? 1 : 0)|\(lang)|\(code)" as NSString
+        ? "\(p.isDark ? 1 : 0)|\(lang)|\(code.count):\(MarkdownBlockParser.fastHash64(code))" as NSString
         : nil
-    if let cacheKey, let hit = HighlightAttributedCache.cache.object(forKey: cacheKey) {
+    if let cacheKey, let hit = HighlightAttributedCache.cache.object(forKey: cacheKey), hit.source == code {
         return hit.value
     }
 
@@ -597,7 +601,7 @@ func highlightWithCleanroomTokenizer(code: String, lang: String, palette p: RokB
         }
     }
     if let cacheKey {
-        HighlightAttributedCache.cache.setObject(HighlightCacheBox(result), forKey: cacheKey)
+        HighlightAttributedCache.cache.setObject(HighlightCacheBox(source: code, value: result), forKey: cacheKey)
     }
     return result
 }
@@ -858,6 +862,7 @@ struct CanvasPreviewCard: View {
     @State private var html: String? = nil
     @State private var title: String = "Canvas"
     @State private var isLoading = true
+    @State private var allowWebView = false
     @State private var showModal = false
 
     var body: some View {
@@ -867,7 +872,7 @@ struct CanvasPreviewCard: View {
         } label: {
             VStack(spacing: 0) {
                 ZStack(alignment: .bottom) {
-                    if let html, !html.isEmpty {
+                    if allowWebView, let html, !html.isEmpty {
                         DoubleSandboxedHTMLWebView(
                             rawHTML: html,
                             isDark: scheme == .dark,
@@ -879,12 +884,12 @@ struct CanvasPreviewCard: View {
                     } else if isLoading {
                         Rectangle()
                             .fill(palette.bgSurface2)
-                            .frame(height: 140)
+                            .frame(height: 164)
                             .overlay(ProgressView().scaleEffect(0.8))
                     } else {
                         Rectangle()
                             .fill(palette.bgSurface2)
-                            .frame(height: 120)
+                            .frame(height: 164)
                             .overlay(
                                 Image(systemName: "rectangle.3.group.fill")
                                     .font(.system(size: 28, weight: .light))
@@ -911,11 +916,15 @@ struct CanvasPreviewCard: View {
             .background(palette.bgCard)
             .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(palette.border, lineWidth: 0.75))
-            .shadow(color: palette.shadowAmbient, radius: 6, y: 2)
         }
         .buttonStyle(RokBotRowPressStyle())
         .task(id: ref.id) {
+            await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 180_000_000)
+            guard !Task.isCancelled else { return }
             await loadCanvas()
+            if !Task.isCancelled {
+                allowWebView = true
+            }
         }
         .sheet(isPresented: $showModal) {
             CanvasInteractiveSheet(

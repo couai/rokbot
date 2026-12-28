@@ -126,12 +126,34 @@ export function stripMarkdownForWidgetPreview(raw?: string | null): string {
   return text;
 }
 
+const GENERIC_WIDGET_PROGRESS_RE =
+  /^(?:working|idle|处理中|进行中|推进中|任务进行中|实时执行|live step|运行脚本|running script|执行命令|running command|在远程电脑运行脚本|执行操作|running action|目标轮次\s*\d+\s*\/\s*\d+|goal round\s*\d+\s*\/\s*\d+|第\s*\d+\s*[轮步].*|step\s*#?\d+)$/i;
+
+function cleanWidgetProgressText(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw
+    .replace(/^(?:第\s*\d+\s*[轮步]|step\s*#?\d+|round\s*\d+(?:\s*\/\s*\d+)?)\s*(?:[·•:：\-]\s*)/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!trimmed || GENERIC_WIDGET_PROGRESS_RE.test(trimmed)) return '';
+  return trimmed;
+}
+
 function extractProgress(summary: AgentSummary): WidgetDeckProgress | null {
   const raw = summary.activeProgress;
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
-  const done = Number(obj.done ?? obj.completedCount ?? 0);
-  const total = Number(obj.total ?? obj.totalCount ?? 0);
+  const rawDone = Number(obj.done ?? obj.completedCount ?? 0);
+  const rawTotal = Number(obj.total ?? obj.totalCount ?? 0);
+  const rawOpen = obj.open !== undefined ? Number(obj.open) : undefined;
+  const hasGenuineRatio =
+    Number.isFinite(rawTotal) &&
+    rawTotal > 0 &&
+    Number.isFinite(rawDone) &&
+    Math.max(0, Math.floor(rawDone)) < Math.floor(rawTotal) &&
+    (rawOpen === undefined || !Number.isFinite(rawOpen) || rawOpen > 0);
+  const done = hasGenuineRatio ? Math.max(0, Math.floor(rawDone)) : 0;
+  const total = hasGenuineRatio ? Math.floor(rawTotal) : 0;
   const runningWorkers = Number(obj.runningWorkers ?? 0);
   const runningJobs = Number(obj.runningJobs ?? 0);
   const goalRound = typeof obj.goalRound === 'number' && Number.isFinite(obj.goalRound) ? Math.max(0, Math.floor(obj.goalRound)) : undefined;
@@ -158,28 +180,35 @@ function extractProgress(summary: AgentSummary): WidgetDeckProgress | null {
     typeof obj.workerModel === 'string' && obj.workerModel.trim() ? obj.workerModel.trim() : undefined;
   const planStatus =
     typeof obj.planStatus === 'string' && obj.planStatus.trim() ? obj.planStatus.trim() : undefined;
+  const workersPreview = Array.isArray(obj.workersPreview)
+    ? (obj.workersPreview as Array<Record<string, unknown>>)
+    : [];
+  const primaryTitle =
+    cleanWidgetProgressText(obj.goalObjective) ||
+    cleanWidgetProgressText(obj.planTitle) ||
+    cleanWidgetProgressText(obj.title) ||
+    cleanWidgetProgressText(workersPreview[0]?.title);
+  const primaryAction =
+    cleanWidgetProgressText(obj.currentStep) ||
+    cleanWidgetProgressText(obj.step) ||
+    cleanWidgetProgressText(workersPreview[0]?.activity) ||
+    cleanWidgetProgressText(obj.summary);
   const currentStep =
-    typeof obj.currentStep === 'string' && obj.currentStep.trim()
-      ? obj.currentStep.trim()
-      : typeof obj.step === 'string' && obj.step.trim()
-        ? obj.step.trim()
-        : typeof obj.title === 'string' && obj.title.trim()
-          ? obj.title.trim()
-          : typeof obj.summary === 'string' && obj.summary.trim()
-            ? obj.summary.trim()
-            : null;
+    primaryTitle && primaryAction && primaryTitle !== primaryAction
+      ? `${primaryTitle} · ${primaryAction}`.slice(0, 72)
+      : primaryTitle || primaryAction || null;
   const hasRichSignal =
     runningWorkers > 0 ||
     runningJobs > 0 ||
     Boolean(planStatus) ||
     Boolean(goalMaxRounds && goalMaxRounds > 0) ||
     Boolean(kind && kind !== 'idle');
-  if (!Number.isFinite(total) || (total <= 0 && !currentStep && !hasRichSignal)) {
+  if (!Number.isFinite(rawTotal) || (total <= 0 && !currentStep && !hasRichSignal)) {
     return null;
   }
   return {
-    done: Number.isFinite(done) && done > 0 ? Math.floor(done) : 0,
-    total: Number.isFinite(total) && total > 0 ? Math.floor(total) : 0,
+    done,
+    total,
     currentStep,
     ...(kind ? { kind } : {}),
     ...(lane ? { lane } : {}),
@@ -510,20 +539,17 @@ export function buildWidgetDeck(db: HostDatabase, opts: BuildWidgetDeckOptions):
         reasonLabelZh = `后台 ${activeBgCount} · 主聊可用`;
         reasonLabelEn = `${activeBgCount} bg · Chat ready`;
       } else if (activeBgCount > 0) {
-        reasonLabelZh = `协同 ${activeBgCount}`;
+        reasonLabelZh = `处理中 · +${activeBgCount}`;
         reasonLabelEn = `Working +${activeBgCount}`;
       } else if (progress?.goalMaxRounds && progress.goalMaxRounds > 0) {
-        reasonLabelZh = `目标 ${progress.goalRound ?? 0}/${progress.goalMaxRounds}`;
-        reasonLabelEn = `Goal ${progress.goalRound ?? 0}/${progress.goalMaxRounds}`;
-      } else if (progress && progress.total > 0) {
+        reasonLabelZh = '推进目标';
+        reasonLabelEn = 'Working on goal';
+      } else if (progress && progress.total > 0 && progress.done < progress.total) {
         reasonLabelZh = `进行中 ${progress.done}/${progress.total}`;
         reasonLabelEn = `Running ${progress.done}/${progress.total}`;
-      } else if (progress?.kind === 'live_step') {
-        reasonLabelZh = '实时执行';
-        reasonLabelEn = 'Live step';
       } else {
-        reasonLabelZh = '进行中';
-        reasonLabelEn = 'In progress';
+        reasonLabelZh = '处理中';
+        reasonLabelEn = 'Working';
       }
       const progressBonus = progress && (progress.total > 0 || activeBgCount > 0 || progress.goalMaxRounds) ? 25 : 0;
       score = 750 + progressBonus + recencyBonus + pinBonus;

@@ -5897,15 +5897,47 @@ public struct BotMemoryItem: Sendable, Identifiable, Equatable {
     }
 }
 
+public struct AgentMemoryPolicy: Sendable, Equatable {
+    public var learnEnabled: Bool
+    public var sharedMemoryAccess: String
+    public var externalProviderEnabled: Bool
+
+    public init(
+        learnEnabled: Bool = false,
+        sharedMemoryAccess: String = "read_write",
+        externalProviderEnabled: Bool = true
+    ) {
+        self.learnEnabled = learnEnabled
+        self.sharedMemoryAccess = sharedMemoryAccess
+        self.externalProviderEnabled = externalProviderEnabled
+    }
+
+    public init(json: JSONValue) {
+        self.learnEnabled = json["learnEnabled"]?.bool ?? false
+        let rawAccess = json["sharedMemoryAccess"]?.text ?? "read_write"
+        if rawAccess == "read_only" || rawAccess == "disabled" {
+            self.sharedMemoryAccess = rawAccess
+        } else {
+            self.sharedMemoryAccess = "read_write"
+        }
+        self.externalProviderEnabled = json["externalProviderEnabled"]?.bool ?? true
+    }
+}
+
 public struct BotMemoryDocument: Sendable, Equatable {
     public var content: String
     public var items: [BotMemoryItem]
     public var activeCount: Int
     public var archivedCount: Int
+    public var budgetChars: Int?
+    public var usedChars: Int?
+    public var usagePct: Int?
     public var learnEnabled: Bool
+    public var policy: AgentMemoryPolicy?
     public var lastExtractedAtMs: Double?
     public var lastDreamAtMs: Double?
     public var externalProviderKind: String?
+    public var externalProviderLabel: String?
     public var updatedAtMs: Double?
     public var readOnly: Bool
 
@@ -5914,10 +5946,15 @@ public struct BotMemoryDocument: Sendable, Equatable {
         items: [BotMemoryItem] = [],
         activeCount: Int? = nil,
         archivedCount: Int? = nil,
-        learnEnabled: Bool = true,
+        budgetChars: Int? = nil,
+        usedChars: Int? = nil,
+        usagePct: Int? = nil,
+        learnEnabled: Bool = false,
+        policy: AgentMemoryPolicy? = nil,
         lastExtractedAtMs: Double? = nil,
         lastDreamAtMs: Double? = nil,
         externalProviderKind: String? = nil,
+        externalProviderLabel: String? = nil,
         updatedAtMs: Double? = nil,
         readOnly: Bool = false
     ) {
@@ -5925,10 +5962,15 @@ public struct BotMemoryDocument: Sendable, Equatable {
         self.items = items
         self.activeCount = activeCount ?? items.filter { $0.status == "active" }.count
         self.archivedCount = archivedCount ?? items.filter { $0.status == "archived" || $0.status == "superseded" }.count
+        self.budgetChars = budgetChars
+        self.usedChars = usedChars
+        self.usagePct = usagePct
         self.learnEnabled = learnEnabled
+        self.policy = policy
         self.lastExtractedAtMs = lastExtractedAtMs
         self.lastDreamAtMs = lastDreamAtMs
         self.externalProviderKind = externalProviderKind
+        self.externalProviderLabel = externalProviderLabel
         self.updatedAtMs = updatedAtMs
         self.readOnly = readOnly
     }
@@ -5942,10 +5984,16 @@ public struct BotMemoryDocument: Sendable, Equatable {
         self.items = items
         self.activeCount = json["activeCount"]?.int ?? items.filter { $0.status == "active" }.count
         self.archivedCount = json["archivedCount"]?.int ?? items.filter { $0.status == "archived" || $0.status == "superseded" }.count
-        self.learnEnabled = json["learnEnabled"]?.bool ?? json["settings"]?["enabled"]?.bool ?? true
+        self.budgetChars = json["budgetChars"]?.int
+        self.usedChars = json["usedChars"]?.int
+        self.usagePct = json["usagePct"]?.int
+        let parsedPolicy = json["policy"].map(AgentMemoryPolicy.init(json:))
+        self.policy = parsedPolicy
+        self.learnEnabled = json["learnEnabled"]?.bool ?? parsedPolicy?.learnEnabled ?? json["settings"]?["enabled"]?.bool ?? false
         self.lastExtractedAtMs = json["lastExtractedAtMs"]?.double
         self.lastDreamAtMs = json["lastDreamAtMs"]?.double
         self.externalProviderKind = json["externalProviderKind"]?.text ?? json["settings"]?["externalProviderKind"]?.text
+        self.externalProviderLabel = json["externalProviderLabel"]?.text ?? json["settings"]?["externalProviderLabel"]?.text
         self.updatedAtMs = json["updatedAtMs"]?.double ?? json["updatedAt"]?.double
         self.readOnly = json["readOnly"]?.bool ?? false
     }

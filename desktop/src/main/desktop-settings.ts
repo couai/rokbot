@@ -225,6 +225,11 @@ export class DesktopRuntimeSettingsStore {
     return this.language;
   }
 
+  async clearLanguage(): Promise<void> {
+    this.language = undefined;
+    await this.persist();
+  }
+
   getOpenAtLogin(): boolean {
     return this.openAtLogin;
   }

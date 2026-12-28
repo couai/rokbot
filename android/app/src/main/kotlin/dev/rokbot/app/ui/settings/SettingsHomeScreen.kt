@@ -762,6 +762,9 @@ fun SettingsHomeScreen(
         var loadError by remember { mutableStateOf<String?>(null) }
         var reloadNonce by remember { mutableIntStateOf(0) }
 
+        var budgetChars by remember { mutableStateOf<Int?>(null) }
+        var usedChars by remember { mutableStateOf<Int?>(null) }
+        var externalProviderLabel by remember { mutableStateOf<String?>(null) }
         LaunchedEffect(reloadNonce) {
             loading = true
             loadError = null
@@ -769,6 +772,9 @@ fun SettingsHomeScreen(
                 .onSuccess { mem ->
                     content = mem.resolvedContent
                     entries = mem.allEntries
+                    budgetChars = mem.budgetChars
+                    usedChars = mem.usedChars
+                    externalProviderLabel = mem.externalProviderLabel?.takeIf { it.isNotBlank() } ?: mem.externalProviderKind
                 }
                 .onFailure { err ->
                     loadError = err.message ?: if (isZh) "无法加载共享记忆" else "Couldn't load shared memory"
@@ -786,6 +792,9 @@ fun SettingsHomeScreen(
             saving = saving,
             loadError = loadError,
             memoryEntries = entries,
+            budgetChars = budgetChars,
+            usedChars = usedChars,
+            externalProviderLabel = externalProviderLabel,
             dreaming = dreaming,
             onRunDream = {
                 dreaming = true

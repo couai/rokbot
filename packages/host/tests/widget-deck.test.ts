@@ -224,4 +224,41 @@ describe('GET /local/widget/deck & smart ranking engine', () => {
     expect(patrolItem?.reasonLabelZh).toBe('即将运行');
     expect(patrolItem?.preview).toContain('晨间巡检');
   });
+
+  it('hides stale 42/42 task counts and goal round counters in /local/widget/deck', async () => {
+    const { server, userId, token } = await startTestHost();
+    const botId = await createBotViaRpc(server, token, 'FocusBot', 'blue');
+
+    server.db.updateAgentFields(botId, {
+      isRunning: true,
+      activeProgress: {
+        title: '整理多端发布说明',
+        summary: '整理多端发布说明',
+        currentStep: '运行脚本',
+        phase: 'working',
+        kind: 'goal',
+        done: 42,
+        total: 42,
+        open: 0,
+        blocked: 0,
+        runningWorkers: 0,
+        goalStatus: 'active',
+        goalObjective: '整理多端发布说明并校验构建',
+        goalRound: 4,
+        goalMaxRounds: 10,
+      },
+    });
+
+    const deck = buildWidgetDeck(server.db, { userId, role: 'admin', nowMs: Date.now() });
+    const parsed = WidgetDeckResponseSchema.parse(deck);
+    const item = parsed.items.find((x) => x.agentId === botId)!;
+    expect(item.tier).toBe('running');
+    expect(item.reasonLabelZh).toBe('推进目标');
+    expect(item.reasonLabelZh).not.toContain('42/42');
+    expect(item.reasonLabelZh).not.toContain('4/10');
+    expect(item.progress?.done).toBe(0);
+    expect(item.progress?.total).toBe(0);
+    expect(item.preview).toContain('整理多端发布说明');
+    expect(item.preview).not.toContain('运行脚本');
+  });
 });

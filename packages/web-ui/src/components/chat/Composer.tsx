@@ -42,6 +42,7 @@ import {
   isDesktopFocusEnvironment,
 } from '@/lib/desktop-focus';
 import { EMOJI_CATALOG } from '@/lib/reactions';
+import { extractDroppedFiles, hasDraggedFiles, markFileDropHandled } from '@/lib/file-drop';
 import { generateNonce, useChatStore } from '@/stores/chat-store';
 import { TeachRecorderPanel } from './TeachRecorderPanel';
 import { useRosterStore } from '@/stores/roster-store';
@@ -1274,7 +1275,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
   useEffect(() => {
     const onDroppedFiles = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ agentId?: string; files?: FileList | null }>).detail;
+      const detail = (ev as CustomEvent<{ agentId?: string; files?: FileList | File[] | null }>).detail;
       if (detail?.agentId === agent.id && detail.files && detail.files.length > 0) {
         void handleUploadFilesRef.current(detail.files);
       }
@@ -1282,6 +1283,19 @@ export const Composer: React.FC<ComposerProps> = ({
     window.addEventListener('rokbot:composer-drop-files', onDroppedFiles);
     return () => window.removeEventListener('rokbot:composer-drop-files', onDroppedFiles);
   }, [agent.id]);
+
+  useEffect(() => {
+    if (!dragOverComposer) return;
+    const clear = () => setDragOverComposer(false);
+    window.addEventListener('drop', clear, true);
+    window.addEventListener('dragend', clear, true);
+    window.addEventListener('blur', clear);
+    return () => {
+      window.removeEventListener('drop', clear, true);
+      window.removeEventListener('dragend', clear, true);
+      window.removeEventListener('blur', clear);
+    };
+  }, [dragOverComposer]);
 
   // Dictation timer & live waveform visualizer
   useEffect(() => {
@@ -1700,9 +1714,9 @@ export const Composer: React.FC<ComposerProps> = ({
         }
       }}
       onDragOver={(e) => {
-        if (e.dataTransfer?.types?.includes('Files')) {
+        if (hasDraggedFiles(e.dataTransfer)) {
           e.preventDefault();
-          e.stopPropagation();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
           setDragOverComposer(true);
         }
       }}
@@ -1712,11 +1726,12 @@ export const Composer: React.FC<ComposerProps> = ({
         }
       }}
       onDrop={(e) => {
-        if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+        setDragOverComposer(false);
+        const files = extractDroppedFiles(e.dataTransfer);
+        if (files.length > 0) {
           e.preventDefault();
-          e.stopPropagation();
-          setDragOverComposer(false);
-          void handleUploadFiles(e.dataTransfer.files);
+          markFileDropHandled(e.nativeEvent);
+          void handleUploadFiles(files);
         }
       }}
       className={`mx-auto w-full ${
@@ -2304,11 +2319,15 @@ export const Composer: React.FC<ComposerProps> = ({
                     dragIdxRef.current = idx;
                   }}
                   onDragOver={(e) => {
-                    e.preventDefault();
+                    if (dragIdxRef.current !== null) {
+                      e.preventDefault();
+                    }
                   }}
                   onDrop={(e) => {
+                    if (dragIdxRef.current === null) return;
                     e.preventDefault();
-                    if (dragIdxRef.current !== null && dragIdxRef.current !== idx) {
+                    e.stopPropagation();
+                    if (dragIdxRef.current !== idx) {
                       reorderDraftAttachments(agent.id, dragIdxRef.current, idx);
                     }
                     dragIdxRef.current = null;

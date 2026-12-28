@@ -55,6 +55,9 @@ describe('Frontdesk triage, optional JEV routing, and 4-way interjection', () =>
   it('classifies running-turn messages deterministically at 0ms without any decision provider', async () => {
     expect((await classifyRunningTurnInterjection({ incomingText: '进展如何' })).kind).toBe('STATUS_CHECK');
     expect((await classifyRunningTurnInterjection({ incomingText: '停一下，换个方式' })).kind).toBe('ABORT_AND_PIVOT');
+    expect(await classifyRunningTurnInterjection({
+      incomingText: '停一下，别改 a.txt 了，改成创建 b.txt 写入 PIVOT_OK',
+    })).toEqual({ kind: 'ABORT_AND_PIVOT', source: 'heuristic' });
     expect((await classifyRunningTurnInterjection({ incomingText: '今晚吃啥' })).kind).toBe('UNRELATED_CHAT');
     expect(isUnrelatedChatMessage('晚安')).toBe(true);
     expect(isUnrelatedChatMessage('另外顺便加上日志')).toBe(false);
@@ -131,12 +134,13 @@ describe('Frontdesk triage, optional JEV routing, and 4-way interjection', () =>
         toolCallId: 'c1',
         toolName: 'box_exec',
         detail: 'ssh mbp ls',
+        label: 'Running command · ssh mbp ls',
         startedAtMs: Date.now() - 16_000,
         elapsedMs: 16_000,
         stepIndex: 3,
       },
     };
-    const workers = [{ id: 'sub-abcdef1234', title: 'Run TTS test', elapsedMs: 12_000, lastActivity: 'step 2' }];
+    const workers = [{ id: 'sub-abcdef1234', title: 'Run TTS test', elapsedMs: 12_000, lastActivity: 'box_read_file' }];
     const companion = formatPersonaStatusReply({
       snapshot: snap,
       runningWorkers: workers,
@@ -144,8 +148,10 @@ describe('Frontdesk triage, optional JEV routing, and 4-way interjection', () =>
       archetype: 'companion',
     });
     expect(companion).toContain('在忙着呢');
-    expect(companion).toContain('box_exec');
-    expect(companion).toContain('1234');
+    expect(companion).toContain('正在执行命令');
+    expect(companion).toContain('正在后台处理 1 项任务');
+    expect(companion).toContain('12 秒');
+    expect(companion).not.toMatch(/box_exec|box_read_file|ssh|mbp|1234|TTS/);
 
     const concise = formatPersonaStatusReply({
       snapshot: snap,
@@ -154,7 +160,19 @@ describe('Frontdesk triage, optional JEV routing, and 4-way interjection', () =>
       archetype: 'concise',
     });
     expect(concise).toContain('Main step 3');
-    expect(concise).toContain('box_exec');
+    expect(concise).toContain('Running command');
+    expect(concise).toContain('16s');
+    expect(concise).not.toMatch(/box_exec|ssh|mbp|1234|TTS/);
+
+    const onlyBackground = formatPersonaStatusReply({
+      snapshot: null,
+      runningWorkers: [...workers, { id: 'sub-deadbeef', title: 'cat /private/report.txt', elapsedMs: 23_000 }],
+      incomingText: 'status update',
+      archetype: 'concise',
+    });
+    expect(onlyBackground).toContain('2 tasks');
+    expect(onlyBackground).toContain('23s');
+    expect(onlyBackground).not.toMatch(/box_read_file|1234|TTS|beef|private|report/);
   });
 
   it('handles instant status reply, tool cancel + steer-ack, and worker tool lifecycle on AgentKernel', async () => {
@@ -193,11 +211,21 @@ describe('Frontdesk triage, optional JEV routing, and 4-way interjection', () =>
       agentId: bot.id,
       userId: bot.ownerUserId,
       clientNonce: 'n-status',
-      prompt: '进展如何',
+      prompt: '现在到哪一步了？',
     });
     expect(cancelled).toBe(false);
     const afterStatus = server.db.getTranscriptTail(bot.id, undefined, 10).entries;
-    expect(afterStatus.some((e) => e.id.startsWith('status-'))).toBe(true);
+    const question = afterStatus.find((e) => e.kind === 'message' && e.clientNonce === 'n-status');
+    expect(question).toBeDefined();
+    const statuses = afterStatus.filter((e) => e.id.startsWith('status-'));
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0]).toMatchObject({
+      kind: 'send-message',
+      replyTo: question!.id,
+      message: { content: expect.stringContaining('正在执行命令') },
+    });
+    expect(JSON.stringify(statuses[0])).not.toMatch(/box_exec|ssh mbp|grep test|tc-1/);
+    expect(server.kernel.turnSteer.hasPending(bot.id)).toBe(false);
 
     // 2. APPEND_CONTEXT steers without cancelling and emits steer-ack
     server.kernel.sendPrompt({

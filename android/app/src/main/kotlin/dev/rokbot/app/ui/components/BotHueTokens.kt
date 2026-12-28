@@ -304,20 +304,20 @@ fun AuthorTintScope(
     enabled: Boolean = true,
     content: @Composable () -> Unit
 ) {
+    if (!enabled || speakerAgent == null) {
+        content()
+        return
+    }
     val isDark = RokBotPalette.isDark
-    val tint = remember(speakerAgent?.id, speakerAgent?.avatarColor, enabled, isDark) {
-        if (!enabled || speakerAgent == null) {
-            null
-        } else {
-            val pair = BotHues.forAgent(speakerAgent, isDark)
-            BotTint(
-                hueId = pair.id,
-                strong = pair.strong,
-                onSolid = pair.onSolid,
-                pale = pair.pale,
-                enabled = true
-            )
-        }
+    val tint = remember(speakerAgent.id, speakerAgent.avatarColor, isDark) {
+        val pair = BotHues.forAgent(speakerAgent, isDark)
+        BotTint(
+            hueId = pair.id,
+            strong = pair.strong,
+            onSolid = pair.onSolid,
+            pale = pair.pale,
+            enabled = true
+        )
     }
     CompositionLocalProvider(LocalAuthorTint provides tint, content = content)
 }

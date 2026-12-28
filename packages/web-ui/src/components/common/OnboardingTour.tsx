@@ -103,6 +103,10 @@ export const OnboardingTour: React.FC = () => {
     useRosterStore.setState((s) => ({
       agents: s.agents.map((a) => (a.isGroup ? a : ({ ...a, avatarStyle: styleId } as typeof a))),
     }));
+    const session = useSessionStore.getState();
+    if (session.authenticated) {
+      void session.updateHostSettings({ defaultBotAvatarStyle: styleId }).catch(() => undefined);
+    }
   };
 
   const handleQuickImport = async (pkg: MigratePkgSummary) => {

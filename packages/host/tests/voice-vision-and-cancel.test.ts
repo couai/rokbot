@@ -117,6 +117,7 @@ describe('Batch 1: Voice live screen vision & task cancellation', () => {
       expect(sessionCreated?.session?.capabilities).toEqual({
         offerTransfer: true,
         offerCancelTask: true,
+        offerEndCall: true,
         liveScreenVision: true,
       });
 
@@ -367,6 +368,93 @@ describe('Batch 1: Voice live screen vision & task cancellation', () => {
       db.close();
     } finally {
       vi.useRealTimers();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('realtime voice generation fencing', () => {
+  it('rejects a late STT result, a cancelled model delta and an obsolete playback event', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-voice-generation-'));
+    const db = new HostDatabase(dir);
+    const { userId, agentId } = seedUserAndAgent(db, 'u-stt', 'a-stt', 'Nova');
+    fs.writeFileSync(path.join(dir, 'speech.json'), JSON.stringify({
+      enabled: true, provider: 'openai', model: 'whisper-1', endpoint: 'http://127.0.0.1/audio/transcriptions',
+    }));
+    fs.writeFileSync(path.join(dir, 'voice.json'), JSON.stringify({
+      version: 1, enabled: true, tts: { provider: 'openai', endpoint: 'http://127.0.0.1/audio/speech', model: 'tts-1' },
+    }));
+    let sttSignal: AbortSignal | undefined;
+    let finishStt!: (response: Response) => void;
+    const stt = new Promise<Response>((resolve) => { finishStt = resolve; });
+    const received: string[] = [];
+    let releaseModel!: () => void;
+    const hold = new Promise<void>((resolve) => { releaseModel = resolve; });
+    const modelSignals: AbortSignal[] = [];
+    const voice = new VoiceGateway(db, new EventBus(db), {
+      isDemoLlmMode: () => false,
+      streamVoiceTurn: async (_agent: string, _owner: string, text: string, delta: (s: string) => void, signal: AbortSignal) => {
+        received.push(text);
+        modelSignals.push(signal);
+        if (text === 'interrupt') {
+          await hold;
+          delta('late delta');
+          return { ok: true, text: 'late delta' };
+        }
+        delta('next reply');
+        return { ok: true, text: 'next reply' };
+      },
+    } as never, async (url, init) => {
+      if (url.includes('transcriptions')) {
+        sttSignal = init.signal ?? undefined;
+        return stt;
+      }
+      return new Response(new Uint8Array(4800), { headers: { 'Content-Type': 'audio/pcm' } });
+    });
+    const mint = voice.createSession({ agentId, userId, deviceId: 'device', origin: 'http://127.0.0.1' });
+    const ws = connectMockWs(voice, mint.clientSecret, 'device');
+    const send = (msg: Record<string, unknown>) => ws.emit('message', Buffer.from(JSON.stringify(msg)));
+    try {
+      send({ type: 'session.update', session: { vadEnabled: false } });
+      send({ type: 'input_audio_buffer.append', audio: Buffer.alloc(960).toString('base64') });
+      send({ type: 'input_audio_buffer.commit' });
+      await vi.waitFor(() => expect(sttSignal).toBeDefined());
+      send({ type: 'response.cancel' });
+      expect(sttSignal!.aborted).toBe(true);
+      const sttId = ws.sent.find((evt) => evt.type === 'response.cancelled')!.response_id;
+      send({ type: 'input_audio_buffer.commit', text: 'interrupt' });
+      await vi.waitFor(() => expect(received).toEqual(['interrupt']));
+      const id = ws.sent.find((evt) => evt.type === 'response.output_item.added')!.response_id;
+      expect(id).not.toBe(sttId);
+      send({ type: 'response.cancel', response_id: sttId });
+      send({ type: 'conversation.item.truncate', item_id: 'out-' + sttId, audio_end_ms: 0 });
+      send({ type: 'response.playback.done', item_id: 'out-' + sttId });
+      expect(modelSignals[0]!.aborted).toBe(false);
+      send({ type: 'response.cancel', response_id: id });
+      expect(modelSignals[0]!.aborted).toBe(true);
+      // Neither old provider cooperates with cancellation until the next response has finished.
+      send({ type: 'input_audio_buffer.commit', text: 'next' });
+      await vi.waitFor(() => expect(ws.sent.filter((evt) => evt.type === 'response.done')).toHaveLength(1));
+      finishStt(Response.json({ text: 'late transcription' }));
+      releaseModel();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(received).toEqual(['interrupt', 'next']);
+      expect(JSON.stringify(ws.sent)).not.toMatch(/late delta|late transcription/);
+      const transcript = ws.sent.find((evt) => evt.transcript === 'next')!;
+      const audio = ws.sent.find((evt) => evt.type === 'response.audio.delta')!;
+      expect(audio.response_id).toEqual(transcript.response_id);
+      expect(audio.item_id).toBe('out-' + transcript.response_id);
+      expect(audio.response_id).not.toBe(id);
+      send({ type: 'response.cancel' });
+      send({ type: 'conversation.item.truncate', item_id: audio.item_id, content_index: 0, audio_end_ms: 50 });
+      ws.close();
+      const receipt = voice.getLatestCallRecord(agentId)!;
+      expect(receipt.turns.map((t) => t.text)).toEqual(['interrupt', '[interrupted]', 'next', 'next reply']);
+      expect(receipt.turns.at(-1)?.modelFacingText).toBe('next [interrupted]');
+    } finally {
+      if (ws.readyState === 1) ws.close();
+      voice.closeAll();
+      db.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

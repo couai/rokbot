@@ -1,0 +1,498 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { NOTIFICATION_SOUND_IDS, normalizeLocaleCode, type HostSettings, type LocalToolPermission, type ModelRoutingConfig, type NotificationSound, type SupportedLocale } from '@rokbot/protocol';
+import { badRequest, forbidden } from '../../util/http.js';
+import type { HostDatabase } from '../db.js';
+import type { UserRole } from '../db-types.js';
+import { DEFAULT_HOST_SETTINGS, USER_SCOPED_SETTING_KEYS, normalizeExecutionMode, isLocalToolPermission, isValidMachinePermissionKey, sanitizeLocalToolPermissionMap, normalizeSidebarSections, normalizeCollapsedSectionIds, normalizeAvatarStyle, safeJsonParse } from '../db-helpers.js';
+
+export function getHostSettings(self: HostDatabase, userId: string): HostSettings {
+  const globalRow = self.db
+    .prepare('SELECT settings_json FROM host_settings WHERE scope = ?')
+    .get('global') as { settings_json: string } | undefined;
+  const globalSettings = safeJsonParse<Record<string, unknown>>(globalRow?.settings_json, { ...DEFAULT_HOST_SETTINGS });
+
+  const userRow = self.db
+    .prepare('SELECT settings_json FROM host_settings WHERE scope = ?')
+    .get(`user:${userId}`) as { settings_json: string } | undefined;
+  const userSettings = safeJsonParse<Record<string, unknown>>(userRow?.settings_json, {});
+
+  const merged = {
+    ...DEFAULT_HOST_SETTINGS,
+    ...globalSettings,
+    ...userSettings,
+  } as HostSettings;
+  const rawAuto = merged.autoReviewInstructions as Partial<HostSettings['autoReviewInstructions']> | undefined;
+  merged.autoReviewInstructions = {
+    isEnabled: Boolean(rawAuto?.isEnabled),
+    allowInstructions: Array.isArray(rawAuto?.allowInstructions) ? rawAuto.allowInstructions.map(String) : [],
+    blockInstructions: Array.isArray(rawAuto?.blockInstructions) ? rawAuto.blockInstructions.map(String) : [],
+  };
+  merged.highRiskCommandApprovalEnabled = globalSettings.highRiskCommandApprovalEnabled !== false;
+  const resolvedGlobalExecMode = normalizeExecutionMode(globalSettings.executionMode);
+  merged.executionMode = resolvedGlobalExecMode ?? 'adaptive';
+  merged.dualBrainFrontdesk = false;
+  if (!Array.isArray(merged.pinnedAgentIds)) {
+    merged.pinnedAgentIds = [];
+  }
+  if (Array.isArray(merged.sidebarSections)) {
+    try {
+      merged.sidebarSections = normalizeSidebarSections(merged.sidebarSections, { strictLength: false });
+    } catch {
+      merged.sidebarSections = [];
+    }
+  } else {
+    merged.sidebarSections = [];
+  }
+  if (!Array.isArray(merged.collapsedSectionIds)) {
+    merged.collapsedSectionIds = [];
+  }
+  if (merged.localToolPermissionByMachineId !== undefined) {
+    const sanitized = sanitizeLocalToolPermissionMap(merged.localToolPermissionByMachineId);
+    const user = self.getUserById(userId);
+    if (user && user.role !== 'admin') {
+      const ownedRows = self.db
+        .prepare('SELECT id FROM registered_computers WHERE user_id = ?')
+        .all(userId) as Array<{ id: string }>;
+      const ownedIds = new Set(ownedRows.map((r) => r.id));
+      const syntheticBoxIds = new Set(['boxd-primary', 'local-virtual', 'host-local']);
+      const scoped: Record<string, LocalToolPermission> = {};
+      for (const [mid, mode] of Object.entries(sanitized)) {
+        if (ownedIds.has(mid) || syntheticBoxIds.has(mid)) {
+          scoped[mid] = mode;
+        }
+      }
+      merged.localToolPermissionByMachineId = scoped;
+    } else {
+      merged.localToolPermissionByMachineId = sanitized;
+    }
+  }
+  delete (merged as Record<string, unknown>).localToolPermissionMachineId;
+  return merged;
+}
+
+export function setHostSettings(self: HostDatabase, userId: string, role: UserRole, patch: Record<string, unknown>): { settings: HostSettings; fields: string[]; userScopedOnly: boolean } {
+  const now = Date.now();
+  const fields: string[] = [];
+
+  const globalRow = self.db
+    .prepare('SELECT settings_json FROM host_settings WHERE scope = ?')
+    .get('global') as { settings_json: string } | undefined;
+  const globalSettings = safeJsonParse<Record<string, unknown>>(globalRow?.settings_json, { ...DEFAULT_HOST_SETTINGS });
+
+  const userRow = self.db
+    .prepare('SELECT settings_json FROM host_settings WHERE scope = ?')
+    .get(`user:${userId}`) as { settings_json: string } | undefined;
+  const userSettings = safeJsonParse<Record<string, unknown>>(userRow?.settings_json, {});
+
+  let globalDirty = false;
+  let userDirty = false;
+  let memberOwnedMachineUpdated = false;
+  const hasMachineIdParam = patch.localToolPermissionMachineId !== undefined;
+  const rawMachineId =
+    typeof patch.localToolPermissionMachineId === 'string' ? patch.localToolPermissionMachineId.trim() : '';
+  if (hasMachineIdParam && (!rawMachineId || !isValidMachinePermissionKey(rawMachineId))) {
+    throw badRequest('localToolPermissionMachineId is invalid');
+  }
+  const targetMachineId = rawMachineId;
+
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined || k === 'localToolPermissionMachineId') continue;
+    if (USER_SCOPED_SETTING_KEYS.has(k)) {
+      if (k === 'sidebarSections') {
+        userSettings[k] = normalizeSidebarSections(v, { strictLength: true });
+      } else if (k === 'collapsedSectionIds') {
+        userSettings[k] = normalizeCollapsedSectionIds(v);
+      } else if (
+        k === 'hapticFeedbackEnabled' ||
+        k === 'botColorInChatEnabled' ||
+        k === 'streamingReplies' ||
+        k === 'playNotificationSound'
+      ) {
+        if (typeof v !== 'boolean') throw badRequest(`${k} must be a boolean`);
+        userSettings[k] = v;
+      } else if (k === 'notificationSound') {
+        if (typeof v !== 'string' || !(NOTIFICATION_SOUND_IDS as readonly string[]).includes(v)) {
+          throw badRequest(`notificationSound must be one of: ${NOTIFICATION_SOUND_IDS.join(', ')}`);
+        }
+        userSettings[k] = v as NotificationSound;
+      } else if (k === 'osLocale') {
+        if (typeof v !== 'string' || !v.trim() || v.trim().length > 32) {
+          throw badRequest('osLocale must be a non-empty locale string (<= 32 chars)');
+        }
+        userSettings[k] = normalizeLocaleCode(v);
+      } else if (k === 'defaultBotAvatarStyle') {
+        if (typeof v !== 'string') throw badRequest('defaultBotAvatarStyle must be a string');
+        userSettings[k] = normalizeAvatarStyle(v);
+      } else {
+        userSettings[k] = v;
+      }
+      userDirty = true;
+      fields.push(k);
+    } else if (role === 'admin') {
+      if (k === 'highRiskCommandApprovalEnabled' && typeof v !== 'boolean') {
+        throw badRequest('highRiskCommandApprovalEnabled must be a boolean');
+      }
+      if (k === 'executionMode') {
+        const nm = normalizeExecutionMode(v);
+        if (!nm) {
+          throw badRequest('executionMode must be one of: adaptive, single');
+        }
+        globalSettings.executionMode = nm;
+        globalSettings.dualBrainFrontdesk = false;
+        globalDirty = true;
+        fields.push('executionMode', 'dualBrainFrontdesk');
+        continue;
+      }
+      if (k === 'dualBrainFrontdesk') {
+        if (typeof v !== 'boolean') {
+          throw badRequest('dualBrainFrontdesk must be a boolean');
+        }
+        globalSettings.dualBrainFrontdesk = false;
+        if (!('executionMode' in patch)) {
+          globalSettings.executionMode = 'adaptive';
+          fields.push('executionMode');
+        }
+        globalDirty = true;
+        fields.push('dualBrainFrontdesk');
+        continue;
+      }
+      if (k === 'localToolPermission') {
+        if (!isLocalToolPermission(v)) {
+          throw badRequest('localToolPermission must be one of: always, ask, never');
+        }
+        delete globalSettings.localToolPermissionMachineId;
+        if (targetMachineId) {
+          globalSettings.localToolPermissionByMachineId = {
+            ...sanitizeLocalToolPermissionMap(globalSettings.localToolPermissionByMachineId),
+            [targetMachineId]: v,
+          };
+          globalDirty = true;
+          fields.push('localToolPermissionByMachineId');
+        } else {
+          globalSettings.localToolPermission = v;
+          globalDirty = true;
+          fields.push('localToolPermission');
+        }
+        continue;
+      }
+      if (k === 'localToolPermissionByMachineId') {
+        if (!v || typeof v !== 'object' || Array.isArray(v)) {
+          throw badRequest('localToolPermissionByMachineId must be an object');
+        }
+        const entries = Object.entries(v as Record<string, unknown>);
+        if (entries.length > 500) {
+          throw badRequest('localToolPermissionByMachineId has too many entries');
+        }
+        const validated: Record<string, LocalToolPermission> = {};
+        for (const [mk, mv] of entries) {
+          const trimmedKey = mk.trim();
+          if (!isValidMachinePermissionKey(trimmedKey)) {
+            throw badRequest(`Invalid machineId in localToolPermissionByMachineId: ${mk}`);
+          }
+          if (!isLocalToolPermission(mv)) {
+            throw badRequest(`Invalid permission for machineId ${trimmedKey}`);
+          }
+          validated[trimmedKey] = mv;
+        }
+        delete globalSettings.localToolPermissionMachineId;
+        globalSettings.localToolPermissionByMachineId = validated;
+        globalDirty = true;
+        fields.push('localToolPermissionByMachineId');
+        continue;
+      }
+      globalSettings[k] = v;
+      globalDirty = true;
+      fields.push(k);
+    } else if (k === 'localToolPermission' && targetMachineId) {
+      if (!isLocalToolPermission(v)) {
+        throw badRequest('localToolPermission must be one of: always, ask, never');
+      }
+      const owned = self.db
+        .prepare('SELECT user_id FROM registered_computers WHERE id = ?')
+        .get(targetMachineId) as { user_id: string | null } | undefined;
+      if (!owned || owned.user_id !== userId) {
+        throw forbidden(`Access denied to computer ${targetMachineId}`);
+      }
+      delete globalSettings.localToolPermissionMachineId;
+      globalSettings.localToolPermissionByMachineId = {
+        ...sanitizeLocalToolPermissionMap(globalSettings.localToolPermissionByMachineId),
+        [targetMachineId]: v,
+      };
+      globalDirty = true;
+      memberOwnedMachineUpdated = true;
+      fields.push('localToolPermissionByMachineId');
+    }
+  }
+
+  if (globalDirty) {
+    self.db
+      .prepare(
+        'INSERT INTO host_settings (scope, settings_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(scope) DO UPDATE SET settings_json = excluded.settings_json, updated_at_ms = excluded.updated_at_ms',
+      )
+      .run('global', JSON.stringify(globalSettings), now);
+  }
+  if (userDirty) {
+    self.db
+      .prepare(
+        'INSERT INTO host_settings (scope, settings_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(scope) DO UPDATE SET settings_json = excluded.settings_json, updated_at_ms = excluded.updated_at_ms',
+      )
+      .run(`user:${userId}`, JSON.stringify(userSettings), now);
+  }
+
+  return {
+    settings: self.getHostSettings(userId),
+    fields,
+    userScopedOnly: (userDirty || memberOwnedMachineUpdated) && role !== 'admin' ? true : userDirty && !globalDirty,
+  };
+}
+
+export function setDeviceLocale(self: HostDatabase, deviceId: string, rawLocale: string): SupportedLocale {
+  const normalized = normalizeLocaleCode(rawLocale);
+  const map = { ...self.getJsonScope<Record<string, string>>('device_locales', {}) };
+  map[deviceId] = normalized;
+  const keys = Object.keys(map);
+  if (keys.length > 200) {
+    const existingRows = self.db.prepare('SELECT id FROM devices').all() as Array<{ id: string }>;
+    const validIds = new Set(existingRows.map((r) => r.id));
+    for (const k of keys) {
+      if (!validIds.has(k)) delete map[k];
+    }
+  }
+  self.setJsonScope('device_locales', map);
+  return normalized;
+}
+
+export function getDeviceLocale(self: HostDatabase, deviceId: string): SupportedLocale | undefined {
+  const map = self.getJsonScope<Record<string, string>>('device_locales', {});
+  const val = map[deviceId];
+  return typeof val === 'string' && val.trim() ? normalizeLocaleCode(val) : undefined;
+}
+
+export function resolveUserPreferredLocale(self: HostDatabase, userId: string, opts?: { deviceId?: string; fallbackLocale?: string }): SupportedLocale {
+  if (opts?.deviceId) {
+    const devLocale = self.getDeviceLocale(opts.deviceId);
+    if (devLocale) return devLocale;
+  }
+
+  const userRow = self.db
+    .prepare('SELECT settings_json FROM host_settings WHERE scope = ?')
+    .get(`user:${userId}`) as { settings_json: string } | undefined;
+  const userSettings = safeJsonParse<Record<string, unknown>>(userRow?.settings_json, {});
+  if (typeof userSettings.osLocale === 'string' && userSettings.osLocale.trim()) {
+    return normalizeLocaleCode(userSettings.osLocale);
+  }
+
+  const map = self.getJsonScope<Record<string, string>>('device_locales', {});
+  for (const dev of self.listDevices(userId)) {
+    if (dev.revokedAtMs != null) continue;
+    const loc = map[dev.id];
+    if (typeof loc === 'string' && loc.trim()) {
+      return normalizeLocaleCode(loc);
+    }
+  }
+
+  if (opts?.fallbackLocale && opts.fallbackLocale.trim()) {
+    return normalizeLocaleCode(opts.fallbackLocale);
+  }
+
+  const envRaw = (process.env.ROKBOT_LOCALE || process.env.LC_ALL || process.env.LANG || '').trim();
+  if (envRaw) {
+    const cleaned = envRaw.split('.')[0]?.split('@')[0]?.trim() ?? '';
+    if (cleaned && cleaned !== 'C' && cleaned !== 'POSIX') {
+      const normalized = normalizeLocaleCode(cleaned);
+      const primary = cleaned.toLowerCase().replace(/_/g, '-').split('-')[0] || '';
+      if (normalized !== 'en' || primary === 'en') {
+        return normalized;
+      }
+    }
+  }
+
+  try {
+    const intlLocale = Intl.DateTimeFormat().resolvedOptions().locale;
+    if (intlLocale) {
+      const normalized = normalizeLocaleCode(intlLocale);
+      const primary = intlLocale.toLowerCase().replace(/_/g, '-').split('-')[0] || '';
+      if (normalized !== 'en' || primary === 'en') {
+        return normalized;
+      }
+    }
+  } catch {
+    // ignore Intl errors
+  }
+
+  return 'en';
+}
+
+export function getAgentMemoryPath(self: HostDatabase, agentId: string): string {
+  return path.join(self.agentsDir, agentId, 'memory', 'profile.md');
+}
+
+export function getUserMemoryPath(self: HostDatabase, userId?: string): string {
+  if (!userId) {
+    return path.join(self.userMemoryDir, 'profile.md');
+  }
+  const safeUserId = userId.replace(/[^A-Za-z0-9._-]/g, '_');
+  return path.join(self.userMemoryDir, `${safeUserId}.md`);
+}
+
+export function getAgentMemory(self: HostDatabase, agentId: string): { agentId: string; content: string; updatedAtMs: number } {
+  const row = self.db
+    .prepare('SELECT content, updated_at_ms FROM agent_memory WHERE agent_id = ?')
+    .get(agentId) as { content: string; updated_at_ms: number } | undefined;
+  if (row) {
+    return { agentId, content: row.content, updatedAtMs: Number(row.updated_at_ms) };
+  }
+  const diskPath = self.getAgentMemoryPath(agentId);
+  if (fs.existsSync(diskPath)) {
+    try {
+      const content = fs.readFileSync(diskPath, 'utf8');
+      const st = fs.statSync(diskPath);
+      return { agentId, content, updatedAtMs: Math.round(st.mtimeMs) };
+    } catch {
+      // ignore disk read errors
+    }
+  }
+  return { agentId, content: '', updatedAtMs: 0 };
+}
+
+export function setAgentMemory(self: HostDatabase, agentId: string, content: string): { agentId: string; content: string; updatedAtMs: number } {
+  const now = Date.now();
+  self.db
+    .prepare(
+      `INSERT INTO agent_memory (agent_id, content, updated_at_ms) VALUES (?, ?, ?)
+       ON CONFLICT(agent_id) DO UPDATE SET content = excluded.content, updated_at_ms = excluded.updated_at_ms`,
+    )
+    .run(agentId, content, now);
+  const diskPath = self.getAgentMemoryPath(agentId);
+  fs.mkdirSync(path.dirname(diskPath), { recursive: true });
+  fs.writeFileSync(diskPath, content, 'utf8');
+  return { agentId, content, updatedAtMs: now };
+}
+
+export function getUserMemory(self: HostDatabase, userId: string): { userId: string; content: string; updatedAtMs: number } {
+  const row = self.db
+    .prepare('SELECT content, updated_at_ms FROM user_memory WHERE user_id = ?')
+    .get(userId) as { content: string; updated_at_ms: number } | undefined;
+  if (row) {
+    return { userId, content: row.content, updatedAtMs: Number(row.updated_at_ms) };
+  }
+  const diskPath = self.getUserMemoryPath(userId);
+  if (fs.existsSync(diskPath)) {
+    try {
+      const content = fs.readFileSync(diskPath, 'utf8');
+      const st = fs.statSync(diskPath);
+      return { userId, content, updatedAtMs: Math.round(st.mtimeMs) };
+    } catch {
+      // ignore disk read errors
+    }
+  }
+  // Legacy global profile.md fallback is strictly limited to the primary admin account (never members).
+  const firstAdmin = self.getFirstAdminUser();
+  if (firstAdmin && firstAdmin.id === userId) {
+    const legacyPath = path.join(self.userMemoryDir, 'profile.md');
+    if (fs.existsSync(legacyPath)) {
+      try {
+        const content = fs.readFileSync(legacyPath, 'utf8');
+        const st = fs.statSync(legacyPath);
+        return { userId, content, updatedAtMs: Math.round(st.mtimeMs) };
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return { userId, content: '', updatedAtMs: 0 };
+}
+
+export function setUserMemory(self: HostDatabase, userId: string, content: string): { userId: string; content: string; updatedAtMs: number } {
+  const now = Date.now();
+  self.db
+    .prepare(
+      `INSERT INTO user_memory (user_id, content, updated_at_ms) VALUES (?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET content = excluded.content, updated_at_ms = excluded.updated_at_ms`,
+    )
+    .run(userId, content, now);
+  const diskPath = self.getUserMemoryPath(userId);
+  fs.mkdirSync(path.dirname(diskPath), { recursive: true });
+  fs.writeFileSync(diskPath, content, 'utf8');
+  return { userId, content, updatedAtMs: now };
+}
+
+export function setJsonScope(self: HostDatabase, scope: string, val: unknown, opts?: { requireWrite?: boolean }): void {
+  const write = self.db
+    .prepare(
+      'INSERT INTO host_settings (scope, settings_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(scope) DO UPDATE SET settings_json = excluded.settings_json, updated_at_ms = excluded.updated_at_ms',
+    )
+    .run(scope, JSON.stringify(val), Date.now());
+  if (opts?.requireWrite && write.changes !== 1) throw new Error('Required settings row was not written');
+}
+
+export function getModelConfigRow(self: HostDatabase): {
+    config: ModelRoutingConfig;
+    revision: number;
+    status: string;
+    error: string | null;
+    updatedAt: string;
+  } {
+  const r = self.db.prepare('SELECT * FROM model_config WHERE id = 1').get() as Record<string, unknown>;
+  return {
+    config: JSON.parse(String(r.config_json)) as ModelRoutingConfig,
+    revision: Number(r.revision),
+    status: String(r.reload_status),
+    error: typeof r.reload_error === 'string' ? r.reload_error : null,
+    updatedAt: String(r.updated_at_iso),
+  };
+}
+
+export function saveModelConfig(self: HostDatabase, config: ModelRoutingConfig, status = 'ok', error: string | null = null): {
+    revision: number;
+    status: string;
+    error: string | null;
+    updatedAt: string;
+  } {
+  const res = self.mutateModelConfig(() => ({ config, status, error }));
+  return {
+    revision: res.revision,
+    status: res.status,
+    error: res.error,
+    updatedAt: res.updatedAt,
+  };
+}
+
+export function mutateModelConfig<T = void>(self: HostDatabase, updater: (config: ModelRoutingConfig) => {
+      config: ModelRoutingConfig;
+      result?: T;
+      status?: string;
+      error?: string | null;
+    }): {
+    revision: number;
+    status: string;
+    error: string | null;
+    updatedAt: string;
+    config: ModelRoutingConfig;
+    result: T;
+  } {
+  const tx = self.db.transaction(() => {
+    const cur = self.getModelConfigRow();
+    const cloned = JSON.parse(JSON.stringify(cur.config)) as ModelRoutingConfig;
+    const out = updater(cloned);
+    const revision = cur.revision + 1;
+    const status = out.status ?? 'ok';
+    const error = out.error ?? null;
+    const updatedAt = new Date().toISOString();
+    self.db
+      .prepare(
+        'UPDATE model_config SET config_json = ?, revision = ?, reload_status = ?, reload_error = ?, updated_at_iso = ? WHERE id = 1',
+      )
+      .run(JSON.stringify(out.config), revision, status, error, updatedAt);
+    return {
+      revision,
+      status,
+      error,
+      updatedAt,
+      config: out.config,
+      result: out.result as T,
+    };
+  });
+  return tx();
+}

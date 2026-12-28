@@ -265,7 +265,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
       t('必须是位于宿主工作目录或允许的额外根目录内的绝对路径，禁止包含 <code>..</code>，不能指向其他 Bot 的默认隔离目录或共享根目录本身。设置显式覆盖后，即使全局处于 <code>shared</code> 模式，该 Bot 的允许根目录也会收敛到该目录。', 'Must be an absolute path inside hostWorkspaceDir or hostAllowedRoots, without <code>..</code>, and cannot point to another Bot default isolated directory or the shared root itself. Setting an override narrows this Bot allowed roots even when global mode is <code>shared</code>.') +
       '</p>' +
       '<p style="margin:-10px 0 16px;font-size:11.5px;color:var(--text-muted);line-height:1.5">' +
-      t('注意：workspaceDir 只限制文件工具与 shell 默认 cwd。Shell 隔离需要设置环境变量 <code>ROKBOT_HOST_SANDBOX=workspace-write</code>（bwrap / Seatbelt）；未设置时 <code>box_exec</code> 仍可读写工作目录之外的文件。即使开启沙箱，读取共享目录仍然可行（--ro-bind / /），<code>os.tmpdir()</code> 保持可写；前台与后台的 <code>box_exec</code>（包括 background: true）都会被包进操作系统沙箱。', 'Note: workspaceDir only confines the file tools and the default shell cwd. Shell confinement requires <code>ROKBOT_HOST_SANDBOX=workspace-write</code> (bwrap / Seatbelt); without it <code>box_exec</code> can still read and write outside the workspace dir. Even with the sandbox, reads of shared directories remain possible (--ro-bind / /) and <code>os.tmpdir()</code> stays writable; both foreground and background <code>box_exec</code> (background: true) are wrapped in the OS sandbox.') +
+      t('默认情况下，文件工具和前后台命令只能读写授权目录。命令通过 Seatbelt 或 bubblewrap 运行，可读取系统运行库，临时文件保存在 Bot 主目录。沙箱不可用时将拒绝执行。仅在可信主机上使用 <code>ROKBOT_HOST_SANDBOX=0</code> 关闭命令隔离或启用完整文件系统访问。', 'File tools and foreground and background commands default to the permitted directories. Commands use Seatbelt or bubblewrap, can read system runtimes and store temporary files in the bot home. Execution is denied if the sandbox is unavailable. Only on trusted hosts, disable command isolation with <code>ROKBOT_HOST_SANDBOX=0</code> or enable full filesystem access.') +
       '</p>' +
       '<div class="row" style="justify-content:space-between">' +
       '<button type="button" class="btn btn-secondary btn-sm" id="bwClearBtn">' + t('清除覆盖', 'Clear Override') + '</button>' +
@@ -790,7 +790,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         '</div>' +
         '</div>' +
         '<div style="font-size:14.5px;font-weight:700;color:var(--text-primary)">' + m.title + '</div>' +
-        '<div style="font-size:12.5px;line-height:1.45;color:var(--text-secondary)">' + esc(m.desc) + '</div>' +
+        '<div style="font-size:12.5px;line-height:1.45;color:var(--text-secondary);overflow-wrap:anywhere">' + esc(m.desc) + '</div>' +
         '</button>'
       );
     }).join('');
@@ -1012,7 +1012,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
       '</div>' +
       '</div>' +
 
-      '<div class="mode-cards-grid" style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:16px">' + modeCardsHtml + '</div>' +
+      '<div class="mode-cards-grid" style="margin-bottom:16px">' + modeCardsHtml + '</div>' +
 
       '<div class="grid-2" style="margin-bottom:18px;align-items:stretch">' +
       configFormHtml +
@@ -2405,7 +2405,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
 
       '<div class="card" style="margin-bottom:16px">' +
       '<div style="font-weight:600;margin-bottom:10px">' + t('创建新成员', 'Create User') + '</div>' +
-      '<form id="newUserForm" class="row">' +
+      '<form id="newUserForm" class="row ops-inline-form">' +
       '<input class="input" id="newUserUsername" style="width:140px" placeholder="' + t('用户名', 'Username') + '" required />' +
       '<input class="input" id="newUserDisplay" style="width:140px" placeholder="' + t('显示名称', 'Display name') + '" />' +
       '<input class="input" id="newUserPassword" type="password" style="width:160px" placeholder="' + t('初始密码', 'Password') + '" required />' +
@@ -2421,7 +2421,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
       '<div class="card" style="margin-bottom:18px" id="invitesCard">' +
       '<div style="font-size:15px;font-weight:600;margin-bottom:4px">' + t('邀请链接管理', 'Invite Links') + '</div>' +
       '<div style="font-size:12.5px;color:var(--text-secondary);margin-bottom:12px">' + t('生成带有效期与使用次数上限的注册邀请链接，成员打开后即可自行设定密码加入。', 'Create time-limited invite links with max-use caps for self-service onboarding.') + '</div>' +
-      '<form id="newInviteForm" class="row" style="margin-bottom:14px">' +
+      '<form id="newInviteForm" class="row ops-inline-form" style="margin-bottom:14px">' +
       '<input class="input" id="invLabel" style="flex:1;min-width:160px" placeholder="' + t('备注名称（例如：设计团队）', 'Label (e.g. Design Team)') + '" />' +
       '<select class="select" id="invRole" style="width:116px"><option value="member">member</option><option value="admin">admin</option></select>' +
       '<input class="input" id="invTtlHours" type="number" min="1" max="720" value="72" style="width:110px" title="' + t('有效小时数', 'TTL Hours') + '" placeholder="72h" />' +
@@ -2771,7 +2771,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         '<div style="font-weight:600;margin-bottom:8px">' + t('一键安全规则模板', 'Quick Safe Rule Templates') + '</div>' +
         '<div class="row" style="gap:8px;margin-bottom:14px">' + tplPills + '</div>' +
         '<div style="font-weight:600;margin-bottom:10px;padding-top:12px;border-top:1px solid var(--border-subtle)">' + t('新增自动审批规则', 'Add Auto-Approve Rule') + '</div>' +
-        '<form id="newRuleForm" class="row">' +
+        '<form id="newRuleForm" class="row ops-inline-form">' +
         '<input class="input" id="ruleName" style="width:160px" placeholder="' + t('规则名称', 'Rule name') + '" required />' +
         '<select class="select" id="ruleAction" style="width:128px"><option value="allow">' + t('允许 (Allow)', 'Allow') + '</option><option value="block">' + t('拦截 (Block)', 'Block') + '</option></select>' +
         '<input class="input" id="ruleInstruction" style="flex:1;min-width:220px" placeholder="' + t('例如：允许只读 git status 与 ls 命令', 'e.g. Allow read-only git status & ls commands') + '" required />' +
@@ -3024,7 +3024,10 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         '<div class="row">' + switchHtml('tsNotifEnabled', tsNotif.isEnabled !== false) + '<span style="font-size:13px">' + t('默认开启桌面/主机通知', 'Enable notifications by default') + '</span></div>' +
         '<div class="row">' + switchHtml('tsSuggEnabled', tsSugg.enabled !== false) + '<span style="font-size:13px">' + t('默认开启输入建议与补全', 'Enable input suggestions & completion') + '</span></div>' +
         '<div class="row">' + switchHtml('tsHighRiskApproval', ts.highRiskCommandApprovalEnabled !== false) + '<span style="font-size:13px">' + t('高危命令二次审批（仅管理员可关闭）', 'High-risk command approval (admin-only override)') + '</span></div>' +
-        '<div class="row">' + switchHtml('tsDualBrainFrontdesk', Boolean(ts.dualBrainFrontdesk)) + '<span style="font-size:13px">' + t('双脑前台统筹模式（主线程快速统筹，重任务走后台子线程）', 'Dual-brain frontdesk orchestration (fast main thread, background workers for heavy tasks)') + '</span></div>' +
+        '<div class="field-group"><label class="field-label">' + t('默认执行模式', 'Default Execution Mode') + '</label><select id="tsExecutionMode" class="input">' +
+        '<option value="adaptive"' + (ts.executionMode !== 'single' ? ' selected' : '') + '>' + t('自适应模式（推荐）', 'Adaptive (Recommended)') + '</option>' +
+        '<option value="single"' + (ts.executionMode === 'single' ? ' selected' : '') + '>' + t('单脑模式（串行单循环）', 'Single-Brain (Serial)') + '</option>' +
+        '</select></div>' +
         '</div>' +
         '</div>' +
         '</div>' +
@@ -3281,7 +3284,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         timeZone: tzVal,
         localToolPermission: document.getElementById('tsLocalToolPerm').value,
         highRiskCommandApprovalEnabled: Boolean(document.getElementById('tsHighRiskApproval').checked),
-        dualBrainFrontdesk: Boolean(document.getElementById('tsDualBrainFrontdesk').checked),
+        executionMode: document.getElementById('tsExecutionMode').value === 'single' ? 'single' : 'adaptive',
         notifications: {
           isEnabled: Boolean(document.getElementById('tsNotifEnabled').checked),
           frequency: document.getElementById('tsNotifFreq').value

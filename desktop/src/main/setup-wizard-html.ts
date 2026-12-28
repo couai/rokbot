@@ -127,7 +127,7 @@ export function buildSetupWizardHtml(options: {
   );
 
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
@@ -522,7 +522,7 @@ export function buildSetupWizardHtml(options: {
     return;
   }
 
-  let lang = 'zh';
+  let lang = 'en';
   let isDark = false;
   let version = '0.1.4';
   let advOpen = false;
@@ -645,7 +645,7 @@ export function buildSetupWizardHtml(options: {
   document.getElementById('btn-close').addEventListener('click', () => window.rokbotSetup.close());
 
   window.rokbotSetup.getInit().then((init) => {
-    lang = init.language === 'en' ? 'en' : 'zh';
+    lang = init.language === 'zh' ? 'zh' : 'en';
     isDark = Boolean(init.isDark);
     version = init.version || version;
     finalInstallDir = init.installDir || '';

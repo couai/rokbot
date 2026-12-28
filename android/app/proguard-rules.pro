@@ -90,6 +90,11 @@
 -dontwarn org.openjsse.**
 -dontwarn org.codehaus.mojo.animal_sniffer.**
 
+# ---- Jetpack Glance ActionCallbacks (instantiated via reflection) ----
+-keep class * implements androidx.glance.appwidget.action.ActionCallback {
+    public <init>();
+}
+
 # ---- Coil 3 / Media3 / Markdown ----
 -dontwarn coil3.**
 -dontwarn androidx.media3.**

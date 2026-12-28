@@ -291,8 +291,18 @@ describe('Route B feature completeness', () => {
         isGroup: true,
         boxAvailable: true,
       }).prompt;
-      expect(dmPrompt).toContain(`${publicUrl}/admin/#/media`);
-      expect(dmPrompt).toContain(`${publicUrl}/admin/#/models`);
+      expect(dmPrompt).toContain('load_skill({ skillId: "rokbot-app-ui" })');
+      expect(dmPrompt).not.toContain(`${publicUrl}/admin/#/media`);
+      const uiSkillRes = await server.kernel.tools.execute('main', userId, 'load_skill', {
+        skillId: 'rokbot-app-ui',
+      });
+      expect(uiSkillRes.isError).toBeFalsy();
+      const uiSkillOut = uiSkillRes.output as { ok?: boolean; readOnly?: boolean; builtin?: boolean; content?: string };
+      expect(uiSkillOut.ok).toBe(true);
+      expect(uiSkillOut.readOnly).toBe(true);
+      expect(uiSkillOut.builtin).toBe(true);
+      expect(uiSkillOut.content).toContain(`${publicUrl}/admin/#/media`);
+      expect(uiSkillOut.content).toContain(`${publicUrl}/admin/#/models`);
       expect(dmPrompt).not.toContain('## Group chat rules');
       expect(grpPrompt).toContain('## Group chat rules');
       expect(grpPrompt).toContain('Privacy isolation');

@@ -124,6 +124,9 @@ public final class HomeViewModel {
         cachedGroups = []
         cachedOfficialSections = []
         flatAgents = []
+        _cachedVisibleBots = []
+        _lastVisibleBotsAppearanceSig = 0
+        visibleBotsAppearanceVersion &+= 1
         groupsDirty = false
         officialSectionsDirty = false
         arrangementRevision &+= 1
@@ -818,7 +821,41 @@ public final class HomeViewModel {
         return agents.filter { HomeArrangement.matchesUnreadFilter($0, filter: unreadFilter) }
     }
 
+    public private(set) var visibleBotsAppearanceVersion: Int = 0
+    @ObservationIgnored private var _cachedVisibleBots: [AgentSummary] = []
+    @ObservationIgnored private var _lastVisibleBotsAppearanceSig: Int = 0
+
+    public func cachedVisibleBotsSnapshot() -> [AgentSummary] {
+        if _cachedVisibleBots.isEmpty && !agents.isEmpty {
+            updateVisibleBotsAppearanceSnapshot()
+        }
+        return _cachedVisibleBots
+    }
+
+    private func updateVisibleBotsAppearanceSnapshot() {
+        let visible = agents.filter { !$0.isHiddenFromSidebar }
+        var hasher = Hasher()
+        hasher.combine(visible.count)
+        for b in visible {
+            hasher.combine(b.id)
+            hasher.combine(b.name)
+            hasher.combine(b.avatarUrl ?? "")
+            hasher.combine(b.avatarVersion ?? "")
+            hasher.combine(b.avatarColor ?? "")
+            hasher.combine(b.avatarShape ?? "")
+            hasher.combine(b.avatarDataUrl?.count ?? 0)
+            hasher.combine(b.explicitAvatarStyle?.rawValue ?? "")
+        }
+        let sig = hasher.finalize()
+        if sig != _lastVisibleBotsAppearanceSig || visible.count != _cachedVisibleBots.count {
+            _lastVisibleBotsAppearanceSig = sig
+            _cachedVisibleBots = visible
+            visibleBotsAppearanceVersion &+= 1
+        }
+    }
+
     private func rebuildGroups() {
+        updateVisibleBotsAppearanceSnapshot()
         let filteredAgents = currentFilteredAgents()
         if isGroupedArrangement {
             let pinnedSet = Set(settings.pinnedAgentIds)

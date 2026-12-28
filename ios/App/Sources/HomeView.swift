@@ -2324,15 +2324,20 @@ private struct AgentListRow: View, Equatable {
             }
             return parsed
         case .running:
+            let formatted = TaskDescriptionFormatter.formatProgressHeadlineAndDetail(
+                progress: agent.activeProgress,
+                fallbackUserTask: nil,
+                isRunning: agent.isRunning || agent.isComposingMessage,
+                isChinese: L10n.isChinese
+            )
             let body: String
-            let bestProg = agent.activeProgress?.workersPreview.first?.activity.flatMap({ $0.isEmpty ? nil : $0 })
-                ?? agent.activeProgress?.currentStep.flatMap({ $0.isEmpty ? nil : $0 })
-                ?? agent.progressText.flatMap({ $0.isEmpty ? nil : $0 })
-            if let prog = bestProg {
-                body = TranscriptNormaliser.stripMarkdownForPreview(prog)
+            if !formatted.headline.isEmpty {
+                body = TranscriptNormaliser.stripMarkdownForPreview(formatted.headline)
+            } else if let prog = agent.progressText, let clean = TaskDescriptionFormatter.cleanNaturalTaskText(prog, isChinese: L10n.isChinese) {
+                body = clean
             } else {
                 let raw = TranscriptNormaliser.stripMarkdownForPreview(agent.previewText)
-                body = raw.isEmpty ? L10n.t("正在处理…", "Working…") : "\(raw)…"
+                body = raw.isEmpty ? L10n.t("正在处理你的请求", "Working on your request") : "\(raw)…"
             }
             return ParsedRichPreview(body: body)
         case .unread, .read:
@@ -2361,14 +2366,19 @@ private struct AgentListRow: View, Equatable {
                 : L10n.t("等待你的回复", "Waiting for your reply"))
             formatted = TranscriptNormaliser.stripMarkdownForPreview(baseRaw)
         case .running:
-            let bestProg = agent.activeProgress?.workersPreview.first?.activity.flatMap({ $0.isEmpty ? nil : $0 })
-                ?? agent.activeProgress?.currentStep.flatMap({ $0.isEmpty ? nil : $0 })
-                ?? agent.progressText.flatMap({ $0.isEmpty ? nil : $0 })
-            if let prog = bestProg {
-                formatted = TranscriptNormaliser.stripMarkdownForPreview(prog)
+            let taskFormatted = TaskDescriptionFormatter.formatProgressHeadlineAndDetail(
+                progress: agent.activeProgress,
+                fallbackUserTask: nil,
+                isRunning: agent.isRunning || agent.isComposingMessage,
+                isChinese: L10n.isChinese
+            )
+            if !taskFormatted.headline.isEmpty {
+                formatted = TranscriptNormaliser.stripMarkdownForPreview(taskFormatted.headline)
+            } else if let prog = agent.progressText, let clean = TaskDescriptionFormatter.cleanNaturalTaskText(prog, isChinese: L10n.isChinese) {
+                formatted = clean
             } else {
                 let raw = TranscriptNormaliser.stripMarkdownForPreview(agent.previewText)
-                formatted = raw.isEmpty ? L10n.t("正在处理…", "Working…") : "\(raw)…"
+                formatted = raw.isEmpty ? L10n.t("正在处理你的请求", "Working on your request") : "\(raw)…"
             }
         case .unread, .read:
             let rich = agent.rawPreviewText

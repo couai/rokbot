@@ -14,6 +14,15 @@ struct MemoryV2Tests {
             "lastExtractedAtMs": 123456,
             "lastDreamAtMs": 789000,
             "externalProviderKind": "mem0",
+            "externalProviderLabel": "Mem0",
+            "budgetChars": 3000,
+            "usedChars": 120,
+            "usagePct": 4,
+            "policy": [
+                "learnEnabled": false,
+                "sharedMemoryAccess": "read_only",
+                "externalProviderEnabled": false,
+            ],
             "entries": .array([
                 [
                     "id": "m1",
@@ -44,6 +53,11 @@ struct MemoryV2Tests {
         #expect(doc.activeCount == 1)
         #expect(doc.archivedCount == 1)
         #expect(doc.externalProviderKind == "mem0")
+        #expect(doc.externalProviderLabel == "Mem0")
+        #expect(doc.budgetChars == 3000)
+        #expect(doc.usedChars == 120)
+        #expect(doc.policy?.sharedMemoryAccess == "read_only")
+        #expect(doc.policy?.externalProviderEnabled == false)
         #expect(doc.items.count == 2)
         #expect(doc.items[0].category == "feedback")
         #expect(doc.items[0].pinned == true)
@@ -105,6 +119,14 @@ struct MemoryV2Tests {
         #expect(extracted.superseded == 1)
         let learn = try await client.setAgentMemoryLearnEnabled(agentId: "bot-1", learnEnabled: false)
         #expect(learn == false)
+        let pol = try await client.updateAgentMemoryPolicy(
+            agentId: "bot-1",
+            learnEnabled: false,
+            sharedMemoryAccess: "read_only",
+            externalProviderEnabled: false
+        )
+        #expect(pol.sharedMemoryAccess == "read_only")
+        #expect(pol.externalProviderEnabled == false)
         let dream = try await client.runMemoryDream(agentId: "bot-1")
         #expect(dream.archived == 2)
     }

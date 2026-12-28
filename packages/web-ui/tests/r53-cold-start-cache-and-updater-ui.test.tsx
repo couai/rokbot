@@ -148,6 +148,7 @@ describe('r53 cold-start cache hydration and in-app delta update UI', () => {
       },
     };
 
+    useSessionStore.setState({ lang: 'zh-CN', localeMode: 'zh-CN' });
     render(<UpdatesAboutSettingsPanel />);
 
     const updateBtn = await screen.findByTestId('settings-download-update-btn');

@@ -40,7 +40,7 @@ struct LiveActivityTests {
         #expect(decoded.deepLink == "rokbot-local://agent/atlas")
     }
 
-    @Test("Round-trips lane, badgeLabel, workerModel, canSkipStep and goal runShortText")
+    @Test("Round-trips lane, badgeLabel, workerModel, canSkipStep and avoids stale ratios/goal rounds")
     func roundTripsExtendedFields() throws {
         let state = RokBotLiveActivityContentState(
             kind: .agentRun,
@@ -62,7 +62,8 @@ struct LiveActivityTests {
             updatedAtMs: 1_700_000_005_000,
             deepLink: RokBotLiveActivityFormatter.deepLink(for: "atlas")
         )
-        #expect(state.shortText == "2后台")
+        #expect(state.shortText == "后台处理")
+        #expect(!state.shortText.contains("后台2"))
         let goalShort = RokBotLiveActivityFormatter.runShortText(
             phase: .thinking,
             done: nil,
@@ -72,7 +73,19 @@ struct LiveActivityTests {
             goalMaxRounds: 12,
             isChinese: true
         )
-        #expect(goalShort == "3/12")
+        #expect(goalShort == "推进目标")
+        #expect(!goalShort.contains("3/12"))
+        let staleShort = RokBotLiveActivityFormatter.runShortText(
+            phase: .tool,
+            done: 42,
+            total: 42,
+            runningWorkers: 0,
+            isChinese: true,
+            open: 0,
+            headline: "排查安卓重复通知权限并修复文案"
+        )
+        #expect(!staleShort.contains("42/42"))
+        #expect(staleShort.count <= 7)
         let data = try JSONEncoder().encode(state)
         let decoded = try JSONDecoder().decode(RokBotLiveActivityContentState.self, from: data)
         #expect(decoded.lane == "worker")

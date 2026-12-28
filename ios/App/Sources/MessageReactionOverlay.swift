@@ -160,7 +160,7 @@ private struct ReactionPillBadge: View {
     let palette: RokBotPalette
     let onTap: () -> Void
 
-    @State private var landed = false
+    @State private var landed = true
 
     var body: some View {
         Button(action: onTap) {
@@ -193,11 +193,6 @@ private struct ReactionPillBadge: View {
         .scaleEffect(landed ? 1.0 : 1.38)
         .offset(y: landed ? 0 : -12)
         .opacity(landed ? 1.0 : 0.0)
-        .onAppear {
-            withAnimation(.spring(response: 0.36, dampingFraction: 0.62)) {
-                landed = true
-            }
-        }
         .accessibilityLabel("\(item.emoji) \(item.count)")
         .accessibilityAddTraits(mine ? [.isButton, .isSelected] : .isButton)
     }

@@ -312,6 +312,8 @@ public final class VoiceCallEngine {
     public private(set) var receivedAudioForResponse: Bool = false
     public private(set) var responseCompletedNonce: Int = 0
     public private(set) var lastCompletedReceipt: VoiceCallReceipt?
+    public private(set) var remoteEndReason: String?
+    public private(set) var remoteEndEnding: String?
     public var hasRecordedCurrentBotTranscript: Bool { recordedAssistantTurnForResponse }
 
     public var isCallActive: Bool {
@@ -330,6 +332,9 @@ public final class VoiceCallEngine {
     private var receiveTask: Task<Void, Never>?
     private var timerTask: Task<Void, Never>?
     private var simulatorLevelTask: Task<Void, Never>?
+    private var pendingRemoteEndEnding: String?
+    private var pendingRemoteEndReason: String?
+    private var pendingRemoteEndTask: Task<Void, Never>?
     private var callGeneration: Int = 0
     private var mp3PlaybackGeneration: Int = 0
     private var isDecodingMP3: Bool = false
@@ -537,6 +542,10 @@ public final class VoiceCallEngine {
         recordedAssistantTurnForResponse = false
         receivedAudioForResponse = false
         lastCompletedReceipt = nil
+        remoteEndReason = nil
+        remoteEndEnding = nil
+        pendingRemoteEndEnding = nil
+        pendingRemoteEndReason = nil
         isAudioInterrupted = false
         speakerWaveformBins = Array(repeating: 0, count: 12)
         rmsHistory = Array(repeating: 0, count: 18)
@@ -622,6 +631,10 @@ public final class VoiceCallEngine {
         simulatorLevelTask = nil
         receiveTask?.cancel()
         receiveTask = nil
+        pendingRemoteEndTask?.cancel()
+        pendingRemoteEndTask = nil
+        pendingRemoteEndEnding = nil
+        pendingRemoteEndReason = nil
         stopAudioSessionObservers()
 
         if let ws = webSocket {
@@ -704,6 +717,17 @@ public final class VoiceCallEngine {
             }
         }
         return completedReceipt
+    }
+
+    private func finalizePendingRemoteEnd(ending: String, reason: String?) {
+        pendingRemoteEndTask?.cancel()
+        pendingRemoteEndTask = nil
+        pendingRemoteEndEnding = nil
+        pendingRemoteEndReason = nil
+        guard state != .idle && state != .ended else { return }
+        remoteEndEnding = ending
+        remoteEndReason = reason
+        _ = stopCall(ending: ending, recordReceipt: false, playChimeSound: true)
     }
 
     public func recordCallReceipt(agentId: String, ending: String? = "hung-up", summary: String? = nil) async -> RecordVoiceCallResponse? {
@@ -1078,6 +1102,7 @@ public final class VoiceCallEngine {
         pcmData: Data?,
         nowMs: Double = Date().timeIntervalSince1970 * 1000
     ) -> Bool {
+        guard pendingRemoteEndEnding == nil else { return false }
         let wasBotSpeaking = state == .botSpeaking
         let action = processInputAudioLevel(rms, nowMs: nowMs)
         guard !isMuted, let pcmData, !pcmData.isEmpty else { return false }
@@ -1378,6 +1403,17 @@ public final class VoiceCallEngine {
                 }
             } catch {
                 if !Task.isCancelled && state != .ended {
+                    if let ending = pendingRemoteEndEnding {
+                        let audioStillPlaying = !mp3Queue.isEmpty || isDecodingMP3 || activeMP3DataForTesting != nil || pendingPCMBufferCount > 0
+                        if !audioStillPlaying {
+                            finalizePendingRemoteEnd(ending: ending, reason: pendingRemoteEndReason)
+                        }
+                        return
+                    }
+                    if ws.closeCode == .normalClosure {
+                        finalizePendingRemoteEnd(ending: "remote-closed", reason: nil)
+                        return
+                    }
                     errorMessage = error.localizedDescription
                     state = .error
                 }
@@ -1389,6 +1425,9 @@ public final class VoiceCallEngine {
     func setCallIdentityForTesting(agentId: String, callId: String, state: VoiceCallState = .listening) {
         self.activeAgentId = agentId
         self.activeCallId = callId
+        if self.callStartedAtMs == nil {
+            self.callStartedAtMs = Date().timeIntervalSince1970 * 1000
+        }
         self.state = state
     }
 
@@ -1422,6 +1461,23 @@ public final class VoiceCallEngine {
             if let note, !note.isEmpty {
                 let nowMs = Date().timeIntervalSince1970 * 1000
                 recordedTurns.append(VoiceCallTurn(id: "sys-\(recordedTurns.count)", speaker: "assistant", text: note, atMs: nowMs))
+            }
+        case "voice.ended":
+            let endedBy = json["endedBy"]?.text ?? "agent"
+            let ending = endedBy == "agent" ? "agent-ended" : "remote-closed"
+            let reason = json["reason"]?.text
+            let waitForPlayback = json["waitForPlayback"]?.bool ?? true
+            commitPendingBotTranscriptIfNeeded()
+            pendingRemoteEndEnding = ending
+            pendingRemoteEndReason = reason
+            pendingRemoteEndTask?.cancel()
+            let audioStillPlaying = !mp3Queue.isEmpty || isDecodingMP3 || activeMP3DataForTesting != nil || pendingPCMBufferCount > 0 || state == .botSpeaking
+            let delayNs: UInt64 = (waitForPlayback && audioStillPlaying) ? 15_000_000_000 : 200_000_000
+            let gen = callGeneration
+            pendingRemoteEndTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard let self, !Task.isCancelled, self.callGeneration == gen else { return }
+                self.finalizePendingRemoteEnd(ending: ending, reason: reason)
             }
         case "conversation.item.input_audio_transcription.delta":
             if let delta = json["delta"]?.string, !delta.isEmpty {
@@ -1567,6 +1623,16 @@ public final class VoiceCallEngine {
         }
         if state == .botSpeaking {
             state = .listening
+        }
+        if let ending = pendingRemoteEndEnding {
+            let reason = pendingRemoteEndReason
+            pendingRemoteEndTask?.cancel()
+            let gen = callGeneration
+            pendingRemoteEndTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard let self, !Task.isCancelled, self.callGeneration == gen else { return }
+                self.finalizePendingRemoteEnd(ending: ending, reason: reason)
+            }
         }
     }
 

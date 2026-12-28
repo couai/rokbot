@@ -597,6 +597,28 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
   const startMicRef = useRef<(() => Promise<void>) | null>(null);
   const transcriptScrollRef = useRef<HTMLDivElement>(null);
   const mp3QueueRef = useRef<Array<{ b64: string; mimeType: string; itemId?: string }>>([]);
+  const transcriptLinesRef = useRef<VoiceTranscriptLine[]>(transcriptLines);
+  transcriptLinesRef.current = transcriptLines;
+  const elapsedSecRef = useRef(elapsedSec);
+  elapsedSecRef.current = elapsedSec;
+  const agentNameRef = useRef('');
+  const remoteHangupRef = useRef<{
+    ending: string;
+    reason?: string;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
+  const fallbackTtsPendingRef = useRef(false);
+  const finalizeRemoteHangupRef = useRef<
+    (opts: { ending?: string; reason?: string; showToast?: boolean }) => void
+  >(() => {});
+
+  const clearRemoteHangup = useCallback(() => {
+    if (remoteHangupRef.current?.timer) {
+      clearTimeout(remoteHangupRef.current.timer);
+    }
+    remoteHangupRef.current = null;
+    fallbackTtsPendingRef.current = false;
+  }, []);
 
   const setMinimized = useCallback(
     (next: boolean) => {
@@ -885,11 +907,89 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
     [],
   );
 
+  const finalizeRemoteHangup = useCallback(
+    (opts: { ending?: string; reason?: string; showToast?: boolean }) => {
+      if (userEndedRef.current) return;
+      userEndedRef.current = true;
+      const ending = opts.ending || 'agent-ended';
+      clearRemoteHangup();
+      commitPendingBotLine();
+      cleanupWebScreenVision();
+      void getDesktopBridge()?.callBar?.hide().catch(() => undefined);
+      void getDesktopBridge()?.voice?.resetVisionSession(callIdRef.current || undefined);
+      setPhase('ending');
+      setMinimized(false);
+      stopActiveAudio();
+      playVoiceChime('disconnect');
+
+      const endedAtMs = Date.now();
+      const callId = callIdRef.current || `vcall-${endedAtMs}`;
+      const startedAtMs = callStartedAtMsRef.current || endedAtMs;
+      const currentElapsedSec = elapsedSecRef.current;
+      const currentLines = transcriptLinesRef.current;
+      const durationMs = Math.max(currentElapsedSec * 1000, endedAtMs - startedAtMs);
+
+      if (agentId && (wasLiveRef.current || currentElapsedSec > 0 || currentLines.length > 0)) {
+        useChatStore.getState().upsertOptimisticVoiceReceipt(agentId, {
+          callId,
+          startedAtMs,
+          endedAtMs,
+          durationMs,
+          ending,
+          turns: currentLines.map((l) => ({
+            id: l.id,
+            speaker: l.role,
+            text: l.text,
+            timestampMs: l.timestampMs ?? endedAtMs,
+          })),
+        });
+      }
+
+      if (ending === 'agent-ended' && opts.showToast !== false) {
+        const displayName =
+          agentNameRef.current ||
+          useRosterStore.getState().agents.find((a) => a.id === agentId)?.name ||
+          'Bot';
+        pushToast(
+          bi(`${displayName} 已挂断通话`, `${displayName} ended the call`, lang),
+          'info',
+        );
+      }
+
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.close(1000, ending === 'agent-ended' ? 'Ended by assistant' : 'Remote closed');
+        } catch {
+          // ignore
+        }
+      }
+      streamRef.current?.getTracks().forEach((t) => t.stop());
+      if (agentId) {
+        void useChatStore.getState().refreshTail(agentId);
+      }
+      setVoiceCallAgentId(null);
+    },
+    [
+      agentId,
+      cleanupWebScreenVision,
+      clearRemoteHangup,
+      commitPendingBotLine,
+      lang,
+      pushToast,
+      setMinimized,
+      setVoiceCallAgentId,
+      stopActiveAudio,
+    ],
+  );
+  finalizeRemoteHangupRef.current = finalizeRemoteHangup;
+
   const sendPlaybackDoneIfIdle = useCallback(() => {
     if (
       activePcmSourcesRef.current.size > 0 ||
       activeAudioRef.current ||
-      pendingMp3DecodesRef.current > 0
+      pendingMp3DecodesRef.current > 0 ||
+      mp3QueueRef.current.length > 0
     ) {
       return;
     }
@@ -917,6 +1017,17 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
     activeOutputItemIdRef.current = null;
     activeOutputStartMsRef.current = 0;
     setActivity((prev) => (prev === 'agent-speaking' ? 'quiet' : prev));
+    if (remoteHangupRef.current && !fallbackTtsPendingRef.current) {
+      const pending = remoteHangupRef.current;
+      if (pending.timer) clearTimeout(pending.timer);
+      pending.timer = setTimeout(() => {
+        finalizeRemoteHangupRef.current({
+          ending: pending.ending,
+          reason: pending.reason,
+          showToast: true,
+        });
+      }, 180);
+    }
   }, []);
 
   const scheduleDecodedAudioBuffer = useCallback(
@@ -1080,6 +1191,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
   );
 
   const agent = agents.find((a) => a.id === agentId);
+  agentNameRef.current = agent?.name ?? '';
 
   const voicePills = useMemo<VoiceOptionPill[]>(() => {
     const autoPill: VoiceOptionPill = {
@@ -1339,7 +1451,13 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
         };
 
         const handleMicChunk = (rawChunk: Float32Array, sampleRate: number) => {
-          if (cancelled || userEndedRef.current || mutedRef.current || mySeq !== micSetupSeqRef.current) {
+          if (
+            cancelled ||
+            userEndedRef.current ||
+            remoteHangupRef.current ||
+            mutedRef.current ||
+            mySeq !== micSetupSeqRef.current
+          ) {
             return;
           }
           micMonitorRef.current?.recordPcm(rawChunk);
@@ -1488,11 +1606,24 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
           const handleDisconnect = (reason?: string, closeCode?: number) => {
             if (cancelled || userEndedRef.current || disconnectHandled) return;
             disconnectHandled = true;
-            setActivity('quiet');
             if (closeCode === 1000) {
-              setPhase('ending');
+              const hasAudioInFlight =
+                activePcmSourcesRef.current.size > 0 ||
+                Boolean(activeAudioRef.current) ||
+                pendingMp3DecodesRef.current > 0 ||
+                mp3QueueRef.current.length > 0 ||
+                fallbackTtsPendingRef.current;
+              if (remoteHangupRef.current && hasAudioInFlight) {
+                return;
+              }
+              finalizeRemoteHangupRef.current({
+                ending: remoteHangupRef.current?.ending ?? 'remote-closed',
+                reason: remoteHangupRef.current?.reason,
+                showToast: Boolean(remoteHangupRef.current),
+              });
               return;
             }
+            setActivity('quiet');
             if (reason) {
               setVoiceError(reason);
             }
@@ -1566,6 +1697,33 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
 
               if (msg.type === 'session.created' && msg.session?.callId) {
                 callIdRef.current = msg.session.callId;
+              } else if (msg.type === 'voice.ended') {
+                const endMsg = msg as {
+                  endedBy?: string;
+                  reason?: string;
+                  waitForPlayback?: boolean;
+                };
+                const ending =
+                  endMsg.endedBy === 'agent'
+                    ? 'agent-ended'
+                    : endMsg.endedBy === 'system'
+                      ? 'system-ended'
+                      : 'remote-closed';
+                const reason = typeof endMsg.reason === 'string' && endMsg.reason.trim() ? endMsg.reason.trim() : undefined;
+                if (remoteHangupRef.current?.timer) {
+                  clearTimeout(remoteHangupRef.current.timer);
+                }
+                const hasAudioInFlight =
+                  activePcmSourcesRef.current.size > 0 ||
+                  Boolean(activeAudioRef.current) ||
+                  pendingMp3DecodesRef.current > 0 ||
+                  mp3QueueRef.current.length > 0 ||
+                  fallbackTtsPendingRef.current;
+                const delayMs = endMsg.waitForPlayback !== false && hasAudioInFlight ? 15_000 : 180;
+                const timer = setTimeout(() => {
+                  finalizeRemoteHangupRef.current({ ending, reason, showToast: true });
+                }, delayMs);
+                remoteHangupRef.current = { ending, ...(reason ? { reason } : {}), timer };
               } else if (msg.type === 'voice.request_screen_frame') {
                 const req = msg as { requestId?: string; force?: boolean };
                 void pushLiveScreenFrameRef.current(req.force !== false, req.requestId);
@@ -1732,6 +1890,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
                   activePcmSourcesRef.current.size > 0;
                 if (finalText) {
                   if (!alreadyPlayedOrPending && !speakerMutedRef.current) {
+                    fallbackTtsPendingRef.current = true;
                     void api
                       .synthesizeSpeech(finalText, agentId, selectedVoiceRef.current || undefined)
                       .then((res) => {
@@ -1751,6 +1910,17 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
                       })
                       .catch(() => {
                         setActivity('quiet');
+                      })
+                      .finally(() => {
+                        fallbackTtsPendingRef.current = false;
+                        if (
+                          activePcmSourcesRef.current.size === 0 &&
+                          !activeAudioRef.current &&
+                          pendingMp3DecodesRef.current === 0 &&
+                          mp3QueueRef.current.length === 0
+                        ) {
+                          sendPlaybackDoneIfIdle();
+                        }
                       });
                   } else {
                     sendPlaybackDoneIfIdle();
@@ -1807,6 +1977,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
 
     return () => {
       cancelled = true;
+      clearRemoteHangup();
       startMicRef.current = null;
       if (connectTimer !== null) clearTimeout(connectTimer);
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
@@ -1833,6 +2004,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
     lang,
     pushToast,
     reconnectAttempt,
+    clearRemoteHangup,
     ensureAudioContext,
     ensureSpeakerAnalyser,
     playAudioPayload,
@@ -2178,6 +2350,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
       } else if (action === 'toggle-vision') {
         void toggleScreenVision();
       } else if (action === 'hangup') {
+        clearRemoteHangup();
         userEndedRef.current = true;
         try {
           wsRef.current?.send(JSON.stringify({ type: 'session.close' }));
@@ -2222,11 +2395,12 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
       unsubText?.();
       unsubVoicePick?.();
     };
-  }, [agentId, agent?.name, setVoiceCallAgentId, toggleScreenVision]);
+  }, [agentId, agent?.name, clearRemoteHangup, setVoiceCallAgentId, toggleScreenVision]);
 
   if (!agentId || !agent) return null;
 
   const endCall = () => {
+    clearRemoteHangup();
     userEndedRef.current = true;
     cleanupWebScreenVision();
     void getDesktopBridge()?.callBar?.hide().catch(() => undefined);

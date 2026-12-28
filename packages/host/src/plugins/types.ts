@@ -273,6 +273,36 @@ export interface PluginConnectorDef {
   tags?: string[];
 }
 
+export interface PluginMemoryProviderEndpointDef {
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  path: string;
+  bodyTemplate?: unknown;
+  queryParams?: Record<string, string>;
+  resultsPath?: string;
+  contentField?: string;
+  idField?: string;
+  scoreField?: string;
+  categoryField?: string;
+}
+
+export interface PluginMemoryProviderDef {
+  name?: I18nText | string;
+  defaultBaseUrl?: string;
+  authPlacement?: 'bearer' | 'header' | 'none';
+  authHeaderName?: string;
+  authPrefix?: string;
+  scopeSupport?: 'both' | 'agent_only' | 'user_only';
+  headers?: Record<string, string>;
+  endpoints: {
+    health?: PluginMemoryProviderEndpointDef;
+    prefetch?: PluginMemoryProviderEndpointDef;
+    recall: PluginMemoryProviderEndpointDef;
+    retain?: PluginMemoryProviderEndpointDef;
+    forget?: PluginMemoryProviderEndpointDef;
+    syncTurn?: PluginMemoryProviderEndpointDef;
+  };
+}
+
 export interface PluginManifest {
   id: string;
   apiVersion?: 1 | 2;
@@ -289,6 +319,7 @@ export interface PluginManifest {
   proxy?: PluginProxyDef;
   deepLinks?: PluginDeepLinkDef[];
   connectors?: PluginConnectorDef[];
+  memoryProvider?: PluginMemoryProviderDef;
   ui?: {
     themeTokens?: Record<string, string>;
     slots?: PluginSlotDef[];
@@ -965,6 +996,82 @@ export function validatePluginManifest(raw: unknown, opts: { allowBuiltinId?: bo
     });
   }
 
+  let memoryProvider: PluginMemoryProviderDef | undefined;
+  if (obj.memoryProvider !== undefined) {
+    const mpObj = asObject(obj.memoryProvider, 'manifest.memoryProvider');
+    const endpointsObj = asObject(mpObj.endpoints, 'manifest.memoryProvider.endpoints');
+    const VALID_MP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
+    const parseEndpoint = (rawEp: unknown, epName: string): PluginMemoryProviderEndpointDef => {
+      const eObj = asObject(rawEp, `manifest.memoryProvider.endpoints.${epName}`);
+      const epPath = requireNonEmptyString(eObj.path, `manifest.memoryProvider.endpoints.${epName}.path`, 512);
+      if (!epPath.startsWith('/') && !/^https?:\/\//i.test(epPath)) {
+        throw badRequest(`manifest.memoryProvider.endpoints.${epName}.path must start with "/" or http(s)://`);
+      }
+      const method = eObj.method !== undefined ? String(eObj.method).toUpperCase() : undefined;
+      if (method !== undefined && !VALID_MP_METHODS.has(method)) {
+        throw badRequest(`manifest.memoryProvider.endpoints.${epName}.method invalid: ${method}`);
+      }
+      return {
+        ...(method ? { method: method as PluginMemoryProviderEndpointDef['method'] } : {}),
+        path: epPath,
+        ...(eObj.bodyTemplate !== undefined ? { bodyTemplate: eObj.bodyTemplate } : {}),
+        ...(eObj.queryParams && typeof eObj.queryParams === 'object' && !Array.isArray(eObj.queryParams)
+          ? { queryParams: Object.fromEntries(Object.entries(eObj.queryParams as Record<string, unknown>).map(([k, v]) => [k, String(v).slice(0, 256)])) }
+          : {}),
+        ...(typeof eObj.resultsPath === 'string' ? { resultsPath: eObj.resultsPath.trim().slice(0, 128) } : {}),
+        ...(typeof eObj.contentField === 'string' ? { contentField: eObj.contentField.trim().slice(0, 64) } : {}),
+        ...(typeof eObj.idField === 'string' ? { idField: eObj.idField.trim().slice(0, 64) } : {}),
+        ...(typeof eObj.scoreField === 'string' ? { scoreField: eObj.scoreField.trim().slice(0, 64) } : {}),
+        ...(typeof eObj.categoryField === 'string' ? { categoryField: eObj.categoryField.trim().slice(0, 64) } : {}),
+      };
+    };
+    const defaultBaseUrl =
+      typeof mpObj.defaultBaseUrl === 'string' && mpObj.defaultBaseUrl.trim()
+        ? (() => {
+            const rawUrl = mpObj.defaultBaseUrl.trim();
+            let parsed: URL;
+            try {
+              parsed = new URL(rawUrl);
+            } catch {
+              throw badRequest('manifest.memoryProvider.defaultBaseUrl must be a valid URL');
+            }
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+              throw badRequest('manifest.memoryProvider.defaultBaseUrl must use http or https');
+            }
+            return parsed.toString().replace(/\/+$/, '');
+          })()
+        : undefined;
+    const authPlacement =
+      mpObj.authPlacement === 'bearer' || mpObj.authPlacement === 'header' || mpObj.authPlacement === 'none'
+        ? mpObj.authPlacement
+        : 'bearer';
+    const scopeSupport =
+      mpObj.scopeSupport === 'both' || mpObj.scopeSupport === 'agent_only' || mpObj.scopeSupport === 'user_only'
+        ? mpObj.scopeSupport
+        : 'both';
+    memoryProvider = {
+      ...(mpObj.name !== undefined
+        ? { name: typeof mpObj.name === 'string' ? mpObj.name.trim().slice(0, 120) : parseI18nText(mpObj.name, 'manifest.memoryProvider.name', 120) }
+        : {}),
+      ...(defaultBaseUrl ? { defaultBaseUrl } : {}),
+      authPlacement,
+      ...(typeof mpObj.authHeaderName === 'string' ? { authHeaderName: mpObj.authHeaderName.trim().slice(0, 64) } : {}),
+      ...(typeof mpObj.authPrefix === 'string' ? { authPrefix: mpObj.authPrefix.slice(0, 32) } : {}),
+      scopeSupport,
+      ...(mpObj.headers && typeof mpObj.headers === 'object' && !Array.isArray(mpObj.headers)
+        ? { headers: Object.fromEntries(Object.entries(mpObj.headers as Record<string, unknown>).map(([k, v]) => [k, String(v).slice(0, 256)])) }
+        : {}),
+      endpoints: {
+        recall: parseEndpoint(endpointsObj.recall, 'recall'),
+        ...(endpointsObj.health !== undefined ? { health: parseEndpoint(endpointsObj.health, 'health') } : {}),
+        ...(endpointsObj.prefetch !== undefined ? { prefetch: parseEndpoint(endpointsObj.prefetch, 'prefetch') } : {}),
+        ...(endpointsObj.retain !== undefined ? { retain: parseEndpoint(endpointsObj.retain, 'retain') } : {}),
+        ...(endpointsObj.forget !== undefined ? { forget: parseEndpoint(endpointsObj.forget, 'forget') } : {}),
+        ...(endpointsObj.syncTurn !== undefined ? { syncTurn: parseEndpoint(endpointsObj.syncTurn, 'syncTurn') } : {}),
+      },
+    };
+  }
+
   return {
     id,
     ...(apiVersion !== undefined ? { apiVersion } : {}),
@@ -981,6 +1088,7 @@ export function validatePluginManifest(raw: unknown, opts: { allowBuiltinId?: bo
     ...(proxy ? { proxy } : {}),
     ...(deepLinks ? { deepLinks } : {}),
     ...(connectors ? { connectors } : {}),
+    ...(memoryProvider ? { memoryProvider } : {}),
     ...(ui ? { ui } : {}),
     ...(tools ? { tools } : {}),
     ...(slashCommands ? { slashCommands } : {}),

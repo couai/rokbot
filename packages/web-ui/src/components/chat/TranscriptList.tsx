@@ -27,7 +27,15 @@ const FIVE_MIN_MS = 5 * 60 * 1000;
 const FIFTEEN_MIN_MS = 15 * 60 * 1000;
 const BASE_FIRST_INDEX = 100_000;
 const VIRTUOSO_OVERSCAN_DESKTOP = { top: 1200, bottom: 1000 };
+const VIRTUOSO_OVERSCAN_MOBILE = { top: 350, bottom: 450 };
 const VIRTUOSO_OVERSCAN_COMPACT = { top: 600, bottom: 800 };
+
+function isSameLocalDay(tsA: number, tsB: number): boolean {
+  if (Math.abs(tsA - tsB) < 60_000) return true;
+  const a = new Date(tsA);
+  const b = new Date(tsB);
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
 const EMPTY_ENTRIES: TolerantTranscriptEntry[] = [];
 const EMPTY_OPTIMISTIC: OptimisticMessage[] = [];
 
@@ -297,6 +305,7 @@ interface TranscriptListProps {
   isGroup: boolean;
   isActive?: boolean;
   compact?: boolean;
+  isMobileViewport?: boolean;
   highlightQuery?: string;
   onOpenToolDrawer: (call: ToolCallTranscriptEntry, result?: ToolResultTranscriptEntry) => void;
   onOpenDetailTab?: (tab: RightPanelTab) => void;
@@ -304,7 +313,7 @@ interface TranscriptListProps {
   onQuickAction?: (text: string) => void;
 }
 
-export const TranscriptList: React.FC<TranscriptListProps> = ({
+const TranscriptListInner: React.FC<TranscriptListProps> = ({
   agentId,
   agentName = 'RokBot',
   agentPreviewText,
@@ -321,6 +330,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   isGroup,
   isActive = true,
   compact = false,
+  isMobileViewport = false,
   highlightQuery = '',
   onOpenToolDrawer,
   onOpenDetailTab,
@@ -369,6 +379,9 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   const jumpSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pointerDownOnScrollbarRef = useRef(false);
   const pointerDownInScrollerRef = useRef(false);
+  const lastTouchEndAtRef = useRef(0);
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
   const pinSettleRafRef = useRef(0);
   const observedListElRef = useRef<HTMLElement | null>(null);
   const initialSettledAgentRef = useRef<string | null>(null);
@@ -1402,6 +1415,9 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
     const onTouchStart = (e: TouchEvent) => {
       touchStartYRef.current = e.touches[0]?.clientY ?? 0;
     };
+    const onTouchEnd = () => {
+      lastTouchEndAtRef.current = Date.now();
+    };
     const onTouchMove = (e: TouchEvent) => {
       const y = e.touches[0]?.clientY;
       // Dragging finger downward scrolls up toward older messages
@@ -1428,6 +1444,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
     };
     const onPointerDown = (e: PointerEvent) => {
       pointerDownInScrollerRef.current = true;
+      if (e.pointerType === 'touch') return;
       const rect = el.getBoundingClientRect();
       if (el.clientWidth - (e.clientX - rect.left) < 20) {
         pointerDownOnScrollbarRef.current = true;
@@ -1493,6 +1510,8 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
     el.addEventListener('wheel', onWheel, { passive: true });
     el.addEventListener('touchstart', onTouchStart, { passive: true });
     el.addEventListener('touchmove', onTouchMove, { passive: true });
+    el.addEventListener('touchend', onTouchEnd, { passive: true });
+    el.addEventListener('touchcancel', onTouchEnd, { passive: true });
     el.addEventListener('keydown', onKeyDown);
     el.addEventListener('pointerdown', onPointerDown, { passive: true });
     window.addEventListener('pointerup', onPointerUp, { passive: true });
@@ -1530,6 +1549,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
             lastKnownDistFromBottomRef.current = 0;
           }
         } else if (delta !== 0) {
+          if (Date.now() - lastTouchEndAtRef.current < 600) return;
           el.scrollTop = Math.max(0, el.scrollTop + delta);
           lastScrollTopRef.current = el.scrollTop;
         }
@@ -1736,14 +1756,14 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
 
   const handleJumpToEntry = useCallback(
     (targetId: string) => {
-      const matched = findJumpTargetInTranscript(renderItemsRef.current, entries, targetId);
+      const matched = findJumpTargetInTranscript(renderItemsRef.current, entriesRef.current, targetId);
       if (matched) {
         executeJumpToRow(matched.index, matched.highlightId);
       } else {
         setPendingJumpEntryId(targetId);
       }
     },
-    [entries, executeJumpToRow, setPendingJumpEntryId],
+    [executeJumpToRow, setPendingJumpEntryId],
   );
 
   const virtuosoContext = useMemo<TranscriptVirtuosoContext>(
@@ -1753,77 +1773,8 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
 
   const listTestId = isActive ? 'transcript-list' : `transcript-list-cached-${agentId}`;
 
-  const showInitialSkeleton =
-    renderItems.length === 0 &&
-    (loadingInitial ||
-      (!hasEntriesBucket && Boolean(agentPreviewText?.trim())) ||
-      (entries.length > 0 && nextBeforeSeq !== null && autoBackfillRef.current.count < 4));
-
-  if (showInitialSkeleton) {
-    const trimmedPreview = agentPreviewText?.trim() ?? '';
-    return (
-      <div
-        ref={listRootRef}
-        data-testid={listTestId}
-        aria-busy="true"
-        className="relative flex-1 min-h-0 flex flex-col overflow-hidden"
-      >
-        <div aria-hidden="true" className="rok-transcript-fade-overlay" />
-        <div className="flex-1 flex flex-col justify-end gap-3 px-4 sm:px-6 pb-[56px] pt-[72px] max-w-[820px] w-full mx-auto">
-          <div className="flex justify-start">
-            <div className="h-9 w-[54%] max-w-[320px] rounded-[18px] bg-[var(--rok-bg-surface-2)]/75 animate-pulse" />
-          </div>
-          <div className="flex justify-end">
-            <div className="h-9 w-[38%] max-w-[220px] rounded-[18px] bg-[var(--rok-bg-surface-2)]/60 animate-pulse" />
-          </div>
-          {trimmedPreview ? (
-            <div className="flex justify-start">
-              <div className="max-w-[78%] rounded-[18px] bg-[var(--rok-bg-surface-2)]/90 px-3.5 py-2.5 text-[14px] leading-relaxed text-[var(--rok-text-secondary)] flex items-center gap-2">
-                <span className="line-clamp-2">{trimmedPreview}</span>
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--rok-text-muted)] shrink-0" />
-              </div>
-            </div>
-          ) : (
-            <div className="flex justify-start">
-              <div className="h-12 w-[68%] max-w-[400px] rounded-[18px] bg-[var(--rok-bg-surface-2)]/85 animate-pulse" />
-            </div>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div ref={listRootRef} data-testid={listTestId} className="relative flex-1 min-h-0 flex flex-col overflow-x-hidden">
-      <div aria-hidden="true" className="rok-transcript-fade-overlay" />
-      {renderItems.length === 0 ? (
-        <div className="flex-1 pt-[56px] flex items-center justify-center text-center px-6 text-[var(--rok-text-muted)] text-[14.5px]">
-          {bi('发送一条消息开始对话', 'Send a message to start the conversation', lang)}
-        </div>
-      ) : (
-        <Virtuoso
-          key={`${agentId}:${virtuosoEpoch}`}
-          ref={virtuosoRef}
-          scrollerRef={attachScroller}
-          className="flex-1 rok-transcript-scroller overflow-x-hidden"
-          data={renderItems}
-          context={virtuosoContext}
-          computeItemKey={handleComputeItemKey}
-          firstItemIndex={firstItemIndex}
-          initialTopMostItemIndex={
-            initialTopMostRef.current?.agentId === agentId
-              ? initialTopMostRef.current.value
-              : { index: Math.max(0, renderItems.length - 1), align: 'end' }
-          }
-          increaseViewportBy={compact ? VIRTUOSO_OVERSCAN_COMPACT : VIRTUOSO_OVERSCAN_DESKTOP}
-          alignToBottom
-          followOutput={false}
-          atBottomThreshold={64}
-          rangeChanged={handleRangeChanged}
-          atBottomStateChange={handleAtBottomStateChange}
-          startReached={handleStartReached}
-          components={VIRTUOSO_COMPONENTS}
-          itemContent={(virtIdx, item) => {
+  const renderRow = useCallback(
+    (virtIdx: number, item: VirtuosoRowItem) => {
             const idx = virtIdx - firstItemIndex;
 
             if (item.kind === 'queued-divider') {
@@ -1959,7 +1910,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
               curTs > 0 &&
               (prev === undefined ||
                 curTs - prevTs > FIFTEEN_MIN_MS ||
-                new Date(curTs).toDateString() !== new Date(prevTs).toDateString());
+                !isSameLocalDay(curTs, prevTs));
 
             const entryId = item.kind === 'entry' ? item.entry.id : undefined;
             const showUnreadDivider = Boolean(
@@ -1976,7 +1927,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
               next !== undefined &&
               nextTs > 0 &&
               (nextTs - curTs > FIFTEEN_MIN_MS ||
-                new Date(nextTs).toDateString() !== new Date(curTs).toDateString());
+                !isSameLocalDay(nextTs, curTs));
 
             const groupedWithPrev = Boolean(
               !showTimeDivider &&
@@ -2084,7 +2035,122 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
                 />
               </div>
             );
-          }}
+    },
+    [
+      firstItemIndex,
+      agentId,
+      lang,
+      cancelQueuedSend,
+      retryOutbox,
+      discardOutbox,
+      agentName,
+      avatarStyle,
+      avatarShape,
+      avatarColor,
+      avatarUrl,
+      avatarDataUrl,
+      avatarVersion,
+      entries,
+      effectiveIsRunning,
+      isComposingMessage,
+      needsUser,
+      activeProgress,
+      onOpenDetailTab,
+      hasFailedSend,
+      streamingRepliesEnabled,
+      onQuickAction,
+      renderItems,
+      unreadDividerEntryId,
+      isGroup,
+      entryById,
+      timeZone,
+      highlightedEntryId,
+      highlightQuery,
+      onOpenToolDrawer,
+      handlePeekSwipeChange,
+      handleJumpToEntry,
+    ],
+  );
+
+
+  const showInitialSkeleton =
+    renderItems.length === 0 &&
+    (loadingInitial ||
+      (!hasEntriesBucket && Boolean(agentPreviewText?.trim())) ||
+      (entries.length > 0 && nextBeforeSeq !== null && autoBackfillRef.current.count < 4));
+
+  if (showInitialSkeleton) {
+    const trimmedPreview = agentPreviewText?.trim() ?? '';
+    return (
+      <div
+        ref={listRootRef}
+        data-testid={listTestId}
+        aria-busy="true"
+        className="relative flex-1 min-h-0 flex flex-col overflow-hidden"
+      >
+        <div aria-hidden="true" className="rok-transcript-fade-overlay" />
+        <div className="flex-1 flex flex-col justify-end gap-3 px-4 sm:px-6 pb-[56px] pt-[72px] max-w-[820px] w-full mx-auto">
+          <div className="flex justify-start">
+            <div className="h-9 w-[54%] max-w-[320px] rounded-[18px] bg-[var(--rok-bg-surface-2)]/75 animate-pulse" />
+          </div>
+          <div className="flex justify-end">
+            <div className="h-9 w-[38%] max-w-[220px] rounded-[18px] bg-[var(--rok-bg-surface-2)]/60 animate-pulse" />
+          </div>
+          {trimmedPreview ? (
+            <div className="flex justify-start">
+              <div className="max-w-[78%] rounded-[18px] bg-[var(--rok-bg-surface-2)]/90 px-3.5 py-2.5 text-[14px] leading-relaxed text-[var(--rok-text-secondary)] flex items-center gap-2">
+                <span className="line-clamp-2">{trimmedPreview}</span>
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--rok-text-muted)] shrink-0" />
+              </div>
+            </div>
+          ) : (
+            <div className="flex justify-start">
+              <div className="h-12 w-[68%] max-w-[400px] rounded-[18px] bg-[var(--rok-bg-surface-2)]/85 animate-pulse" />
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div ref={listRootRef} data-testid={listTestId} className="relative flex-1 min-h-0 flex flex-col overflow-x-hidden">
+      <div aria-hidden="true" className="rok-transcript-fade-overlay" />
+      {renderItems.length === 0 ? (
+        <div className="flex-1 pt-[56px] flex items-center justify-center text-center px-6 text-[var(--rok-text-muted)] text-[14.5px]">
+          {bi('发送一条消息开始对话', 'Send a message to start the conversation', lang)}
+        </div>
+      ) : (
+        <Virtuoso
+          key={`${agentId}:${virtuosoEpoch}`}
+          ref={virtuosoRef}
+          scrollerRef={attachScroller}
+          className="flex-1 rok-transcript-scroller overflow-x-hidden"
+          data={renderItems}
+          context={virtuosoContext}
+          computeItemKey={handleComputeItemKey}
+          firstItemIndex={firstItemIndex}
+          defaultItemHeight={84}
+          initialTopMostItemIndex={
+            initialTopMostRef.current?.agentId === agentId
+              ? initialTopMostRef.current.value
+              : { index: Math.max(0, renderItems.length - 1), align: 'end' }
+          }
+          increaseViewportBy={
+            compact
+              ? VIRTUOSO_OVERSCAN_COMPACT
+              : isMobileViewport
+                ? VIRTUOSO_OVERSCAN_MOBILE
+                : VIRTUOSO_OVERSCAN_DESKTOP
+          }
+          alignToBottom
+          followOutput={false}
+          atBottomThreshold={64}
+          rangeChanged={handleRangeChanged}
+          atBottomStateChange={handleAtBottomStateChange}
+          startReached={handleStartReached}
+          components={VIRTUOSO_COMPONENTS}
+          itemContent={renderRow}
         />
       )}
 
@@ -2185,3 +2251,6 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
     </div>
   );
 };
+
+export const TranscriptList = React.memo(TranscriptListInner);
+TranscriptList.displayName = 'TranscriptList';

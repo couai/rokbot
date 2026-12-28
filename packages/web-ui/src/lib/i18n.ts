@@ -152,6 +152,27 @@ export function formatListTime(
   return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
 }
 
+const MAX_DATE_FORMATTER_CACHE = 48;
+const dateFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getCachedDateTimeFormat(
+  locale: string | undefined,
+  variant: string,
+  options: Intl.DateTimeFormatOptions,
+  timeZone?: string,
+): Intl.DateTimeFormat {
+  const key = `${locale ?? ''}|${timeZone ?? ''}|${variant}`;
+  const cached = dateFormatterCache.get(key);
+  if (cached) return cached;
+  const fmt = new Intl.DateTimeFormat(locale, timeZone ? { ...options, timeZone } : options);
+  dateFormatterCache.set(key, fmt);
+  if (dateFormatterCache.size > MAX_DATE_FORMATTER_CACHE) {
+    const oldest = dateFormatterCache.keys().next().value;
+    if (oldest !== undefined) dateFormatterCache.delete(oldest);
+  }
+  return fmt;
+}
+
 export function formatChatDividerTime(
   timestampMs: number,
   lang: Lang | 'zh',
@@ -161,33 +182,33 @@ export function formatChatDividerTime(
   const now = new Date();
   const code = normalizeLocaleCode(lang);
   const locale = getBcp47(code);
-  const tzOpt = timeZone ? { timeZone } : {};
-  const timeStr = d.toLocaleTimeString(locale, {
-    ...tzOpt,
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: code === 'en',
-  });
-  const dayKey = d.toLocaleDateString('en-CA', tzOpt);
-  const todayKey = now.toLocaleDateString('en-CA', tzOpt);
+  const timeStr = getCachedDateTimeFormat(
+    locale,
+    code === 'en' ? 'time12' : 'time24',
+    { hour: '2-digit', minute: '2-digit', hour12: code === 'en' },
+    timeZone,
+  ).format(d);
+  const dayFmt = getCachedDateTimeFormat('en-CA', 'dayKey', { year: 'numeric', month: '2-digit', day: '2-digit' }, timeZone);
+  const dayKey = dayFmt.format(d);
+  const todayKey = dayFmt.format(now);
   if (dayKey === todayKey) {
     return `${bi('今天', 'Today', code)} ${timeStr}`;
   }
-  const yesterdayKey = new Date(now.getTime() - 86_400_000).toLocaleDateString('en-CA', tzOpt);
+  const yesterdayKey = dayFmt.format(new Date(now.getTime() - 86_400_000));
   if (dayKey === yesterdayKey) {
     return `${bi('昨天', 'Yesterday', code)} ${timeStr}`;
   }
-  const datePart = d.toLocaleDateString(locale, { ...tzOpt, month: 'short', day: 'numeric' });
+  const datePart = getCachedDateTimeFormat(locale, 'monthDay', { month: 'short', day: 'numeric' }, timeZone).format(d);
   return `${datePart} ${timeStr}`;
 }
 
 export function formatExactClock(timestampMs: number, timeZone?: string): string {
-  return new Date(timestampMs).toLocaleTimeString([], {
-    ...(timeZone ? { timeZone } : {}),
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
+  return getCachedDateTimeFormat(
+    undefined,
+    'clock24',
+    { hour: '2-digit', minute: '2-digit', hour12: false },
+    timeZone,
+  ).format(new Date(timestampMs));
 }
 
 export function formatBytes(bytes: number): string {

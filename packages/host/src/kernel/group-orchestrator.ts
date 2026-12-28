@@ -1,4 +1,5 @@
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
+import { isSilentSentinelText } from '../util/silent-reply.js';
 import type { DecisionProvider } from './providers/decision.js';
 
 /**
@@ -21,12 +22,9 @@ export const MAX_GROUP_POSTS_PER_USER_MESSAGE = 90;
 export const MAX_GROUP_WAVE_PARALLEL = 3;
 
 const EVERYONE_MENTION_RE = /(^|[\s([{"'：:，,。!?！？]|[^\x00-\x7F])@(?:everyone|all|所有人)(?=$|[\s)\]}"'：:，,。!?！？]|[^\x00-\x7F])/i;
-const SILENT_GROUP_REPLY_RE = /^(?:\(\s*(?:pass|no reply needed|silent|skip)\s*\)|no_reply|\[silent\]|略过|无需回复)$/i;
 
 export function isSilentGroupReply(text: string): boolean {
-  const trimmed = (text ?? '').trim();
-  if (!trimmed) return true;
-  return SILENT_GROUP_REPLY_RE.test(trimmed);
+  return isSilentSentinelText(text, { silenceAllowed: true });
 }
 
 /** Splits speakers into bounded concurrent wave batches preserving member order. */

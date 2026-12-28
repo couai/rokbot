@@ -58,7 +58,17 @@ object LiveActivityManager {
     private val dismissTasks = ConcurrentHashMap<String, ScheduledFuture<*>>()
     private val agentNames = ConcurrentHashMap<String, String>()
     private val agentLooks = ConcurrentHashMap<String, Pair<String, String>>()
+    private val lastUserTaskHints = ConcurrentHashMap<String, String>()
     @Volatile private var activeApproval: LiveActivitySnapshot? = null
+
+    @JvmStatic
+    fun onUserTaskHint(agentId: String, rawUserText: String) {
+        if (agentId.isBlank()) return
+        val summary = TaskDescriptionFormatter.summarizeUserPromptForTask(rawUserText, 44)
+        if (!summary.isNullOrBlank()) {
+            lastUserTaskHints[agentId] = summary
+        }
+    }
 
     fun isEnabled(context: Context): Boolean {
         val raw = runCatching {
@@ -157,7 +167,8 @@ object LiveActivityManager {
                     startedAtMs = startedAt,
                     isZh = isZh,
                     avatarShape = agent.avatarShape,
-                    avatarColor = agent.avatarColor
+                    avatarColor = agent.avatarColor,
+                    fallbackTaskHint = lastUserTaskHints[agent.id]
                 )
                 handleRunSnapshot(appCtx, snap)
             } else if (activeRuns.containsKey(agent.id) || pendingShowTasks.containsKey(agent.id)) {
@@ -202,7 +213,8 @@ object LiveActivityManager {
                 startedAtMs = startedAt,
                 isZh = isZh,
                 avatarShape = agent.avatarShape,
-                avatarColor = agent.avatarColor
+                avatarColor = agent.avatarColor,
+                fallbackTaskHint = lastUserTaskHints[agent.id]
             )
             handleRunSnapshot(appCtx, snap)
         } else if (activeRuns.containsKey(agent.id) || pendingShowTasks.containsKey(agent.id)) {
@@ -228,6 +240,7 @@ object LiveActivityManager {
     @JvmStatic
     fun onAgentDeleted(context: Context, agentId: String) {
         cancelPendingAndRun(agentId)
+        lastUserTaskHints.remove(agentId)
         if (activeApproval?.agentId == agentId) {
             cancelApproval(context)
         }
@@ -259,7 +272,8 @@ object LiveActivityManager {
             startedAtMs = startedAt,
             isZh = isZh,
             avatarShape = look?.first,
-            avatarColor = look?.second
+            avatarColor = look?.second,
+            fallbackTaskHint = lastUserTaskHints[agentId]
         )
         handleRunSnapshot(appCtx, snap)
     }
@@ -316,6 +330,7 @@ object LiveActivityManager {
         dismissTasks.clear()
         activeRuns.clear()
         runStartedAtMs.clear()
+        lastUserTaskHints.clear()
         activeApproval = null
         runCatching {
             val nm = context.getSystemService(NotificationManager::class.java)
@@ -374,7 +389,8 @@ object LiveActivityManager {
             progress = progress,
             isRunning = false,
             startedAtMs = startedAt,
-            isZh = isZh
+            isZh = isZh,
+            fallbackTaskHint = lastUserTaskHints[agentId]
         )
         activeRuns[agentId] = doneSnap
         postTaskNotification(appCtx, doneSnap, ongoing = false)
@@ -416,18 +432,33 @@ object LiveActivityManager {
         ensureChannel(context)
         val isZh = runCatching { Localize.isChinese(context) }.getOrDefault(true)
         val extraCount = activeRuns.values.count { it.isActive && it.agentId != snapshot.agentId }
-        val title = buildString {
-            append(snapshot.agentName)
-            if (extraCount > 0) {
-                append(if (isZh) " · +$extraCount 运行中" else " · +$extraCount active")
-            } else if (ongoing) {
-                append(if (isZh) " · 任务进行中" else " · Working")
+        val distinctCaption = snapshot.caption?.takeIf { it.isNotBlank() && it != snapshot.headline }
+        val title: String
+        val contentText: String
+        when {
+            extraCount > 0 -> {
+                title = buildString {
+                    append(snapshot.agentName)
+                    append(if (isZh) " · 另有 $extraCount 个任务进行中" else " · +$extraCount active")
+                }
+                contentText = listOfNotNull(
+                    snapshot.headline.takeIf { it.isNotBlank() },
+                    distinctCaption
+                ).joinToString(" · ")
+            }
+            ongoing && distinctCaption != null -> {
+                title = "${snapshot.agentName} · ${snapshot.headline}"
+                contentText = distinctCaption
+            }
+            else -> {
+                title = "${snapshot.agentName} · " + if (ongoing) {
+                    if (isZh) "处理中" else "Working"
+                } else {
+                    if (isZh) "已完成" else "Done"
+                }
+                contentText = snapshot.headline
             }
         }
-        val contentText = listOfNotNull(
-            snapshot.headline.takeIf { it.isNotBlank() },
-            snapshot.caption?.takeIf { it.isNotBlank() }
-        ).joinToString(" · ")
 
         val barSpec = LiveActivityModels.computeProgressBarSpec(snapshot.done, snapshot.total)
         val progressStyle = NotificationCompat.ProgressStyle()
@@ -616,12 +647,10 @@ object LiveActivityManager {
                     agentId = "atlas",
                     agentName = "Atlas",
                     progress = ActiveProgress(
-                        title = "云电脑任务",
-                        summary = "执行命令: pnpm test",
+                        title = "整理本周多端发布说明",
+                        currentStep = "正在核对多端测试结果",
                         phase = "tool",
-                        done = 3,
-                        total = 5,
-                        runningWorkers = 2
+                        runningWorkers = 1
                     ),
                     isRunning = true,
                     startedAtMs = now - 102_000L,

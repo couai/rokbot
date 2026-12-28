@@ -525,6 +525,16 @@ func (s *Service) HandleClipboard(w http.ResponseWriter, r *http.Request) error 
 	}
 }
 
+func batchSettleMs(lastAction string, explicit *int) int {
+	if explicit != nil {
+		return min(3000, max(0, *explicit))
+	}
+	if lastAction == "move" || lastAction == "wait" {
+		return 0
+	}
+	return 120
+}
+
 // HandleBatch handles POST /v1/gui/batch (execute 1..20 GUI steps + optional settle & screenshot).
 func (s *Service) HandleBatch(w http.ResponseWriter, r *http.Request) error {
 	if r.Method != http.MethodPost {
@@ -713,16 +723,7 @@ func (s *Service) HandleBatch(w http.ResponseWriter, r *http.Request) error {
 
 	captureAfter := req.CaptureAfter == nil || *req.CaptureAfter
 	if captureAfter {
-		settleMs := 120
-		if req.SettleMs != nil {
-			settleMs = *req.SettleMs
-		}
-		if settleMs < 0 {
-			settleMs = 0
-		} else if settleMs > 3000 {
-			settleMs = 3000
-		}
-		if allOK && settleMs > 0 && lastAction != "wait" {
+		if settleMs := batchSettleMs(lastAction, req.SettleMs); allOK && settleMs > 0 {
 			select {
 			case <-r.Context().Done():
 			case <-time.After(time.Duration(settleMs) * time.Millisecond):

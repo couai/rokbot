@@ -51,6 +51,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.rokbot.app.data.model.AdminUpdatesOverviewResponse
 import dev.rokbot.app.data.repo.ChatRepository
+import dev.rokbot.app.ui.chat.RokBotMarkdown
 import dev.rokbot.app.ui.components.CircleIconButton
 import dev.rokbot.app.ui.components.InsetDivider
 import dev.rokbot.app.ui.components.InsetGroup
@@ -61,6 +62,7 @@ import dev.rokbot.app.ui.components.rokBotSoftShadow
 import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.RokBotPalette
 import dev.rokbot.app.ui.theme.tr
+import dev.rokbot.design.tokens.RokBotColors
 import dev.rokbot.design.tokens.RokBotRadius
 import dev.rokbot.nativeapp.AppUpdater
 import dev.rokbot.nativeapp.Storage
@@ -88,6 +90,177 @@ private fun loadAppLauncherBitmap(context: Context): ImageBitmap? = runCatching 
 
 internal fun shouldToastUpdateUpToDate(manualCheckPending: Boolean, state: Int): Boolean =
     manualCheckPending && state == AppUpdater.STATE_UP_TO_DATE
+
+/**
+ * Normalizes minor Markdown quirks found in release notes (for example accidental
+ * horizontal whitespace before a closing `**`, such as `- **标题 (#459) **: 说明`)
+ * while leaving fenced code blocks, inline backticks, and escaped characters intact.
+ */
+internal fun normalizeReleaseNotesMarkdown(raw: String): String {
+    val cleaned = raw.replace("\r\n", "\n").replace("\r", "\n").trim()
+    if (cleaned.isEmpty()) return ""
+    val lines = cleaned.split('\n')
+    val out = ArrayList<String>(lines.size)
+    var fenceChar: Char? = null
+    var fenceLen = 0
+
+    for (line in lines) {
+        val trimmedStart = line.trimStart()
+        if (fenceChar == null) {
+            if (trimmedStart.startsWith("```") || trimmedStart.startsWith("~~~")) {
+                val ch = trimmedStart[0]
+                val len = trimmedStart.takeWhile { it == ch }.length
+                if (len >= 3) {
+                    fenceChar = ch
+                    fenceLen = len
+                }
+                out.add(line)
+                continue
+            }
+        } else {
+            val ch = fenceChar
+            if (trimmedStart.startsWith(ch.toString().repeat(fenceLen)) &&
+                trimmedStart.all { it == ch || it == ' ' || it == '\t' }
+            ) {
+                fenceChar = null
+                fenceLen = 0
+            }
+            out.add(line)
+            continue
+        }
+        out.add(normalizeReleaseNotesLine(line))
+    }
+    return out.joinToString("\n")
+}
+
+private fun normalizeReleaseNotesLine(line: String): String {
+    if (!line.contains("**")) return line
+    val sb = StringBuilder(line.length)
+    var i = 0
+    val n = line.length
+    while (i < n) {
+        val ch = line[i]
+        if (ch == '\\' && i + 1 < n) {
+            sb.append(ch).append(line[i + 1])
+            i += 2
+            continue
+        }
+        if (ch == '`') {
+            var endRun = i
+            while (endRun < n && line[endRun] == '`') endRun++
+            val tickLen = endRun - i
+            var j = endRun
+            var matchStart = -1
+            while (j < n) {
+                if (line[j] == '`') {
+                    var k = j
+                    while (k < n && line[k] == '`') k++
+                    if (k - j == tickLen) {
+                        matchStart = j
+                        break
+                    }
+                    j = k
+                } else {
+                    j++
+                }
+            }
+            if (matchStart >= 0) {
+                sb.append(line, i, matchStart + tickLen)
+                i = matchStart + tickLen
+            } else {
+                sb.append(line, i, endRun)
+                i = endRun
+            }
+            continue
+        }
+        if (ch == '*' && i + 1 < n && line[i + 1] == '*' &&
+            (i + 2 >= n || line[i + 2] != '*') &&
+            i + 2 < n && !line[i + 2].isWhitespace()
+        ) {
+            var j = i + 2
+            var closeIdx = -1
+            while (j < n) {
+                val c = line[j]
+                if (c == '\\' && j + 1 < n) {
+                    j += 2
+                    continue
+                }
+                if (c == '`') {
+                    var endRun = j
+                    while (endRun < n && line[endRun] == '`') endRun++
+                    val tickLen = endRun - j
+                    var p = endRun
+                    var matched = false
+                    while (p < n) {
+                        if (line[p] == '`') {
+                            var q = p
+                            while (q < n && line[q] == '`') q++
+                            if (q - p == tickLen) {
+                                j = q
+                                matched = true
+                                break
+                            }
+                            p = q
+                        } else {
+                            p++
+                        }
+                    }
+                    if (!matched) j = endRun
+                    continue
+                }
+                if (c == '*' && j + 1 < n && line[j + 1] == '*' &&
+                    (j + 2 >= n || line[j + 2] != '*')
+                ) {
+                    closeIdx = j
+                    break
+                }
+                j++
+            }
+            if (closeIdx > i + 2) {
+                val inner = line.substring(i + 2, closeIdx)
+                val trimmedEnd = inner.trimEnd(' ', '\t')
+                if (trimmedEnd.isNotEmpty()) {
+                    sb.append("**").append(trimmedEnd).append("**")
+                } else {
+                    sb.append(line, i, closeIdx + 2)
+                }
+                i = closeIdx + 2
+                continue
+            }
+            sb.append("**")
+            i += 2
+            continue
+        }
+        sb.append(ch)
+        i++
+    }
+    return sb.toString()
+}
+
+@Composable
+private fun UpdateReleaseNotesSection(
+    releaseNotes: String,
+    colors: RokBotColors
+) {
+    val normalized = remember(releaseNotes) { normalizeReleaseNotesMarkdown(releaseNotes) }
+    if (normalized.isEmpty()) return
+    Spacer(Modifier.height(16.dp))
+    HorizontalDivider(color = colors.borderSubtle)
+    Spacer(Modifier.height(14.dp))
+    Text(
+        text = tr("更新内容", "What's New"),
+        color = colors.textSecondary,
+        fontSize = 12.5.sp,
+        fontWeight = FontWeight.SemiBold
+    )
+    Spacer(Modifier.height(8.dp))
+    RokBotMarkdown(
+        content = normalized,
+        textColor = colors.textPrimary,
+        compact = true,
+        modifier = Modifier.fillMaxWidth()
+    )
+}
 
 private fun sanitizeUpdateError(raw: String, isZh: Boolean): String {
     val clean = raw.trim()
@@ -478,24 +651,7 @@ fun AppUpdateScreen(
                                         }
                                     }
                                 }
-                                if (releaseNotes.isNotEmpty()) {
-                                    Spacer(Modifier.height(16.dp))
-                                    HorizontalDivider(color = colors.borderSubtle)
-                                    Spacer(Modifier.height(14.dp))
-                                    Text(
-                                        text = tr("更新内容", "What's New"),
-                                        color = colors.textSecondary,
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Spacer(Modifier.height(8.dp))
-                                    Text(
-                                        text = releaseNotes,
-                                        color = colors.textPrimary,
-                                        fontSize = 14.sp,
-                                        lineHeight = 21.sp
-                                    )
-                                }
+                                UpdateReleaseNotesSection(releaseNotes = releaseNotes, colors = colors)
                             }
 
                             AppUpdater.STATE_DOWNLOADING -> {
@@ -594,24 +750,7 @@ fun AppUpdateScreen(
                                         )
                                     }
                                 }
-                                if (releaseNotes.isNotEmpty()) {
-                                    Spacer(Modifier.height(16.dp))
-                                    HorizontalDivider(color = colors.borderSubtle)
-                                    Spacer(Modifier.height(14.dp))
-                                    Text(
-                                        text = tr("更新内容", "What's New"),
-                                        color = colors.textSecondary,
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Spacer(Modifier.height(8.dp))
-                                    Text(
-                                        text = releaseNotes,
-                                        color = colors.textPrimary,
-                                        fontSize = 14.sp,
-                                        lineHeight = 21.sp
-                                    )
-                                }
+                                UpdateReleaseNotesSection(releaseNotes = releaseNotes, colors = colors)
                             }
 
                             AppUpdater.STATE_ERROR -> {

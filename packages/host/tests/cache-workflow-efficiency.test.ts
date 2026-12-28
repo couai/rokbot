@@ -473,8 +473,9 @@ describe('Cache, workflow & efficiency optimizations', () => {
   });
 
   it('#13 trims low-frequency admin tools out of FRONTDESK_SLIM_TOOLS into FRONTDESK_ON_DEMAND_TOOLS', () => {
-    expect(FRONTDESK_SLIM_TOOLS.size).toBeLessThanOrEqual(52);
+    expect(FRONTDESK_SLIM_TOOLS.size).toBeLessThanOrEqual(53);
     expect(FRONTDESK_SLIM_TOOLS.has('message_agent')).toBe(true);
+    expect(FRONTDESK_SLIM_TOOLS.has('ManageMemory')).toBe(true);
     expect(FRONTDESK_ON_DEMAND_TOOLS.has('DeleteAgent')).toBe(true);
     expect(FRONTDESK_ON_DEMAND_TOOLS.has('ManagePlugin')).toBe(true);
     expect(FRONTDESK_ON_DEMAND_TOOLS.has('canvas_delete')).toBe(true);

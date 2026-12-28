@@ -82,6 +82,7 @@ export function buildRunLiveActivitySnapshot(input: {
   phase?: string;
   done?: number;
   total?: number;
+  open?: number;
   runningWorkers?: number;
   runningJobs?: number;
   lane?: 'main' | 'worker' | 'hybrid';
@@ -99,10 +100,12 @@ export function buildRunLiveActivitySnapshot(input: {
   const runningWorkers = Math.max(0, Math.floor(input.runningWorkers ?? 0));
   const runningJobs = Math.max(0, Math.floor(input.runningJobs ?? 0));
   const activeWorkers = runningWorkers + runningJobs;
-  const hasRatio = total > 0;
-  const hasGoalRatio =
+  const hasRatio =
+    total > 0 &&
+    done < total &&
+    (input.open === undefined || input.open > 0);
+  const hasGoalActive =
     !hasRatio &&
-    typeof input.goalRound === 'number' &&
     typeof input.goalMaxRounds === 'number' &&
     input.goalMaxRounds > 0;
   const percent = hasRatio ? Math.min(100, Math.round((done / total) * 100)) : undefined;
@@ -130,11 +133,11 @@ export function buildRunLiveActivitySnapshot(input: {
           ? '待确认'
           : hasRatio
             ? formatLiveActivityShortText(`${done}/${total}`)
-            : hasGoalRatio
-              ? formatLiveActivityShortText(`${Math.max(0, Math.floor(input.goalRound!))}/${Math.floor(input.goalMaxRounds!)}`)
+            : hasGoalActive
+              ? '推进目标'
               : activeWorkers > 0
                 ? formatLiveActivityShortText(`${activeWorkers} 后台`)
-                : '运行中';
+                : '处理中';
 
   const headline = (input.summary?.trim() || (phase === 'done' ? '任务已完成' : '正在处理中…')).slice(0, 160);
   const resolvedLane =
@@ -152,10 +155,10 @@ export function buildRunLiveActivitySnapshot(input: {
         ? '后台执行 · 主聊可用'
         : resolvedLane === 'hybrid'
           ? '主聊 + 后台协同'
-          : phase === 'tool'
-            ? '实时执行'
-            : hasGoalRatio
-              ? `目标 ${Math.max(0, Math.floor(input.goalRound!))}/${Math.floor(input.goalMaxRounds!)}`
+          : hasGoalActive
+            ? '推进目标'
+            : phase === 'tool'
+              ? '实时执行'
               : undefined);
 
   return {
