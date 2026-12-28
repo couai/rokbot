@@ -31,22 +31,110 @@ function stripTrailingSlash(url: string): string {
   return url.replace(/\/+$/, '');
 }
 
-function isSameOriginUrl(gatewayUrl: string): boolean {
-  if (typeof window === 'undefined') return true;
+function defaultPageOrigin(): string {
+  if (typeof window !== 'undefined' && window.location.origin.startsWith('http')) {
+    return stripTrailingSlash(window.location.origin);
+  }
+  return '';
+}
+
+function isSameOriginUrl(gatewayUrl: string, pageOrigin = defaultPageOrigin()): boolean {
+  if (!pageOrigin) return true;
   if (!gatewayUrl) return true;
   try {
-    return new URL(gatewayUrl, window.location.origin).origin === window.location.origin;
+    return new URL(gatewayUrl, pageOrigin).origin === new URL(pageOrigin).origin;
   } catch {
     return false;
   }
 }
 
-function isLoopbackUrl(raw: string): boolean {
+function isPrivateOrLoopbackIpv4(octets: readonly [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+function parseIpv4Octets(raw: string): [number, number, number, number] | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(raw);
+  if (!m) return null;
+  const nums = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])] as const;
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return [nums[0], nums[1], nums[2], nums[3]];
+}
+
+export function isPrivateOrLoopbackUrl(raw: string): boolean {
   try {
-    const h = new URL(raw).hostname.toLowerCase();
-    return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+    const rawHost = new URL(raw).hostname.toLowerCase();
+    const h = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+    if (!h) return false;
+    if (
+      h === 'localhost' ||
+      h.endsWith('.localhost') ||
+      h === '::1' ||
+      h === '0.0.0.0' ||
+      h === '::' ||
+      h.endsWith('.local') ||
+      h.endsWith('.internal') ||
+      h.endsWith('.lan')
+    ) {
+      return true;
+    }
+    const ipv4 = parseIpv4Octets(h);
+    if (ipv4) return isPrivateOrLoopbackIpv4(ipv4);
+    if (h.startsWith('::ffff:')) {
+      const tail = h.slice('::ffff:'.length);
+      const mappedV4 = parseIpv4Octets(tail);
+      if (mappedV4) return isPrivateOrLoopbackIpv4(mappedV4);
+      const hexPair = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+      if (hexPair) {
+        const hi = parseInt(hexPair[1]!, 16);
+        const lo = parseInt(hexPair[2]!, 16);
+        return isPrivateOrLoopbackIpv4([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
+      }
+    }
+    if (h.includes(':')) {
+      if (/^f[cd][0-9a-f]{0,2}:/.test(h)) return true;
+      if (/^fe[89ab][0-9a-f]?:/.test(h)) return true;
+      return false;
+    }
+    // Single-label internal hostnames (e.g. Docker service name `http://rokbot:18990`).
+    if (!h.includes('.')) return true;
+    return false;
   } catch {
     return false;
+  }
+}
+
+export function resolveCanonicalBrowserGatewayUrl(
+  requestedGatewayUrl: string,
+  pairedGatewayUrl?: string | null,
+  pageOrigin = defaultPageOrigin(),
+): string {
+  const requested = stripTrailingSlash(requestedGatewayUrl);
+  const paired = pairedGatewayUrl ? stripTrailingSlash(pairedGatewayUrl) : '';
+  if (!paired) return requested;
+  try {
+    const reqUrl = new URL(requested);
+    const pairedUrl = new URL(paired);
+    if (pageOrigin) {
+      const page = new URL(pageOrigin);
+      if (reqUrl.origin === page.origin && pairedUrl.origin !== page.origin) {
+        return requested;
+      }
+    }
+    if (isPrivateOrLoopbackUrl(paired) && !isPrivateOrLoopbackUrl(requested)) {
+      return requested;
+    }
+    if (reqUrl.protocol === 'https:' && pairedUrl.protocol === 'http:') {
+      return requested;
+    }
+    return paired;
+  } catch {
+    return requested;
   }
 }
 
@@ -75,8 +163,18 @@ export class BrowserTransport implements RokBotTransport {
   private adminPassword: string | undefined;
   private _lastEventId: string | undefined;
   private _routeType: 'direct' | 'relay' | null = null;
+  private readonly pageOriginProvider: () => string;
 
-  constructor(private readonly fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis)) {}
+  constructor(
+    private readonly fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
+    opts?: { getPageOrigin?: () => string },
+  ) {
+    this.pageOriginProvider = opts?.getPageOrigin ?? defaultPageOrigin;
+  }
+
+  private getPageOrigin(): string {
+    return stripTrailingSlash(this.pageOriginProvider() || '');
+  }
 
   get lastEventId(): string | undefined {
     return this._lastEventId;
@@ -93,9 +191,8 @@ export class BrowserTransport implements RokBotTransport {
   private getBaseUrl(overrideUrl?: string): string {
     if (overrideUrl) return stripTrailingSlash(overrideUrl);
     if (this.activeAccount?.gatewayUrl) return stripTrailingSlash(this.activeAccount.gatewayUrl);
-    if (typeof window !== 'undefined' && window.location.origin.startsWith('http')) {
-      return window.location.origin;
-    }
+    const pageOrigin = this.getPageOrigin();
+    if (pageOrigin) return pageOrigin;
     return 'http://127.0.0.1:18990';
   }
 
@@ -112,8 +209,61 @@ export class BrowserTransport implements RokBotTransport {
     const matched = lastId ? this.accounts.find((a) => a.id === lastId) : undefined;
     this.activeAccount = matched ?? this.accounts[0] ?? null;
 
+    const pageOrigin = this.getPageOrigin();
+    // Self-heal cached accounts poisoned with a loopback/private LAN IP when opened from a public origin.
+    if (
+      this.activeAccount &&
+      pageOrigin &&
+      !isSameOriginUrl(this.activeAccount.gatewayUrl, pageOrigin) &&
+      isPrivateOrLoopbackUrl(this.activeAccount.gatewayUrl) &&
+      !isPrivateOrLoopbackUrl(pageOrigin)
+    ) {
+      const stale = this.activeAccount;
+      try {
+        const probeHeaders: Record<string, string> = {
+          Accept: 'application/json',
+          'x-rokbot-web': '1',
+          'x-rokbot-client': `rokbot-web/${WEB_UI_VERSION}`,
+        };
+        if (stale.token) {
+          probeHeaders.Authorization = `Bearer ${stale.token}`;
+        }
+        const probeRes = await this.fetchImpl(`${pageOrigin}/web/api/session`, {
+          method: 'GET',
+          credentials: 'include',
+          headers: probeHeaders,
+          signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(5000) : undefined,
+        });
+        if (probeRes.ok) {
+          const sessionData = (await probeRes.json().catch(() => null)) as {
+            authenticated?: boolean;
+            deviceId?: string | null;
+            user?: { id: string; username: string; displayName: string; role: 'admin' | 'member' } | null;
+          } | null;
+          if (
+            sessionData?.authenticated &&
+            (!stale.deviceId ||
+              sessionData.deviceId === stale.deviceId ||
+              Boolean(sessionData.user?.id && sessionData.user.id === stale.user?.id))
+          ) {
+            const repaired: StoredBrowserAccount = {
+              ...stale,
+              gatewayUrl: pageOrigin,
+              user: sessionData.user ?? stale.user,
+            };
+            this.accounts = this.accounts.map((a) => (a.id === stale.id ? repaired : a));
+            this.activeAccount = repaired;
+            saveBrowserAccounts(this.accounts);
+            return repaired;
+          }
+        }
+      } catch {
+        // Keep cached account untouched if the public origin probe fails.
+      }
+    }
+
     const origin = this.getBaseUrl();
-    const probeSameOrigin = isSameOriginUrl(origin);
+    const probeSameOrigin = isSameOriginUrl(origin, pageOrigin);
     if (!probeSameOrigin) {
       return this.activeAccount;
     }
@@ -261,11 +411,11 @@ export class BrowserTransport implements RokBotTransport {
     }
 
     const paired = ConnectPairResponseSchema.parse(parsed);
-    const pairedGateway = paired.gatewayUrl ? stripTrailingSlash(paired.gatewayUrl) : '';
-    const canonicalGateway =
-      pairedGateway && !(isLoopbackUrl(pairedGateway) && !isLoopbackUrl(gatewayUrl))
-        ? pairedGateway
-        : gatewayUrl;
+    const canonicalGateway = resolveCanonicalBrowserGatewayUrl(
+      gatewayUrl,
+      paired.gatewayUrl,
+      this.getPageOrigin(),
+    );
     const identityKey = paired.user?.id || paired.user?.username || paired.deviceId;
     const id = computeHostId(canonicalGateway, `${identityKey}:${paired.deviceId}`);
     let hostname = canonicalGateway;
@@ -287,7 +437,8 @@ export class BrowserTransport implements RokBotTransport {
       pairedAt: Date.now(),
     };
 
-    // Deduplicate by same canonical gateway + user identity (or exact id) while preserving other users on same Host
+    // Deduplicate by same canonical gateway + user identity, exact id, or stale same-device entry
+    // (e.g. replacing a previously cached LAN-IP entry) while preserving other users on same Host
     this.accounts = [
       account,
       ...this.accounts.filter((a) => {
@@ -297,6 +448,12 @@ export class BrowserTransport implements RokBotTransport {
           paired.user?.id &&
           a.user?.id &&
           a.user.id === paired.user.id
+        ) {
+          return false;
+        }
+        if (
+          a.deviceId === paired.deviceId &&
+          (!paired.user?.id || !a.user?.id || a.user.id === paired.user.id)
         ) {
           return false;
         }
@@ -610,7 +767,7 @@ export class BrowserTransport implements RokBotTransport {
     if (/^(https?:|data:|blob:)/i.test(path)) return path;
     const base = this.getBaseUrl();
     const norm = path.startsWith('/') ? path : `/${path}`;
-    if (isSameOriginUrl(base)) return norm;
+    if (isSameOriginUrl(base, this.getPageOrigin())) return norm;
     return `${base}${norm}`;
   }
 

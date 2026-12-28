@@ -137,12 +137,13 @@ enum MarkdownInlineAttributedBuilder {
         knownBots: [AgentSummary] = [],
         findQuery: String = "",
         isActiveFindEntry: Bool = false,
-        activeFindOccurrence: Int = 0
+        activeFindOccurrence: Int = 0,
+        cacheable: Bool = true
     ) -> AttributedString {
         let q = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let (sortedBotsList, currentBotsRev) = markdown.contains("@") ? sortedBots(for: knownBots) : ([], 0)
         let cacheKey: NSString?
-        if markdown.count <= 12000 && !isActiveFindEntry {
+        if cacheable && markdown.count <= 12000 && !isActiveFindEntry {
             cacheKey = "\(p.isDark ? 1 : 0)|\(Int(fontSize * 10))|\(currentBotsRev)|\(q)|\(markdown)" as NSString
             if let hit = cache.object(forKey: cacheKey!) {
                 return hit.value
@@ -208,7 +209,7 @@ enum MarkdownInlineAttributedBuilder {
     }
 
     private static let pluginPathRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"`(/(?:plugins|plugin-ui)/[A-Za-z0-9._-]+(?:/[^\s`]+)?|/local/plugins/[A-Za-z0-9._-]+/ui(?:/[^\s`]+)?)`|(?<![A-Za-z0-9_/\(\[`])(/(?:plugins|plugin-ui)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=-]*[A-Za-z0-9/_~-])?|/local/plugins/[A-Za-z0-9._-]+/ui(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=-]*[A-Za-z0-9/_~-])?)"#
+        pattern: #"`(/(?:plugins|plugin-ui)/[A-Za-z0-9._-]+(?:/[^\s`]+)?|/local/plugins/[A-Za-z0-9._-]+/ui(?:/[^\s`]+)?)`|(?<![A-Za-z0-9_/\(\[`=])(/(?:plugins|plugin-ui)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*[A-Za-z0-9/_~%-])?|/local/plugins/[A-Za-z0-9._-]+/ui(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*[A-Za-z0-9/_~%-])?)"#
     )
 
     private static let pluginConvRegex: NSRegularExpression? = try? NSRegularExpression(
@@ -340,12 +341,13 @@ struct MarkdownRenderer: View {
     var onTapBotMention: ((AgentSummary) -> Void)? = nil
     var onOpenDeepLink: ((URL) -> Void)? = nil
     var onTableDragActive: ((Bool) -> Void)? = nil
+    var cacheable: Bool = true
 
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let p = RokBotPalette.forScheme(scheme)
-        let allBlocks = preparsedBlocks ?? MarkdownBlockParser.parse(text)
+        let allBlocks = preparsedBlocks ?? MarkdownBlockParser.parse(text, cacheable: cacheable)
         let blocks = excludeTables ? allBlocks.filter {
             if case .table = $0 { return false }
             return true
@@ -622,7 +624,8 @@ struct MarkdownRenderer: View {
             knownBots: knownBots,
             findQuery: findQuery,
             isActiveFindEntry: isActiveFindEntry,
-            activeFindOccurrence: activeFindOccurrence
+            activeFindOccurrence: activeFindOccurrence,
+            cacheable: cacheable
         )
         if InlineLinkRichText.hasHttpLinks(in: attr) {
             InlineLinkRichText(attributed: attr, palette: p)

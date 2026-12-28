@@ -654,6 +654,10 @@ private struct KeepAliveWorkbenchWebView: UIViewRepresentable {
             parent.onLoaded()
         }
 
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            parent.onLoaded()
+        }
+
         func pushTheme(to webView: WKWebView) {
             lastTheme = parent.theme
             lastLang = parent.lang

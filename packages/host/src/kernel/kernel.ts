@@ -13,7 +13,11 @@ import { assertSafeEndpointUrlSync, assertSafeFetchUrl, type DnsLookupFn } from 
 import { HttpError } from '../util/http.js';
 import { uuid } from '../util/ids.js';
 import { ApprovalExpirySweeper } from './approval-expiry.js';
-import { classifyAutoReviewAction, type AutoReviewAppliedRule } from './auto-review.js';
+import {
+  classifyAutoReviewAction,
+  type AutoReviewAppliedRule,
+  type AutoReviewCacheEntry,
+} from './auto-review.js';
 import {
   buildVoiceOrchestrationTools,
   buildVoiceToolFallbackConfirmation,
@@ -33,12 +37,16 @@ import {
   buildPendingToolBatch,
   checkForAgentMessageLooping,
   ContextCacheTracker,
+  appendDegradedToolSummary,
+  createFrontdeskEmptyResponseNudgePrompt,
   createLoopReminderMessage,
   createMaxStepsFallbackNotice,
   createMaxStepsWrapUpPrompt,
   createStepBudgetWarningReminder,
   createSubagentMaxStepsFallbackText,
+  createUnbackedPromiseNudgePrompt,
   createUnofferedToolCallsReminder,
+  formatDegradedHistoricalToolCall,
   decideMidTurnSteerIntent,
   BackgroundJobManager,
   analyzeLegacyToolBloat,
@@ -70,6 +78,7 @@ import {
   formatLiveStatusReply,
   formatPersonaStatusReply,
   formatSemanticToolStep,
+  FRONTDESK_ON_DEMAND_TOOLS,
   FRONTDESK_SLIM_TOOLS,
   type LegacyToolBloatStats,
   HybridMemoryEngine,
@@ -77,6 +86,7 @@ import {
   MemoryExtractionController,
   MemoryLifecycleScheduler,
   isCancelOrRedirectToolMessage,
+  isPureStopOnlyMessage,
   isStatusCheckMessage,
   isUnrelatedChatMessage,
   isVisualDetailQuestion,
@@ -93,6 +103,8 @@ import {
   PlanModeManager,
   promisesLaterReport,
   READ_ONLY_CONCURRENT_TOOLS,
+  REBUILD_MAX_STALE_IMAGES,
+  REBUILD_MIN_SAVED_TOKENS,
   rebuildPaysOff,
   recordToolCallOrder,
   RepeatToolReminderTracker,
@@ -105,6 +117,7 @@ import {
   SpanCollector,
   StreamingToolPrefetcher,
   summarizeToolDetail,
+  UNCACHED_REBUILD_MIN_SAVED_TOKENS,
   type SessionProjection,
   type SceneDigestResult,
   type SceneLogEntry,
@@ -122,7 +135,6 @@ import {
   TurnStateHandle,
   TurnSteerController,
   TurnVerificationTracker,
-  UNBACKED_PROMISE_NUDGE_PROMPT,
   withToolExecutionTimeoutSuspended,
   WorkingStateProjector,
   WorkerResourceLock,
@@ -330,7 +342,13 @@ function stripEphemeralReasoningForPrefixCache(messages: ChatMessage[]): ChatMes
 import type { ModelRouter } from './router.js';
 import { formatCardAssistantPrompt, formatFormSubmissionPrompt, formatWidgetSelectionPrompt } from './widget-selection.js';
 import { signWebhookHmac, type AutomationScheduler } from './scheduler.js';
-import { APPROVAL_CARD_TTL_MS, buildActionSignature, ToolRunner, type ToolExecutionResult } from './tools.js';
+import {
+  APPROVAL_CARD_TTL_MS,
+  buildActionSignature,
+  DEMO_ONLY_TOOL_NAMES,
+  ToolRunner,
+  type ToolExecutionResult,
+} from './tools.js';
 import { BackgroundWorkWatchdog, describeInterruptedWork, PendingWorkLedger, recoverInterruptedRuns } from './turn-continuity.js';
 
 export function isAgentGoneForeignKeyError(err: unknown): boolean {
@@ -868,6 +886,38 @@ export class AgentKernel {
     { activity: string; toolName: string; startedAtMs: number }
   >();
   private readonly pendingSidecars = new Set<Promise<void>>();
+  private readonly pendingSubagentApprovals = new Map<
+    string,
+    {
+      subagentId: string;
+      approvalTargetId: string;
+      entryId: string;
+      resolve: (decision: 'allow' | 'allow-once' | 'always' | 'deny' | 'expire' | 'abort') => void;
+    }
+  >();
+  private readonly autoReviewCache = new Map<string, AutoReviewCacheEntry>();
+  private readonly workerChangedFiles = new Map<string, string[]>();
+  private readonly boxAttachmentSyncMeta = new Map<
+    string,
+    Map<string, { boxPath: string; size: number; mtimeMs: number }>
+  >();
+  private readonly pendingWorkerWakeups = new Map<
+    string,
+    {
+      ownerId: string;
+      groupSpeakerIds?: string[];
+      items: Array<{
+        subagentId: string;
+        subagentType: string;
+        prompt: string;
+        verb: string;
+        detail: string;
+        stepsCompleted: number;
+        changedFiles?: string[];
+      }>;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
   private static readonly STICKY_WORKER_TTL_MS = 15 * 60 * 1000;
   private onMcpQuestionResolution:
     | ((askId: string, resolution: { status: 'answered' | 'dismissed'; values?: Record<string, unknown> }) => void)
@@ -936,6 +986,14 @@ export class AgentKernel {
       isRunning: (agentId) => this.activeAborts.has(agentId) || this.queues.has(agentId),
       getContextWindowTokens: (agentId) =>
         this.router.resolveCandidates(agentId)[0]?.contextWindowTokens ?? 128_000,
+      getMinIdleMs: (agentId) => {
+        const cand = this.router.resolveCandidates(agentId)[0];
+        const apiFormat = cand?.provider?.apiFormat ?? cand?.providerConfig?.apiFormat ?? '';
+        const retentionMs = this.resolvePromptCacheRetentionMs(apiFormat, cand?.model ?? '');
+        if (retentionMs >= 60 * 60_000) return retentionMs + 5 * 60_000;
+        if (retentionMs >= 50 * 60_000) return 65 * 60_000;
+        return 5 * 60_000;
+      },
       compactAgent: async (agentId, estimatedTokens) => {
         const rec = this.db.getAgentRecord(agentId);
         if (!rec || !this.db.db.open) return false;
@@ -1020,58 +1078,61 @@ export class AgentKernel {
           } else {
             this.lastStickyWorkerByConv.set(record.conversationAgentId, stickyEntry);
           }
-          // Ensure high-usage idle sticky workers are evaluated by idle auto-compaction
+          // Ensure high-usage idle sticky workers are evaluated by idle auto-compaction without fabricating usage
           const estWorker = this.lastObservedWorkerContext.get(record.id)?.inputTokens ?? 0;
           const estMain = this.lastObservedContext.get(record.conversationAgentId)?.inputTokens ?? 0;
-          const win = this.router.resolveCandidates(record.conversationAgentId)[0]?.contextWindowTokens ?? 128_000;
           const highEst = Math.max(estMain, estWorker);
           if (highEst > 0) {
-            this.idleCompaction.markActivity(record.conversationAgentId, Math.max(highEst, Math.floor(win * 0.56)));
+            this.idleCompaction.markActivity(record.conversationAgentId, highEst);
           }
         }
         const skipWake = this.backgroundWakeSkip.delete(record.id);
         this.subagentLiveActivity.delete(record.id);
-        if (record.background && !(this.pendingWorkLedger.shuttingDown && outcome.status !== 'done')) {
-          this.pendingWorkLedger.disarmSubagent(record.conversationAgentId, record.id);
-        }
-        if (this.db.db.open && !(this.pendingWorkLedger.shuttingDown && outcome.status !== 'done')) {
-          this.syncActiveProgress(record.conversationAgentId, { publish: true });
+        if (record.origin !== 'voice') {
+          if (record.background && !(this.pendingWorkLedger.shuttingDown && outcome.status !== 'done')) {
+            this.pendingWorkLedger.disarmSubagent(record.conversationAgentId, record.id);
+          }
+          if (this.db.db.open && !(this.pendingWorkLedger.shuttingDown && outcome.status !== 'done')) {
+            this.syncActiveProgress(record.conversationAgentId, { publish: true });
+          }
         }
         if (!this.db.db.open) return;
         const conv = this.db.getAgentRecord(record.conversationAgentId);
         const ownerId = conv?.ownerUserId;
         if (!ownerId) return;
-        const kind = outcome.status === 'done' ? 'subagent-completed' : 'subagent-failed';
-        const title =
-          outcome.status === 'done'
-            ? `Subagent completed (${record.subagentType})`
-            : outcome.status === 'aborted'
-              ? `Subagent stopped (${record.subagentType})`
-              : `Subagent failed (${record.subagentType})`;
-        const body = (outcome.status === 'done' ? outcome.result : outcome.error || outcome.result).slice(0, 300);
-        const subAct = this.db.createActivityItem({
-          userId: ownerId,
-          agentId: record.conversationAgentId,
-          kind,
-          title,
-          body,
-          payload: {
-            parentAgentId: record.parentAgentId,
-            subagentId: record.id,
-            subagentType: record.subagentType,
-            status: outcome.status,
-            stepsCompleted: outcome.stepsCompleted,
-            ...(record.origin ? { origin: record.origin } : {}),
-          },
-        });
-        if (skipWake) {
-          this.db.markActivityRead(ownerId, subAct.id);
-        } else {
-          this.bus.publish(
-            'activity-inbox',
-            { action: 'created', itemId: subAct.id, agentId: record.conversationAgentId },
-            { ownerUserId: ownerId, agentId: record.conversationAgentId },
-          );
+        if (record.origin !== 'voice') {
+          const kind = outcome.status === 'done' ? 'subagent-completed' : 'subagent-failed';
+          const title =
+            outcome.status === 'done'
+              ? `Subagent completed (${record.subagentType})`
+              : outcome.status === 'aborted'
+                ? `Subagent stopped (${record.subagentType})`
+                : `Subagent failed (${record.subagentType})`;
+          const body = (outcome.status === 'done' ? outcome.result : outcome.error || outcome.result).slice(0, 300);
+          const subAct = this.db.createActivityItem({
+            userId: ownerId,
+            agentId: record.conversationAgentId,
+            kind,
+            title,
+            body,
+            payload: {
+              parentAgentId: record.parentAgentId,
+              subagentId: record.id,
+              subagentType: record.subagentType,
+              status: outcome.status,
+              stepsCompleted: outcome.stepsCompleted,
+              ...(record.origin ? { origin: record.origin } : {}),
+            },
+          });
+          if (skipWake) {
+            this.db.markActivityRead(ownerId, subAct.id);
+          } else {
+            this.bus.publish(
+              'activity-inbox',
+              { action: 'created', itemId: subAct.id, agentId: record.conversationAgentId },
+              { ownerUserId: ownerId, agentId: record.conversationAgentId },
+            );
+          }
         }
 
         // Voice-origin workers report back strictly within the voice call instead of waking main chat.
@@ -1112,6 +1173,7 @@ export class AgentKernel {
         }
 
         // Auto-wake parent bot when a background subagent finishes or fails (mirrors background-recovery.mjs).
+        // Coalesce concurrent sibling completions into a single parent wakeup turn when siblings are still running.
         if (
           record.background &&
           !skipWake &&
@@ -1125,27 +1187,60 @@ export class AgentKernel {
             spillStore: this.toolSpills,
             convId: record.conversationAgentId,
             subagentId: record.id,
-            maxInlineChars: 1_500,
+            maxInlineChars: 2_400,
           });
-          const detail = compactReport.detail;
-          const wakePrompt = [
-            `[A background task just completed] Background task "${record.prompt.slice(0, 120)}" (${record.subagentType}, id: ${record.id}) ${verb}:`,
-            '',
-            detail,
-            '',
-            'Pick the work back up: review the result and either continue working or report the outcome clearly to the user.',
-            'Report the outcome to the user naturally in first person ("我" / "I"). NEVER mention "子任务", "后台任务", "子线程", "worker", "subagent", or "我让人/让别人".',
-          ].join('\n');
-          void this.runHiddenTurn(record.conversationAgentId, ownerId, wakePrompt, {
-            role: 'parent',
-            ...(conv.isGroup && record.parentAgentId !== conv.id ? { groupSpeakerIds: [record.parentAgentId] } : {}),
-          });
+          const changedFiles = this.workerChangedFiles.get(record.id);
+          this.workerChangedFiles.delete(record.id);
+          const item = {
+            subagentId: record.id,
+            subagentType: record.subagentType,
+            prompt: record.prompt.slice(0, 120),
+            verb,
+            detail: compactReport.detail,
+            stepsCompleted: outcome.stepsCompleted ?? record.stepsCompleted ?? 0,
+            ...(changedFiles && changedFiles.length > 0
+              ? { changedFiles: changedFiles.slice(0, 12) }
+              : {}),
+          };
+          const convId = record.conversationAgentId;
+          const groupSpeakerIds =
+            conv.isGroup && record.parentAgentId !== conv.id ? [record.parentAgentId] : undefined;
+          const otherRunning = this.subagents
+            .listRunningSubagents(record.parentAgentId)
+            .some((w) => w.id !== record.id && w.conversationAgentId === convId && w.background);
+          const existingBuf = this.pendingWorkerWakeups.get(convId);
+          const coalesceMs = Math.max(0, Number(process.env.ROKBOT_WORKER_WAKEUP_COALESCE_MS ?? 600));
+          if (!existingBuf && (!otherRunning || coalesceMs === 0)) {
+            const wakePrompt = this.formatCoalescedWorkerWakePrompt([item]);
+            void this.runHiddenTurn(convId, ownerId, wakePrompt, {
+              role: 'parent',
+              ...(groupSpeakerIds ? { groupSpeakerIds } : {}),
+            });
+          } else if (existingBuf) {
+            existingBuf.items.push(item);
+            if (!otherRunning) {
+              this.flushPendingWorkerWakeups(convId);
+            } else {
+              clearTimeout(existingBuf.timer);
+              existingBuf.timer = setTimeout(() => this.flushPendingWorkerWakeups(convId), coalesceMs);
+              existingBuf.timer.unref?.();
+            }
+          } else {
+            const timer = setTimeout(() => this.flushPendingWorkerWakeups(convId), coalesceMs);
+            timer.unref?.();
+            this.pendingWorkerWakeups.set(convId, {
+              ownerId,
+              ...(groupSpeakerIds ? { groupSpeakerIds } : {}),
+              items: [item],
+              timer,
+            });
+          }
         }
       },
     });
     this.db.getLiveWorkersForAgent = (agentId: string) => {
       const now = Date.now();
-      const runningSubs = this.subagents.listRunningSubagents(agentId);
+      const runningSubs = this.subagents.listRunningForConversation(agentId, { excludeOrigin: 'voice' });
       const ledgerByWorkId = new Map(
         this.pendingWorkLedger
           .listLiveWork(agentId)
@@ -1623,7 +1718,7 @@ export class AgentKernel {
     return this.router.isDemoForAgent(agentId, 'voiceCall');
   }
 
-  private getLatestVisibleNonVoiceReplyPreview(agentId: string): string | null {
+  private getLatestVisibleNonVoiceReplyPreview(agentId: string, maxChars = 160): string | null {
     try {
       const tail = this.db.getTranscriptTail(agentId, undefined, 24).entries;
       for (let i = tail.length - 1; i >= 0; i--) {
@@ -1634,12 +1729,12 @@ export class AgentKernel {
           if (msg?.channel === 'voice' || e.voiceCallId) continue;
           const raw = typeof msg?.content === 'string' ? msg.content : typeof msg?.text === 'string' ? msg.text : '';
           const cleaned = stripThinkTagBlocks(raw).replace(/\s+/g, ' ').trim();
-          if (cleaned) return cleaned.slice(0, 160);
+          if (cleaned) return cleaned.slice(0, maxChars);
         } else if (e.kind === 'message' && e.role === 'assistant') {
           if (e.channel === 'voice' || e.voiceCallId) continue;
           const raw = typeof e.content === 'string' ? e.content : '';
           const cleaned = stripThinkTagBlocks(raw).replace(/\s+/g, ' ').trim();
-          if (cleaned) return cleaned.slice(0, 160);
+          if (cleaned) return cleaned.slice(0, maxChars);
         }
       }
     } catch {
@@ -1855,21 +1950,22 @@ export class AgentKernel {
           userId: params.userId,
           awaitResult: false,
           origin: 'voice',
+          bubbleApprovals: false,
         });
       }
     }
 
     const subagentType = this.inferVoiceSubagentType(params.task, params.includeLiveScreen);
-    const lockKey = subagentType === 'computerUse' ? 'desktop-gui' : null;
+    const lockKey = subagentType === 'computerUse' ? `${params.userId}:desktop-gui` : null;
     if (lockKey) {
       const holder = this.workerResourceLock.getHolder(lockKey);
       if (holder && this.subagents.getSubagent(holder)?.status === 'running') {
         return {
           ok: false,
           status: 'locked',
-          resource: lockKey,
+          resource: 'desktop-gui',
           holderId: holder,
-          error: `Desktop or workspace resource "${lockKey}" is currently busy with another running task.`,
+          error: `Desktop or workspace resource "desktop-gui" is currently busy with another running task.`,
         };
       }
     }
@@ -1890,6 +1986,7 @@ export class AgentKernel {
       subagentType,
       background: true,
       origin: 'voice',
+      bubbleApprovals: false,
       ...(latestFrame.length > 0 ? { initialImages: latestFrame } : {}),
     });
     if (record.status === 'error') {
@@ -1902,9 +1999,9 @@ export class AgentKernel {
         return {
           ok: false,
           status: 'locked',
-          resource: lockKey,
+          resource: 'desktop-gui',
           holderId: lockRes.holderId,
-          error: `Desktop or workspace resource "${lockKey}" is currently busy with another running task.`,
+          error: `Desktop or workspace resource "desktop-gui" is currently busy with another running task.`,
         };
       }
     }
@@ -2425,18 +2522,25 @@ export class AgentKernel {
       clearTimeout(timer);
     }
     this.goalContinuationTimers.clear();
+    for (const pending of this.pendingWorkerWakeups.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.pendingWorkerWakeups.clear();
     this.backgroundJobs.shutdownAll();
-    const parentIds = new Set<string>(this.activeAborts.keys());
-    for (const w of this.pendingWorkLedger.listLiveWork()) {
-      parentIds.add(w.agentId);
-    }
-    for (const parentId of parentIds) {
-      this.subagents.abortAllForParent(parentId, 'Host shutting down');
-    }
+    this.subagents.abortAll('Host shutting down');
     for (const ac of this.activeAborts.values()) {
       ac.abort();
     }
     this.activeAborts.clear();
+    if (this.pendingSidecars.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...this.pendingSidecars]),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 2000);
+          t.unref?.();
+        }),
+      ]);
+    }
     if (this.queues.size > 0) {
       await Promise.race([
         Promise.allSettled([...this.queues.values()]),
@@ -2878,7 +2982,7 @@ export class AgentKernel {
       };
 
       const applyAbortAndPivot = () => {
-        if (mainActive) {
+        if (this.turnSteer.isActive(input.agentId)) {
           this.turnSteer.trySteer(input.agentId, { text: promptText, entryId: createdUserEntry?.id });
           this.turnSteer.cancelActiveTool(input.agentId);
           emitSteerAck(
@@ -2887,15 +2991,31 @@ export class AgentKernel {
           );
           return true;
         }
-        const activeWorker = runningWorkers[0];
-        if (activeWorker) {
-          this.subagents.steerSubagent(activeWorker.id, promptText);
-          this.subagents.abortSubagent(activeWorker.id, 'user abort-and-pivot');
+        const liveNonVoiceWorkers = this.subagents.listRunningForConversation(input.agentId, { excludeOrigin: 'voice' });
+        if (liveNonVoiceWorkers.length > 0) {
+          for (const w of liveNonVoiceWorkers) {
+            this.subagents.abortSubagent(w.id, 'user abort-and-pivot');
+          }
           emitSteerAck(
             'abort-pivot',
             isZhPrompt ? '好的，我先停掉手头这步…' : 'Got it — stopping this step now…',
           );
-          return true;
+          if (isPureStopOnlyMessage(promptText)) {
+            this.syncActiveProgress(input.agentId, { publish: true });
+            if (!this.subagents.hasRunningForConversation(input.agentId, { excludeOrigin: 'voice' })) {
+              const settledRec = this.db.updateAgentFields(input.agentId, { isRunning: false });
+              if (settledRec) {
+                this.bus.publish(
+                  'agent-upserted',
+                  { activeAgentId: input.agentId, agent: this.db.toAgentSummary(settledRec, false) },
+                  { ownerUserId: settledRec.ownerUserId, agentId: input.agentId },
+                );
+              }
+            }
+            return true;
+          }
+          // User included a pivot/new instruction (e.g. "停一下，改成查 B") — fall through to enqueue a new turn.
+          return false;
         }
         return false;
       };
@@ -2917,11 +3037,20 @@ export class AgentKernel {
         if (!hasDecisionGate) {
           if (!this.isDemoLlmMode() && isUnrelatedChatMessage(promptText)) {
             const sidePromise = (async () => {
-              const ok = await this.runSidecarQuickReply(agent, input.userId, promptText);
+              let ok = false;
+              try {
+                ok = await this.runSidecarQuickReply(agent, input.userId, promptText);
+              } catch {
+                ok = false;
+              }
               if (ok) return;
               if (this.turnSteer.isActive(input.agentId)) {
                 this.turnSteer.trySteer(input.agentId, { text: promptText, entryId: createdUserEntry?.id });
                 emitSteerAck('append', isZhPrompt ? '已收到，将在下一步处理' : 'Received — applying next step');
+              } else {
+                this.enqueueTurn(input.agentId, () =>
+                  this.executeTurn(input.agentId, input.userId, promptText, createdUserEntry?.id),
+                );
               }
             })();
             this.pendingSidecars.add(sidePromise);
@@ -3098,10 +3227,13 @@ export class AgentKernel {
     promptText: string,
     opts: { regeneratedFromEntryId?: string; preserveUnread?: boolean; groupSpeakerIds?: string[] } = {},
   ): void {
+    const pendingApprovalEntryId = this.latestPendingApprovalEntryId(agentId);
     const updated = this.db.updateAgentFields(agentId, {
       isRunning: true,
       ...(opts.preserveUnread ? {} : { hasUnread: false, unreadCount: 0 }),
-      awaitingUserResponse: null,
+      awaitingUserResponse: pendingApprovalEntryId
+        ? { kind: 'approval', entryId: pendingApprovalEntryId }
+        : null,
     });
     if (updated) {
       this.bus.publish(
@@ -3247,12 +3379,13 @@ export class AgentKernel {
   interruptAgentRun(agentId: string): { accepted: true } {
     this.agentEpochs.set(agentId, (this.agentEpochs.get(agentId) ?? 0) + 1);
     this.onboardingInFlight.delete(agentId);
+    this.cancelScheduledGoalRound(agentId);
     const ac = this.activeAborts.get(agentId);
     if (ac) {
       ac.abort();
       this.activeAborts.delete(agentId);
     }
-    this.subagents.abortAllForParent(agentId, 'Parent run interrupted');
+    this.subagents.abortAllForConversation(agentId, 'Parent run interrupted');
     this.summarizer.abortForAgent(agentId);
     void drainPendingWrites(this.checkpointWrites);
     const updated = this.db.updateAgentFields(agentId, {
@@ -3656,11 +3789,16 @@ export class AgentKernel {
       userId: agent.ownerUserId,
       modelSupportsVision: chatCandidate?.supportsVision === true,
     });
-    const tools = partitionDeferredTools(
+    const activatedSet = this.getEffectiveActivatedTools(agentId);
+    const partitioned = partitionDeferredTools(
       allTools,
-      this.getEffectiveActivatedTools(agentId),
+      activatedSet,
       this.getDeferredPartitionOptions(agentId, agent),
-    ).activeTools;
+    );
+    const dualBrainEnabled = this.isDualBrainFrontdeskEnabled(agent.ownerUserId) && !agent.isGroup;
+    const tools = dualBrainEnabled
+      ? this.resolveDualBrainFrontdeskTools(allTools, activatedSet, partitioned.deferredCatalog).offeredTools
+      : partitioned.activeTools;
     return {
       messages: stripEphemeralReasoningForPrefixCache(warmMessages),
       tools,
@@ -3921,9 +4059,91 @@ export class AgentKernel {
     return refs;
   }
 
+  private resolvePromptCacheRetentionMs(apiFormat: string, _model: string): number {
+    const fmt = String(apiFormat || '').toLowerCase();
+    if (fmt === 'demo' || !fmt || fmt === 'unknown') return 0;
+    if (fmt === 'anthropic') {
+      const ttl = String(
+        process.env.ROKBOT_ANTHROPIC_CACHE_TTL ?? process.env.ROKBOT_CACHE_TTL ?? '',
+      )
+        .trim()
+        .toLowerCase();
+      return ttl === '1h' ? 55 * 60_000 : 4.5 * 60_000;
+    }
+    if (fmt === 'openai-responses') {
+      const ret = String(process.env.ROKBOT_OPENAI_CACHE_RETENTION ?? '24h')
+        .trim()
+        .toLowerCase();
+      return ret === 'in_memory' ? 5 * 60_000 : 23 * 60 * 60_000;
+    }
+    if (fmt === 'openai') {
+      return 5 * 60_000;
+    }
+    return 0;
+  }
+
+  private formatCoalescedWorkerWakePrompt(
+    items: Array<{
+      subagentId: string;
+      subagentType: string;
+      prompt: string;
+      verb: string;
+      detail: string;
+      stepsCompleted: number;
+      changedFiles?: string[];
+    }>,
+  ): string {
+    if (items.length === 1) {
+      const item = items[0]!;
+      const metaParts = [`${item.subagentType}`, `id: ${item.subagentId}`, `steps: ${item.stepsCompleted}`];
+      const filesLine =
+        item.changedFiles && item.changedFiles.length > 0
+          ? `Changed files: ${item.changedFiles.join(', ')}\n`
+          : '';
+      return [
+        `[A background task just completed] Background task "${item.prompt}" (${metaParts.join(', ')}) ${item.verb}:`,
+        '',
+        `${filesLine}${item.detail}`,
+        '',
+        'Pick the work back up: review the result and either continue working or report the outcome clearly to the user.',
+        'Report the outcome to the user naturally in first person ("我" / "I"). NEVER mention "子任务", "后台任务", "子线程", "worker", "subagent", or "我让人/让别人".',
+      ].join('\n');
+    }
+    const sections = items.map((item, idx) => {
+      const metaParts = [`${item.subagentType}`, `id: ${item.subagentId}`, `steps: ${item.stepsCompleted}`];
+      const filesLine =
+        item.changedFiles && item.changedFiles.length > 0
+          ? `Changed files: ${item.changedFiles.join(', ')}\n`
+          : '';
+      return `### Task ${idx + 1}: "${item.prompt}" (${metaParts.join(', ')}) — ${item.verb}\n${filesLine}${item.detail}`;
+    });
+    return [
+      `[${items.length} background tasks just completed] Review all results below and reply once concisely:`,
+      '',
+      ...sections,
+      '',
+      'Pick the work back up: review the results and either continue working or report the combined outcome clearly to the user.',
+      'Report the outcome to the user naturally in first person ("我" / "I"). NEVER mention "子任务", "后台任务", "子线程", "worker", "subagent", or "我让人/让别人".',
+    ].join('\n');
+  }
+
+  private flushPendingWorkerWakeups(convId: string): void {
+    const pending = this.pendingWorkerWakeups.get(convId);
+    if (!pending) return;
+    this.pendingWorkerWakeups.delete(convId);
+    clearTimeout(pending.timer);
+    if (this.pendingWorkLedger.shuttingDown || !this.db.db.open || pending.items.length === 0) return;
+    const wakePrompt = this.formatCoalescedWorkerWakePrompt(pending.items);
+    void this.runHiddenTurn(convId, pending.ownerId, wakePrompt, {
+      role: 'parent',
+      ...(pending.groupSpeakerIds ? { groupSpeakerIds: pending.groupSpeakerIds } : {}),
+    });
+  }
+
   private resolveUserAttachments(
     conversationAgentId: string,
     refs: RawAttachmentRef[],
+    opts?: { skipImageLoad?: boolean },
   ): {
     notes: string[];
     images: { mimeType: string; base64: string }[];
@@ -3967,6 +4187,12 @@ export class AgentKernel {
         images.length < MAX_PROMPT_IMAGES_PER_TURN;
 
       if (isSupportedImage && this.attachments) {
+        if (opts?.skipImageLoad) {
+          notes.push(
+            `[Earlier image omitted from context to reduce request size: "${resolvedName}" (path: "${promptPath}"); ask or re-read the file if needed.]`,
+          );
+          continue;
+        }
         try {
           const { dataUrl } = this.attachments.readImageDataUrl(resolvedAbsPath, false);
           const match = /^data:([^;]+);base64,(.+)$/.exec(dataUrl);
@@ -4023,11 +4249,12 @@ export class AgentKernel {
     conversationAgentId: string,
     text: string,
     refs: RawAttachmentRef[],
+    opts?: { skipImageLoad?: boolean },
   ): ChatMessage {
     if (refs.length === 0) {
       return { role: 'user', content: text };
     }
-    const { notes, images } = this.resolveUserAttachments(conversationAgentId, refs);
+    const { notes, images } = this.resolveUserAttachments(conversationAgentId, refs, opts);
     const noteText = notes.join('\n\n');
     const content = text && noteText ? `${text}\n\n${noteText}` : text || noteText;
     return images.length > 0 ? { role: 'user', content, images } : { role: 'user', content };
@@ -4076,6 +4303,12 @@ export class AgentKernel {
       map = new Map<string, string>();
       this.boxAttachmentMap.set(conversationAgentId, map);
     }
+    let syncMeta = this.boxAttachmentSyncMeta.get(conversationAgentId);
+    if (!syncMeta) {
+      syncMeta = new Map<string, { boxPath: string; size: number; mtimeMs: number }>();
+      this.boxAttachmentSyncMeta.set(conversationAgentId, syncMeta);
+    }
+    const boxScopeKey = `${this.boxManager.getMode()}:${this.boxManager.getDefaultEndpoint() ?? 'local'}`;
 
     const synced: Array<{ name: string; hostPath: string; boxPath: string }> = [];
     const seen = new Set<string>();
@@ -4093,6 +4326,19 @@ export class AgentKernel {
         const agentSeg = conversationAgentId.replace(/[^A-Za-z0-9._-]/g, '_');
         const boxPath = `/workspace/u_${ownerSeg}/a_${agentSeg}/attachments/${safeBase}`;
         const totalSize = meta.size;
+        let mtimeMs = 0;
+        try {
+          mtimeMs = fs.statSync(meta.absPath).mtimeMs;
+        } catch {
+          mtimeMs = 0;
+        }
+        const metaKey = `${boxScopeKey}:${meta.absPath}`;
+        const cachedSync = syncMeta.get(metaKey);
+        if (cachedSync && cachedSync.boxPath === boxPath && cachedSync.size === totalSize && cachedSync.mtimeMs === mtimeMs) {
+          map.set(meta.absPath, cachedSync.boxPath);
+          synced.push({ name: displayName, hostPath: meta.absPath, boxPath: cachedSync.boxPath });
+          continue;
+        }
         if (totalSize <= 0) {
           await client.writeFileChunk({
             path: boxPath,
@@ -4127,6 +4373,7 @@ export class AgentKernel {
             fs.closeSync(fd);
           }
         }
+        syncMeta.set(metaKey, { boxPath, size: totalSize, mtimeMs });
         map.set(meta.absPath, boxPath);
         synced.push({ name: displayName, hostPath: meta.absPath, boxPath });
       } catch {
@@ -4217,6 +4464,57 @@ export class AgentKernel {
     return false;
   }
 
+  private resolveDualBrainFrontdeskTools(
+    allPermittedTools: ToolSpec[],
+    activatedSet: ReadonlySet<string>,
+    deferredCatalog: ReadonlyArray<{ name: string; summary: string }>,
+  ): {
+    offeredTools: ToolSpec[];
+    offeredToolNames: Set<string>;
+    onDemandCatalog: Array<{ name: string; summary: string }>;
+  } {
+    const offeredTools = allPermittedTools.filter(
+      (t) =>
+        FRONTDESK_SLIM_TOOLS.has(t.name) ||
+        (FRONTDESK_ON_DEMAND_TOOLS.has(t.name) && activatedSet.has(t.name)),
+    );
+    const offeredToolNames = new Set(
+      allPermittedTools
+        .filter((t) => FRONTDESK_SLIM_TOOLS.has(t.name) || FRONTDESK_ON_DEMAND_TOOLS.has(t.name))
+        .map((t) => t.name),
+    );
+    const onDemandCatalog = deferredCatalog.filter(
+      (e) => FRONTDESK_ON_DEMAND_TOOLS.has(e.name) && !activatedSet.has(e.name),
+    );
+    return { offeredTools, offeredToolNames, onDemandCatalog };
+  }
+
+  private collectRecentTurnImages(
+    conversationAgentId: string,
+  ): Array<{ mimeType: string; base64: string }> {
+    const tail = this.db.getTranscriptTail(conversationAgentId, undefined, 12).entries;
+    const refs: RawAttachmentRef[] = [];
+    for (let i = tail.length - 1; i >= 0; i--) {
+      const e = tail[i] as Record<string, unknown>;
+      if (e.kind === 'send-message') break;
+      if (e.kind === 'user-attachment') {
+        const p = typeof e.file_path === 'string' ? e.file_path : '';
+        if (p) {
+          refs.unshift({
+            path: p,
+            name: typeof e.file_name === 'string' ? e.file_name : undefined,
+          });
+        }
+      } else if (e.kind === 'message' && e.role === 'user') {
+        const inline = this.extractInlineMessageAttachments(e);
+        if (inline.length > 0) refs.unshift(...inline);
+      }
+    }
+    if (refs.length === 0) return [];
+    const { images } = this.resolveUserAttachments(conversationAgentId, refs);
+    return images.slice(-2);
+  }
+
   private getEffectiveActivatedTools(convId: string): Set<string> {
     const base = new Set(this.activatedDeferredTools.get(convId) ?? []);
     const plan = this.planMode.get(convId);
@@ -4258,7 +4556,7 @@ export class AgentKernel {
     const goalText = formatGoalRuntimeSection(this.db.getAgentGoal(convId));
     if (goalText) out.push({ key: 'active_goal', content: goalText });
     const wsText = this.workingState.formatForPrompt(convId, {
-      force: this.hasActiveEngineeringState(convId),
+      force: this.hasActiveEngineeringState(convId) || Boolean(this.db.getLatestActiveCompaction(convId)),
       maxAgeMs: 24 * 60 * 60_000,
     });
     if (wsText) out.push({ key: 'working_state', content: wsText });
@@ -4325,10 +4623,31 @@ export class AgentKernel {
       userId: effectiveUserId,
       modelSupportsVision: activeVisionCandidate?.supportsVision === true,
     });
+    const activatedForPrompt = this.getEffectiveActivatedTools(conversationAgentId);
     const partitionedForPrompt = partitionDeferredTools(
       allPermittedForPrompt,
-      this.getEffectiveActivatedTools(conversationAgentId),
+      activatedForPrompt,
       this.getDeferredPartitionOptions(conversationAgentId, speaker, opts?.voiceCallMode),
+    );
+    const frontdeskForPrompt = dualBrainFrontdesk
+      ? this.resolveDualBrainFrontdeskTools(
+          allPermittedForPrompt,
+          activatedForPrompt,
+          partitionedForPrompt.deferredCatalog,
+        )
+      : null;
+    // Static replay allowlist (independent of ToolSearch's per-turn deferred expansion) so the
+    // historical prefix never rewrites mid-conversation and KV Cache prefixes stay stable.
+    // Dual-brain frontdesk reuses the static offeredToolNames (SLIM ∪ ON_DEMAND ∩ permitted).
+    const allowedHistoricalToolNames = new Set(
+      dualBrainFrontdesk
+        ? [...frontdeskForPrompt!.offeredToolNames]
+        : [
+            ...allPermittedForPrompt.map((t) => t.name),
+            // Demo-only built-ins are hidden from real-provider tool specs but stay replayable in
+            // single-brain/demo test flows.
+            ...DEMO_ONLY_TOOL_NAMES,
+          ],
     );
     const assembled = this.prompts.assemble({
       role: opts?.role ?? 'parent',
@@ -4347,7 +4666,7 @@ export class AgentKernel {
       syncedAttachments: opts?.syncedAttachments,
       extraRuntimeSections: this.buildExtraRuntimeSections(
         conversationAgentId,
-        dualBrainFrontdesk ? [] : partitionedForPrompt.deferredCatalog,
+        frontdeskForPrompt ? frontdeskForPrompt.onDemandCatalog : partitionedForPrompt.deferredCatalog,
         { voiceCallMode: opts?.voiceCallMode, speaker },
       ),
     });
@@ -4476,10 +4795,6 @@ export class AgentKernel {
     // and retain active unbranched entries after `compactedThroughSeq` (never silently dropping retained turns).
     if (latestCmp?.summary) {
       msgs.push({ role: 'system', content: `Prior conversation summary:\n${latestCmp.summary}` });
-      const wsAfterCmp = this.workingState.formatForPrompt(conversationAgentId);
-      if (wsAfterCmp) {
-        msgs.push({ role: 'system', content: wsAfterCmp });
-      }
     }
     const historyStartIdx = msgs.length;
     const anchoredDeltasByEntryId = new Map<string, string[]>();
@@ -4520,45 +4835,163 @@ export class AgentKernel {
       }
     }
 
+    const skipAgedImages = process.env.ROKBOT_IMAGE_OPTIMIZE !== '0';
+    const recentUserIndices = new Set<number>();
+    const recentAttUserIndices = new Set<number>();
+    if (skipAgedImages) {
+      for (let idx = slice.length - 1; idx >= 0; idx--) {
+        const cand = slice[idx] as Record<string, unknown>;
+        if (cand.branched) continue;
+        if (cand.kind === 'message' && (cand.role === 'user' || cand.fromAgent)) {
+          if (recentUserIndices.size < 4) recentUserIndices.add(idx);
+          const hasAtt =
+            (Array.isArray(cand.attachments) && cand.attachments.length > 0) ||
+            (Array.isArray(cand.attachmentPaths) && cand.attachmentPaths.length > 0);
+          if (hasAtt && recentAttUserIndices.size < 4) recentAttUserIndices.add(idx);
+        } else if (cand.kind === 'user-attachment') {
+          if (recentAttUserIndices.size < 4) recentAttUserIndices.add(idx);
+        }
+        if (recentUserIndices.size >= 4 && recentAttUserIndices.size >= 4) break;
+      }
+    }
+    const shouldSkipImageAt = (idx: number): boolean =>
+      skipAgedImages && !recentUserIndices.has(idx) && !recentAttUserIndices.has(idx);
+
     let pendingRefs: RawAttachmentRef[] = [];
     let pendingAttachmentText = '';
     let pendingBatchId: string | undefined;
     let pendingClientNonce: string | undefined;
     let pendingTimestampMs: number | undefined;
+    let pendingSkipImageLoad = false;
     let pendingToolCalls: ToolCall[] = [];
     const emittedToolResultIds = new Set<string>();
+    const degradedAssistantMsgs = new WeakSet<ChatMessage>();
+    const assistantContentSegments = new WeakMap<
+      ChatMessage,
+      Array<{ kind: 'prose' | 'degraded'; text: string }>
+    >();
+    const getAssistantContentSegments = (
+      msg: ChatMessage,
+    ): Array<{ kind: 'prose' | 'degraded'; text: string }> => {
+      let segments = assistantContentSegments.get(msg);
+      if (!segments) {
+        segments = msg.content ? [{ kind: 'prose', text: msg.content }] : [];
+        assistantContentSegments.set(msg, segments);
+      }
+      return segments;
+    };
+    const composeAssistantContent = (
+      msg: ChatMessage,
+      segments: Array<{ kind: 'prose' | 'degraded'; text: string }>,
+    ) => {
+      msg.content = segments
+        .filter((s) => Boolean(s.text))
+        .map((s) => s.text)
+        .join('\n\n');
+    };
+    const appendAssistantProse = (msg: ChatMessage, text: string) => {
+      const segments = getAssistantContentSegments(msg);
+      const last = segments[segments.length - 1];
+      if (last && last.kind === 'prose') {
+        last.text = last.text ? `${last.text}\n\n${text}` : text;
+      } else {
+        segments.push({ kind: 'prose', text });
+      }
+      composeAssistantContent(msg, segments);
+      if (segments.some((s) => s.kind === 'prose' && s.text)) {
+        degradedAssistantMsgs.delete(msg);
+      }
+    };
+    const appendAssistantDegradedSummary = (msg: ChatMessage, degradedText: string) => {
+      const segments = getAssistantContentSegments(msg);
+      const last = segments[segments.length - 1];
+      if (last && last.kind === 'degraded') {
+        last.text = appendDegradedToolSummary(last.text, degradedText);
+      } else {
+        segments.push({ kind: 'degraded', text: degradedText });
+      }
+      composeAssistantContent(msg, segments);
+      // Only pure degraded summaries count as disposable orphan tool turns; once normal prose is
+      // present the message contains user-visible content and must never be dropped as a tool turn.
+      if (segments.some((s) => s.kind === 'prose' && s.text)) {
+        degradedAssistantMsgs.delete(msg);
+      } else {
+        degradedAssistantMsgs.add(msg);
+      }
+    };
+    let lastAssistantHasDegradedToolNote = false;
 
     const flushPending = () => {
       if (pendingRefs.length === 0) return;
       const textWithTs = `${pendingAttachmentText}${formatEntryTimestampSuffix(pendingTimestampMs)}`;
-      msgs.push(this.buildUserChatMessage(conversationAgentId, textWithTs, pendingRefs));
+      msgs.push(
+        this.buildUserChatMessage(
+          conversationAgentId,
+          textWithTs,
+          pendingRefs,
+          pendingSkipImageLoad ? { skipImageLoad: true } : undefined,
+        ),
+      );
       pendingRefs = [];
       pendingAttachmentText = '';
       pendingBatchId = undefined;
       pendingClientNonce = undefined;
       pendingTimestampMs = undefined;
+      pendingSkipImageLoad = false;
+      lastAssistantHasDegradedToolNote = false;
     };
 
     const flushToolCalls = () => {
       if (pendingToolCalls.length === 0) return;
       const calls = pendingToolCalls;
       pendingToolCalls = [];
-      const prev = msgs[msgs.length - 1];
-      if (prev && prev.role === 'assistant' && (!prev.toolCalls || prev.toolCalls.length === 0)) {
-        prev.toolCalls = calls;
-      } else {
-        msgs.push({ role: 'assistant', content: '', toolCalls: calls });
-      }
+      const keptCalls: ToolCall[] = [];
+      const degradedCalls: ToolCall[] = [];
       for (const tc of calls) {
-        const res = toolResultById.get(tc.id)!;
-        emittedToolResultIds.add(tc.id);
-        msgs.push({
-          role: 'tool',
-          toolCallId: tc.id,
-          name: tc.name,
-          content: capToolResultContent(res.output),
-          ...(res.isError ? { isError: true } : {}),
-        });
+        if (allowedHistoricalToolNames.has(tc.name)) keptCalls.push(tc);
+        else degradedCalls.push(tc);
+      }
+      if (degradedCalls.length > 0) {
+        let degradedText = '';
+        for (const tc of degradedCalls) {
+          emittedToolResultIds.add(tc.id);
+          const res = toolResultById.get(tc.id);
+          if (!res) continue;
+          const line = formatDegradedHistoricalToolCall(tc, res);
+          degradedText = appendDegradedToolSummary(degradedText, line);
+        }
+        if (degradedText) {
+          const prev = msgs[msgs.length - 1];
+          if (prev && prev.role === 'assistant' && (!prev.toolCalls || prev.toolCalls.length === 0)) {
+            appendAssistantDegradedSummary(prev, degradedText);
+          } else {
+            const msg: ChatMessage = { role: 'assistant', content: degradedText };
+            assistantContentSegments.set(msg, [{ kind: 'degraded', text: degradedText }]);
+            msgs.push(msg);
+            degradedAssistantMsgs.add(msg);
+          }
+          lastAssistantHasDegradedToolNote = true;
+        }
+      }
+      if (keptCalls.length > 0) {
+        const prev = msgs[msgs.length - 1];
+        if (prev && prev.role === 'assistant' && (!prev.toolCalls || prev.toolCalls.length === 0)) {
+          prev.toolCalls = keptCalls;
+        } else {
+          msgs.push({ role: 'assistant', content: '', toolCalls: keptCalls });
+        }
+        for (const tc of keptCalls) {
+          const res = toolResultById.get(tc.id)!;
+          emittedToolResultIds.add(tc.id);
+          msgs.push({
+            role: 'tool',
+            toolCallId: tc.id,
+            name: tc.name,
+            content: capToolResultContent(res.output),
+            ...(res.isError ? { isError: true } : {}),
+          });
+        }
+        lastAssistantHasDegradedToolNote = false;
       }
     };
 
@@ -4637,6 +5070,7 @@ export class AgentKernel {
           mimeType: att.mimeType ?? att.mime_type,
           sizeBytes: att.sizeBytes,
         });
+        pendingSkipImageLoad = pendingRefs.length === 1 ? shouldSkipImageAt(i) : pendingSkipImageLoad && shouldSkipImageAt(i);
         continue;
       }
 
@@ -4650,6 +5084,7 @@ export class AgentKernel {
         const content = String((e as { content?: string }).content ?? '');
         if (content.trim()) {
           msgs.push({ role: 'user', content });
+          lastAssistantHasDegradedToolNote = false;
         }
         continue;
       }
@@ -4685,6 +5120,7 @@ export class AgentKernel {
           if (anchoredDeltas && anchoredDeltas.length > 0) {
             for (const dText of anchoredDeltas) {
               msgs.push({ role: 'user', content: dText });
+              lastAssistantHasDegradedToolNote = false;
             }
           }
           combinedRefs.push(...this.extractInlineMessageAttachments(m));
@@ -4694,14 +5130,37 @@ export class AgentKernel {
             : rawMsgText;
           const entryTsMs = (e as { timestampMs?: unknown }).timestampMs;
           const msgText = `${baseMsgText}${formatEntryTimestampSuffix(entryTsMs)}`;
-          msgs.push(this.buildUserChatMessage(conversationAgentId, msgText, combinedRefs));
+          const skipImgLoad =
+            sameBatch && !recentUserIndices.has(i) && !recentAttUserIndices.has(i)
+              ? pendingSkipImageLoad
+              : shouldSkipImageAt(i);
+          msgs.push(
+            this.buildUserChatMessage(
+              conversationAgentId,
+              msgText,
+              combinedRefs,
+              skipImgLoad ? { skipImageLoad: true } : undefined,
+            ),
+          );
+          lastAssistantHasDegradedToolNote = false;
         } else if (m.role === 'assistant') {
           flushPending();
           const cleanedContent = stripThinkTagBlocks(m.content);
           if (!cleanedContent.trim()) continue;
           const authorName = m.author?.name?.trim();
           const content = authorName && conversation.isGroup ? `[${authorName}]: ${cleanedContent}` : cleanedContent;
-          msgs.push({ role: m.role, content });
+          const prevAssistant = msgs[msgs.length - 1];
+          if (
+            lastAssistantHasDegradedToolNote &&
+            prevAssistant &&
+            prevAssistant.role === 'assistant' &&
+            (!prevAssistant.toolCalls || prevAssistant.toolCalls.length === 0)
+          ) {
+            appendAssistantProse(prevAssistant, content);
+            lastAssistantHasDegradedToolNote = false;
+          } else {
+            msgs.push({ role: m.role, content });
+          }
         }
         continue;
       }
@@ -4732,12 +5191,13 @@ export class AgentKernel {
           const assistantCardText = formatCardAssistantPrompt(card);
           const prevMsg = msgs[msgs.length - 1];
           if (prevMsg && prevMsg.role === 'assistant' && (!prevMsg.toolCalls || prevMsg.toolCalls.length === 0)) {
-            prevMsg.content = prevMsg.content ? `${prevMsg.content}\n\n${assistantCardText}` : assistantCardText;
+            appendAssistantProse(prevMsg, assistantCardText);
           } else {
             msgs.push({ role: 'assistant', content: assistantCardText });
           }
           if (!sm.widgetDismissed && sm.respondedValue !== null && sm.respondedValue !== undefined) {
             msgs.push({ role: 'user', content: formatWidgetSelectionPrompt(card, sm.respondedValue) });
+            lastAssistantHasDegradedToolNote = false;
           } else if (sm.formResolution && sm.formResolution.status === 'submitted') {
             const rawVals = sm.formResolution.values ?? sm.formResolution;
             const vals =
@@ -4745,8 +5205,10 @@ export class AgentKernel {
                 ? (rawVals as Record<string, unknown>)
                 : { value: rawVals };
             msgs.push({ role: 'user', content: formatFormSubmissionPrompt(card, vals) });
+            lastAssistantHasDegradedToolNote = false;
           } else if (sm.widgetDismissed || sm.formResolution?.status === 'dismissed') {
             msgs.push({ role: 'user', content: '[User dismissed selection card]' });
+            lastAssistantHasDegradedToolNote = false;
           }
           continue;
         }
@@ -4765,7 +5227,18 @@ export class AgentKernel {
         if (cleanedTxt.trim()) {
           const authorName = sm.author?.name?.trim();
           const formatted = authorName && conversation.isGroup ? `[${authorName}]: ${cleanedTxt}` : cleanedTxt;
-          msgs.push({ role: 'assistant', content: formatted });
+          const prevAssistant = msgs[msgs.length - 1];
+          if (
+            lastAssistantHasDegradedToolNote &&
+            prevAssistant &&
+            prevAssistant.role === 'assistant' &&
+            (!prevAssistant.toolCalls || prevAssistant.toolCalls.length === 0)
+          ) {
+            appendAssistantProse(prevAssistant, formatted);
+            lastAssistantHasDegradedToolNote = false;
+          } else {
+            msgs.push({ role: 'assistant', content: formatted });
+          }
         }
         continue;
       }
@@ -4788,7 +5261,18 @@ export class AgentKernel {
           turnLines.length > 0
             ? `[Voice call receipt: ${summaryLine}]\n${turnLines.join('\n')}`
             : `[Voice call receipt: ${summaryLine}]`;
-        msgs.push({ role: 'assistant', content });
+        const prevAssistant = msgs[msgs.length - 1];
+        if (
+          lastAssistantHasDegradedToolNote &&
+          prevAssistant &&
+          prevAssistant.role === 'assistant' &&
+          (!prevAssistant.toolCalls || prevAssistant.toolCalls.length === 0)
+        ) {
+          appendAssistantProse(prevAssistant, content);
+        } else {
+          msgs.push({ role: 'assistant', content });
+        }
+        lastAssistantHasDegradedToolNote = false;
         continue;
       }
 
@@ -4834,7 +5318,12 @@ export class AgentKernel {
     const prefixEnd = firstUserIdx >= 0 ? firstUserIdx : msgs.length;
     const hasLeadingOrphanToolTurn = msgs
       .slice(historyStartIdx, prefixEnd)
-      .some((m) => m.role === 'tool' || (m.role === 'assistant' && Array.isArray(m.toolCalls) && m.toolCalls.length > 0));
+      .some(
+        (m) =>
+          m.role === 'tool' ||
+          (m.role === 'assistant' &&
+            ((Array.isArray(m.toolCalls) && m.toolCalls.length > 0) || degradedAssistantMsgs.has(m))),
+      );
     if (hasLeadingOrphanToolTurn) {
       msgs.splice(historyStartIdx, prefixEnd - historyStartIdx);
     }
@@ -4894,7 +5383,7 @@ export class AgentKernel {
       !isGroup &&
       !turnOpts?.isOnboarding &&
       turnOpts?.role !== 'automation';
-    if (dualBrainEnabled) {
+    if (dualBrainEnabled && !isHiddenTurn) {
       const sticky = this.getRecentStickyWorker(convId);
       const laneGate =
         !this.isDemoLlmMode() && this.db.getModelConfigRow().config.scenarioRoutes?.decisionGate?.profileId
@@ -5007,6 +5496,8 @@ export class AgentKernel {
     let skipPerStepCounterReset = false;
     const prefixCacheKey = `${convId}:${speaker.id}:${scenario ?? 'chat'}`;
     let sentState: SentPrefixState | null = this.getSentPrefixState(prefixCacheKey);
+    const cachedToolsByVision = new Map<boolean, ToolSpec[]>();
+    const cachedSourceHashes: string[] = [];
     const steerHandle: TurnSteerHandle | null = !isGroup ? this.turnSteer.registerTurn(convId) : null;
     let loopBrokeEarly = false;
     let stepBudgetWarningInjected = false;
@@ -5134,6 +5625,10 @@ export class AgentKernel {
           return undefined;
         }
         const curEffort = String(activeCandidate?.effort ?? '').toLowerCase();
+        // Respect explicit user-selected effort (e.g. medium/high/xhigh/max/ultra/persistent) unless force-overridden.
+        if (!forceMidTurnCuaFast && curEffort !== '' && curEffort !== 'default' && curEffort !== 'auto') {
+          return undefined;
+        }
         if (curEffort === 'none' || curEffort === 'minimal' || curEffort === 'low') return undefined;
         if (activeCandidate?.efforts?.includes('low')) return 'low';
         return undefined;
@@ -5166,44 +5661,45 @@ export class AgentKernel {
 
       // Two-phase KV-cache-preserving batch pruning + historical image eviction/optional compression.
       const windowLimit = activeCandidate?.contextWindowTokens ?? 128_000;
-      const allPermittedTools = this.tools.getToolsForAgent(speaker.id, {
-        conversationAgentId: convId,
-        userId,
-        modelSupportsVision: activeCandidate?.supportsVision === true,
-      });
+      const visionKey = activeCandidate?.supportsVision === true;
+      let allPermittedTools = cachedToolsByVision.get(visionKey);
+      if (!allPermittedTools) {
+        allPermittedTools = this.tools.getToolsForAgent(speaker.id, {
+          conversationAgentId: convId,
+          userId,
+          modelSupportsVision: visionKey,
+        });
+        cachedToolsByVision.set(visionKey, allPermittedTools);
+      }
       const activatedSet = this.getEffectiveActivatedTools(convId);
       const partitionedTools = partitionDeferredTools(
         allPermittedTools,
         activatedSet,
         this.getDeferredPartitionOptions(convId, speaker, false),
       );
-      const offeredTools = dualBrainEnabled
-        ? allPermittedTools.filter((t) => FRONTDESK_SLIM_TOOLS.has(t.name))
-        : partitionedTools.activeTools;
-      const offeredToolNames = new Set(
-        (dualBrainEnabled ? offeredTools : allPermittedTools).map((t) => t.name),
-      );
+      const frontdeskResolved = dualBrainEnabled
+        ? this.resolveDualBrainFrontdeskTools(
+            allPermittedTools,
+            activatedSet,
+            partitionedTools.deferredCatalog,
+          )
+        : null;
+      const offeredTools = frontdeskResolved ? frontdeskResolved.offeredTools : partitionedTools.activeTools;
+      const offeredToolNames = frontdeskResolved
+        ? frontdeskResolved.offeredToolNames
+        : new Set(allPermittedTools.map((t) => t.name));
       const toolPrefetcher = new StreamingToolPrefetcher<ToolExecutionResult>({
         maxConcurrency: 8,
         isReadOnly: (tc) => this.tools.isReadOnlyTool(speaker.id, tc.name, tc.arguments, { userId }),
       });
-      const freshPruned = await optimizeMessageImages(
-        pruneHistoricalToolResults(messages, {
-          maxContextTokens: windowLimit,
-          phase2ActivateRatio: 0.55,
-          onEvictOversized: (m) => {
-            const rec = this.toolSpills.save(convId, m.name || 'tool', m.content);
-            return this.toolSpills.formatPreview(m.content, rec, { headChars: 400, tailChars: 200 });
-          },
-        }),
-        {
-          signal: stepAbort.signal,
-        },
-      );
-      const sourceHashes = messages.map(stablePrefixMessageDigest);
+      if (cachedSourceHashes.length > messages.length) {
+        cachedSourceHashes.length = 0;
+      }
+      for (let hi = cachedSourceHashes.length; hi < messages.length; hi++) {
+        cachedSourceHashes.push(stablePrefixMessageDigest(messages[hi]!));
+      }
+      const sourceHashes = cachedSourceHashes.slice();
       const prevSent: SentPrefixState | null = sentState;
-      let candidateRequestMessages = freshPruned;
-      let nextSentState: SentPrefixState;
       let commonLen = 0;
       if (prevSent) {
         const maxCommon = Math.min(prevSent.sourceHashes.length, sourceHashes.length);
@@ -5211,17 +5707,62 @@ export class AgentKernel {
           commonLen += 1;
         }
       }
+      const activeApiFormat = activeCandidate?.provider?.apiFormat ?? activeCandidate?.providerConfig?.apiFormat ?? '';
+      const activeScope = `${activeCandidate?.providerId ?? lastCandidateInfo.providerId}\n${activeCandidate?.model ?? lastCandidateInfo.model}`;
+      const cacheRetentionMs = this.resolvePromptCacheRetentionMs(
+        activeApiFormat,
+        activeCandidate?.model ?? lastCandidateInfo.model,
+      );
+      let candidateRequestMessages: ChatMessage[];
+      let nextSentState: SentPrefixState;
+      const computeFreshPruned = (): Promise<ChatMessage[]> =>
+        optimizeMessageImages(
+          pruneHistoricalToolResults(messages, {
+            maxContextTokens: windowLimit,
+            phase2ActivateRatio: 0.55,
+            onEvictOversized: (m) => {
+              const rec = this.toolSpills.save(convId, m.name || 'tool', m.content);
+              return this.toolSpills.formatPreview(m.content, rec, { headChars: 400, tailChars: 200 });
+            },
+          }),
+          { signal: stepAbort.signal },
+        );
       if (prevSent && commonLen >= 2 && commonLen <= prevSent.messages.length) {
         const reusedPrefix =
           commonLen === prevSent.messages.length
             ? prevSent.messages
             : prevSent.messages.slice(0, commonLen);
-        const tail = freshPruned.slice(commonLen);
-        const appended = [...reusedPrefix, ...tail];
+        const appended = await optimizeMessageImages(
+          [...reusedPrefix, ...messages.slice(commonLen)],
+          { startIndex: commonLen, prune: false, signal: stepAbort.signal },
+        );
         const keptSize = estimateChatMessagesSize(appended);
-        const freshSize = estimateChatMessagesSize(freshPruned);
-        const overTokens = keptSize.tokens > windowLimit && freshSize.tokens <= windowLimit;
-        if (!overTokens && !rebuildPaysOff(keptSize, freshSize, prevSent.rebuiltTokens, prevSent.appends)) {
+        const cachePrediction =
+          cacheRetentionMs > 0
+            ? this.contextCacheTracker.predict({
+                scope: activeScope,
+                prefixMessages: reusedPrefix,
+                retentionMs: cacheRetentionMs,
+              })
+            : 'likely-cold';
+        const cacheLikelyCold = cachePrediction === 'likely-cold';
+        let totalToolChars = 0;
+        for (let ti = 0; ti < appended.length; ti++) {
+          const tm = appended[ti]!;
+          if (tm.role === 'tool' && typeof tm.content === 'string') {
+            totalToolChars += tm.content.length;
+          }
+        }
+        const maxToolTokens = totalToolChars * 3;
+        const minSavedForRebuild = cacheLikelyCold
+          ? UNCACHED_REBUILD_MIN_SAVED_TOKENS
+          : REBUILD_MIN_SAVED_TOKENS;
+        const mayNeedRebuild =
+          (keptSize.tokens > windowLimit && (totalToolChars > 0 || keptSize.images > 0)) ||
+          keptSize.images >= REBUILD_MAX_STALE_IMAGES ||
+          (keptSize.images > 0 && cacheLikelyCold) ||
+          maxToolTokens >= minSavedForRebuild;
+        if (!mayNeedRebuild) {
           candidateRequestMessages = appended;
           nextSentState = {
             sourceHashes,
@@ -5230,14 +5771,30 @@ export class AgentKernel {
             appends: prevSent.appends + 1,
           };
         } else {
-          nextSentState = {
-            sourceHashes,
-            messages: freshPruned,
-            rebuiltTokens: freshSize.tokens,
-            appends: 0,
-          };
+          const freshPruned = await computeFreshPruned();
+          const freshSize = estimateChatMessagesSize(freshPruned);
+          const overTokens = keptSize.tokens > windowLimit && freshSize.tokens <= windowLimit;
+          if (!overTokens && !rebuildPaysOff(keptSize, freshSize, prevSent.rebuiltTokens, prevSent.appends, cacheLikelyCold)) {
+            candidateRequestMessages = appended;
+            nextSentState = {
+              sourceHashes,
+              messages: appended,
+              rebuiltTokens: prevSent.rebuiltTokens,
+              appends: prevSent.appends + 1,
+            };
+          } else {
+            candidateRequestMessages = freshPruned;
+            nextSentState = {
+              sourceHashes,
+              messages: freshPruned,
+              rebuiltTokens: freshSize.tokens,
+              appends: 0,
+            };
+          }
         }
       } else {
+        const freshPruned = await computeFreshPruned();
+        candidateRequestMessages = freshPruned;
         nextSentState = {
           sourceHashes,
           messages: freshPruned,
@@ -5283,10 +5840,79 @@ export class AgentKernel {
       const thinkSplitter = new ThinkTagSplitter();
       const suppressLiveStreamingForPostDelivery =
         sentViaExplicitMessageToolInTurn > 0 && !workAfterLastExplicitDelivery;
+      const STREAM_SSE_THROTTLE_MS = 50;
+      const STREAM_DB_PERSIST_INTERVAL_MS = 500;
+      let lastStreamSseAtMs = 0;
+      let lastStreamDbAtMs = 0;
+      let streamFlushTimer: ReturnType<typeof setTimeout> | null = null;
+      let streamSseDirty = false;
+      const cancelStreamingTimer = () => {
+        if (streamFlushTimer) {
+          clearTimeout(streamFlushTimer);
+          streamFlushTimer = null;
+        }
+        streamSseDirty = false;
+      };
+      const emitStreamingUpdate = (forceDb = false) => {
+        if (!textEntryId || textAccum.length === 0) return;
+        const nowMs = Date.now();
+        const entry = {
+          kind: 'send-message' as const,
+          id: textEntryId,
+          seq: textSeq ?? undefined,
+          streaming: true,
+          requestId,
+          ...(regeneratedFromEntryId ? { regeneratedFromEntryId } : {}),
+          ...(author ? { author } : {}),
+          message: { type: 'text' as const, content: textAccum },
+          timestampMs: textTs ?? nowMs,
+        };
+        const shouldPersistDb = forceDb || nowMs - lastStreamDbAtMs >= STREAM_DB_PERSIST_INTERVAL_MS;
+        const outEntry = shouldPersistDb
+          ? this.db.updateTranscriptEntry(convId, entry, {
+              skipSearchIndex: true,
+              knownSeq: textSeq ?? undefined,
+              knownTimestampMs: textTs ?? nowMs,
+            })
+          : entry;
+        if (shouldPersistDb) lastStreamDbAtMs = nowMs;
+        lastStreamSseAtMs = nowMs;
+        streamSseDirty = false;
+        this.bus.publish(
+          'transcript',
+          { type: 'updated', agentId: convId, entry: outEntry },
+          { ownerUserId: conversation.ownerUserId, agentId: convId },
+        );
+      };
+      const scheduleStreamingUpdate = () => {
+        if (!textEntryId) return;
+        const nowMs = Date.now();
+        const elapsed = nowMs - lastStreamSseAtMs;
+        if (elapsed >= STREAM_SSE_THROTTLE_MS) {
+          if (streamFlushTimer) {
+            clearTimeout(streamFlushTimer);
+            streamFlushTimer = null;
+          }
+          emitStreamingUpdate(false);
+          return;
+        }
+        streamSseDirty = true;
+        if (!streamFlushTimer) {
+          streamFlushTimer = setTimeout(() => {
+            streamFlushTimer = null;
+            if (streamSseDirty && textEntryId && !stepAbort.signal.aborted) {
+              emitStreamingUpdate(false);
+            }
+          }, Math.max(10, STREAM_SSE_THROTTLE_MS - elapsed));
+          streamFlushTimer.unref?.();
+        }
+      };
+
       const handleStreamTextOrReasoning = (
         part: { type: 'reasoning' | 'text'; delta: string } | { type: 'discard-prefix-as-reasoning' },
       ) => {
         if (part.type === 'discard-prefix-as-reasoning') {
+          cancelStreamingTimer();
           if (textAccum.length > 0) {
             reasoningAccum += textAccum;
             if (reasoningLoopDetector.push(textAccum)) {
@@ -5390,6 +6016,8 @@ export class AgentKernel {
               timestampMs: textTs,
             });
             textSeq = created.seq ?? null;
+            lastStreamSseAtMs = Date.now();
+            lastStreamDbAtMs = lastStreamSseAtMs;
             this.db.updateAgentFields(convId, { isComposingMessage: true });
             this.bus.publish(
               'transcript',
@@ -5400,22 +6028,7 @@ export class AgentKernel {
         } else {
           if (stepFirstTokenMs === null) stepFirstTokenMs = Date.now();
           textAccum += part.delta;
-          const updated = this.db.updateTranscriptEntry(convId, {
-            kind: 'send-message',
-            id: textEntryId,
-            seq: textSeq ?? undefined,
-            streaming: true,
-            requestId,
-            ...(regeneratedFromEntryId ? { regeneratedFromEntryId } : {}),
-            ...(author ? { author } : {}),
-            message: { type: 'text', content: textAccum },
-            timestampMs: textTs ?? Date.now(),
-          });
-          this.bus.publish(
-            'transcript',
-            { type: 'updated', agentId: convId, entry: updated },
-            { ownerUserId: conversation.ownerUserId, agentId: convId },
-          );
+          scheduleStreamingUpdate();
         }
       };
       const stepSpan = this.tracer.startSpan('llm.step', {
@@ -5521,6 +6134,7 @@ export class AgentKernel {
                   requestId,
                   author,
                   hostApproved: true,
+                  frontdeskOnly: dualBrainEnabled,
                   signal: stepAbort.signal,
                 }),
               );
@@ -5718,6 +6332,7 @@ export class AgentKernel {
           throw err;
         }
       } finally {
+        cancelStreamingTimer();
         if (stepLoopDetected || signal.aborted || stepPreemptedForSteer) {
           toolPrefetcher.discardAll();
         }
@@ -5941,7 +6556,12 @@ export class AgentKernel {
           !(deliveredVoiceTranscripts.length > 0 && !workAfterLastExplicitDelivery) &&
           turnState.canRetryEmptyResponse(textAccum, false, stepStopReason, signal.aborted)
         ) {
-          messages.push({ role: 'user', content: EMPTY_RESPONSE_NUDGE_PROMPT });
+          messages.push({
+            role: 'user',
+            content: dualBrainEnabled
+              ? createFrontdeskEmptyResponseNudgePrompt([...offeredToolNames])
+              : EMPTY_RESPONSE_NUDGE_PROMPT,
+          });
           turnState.recordEmptyResponseRetry();
           continue;
         }
@@ -5957,7 +6577,13 @@ export class AgentKernel {
         ) {
           unbackedPromiseNudged = true;
           messages.push({ role: 'assistant', content: textAccum });
-          messages.push({ role: 'user', content: UNBACKED_PROMISE_NUDGE_PROMPT });
+          messages.push({
+            role: 'user',
+            content: createUnbackedPromiseNudgePrompt({
+              dualBrainFrontdesk: dualBrainEnabled,
+              offeredToolNames: [...offeredToolNames],
+            }),
+          });
           continue;
         }
         // Before exiting cleanly, gently nudge verification if code/config edits were not verified.
@@ -6104,6 +6730,7 @@ export class AgentKernel {
                   userId,
                   toolName: tc.name,
                   args: tc.arguments,
+                  cache: this.autoReviewCache,
                 }),
               );
               if (llmReview.decision === 'block') {
@@ -6287,6 +6914,7 @@ export class AgentKernel {
                       requestId,
                       author,
                       hostApproved: true,
+                      frontdeskOnly: dualBrainEnabled,
                       signal: toolAbort.signal,
                     }),
                 });
@@ -6320,6 +6948,7 @@ export class AgentKernel {
                       requestId,
                       author,
                       hostApproved: true,
+                      frontdeskOnly: dualBrainEnabled,
                       signal: toolAbort.signal,
                     });
               }
@@ -6485,8 +7114,18 @@ export class AgentKernel {
             spillStore: this.toolSpills,
             agentId: convId,
             toolName: tc.name,
-            onSpill: () => this.activateDeferredTools(convId, ['ReadSpilledOutput']),
           });
+          if (
+            !execRes.isError &&
+            (tc.name === 'ManagePlugin' ||
+              tc.name === 'request_connector_auth' ||
+              tc.name === 'CreateAgent' ||
+              tc.name === 'DeleteAgent' ||
+              tc.name === 'UpdateAgent' ||
+              tc.name === 'UpdateProfile')
+          ) {
+            cachedToolsByVision.clear();
+          }
           this.workingState.observeToolOutcome(convId, tc.name, tc.arguments, Boolean(execRes.isError), execRes.output);
           verificationTracker.recordToolCall(tc.name, tc.arguments, Boolean(execRes.isError));
           messages.push({
@@ -6578,52 +7217,6 @@ export class AgentKernel {
           );
         } else if (batchResult.kind === 'approval' && pendingApprovalMetaById.has(batchResult.pausedToolCall.id)) {
           const meta = pendingApprovalMetaById.get(batchResult.pausedToolCall.id)!;
-          const containerKey =
-            meta.approvalType === 'local-tool-permission' || meta.approvalType === 'connector-grant'
-              ? 'ask'
-              : 'approval';
-          // In group chats, route approval cards to the member's 1:1 DM (never let group approve risky actions)
-          const routeToMemberDm = isGroup && speaker.id !== convId;
-          const approvalTargetId = routeToMemberDm ? speaker.id : convId;
-          const approvalTargetRec = routeToMemberDm
-            ? (this.db.getAgentRecord(speaker.id) ?? conversation)
-            : conversation;
-          const rawSubtitle = String(meta.tc.arguments.subtitle ?? 'Requires approval');
-          const scopedSubtitle = routeToMemberDm ? `[群聊「${conversation.name}」] ${rawSubtitle}` : rawSubtitle;
-
-          const cardEntry = this.db.appendTranscriptEntry(approvalTargetId, {
-            kind: 'send-message',
-            id: meta.cardId,
-            streaming: false,
-            requestId,
-            ...(regeneratedFromEntryId && !routeToMemberDm ? { regeneratedFromEntryId } : {}),
-            ...(author && !routeToMemberDm ? { author } : {}),
-            message: {
-              type: meta.approvalType,
-              title: String(meta.tc.arguments.title ?? `Approve ${meta.tc.name}`),
-              [containerKey]: {
-                requestId: meta.tc.id,
-                toolName: String(meta.tc.arguments.toolName ?? meta.tc.name),
-                title: String(meta.tc.arguments.title ?? `Approve ${meta.tc.name}`),
-                subtitle: scopedSubtitle,
-                command: String(meta.tc.arguments.command ?? JSON.stringify(meta.tc.arguments)),
-                reason: meta.reason,
-                status: 'pending',
-                expiresAtMs: meta.expiresAtMs,
-                ...(routeToMemberDm ? { groupRoomId: convId, groupRoomName: conversation.name } : {}),
-                ...(meta.blockedEffect ? { blockedEffect: meta.blockedEffect } : {}),
-                ...(meta.actionDescription ? { actionDescription: meta.actionDescription } : {}),
-                ...(meta.proposedAllowRule ? { proposedAllowRule: meta.proposedAllowRule } : {}),
-                ...(meta.proposedAllowRuleReplaces
-                  ? { proposedAllowRuleReplaces: meta.proposedAllowRuleReplaces }
-                  : {}),
-                ...(meta.appliedRules && meta.appliedRules.length > 0
-                  ? { appliedRules: meta.appliedRules }
-                  : {}),
-              },
-            },
-            timestampMs: meta.now,
-          });
           const parkedBatch =
             batchResult.remainingToolCalls.length > 0
               ? buildPendingToolBatch({
@@ -6635,146 +7228,34 @@ export class AgentKernel {
                   startIndex: batchResult.pausedIndex + 1,
                 })
               : null;
-          if (parkedBatch) {
-            this.pendingBatches.park(approvalTargetId, meta.cardId, parkedBatch);
-          }
-          this.db.db
-            .prepare(
-              `INSERT INTO approvals (id, agent_id, entry_id, approval_type, tool_name, action_signature, tool_args_json, status, expires_at_ms, created_at_ms)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-            )
-            .run(
-              uuid(),
-              approvalTargetId,
-              meta.cardId,
-              meta.approvalType,
-              meta.tc.name,
-              meta.actionSignature,
-              JSON.stringify({
-                toolCallId: meta.tc.id,
-                toolName: meta.tc.name,
-                arguments: meta.tc.arguments,
-                requestId,
-                journalTurnId,
-                userId,
-                speakerId: speaker.id,
-                ...(routeToMemberDm ? { groupRoomId: convId, groupRoomName: conversation.name } : {}),
-                ...(parkedBatch ? { parkedBatch: serializeParkedBatch(parkedBatch) } : {}),
-              }),
-              meta.expiresAtMs,
-              meta.now,
-            );
-          this.db.updateAgentFields(approvalTargetId, {
-            awaitingUserResponse: { kind: 'approval', entryId: meta.cardId },
-          });
-          this.approvalExpiry.schedule(approvalTargetId, meta.cardId, meta.expiresAtMs);
-          this.bus.publish(
-            'transcript',
-            { type: 'appended', agentId: approvalTargetId, entry: cardEntry },
-            { ownerUserId: approvalTargetRec.ownerUserId, agentId: approvalTargetId },
-          );
-          if (routeToMemberDm) {
-            const noticeEntry = this.db.appendTranscriptEntry(convId, {
-              kind: 'send-message',
-              id: `apr-notice-${uuid().slice(0, 10)}`,
-              streaming: false,
-              requestId,
-              ...(author ? { author } : {}),
-              message: {
-                type: 'text',
-                content: '需要先获得你的批准才能继续（审批卡片已发送到我的 1:1 私聊窗口，批准后我会自动回到本群继续）。',
-              },
-              timestampMs: Date.now(),
-            });
-            this.bus.publish(
-              'transcript',
-              { type: 'appended', agentId: convId, entry: noticeEntry },
-              { ownerUserId: conversation.ownerUserId, agentId: convId },
-            );
-          }
-          this.emitWebhookEvent(approvalTargetId, 'approval.requested', {
-            agentId: approvalTargetId,
-            entryId: meta.cardId,
+          this.emitApprovalRequest({
+            conv: conversation,
+            speaker,
+            userId,
             requestId,
-            approvalType: meta.approvalType,
-            toolName: meta.tc.name,
-            reason: meta.reason,
+            journalTurnId,
+            tc: meta.tc,
+            review: {
+              approvalType: meta.approvalType,
+              actionSignature: meta.actionSignature,
+              reason: meta.reason,
+              ...(meta.blockedEffect ? { blockedEffect: meta.blockedEffect } : {}),
+              ...(meta.actionDescription ? { actionDescription: meta.actionDescription } : {}),
+              ...(meta.proposedAllowRule ? { proposedAllowRule: meta.proposedAllowRule } : {}),
+              ...(meta.proposedAllowRuleReplaces
+                ? { proposedAllowRuleReplaces: meta.proposedAllowRuleReplaces }
+                : {}),
+              ...(meta.appliedRules && meta.appliedRules.length > 0
+                ? { appliedRules: meta.appliedRules }
+                : {}),
+            },
+            cardId: meta.cardId,
+            now: meta.now,
             expiresAtMs: meta.expiresAtMs,
-            timestampMs: meta.now,
-            ...(routeToMemberDm ? { groupRoomId: convId, groupRoomName: conversation.name } : {}),
+            ...(author ? { author } : {}),
+            ...(regeneratedFromEntryId ? { regeneratedFromEntryId } : {}),
+            parkedBatch,
           });
-          const aprAct = this.db.createActivityItem({
-            userId: approvalTargetRec.ownerUserId,
-            agentId: approvalTargetId,
-            kind: 'approval-needed',
-            title: String(meta.tc.arguments.title ?? `Approval needed: ${meta.tc.name}`),
-            body: meta.reason || meta.tc.name,
-            payload: { entryId: meta.cardId, requestId, approvalType: meta.approvalType, toolName: meta.tc.name, ...(routeToMemberDm ? { groupRoomId: convId } : {}) },
-          });
-          this.bus.publish(
-            'activity-inbox',
-            { action: 'created', itemId: aprAct.id, agentId: approvalTargetId },
-            { ownerUserId: approvalTargetRec.ownerUserId, agentId: approvalTargetId },
-          );
-          const aprNotifId = uuid();
-          const aprCreatedAt = new Date(meta.now).toISOString();
-          const aprTitle = String(meta.tc.arguments.title ?? `${approvalTargetRec.name}: Approval needed`);
-          const aprBody = meta.reason || meta.tc.name;
-          const aprDeepLink = `rokbot-local://agent/${approvalTargetId}`;
-          const hostNotifSettingsAppr = this.db.getHostSettings(approvalTargetRec.ownerUserId) as {
-            notifications?: { isEnabled?: boolean };
-          };
-          if (hostNotifSettingsAppr?.notifications?.isEnabled !== false && approvalTargetRec.notifyOnUpdatesEnabled) {
-            this.db.db
-              .prepare(
-                `INSERT INTO notifications (id, user_id, agent_id, type, title, body, deep_link, created_at_iso, created_at_ms)
-                 VALUES (?, ?, ?, 'attention', ?, ?, ?, ?, ?)`,
-              )
-              .run(
-                aprNotifId,
-                approvalTargetRec.ownerUserId,
-                approvalTargetId,
-                aprTitle,
-                aprBody,
-                aprDeepLink,
-                aprCreatedAt,
-                meta.now,
-              );
-            this.bus.publishNotification(approvalTargetRec.ownerUserId, {
-              id: aprNotifId,
-              type: 'attention',
-              agentId: approvalTargetId,
-              title: aprTitle,
-              body: aprBody,
-              createdAt: aprCreatedAt,
-              deepLink: aprDeepLink,
-            });
-            void this.push
-              ?.dispatchToUserDevices(approvalTargetRec.ownerUserId, {
-                title: aprTitle,
-                body: aprBody,
-                agentId: approvalTargetId,
-                deepLink: aprDeepLink,
-                notificationId: aprNotifId,
-                type: 'attention',
-                priority: 'high',
-              })
-              .catch(() => {});
-          }
-          const voiceDispatchEntry =
-            this.voiceDispatchedAgents.get(approvalTargetId) ?? this.voiceDispatchedAgents.get(convId);
-          if (voiceDispatchEntry && Date.now() - voiceDispatchEntry.atMs <= 15 * 60_000) {
-            try {
-              this.onVoiceMainThreadNotice?.({
-                agentId: approvalTargetId,
-                userId: approvalTargetRec.ownerUserId,
-                kind: 'approval-needed',
-                summary: (rawSubtitle || meta.tc.name).slice(0, 160),
-              });
-            } catch {
-              // non-fatal voice notice
-            }
-          }
         }
         loopBrokeEarly = true;
         break;
@@ -7204,7 +7685,7 @@ export class AgentKernel {
         activeGoal.mode === 'same_session' &&
         !currentRecForPost?.awaitingUserResponse
       ) {
-        const replyPreview = this.getLatestVisibleNonVoiceReplyPreview(convId) ?? '';
+        const replyPreview = this.getLatestVisibleNonVoiceReplyPreview(convId, 4000) ?? '';
         const marker = parseGoalStatusMarker(replyPreview);
         const progressFp = this.workingState.computeProgressFingerprint(convId);
         const roundTokens =
@@ -7334,6 +7815,74 @@ export class AgentKernel {
       }
     };
 
+    const STREAM_SSE_THROTTLE_MS = 50;
+    const STREAM_DB_PERSIST_INTERVAL_MS = 500;
+    let lastStreamSseAtMs = 0;
+    let lastStreamDbAtMs = 0;
+    let streamFlushTimer: ReturnType<typeof setTimeout> | null = null;
+    let streamSseDirty = false;
+    const cancelStreamingTimer = () => {
+      if (streamFlushTimer) {
+        clearTimeout(streamFlushTimer);
+        streamFlushTimer = null;
+      }
+      streamSseDirty = false;
+    };
+    const emitWrapUpStreamingUpdate = () => {
+      if (!textEntryId || textAccum.length === 0) return;
+      const nowMs = Date.now();
+      const entry = {
+        kind: 'send-message' as const,
+        id: textEntryId,
+        seq: textSeq ?? undefined,
+        streaming: true,
+        requestId,
+        ...(params.regeneratedFromEntryId ? { regeneratedFromEntryId: params.regeneratedFromEntryId } : {}),
+        ...(author ? { author } : {}),
+        message: { type: 'text' as const, content: textAccum },
+        timestampMs: textTs ?? nowMs,
+      };
+      const shouldPersistDb = nowMs - lastStreamDbAtMs >= STREAM_DB_PERSIST_INTERVAL_MS;
+      const outEntry = shouldPersistDb
+        ? this.db.updateTranscriptEntry(convId, entry, {
+            skipSearchIndex: true,
+            knownSeq: textSeq ?? undefined,
+            knownTimestampMs: textTs ?? nowMs,
+          })
+        : entry;
+      if (shouldPersistDb) lastStreamDbAtMs = nowMs;
+      lastStreamSseAtMs = nowMs;
+      streamSseDirty = false;
+      this.bus.publish(
+        'transcript',
+        { type: 'updated', agentId: convId, entry: outEntry },
+        { ownerUserId: conversation.ownerUserId, agentId: convId },
+      );
+    };
+    const scheduleWrapUpStreamingUpdate = () => {
+      if (!textEntryId) return;
+      const nowMs = Date.now();
+      const elapsed = nowMs - lastStreamSseAtMs;
+      if (elapsed >= STREAM_SSE_THROTTLE_MS) {
+        if (streamFlushTimer) {
+          clearTimeout(streamFlushTimer);
+          streamFlushTimer = null;
+        }
+        emitWrapUpStreamingUpdate();
+        return;
+      }
+      streamSseDirty = true;
+      if (!streamFlushTimer) {
+        streamFlushTimer = setTimeout(() => {
+          streamFlushTimer = null;
+          if (streamSseDirty && textEntryId && !signal.aborted) {
+            emitWrapUpStreamingUpdate();
+          }
+        }, Math.max(10, STREAM_SSE_THROTTLE_MS - elapsed));
+        streamFlushTimer.unref?.();
+      }
+    };
+
     const appendDelta = (delta: string) => {
       if (!delta) return;
       if (firstTokenMs === null) firstTokenMs = Date.now();
@@ -7356,28 +7905,15 @@ export class AgentKernel {
           timestampMs: textTs,
         });
         textSeq = created.seq ?? null;
+        lastStreamSseAtMs = Date.now();
+        lastStreamDbAtMs = lastStreamSseAtMs;
         this.bus.publish(
           'transcript',
           { type: 'appended', agentId: convId, entry: created },
           { ownerUserId: conversation.ownerUserId, agentId: convId },
         );
       } else {
-        const updated = this.db.updateTranscriptEntry(convId, {
-          kind: 'send-message',
-          id: textEntryId,
-          seq: textSeq ?? undefined,
-          streaming: true,
-          requestId,
-          ...(params.regeneratedFromEntryId ? { regeneratedFromEntryId: params.regeneratedFromEntryId } : {}),
-          ...(author ? { author } : {}),
-          message: { type: 'text', content: textAccum },
-          timestampMs: textTs ?? Date.now(),
-        });
-        this.bus.publish(
-          'transcript',
-          { type: 'updated', agentId: convId, entry: updated },
-          { ownerUserId: conversation.ownerUserId, agentId: convId },
-        );
+        scheduleWrapUpStreamingUpdate();
       }
     };
 
@@ -7529,6 +8065,7 @@ export class AgentKernel {
       }
       return { usage, text: content };
     } finally {
+      cancelStreamingTimer();
       if (!finalized && textEntryId && this.isAgentAlive(convId)) {
         try {
           const doneMsg = this.db.updateTranscriptEntry(convId, {
@@ -7959,6 +8496,375 @@ export class AgentKernel {
 
   /* --------------------------- Card Resolutions -------------------------- */
 
+  private latestPendingApprovalEntryId(agentId: string): string | null {
+    if (!this.db.db.open) return null;
+    const row = this.db.db
+      .prepare(
+        "SELECT entry_id FROM approvals WHERE agent_id = ? AND status = 'pending' ORDER BY created_at_ms DESC LIMIT 1",
+      )
+      .get(agentId) as { entry_id?: string } | undefined;
+    return typeof row?.entry_id === 'string' && row.entry_id ? row.entry_id : null;
+  }
+
+  /**
+   * Point `awaitingUserResponse` at the newest remaining pending approval card, or clear it when
+   * the last approval card settled. Other card kinds (form/widget) are left untouched.
+   */
+  private reconcileAwaitingApprovalFlag(agentId: string): AgentRecord | null {
+    const agent = this.db.getAgentRecord(agentId);
+    if (!agent) return null;
+    const pendingEntryId = this.latestPendingApprovalEntryId(agentId);
+    const current = (agent.awaitingUserResponse ?? null) as { kind?: string; entryId?: string } | null;
+    if (pendingEntryId) {
+      if (current?.kind === 'approval' && current.entryId === pendingEntryId) return agent;
+      return this.db.updateAgentFields(agentId, {
+        awaitingUserResponse: { kind: 'approval', entryId: pendingEntryId },
+      });
+    }
+    if (current?.kind === 'approval') {
+      return this.db.updateAgentFields(agentId, { awaitingUserResponse: null });
+    }
+    return agent;
+  }
+
+  /**
+   * Shared approval-card writer for the main loop pause branch and background subagents.
+   * Subagent callers must not pass `parkedBatch`; they only reuse card, DB row, notifications,
+   * expiry timer and progress refresh.
+   */
+  private emitApprovalRequest(params: {
+    conv: AgentRecord;
+    speaker: AgentRecord;
+    userId: string;
+    requestId: string;
+    journalTurnId: string;
+    tc: ToolCall;
+    review: {
+      approvalType: string;
+      actionSignature: string;
+      reason?: string;
+      blockedEffect?: string;
+      actionDescription?: string;
+      proposedAllowRule?: string;
+      proposedAllowRuleReplaces?: string;
+      appliedRules?: AutoReviewAppliedRule[];
+    };
+    cardId?: string;
+    now?: number;
+    expiresAtMs?: number;
+    author?: { id: string; name: string; kind: 'agent' };
+    regeneratedFromEntryId?: string;
+    parkedBatch?: ParkedToolBatch | null;
+    subagentApproval?: { subagentId: string; subagentType: PromptRole; background: boolean };
+    suppressVoiceNotice?: boolean;
+  }): { cardId: string; approvalTargetId: string; expiresAtMs: number } {
+    const { conv, speaker, tc, review } = params;
+    const containerKey =
+      review.approvalType === 'local-tool-permission' || review.approvalType === 'connector-grant'
+        ? 'ask'
+        : 'approval';
+    // In group chats, route approval cards to the member's 1:1 DM (never let group approve risky actions)
+    const routeToMemberDm = Boolean(conv.isGroup && speaker.id !== conv.id);
+    const approvalTargetId = routeToMemberDm ? speaker.id : conv.id;
+    const approvalTargetRec = routeToMemberDm
+      ? (this.db.getAgentRecord(speaker.id) ?? conv)
+      : conv;
+    const now = params.now ?? Date.now();
+    const cardId = params.cardId ?? `apr-${uuid().slice(0, 12)}`;
+    const expiresAtMs = params.expiresAtMs ?? now + APPROVAL_CARD_TTL_MS;
+    const reason = review.reason ?? String(tc.arguments.reason ?? '');
+    const rawSubtitle = String(tc.arguments.subtitle ?? 'Requires approval');
+    const scopedSubtitle = routeToMemberDm ? `[群聊「${conv.name}」] ${rawSubtitle}` : rawSubtitle;
+
+    const cardEntry = this.db.appendTranscriptEntry(approvalTargetId, {
+      kind: 'send-message',
+      id: cardId,
+      streaming: false,
+      requestId: params.requestId,
+      ...(params.regeneratedFromEntryId && !routeToMemberDm
+        ? { regeneratedFromEntryId: params.regeneratedFromEntryId }
+        : {}),
+      ...(params.author && !routeToMemberDm ? { author: params.author } : {}),
+      message: {
+        type: review.approvalType,
+        title: String(tc.arguments.title ?? `Approve ${tc.name}`),
+        [containerKey]: {
+          requestId: tc.id,
+          toolName: String(tc.arguments.toolName ?? tc.name),
+          title: String(tc.arguments.title ?? `Approve ${tc.name}`),
+          subtitle: scopedSubtitle,
+          command: String(tc.arguments.command ?? JSON.stringify(tc.arguments)),
+          reason,
+          status: 'pending',
+          expiresAtMs,
+          ...(routeToMemberDm ? { groupRoomId: conv.id, groupRoomName: conv.name } : {}),
+          ...(review.blockedEffect ? { blockedEffect: review.blockedEffect } : {}),
+          ...(review.actionDescription ? { actionDescription: review.actionDescription } : {}),
+          ...(review.proposedAllowRule ? { proposedAllowRule: review.proposedAllowRule } : {}),
+          ...(review.proposedAllowRuleReplaces
+            ? { proposedAllowRuleReplaces: review.proposedAllowRuleReplaces }
+            : {}),
+          ...(review.appliedRules && review.appliedRules.length > 0
+            ? { appliedRules: review.appliedRules }
+            : {}),
+        },
+      },
+      timestampMs: now,
+    });
+    const parkedBatch = params.parkedBatch ?? null;
+    if (parkedBatch) {
+      this.pendingBatches.park(approvalTargetId, cardId, parkedBatch);
+    }
+    this.db.db
+      .prepare(
+        `INSERT INTO approvals (id, agent_id, entry_id, approval_type, tool_name, action_signature, tool_args_json, status, expires_at_ms, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      )
+      .run(
+        uuid(),
+        approvalTargetId,
+        cardId,
+        review.approvalType,
+        tc.name,
+        review.actionSignature,
+        JSON.stringify({
+          toolCallId: tc.id,
+          toolName: tc.name,
+          arguments: tc.arguments,
+          requestId: params.requestId,
+          journalTurnId: params.journalTurnId,
+          userId: params.userId,
+          speakerId: speaker.id,
+          ...(routeToMemberDm ? { groupRoomId: conv.id, groupRoomName: conv.name } : {}),
+          ...(parkedBatch ? { parkedBatch: serializeParkedBatch(parkedBatch) } : {}),
+          ...(params.subagentApproval ? { subagentApproval: params.subagentApproval } : {}),
+        }),
+        expiresAtMs,
+        now,
+      );
+    // Keep an existing pointer when another approval card of this target is still pending.
+    const targetBeforeFlag = this.db.getAgentRecord(approvalTargetId);
+    const waitingOn = (targetBeforeFlag?.awaitingUserResponse ?? null) as
+      | { kind?: string; entryId?: string }
+      | null;
+    // A new approval card intentionally takes over awaitingUserResponse even when the parent is
+    // waiting on a widget/user-form; only keep the pointer when it targets another pending approval card.
+    const pointsToOtherPendingCard =
+      waitingOn?.kind === 'approval' &&
+      typeof waitingOn.entryId === 'string' &&
+      waitingOn.entryId !== cardId &&
+      Boolean(
+        this.db.db
+          .prepare("SELECT 1 AS one FROM approvals WHERE agent_id = ? AND entry_id = ? AND status = 'pending'")
+          .get(approvalTargetId, waitingOn.entryId),
+      );
+    if (!pointsToOtherPendingCard) {
+      this.db.updateAgentFields(approvalTargetId, {
+        awaitingUserResponse: { kind: 'approval', entryId: cardId },
+      });
+    }
+    this.approvalExpiry.schedule(approvalTargetId, cardId, expiresAtMs);
+    this.bus.publish(
+      'transcript',
+      { type: 'appended', agentId: approvalTargetId, entry: cardEntry },
+      { ownerUserId: approvalTargetRec.ownerUserId, agentId: approvalTargetId },
+    );
+    if (routeToMemberDm) {
+      const noticeEntry = this.db.appendTranscriptEntry(conv.id, {
+        kind: 'send-message',
+        id: `apr-notice-${uuid().slice(0, 10)}`,
+        streaming: false,
+        requestId: params.requestId,
+        ...(params.author ? { author: params.author } : {}),
+        message: {
+          type: 'text',
+          content: '需要先获得你的批准才能继续（审批卡片已发送到我的 1:1 私聊窗口，批准后我会自动回到本群继续）。',
+        },
+        timestampMs: Date.now(),
+      });
+      this.bus.publish(
+        'transcript',
+        { type: 'appended', agentId: conv.id, entry: noticeEntry },
+        { ownerUserId: conv.ownerUserId, agentId: conv.id },
+      );
+    }
+    this.syncActiveProgress(approvalTargetId, { publish: true });
+    this.emitWebhookEvent(approvalTargetId, 'approval.requested', {
+      agentId: approvalTargetId,
+      entryId: cardId,
+      requestId: params.requestId,
+      approvalType: review.approvalType,
+      toolName: tc.name,
+      reason,
+      expiresAtMs,
+      timestampMs: now,
+      ...(routeToMemberDm ? { groupRoomId: conv.id, groupRoomName: conv.name } : {}),
+    });
+    const aprAct = this.db.createActivityItem({
+      userId: approvalTargetRec.ownerUserId,
+      agentId: approvalTargetId,
+      kind: 'approval-needed',
+      title: String(tc.arguments.title ?? `Approval needed: ${tc.name}`),
+      body: reason || tc.name,
+      payload: {
+        entryId: cardId,
+        requestId: params.requestId,
+        approvalType: review.approvalType,
+        toolName: tc.name,
+        ...(routeToMemberDm ? { groupRoomId: conv.id } : {}),
+      },
+    });
+    this.bus.publish(
+      'activity-inbox',
+      { action: 'created', itemId: aprAct.id, agentId: approvalTargetId },
+      { ownerUserId: approvalTargetRec.ownerUserId, agentId: approvalTargetId },
+    );
+    const aprNotifId = uuid();
+    const aprCreatedAt = new Date(now).toISOString();
+    const aprTitle = String(tc.arguments.title ?? `${approvalTargetRec.name}: Approval needed`);
+    const aprBody = reason || tc.name;
+    const aprDeepLink = `rokbot-local://agent/${approvalTargetId}`;
+    const hostNotifSettingsAppr = this.db.getHostSettings(approvalTargetRec.ownerUserId) as {
+      notifications?: { isEnabled?: boolean };
+    };
+    if (hostNotifSettingsAppr?.notifications?.isEnabled !== false && approvalTargetRec.notifyOnUpdatesEnabled) {
+      this.db.db
+        .prepare(
+          `INSERT INTO notifications (id, user_id, agent_id, type, title, body, deep_link, created_at_iso, created_at_ms)
+           VALUES (?, ?, ?, 'attention', ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          aprNotifId,
+          approvalTargetRec.ownerUserId,
+          approvalTargetId,
+          aprTitle,
+          aprBody,
+          aprDeepLink,
+          aprCreatedAt,
+          now,
+        );
+      this.bus.publishNotification(approvalTargetRec.ownerUserId, {
+        id: aprNotifId,
+        type: 'attention',
+        agentId: approvalTargetId,
+        title: aprTitle,
+        body: aprBody,
+        createdAt: aprCreatedAt,
+        deepLink: aprDeepLink,
+      });
+      void this.push
+        ?.dispatchToUserDevices(approvalTargetRec.ownerUserId, {
+          title: aprTitle,
+          body: aprBody,
+          agentId: approvalTargetId,
+          deepLink: aprDeepLink,
+          notificationId: aprNotifId,
+          type: 'attention',
+          priority: 'high',
+        })
+        .catch(() => {});
+    }
+    if (!params.suppressVoiceNotice) {
+      const voiceDispatchEntry =
+        this.voiceDispatchedAgents.get(approvalTargetId) ?? this.voiceDispatchedAgents.get(conv.id);
+      if (voiceDispatchEntry && Date.now() - voiceDispatchEntry.atMs <= 15 * 60_000) {
+        try {
+          this.onVoiceMainThreadNotice?.({
+            agentId: approvalTargetId,
+            userId: approvalTargetRec.ownerUserId,
+            kind: 'approval-needed',
+            summary: (rawSubtitle || tc.name).slice(0, 160),
+          });
+        } catch {
+          // non-fatal voice notice
+        }
+      }
+    }
+    return { cardId, approvalTargetId, expiresAtMs };
+  }
+
+  private subagentApprovalWaiterKey(agentId: string, entryId: string): string {
+    return `${agentId}\u0000${entryId}`;
+  }
+
+  /**
+   * Cancel a pending subagent approval card on abort. Claims the card atomically first so a
+   * concurrent click/sweeper always wins cleanly; never routes through `resolveApproval('deny')`.
+   */
+  private cancelPendingSubagentApproval(approvalTargetId: string, entryId: string, reason: string): void {
+    const key = this.subagentApprovalWaiterKey(approvalTargetId, entryId);
+    // `resolveApproval` claims the row and releases the waiter synchronously with no await in
+    // between, so any waiter still present here has not been settled and must be released even if
+    // the DB is closed or the row was already claimed externally (otherwise the worker hangs).
+    const releaseWaiter = () => {
+      const waiter = this.pendingSubagentApprovals.get(key);
+      if (waiter) {
+        this.pendingSubagentApprovals.delete(key);
+        waiter.resolve('abort');
+      }
+    };
+    if (!this.db.db.open) {
+      releaseWaiter();
+      return;
+    }
+    const now = Date.now();
+    const claim = this.db.db
+      .prepare(
+        "UPDATE approvals SET status = 'expired', decision = 'expire', resolved_at_ms = ? WHERE agent_id = ? AND entry_id = ? AND status = 'pending'",
+      )
+      .run(now, approvalTargetId, entryId);
+    if (claim.changes === 0) {
+      releaseWaiter();
+      return;
+    }
+    releaseWaiter();
+    this.approvalExpiry.forget(approvalTargetId, entryId);
+    const entry = this.db.getTranscriptEntry(approvalTargetId, entryId);
+    if (entry && entry.kind === 'send-message') {
+      const msg = ((entry as { message?: Record<string, unknown> }).message ?? {}) as Record<string, unknown>;
+      const msgType = String(msg.type ?? 'auto-review-approval');
+      const containerKey =
+        msgType === 'local-tool-permission' || msgType === 'connector-grant'
+          ? 'ask'
+          : msgType === 'x-money-challenge'
+            ? 'challenge'
+            : msgType === 'credential-request'
+              ? 'credentialRequest'
+              : 'approval';
+      const box = ((msg[containerKey] as Record<string, unknown> | undefined) ?? {}) as Record<string, unknown>;
+      const existingReason = String(box.reason ?? '').trim();
+      const nextMsg = {
+        ...msg,
+        [containerKey]: {
+          ...box,
+          status: 'expired',
+          decisionAtMs: now,
+          reason: existingReason ? `${existingReason} — ${reason}` : reason,
+        },
+      };
+      const updated = this.db.updateTranscriptEntry(approvalTargetId, { ...entry, message: nextMsg });
+      const agent = this.db.getAgentRecord(approvalTargetId);
+      this.bus.publish(
+        'transcript',
+        { type: 'updated', agentId: approvalTargetId, entry: updated },
+        { ownerUserId: agent?.ownerUserId, agentId: approvalTargetId },
+      );
+    }
+    const reconciled = this.reconcileAwaitingApprovalFlag(approvalTargetId);
+    const ownerId = reconciled?.ownerUserId ?? this.db.getAgentRecord(approvalTargetId)?.ownerUserId;
+    if (ownerId) {
+      const resolvedCount = this.db.resolveApprovalActivityItems(ownerId, approvalTargetId, entryId, 'expired');
+      if (resolvedCount > 0) {
+        this.bus.publish(
+          'activity-inbox',
+          { action: 'resolved', agentId: approvalTargetId, entryId },
+          { ownerUserId: ownerId, agentId: approvalTargetId },
+        );
+      }
+    }
+    this.syncActiveProgress(approvalTargetId, { publish: true });
+  }
+
   async resolveApproval(params: {
     agentId: string;
     entryId: string;
@@ -8010,17 +8916,62 @@ export class AgentKernel {
       return;
     }
 
+    let stored: {
+      toolCallId?: string;
+      toolName?: string;
+      arguments?: Record<string, unknown>;
+      requestId?: string;
+      journalTurnId?: string;
+      userId?: string;
+      speakerId?: string;
+      groupRoomId?: string;
+      groupRoomName?: string;
+      parkedBatch?: unknown;
+      subagentApproval?: { subagentId?: string; subagentType?: string; background?: boolean } | true;
+      workerApproval?: boolean;
+    } | null = null;
+    if (aprRow?.tool_args_json) {
+      try {
+        stored = JSON.parse(aprRow.tool_args_json) as {
+          toolCallId?: string;
+          toolName?: string;
+          arguments?: Record<string, unknown>;
+          requestId?: string;
+          journalTurnId?: string;
+          userId?: string;
+          speakerId?: string;
+          groupRoomId?: string;
+          groupRoomName?: string;
+          parkedBatch?: unknown;
+          subagentApproval?: { subagentId?: string; subagentType?: string; background?: boolean } | true;
+          workerApproval?: boolean;
+        };
+      } catch {
+        stored = null;
+      }
+    }
+    // Subagent approval cards are settled by waking the suspended worker (if this Host still has it),
+    // or by safely closing the card when the worker is gone (e.g. after a Host restart). Neither path
+    // executes the tool inside resolveApproval nor wakes a follow-up parent turn, so resolve the
+    // final status before any DB/transcript/activity-inbox write happens exactly once.
+    const waiterKey = this.subagentApprovalWaiterKey(params.agentId, params.entryId);
+    const subWaiter = this.pendingSubagentApprovals.get(waiterKey);
+    const isSubagentApproval = Boolean(stored?.subagentApproval || stored?.workerApproval);
+    const isOrphanSubagentAllow = isSubagentApproval && !subWaiter && !expired && params.decision !== 'deny';
+    const effectiveStatus = isOrphanSubagentAllow ? 'expired' : status;
+    const effectiveDecision = isOrphanSubagentAllow ? 'expire' : params.decision;
+    const orphanReason = 'Subagent session ended before approval was resolved';
+
     if (aprRow) {
       const claim = this.db.db
         .prepare("UPDATE approvals SET status = ?, decision = ?, resolved_at_ms = ? WHERE agent_id = ? AND entry_id = ? AND status = 'pending'")
-        .run(status, params.decision, now, params.agentId, params.entryId);
+        .run(effectiveStatus, effectiveDecision, now, params.agentId, params.entryId);
       if (claim.changes === 0) return;
-      this.syncActiveProgress(params.agentId, { publish: true });
-      if (status === 'always-allowed') {
+      if (effectiveStatus === 'always-allowed') {
         const sig = aprRow.action_signature ?? `${String(box.toolName ?? 'box_exec')}:${String(box.command ?? '')}`;
         this.tools.recordAlwaysAllow(params.agentId, params.entryId, msgType, sig);
       }
-    } else if (status === 'always-allowed') {
+    } else if (effectiveStatus === 'always-allowed') {
       const sig = `${String(box.toolName ?? 'box_exec')}:${String(box.command ?? '')}`;
       this.tools.recordAlwaysAllow(params.agentId, params.entryId, msgType, sig);
     }
@@ -8029,8 +8980,13 @@ export class AgentKernel {
       ...msg,
       [containerKey]: {
         ...box,
-        status,
+        status: effectiveStatus,
         decisionAtMs: now,
+        ...(isOrphanSubagentAllow
+          ? {
+              reason: `${String(box.reason ?? '').trim() ? `${String(box.reason)} — ` : ''}${orphanReason}`,
+            }
+          : {}),
       },
     };
     const updated = this.db.updateTranscriptEntry(params.agentId, {
@@ -8040,16 +8996,8 @@ export class AgentKernel {
     this.approvalExpiry.forget(params.agentId, params.entryId);
 
     const prevAgent = this.db.getAgentRecord(params.agentId);
-    // The agent stops waiting only when it was waiting for this card. Settling one card must not
-    // clear the flag while a different approval card of the same agent is still open.
-    const waitingOn = (prevAgent?.awaitingUserResponse ?? null) as { kind?: string; entryId?: string } | null;
-    const waitsOnAnotherCard =
-      waitingOn?.kind === 'approval' &&
-      typeof waitingOn.entryId === 'string' &&
-      waitingOn.entryId !== params.entryId;
-    const agent = waitsOnAnotherCard
-      ? prevAgent
-      : this.db.updateAgentFields(params.agentId, { awaitingUserResponse: null });
+    // Backfill the flag to another still-pending approval card, or clear it after the last one.
+    const agent = this.reconcileAwaitingApprovalFlag(params.agentId) ?? prevAgent;
     this.bus.publish(
       'transcript',
       { type: 'updated', agentId: params.agentId, entry: updated },
@@ -8061,7 +9009,7 @@ export class AgentKernel {
         resolvedOwnerId,
         params.agentId,
         params.entryId,
-        status,
+        effectiveStatus,
       );
       if (resolvedActCount > 0) {
         this.bus.publish(
@@ -8072,20 +9020,16 @@ export class AgentKernel {
       }
     }
 
-    const stored = aprRow?.tool_args_json
-      ? (JSON.parse(aprRow.tool_args_json) as {
-          toolCallId?: string;
-          toolName?: string;
-          arguments?: Record<string, unknown>;
-          requestId?: string;
-          journalTurnId?: string;
-          userId?: string;
-          speakerId?: string;
-          groupRoomId?: string;
-          groupRoomName?: string;
-          parkedBatch?: unknown;
-        })
-      : null;
+    if (subWaiter || isSubagentApproval) {
+      if (subWaiter) {
+        this.pendingSubagentApprovals.delete(waiterKey);
+        subWaiter.resolve(expired ? 'expire' : params.decision);
+      }
+      this.syncActiveProgress(params.agentId, { publish: true });
+      return;
+    }
+    this.syncActiveProgress(params.agentId, { publish: true });
+
     const realToolName = stored?.toolName ?? aprRow?.tool_name ?? (typeof box.toolName === 'string' ? box.toolName : undefined);
     const tcId = stored?.toolCallId ?? `tc-${uuid().slice(0, 8)}`;
     const tcArgs = stored?.arguments ?? {};
@@ -8221,7 +9165,14 @@ export class AgentKernel {
       shouldResumeTurn = true;
     }
 
-    if (agent && shouldResumeTurn && parkedBatch && parkedBatch.remainingCalls.length > 0) {
+    if (
+      agent &&
+      shouldResumeTurn &&
+      !expired &&
+      params.decision !== 'deny' &&
+      parkedBatch &&
+      parkedBatch.remainingCalls.length > 0
+    ) {
       // Execute any remaining sibling tool calls from the paused assistant turn in strict order.
       for (let idx = 0; idx < parkedBatch.remainingCalls.length; idx++) {
         const sibling = parkedBatch.remainingCalls[idx]!;
@@ -8347,17 +9298,25 @@ export class AgentKernel {
           timestampMs: Date.now(),
         });
         this.bus.publish('transcript', { type: 'appended', agentId: params.agentId, entry: tcEntry }, { ownerUserId: agent.ownerUserId, agentId: params.agentId });
-        const execRes = await this.tools.execute(
-          parkedBatch.speakerId,
-          parkedBatch.userId,
-          sibling.outerToolName,
-          sibling.arguments,
-          {
-            conversationAgentId: params.agentId,
-            requestId: parkedBatch.requestId,
-            hostApproved: true,
-          },
-        );
+        let execRes: ToolExecutionResult;
+        try {
+          execRes = await this.tools.execute(
+            parkedBatch.speakerId,
+            parkedBatch.userId,
+            sibling.outerToolName,
+            sibling.arguments,
+            {
+              conversationAgentId: params.agentId,
+              requestId: parkedBatch.requestId,
+              hostApproved: true,
+            },
+          );
+        } catch (err) {
+          execRes = {
+            output: { error: err instanceof Error ? err.message : String(err) },
+            isError: true,
+          };
+        }
         const tcDone = this.db.updateTranscriptEntry(params.agentId, {
           ...tcEntry,
           status: execRes.isError ? 'error' : 'done',
@@ -8394,7 +9353,7 @@ export class AgentKernel {
           const outClause = approvedToolSummary ? `\n\nTool output summary:\n${approvedToolSummary}` : '';
           const resumeHint = `[Group room resume after 1:1 approval] Your pending action (${realToolName ?? 'tool'}) was ${decisionLabel} by the user in your 1:1 DM.${outClause}\n\nContinue and post the outcome directly in this group chat "${originGroup.name}".`;
           void this.runHiddenTurn(originGroup.id, userId, resumeHint, { role: 'parent', groupSpeakerIds: [speakerId] });
-        } else if (!this.activeAborts.has(params.agentId) && !this.queues.has(params.agentId)) {
+        } else {
           this.runFollowUpTurn(params.agentId, userId, '');
         }
       }
@@ -8433,7 +9392,12 @@ export class AgentKernel {
       formResolution: { status: 'submitted', values, submittedAtMs: Date.now() },
     });
     this.pendingBatches.consume(agentId, entryId);
-    const agent = this.db.updateAgentFields(agentId, { awaitingUserResponse: null });
+    const pendingApprovalEntryId = this.latestPendingApprovalEntryId(agentId);
+    const agent = this.db.updateAgentFields(agentId, {
+      awaitingUserResponse: pendingApprovalEntryId
+        ? { kind: 'approval', entryId: pendingApprovalEntryId }
+        : null,
+    });
     this.bus.publish('transcript', { type: 'updated', agentId, entry: updated }, { ownerUserId: agent?.ownerUserId, agentId });
     if (agent) {
       this.bus.publish('agent-upserted', { activeAgentId: agentId, agent: this.db.toAgentSummary(agent, false) }, { ownerUserId: agent.ownerUserId, agentId });
@@ -8468,7 +9432,12 @@ export class AgentKernel {
       formResolution: { status: 'dismissed', dismissedAtMs: Date.now() },
     });
     this.pendingBatches.consume(agentId, entryId);
-    const agent = this.db.updateAgentFields(agentId, { awaitingUserResponse: null });
+    const pendingApprovalEntryId = this.latestPendingApprovalEntryId(agentId);
+    const agent = this.db.updateAgentFields(agentId, {
+      awaitingUserResponse: pendingApprovalEntryId
+        ? { kind: 'approval', entryId: pendingApprovalEntryId }
+        : null,
+    });
     this.bus.publish('transcript', { type: 'updated', agentId, entry: updated }, { ownerUserId: agent?.ownerUserId, agentId });
     if (agent) {
       this.bus.publish('agent-upserted', { activeAgentId: agentId, agent: this.db.toAgentSummary(agent, false) }, { ownerUserId: agent.ownerUserId, agentId });
@@ -8496,7 +9465,12 @@ export class AgentKernel {
       respondedValue: value,
     });
     this.pendingBatches.consume(agentId, entryId);
-    const agent = this.db.updateAgentFields(agentId, { awaitingUserResponse: null });
+    const pendingApprovalEntryId = this.latestPendingApprovalEntryId(agentId);
+    const agent = this.db.updateAgentFields(agentId, {
+      awaitingUserResponse: pendingApprovalEntryId
+        ? { kind: 'approval', entryId: pendingApprovalEntryId }
+        : null,
+    });
     this.bus.publish('transcript', { type: 'updated', agentId, entry: updated }, { ownerUserId: agent?.ownerUserId, agentId });
     if (agent) {
       this.bus.publish('agent-upserted', { activeAgentId: agentId, agent: this.db.toAgentSummary(agent, false) }, { ownerUserId: agent.ownerUserId, agentId });
@@ -8527,7 +9501,12 @@ export class AgentKernel {
       widgetDismissed: true,
     });
     this.pendingBatches.consume(agentId, entryId);
-    const agent = this.db.updateAgentFields(agentId, { awaitingUserResponse: null });
+    const pendingApprovalEntryId = this.latestPendingApprovalEntryId(agentId);
+    const agent = this.db.updateAgentFields(agentId, {
+      awaitingUserResponse: pendingApprovalEntryId
+        ? { kind: 'approval', entryId: pendingApprovalEntryId }
+        : null,
+    });
     this.bus.publish('transcript', { type: 'updated', agentId, entry: updated }, { ownerUserId: agent?.ownerUserId, agentId });
     if (agent) {
       this.bus.publish('agent-upserted', { activeAgentId: agentId, agent: this.db.toAgentSummary(agent, false) }, { ownerUserId: agent.ownerUserId, agentId });
@@ -8656,6 +9635,15 @@ export class AgentKernel {
         return undefined;
       }
       const curEffort = String(cand?.effort ?? '').toLowerCase();
+      // Respect explicit user-selected effort (e.g. medium/high/xhigh/max/ultra/persistent) unless force-overridden.
+      if (
+        process.env.ROKBOT_CUA_FAST_EFFORT !== 'force' &&
+        curEffort !== '' &&
+        curEffort !== 'default' &&
+        curEffort !== 'auto'
+      ) {
+        return undefined;
+      }
       if (curEffort === 'none' || curEffort === 'minimal' || curEffort === 'low') return undefined;
       if (cand?.efforts?.includes('low')) return 'low';
       return undefined;
@@ -8749,28 +9737,50 @@ export class AgentKernel {
         ...(params.voiceCallId ? { voiceCallId: params.voiceCallId } : {}),
       },
       async (ctx) => {
-        if (!isFork && !params.resumeSessionId && !params.pinnedModelOverride && subScenario !== 'computerUse') {
-          try {
-            const adaptedSnapshot = await this.router.resolveWorkerAdaptiveRouteSnapshot(speaker.id, params.prompt, {
-              baseScenario: subScenario,
-              signal: ctx.signal,
-              timeoutMs: 600,
-            });
-            if (adaptedSnapshot.adaptiveTier) {
-              routeSnapshot = adaptedSnapshot;
-              subCandidate = this.router.resolveCandidates(speaker.id, subScenario, routeSnapshot)[0];
-              pinnedModel = subCandidate?.model ?? pinnedModel;
-              subFastEffortOverride = computeSubFastEffortOverride(subCandidate);
-              record.model = pinnedModel;
-            }
-          } catch {
-            // Fail-safe: keep base routeSnapshot
-          }
+        const shouldAdaptRoute =
+          !isFork && !params.resumeSessionId && !params.pinnedModelOverride && subScenario !== 'computerUse';
+        const shouldPreclassifyDomain =
+          !(params.resumeMessages && params.resumeMessages.length > 0) &&
+          (!isFork || (this.isDualBrainFrontdeskEnabled(params.userId) && !conv.isGroup));
+        const [adaptedSnapshotRes, preclassifiedDomain] = await Promise.all([
+          shouldAdaptRoute
+            ? this.router
+                .resolveWorkerAdaptiveRouteSnapshot(speaker.id, params.prompt, {
+                  baseScenario: subScenario,
+                  signal: ctx.signal,
+                  timeoutMs: 600,
+                })
+                .catch(() => null)
+            : Promise.resolve(null),
+          shouldPreclassifyDomain
+            ? (async () => {
+                const domainGate =
+                  !this.isDemoLlmMode() &&
+                  this.db.getModelConfigRow().config.scenarioRoutes?.decisionGate?.profileId
+                    ? await this.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null)
+                    : null;
+                return await classifyWorkerToolDomain({
+                  promptText: params.prompt,
+                  subagentType: params.subagentType,
+                  decisionProvider: domainGate?.provider ?? null,
+                  timeoutMs: 450,
+                  signal: ctx.signal,
+                });
+              })()
+            : Promise.resolve('GENERAL' as const),
+        ]);
+        if (adaptedSnapshotRes?.adaptiveTier) {
+          routeSnapshot = adaptedSnapshotRes;
+          subCandidate = this.router.resolveCandidates(speaker.id, subScenario, routeSnapshot)[0];
+          pinnedModel = subCandidate?.model ?? pinnedModel;
+          subFastEffortOverride = computeSubFastEffortOverride(subCandidate);
+          record.model = pinnedModel;
         }
         const boxEnv = this.resolvePromptBoxEnv(conv.id, params.userId);
         const subVisionSupported = subCandidate?.supportsVision === true;
         const timeoutMs = params.timeoutMs ?? (params.background ? 600_000 : 300_000);
-        const deadlineMs = Date.now() + Math.max(5_000, timeoutMs);
+        const shouldBubbleApprovals = params.bubbleApprovals === true;
+        let deadlineMs = Date.now() + Math.max(5_000, timeoutMs);
 
         if (params.worktree === true && !activeWorktree && boxEnv.boxWorkspaceRoot) {
           try {
@@ -8801,6 +9811,7 @@ export class AgentKernel {
               ).activeTools
             : allPermitted.filter((t) => !excludedTools.has(t.name));
         } else if (isFork) {
+          const parentDualBrain = this.isDualBrainFrontdeskEnabled(params.userId) && !conv.isGroup;
           const cachedParent = this.getSentPrefixState(`${conv.id}:${speaker.id}:chat`);
           const parentMsgs =
             cachedParent && cachedParent.messages.length > 0
@@ -8811,19 +9822,61 @@ export class AgentKernel {
                   includeUserTimestamps: true,
                   pinSystemBaseline: true,
                 });
-          messages = [
-            ...parentMsgs,
-            {
-              role: 'user',
-              content: `[Forked subagent task — you inherit the parent conversation above. Complete ONLY this focused subtask directly and return a concise result. Do not spawn further subagents.]${worktreeNotice}\n\n${params.prompt}`,
-            },
-          ];
-          // Mask, don't remove: share the exact parent active tool list so KV prefix stays identical.
-          tools = partitionDeferredTools(
-            allPermitted,
-            this.getEffectiveActivatedTools(conv.id),
-            this.getDeferredPartitionOptions(conv.id, speaker),
-          ).activeTools;
+          if (parentDualBrain) {
+            // In Dual-Brain mode the parent prompt carries DUAL_BRAIN_FRONTDESK_DIRECTIVE and a slimmed toolset;
+            // assemble a proper worker prompt with a concise recent text tail instead of inheriting mismatched schemas.
+            const assembled = this.prompts.assemble({
+              role: params.subagentType,
+              speaker,
+              conversation: conv,
+              userId: params.userId,
+              isGroup: false,
+              scenario: subScenario,
+              modelSupportsVision: subVisionSupported,
+              ...boxEnv,
+            });
+            const recentTail = parentMsgs
+              .filter(
+                (m) =>
+                  (m.role === 'user' || m.role === 'assistant') &&
+                  typeof m.content === 'string' &&
+                  m.content.trim().length > 0 &&
+                  !(m.role === 'assistant' && Array.isArray(m.toolCalls) && m.toolCalls.length > 0),
+              )
+              .slice(-8)
+              .map((m) => ({ role: m.role, content: m.content } as ChatMessage));
+            const initialImgs =
+              subVisionSupported && Array.isArray(params.initialImages) && params.initialImages.length > 0
+                ? params.initialImages.slice(-2)
+                : undefined;
+            messages = [
+              { role: 'system', content: assembled.prompt },
+              ...recentTail,
+              {
+                role: 'user',
+                content: `[Forked worker task — complete ONLY this focused subtask directly and return a concise result. Do not spawn further subagents.]${worktreeNotice}\n\n${params.prompt}`,
+                ...(initialImgs ? { images: initialImgs } : {}),
+              },
+            ];
+            tools = filterToolsForWorkerDomain(
+              allPermitted.filter((t) => !excludedTools.has(t.name)),
+              preclassifiedDomain,
+            );
+          } else {
+            messages = [
+              ...parentMsgs,
+              {
+                role: 'user',
+                content: `[Forked subagent task — you inherit the parent conversation above. Complete ONLY this focused subtask directly and return a concise result. Do not spawn further subagents.]${worktreeNotice}\n\n${params.prompt}`,
+              },
+            ];
+            // Mask, don't remove: share the exact parent active tool list so KV prefix stays identical.
+            tools = partitionDeferredTools(
+              allPermitted,
+              this.getEffectiveActivatedTools(conv.id),
+              this.getDeferredPartitionOptions(conv.id, speaker),
+            ).activeTools;
+          }
         } else {
           const assembled = this.prompts.assemble({
             role: params.subagentType,
@@ -8837,7 +9890,7 @@ export class AgentKernel {
           });
           const initialImgs =
             subVisionSupported && Array.isArray(params.initialImages) && params.initialImages.length > 0
-              ? params.initialImages.slice(-1)
+              ? params.initialImages.slice(-2)
               : undefined;
           messages = [
             { role: 'system', content: assembled.prompt },
@@ -8847,20 +9900,9 @@ export class AgentKernel {
               ...(initialImgs ? { images: initialImgs } : {}),
             },
           ];
-          const domainGate =
-            !this.isDemoLlmMode() && this.db.getModelConfigRow().config.scenarioRoutes?.decisionGate?.profileId
-              ? await this.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null)
-              : null;
-          const workerDomain = await classifyWorkerToolDomain({
-            promptText: params.prompt,
-            subagentType: params.subagentType,
-            decisionProvider: domainGate?.provider ?? null,
-            timeoutMs: 450,
-            signal: ctx.signal,
-          });
           tools = filterToolsForWorkerDomain(
             allPermitted.filter((t) => !excludedTools.has(t.name)),
-            workerDomain,
+            preclassifiedDomain,
           );
         }
 
@@ -8900,6 +9942,8 @@ export class AgentKernel {
 
         let workerOverflowRetries = 0;
         const MAX_WORKER_OVERFLOW_RETRIES = 2;
+        let workerSentState: SentPrefixState | null = null;
+        const workerSourceHashes: string[] = [];
         for (turnState.stepIndex = 0; turnState.stepIndex < turnState.maxSteps; turnState.stepIndex++) {
           lastStepExecutedToolCalls = false;
           if (ctx.signal.aborted) {
@@ -8944,15 +9988,115 @@ export class AgentKernel {
               !excludedTools.has(tc.name) &&
               this.tools.isReadOnlyTool(speaker.id, tc.name, tc.arguments, { userId: params.userId }),
           });
-          const prunedHistory = pruneHistoricalToolResults(messages, {
-            maxContextTokens: subWindowLimit,
-            phase2ActivateRatio: 0.55,
-            onEvictOversized: (m) => {
-              const rec = this.toolSpills.save(conv.id, m.name || 'tool', m.content);
-              return this.toolSpills.formatPreview(m.content, rec, { headChars: 400, tailChars: 200 });
-            },
-          });
-          let subWindowPruned = pruneToolMessagesForWindow(prunedHistory, {
+          if (workerSourceHashes.length > messages.length) {
+            workerSourceHashes.length = 0;
+          }
+          for (let hi = workerSourceHashes.length; hi < messages.length; hi++) {
+            workerSourceHashes.push(stablePrefixMessageDigest(messages[hi]!));
+          }
+          const subSrcHashes = workerSourceHashes.slice();
+          let subCommonLen = 0;
+          if (workerSentState) {
+            const maxCommon = Math.min(workerSentState.sourceHashes.length, subSrcHashes.length);
+            while (
+              subCommonLen < maxCommon &&
+              workerSentState.sourceHashes[subCommonLen] === subSrcHashes[subCommonLen]
+            ) {
+              subCommonLen += 1;
+            }
+          }
+          const subApiFormat = subCandidate?.provider?.apiFormat ?? subCandidate?.providerConfig?.apiFormat ?? '';
+          const subScope = `${lastCandidateInfo.providerId}\n${lastCandidateInfo.model}`;
+          const subRetentionMs = this.resolvePromptCacheRetentionMs(subApiFormat, lastCandidateInfo.model);
+          const computeSubFresh = (): Promise<ChatMessage[]> => {
+            const prunedHistory = pruneHistoricalToolResults(messages, {
+              maxContextTokens: subWindowLimit,
+              phase2ActivateRatio: 0.55,
+              onEvictOversized: (m) => {
+                const rec = this.toolSpills.save(conv.id, m.name || 'tool', m.content);
+                return this.toolSpills.formatPreview(m.content, rec, { headChars: 400, tailChars: 200 });
+              },
+            });
+            return optimizeMessageImages(prunedHistory, { signal: ctx.signal });
+          };
+          let subCandidateMessages: ChatMessage[];
+          let nextWorkerSentState: SentPrefixState;
+          if (workerSentState && subCommonLen >= 2 && subCommonLen <= workerSentState.messages.length) {
+            const reused =
+              subCommonLen === workerSentState.messages.length
+                ? workerSentState.messages
+                : workerSentState.messages.slice(0, subCommonLen);
+            const appended = await optimizeMessageImages(
+              [...reused, ...messages.slice(subCommonLen)],
+              { startIndex: subCommonLen, prune: false, signal: ctx.signal },
+            );
+            const keptSize = estimateChatMessagesSize(appended);
+            const subPred =
+              subRetentionMs > 0
+                ? this.contextCacheTracker.predict({
+                    scope: subScope,
+                    prefixMessages: reused,
+                    retentionMs: subRetentionMs,
+                  })
+                : 'likely-cold';
+            const subCacheCold = subPred === 'likely-cold';
+            let totalSubToolChars = 0;
+            for (let ti = 0; ti < appended.length; ti++) {
+              const tm = appended[ti]!;
+              if (tm.role === 'tool' && typeof tm.content === 'string') {
+                totalSubToolChars += tm.content.length;
+              }
+            }
+            const maxSubToolTokens = totalSubToolChars * 3;
+            const minSubSavedForRebuild = subCacheCold
+              ? UNCACHED_REBUILD_MIN_SAVED_TOKENS
+              : REBUILD_MIN_SAVED_TOKENS;
+            const mayRebuildSub =
+              (keptSize.tokens > subWindowLimit && (totalSubToolChars > 0 || keptSize.images > 0)) ||
+              keptSize.images >= REBUILD_MAX_STALE_IMAGES ||
+              (keptSize.images > 0 && subCacheCold) ||
+              maxSubToolTokens >= minSubSavedForRebuild;
+            if (!mayRebuildSub) {
+              subCandidateMessages = appended;
+              nextWorkerSentState = {
+                sourceHashes: subSrcHashes,
+                messages: appended,
+                rebuiltTokens: workerSentState.rebuiltTokens,
+                appends: workerSentState.appends + 1,
+              };
+            } else {
+              const fresh = await computeSubFresh();
+              const freshSize = estimateChatMessagesSize(fresh);
+              const overTokens = keptSize.tokens > subWindowLimit && freshSize.tokens <= subWindowLimit;
+              if (!overTokens && !rebuildPaysOff(keptSize, freshSize, workerSentState.rebuiltTokens, workerSentState.appends, subCacheCold)) {
+                subCandidateMessages = appended;
+                nextWorkerSentState = {
+                  sourceHashes: subSrcHashes,
+                  messages: appended,
+                  rebuiltTokens: workerSentState.rebuiltTokens,
+                  appends: workerSentState.appends + 1,
+                };
+              } else {
+                subCandidateMessages = fresh;
+                nextWorkerSentState = {
+                  sourceHashes: subSrcHashes,
+                  messages: fresh,
+                  rebuiltTokens: freshSize.tokens,
+                  appends: 0,
+                };
+              }
+            }
+          } else {
+            const fresh = await computeSubFresh();
+            subCandidateMessages = fresh;
+            nextWorkerSentState = {
+              sourceHashes: subSrcHashes,
+              messages: fresh,
+              rebuiltTokens: estimateChatMessagesSize(fresh).tokens,
+              appends: 0,
+            };
+          }
+          let subWindowPruned = pruneToolMessagesForWindow(subCandidateMessages, {
             maxContextTokens: subWindowLimit,
           }).messages;
           if (estimateChatMessagesSize(subWindowPruned).tokens >= Math.floor(subWindowLimit * 0.78)) {
@@ -8967,6 +10111,14 @@ export class AgentKernel {
             if (compacted) {
               messages.splice(0, messages.length, ...compacted.messages);
               subWindowPruned = compacted.messages;
+              workerSentState = null;
+              workerSourceHashes.length = 0;
+              nextWorkerSentState = {
+                sourceHashes: compacted.messages.map(stablePrefixMessageDigest),
+                messages: compacted.messages,
+                rebuiltTokens: estimateChatMessagesSize(compacted.messages).tokens,
+                appends: 0,
+              };
               this.lastObservedWorkerContext.delete(ctx.subagentId);
             }
           }
@@ -8986,9 +10138,7 @@ export class AgentKernel {
               inFlight: true,
             });
           }
-          const subOptimizedMessages = await optimizeMessageImages(subWindowPruned, {
-            signal: ctx.signal,
-          });
+          const subOptimizedMessages = subWindowPruned;
           try {
             for await (const { event, candidate } of this.router.streamWithFallback(
               speaker.id,
@@ -8997,7 +10147,13 @@ export class AgentKernel {
                 tools,
                 ...(subFastEffortOverride ? { effort: subFastEffortOverride } : {}),
                 signal: ctx.signal,
-                metadata: { agentId: conv.id, botId: speaker.id, botName: speaker.name, subagentType: params.subagentType },
+                metadata: {
+                  agentId: conv.id,
+                  botId: speaker.id,
+                  botName: speaker.name,
+                  subagentType: params.subagentType,
+                  subagentId: ctx.subagentId,
+                },
               },
               subScenario,
               routeSnapshot,
@@ -9123,6 +10279,8 @@ export class AgentKernel {
               });
               if (compacted) {
                 messages.splice(0, messages.length, ...compacted.messages);
+                workerSentState = null;
+                workerSourceHashes.length = 0;
                 this.lastObservedWorkerContext.delete(ctx.subagentId);
                 persistSession(ctx.subagentId, subStartedAtMs, 'running', messages, subStepsCompleted);
                 turnState.stepIndex = Math.max(-1, turnState.stepIndex - 1);
@@ -9159,6 +10317,11 @@ export class AgentKernel {
             });
           }
 
+          workerSentState = nextWorkerSentState;
+          this.contextCacheTracker.record(
+            { scope: `${lastCandidateInfo.providerId}\n${lastCandidateInfo.model}`, prefixMessages: subOptimizedMessages },
+            this.lastObservedWorkerContext.get(ctx.subagentId)?.cacheReadTokens,
+          );
           ctx.recordStep();
           subStepsCompleted += 1;
           if (textAccum.trim()) finalText = textAccum.trim();
@@ -9184,6 +10347,23 @@ export class AgentKernel {
                 return !pre.required && !pre.blocked;
               },
               executeOne: async (tc) => {
+                if (ctx.signal.aborted) {
+                  return {
+                    status: 'completed',
+                    outcome: {
+                      toolCall: tc,
+                      index: 0,
+                      result: {
+                        execRes: {
+                          output: { error: 'Subagent aborted', aborted: true, toolName: tc.name },
+                          isError: true,
+                        },
+                      },
+                      isError: true,
+                      classification: 'aborted',
+                    },
+                  };
+                }
                 if (excludedTools.has(tc.name)) {
                   return {
                     status: 'completed',
@@ -9201,22 +10381,74 @@ export class AgentKernel {
                     },
                   };
                 }
-                const review = this.tools.checkAutoReview(speaker.id, params.userId, tc.name, tc.arguments);
-                if (review.blocked || review.required) {
-                  if (review.required && params.origin === 'voice') {
-                    try {
-                      this.onVoiceMainThreadNotice?.({
-                        agentId: conv.id,
-                        userId: params.userId,
-                        kind: 'approval-needed',
-                        summary: (review.reason || tc.name).slice(0, 140),
-                        subagentId: ctx.subagentId,
-                        origin: 'voice',
-                      });
-                    } catch {
-                      // non-fatal voice approval notice
+                const effectiveArgs =
+                  activeWorktree && worktreePathArgs.has(tc.name) && !tc.arguments.cwd
+                    ? { ...tc.arguments, cwd: activeWorktree.worktreePath }
+                    : tc.arguments;
+                let review = this.tools.checkAutoReview(speaker.id, params.userId, tc.name, effectiveArgs);
+                let reviewMeta:
+                  | {
+                      blockedEffect?: string;
+                      actionDescription?: string;
+                      proposedAllowRule?: string;
+                      proposedAllowRuleReplaces?: string;
+                      appliedRules?: AutoReviewAppliedRule[];
                     }
+                  | undefined;
+                const isReadOnlyBoxGuiSub =
+                  tc.name === 'box_gui_action' &&
+                  !Array.isArray(effectiveArgs?.actions) &&
+                  ['screen', 'windows', 'active_window', 'ui_tree'].includes(String(effectiveArgs?.action ?? ''));
+                if (
+                  !review.required &&
+                  !review.blocked &&
+                  (tc.name === 'box_exec' ||
+                    tc.name === 'await_shell' ||
+                    tc.name === 'box_write_file' ||
+                    tc.name === 'box_edit_file' ||
+                    tc.name === 'box_apply_patch' ||
+                    (tc.name === 'box_gui_action' && !isReadOnlyBoxGuiSub))
+                ) {
+                  const llmReview = await classifyAutoReviewAction({
+                    db: this.db,
+                    connectors: this.connectors,
+                    router: this.router,
+                    agentId: speaker.id,
+                    userId: params.userId,
+                    toolName: tc.name,
+                    args: effectiveArgs,
+                    cache: this.autoReviewCache,
+                  });
+                  if (llmReview.decision === 'block') {
+                    review = {
+                      required: false,
+                      blocked: true,
+                      approvalType: 'auto-review-approval',
+                      actionSignature: '',
+                      reason: llmReview.reason,
+                    };
+                  } else if (llmReview.source === 'heuristic' || llmReview.source === 'llm') {
+                    review = {
+                      required: llmReview.decision === 'ask',
+                      blocked: false,
+                      approvalType: 'auto-review-approval',
+                      actionSignature: buildActionSignature(tc.name, effectiveArgs),
+                      reason: llmReview.reason,
+                    };
+                    reviewMeta = {
+                      ...(llmReview.blockedEffect ? { blockedEffect: llmReview.blockedEffect } : {}),
+                      ...(llmReview.actionDescription ? { actionDescription: llmReview.actionDescription } : {}),
+                      ...(llmReview.proposedAllowRule ? { proposedAllowRule: llmReview.proposedAllowRule } : {}),
+                      ...(llmReview.proposedAllowRuleReplaces
+                        ? { proposedAllowRuleReplaces: llmReview.proposedAllowRuleReplaces }
+                        : {}),
+                      ...(llmReview.appliedRules && llmReview.appliedRules.length > 0
+                        ? { appliedRules: llmReview.appliedRules }
+                        : {}),
+                    };
                   }
+                }
+                if (review.blocked) {
                   return {
                     status: 'completed',
                     outcome: {
@@ -9225,8 +10457,7 @@ export class AgentKernel {
                       result: {
                         execRes: {
                           output: {
-                            error: review.reason ?? 'Tool requires interactive approval',
-                            requiresApproval: review.required,
+                            error: review.reason ?? 'Blocked',
                             toolName: tc.name,
                           },
                           isError: true,
@@ -9237,10 +10468,216 @@ export class AgentKernel {
                     },
                   };
                 }
-                const effectiveArgs =
-                  activeWorktree && worktreePathArgs.has(tc.name) && !tc.arguments.cwd
-                    ? { ...tc.arguments, cwd: activeWorktree.worktreePath }
-                    : tc.arguments;
+                if (review.required) {
+                  if (shouldBubbleApprovals) {
+                    // Drop unconsumed read-only prefetches; already-running read-only calls stay tied to ctx.signal.
+                    subPrefetcher.discardAll();
+                    const approvalTc = effectiveArgs === tc.arguments ? tc : { ...tc, arguments: effectiveArgs };
+                    const { cardId, approvalTargetId } = this.emitApprovalRequest({
+                      conv,
+                      speaker,
+                      userId: params.userId,
+                      requestId: ctx.subagentId,
+                      journalTurnId: subJournalTurnId,
+                      tc: approvalTc,
+                      review: {
+                        approvalType: review.approvalType,
+                        actionSignature: review.actionSignature,
+                        reason: review.reason ?? String(effectiveArgs.reason ?? ''),
+                        ...(reviewMeta?.blockedEffect ? { blockedEffect: reviewMeta.blockedEffect } : {}),
+                        ...(reviewMeta?.actionDescription ? { actionDescription: reviewMeta.actionDescription } : {}),
+                        ...(reviewMeta?.proposedAllowRule ? { proposedAllowRule: reviewMeta.proposedAllowRule } : {}),
+                        ...(reviewMeta?.proposedAllowRuleReplaces
+                          ? { proposedAllowRuleReplaces: reviewMeta.proposedAllowRuleReplaces }
+                          : {}),
+                        ...(reviewMeta?.appliedRules && reviewMeta.appliedRules.length > 0
+                          ? { appliedRules: reviewMeta.appliedRules }
+                          : {}),
+                      },
+                      subagentApproval: {
+                        subagentId: ctx.subagentId,
+                        subagentType: params.subagentType,
+                        background: params.background,
+                      },
+                      suppressVoiceNotice: params.origin === 'voice',
+                    });
+                    const waitStartMs = Date.now();
+                    const waitDetail = summarizeToolDetail(tc.name, effectiveArgs);
+                    const waitActivity = formatSemanticToolStep(tc.name, waitDetail, 'zh', effectiveArgs);
+                    this.subagentLiveActivity.set(ctx.subagentId, {
+                      activity: `等待审批：${waitActivity}`,
+                      toolName: tc.name,
+                      startedAtMs: waitStartMs,
+                    });
+                    this.syncActiveProgress(approvalTargetId, { publish: true });
+                    if (approvalTargetId !== conv.id) {
+                      this.syncActiveProgress(conv.id, { publish: true });
+                    }
+                    if (params.background) {
+                      this.pendingWorkLedger.updateSubagentProgress(conv.id, ctx.subagentId, {
+                        awaitingApproval: true,
+                        lastActivity: `等待审批：${tc.name}`,
+                      });
+                    }
+                    const waiterKey = this.subagentApprovalWaiterKey(approvalTargetId, cardId);
+                    let abortListener: (() => void) | null = null;
+                    type SubagentApprovalDecision = 'allow' | 'allow-once' | 'always' | 'deny' | 'expire' | 'abort';
+                    let decision: SubagentApprovalDecision;
+                    try {
+                      decision = await new Promise<SubagentApprovalDecision>((resolveDecision) => {
+                        let settled = false;
+                        const resolveOnce = (d: SubagentApprovalDecision) => {
+                          if (settled) return;
+                          settled = true;
+                          resolveDecision(d);
+                        };
+                        this.pendingSubagentApprovals.set(waiterKey, {
+                          subagentId: ctx.subagentId,
+                          approvalTargetId,
+                          entryId: cardId,
+                          resolve: resolveOnce,
+                        });
+                        abortListener = () => {
+                          this.cancelPendingSubagentApproval(
+                            approvalTargetId,
+                            cardId,
+                            'Subagent aborted while waiting for approval',
+                          );
+                        };
+                        ctx.signal.addEventListener('abort', abortListener, { once: true });
+                        if (ctx.signal.aborted) abortListener();
+                      });
+                    } finally {
+                      if (abortListener) ctx.signal.removeEventListener('abort', abortListener);
+                      this.pendingSubagentApprovals.delete(waiterKey);
+                      this.subagentLiveActivity.delete(ctx.subagentId);
+                      if (this.db.db.open) {
+                        this.syncActiveProgress(conv.id, { publish: true });
+                        if (approvalTargetId !== conv.id) {
+                          this.syncActiveProgress(approvalTargetId, { publish: true });
+                        }
+                      }
+                      deadlineMs += Math.max(0, Date.now() - waitStartMs);
+                      if (params.background) {
+                        this.pendingWorkLedger.updateSubagentProgress(conv.id, ctx.subagentId, {
+                          awaitingApproval: false,
+                          lastActivity: tc.name,
+                        });
+                      }
+                    }
+                    if (decision === 'deny') {
+                      return {
+                        status: 'completed',
+                        outcome: {
+                          toolCall: tc,
+                          index: 0,
+                          result: {
+                            execRes: {
+                              output: { error: 'User denied approval', denied: true, decision: 'deny', toolName: tc.name },
+                              isError: true,
+                            },
+                          },
+                          isError: true,
+                          classification: 'permission',
+                        },
+                      };
+                    }
+                    if (decision === 'expire') {
+                      return {
+                        status: 'completed',
+                        outcome: {
+                          toolCall: tc,
+                          index: 0,
+                          result: {
+                            execRes: {
+                              output: { error: 'Approval request expired', expired: true, toolName: tc.name },
+                              isError: true,
+                            },
+                          },
+                          isError: true,
+                          classification: 'permission',
+                        },
+                      };
+                    }
+                    if (decision === 'abort') {
+                      return {
+                        status: 'completed',
+                        outcome: {
+                          toolCall: tc,
+                          index: 0,
+                          result: {
+                            execRes: {
+                              output: {
+                                error: 'Subagent aborted while waiting for approval',
+                                aborted: true,
+                                toolName: tc.name,
+                              },
+                              isError: true,
+                            },
+                          },
+                          isError: true,
+                          classification: 'aborted',
+                        },
+                      };
+                    }
+                    if (tc.name === 'request_approval') {
+                      return {
+                        status: 'completed',
+                        outcome: {
+                          toolCall: tc,
+                          index: 0,
+                          result: {
+                            execRes: {
+                              output: {
+                                approved: true,
+                                decision,
+                                command: effectiveArgs.command ?? null,
+                              },
+                              isError: false,
+                            },
+                          },
+                          isError: false,
+                          classification: 'none',
+                        },
+                      };
+                    }
+                    // allow / allow-once / always fall through to execute the tool exactly once below.
+                  } else {
+                    if (params.origin === 'voice') {
+                      try {
+                        this.onVoiceMainThreadNotice?.({
+                          agentId: conv.id,
+                          userId: params.userId,
+                          kind: 'approval-needed',
+                          summary: (review.reason || tc.name).slice(0, 140),
+                          subagentId: ctx.subagentId,
+                          origin: 'voice',
+                        });
+                      } catch {
+                        // non-fatal voice approval notice
+                      }
+                    }
+                    return {
+                      status: 'completed',
+                      outcome: {
+                        toolCall: tc,
+                        index: 0,
+                        result: {
+                          execRes: {
+                            output: {
+                              error: review.reason ?? 'Tool requires interactive approval',
+                              requiresApproval: true,
+                              toolName: tc.name,
+                            },
+                            isError: true,
+                          },
+                        },
+                        isError: true,
+                        classification: 'permission',
+                      },
+                    };
+                  }
+                }
                 const subDetail = summarizeToolDetail(tc.name, effectiveArgs);
                 const subActivity = formatSemanticToolStep(tc.name, subDetail, 'zh', effectiveArgs);
                 this.subagentLiveActivity.set(ctx.subagentId, {
@@ -9331,7 +10768,6 @@ export class AgentKernel {
                     spillStore: this.toolSpills,
                     agentId: conv.id,
                     toolName: tc.name,
-                    onSpill: () => this.activateDeferredTools(conv.id, ['ReadSpilledOutput']),
                   }),
                   isError: execRes.isError,
                 });
@@ -9444,6 +10880,9 @@ export class AgentKernel {
         }
         if (activeWorktree) {
           worktreeDiff = await summarizeWorktreeDiff(activeWorktree.worktreePath, activeWorktree.baseCommit);
+          if (worktreeDiff?.changedFiles && worktreeDiff.changedFiles.length > 0) {
+            this.workerChangedFiles.set(ctx.subagentId, worktreeDiff.changedFiles.slice(0, 12));
+          }
         }
         const finalResult = finalText || 'Subagent task completed.';
         persistSession(ctx.subagentId, subStartedAtMs, 'done', messages, subStepsCompleted, {
@@ -9530,6 +10969,7 @@ export class AgentKernel {
     timeoutMs?: number;
     origin?: 'chat' | 'voice';
     voiceCallId?: string;
+    bubbleApprovals?: boolean;
   }): Promise<Record<string, unknown>> {
     const forceAsyncFrontdesk = !params.origin && this.isDualBrainFrontdeskEnabled(params.userId);
     const live = this.subagents.getSubagent(params.subagentId);
@@ -9591,6 +11031,7 @@ export class AgentKernel {
       prompt: params.message,
       subagentType: (session.subagentType as PromptRole) || 'generalPurpose',
       background,
+      bubbleApprovals: params.bubbleApprovals ?? (params.origin !== 'voice' && background === true),
       resumeSessionId: session.id,
       resumeMessages: priorMsgs,
       ...(session.model ? { pinnedModelOverride: session.model } : {}),
@@ -9685,6 +11126,7 @@ export class AgentKernel {
         subagentType: 'generalPurpose',
         background: false,
         wakeParent: false,
+        bubbleApprovals: false,
       }).promise;
 
       const marker = parseGoalStatusMarker(workerRes.result);
@@ -9766,6 +11208,7 @@ export class AgentKernel {
           subagentType: (subagentType === 'research' || subagentType === 'coding' ? subagentType : 'subagent') as PromptRole,
           maxSteps: maxSteps ?? 12,
           fork: false,
+          bubbleApprovals: false,
         });
         return {
           ok: res.ok,
@@ -9834,7 +11277,7 @@ export class AgentKernel {
     if (process.env.ROKBOT_DUAL_BRAIN_FRONTDESK === '0') return false;
     if (process.env.ROKBOT_DUAL_BRAIN_FRONTDESK === '1') return true;
     const settings = this.db.getHostSettings(userId) as unknown as Record<string, unknown>;
-    return settings.dualBrainFrontdesk !== false;
+    return settings.dualBrainFrontdesk === true;
   }
 
   getRecentStickyWorker(
@@ -9860,6 +11303,7 @@ export class AgentKernel {
     background?: boolean;
     reuseSticky?: boolean;
     maxSteps?: number;
+    bubbleApprovals?: boolean;
   }): Promise<Record<string, unknown>> {
     const forceAsyncFrontdesk = this.isDualBrainFrontdeskEnabled(params.userId);
     const sticky = params.reuseSticky ? this.getRecentStickyWorker(params.conversationAgentId) : null;
@@ -9872,24 +11316,28 @@ export class AgentKernel {
         userId: params.userId,
         awaitResult: forceAsyncFrontdesk ? false : params.background === false,
         ...(forceAsyncFrontdesk ? { background: true } : {}),
+        ...(params.bubbleApprovals !== undefined ? { bubbleApprovals: params.bubbleApprovals } : {}),
       });
     }
 
-    const lockKey = params.subagentType === 'computerUse' ? 'desktop-gui' : null;
+    const lockKey = params.subagentType === 'computerUse' ? `${params.userId}:desktop-gui` : null;
     if (lockKey) {
       const holder = this.workerResourceLock.getHolder(lockKey);
       if (holder && this.subagents.getSubagent(holder)?.status === 'running') {
         return {
           ok: false,
           status: 'locked',
-          resource: lockKey,
+          resource: 'desktop-gui',
           holderId: holder,
-          error: `Shared resource "${lockKey}" is currently held by running worker ${holder}. Wait for it or pass worktree: true.`,
+          error: `Shared resource "desktop-gui" is currently held by running worker ${holder}. Wait for it or pass worktree: true.`,
         };
       }
     }
 
     const background = forceAsyncFrontdesk ? true : params.background !== false;
+    const initialImages = !params.fork
+      ? this.collectRecentTurnImages(params.conversationAgentId)
+      : [];
     const { record, promise } = this.executeSubagentLoop({
       parentAgentId: params.parentAgentId,
       conversationAgentId: params.conversationAgentId,
@@ -9897,9 +11345,11 @@ export class AgentKernel {
       prompt: params.prompt,
       subagentType: params.subagentType,
       background,
+      bubbleApprovals: params.bubbleApprovals ?? background === true,
       ...(params.fork === true ? { fork: true } : {}),
       ...(params.worktree === true ? { worktree: true } : {}),
       ...(params.maxSteps !== undefined ? { maxSteps: params.maxSteps } : {}),
+      ...(initialImages.length > 0 ? { initialImages } : {}),
     });
     if (record.status === 'error') {
       return { ok: false, subagentId: record.id, error: record.error ?? 'Worker rejected' };
@@ -9908,7 +11358,7 @@ export class AgentKernel {
       const lockRes = this.workerResourceLock.acquire(lockKey, record.id);
       if (!lockRes.acquired) {
         this.subagents.abortSubagent(record.id, `Resource lock contention: ${lockKey}`);
-        return { ok: false, status: 'locked', resource: lockKey, holderId: lockRes.holderId };
+        return { ok: false, status: 'locked', resource: 'desktop-gui', holderId: lockRes.holderId };
       }
     }
     if (!background) {
@@ -9959,6 +11409,7 @@ export class AgentKernel {
     message: string;
     awaitResult?: boolean;
     timeoutMs?: number;
+    bubbleApprovals?: boolean;
   }): Promise<Record<string, unknown>> {
     const targetId =
       params.subagentId ||
@@ -9977,6 +11428,7 @@ export class AgentKernel {
       awaitResult: forceAsyncFrontdesk ? false : params.awaitResult,
       ...(forceAsyncFrontdesk ? { background: true } : {}),
       timeoutMs: params.timeoutMs,
+      ...(params.bubbleApprovals !== undefined ? { bubbleApprovals: params.bubbleApprovals } : {}),
     });
   }
 
@@ -10219,6 +11671,12 @@ export class AgentKernel {
       updatedAtMs: Date.now(),
     });
     this.syncActiveProgress(agentId, { publish: true });
+    if (nextStatus === 'active') {
+      const ownerId = this.db.getAgentRecord(agentId)?.ownerUserId ?? '';
+      if (ownerId) {
+        this.scheduleGoalRound(agentId, ownerId, goal.version);
+      }
+    }
     return { ok: true, goal };
   }
 
@@ -11203,7 +12661,13 @@ export class AgentKernel {
     const stickyWorker = this.getRecentStickyWorker(agentId);
     const stickyWorkerId = stickyWorker?.subagentId ?? null;
     const workerMap = new Map<string, WorkerContextSnapshot>();
-    const liveSubs = this.subagents.listSubagents(agentId);
+    const liveSubs = this.subagents
+      .listSubagents(agentId)
+      .concat(
+        this.subagents
+          .listRunningForConversation(agentId, { excludeOrigin: 'voice' })
+          .filter((r) => r.parentAgentId !== agentId),
+      );
     const persistedSubs = this.db.db.open
       ? this.db.listSubagentSessionsForConversation(agentId, 16)
       : [];
@@ -11397,6 +12861,8 @@ export class AgentKernel {
           cacheWriteTokens: cacheWrite,
           hitRatio: used > 0 && cacheRead > 0 ? Number((cacheRead / used).toFixed(4)) : 0,
         },
+        ...(existing?.breakdown ? { breakdown: existing.breakdown } : {}),
+        ...(existing?.usageTotals ? { usageTotals: existing.usageTotals } : {}),
         ...(existing?.worktreeBranch ? { worktreeBranch: existing.worktreeBranch } : {}),
         startedAtMs: r.startedAtMs,
         ...(r.endedAtMs ? { endedAtMs: r.endedAtMs } : {}),

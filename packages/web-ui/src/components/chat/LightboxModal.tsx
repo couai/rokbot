@@ -24,6 +24,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
 import { loadAttachmentBlobUrlViaChunks } from '@/lib/legacy-media-fallback';
 import { useChatStore, generateNonce } from '@/stores/chat-store';
@@ -742,15 +743,22 @@ export const LightboxModal: React.FC = () => {
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         blob = await resp.blob();
       }
+      let copiedAsLink = false;
       if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
         const pngBlob = await convertImageBlobToPng(blob);
         await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
       } else {
-        await navigator.clipboard?.writeText(currentResolvedSrc);
+        await copyTextToClipboard(currentResolvedSrc);
+        copiedAsLink = true;
       }
       setCopiedImg(true);
       setTimeout(() => setCopiedImg(false), 1500);
-      pushToast(bi('已复制图片', 'Image copied', lang), 'success');
+      pushToast(
+        copiedAsLink
+          ? bi('已复制图片链接', 'Image link copied', lang)
+          : bi('已复制图片', 'Image copied', lang),
+        'success',
+      );
     } catch {
       pushToast(bi('复制图片失败', 'Copy image failed', lang), 'warning');
     }

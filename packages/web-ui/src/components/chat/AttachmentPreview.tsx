@@ -29,6 +29,7 @@ import {
   Table,
   Volume2,
 } from 'lucide-react';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi, formatBytes } from '@/lib/i18n';
 import { loadAttachmentBlobUrlViaChunks } from '@/lib/legacy-media-fallback';
 import {
@@ -40,6 +41,7 @@ import {
 } from '@/lib/media-cache';
 import { resolveEffectiveTheme } from '@/lib/theme';
 import { useSessionStore } from '@/stores/session-store';
+import { useUiStore } from '@/stores/ui-store';
 import { api } from '@/transport';
 import { Modal } from '@/components/common/Modal';
 import {
@@ -876,11 +878,11 @@ export const DocumentPreviewModal: React.FC<{
       kind === 'json' && parsedJson.ok ? parsedJson.pretty : textContent;
     if (!content) return;
     try {
-      await navigator.clipboard?.writeText(content);
+      await copyTextToClipboard(content);
       setCopied(true);
       setTimeout(() => setCopied(false), 1400);
     } catch {
-      // ignore
+      useUiStore.getState().pushToast(bi('复制失败', 'Copy failed', lang), 'danger');
     }
   };
 

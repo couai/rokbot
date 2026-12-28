@@ -125,11 +125,21 @@ export async function handlePluginRoutes(
       res.end(JSON.stringify({ error: 'Asset not found' }));
       return true;
     }
-    res.writeHead(200, {
+    const assetHeaders: Record<string, string> = {
       'Content-Type': asset.contentType,
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
-    });
+    };
+    const lowerCt = asset.contentType.toLowerCase();
+    if (lowerCt.includes('html') || lowerCt.includes('xhtml')) {
+      assetHeaders['Content-Security-Policy'] =
+        "sandbox allow-scripts allow-forms allow-popups; frame-ancestors 'self'";
+    } else if (lowerCt.includes('svg')) {
+      assetHeaders['Content-Security-Policy'] = "sandbox; default-src 'none'";
+    } else if (lowerCt.includes('xml')) {
+      assetHeaders['Content-Security-Policy'] = "sandbox; default-src 'none'";
+    }
+    res.writeHead(200, assetHeaders);
     res.end(asset.data);
     return true;
   }

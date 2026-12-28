@@ -36,6 +36,7 @@ export class IdleCompactionScheduler {
     private readonly handlers: {
       isRunning: (agentId: string) => boolean;
       getContextWindowTokens: (agentId: string) => number;
+      getMinIdleMs?: (agentId: string) => number;
       compactAgent: (agentId: string, estimatedTokens: number) => Promise<boolean>;
     },
     config: Partial<IdleCompactionConfig> = {},
@@ -79,7 +80,12 @@ export class IdleCompactionScheduler {
     );
     const pct = (st.estimatedTokens / windowTokens) * 100;
     const grewEnough = st.estimatedTokens - st.lastCompactedTokens >= this.cfg.minGrowthTokens;
-    return pct >= this.cfg.capPercent || (grewEnough && pct >= 55);
+    if (pct >= this.cfg.capPercent) return true;
+    if (grewEnough && pct >= 55) {
+      const ttlIdleMs = Math.max(this.cfg.idleMs, this.handlers.getMinIdleMs?.(agentId) ?? 0);
+      return now - st.lastActivityAtMs >= ttlIdleMs;
+    }
+    return false;
   }
 
   async tick(now = Date.now()): Promise<string[]> {

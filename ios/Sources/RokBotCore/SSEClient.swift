@@ -384,12 +384,19 @@ public actor SSEStreamClient {
 
         let activeSession = session
         let request = req
+        let delegate = SSEChunkDelegate()
+        let task = activeSession.dataTask(with: request)
+        task.delegate = delegate
+        task.resume()
+        defer {
+            task.cancel()
+            delegate.cancel()
+        }
+
         let headerTimeoutNs = UInt64(max(1.0, headerTimeoutSeconds) * 1_000_000_000)
-        let (bytes, response): (URLSession.AsyncBytes, URLResponse) = try await withThrowingTaskGroup(
-            of: (URLSession.AsyncBytes, URLResponse).self
-        ) { group in
+        let response: URLResponse = try await withThrowingTaskGroup(of: URLResponse.self) { group in
             group.addTask {
-                try await activeSession.bytes(for: request)
+                try await delegate.waitForResponse()
             }
             group.addTask {
                 try await Task.sleep(nanoseconds: headerTimeoutNs)
@@ -419,43 +426,61 @@ public actor SSEStreamClient {
         lastActivityDate = Date()
         await emitState(.connected, for: gen)
 
+        let dataStream = delegate.makeDataStream()
         let watchdog = SilenceWatchdog(timeout: silenceTimeoutSeconds)
-        let bytesTask = Task {
-            try await self.consumeLines(from: bytes, watchdog: watchdog, generation: gen)
+        let readTask = Task {
+            try await self.consumeChunks(from: dataStream, watchdog: watchdog, generation: gen)
         }
         let watchdogTask = Task {
             let timedOut = await watchdog.waitForTimeout()
             if timedOut {
-                bytesTask.cancel()
+                task.cancel()
+                readTask.cancel()
             }
         }
 
         defer {
             isConnectedNow = false
-            bytesTask.cancel()
+            readTask.cancel()
             watchdogTask.cancel()
         }
 
-        try await bytesTask.value
+        try await readTask.value
     }
 
-    private func consumeLines(from bytes: URLSession.AsyncBytes, watchdog: SilenceWatchdog, generation gen: UInt64) async throws {
+    private func consumeChunks(
+        from stream: AsyncThrowingStream<Data, Error>,
+        watchdog: SilenceWatchdog,
+        generation gen: UInt64
+    ) async throws {
         var parser = SSELineParser()
         var lineBuffer = Data()
 
-        for try await byte in bytes {
+        for try await chunk in stream {
             if Task.isCancelled || streamGeneration != gen { throw CancellationError() }
+            if chunk.isEmpty { continue }
+            watchdog.touch()
+            lastActivityDate = Date()
 
-            if byte == 0x0A { // '\n'
-                watchdog.touch()
-                lastActivityDate = Date()
-                let line = String(data: lineBuffer, encoding: .utf8) ?? ""
-                lineBuffer.removeAll(keepingCapacity: true)
+            var startIdx = chunk.startIndex
+            let endIdx = chunk.endIndex
+            while startIdx < endIdx, let nlIdx = chunk[startIdx..<endIdx].firstIndex(of: 0x0A) {
+                let lineData: Data
+                if lineBuffer.isEmpty {
+                    lineData = Data(chunk[startIdx..<nlIdx])
+                } else {
+                    lineBuffer.append(contentsOf: chunk[startIdx..<nlIdx])
+                    lineData = lineBuffer
+                    lineBuffer.removeAll(keepingCapacity: true)
+                }
+                let line = String(data: lineData, encoding: .utf8) ?? ""
                 if let frame = parser.feed(line: line) {
                     await handleFrame(frame, generation: gen)
                 }
-            } else {
-                lineBuffer.append(byte)
+                startIdx = chunk.index(after: nlIdx)
+            }
+            if startIdx < endIdx {
+                lineBuffer.append(contentsOf: chunk[startIdx..<endIdx])
             }
         }
 
@@ -493,6 +518,153 @@ public actor SSEStreamClient {
             rawData: frame.data
         )
         await onEvent?(event)
+    }
+}
+
+private final class SSEChunkDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct State {
+        var response: URLResponse?
+        var responseError: Error?
+        var responseContinuation: CheckedContinuation<URLResponse, Error>?
+        var streamContinuation: AsyncThrowingStream<Data, Error>.Continuation?
+        var bufferedChunks: [Data] = []
+        var completed = false
+        var completionError: Error?
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    func waitForResponse() async throws -> URLResponse {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URLResponse, Error>) in
+                enum Action {
+                    case resumeValue(URLResponse)
+                    case resumeError(Error)
+                    case stored
+                }
+                let action: Action = lock.withLock { state in
+                    if let resp = state.response {
+                        return .resumeValue(resp)
+                    }
+                    if let err = state.responseError {
+                        return .resumeError(err)
+                    }
+                    if state.completed {
+                        return .resumeError(state.completionError ?? RokBotError.network("SSE closed before headers"))
+                    }
+                    state.responseContinuation = cont
+                    return .stored
+                }
+                switch action {
+                case .resumeValue(let resp):
+                    cont.resume(returning: resp)
+                case .resumeError(let err):
+                    cont.resume(throwing: err)
+                case .stored:
+                    break
+                }
+            }
+        } onCancel: {
+            cancel()
+        }
+    }
+
+    func makeDataStream() -> AsyncThrowingStream<Data, Error> {
+        AsyncThrowingStream { continuation in
+            let replay: ([Data], Bool, Error?) = lock.withLock { state in
+                state.streamContinuation = continuation
+                let chunks = state.bufferedChunks
+                state.bufferedChunks.removeAll(keepingCapacity: false)
+                return (chunks, state.completed, state.completionError)
+            }
+            for chunk in replay.0 {
+                continuation.yield(chunk)
+            }
+            if replay.1 {
+                if let err = replay.2 {
+                    continuation.finish(throwing: err)
+                } else {
+                    continuation.finish()
+                }
+            }
+            continuation.onTermination = { [weak self] _ in
+                self?.lock.withLock { state in
+                    state.streamContinuation = nil
+                }
+            }
+        }
+    }
+
+    func cancel() {
+        let pending: (CheckedContinuation<URLResponse, Error>?, AsyncThrowingStream<Data, Error>.Continuation?) = lock.withLock { state in
+            state.completed = true
+            let err = CancellationError()
+            state.responseError = state.responseError ?? err
+            state.completionError = state.completionError ?? err
+            let rCont = state.responseContinuation
+            let sCont = state.streamContinuation
+            state.responseContinuation = nil
+            state.streamContinuation = nil
+            state.bufferedChunks.removeAll(keepingCapacity: false)
+            return (rCont, sCont)
+        }
+        pending.0?.resume(throwing: CancellationError())
+        pending.1?.finish(throwing: CancellationError())
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        let cont: CheckedContinuation<URLResponse, Error>? = lock.withLock { state in
+            state.response = response
+            let c = state.responseContinuation
+            state.responseContinuation = nil
+            return c
+        }
+        cont?.resume(returning: response)
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !data.isEmpty else { return }
+        let cont: AsyncThrowingStream<Data, Error>.Continuation? = lock.withLock { state in
+            if let sCont = state.streamContinuation {
+                return sCont
+            }
+            if !state.completed {
+                state.bufferedChunks.append(data)
+            }
+            return nil
+        }
+        cont?.yield(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let pending: (CheckedContinuation<URLResponse, Error>?, AsyncThrowingStream<Data, Error>.Continuation?) = lock.withLock { state in
+            state.completed = true
+            state.completionError = error
+            if state.response == nil && state.responseError == nil {
+                state.responseError = error ?? RokBotError.network("SSE closed before headers")
+            }
+            let rCont = state.responseContinuation
+            let sCont = state.streamContinuation
+            state.responseContinuation = nil
+            state.streamContinuation = nil
+            return (rCont, sCont)
+        }
+        if let rCont = pending.0 {
+            rCont.resume(throwing: error ?? RokBotError.network("SSE closed before headers"))
+        }
+        if let sCont = pending.1 {
+            if let error {
+                sCont.finish(throwing: error)
+            } else {
+                sCont.finish()
+            }
+        }
     }
 }
 

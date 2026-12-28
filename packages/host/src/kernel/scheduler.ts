@@ -328,16 +328,46 @@ function formatPayloadContextSummary(ctx?: AutomationTriggerPayloadContext | str
   return text;
 }
 
+export const DEFAULT_AUTOMATION_RUN_TIMEOUT_MS = 15 * 60_000;
+
+interface InFlightAutomationRun {
+  runId: string;
+  automationId: string;
+  agentId: string;
+  name: string;
+  trigger: string;
+  startedAtMs: number;
+  settled: boolean;
+}
+
 export type AutomationTriggerFn = (agentId: string, prompt: string, automationId: string) => Promise<string | void>;
+
+function normalizeRunTimeoutMs(timeoutMs?: number): number {
+  if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    return Math.max(1, Math.floor(timeoutMs));
+  }
+  return DEFAULT_AUTOMATION_RUN_TIMEOUT_MS;
+}
 
 export class AutomationScheduler {
   private timer: NodeJS.Timeout | null = null;
   private triggerFn: AutomationTriggerFn | null = null;
+  private runTimeoutMs: number;
+  private readonly inFlightRuns = new Map<string, Map<string, InFlightAutomationRun>>();
+  private readonly latestRunIdByAutomation = new Map<string, string>();
+  private readonly pendingLatestOutcome = new Map<string, { runId: string; status: 'ok' | 'error'; startedAtMs: number }>();
 
   constructor(
     private readonly db: HostDatabase,
     private readonly bus: EventBus,
-  ) {}
+    opts: { runTimeoutMs?: number } = {},
+  ) {
+    this.runTimeoutMs = normalizeRunTimeoutMs(opts.runTimeoutMs);
+  }
+
+  setRunTimeoutMs(timeoutMs: number): void {
+    this.runTimeoutMs = normalizeRunTimeoutMs(timeoutMs);
+  }
 
   setTriggerHandler(fn: AutomationTriggerFn): void {
     this.triggerFn = fn;
@@ -346,6 +376,7 @@ export class AutomationScheduler {
   start(intervalMs = 15_000): void {
     if (this.timer) return;
     this.backfillMissingNextRuns();
+    this.recoverOrphanedRunsOnStartup();
     this.timer = setInterval(() => {
       void this.tick();
     }, intervalMs);
@@ -376,21 +407,264 @@ export class AutomationScheduler {
     }
   }
 
+  private hasInFlightRun(automationId: string): boolean {
+    const runs = this.inFlightRuns.get(automationId);
+    return Boolean(runs && runs.size > 0);
+  }
+
+  private registerInFlightRun(run: InFlightAutomationRun): void {
+    let bucket = this.inFlightRuns.get(run.automationId);
+    if (!bucket) {
+      bucket = new Map();
+      this.inFlightRuns.set(run.automationId, bucket);
+    }
+    bucket.set(run.runId, run);
+    this.latestRunIdByAutomation.set(run.automationId, run.runId);
+    this.pendingLatestOutcome.delete(run.automationId);
+  }
+
+  private releaseInFlightRun(run: InFlightAutomationRun): boolean {
+    if (run.settled) return false;
+    run.settled = true;
+    const bucket = this.inFlightRuns.get(run.automationId);
+    if (bucket) {
+      bucket.delete(run.runId);
+      if (bucket.size === 0) this.inFlightRuns.delete(run.automationId);
+    }
+    return true;
+  }
+
+  private settleInFlightRun(
+    run: InFlightAutomationRun,
+    outcome: { status: 'succeeded' | 'failed'; errMsg?: string; outputPreview?: string; finishedAtMs?: number },
+  ): boolean {
+    if (!this.releaseInFlightRun(run)) return false;
+    const finishedAtMs = outcome.finishedAtMs ?? Date.now();
+    this.finishRun(
+      run.runId,
+      run.automationId,
+      run.agentId,
+      run.name,
+      run.startedAtMs,
+      outcome.status,
+      outcome.errMsg,
+      outcome.outputPreview,
+      run.trigger,
+      finishedAtMs,
+    );
+    const nextAutoStatus: 'ok' | 'error' = outcome.status === 'succeeded' ? 'ok' : 'error';
+    const latestRunId = this.latestRunIdByAutomation.get(run.automationId);
+    if (this.hasInFlightRun(run.automationId)) {
+      if (latestRunId === run.runId) {
+        this.pendingLatestOutcome.set(run.automationId, {
+          runId: run.runId,
+          status: nextAutoStatus,
+          startedAtMs: run.startedAtMs,
+        });
+      }
+      return true;
+    }
+
+    let finalOutcome: { status: 'ok' | 'error'; lastRunAt: number } | null = null;
+    if (latestRunId === run.runId) {
+      this.pendingLatestOutcome.delete(run.automationId);
+      finalOutcome = { status: nextAutoStatus, lastRunAt: run.startedAtMs };
+    } else {
+      const pending = this.pendingLatestOutcome.get(run.automationId);
+      if (pending && pending.runId === latestRunId) {
+        this.pendingLatestOutcome.delete(run.automationId);
+        finalOutcome = { status: pending.status, lastRunAt: pending.startedAtMs };
+      }
+    }
+
+    if (finalOutcome && this.db.db.open) {
+      try {
+        this.db.db
+          .prepare('UPDATE automations SET last_status = ?, updated_at_ms = ? WHERE id = ?')
+          .run(finalOutcome.status, finishedAtMs, run.automationId);
+        this.bus.publish(
+          'automations',
+          {
+            agentId: run.agentId,
+            automationId: run.automationId,
+            lastRunAt: finalOutcome.lastRunAt,
+            lastStatus: finalOutcome.status,
+          },
+          { agentId: run.agentId },
+        );
+      } catch {
+        // ignore if DB closed or row deleted concurrently
+      }
+    }
+    return true;
+  }
+
+  private isRunTrackedInMemory(automationId: string, runId: string): boolean {
+    return Boolean(this.inFlightRuns.get(automationId)?.has(runId));
+  }
+
+  private recoverOrphanedRunsOnStartup(now = Date.now()): void {
+    if (!this.db.db.open) return;
+    try {
+      const rows = this.db.db
+        .prepare(
+          `SELECT r.id, r.automation_id, r.agent_id, r.trigger, r.started_at_ms,
+                  a.name AS automation_name, a.last_run_at_ms
+           FROM automation_runs r
+           LEFT JOIN automations a ON a.id = r.automation_id
+           WHERE r.status = 'running'`,
+        )
+        .all() as Array<{
+        id: string;
+        automation_id: string;
+        agent_id: string;
+        trigger: string | null;
+        started_at_ms: number;
+        automation_name: string | null;
+        last_run_at_ms: number | null;
+      }>;
+      for (const row of rows) {
+        const runId = String(row.id);
+        const automationId = String(row.automation_id);
+        if (this.isRunTrackedInMemory(automationId, runId)) continue;
+        const agentId = String(row.agent_id);
+        const name = row.automation_name ? String(row.automation_name) : 'Routine';
+        const trigger = row.trigger ? String(row.trigger) : 'cron';
+        const startedAtMs = Number(row.started_at_ms);
+        const finished = this.finishRun(
+          runId,
+          automationId,
+          agentId,
+          name,
+          startedAtMs,
+          'failed',
+          'Host restarted before routine run completed',
+          undefined,
+          trigger,
+          now,
+        );
+        if (finished && !this.hasInFlightRun(automationId) && this.db.db.open) {
+          const upd = this.db.db
+            .prepare("UPDATE automations SET last_status = 'error', updated_at_ms = ? WHERE id = ? AND last_status = 'running'")
+            .run(now, automationId);
+          if (upd.changes > 0) {
+            this.bus.publish(
+              'automations',
+              {
+                agentId,
+                automationId,
+                lastRunAt: row.last_run_at_ms !== null && row.last_run_at_ms !== undefined ? Number(row.last_run_at_ms) : startedAtMs,
+                lastStatus: 'error',
+              },
+              { agentId },
+            );
+          }
+        }
+      }
+    } catch {
+      // best-effort startup recovery
+    }
+  }
+
+  private sweepStaleRunsInternal(now = Date.now()): { timedOutCount: number; timedOutAutomationIds: Set<string> } {
+    const timedOutAutomationIds = new Set<string>();
+    let timedOutCount = 0;
+    const timeoutErr = `Routine run timed out after ${Math.round(this.runTimeoutMs / 1000)}s`;
+    const cutoffMs = now - this.runTimeoutMs;
+
+    // 1. Sweep tracked in-memory runs past timeout.
+    const expiredRuns: InFlightAutomationRun[] = [];
+    for (const bucket of this.inFlightRuns.values()) {
+      for (const run of bucket.values()) {
+        if (!run.settled && now - run.startedAtMs >= this.runTimeoutMs) {
+          expiredRuns.push(run);
+        }
+      }
+    }
+    for (const run of expiredRuns) {
+      if (this.settleInFlightRun(run, { status: 'failed', errMsg: timeoutErr, finishedAtMs: now })) {
+        timedOutCount += 1;
+        timedOutAutomationIds.add(run.automationId);
+      }
+    }
+
+    // 2. Sweep stale DB-only 'running' rows not tracked in memory.
+    if (!this.db.db.open) return { timedOutCount, timedOutAutomationIds };
+    try {
+      const staleRows = this.db.db
+        .prepare(
+          `SELECT r.id, r.automation_id, r.agent_id, r.trigger, r.started_at_ms,
+                  a.name AS automation_name, a.last_run_at_ms
+           FROM automation_runs r
+           LEFT JOIN automations a ON a.id = r.automation_id
+           WHERE r.status = 'running' AND r.started_at_ms <= ?`,
+        )
+        .all(cutoffMs) as Array<{
+        id: string;
+        automation_id: string;
+        agent_id: string;
+        trigger: string | null;
+        started_at_ms: number;
+        automation_name: string | null;
+        last_run_at_ms: number | null;
+      }>;
+      for (const row of staleRows) {
+        const runId = String(row.id);
+        const automationId = String(row.automation_id);
+        if (this.isRunTrackedInMemory(automationId, runId)) continue;
+        const agentId = String(row.agent_id);
+        const name = row.automation_name ? String(row.automation_name) : 'Routine';
+        const trigger = row.trigger ? String(row.trigger) : 'cron';
+        const startedAtMs = Number(row.started_at_ms);
+        const finished = this.finishRun(
+          runId,
+          automationId,
+          agentId,
+          name,
+          startedAtMs,
+          'failed',
+          timeoutErr,
+          undefined,
+          trigger,
+          now,
+        );
+        if (finished) {
+          timedOutCount += 1;
+          timedOutAutomationIds.add(automationId);
+          if (!this.hasInFlightRun(automationId) && this.db.db.open) {
+            const upd = this.db.db
+              .prepare("UPDATE automations SET last_status = 'error', updated_at_ms = ? WHERE id = ? AND last_status = 'running'")
+              .run(now, automationId);
+            if (upd.changes > 0) {
+              this.bus.publish(
+                'automations',
+                {
+                  agentId,
+                  automationId,
+                  lastRunAt: row.last_run_at_ms !== null && row.last_run_at_ms !== undefined ? Number(row.last_run_at_ms) : startedAtMs,
+                  lastStatus: 'error',
+                },
+                { agentId },
+              );
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore concurrent close
+    }
+
+    return { timedOutCount, timedOutAutomationIds };
+  }
+
+  sweepStaleRuns(now = Date.now()): number {
+    return this.sweepStaleRunsInternal(now).timedOutCount;
+  }
+
   stop(): void {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
-    }
-  }
-
-  private updateLastStatus(automationId: string, status: 'ok' | 'error' | 'running'): void {
-    if (!this.db.db.open) return;
-    try {
-      this.db.db
-        .prepare('UPDATE automations SET last_status = ?, updated_at_ms = ? WHERE id = ?')
-        .run(status, Date.now(), automationId);
-    } catch {
-      // ignore if DB closed or row deleted concurrently
     }
   }
 
@@ -421,18 +695,21 @@ export class AutomationScheduler {
     errMsg?: string,
     outputPreview?: string,
     trigger?: string,
-  ): void {
-    if (!this.db.db.open) return;
-    const finishedAtMs = Date.now();
+    finishedAtMs = Date.now(),
+  ): boolean {
+    if (!this.db.db.open) return false;
     const durationMs = Math.max(0, finishedAtMs - startedAtMs);
     const cleanPreview =
       typeof outputPreview === 'string' && outputPreview.trim()
         ? outputPreview.trim().replace(/\s+/g, ' ').slice(0, 240)
         : '';
     try {
-      this.db.db
-        .prepare('UPDATE automation_runs SET status = ?, finished_at_ms = ?, duration_ms = ?, error = ?, output_preview = ? WHERE id = ?')
+      const res = this.db.db
+        .prepare(
+          "UPDATE automation_runs SET status = ?, finished_at_ms = ?, duration_ms = ?, error = ?, output_preview = ? WHERE id = ? AND status = 'running'",
+        )
         .run(status, finishedAtMs, durationMs, errMsg ?? null, cleanPreview, runId);
+      if (res.changes === 0) return false;
       const ag = this.db.getAgentRecord(agentId);
       if (status === 'failed' && ag) {
         this.db.addTray({
@@ -475,8 +752,10 @@ export class AutomationScheduler {
           { ownerUserId: ag.ownerUserId, agentId },
         );
       }
+      return true;
     } catch {
       // ignore concurrent DB cleanup
+      return false;
     }
   }
 
@@ -508,6 +787,8 @@ export class AutomationScheduler {
   }
 
   async tick(now = Date.now()): Promise<number> {
+    if (!this.db.db.open) return 0;
+    const { timedOutAutomationIds } = this.sweepStaleRunsInternal(now);
     const due = this.db.db
       .prepare(
         `SELECT * FROM automations
@@ -527,6 +808,12 @@ export class AutomationScheduler {
       const timeZone = row.time_zone ? String(row.time_zone) : null;
       const prompt = String(row.prompt);
       const nextRunAtMs = computeNextCronRunMs(cron, now, timeZone);
+      if (this.hasInFlightRun(id) || timedOutAutomationIds.has(id)) {
+        this.db.db
+          .prepare('UPDATE automations SET next_run_at_ms = ?, updated_at_ms = ? WHERE id = ?')
+          .run(nextRunAtMs, now, id);
+        continue;
+      }
       this.db.db
         .prepare('UPDATE automations SET last_run_at_ms = ?, next_run_at_ms = ?, last_status = ?, updated_at_ms = ? WHERE id = ?')
         .run(now, nextRunAtMs, this.triggerFn ? 'running' : 'ok', now, id);
@@ -538,14 +825,34 @@ export class AutomationScheduler {
       );
       ran++;
       if (this.triggerFn) {
-        void this.triggerFn(agentId, prompt, id).then(
+        const run: InFlightAutomationRun = {
+          runId,
+          automationId: id,
+          agentId,
+          name,
+          trigger: 'cron',
+          startedAtMs: now,
+          settled: false,
+        };
+        this.registerInFlightRun(run);
+        let triggerPromise: Promise<string | void>;
+        try {
+          triggerPromise = Promise.resolve(this.triggerFn(agentId, prompt, id));
+        } catch (err) {
+          triggerPromise = Promise.reject(err);
+        }
+        void triggerPromise.then(
           (preview) => {
-            this.updateLastStatus(id, 'ok');
-            this.finishRun(runId, id, agentId, name, now, 'succeeded', undefined, typeof preview === 'string' ? preview : undefined, 'cron');
+            this.settleInFlightRun(run, {
+              status: 'succeeded',
+              outputPreview: typeof preview === 'string' ? preview : undefined,
+            });
           },
           (err) => {
-            this.updateLastStatus(id, 'error');
-            this.finishRun(runId, id, agentId, name, now, 'failed', err instanceof Error ? err.message : String(err), undefined, 'cron');
+            this.settleInFlightRun(run, {
+              status: 'failed',
+              errMsg: err instanceof Error ? err.message : String(err),
+            });
           },
         );
       }
@@ -789,6 +1096,9 @@ export class AutomationScheduler {
     });
     const res = tx();
     if (res.changes > 0) {
+      this.inFlightRuns.delete(automationId);
+      this.latestRunIdByAutomation.delete(automationId);
+      this.pendingLatestOutcome.delete(automationId);
       this.bus.publish('automations', { agentId, automationId, deleted: true }, { agentId });
       return true;
     }
@@ -923,26 +1233,45 @@ export class AutomationScheduler {
     this.bus.publish('automations', { agentId, automationId, lastRunAt: now, lastStatus: initialStatus }, { agentId });
 
     if (this.triggerFn) {
+      const run: InFlightAutomationRun = {
+        runId,
+        automationId,
+        agentId,
+        name: auto.name,
+        trigger: trig,
+        startedAtMs: now,
+        settled: false,
+      };
+      this.registerInFlightRun(run);
+      let triggerPromise: Promise<string | void>;
       try {
-        const preview = await this.triggerFn(agentId, effectivePrompt, automationId);
-        this.updateLastStatus(automationId, 'ok');
-        this.finishRun(
-          runId,
-          automationId,
-          agentId,
-          auto.name,
-          now,
-          'succeeded',
-          undefined,
-          typeof preview === 'string' ? preview : undefined,
-          trig,
-        );
-        this.bus.publish('automations', { agentId, automationId, lastRunAt: now, lastStatus: 'ok' }, { agentId });
+        triggerPromise = Promise.resolve(this.triggerFn(agentId, effectivePrompt, automationId));
       } catch (err) {
-        this.updateLastStatus(automationId, 'error');
-        this.finishRun(runId, automationId, agentId, auto.name, now, 'failed', err instanceof Error ? err.message : String(err), undefined, trig);
-        this.bus.publish('automations', { agentId, automationId, lastRunAt: now, lastStatus: 'error' }, { agentId });
+        triggerPromise = Promise.reject(err);
+      }
+      // Prevent unhandled rejections if the underlying trigger rejects after a timeout settles the race.
+      triggerPromise.catch(() => {});
+      let timeoutHandle: NodeJS.Timeout | null = null;
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(() => {
+          reject(new Error(`Routine run timed out after ${Math.round(this.runTimeoutMs / 1000)}s`));
+        }, this.runTimeoutMs);
+        timeoutHandle.unref?.();
+      });
+      try {
+        const preview = await Promise.race([triggerPromise, timeoutPromise]);
+        this.settleInFlightRun(run, {
+          status: 'succeeded',
+          outputPreview: typeof preview === 'string' ? preview : undefined,
+        });
+      } catch (err) {
+        this.settleInFlightRun(run, {
+          status: 'failed',
+          errMsg: err instanceof Error ? err.message : String(err),
+        });
         throw err;
+      } finally {
+        if (timeoutHandle) clearTimeout(timeoutHandle);
       }
     } else if (trig === 'webhook') {
       const ag = this.db.getAgentRecord(agentId);

@@ -32,6 +32,7 @@ import { CUA_DRIVER_TOOLS } from '../connectors/catalog.js';
 import type { ComposioGatewayManager } from '../connectors/composio.js';
 import type { ConnectorsManager } from '../connectors/manager.js';
 import type { OAuthPkceManager } from '../connectors/oauth.js';
+import { resolveModelCapabilities } from '../kernel/providers/model-policy.js';
 import { handleConnectorRoutes } from '../connectors/routes.js';
 import { getPluginEngine } from '../plugins/engine.js';
 import { ProactiveEngine, resolveEffectiveProactiveCallEnabled } from '../kernel/proactive.js';
@@ -811,7 +812,16 @@ export async function handleLocalRoute(
         ...(isAdminViewer && typeof prov?.oauthExpiresAtMs === 'number'
           ? { oauthExpiresAtMs: prov.oauthExpiresAtMs }
           : {}),
-        ...(pr.efforts ? { efforts: pr.efforts } : { efforts: ['default', 'low', 'medium', 'high'] as EffortLevel[] }),
+        ...(pr.efforts && pr.efforts.length > 0
+          ? { efforts: pr.efforts }
+          : (() => {
+              const inferred = resolveModelCapabilities(pr.model).efforts;
+              return {
+                efforts: (inferred.length > 0
+                  ? ['default', ...inferred]
+                  : ['default', 'low', 'medium', 'high']) as EffortLevel[],
+              };
+            })()),
         ...(pr.contextWindowTokens !== undefined ? { contextWindowTokens: pr.contextWindowTokens } : {}),
         ...(pr.summaryThresholdTokens !== undefined ? { summaryThresholdTokens: pr.summaryThresholdTokens } : {}),
       };
@@ -2480,7 +2490,7 @@ export async function handleLocalRoute(
     }
     const comp = deps.cuaRelay.getComputer(compId);
     if (!comp) throw notFound(`computer not found: ${compId}`);
-    if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
+    if (auth.user.role !== 'admin' && (!comp.userId || comp.userId !== auth.user.id)) {
       throw forbidden('access denied to computer');
     }
     const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
@@ -2500,7 +2510,7 @@ export async function handleLocalRoute(
     }
     const comp = deps.cuaRelay.getComputer(compId);
     if (!comp) throw notFound(`computer not found: ${compId}`);
-    if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
+    if (auth.user.role !== 'admin' && (!comp.userId || comp.userId !== auth.user.id)) {
       throw forbidden('access denied to computer');
     }
     sendJson(res, 200, deps.cuaRelay.resetEmergencyStopComputer(compId));
@@ -2521,7 +2531,7 @@ export async function handleLocalRoute(
     }
     const comp = deps.cuaRelay.getComputer(compId);
     if (!comp) throw notFound(`computer not found: ${compId}`);
-    if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
+    if (auth.user.role !== 'admin' && (!comp.userId || comp.userId !== auth.user.id)) {
       throw forbidden('access denied to computer');
     }
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
@@ -2550,7 +2560,7 @@ export async function handleLocalRoute(
     const compId = decodeURIComponent(cuaPendingMatch[1]!);
     const comp = deps.cuaRelay.getComputer(compId);
     if (!comp) throw notFound(`computer not found: ${compId}`);
-    if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
+    if (auth.user.role !== 'admin' && (!comp.userId || comp.userId !== auth.user.id)) {
       throw forbidden('access denied to computer');
     }
     const rawWait = Number(url.searchParams.get('waitMs') ?? 0);
@@ -2578,7 +2588,7 @@ export async function handleLocalRoute(
     const compId = decodeURIComponent(cuaResultMatch[1]!);
     const comp = deps.cuaRelay.getComputer(compId);
     if (!comp) throw notFound(`computer not found: ${compId}`);
-    if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
+    if (auth.user.role !== 'admin' && (!comp.userId || comp.userId !== auth.user.id)) {
       throw forbidden('access denied to computer');
     }
     const body = (await readJson(req, 16 * 1024 * 1024)) as Record<string, unknown>;
@@ -2613,7 +2623,7 @@ export async function handleLocalRoute(
     }
     const comp = deps.cuaRelay.getComputer(compId);
     if (!comp) throw notFound(`computer not found: ${compId}`);
-    if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
+    if (auth.user.role !== 'admin' && (!comp.userId || comp.userId !== auth.user.id)) {
       throw forbidden('access denied to computer');
     }
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
@@ -4188,6 +4198,24 @@ export async function handleLocalRoute(
             throw badRequest(`unknown fallback profileId: ${fb.profileId}`);
           }
         }
+        if (auth.user.role !== 'admin') {
+          const quota = deps.db.getUserQuota(auth.user.id);
+          if (!quota.enabled) {
+            throw forbidden('account model usage is disabled by administrator');
+          }
+          const checkProfileAllowed = (pid: string) => {
+            const prof = cfg.profiles.find((p) => p.id === pid);
+            if (!prof) return;
+            if (quota.allowedProfileIds && quota.allowedProfileIds.length > 0 && !quota.allowedProfileIds.includes(pid)) {
+              throw forbidden(`model profile "${pid}" is not permitted for this account`);
+            }
+            if (quota.allowedProviderIds && quota.allowedProviderIds.length > 0 && !quota.allowedProviderIds.includes(prof.providerId)) {
+              throw forbidden(`model provider "${prof.providerId}" is not permitted for this account`);
+            }
+          };
+          if (profileId !== null) checkProfileAllowed(profileId);
+          for (const fb of fallbacks) checkProfileAllowed(fb.profileId);
+        }
         cfg.botRoutes = cfg.botRoutes ?? {};
         if (profileId === null) {
           delete cfg.botRoutes[agentId];
@@ -4269,6 +4297,23 @@ export async function handleLocalRoute(
       const mutated = deps.db.mutateModelConfig<ScenarioRoute | null>((cfg) => {
         if (profileId !== null && !cfg.profiles.some((p) => p.id === profileId)) {
           throw badRequest(`unknown profileId: ${profileId}`);
+        }
+        if (auth.user.role !== 'admin') {
+          const quota = deps.db.getUserQuota(auth.user.id);
+          if (!quota.enabled) {
+            throw forbidden('account model usage is disabled by administrator');
+          }
+          if (profileId !== null) {
+            const prof = cfg.profiles.find((p) => p.id === profileId);
+            if (prof) {
+              if (quota.allowedProfileIds && quota.allowedProfileIds.length > 0 && !quota.allowedProfileIds.includes(profileId)) {
+                throw forbidden(`model profile "${profileId}" is not permitted for this account`);
+              }
+              if (quota.allowedProviderIds && quota.allowedProviderIds.length > 0 && !quota.allowedProviderIds.includes(prof.providerId)) {
+                throw forbidden(`model provider "${prof.providerId}" is not permitted for this account`);
+              }
+            }
+          }
         }
         cfg.botVoiceRoutes = cfg.botVoiceRoutes ?? {};
         if (profileId === null) {

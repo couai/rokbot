@@ -1190,6 +1190,17 @@ export class CuaDriver {
           }
           const step = rawActions[i]!;
           const stepAction = normalizeActionName(String(step.action ?? step.tool ?? ''));
+          if (!CUA_BATCH_ALLOWED_TOOLS.has(stepAction)) {
+            stepResults.push({
+              index: i,
+              action: stepAction,
+              ok: false,
+              error: `Tool not allowed in computer_act: ${stepAction}`,
+            });
+            stoppedReason = 'step_error';
+            stoppedAtStep = i;
+            break;
+          }
           lastStepAction = stepAction;
           lastStepSlept = false;
           const intent =

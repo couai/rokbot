@@ -15,6 +15,7 @@ export interface AgentPlanRecord {
 export const PLAN_MUTATING_TOOLS: ReadonlySet<string> = new Set([
   'box_write_file',
   'box_edit_file',
+  'box_apply_patch',
   'box_mkdir',
   'box_exec',
   'await_shell',
@@ -138,6 +139,10 @@ export class PlanModeManager {
       const action = String(args?.action ?? '');
       const readOnly = !Array.isArray(args?.actions) && ['screen', 'windows', 'active_window', 'ui_tree'].includes(action);
       return !readOnly;
+    }
+    if (toolName === 'computer_window') {
+      const action = String(args?.action ?? 'list').toLowerCase();
+      return !['list', 'get', 'active', 'info'].includes(action);
     }
     return false;
   }

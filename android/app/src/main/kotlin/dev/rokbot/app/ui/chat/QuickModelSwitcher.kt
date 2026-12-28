@@ -381,6 +381,8 @@ fun formatEffortLabel(effort: String, isZh: Boolean): String = when (effort.lowe
     "high" -> if (isZh) "高" else "High"
     "xhigh" -> if (isZh) "极高" else "XHigh"
     "max" -> if (isZh) "最大" else "Max"
+    "ultra" -> if (isZh) "超高" else "Ultra"
+    "persistent" -> if (isZh) "持久" else "Persistent"
     else -> effort
 }
 

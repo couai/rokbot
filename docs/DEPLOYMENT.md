@@ -61,6 +61,13 @@ docker compose up -d --build
 - 始终拦截 `/proc`、`/sys`、`/dev`、`/etc/shadow`、`/etc/gshadow`、`/etc/sudoers`、`/run/boxd`。
 - 完整文件系统访问（`hostFullFs`）与宿主机 GUI 控制（`hostGuiEnabled`）默认关闭，需在管理后台显式开启；noVNC 需自备外部 `hostVncUrl`。
 
+#### 每 Bot 工作目录（`workspaceDir`）与 Shell 沙箱
+
+- 显式 `workspaceDir`（Admin UI → Execution → Bot Workspace Override，或 `PUT /admin/api/bots/:id/box`）将该 Bot 的**文件工具**（`box_read_file` / `box_write_file` / `box_grep` 等）与 shell 默认 `cwd` 限制在该目录内（外加该 Bot 自己的 `host-home` 与 `os.tmpdir()`）。
+- **Shell 隔离依赖操作系统沙箱**：必须设置 `ROKBOT_HOST_SANDBOX=workspace-write`（Linux 用 `bwrap`，macOS 用 Seatbelt）。未设置时（默认 `off`），`box_exec` 仍可读写 `workspaceDir` 之外的文件（包括共享根目录），而同样的路径用文件工具访问会返回 403。
+- 即使开启 `workspace-write`，`bwrap` 以 `--ro-bind / /` 启动：**读取**共享目录仍然可行，只拦截**写入**（`Read-only file system`）；`os.tmpdir()` 始终以可写方式 bind，`/tmp` 下仍可写。
+- 前台与后台 `box_exec`（包括 `background: true`）都会被 `wrapCommandWithOsSandbox` 包进操作系统沙箱，因此**两者**同样受 `ROKBOT_HOST_SANDBOX=workspace-write` 与 `workspaceDir` 约束。
+
 #### 宿主机模式开启实时桌面（noVNC + 服务端免弹窗自动鉴权）
 
 1. **仅在本机回环启动 `websockify` + `noVNC`**（切勿绑定 `0.0.0.0`，让所有外部访问都经过 Host 的 `/vnc/desktop/...` 票据鉴权）：

@@ -336,7 +336,12 @@ final class LiveActivityController {
                         toolName: agent.pendingAction?.kind.rawValue ?? (prog?.planStatus == "awaiting_approval" ? "plan" : "approval"),
                         summary: summary
                     ),
-                    startedAtMs: Int64((agent.pendingAction?.since ?? (Double(nowMs) / 1000.0)) * 1000.0),
+                    startedAtMs: {
+                        if let raw = agent.pendingAction?.since, raw > 0 {
+                            return raw > 10_000_000_000 ? Int64(raw) : Int64(raw * 1000.0)
+                        }
+                        return nowMs
+                    }(),
                     updatedAtMs: nowMs,
                     deepLink: RokBotLiveActivityFormatter.deepLink(for: agent.id)
                 )

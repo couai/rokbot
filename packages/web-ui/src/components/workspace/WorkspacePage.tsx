@@ -640,31 +640,44 @@ export const WorkspacePage: React.FC = () => {
   }, [openSettings, selectAgent, selectedAgentId, setNewBotOpen, setNewGroupOpen, setSearchOpen, setShortcutsOpen, toggleRightPanel, toggleSidebarCollapsed]);
 
   // Sidebar resize handle & Right Stage resize handle (enforcing min chat width 424px)
-  const effectiveSidebarWidth = sidebarCollapsed ? 88 : sidebarWidth;
-  const maxAllowedRightWidth = Math.max(300, width - effectiveSidebarWidth - 424);
+  const MIN_SIDEBAR_WIDTH = 220;
+  const MAX_SIDEBAR_WIDTH = 360;
+  const MIN_CHAT_WIDTH = 424;
+  const maxAllowedSidebarWidth = Math.max(
+    MIN_SIDEBAR_WIDTH,
+    Math.min(MAX_SIDEBAR_WIDTH, width - MIN_CHAT_WIDTH),
+  );
+  const effectiveSidebarWidth = sidebarCollapsed
+    ? 88
+    : Math.min(sidebarWidth, maxAllowedSidebarWidth);
+  const maxAllowedRightWidth = Math.max(300, width - effectiveSidebarWidth - MIN_CHAT_WIDTH);
   const clampedRightPanelWidth = Math.min(rightPanelWidth, maxAllowedRightWidth);
 
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
     const COLLAPSE_THRESHOLD = 175;
-    const EXPAND_MIN_WIDTH = 220;
+    const EXPAND_MIN_WIDTH = MIN_SIDEBAR_WIDTH;
     const startX = e.clientX;
     let currentlyCollapsed = useUiStore.getState().sidebarCollapsed;
-    const startW = currentlyCollapsed ? 88 : sidebarWidth;
+    const startW = currentlyCollapsed ? 88 : effectiveSidebarWidth;
     let latestX = startX;
     let rafId = 0;
     const flush = () => {
       rafId = 0;
       const candidate = startW + (latestX - startX);
+      const maxAllowed = Math.max(
+        EXPAND_MIN_WIDTH,
+        Math.min(MAX_SIDEBAR_WIDTH, window.innerWidth - MIN_CHAT_WIDTH),
+      );
       if (!currentlyCollapsed && candidate < COLLAPSE_THRESHOLD) {
         currentlyCollapsed = true;
         setSidebarCollapsed(true);
       } else if (currentlyCollapsed && candidate >= COLLAPSE_THRESHOLD) {
         currentlyCollapsed = false;
         setSidebarCollapsed(false);
-        setSidebarWidth(Math.max(EXPAND_MIN_WIDTH, candidate));
+        setSidebarWidth(Math.min(Math.max(EXPAND_MIN_WIDTH, candidate), maxAllowed));
       } else if (!currentlyCollapsed) {
-        setSidebarWidth(candidate);
+        setSidebarWidth(Math.min(candidate, maxAllowed));
       }
     };
     const onMove = (ev: MouseEvent) => {
@@ -1020,23 +1033,24 @@ export const WorkspacePage: React.FC = () => {
           );
         })() : (
           <>
-            <div style={{ width: isExpanded ? effectiveSidebarWidth : sidebarCollapsed ? 88 : 280 }} className="h-full shrink-0">
+            <div data-testid="sidebar-pane" style={{ width: effectiveSidebarWidth }} className="h-full shrink-0">
               <Sidebar />
             </div>
-            {isExpanded && (
-              <div
-                data-testid="sidebar-resize-handle"
-                role="separator"
-                aria-orientation="vertical"
-                aria-label={bi('拖拽调整侧边栏宽度，拖窄自动收起', 'Drag to resize sidebar; drag narrow to collapse', lang)}
-                title={bi('拖拽调整宽度，拖窄自动收起（双击切换）', 'Drag to resize; drag narrow to collapse (double-click to toggle)', lang)}
-                onMouseDown={startResize}
-                onDoubleClick={() => toggleSidebarCollapsed()}
-                className="w-1.5 -ml-[1px] cursor-col-resize hover:bg-[var(--rok-blue-accent)]/35 active:bg-[var(--rok-blue-accent)]/55 transition-colors shrink-0 z-20"
-              />
-            )}
+            <div
+              data-testid="sidebar-resize-handle"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label={bi('拖拽调整侧边栏宽度，拖窄自动收起', 'Drag to resize sidebar; drag narrow to collapse', lang)}
+              title={bi('拖拽调整宽度，拖窄自动收起（双击切换）', 'Drag to resize; drag narrow to collapse (double-click to toggle)', lang)}
+              onMouseDown={startResize}
+              onDoubleClick={() => toggleSidebarCollapsed()}
+              className="w-1.5 -ml-[1px] cursor-col-resize hover:bg-[var(--rok-blue-accent)]/35 active:bg-[var(--rok-blue-accent)]/55 transition-colors shrink-0 z-20"
+            />
 
-            <div className="flex-1 min-w-[424px] h-full flex relative">
+            <div
+              data-testid="workspace-chat-column"
+              className={`flex-1 ${isExpanded ? 'min-w-[424px]' : 'min-w-0'} h-full flex relative`}
+            >
               <div className={`flex-1 min-w-0 h-full flex ${workspaceMode === 'workbench' ? 'hidden' : 'flex'}`}>
                 <ChatPane />
               </div>

@@ -1,6 +1,16 @@
+import { createHash } from 'node:crypto';
 import type { ConnectorsManager } from '../connectors/manager.js';
 import type { HostDatabase } from '../storage/db.js';
 import type { ModelRouter } from './router.js';
+import { buildActionSignature } from './tools.js';
+
+export interface AutoReviewCacheEntry {
+  classification: AutoReviewClassification;
+  expiresAtMs: number;
+}
+
+const AUTO_REVIEW_ALLOW_CACHE_TTL_MS = 60_000;
+const AUTO_REVIEW_ALLOW_CACHE_MAX_ENTRIES = 256;
 
 /**
  * Cleanroom Auto-Review Classifier (`classifyAutoReviewAction`).
@@ -374,6 +384,7 @@ export async function classifyAutoReviewAction(params: {
   args: Record<string, unknown>;
   purpose?: string;
   signal?: AbortSignal;
+  cache?: Map<string, AutoReviewCacheEntry>;
 }): Promise<AutoReviewClassification> {
   // 1) Deterministic high-risk command guardrails ALWAYS run before any allow rule
   //    (admin-only override via host_settings.highRiskCommandApprovalEnabled; members cannot opt out).
@@ -434,6 +445,32 @@ export async function classifyAutoReviewAction(params: {
     ...(params.purpose ? { purpose: params.purpose } : {}),
   };
   if (instr?.isEnabled && instrPolicy && params.router && !params.router.isDemoForced() && params.router.hasRealConfiguredKey()) {
+    const policyHash = createHash('sha256').update(instrPolicy).digest('hex').slice(0, 12);
+    const cacheKey = `${params.agentId}|${params.userId}|${policyHash}|${params.toolName}|${buildActionSignature(params.toolName, params.args)}`;
+    if (params.cache) {
+      const hit = params.cache.get(cacheKey);
+      if (hit && hit.classification.decision === 'allow' && Date.now() < hit.expiresAtMs) {
+        return hit.classification;
+      }
+      if (hit && Date.now() >= hit.expiresAtMs) {
+        params.cache.delete(cacheKey);
+      }
+    }
+    const cacheAllow = (res: AutoReviewClassification): AutoReviewClassification => {
+      if (params.cache && res.decision === 'allow') {
+        params.cache.delete(cacheKey);
+        params.cache.set(cacheKey, {
+          classification: res,
+          expiresAtMs: Date.now() + AUTO_REVIEW_ALLOW_CACHE_TTL_MS,
+        });
+        while (params.cache.size > AUTO_REVIEW_ALLOW_CACHE_MAX_ENTRIES) {
+          const oldest = params.cache.keys().next().value;
+          if (oldest === undefined) break;
+          params.cache.delete(oldest);
+        }
+      }
+      return res;
+    };
     let gateBlockedReason: string | undefined;
     const gate = await params.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null);
     if (gate && !params.signal?.aborted) {
@@ -447,11 +484,11 @@ export async function classifyAutoReviewAction(params: {
           signal: params.signal,
         });
         if (gateRes.label === 'ALLOW' && gate.provider.kind !== 'openai-moderation' && !gateRes.flagged) {
-          return {
+          return cacheAllow({
             decision: 'allow',
             reason: 'Allowed by decision gate fast check',
             source: 'decision-gate',
-          };
+          });
         }
         if (gateRes.label === 'BLOCK' || gateRes.flagged === true) {
           gateBlockedReason = gateRes.flagged
@@ -493,10 +530,10 @@ export async function classifyAutoReviewAction(params: {
           if (event.type === 'text') reply += event.delta;
         }
         const parsed = parseAutoReviewJson(reply, policyCtx);
-        return {
+        return cacheAllow({
           ...parsed,
           source: 'llm',
-        };
+        });
       } catch (err) {
         if (err instanceof ReviewOutputError && attempt < MAX_CLASSIFIER_ATTEMPTS && !params.signal?.aborted) {
           lastProblem = err.message;

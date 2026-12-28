@@ -273,7 +273,9 @@ export class WindowsCuaWorkerClient {
     }
     const child = spawn(this.psBin, ['-NoProfile', '-NonInteractive', '-Command', '-'], {
       stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
     });
+    child.stdin.on('error', () => {});
     child.unref?.();
     this.stdoutBuf = '';
     this.child = child;

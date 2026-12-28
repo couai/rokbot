@@ -474,9 +474,11 @@ public final class BotContextModel {
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject it = arr.optJSONObject(i);
                 if (it == null) continue;
+                String rawCat = jsonStr(it, "category");
+                String normCat = "toolResults".equals(rawCat) ? "tool_results" : rawCat;
                 items.add(new ContextItem(
                         jsonStr(it, "id"),
-                        jsonStr(it, "category"),
+                        normCat,
                         jsonStr(it, "title"),
                         jsonStr(it, "subtitle"),
                         it.optLong("tokens", 0L),

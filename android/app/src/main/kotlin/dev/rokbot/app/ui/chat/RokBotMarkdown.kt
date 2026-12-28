@@ -767,7 +767,7 @@ fun resolveActivePluginDeepLink(
 }
 
 private val BARE_PLUGIN_PATH_REGEX = Regex(
-    """/(?:plugins|plugin-ui)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=-]*[A-Za-z0-9/_~-])?|/local/plugins/[A-Za-z0-9._-]+/ui(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=-]*[A-Za-z0-9/_~-])?"""
+    """/(?:plugins|plugin-ui)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*[A-Za-z0-9/_~%-])?|/local/plugins/[A-Za-z0-9._-]+/ui(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*[A-Za-z0-9/_~%-])?"""
 )
 
 private val PLUGIN_CONVERSATION_SEG_REGEX = Regex("""/c/([A-Za-z0-9_-]{6,})""")
@@ -875,7 +875,7 @@ private val HEADING_LINE_REGEX = Regex("^\\s{0,3}(#{1,6})\\s+(.*?)(?:\\s+#+)?\\s
 private val BULLET_LINE_REGEX = Regex("^(\\s*)[-*+]\\s+(.*)$")
 private val ORDERED_LINE_REGEX = Regex("^(\\s*)(\\d{1,3}[.)])\\s+(.*)$")
 internal val MD_LINK_REGEX = Regex(
-    "\\[([^\\]\\n]+)]\\(((?:(?:https?://|rokbot://|rokbot-local://|grokbot://|sand://|canvas://|sand-workflow:|sand-skill:|sand-msg:|mailto:|tel:)(?:[^)\\s(]+|\\([^)\\s]*\\))+|/(?!/)(?:[^)\\s(]+|\\([^)\\s]*\\))*))\\)",
+    "\\[([^\\]\\n]{1,512})]\\(((?:(?:https?://|rokbot://|rokbot-local://|grokbot://|sand://|canvas://|sand-workflow:|sand-skill:|sand-msg:|mailto:|tel:)(?:[^)\\s(]|\\([^)\\s]{0,128}\\)){1,512}|/(?!/)(?:[^)\\s(]|\\([^)\\s]{0,128}\\)){0,512}))\\)",
     RegexOption.IGNORE_CASE
 )
 private val BARE_URL_REGEX = Regex("(https?://|rokbot://|rokbot-local://|grokbot://|sand://|canvas://|sand-workflow:|sand-skill:|sand-msg:)[^\\s<>\\[\\]\"']+", RegexOption.IGNORE_CASE)

@@ -344,7 +344,7 @@ public final class ChatViewModel {
     private var suggestionRequestSeq: Int = 0
     private var inFlightSuggestionKey: String?
     private var dismissedSuggestionKey: String?
-    private var streamFlushPacer = StreamFlushPacer(minIntervalMs: 50, maxIntervalMs: 500, maxDutyCycle: 0.5, relaxWeight: 0.25)
+    private var streamFlushPacer = StreamFlushPacer(minIntervalMs: 66, maxIntervalMs: 500, maxDutyCycle: 0.5, relaxWeight: 0.25)
     private var pendingReasoningDeltas: [String: String] = [:]
     private var pendingReasoningOrder: [String] = []
     private var pendingStreamingEntries: [String: TranscriptEntry] = [:]
@@ -2114,9 +2114,10 @@ public final class ChatViewModel {
 
         case "task-progress":
             guard event.payload["agentId"]?.text == agentId else { return }
-            let snap = event.payload["snapshot"] ?? event.payload["activeProgress"]
-            activeProgress = snap.flatMap(AgentActiveProgress.init(json:))
-            taskProgressText = snap?["summary"]?.text ?? snap?["title"]?.text ?? snap?["currentStep"]?.text ?? activeProgress?.headline
+            let rawSnap = event.payload["snapshot"]
+            let progressJSON = rawSnap?["activeProgress"] ?? rawSnap ?? event.payload["activeProgress"]
+            activeProgress = progressJSON.flatMap { $0.isNull ? nil : AgentActiveProgress(json: $0) }
+            taskProgressText = progressJSON?["summary"]?.text ?? progressJSON?["title"]?.text ?? progressJSON?["currentStep"]?.text ?? activeProgress?.headline
             recomputeBackgroundTasks()
 
         default:
@@ -2255,6 +2256,14 @@ public final class ChatViewModel {
 
     private func upsertTranscriptEntry(_ entry: TranscriptEntry) {
         if entry.kind == "reasoning" || entry.kind == "thinking" {
+            return
+        }
+        // Fast path for consecutive streaming deltas of an existing assistant message:
+        // avoid full outbox/call scans and recomputeBackgroundTasks on every token flush.
+        if entry.isStreaming && entry.role != "user",
+           let idx = entries.firstIndex(where: { $0.id == entry.id }),
+           entries[idx].isStreaming {
+            entries[idx] = entry
             return
         }
         if entry.kind == "tool-result", let callId = entry.toolCallId {

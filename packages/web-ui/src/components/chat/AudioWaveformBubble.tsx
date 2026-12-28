@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AlertCircle, AlertTriangle, Check, Copy, Download, ListVideo, Loader2, Pause, Play, RefreshCw } from 'lucide-react';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
+import { useUiStore } from '@/stores/ui-store';
 import { Modal } from '@/components/common/Modal';
 import { MarkdownContent } from './MarkdownContent';
 
@@ -265,11 +267,11 @@ export const VoiceMemoTranscriptModal: React.FC<VoiceMemoTranscriptModalProps> =
   const handleCopy = async () => {
     if (!transcript) return;
     try {
-      await navigator.clipboard?.writeText(transcript);
+      await copyTextToClipboard(transcript);
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     } catch {
-      // ignore clipboard errors
+      useUiStore.getState().pushToast(bi('复制失败', 'Copy failed', lang), 'danger');
     }
   };
 
@@ -1245,10 +1247,10 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
     const text = resolvedTranscript;
     if (!text) return;
     try {
-      await navigator.clipboard?.writeText(text);
+      await copyTextToClipboard(text);
       setTranscriptCopied(true);
     } catch {
-      // ignore clipboard errors
+      useUiStore.getState().pushToast(bi('复制失败', 'Copy failed', lang), 'danger');
     }
   };
 

@@ -234,6 +234,7 @@ describe('Dual-brain frontdesk UX, interjection replies, awaitSubagent wakeup, a
       writeSseText(res, idx === 0 ? '好的，我马上答复你。' : idx === 1 ? '好，我去安排查仓库更新。' : '继续跟进中。');
     });
     const { server, admin } = createServerAndAdmin();
+    server.db.setHostSettings(admin.id, 'admin', { dualBrainFrontdesk: true });
     server.db.saveModelConfig(
       {
         version: 1,
@@ -326,6 +327,7 @@ describe('Dual-brain frontdesk UX, interjection replies, awaitSubagent wakeup, a
       writeSseText(res, '目前是在主线直接查的，还没另开子任务。');
     });
     const { server, admin } = createServerAndAdmin();
+    server.db.setHostSettings(admin.id, 'admin', { dualBrainFrontdesk: true });
     server.db.saveModelConfig(
       {
         version: 1,

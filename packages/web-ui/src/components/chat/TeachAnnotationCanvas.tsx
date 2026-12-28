@@ -143,7 +143,8 @@ export async function compositeAnnotatedFrame(
       clearTimeout(fallbackTimer);
       resolve(value);
     };
-    const fallbackTimer = setTimeout(() => finish(baseDataUrl), 150);
+    const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent);
+    const fallbackTimer = setTimeout(() => finish(baseDataUrl), isJsdom ? 150 : 3000);
     const img = new Image();
     img.onload = () => {
       try {

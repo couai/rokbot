@@ -184,6 +184,13 @@ function isClientDirDetected(toolId: McpClientToolId, homeDir: string, env: Node
 
 function atomicWriteFile(filePath: string, content: string, mode = 0o600): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  if (fs.existsSync(filePath)) {
+    try {
+      fs.copyFileSync(filePath, `${filePath}.bak`);
+    } catch {
+      // best effort backup
+    }
+  }
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmp, content, { encoding: 'utf8', mode });
   try { fs.chmodSync(tmp, mode); } catch {}
@@ -191,16 +198,60 @@ function atomicWriteFile(filePath: string, content: string, mode = 0o600): void 
   try { fs.chmodSync(filePath, mode); } catch {}
 }
 
-function readJsonObject(filePath: string): Record<string, unknown> {
+function stripJsonc(raw: string): string {
+  let out = '';
+  let inStr = false;
+  let escape = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    const next = raw[i + 1];
+    if (inStr) {
+      out += ch;
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < raw.length && raw[i] !== '\n') i++;
+      if (i < raw.length) out += '\n';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
+      i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+function readJsonObject(filePath: string, opts?: { strict?: boolean }): Record<string, unknown> {
+  if (!fs.existsSync(filePath)) return {};
+  const raw = fs.readFileSync(filePath, 'utf8').trim();
+  if (!raw) return {};
   try {
-    if (!fs.existsSync(filePath)) return {};
-    const raw = fs.readFileSync(filePath, 'utf8').trim();
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
+    const parsed = JSON.parse(stripJsonc(raw)) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    if (opts?.strict) {
+      throw new Error(`Expected JSON object in ${filePath}`);
+    }
+    return {};
+  } catch (err) {
+    if (opts?.strict) {
+      throw new Error(
+        `Refusing to overwrite malformed config ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
     return {};
   }
 }
@@ -245,6 +296,9 @@ function buildEntryForTool(
 }
 
 function tomlEscape(value: string): string {
+  if (/[\r\n\0]/.test(value)) {
+    throw new Error('Invalid newline or NUL character in TOML configuration value');
+  }
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
@@ -368,7 +422,7 @@ export function installLocalMcpClient(opts: InstallMcpClientOptions): {
     return { ok: true, toolId: opts.toolId, configPath, mode };
   }
 
-  const existing = readJsonObject(configPath);
+  const existing = readJsonObject(configPath, { strict: true });
   const rootKey = jsonRootKeyForTool(opts.toolId);
   const currentMap =
     existing[rootKey] && typeof existing[rootKey] === 'object' && !Array.isArray(existing[rootKey])
@@ -399,7 +453,7 @@ export function uninstallLocalMcpClient(
     atomicWriteFile(configPath, cleaned ? `${cleaned}\n` : '', 0o600);
     return { ok: true, toolId, removed: true, configPath };
   }
-  const existing = readJsonObject(configPath);
+  const existing = readJsonObject(configPath, { strict: true });
   const rootKey = jsonRootKeyForTool(toolId);
   const map = existing[rootKey];
   if (!map || typeof map !== 'object' || Array.isArray(map) || !('rokbot' in map)) {

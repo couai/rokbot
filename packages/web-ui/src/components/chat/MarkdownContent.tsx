@@ -22,6 +22,7 @@ import {
   WrapText,
 } from 'lucide-react';
 import { parseRokBotInAppUri, type AgentSummary } from '@rokbot/protocol';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
 import {
   clearLinkFaviconCacheForTesting,
@@ -865,11 +866,11 @@ const CodeBlock: React.FC<{
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard?.writeText(code);
+      await copyTextToClipboard(code);
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     } catch {
-      // ignore
+      useUiStore.getState().pushToast(bi('复制失败', 'Copy failed', lang), 'danger');
     }
   };
 
@@ -1244,8 +1245,9 @@ const MarkdownLinkContextMenu: React.FC<{
   const top = typeof window !== 'undefined' ? Math.max(8, Math.min(menu.y, window.innerHeight - height - 8)) : menu.y;
 
   const copyValue = (text: string, okMsg: string) => {
-    void navigator.clipboard?.writeText(text).catch(() => {});
-    pushToast(okMsg, 'success');
+    void copyTextToClipboard(text)
+      .then(() => pushToast(okMsg, 'success'))
+      .catch(() => pushToast(bi('复制失败', 'Copy failed', lang), 'danger'));
     onClose();
   };
 
@@ -1552,11 +1554,11 @@ const MarkdownTableCard: React.FC<{ children: React.ReactNode }> = ({ children }
     const out = fmt === 'csv' ? serializeMatrixCsv(matrix) : serializeMatrixMarkdown(matrix);
     if (!out) return;
     try {
-      await navigator.clipboard?.writeText(out);
+      await copyTextToClipboard(out);
       setCopiedFmt(fmt);
       setTimeout(() => setCopiedFmt((cur) => (cur === fmt ? null : cur)), 1400);
     } catch {
-      // ignore
+      useUiStore.getState().pushToast(bi('复制失败', 'Copy failed', lang), 'danger');
     }
   };
 
@@ -2199,14 +2201,18 @@ export function linkifyBarePluginPaths(
       return line;
     }
     if (inFence) return line;
-    // Split by inline code spans so we don't mutate code blocks (MdCode handles backtick plugin paths directly)
-    const parts = line.split(/(`[^`]*`)/g);
+    // Skip markdown reference link definitions `[label]: /plugins/...`
+    if (/^\s*\[[^\]]+\]:\s/.test(line)) return line;
+    // Split by inline code spans (supporting multi-backtick spans) and markdown links so labels/code are untouched
+    const parts = line.split(/((`+)[^`]*\2|\[[^\]]*\]\([^)]*\))/g);
     return parts
       .map((part, idx) => {
-        if (idx % 2 === 1) return part; // inline code
+        if (!part || idx % 3 !== 0) return part; // inline code span, backtick capture, or markdown link
         return part.replace(BARE_PLUGIN_PATH_RE, (full, prefix: string, rawPath: string, offset: number) => {
-          // Skip markdown link destination `](`
+          // Skip markdown link destination `](`, query param `=/plugins/...`, or URL inside `://`
           if (prefix === '(' && offset > 0 && part[offset - 1] === ']') return full;
+          if (prefix === '=' || prefix.endsWith('=')) return full;
+          if (offset > 0 && part[offset - 1] === '=') return full;
           const clean = rawPath.replace(/[.,;:)。，；：）]+$/, '');
           const trailing = rawPath.slice(clean.length);
           const matched = matchActivePluginDeepLink(clean, rules);

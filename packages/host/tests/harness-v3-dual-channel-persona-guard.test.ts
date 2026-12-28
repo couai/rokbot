@@ -36,10 +36,10 @@ describe('harness v3 dual-channel anti-regression & persona protection', () => {
       { name: 'ReadSpilledOutput', description: 'Read spill', parameters: { type: 'object', properties: {} } },
     ];
 
-    // Even when total tools <= 45, heavy orchestration tools & ReadSpilledOutput stay deferred
+    // Even when total tools <= 45, heavy orchestration tools stay deferred while ReadSpilledOutput stays always-on for KV cache stability
     const normal = partitionDeferredTools(smallToolset, new Set(), { enabled: true, threshold: 45 });
-    expect(normal.activeTools.map((t) => t.name)).toEqual(['SendVoiceNote', 'WebSearch']);
-    for (const h of ['ManagePlan', 'ManageGoal', 'RunRalphLoop', 'TeamTasks', 'RunWorkflow', 'ReadSpilledOutput']) {
+    expect(normal.activeTools.map((t) => t.name)).toEqual(['ReadSpilledOutput', 'SendVoiceNote', 'WebSearch']);
+    for (const h of ['ManagePlan', 'ManageGoal', 'RunRalphLoop', 'TeamTasks', 'RunWorkflow']) {
       expect(normal.deferredCatalog.some((e) => e.name === h)).toBe(true);
     }
 
@@ -49,7 +49,7 @@ describe('harness v3 dual-channel anti-regression & persona protection', () => {
       threshold: 45,
       hideHeavyTools: true,
     });
-    expect(companion.activeTools.map((t) => t.name)).toEqual(['SendVoiceNote', 'WebSearch']);
+    expect(companion.activeTools.map((t) => t.name)).toEqual(['ReadSpilledOutput', 'SendVoiceNote', 'WebSearch']);
     for (const h of HEAVY_ORCHESTRATION_TOOLS) {
       expect(companion.deferredCatalog.some((e) => e.name === h)).toBe(false);
     }

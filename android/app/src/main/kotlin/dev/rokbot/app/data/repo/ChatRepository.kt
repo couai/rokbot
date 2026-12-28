@@ -2865,7 +2865,7 @@ class ChatRepository(
 
     suspend fun openChat(agentId: String) {
         activeAgentId = agentId
-        explicitlyUnreadAgents.remove(agentId)
+        val wasExplicitUnread = explicitlyUnreadAgents.remove(agentId)
         streamFlushPacer.reset()
         deferredOpenHomeReadSyncJob?.cancel()
         val agent = _homeState.value.agents.find { it.id == agentId }
@@ -2880,7 +2880,7 @@ class ChatRepository(
                     agent.unreadCount > 0 ||
                     (lastViewedAt > 0L && (agent.lastMessageAt ?: 0L) > lastViewedAt && agent.lastMessageAuthorId != "user")
                 )
-            val isExplicitUnreadOnOpen = agentId in explicitlyUnreadAgents
+            val isExplicitUnreadOnOpen = wasExplicitUnread
             val effectiveLastViewedAt = if (agentActuallyUnread) lastViewedAt else 0L
 
             // Defer exiting HomeScreen read-clear & SharedPreferences writes until after the 320ms

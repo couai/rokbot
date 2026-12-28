@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Check, Copy, Mail, Send } from 'lucide-react';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { useUiStore } from '@/stores/ui-store';
 
 export interface DraftMessageData {
@@ -26,12 +27,12 @@ export const DraftMessageCard: React.FC<{
   const handleCopy = async () => {
     if (!body) return;
     try {
-      await navigator.clipboard?.writeText(body);
+      await copyTextToClipboard(body);
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
       pushToast('Copied draft message', 'success');
     } catch {
-      // ignore clipboard errors
+      pushToast('Copy failed', 'danger');
     }
   };
 

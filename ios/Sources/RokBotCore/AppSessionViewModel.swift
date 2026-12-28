@@ -1272,6 +1272,22 @@ public final class AppSessionViewModel {
                   !entry.id.hasPrefix("local-") else {
                 return
             }
+            if entry.isStreaming {
+                // Fast path for live streaming deltas: update in-place without O(n log n) sorting or disk SQLite writes.
+                if var list = transcriptTailCache[agentId],
+                   let idx = list.firstIndex(where: { $0.id == entry.id }) {
+                    list[idx] = entry
+                    transcriptTailCache[agentId] = list
+                    return
+                }
+                var list = transcriptTailCache[agentId] ?? []
+                list.append(entry)
+                if list.count > maxEntries {
+                    list = Array(list.suffix(maxEntries))
+                }
+                transcriptTailCache[agentId] = list
+                return
+            }
             var list = (transcriptTailCache[agentId] ?? []).filter { !$0.id.hasPrefix("local-") }
             if let idx = list.firstIndex(where: { $0.id == entry.id }) {
                 list[idx] = entry
@@ -2409,6 +2425,10 @@ public final class AppSessionViewModel {
         isPaired = paired
     }
 
+    func setHostProfileForTesting(_ profile: HostProfile?) {
+        hostProfile = profile
+    }
+
     func handleMainSSE(_ event: HostSSEEvent) async {
         if let id = event.id, let hostId = hostProfile?.hostId {
             scheduleLastEventIdSave(stream: "main", hostId: hostId, id: id)
@@ -2495,8 +2515,9 @@ public final class AppSessionViewModel {
 
         case "task-progress":
             if let agentId = event.payload["agentId"]?.text, !agentId.isEmpty {
-                let snap = event.payload["snapshot"] ?? event.payload["activeProgress"]
-                let parsed = snap.flatMap(AgentActiveProgress.init(json:))
+                let rawSnap = event.payload["snapshot"]
+                let progressJSON = rawSnap?["activeProgress"] ?? rawSnap ?? event.payload["activeProgress"]
+                let parsed = progressJSON.flatMap { $0.isNull ? nil : AgentActiveProgress(json: $0) }
                 home.updateAgentActiveProgress(agentId: agentId, progress: parsed)
             }
             activeTranscriptListener?(event)

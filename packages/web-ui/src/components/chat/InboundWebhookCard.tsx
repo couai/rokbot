@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, Copy, Webhook } from 'lucide-react';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
 import { useSessionStore } from '@/stores/session-store';
+import { useUiStore } from '@/stores/ui-store';
 
 export interface ParsedInboundWebhook {
   leadPrompt: string;
@@ -115,10 +117,14 @@ export const InboundWebhookCard: React.FC<InboundWebhookCardProps> = ({
 
   const handleCopy = (e: React.MouseEvent) => {
     e.stopPropagation();
-    void navigator.clipboard?.writeText(webhook.prettyPayload).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    });
+    void copyTextToClipboard(webhook.prettyPayload)
+      .then(() => {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1500);
+      })
+      .catch(() => {
+        useUiStore.getState().pushToast(bi('复制失败', 'Copy failed', lang), 'danger');
+      });
   };
 
   const titleLabel = webhook.eventType || bi('Webhook 事件', 'Webhook Event', lang);

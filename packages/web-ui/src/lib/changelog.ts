@@ -19,6 +19,39 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.3.2',
+    date: '2026-12-28',
+    highlightsZh: [
+      'Host 跨轮 KV 缓存与执行效率全面优化（#471）：压缩后 `workingState` 改走运行时增量消息；`ReadSpilledOutput` 设为常驻；新增内容寻址幂等 spill 与 Worker 前缀缓存；`syncedAttachments` 移出静态提示词；修复 Anthropic `<system-reminder>` 断点与 OpenRouter `cache_control` 注入；空闲压缩感知长缓存 TTL；并发 Worker 唤醒合并并附带 `changedFiles`；跳过未变更附件上传与已老化历史图片读取；消除 `runBotLoop` 每步 O(N) 重复开销并精简前台工具集。',
+      '双脑同步默认关闭并修复 8 项协作缺陷（#467）：默认关闭 `dualBrainFrontdesk`，修复 Bot 间 `message_agent` 与工具白名单缺失、Connector/MCP 域过滤、Worker 审批死锁与高危命令护栏、唤醒分流、中断切换、图片透传与 KV 缓存一致性。',
+      'OAuth 提示词缓存、扩展推理档位与流式节流（#469）：补齐 GitHub Copilot / Cursor / Qwen / Gemini 的 OAuth 提示词缓存与请求头；全端支持 `ultra` 与 `persistent` 推理强度；Host / iOS 引入流式 SSE 节流与合并渲染并修复 iOS WeatherCard 单位显示。',
+      '按 Bot 工作区隔离与 Web 体验修复（#458、#462、#464、#470）：支持每 Bot 独立工作区及 `workspaceDir` 显式覆盖；聊天顶栏毛玻璃操作胶囊与可折叠 Inbound Webhook 卡片；反向代理 / FRP 下保留可达 `gatewayUrl`；剪贴板复制补充 `execCommand` 回退与失败提示。',
+    ],
+    highlightsEn: [
+      'Host KV Cache, Worker Workflow & Loop Efficiency (#471): Moves post-compaction `workingState` out of `role: system`; makes `ReadSpilledOutput` always-on; adds content-addressed idempotent spills and Worker prefix caching; moves `syncedAttachments` to runtime context; fixes Anthropic `<system-reminder>` breakpoints and adds OpenRouter `cache_control` with 400 fallback; adds TTL-aware idle compaction, parallel worker classifiers, Auto-Review `allow` cache, concurrent worker wakeup coalescing with `changedFiles`, box attachment upload dedupe, O(N) loop hot-path cleanup, aged image skip, and slimmer `FRONTDESK_SLIM_TOOLS`.',
+      'Dual-Brain Default-OFF & 8 Collaboration Fixes (#467): Defaults `dualBrainFrontdesk` back to `false` and fixes inter-bot `message_agent`/tool whitelists, Connector/MCP domain filters, worker approval deadlocks & high-risk command guardrails, wakeup triage, abort-and-pivot, image forwarding, and KV cache parity.',
+      'OAuth Prompt Caching, Extended Reasoning Efforts & Streaming Throttle (#469): Adds OAuth prompt caching & headers for GitHub Copilot, Cursor, Qwen, and Gemini; adds `ultra` and `persistent` reasoning efforts across Host/Web/Android/iOS; adds SSE/DB streaming throttle on Host and 60fps coalescing on iOS plus WeatherCard unit fix.',
+      'Per-Bot Workspace Isolation & Web UX Fixes (#458, #462, #464, #470): Adds per-bot workspace isolation and explicit `workspaceDir` overrides, frosted chat header action pill & collapsible Inbound Webhook card, reachable `gatewayUrl` preservation behind FRP/reverse proxies, and `execCommand` clipboard fallback with error feedback.',
+    ],
+    items: [
+      {
+        zh: '13 项 KV 缓存、Worker 工作流合并与每步循环效率优化（#471）；双脑模式默认关闭并修复 8 项工具与审批问题（#467）。',
+        en: '13 KV-cache, worker workflow coalescing, and per-step loop efficiency optimizations (#471); Dual-Brain defaulted off with 8 tool/approval fixes (#467).',
+        platforms: ['all'],
+      },
+      {
+        zh: 'OAuth 提示词缓存与扩展推理档位（`ultra` / `persistent`），以及流式节流与每 Bot 工作区隔离（#458、#469）。',
+        en: 'OAuth prompt caching, extended reasoning efforts (`ultra` / `persistent`), streaming throttle, and per-bot workspace isolation (#458, #469).',
+        platforms: ['all'],
+      },
+      {
+        zh: 'Web 端顶栏毛玻璃胶囊、可折叠 Webhook 卡片、FRP `gatewayUrl` 保留与剪贴板 `execCommand` 回退（#462、#464、#470）。',
+        en: 'Web UI frosted header action pill, collapsible Webhook card, FRP `gatewayUrl` preservation, and `execCommand` clipboard fallback (#462, #464, #470).',
+        platforms: ['web'],
+      },
+    ],
+  },
+  {
     version: '0.3.1',
     date: '2026-12-28',
     highlightsZh: [

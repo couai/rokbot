@@ -30,6 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ToolCallTranscriptEntry, ToolResultTranscriptEntry } from '@rokbot/protocol';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
 import { requestComposerFocus } from '@/lib/desktop-focus';
 import { extractEntryAttachments } from '@/lib/entry-attachments';
@@ -509,7 +510,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
     const text = buildSelectedPlainText();
     if (!text) return;
     try {
-      await navigator.clipboard?.writeText(text);
+      await copyTextToClipboard(text);
       pushToast(
         bi(`已复制 ${selectedEntryIds.length} 条消息`, `Copied ${selectedEntryIds.length} messages`, lang),
         'success',
@@ -875,6 +876,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
             {/* Unified Task Progress Capsule & Control Center */}
             {activeBackgroundTasks > 0 && (
               <TaskCapsule
+                key={agent.id}
                 agent={agent}
                 lang={lang}
                 capsuleOpen={capsuleOpen}

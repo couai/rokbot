@@ -567,6 +567,17 @@ export class HostCuaExecutor {
           }
           const step = rawActions[i]!;
           const stepTool = normalizeHostCuaAction(String(step.action ?? step.tool ?? ''));
+          if (!CUA_BATCH_ALLOWED_TOOLS.has(stepTool)) {
+            stepResults.push({
+              index: i,
+              action: stepTool,
+              ok: false,
+              error: `Tool not allowed in computer_act: ${stepTool}`,
+            });
+            stoppedReason = 'step_error';
+            stoppedAtStep = i;
+            break;
+          }
           lastStepAction = stepTool;
           lastStepSlept = false;
           const intent = typeof step.intent === 'string' && step.intent.trim() ? step.intent.trim() : undefined;

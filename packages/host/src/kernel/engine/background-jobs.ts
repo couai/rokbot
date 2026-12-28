@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { scrubSecrets } from '../../util/vault-crypto.js';
 import type { ToolSpillStore } from './tool-spill.js';
 
 export interface PersistentShellState {
@@ -146,6 +147,7 @@ interface InternalJob {
   bufferedChars: number;
   allOutputForSpill: string;
   spilled: boolean;
+  secretsToScrub: string[];
   timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -169,13 +171,25 @@ export class BackgroundJobManager {
     cwd?: string;
     env?: Record<string, string>;
     timeoutMs?: number;
+    baseEnv?: NodeJS.ProcessEnv;
+    secretsToScrub?: string[];
+    spawnCommand?: string;
+    spawnArgs?: string[];
   }): BackgroundJobSnapshot {
     const jobId = `job-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
     const timeoutMs = Math.max(1_000, Math.min(2 * 60 * 60_000, params.timeoutMs ?? DEFAULT_JOB_TIMEOUT_MS));
     const startedAtMs = Date.now();
-    const proc = spawn('/bin/sh', ['-c', params.command], {
+    const spawnCmd = params.spawnCommand || '/bin/sh';
+    const spawnArgs = params.spawnArgs ?? ['-c', params.command];
+    const childEnv: NodeJS.ProcessEnv = params.baseEnv
+      ? { ...params.baseEnv, ...(params.env ?? {}) }
+      : { ...process.env, ...(params.env ?? {}) };
+    delete childEnv.ROKBOT_VAULT_KEY;
+    delete childEnv.ROKBOT_ADMIN_PASSWORD;
+    delete childEnv.ROKBOT_BOOTSTRAP_TOKEN;
+    const proc = spawn(spawnCmd, spawnArgs, {
       cwd: params.cwd || process.cwd(),
-      env: { ...process.env, ...(params.env ?? {}) },
+      env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
@@ -198,10 +212,12 @@ export class BackgroundJobManager {
       bufferedChars: 0,
       allOutputForSpill: '',
       spilled: false,
+      secretsToScrub: params.secretsToScrub ? [...params.secretsToScrub] : [],
     };
 
     const appendOutput = (chunk: Buffer, prefix?: string) => {
-      const text = chunk.toString('utf8');
+      const rawText = chunk.toString('utf8');
+      const text = internal.secretsToScrub.length > 0 ? scrubSecrets(rawText, internal.secretsToScrub) : rawText;
       const piece = prefix ? `${prefix}${text}` : text;
       internal.snapshot.outputBytes += Buffer.byteLength(piece, 'utf8');
       internal.outputChunks.push(piece);
@@ -266,7 +282,7 @@ export class BackgroundJobManager {
       }
       const killTimer = setTimeout(() => {
         try {
-          if (internal.snapshot.status === 'running') proc.kill('SIGKILL');
+          if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
         } catch {
           // ignore
         }

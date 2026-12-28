@@ -130,18 +130,20 @@ private final class MarkdownParseCache: @unchecked Sendable {
 public enum MarkdownBlockParser {
     private static let parseCache = MarkdownParseCache()
 
-    public static func parse(_ raw: String) -> [MarkdownBlock] {
-        if let cached = parseCache.get(raw) {
+    public static func parse(_ raw: String, cacheable: Bool = true) -> [MarkdownBlock] {
+        if cacheable, let cached = parseCache.get(raw) {
             return cached
         }
         let parsed = parseUncached(raw)
-        parseCache.set(parsed, for: raw)
+        if cacheable {
+            parseCache.set(parsed, for: raw)
+        }
         return parsed
     }
 
     /// Segments parsed blocks into ordered prose runs and standalone tables so tables stay in exact document position.
-    public static func segmentBlocks(from raw: String) -> [MarkdownBlockSegment] {
-        let blocks = parse(raw)
+    public static func segmentBlocks(from raw: String, cacheable: Bool = true) -> [MarkdownBlockSegment] {
+        let blocks = parse(raw, cacheable: cacheable)
         var segments: [MarkdownBlockSegment] = []
         var currentProse: [MarkdownBlock] = []
         var runIdx = 0

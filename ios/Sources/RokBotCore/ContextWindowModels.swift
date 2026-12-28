@@ -532,7 +532,7 @@ public enum ContextWindowParser {
                 switch it.category {
                 case "system": sysTok += it.tokens; sysCnt += 1
                 case "tools": toolsTok += it.tokens; toolsCnt += 1
-                case "tool_results": toolResTok += it.tokens; toolResCnt += 1
+                case "tool_results", "toolResults": toolResTok += it.tokens; toolResCnt += 1
                 default: convTok += it.tokens; convCnt += 1
                 }
             }
@@ -763,7 +763,7 @@ public enum ContextWindowFormatting {
         switch category {
         case "system": return isZh ? "系统提示词" : "System Prompt"
         case "tools": return isZh ? "工具" : "Tools"
-        case "tool_results": return isZh ? "工具结果" : "Tool Results"
+        case "tool_results", "toolResults": return isZh ? "工具结果" : "Tool Results"
         case "conversation": return isZh ? "会话内容" : "Conversation"
         default: return isZh ? "其他" : "Other"
         }

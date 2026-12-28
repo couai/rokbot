@@ -7,10 +7,13 @@
  * `cache_write_tokens` usage capture, and optional-param 400 fallback.
  */
 
-import { buildCodexOAuthHeaders } from '../model-catalog.js';
+import { createHash, randomUUID } from 'node:crypto';
+import { buildCodexOAuthHeaders, extractChatGptAccountIdFromToken } from '../model-catalog.js';
 import {
   canonicalJsonStringify,
+  computeCodexSessionId,
   computeSessionPromptCacheKey,
+  isLoopbackBaseUrl,
   sortToolsDeterministically,
 } from './canonical-json.js';
 import { isReplayRejectedError, isValidFunctionName } from './model-errors.js';
@@ -558,12 +561,63 @@ class OpenAiResponsesDecoder implements StreamDecoder {
   }
 }
 
+const CODEX_TURN_STATE_MAX_ENTRIES = 512;
+const CODEX_TURN_STATE_TTL_MS = 30 * 60 * 1000;
+const codexTurnStateCache = new Map<string, { token: string; updatedAt: number }>();
+
+function getCachedCodexTurnState(cacheKey: string, now = Date.now()): string | undefined {
+  const entry = codexTurnStateCache.get(cacheKey);
+  if (!entry) return undefined;
+  if (now - entry.updatedAt >= CODEX_TURN_STATE_TTL_MS) {
+    codexTurnStateCache.delete(cacheKey);
+    return undefined;
+  }
+  // Refresh LRU recency.
+  codexTurnStateCache.delete(cacheKey);
+  codexTurnStateCache.set(cacheKey, entry);
+  return entry.token;
+}
+
+function setCachedCodexTurnState(cacheKey: string, token: string, now = Date.now()): void {
+  if (codexTurnStateCache.has(cacheKey)) {
+    codexTurnStateCache.delete(cacheKey);
+  } else if (codexTurnStateCache.size >= CODEX_TURN_STATE_MAX_ENTRIES) {
+    for (const [k, v] of codexTurnStateCache) {
+      if (now - v.updatedAt >= CODEX_TURN_STATE_TTL_MS) codexTurnStateCache.delete(k);
+    }
+    while (codexTurnStateCache.size >= CODEX_TURN_STATE_MAX_ENTRIES) {
+      const oldest = codexTurnStateCache.keys().next().value;
+      if (oldest === undefined) break;
+      codexTurnStateCache.delete(oldest);
+    }
+  }
+  codexTurnStateCache.set(cacheKey, { token, updatedAt: now });
+}
+
+function findHeaderIgnoreCase(headers: Record<string, string> | undefined, targetLower: string): string | undefined {
+  if (!headers) return undefined;
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === targetLower && typeof v === 'string' && v.trim()) {
+      return v.trim();
+    }
+  }
+  return undefined;
+}
+
 export function createOpenAiResponsesProvider(
   cfg: ProviderConfig,
   fetchImpl: FetchLike = globalThis.fetch as FetchLike,
 ): LlmProvider {
   const url = joinUrl(cfg.baseUrl, '/responses');
-  const isCodexOAuth = cfg.authMode === 'oauth' && cfg.baseUrl.includes('chatgpt.com/backend-api/codex');
+  const isCodexBackend = cfg.baseUrl.toLowerCase().includes('/backend-api/codex');
+  const isCodexOAuth = cfg.authMode === 'oauth' && isCodexBackend;
+  const cfgAccountId =
+    findHeaderIgnoreCase(cfg.headers, 'chatgpt-account-id') ??
+    (cfg.apiKey ? extractChatGptAccountIdFromToken(cfg.apiKey) : null);
+  const authFingerprint = createHash('sha256')
+    .update(`${cfg.apiKey ?? ''}|${cfgAccountId ?? ''}`)
+    .digest('hex')
+    .slice(0, 16);
   const defaultAdaptation: ProviderAdaptationState = createProviderAdaptationState();
 
   return {
@@ -574,24 +628,8 @@ export function createOpenAiResponsesProvider(
       const level = explicitEffort(req.effort);
       const reasons = modelReasons(req.efforts);
 
-      const headers: Record<string, string> = {};
-      if (cfg.apiKey) {
-        headers.Authorization = `Bearer ${cfg.apiKey}`;
-      }
-      if (isCodexOAuth && cfg.apiKey) {
-        const codexHeaders = buildCodexOAuthHeaders(cfg.apiKey, undefined, { stream: true });
-        Object.assign(headers, codexHeaders);
-      }
-      if (cfg.headers) {
-        for (const [hk, hv] of Object.entries(cfg.headers)) {
-          if (hk.toLowerCase() === 'authorization' && (!String(hv ?? '').trim() || headers.Authorization)) {
-            continue;
-          }
-          headers[hk] = hv;
-        }
-      }
-
       let lastReplayedCount = 0;
+      let lastSessionId: string | undefined;
       const buildPayload = (): Record<string, unknown> => {
         const { instructions, input, replayedReasoning } = buildInputAndInstructions(req.messages, {
           model: req.model,
@@ -641,14 +679,18 @@ export function createOpenAiResponsesProvider(
           payload.reasoning = { effort: level };
         }
 
+        const firstUser = input.find((item) => item.type === 'message' && item.role === 'user');
         if (req.promptCache) {
-          const firstUser = input.find((item) => item.type === 'message' && item.role === 'user');
-          payload.prompt_cache_key = computeSessionPromptCacheKey(
-            req.model,
-            instructions,
-            firstUser?.content ?? null,
-            req.metadata,
-          );
+          const cacheKey = isCodexBackend
+            ? computeCodexSessionId(req.model, instructions, firstUser?.content ?? null, req.metadata)
+            : computeSessionPromptCacheKey(
+                req.model,
+                instructions,
+                firstUser?.content ?? null,
+                req.metadata,
+              );
+          payload.prompt_cache_key = cacheKey;
+          lastSessionId = cacheKey;
           if (!isCodexOAuth && !adaptation.dropped.has('prompt_cache_retention')) {
             const rawRet = String(
               req.cacheRetention ?? process.env.ROKBOT_OPENAI_CACHE_RETENTION ?? '24h',
@@ -659,6 +701,10 @@ export function createOpenAiResponsesProvider(
               payload.prompt_cache_retention = rawRet;
             }
           }
+        } else {
+          lastSessionId = isCodexBackend
+            ? computeCodexSessionId(req.model, instructions, firstUser?.content ?? null, req.metadata)
+            : undefined;
         }
 
         if (!isCodexOAuth && req.maxOutputTokens !== undefined) {
@@ -668,6 +714,74 @@ export function createOpenAiResponsesProvider(
           payload.temperature = req.temperature;
         }
         return payload;
+      };
+
+      const buildHeaders = (body: Record<string, unknown>): Record<string, string> => {
+        const headers: Record<string, string> = {};
+        if (cfg.headers) {
+          for (const [hk, hv] of Object.entries(cfg.headers)) {
+            const low = hk.toLowerCase();
+            // Never let non-streaming OAuth Accept headers clobber SSE Accept: text/event-stream.
+            if (low === 'accept') continue;
+            if (low === 'authorization' && (!String(hv ?? '').trim() || cfg.apiKey)) continue;
+            headers[hk] = hv;
+          }
+        }
+        if (cfg.apiKey) {
+          headers.Authorization = `Bearer ${cfg.apiKey}`;
+        }
+        const sessionId =
+          typeof body.prompt_cache_key === 'string' && body.prompt_cache_key
+            ? body.prompt_cache_key
+            : lastSessionId;
+        const turnStateKey = sessionId ? `${authFingerprint}:${sessionId}` : undefined;
+        const cachedTurnState =
+          isCodexBackend && turnStateKey ? getCachedCodexTurnState(turnStateKey) : undefined;
+        const subagent =
+          typeof req.metadata?.subagentType === 'string' && req.metadata.subagentType.trim()
+            ? req.metadata.subagentType.trim()
+            : undefined;
+
+        if (isCodexOAuth && cfg.apiKey) {
+          const codexHeaders = buildCodexOAuthHeaders(cfg.apiKey, cfgAccountId, {
+            stream: true,
+            ...(sessionId ? { sessionId } : {}),
+            ...(cachedTurnState ? { turnState: cachedTurnState } : {}),
+            clientRequestId: randomUUID(),
+            ...(subagent ? { subagent } : {}),
+          });
+          Object.assign(headers, codexHeaders);
+          // Re-apply non-conflicting custom headers from cfg.headers (excluding accept & authorization).
+          if (cfg.headers) {
+            for (const [hk, hv] of Object.entries(cfg.headers)) {
+              const low = hk.toLowerCase();
+              if (low === 'accept' || low === 'authorization' || low === 'session-id' || low === 'session_id' || low === 'x-codex-turn-state' || low === 'x-client-request-id') {
+                continue;
+              }
+              headers[hk] = hv;
+            }
+          }
+        } else if (isCodexBackend) {
+          if (sessionId) {
+            if (!findHeaderIgnoreCase(headers, 'session-id')) headers['session-id'] = sessionId;
+            if (!findHeaderIgnoreCase(headers, 'session_id')) headers['session_id'] = sessionId;
+          }
+          if (!findHeaderIgnoreCase(headers, 'x-client-request-id')) {
+            headers['x-client-request-id'] = randomUUID();
+          }
+          if (cachedTurnState && !findHeaderIgnoreCase(headers, 'x-codex-turn-state')) {
+            headers['x-codex-turn-state'] = cachedTurnState;
+          }
+          if (subagent && !findHeaderIgnoreCase(headers, 'x-openai-subagent')) {
+            headers['x-openai-subagent'] = subagent;
+          }
+        } else if (!isLoopbackBaseUrl(cfg.baseUrl) && sessionId) {
+          if (!findHeaderIgnoreCase(headers, 'session-id')) {
+            headers['session-id'] = sessionId;
+          }
+        }
+        headers.Accept = 'text/event-stream';
+        return headers;
       };
 
       const fallbacks = [
@@ -690,7 +804,7 @@ export function createOpenAiResponsesProvider(
           providerId: cfg.id,
           fetchImpl,
           url,
-          headers,
+          headers: buildHeaders,
           buildPayload,
           apiKey: cfg.apiKey,
           optionalParams,
@@ -698,6 +812,18 @@ export function createOpenAiResponsesProvider(
           fallbacks,
           signal: req.signal,
           idleTimeoutMs: req.idleTimeoutMs,
+          onResponseHeaders: (resHeaders, status) => {
+            if (!isCodexBackend || !lastSessionId) return;
+            const turnStateKey = `${authFingerprint}:${lastSessionId}`;
+            if (status >= 200 && status < 300) {
+              const nextState = resHeaders.get('x-codex-turn-state')?.trim();
+              if (nextState) {
+                setCachedCodexTurnState(turnStateKey, nextState);
+              }
+            } else {
+              codexTurnStateCache.delete(turnStateKey);
+            }
+          },
         },
         new OpenAiResponsesDecoder(cfg.id, req.model),
       );

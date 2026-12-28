@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sliceEndUtf16Safe, truncateUtf16Safe } from '../../util/text-safe.js';
@@ -72,8 +72,33 @@ export class ToolSpillStore {
   save(agentId: string, toolName: string, rawText: string): SpillRecord {
     const dir = this.agentDir(agentId);
     fs.mkdirSync(dir, { recursive: true });
-    const spillId = `sp-${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
+    const safeTool = String(toolName || 'tool');
+    const contentHash = createHash('sha256')
+      .update(safeTool)
+      .update('\0')
+      .update(rawText)
+      .digest('hex')
+      .slice(0, 16);
+    const spillId = `sp-${contentHash}`;
     const filePath = path.join(dir, `${spillId}.txt`);
+    const byteLength = Buffer.byteLength(rawText, 'utf8');
+    if (fs.existsSync(filePath)) {
+      let createdAtMs = Date.now();
+      try {
+        createdAtMs = fs.statSync(filePath).mtimeMs;
+      } catch {
+        // fallback to now
+      }
+      return {
+        spillId,
+        path: filePath,
+        byteLength,
+        lineCount: countLines(rawText),
+        charLength: rawText.length,
+        toolName: safeTool,
+        createdAtMs,
+      };
+    }
     const buf = Buffer.from(rawText, 'utf8');
     fs.writeFileSync(filePath, buf);
     const createdAtMs = Date.now();
@@ -84,7 +109,7 @@ export class ToolSpillStore {
       byteLength: buf.byteLength,
       lineCount: countLines(rawText),
       charLength: rawText.length,
-      toolName: String(toolName || 'tool'),
+      toolName: safeTool,
       createdAtMs,
     };
   }

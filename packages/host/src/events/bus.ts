@@ -165,9 +165,33 @@ export class EventBus {
       agentId: opts.agentId,
       createdAtMs: Date.now(),
     };
-    this.buffer.push(evt);
-    if (this.buffer.length > this.maxBuffer) {
-      this.buffer.shift();
+    const isStreamingTranscriptUpdate =
+      channel === 'transcript' &&
+      payload !== null &&
+      typeof payload === 'object' &&
+      (payload as { type?: unknown }).type === 'updated' &&
+      typeof (payload as { agentId?: unknown }).agentId === 'string' &&
+      (payload as { entry?: { id?: unknown; streaming?: unknown } }).entry?.streaming === true &&
+      typeof (payload as { entry?: { id?: unknown } }).entry?.id === 'string';
+    const lastEvt = this.buffer.length > 0 ? this.buffer[this.buffer.length - 1] : undefined;
+    if (
+      isStreamingTranscriptUpdate &&
+      lastEvt &&
+      lastEvt.channel === 'transcript' &&
+      lastEvt.payload !== null &&
+      typeof lastEvt.payload === 'object' &&
+      (lastEvt.payload as { type?: unknown }).type === 'updated' &&
+      (lastEvt.payload as { agentId?: unknown }).agentId === (payload as { agentId?: unknown }).agentId &&
+      (lastEvt.payload as { entry?: { streaming?: unknown } }).entry?.streaming === true &&
+      (lastEvt.payload as { entry?: { id?: unknown } }).entry?.id ===
+        (payload as { entry?: { id?: unknown } }).entry?.id
+    ) {
+      this.buffer[this.buffer.length - 1] = evt;
+    } else {
+      this.buffer.push(evt);
+      if (this.buffer.length > this.maxBuffer) {
+        this.buffer.shift();
+      }
     }
 
     for (const sub of this.subscribers) {
@@ -541,14 +565,23 @@ export class EventBus {
   private scopePayloadForSubscriber(sub: EventSubscriber, channel: string, payload: unknown): unknown {
     if (!payload || typeof payload !== 'object') return payload;
     const p = payload as Record<string, unknown>;
-    const allowedIds = new Set(this.db.listOwnedAgentRecords(sub.userId).map((a) => a.id));
+    let cachedAllowedIds: Set<string> | null = null;
+    const getAllowedIds = (): Set<string> => {
+      if (!cachedAllowedIds) {
+        cachedAllowedIds = new Set(this.db.listOwnedAgentRecords(sub.userId).map((a) => a.id));
+      }
+      return cachedAllowedIds;
+    };
 
-    if (channel === 'model-config' && typeof p.changedAgentId === 'string' && !allowedIds.has(p.changedAgentId)) {
+    if (channel === 'model-config' && typeof p.changedAgentId === 'string' && !getAllowedIds().has(p.changedAgentId)) {
       const { changedAgentId: _omit, ...rest } = p;
       return rest;
     }
 
     if (channel === 'host-settings') {
+      const needsAllowed = Array.isArray(p.pinnedAgentIds) || Array.isArray(p.sidebarSections);
+      if (!needsAllowed) return payload;
+      const allowedIds = getAllowedIds();
       const copy: Record<string, unknown> = { ...p };
       if (Array.isArray(copy.pinnedAgentIds)) {
         copy.pinnedAgentIds = copy.pinnedAgentIds.filter((id) => typeof id === 'string' && allowedIds.has(id));
@@ -566,6 +599,7 @@ export class EventBus {
     }
 
     if (Array.isArray(p.namedBots)) {
+      const allowedIds = getAllowedIds();
       return {
         ...p,
         namedBots: p.namedBots.filter((b) => {

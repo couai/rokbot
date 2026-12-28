@@ -182,7 +182,14 @@ export class RokBotMcpServer {
       : req.headers['mcp-session-id'];
 
     if (method === 'DELETE') {
-      if (incomingSessionId) this.sessions.delete(incomingSessionId);
+      if (incomingSessionId) {
+        const existing = this.sessions.get(incomingSessionId);
+        if (existing && existing.userId !== auth.user.id) {
+          sendJson(res, 403, { error: 'Forbidden: session belongs to another user' });
+          return;
+        }
+        this.sessions.delete(incomingSessionId);
+      }
       res.writeHead(204, { 'Cache-Control': 'no-store' });
       res.end();
       return;
@@ -253,11 +260,22 @@ export class RokBotMcpServer {
         }
         const isNotification = msg.id === undefined;
         if (msg.method === 'initialize' && !responseSessionId) {
+          const now = Date.now();
+          const maxIdleMs = 24 * 60 * 60_000;
+          for (const [sid, s] of this.sessions) {
+            if (now - s.lastSeenAtMs > maxIdleMs) {
+              this.sessions.delete(sid);
+            }
+          }
+          if (this.sessions.size >= 200) {
+            const oldest = [...this.sessions.entries()].sort((a, b) => a[1].lastSeenAtMs - b[1].lastSeenAtMs)[0];
+            if (oldest) this.sessions.delete(oldest[0]);
+          }
           responseSessionId = `rbk-sess-${uuid()}`;
           this.sessions.set(responseSessionId, {
             userId: auth.user.id,
-            createdAtMs: Date.now(),
-            lastSeenAtMs: Date.now(),
+            createdAtMs: now,
+            lastSeenAtMs: now,
           });
         }
         const rpcRes = await this.dispatchRpc(msg, auth, abortController.signal);

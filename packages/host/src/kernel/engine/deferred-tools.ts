@@ -10,7 +10,8 @@ import type { ToolSpec } from '../providers/types.js';
  *   `TeamTasks`, `RunWorkflow`, background shell jobs) are ALWAYS deferred by default
  *   (even for small toolsets) so models do not over-engineer simple requests, and are
  *   completely hidden on pure companion/concise chat bots with `boxMode=none`.
- * - `ReadSpilledOutput` is only surfaced on demand after a spill actually occurs.
+ * - `ReadSpilledOutput` stays ALWAYS-ON so spilling a large tool output never mutates the
+ *   active `tools` array mid-conversation and never invalidates KV prompt caches.
  */
 export const CORE_ALWAYS_ON_TOOLS: ReadonlySet<string> = new Set([
   // Core communication, voice & rich media
@@ -27,17 +28,27 @@ export const CORE_ALWAYS_ON_TOOLS: ReadonlySet<string> = new Set([
   'TranscribeAudio',
   'render_card',
   'render_pdf',
-  // Memory, notes & tracked tasks
+  // Bot-to-bot & group chat coordination
+  'message_agent',
+  'ListAgents',
+  'CreateGroupChat',
+  'ListGroupBots',
+  'ReadGroupChat',
+  'PostToGroupChat',
+  'ManageGroupMembers',
+  // Memory, notes, docs & tracked tasks
   'RecallMemory',
   'UpdateMemory',
   'ListTrackedTasks',
   'CreateTrackedTasks',
   'UpdateTrackedTasks',
   'ListAttachments',
+  'doc_extract_text',
   'ListNotes',
   'ReadNote',
   'WriteNote',
   'SearchNotes',
+  'DeleteNote',
   // Web & search
   'WebSearch',
   'WebFetch',
@@ -80,6 +91,7 @@ export const CORE_ALWAYS_ON_TOOLS: ReadonlySet<string> = new Set([
   'list_subagents',
   // Meta & skills
   'ToolSearch',
+  'ReadSpilledOutput',
   'load_skill',
   // Demo compatibility
   'demo_calculator',
@@ -102,11 +114,10 @@ export const HEAVY_ORCHESTRATION_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * On-demand spill reader — surfaced automatically once a tool output spills to disk.
+ * Kept exported for backwards compatibility; `ReadSpilledOutput` is now always-on in
+ * `CORE_ALWAYS_ON_TOOLS` so mid-conversation spills never break KV prompt caching.
  */
-export const SPILL_ON_DEMAND_TOOLS: ReadonlySet<string> = new Set([
-  'ReadSpilledOutput',
-]);
+export const SPILL_ON_DEMAND_TOOLS: ReadonlySet<string> = new Set();
 
 /**
  * Utility tools that stay deferred until needed via ToolSearch or explicit activation.

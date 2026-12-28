@@ -53,6 +53,7 @@ import {
   type VisualCronFrequency,
   type VisualCronState,
 } from '@rokbot/protocol';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi, formatBytes, formatListTime } from '@/lib/i18n';
 import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
@@ -535,7 +536,7 @@ export const RoutinesSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
 
   const copyText = async (key: string, value: string, labelZh: string, labelEn: string) => {
     try {
-      await navigator.clipboard?.writeText(value);
+      await copyTextToClipboard(value);
       setCopiedKey(key);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedKey(null), 1500);
@@ -3060,7 +3061,7 @@ export const CanvasSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
     if (!c.publicUrl) return;
     const fullUrl = resolvePublicCanvasUrl(c.publicUrl);
     try {
-      await navigator.clipboard?.writeText(fullUrl);
+      await copyTextToClipboard(fullUrl);
       setCopiedCanvasId(c.id);
       setTimeout(() => setCopiedCanvasId((cur) => (cur === c.id ? null : cur)), 1500);
       pushToast(bi('已复制公开链接', 'Public URL copied', lang), 'success');
@@ -3201,15 +3202,18 @@ export const BotToolsSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
       });
   }, [agentId]);
 
-  const persistPerms = async (next: BotToolPermissions) => {
+  const persistPerms = async (
+    next: BotToolPermissions,
+    patch: {
+      defaultLevel?: ToolPermissionLevel;
+      connectors?: Record<string, ToolPermissionLevel | 'inherit'>;
+      tools?: Record<string, ToolPermissionLevel | 'inherit'>;
+    },
+  ) => {
     setBotPerms(next);
     setBotDetailCache(detailCacheKeys.toolPerms(agentId), next);
     try {
-      const saved = await api.updateBotToolPermissions(agentId, {
-        defaultLevel: next.defaultLevel,
-        connectors: next.connectors,
-        tools: next.tools,
-      });
+      const saved = await api.updateBotToolPermissions(agentId, patch);
       if (saved) {
         setBotPerms(saved);
         setBotDetailCache(detailCacheKeys.toolPerms(agentId), saved);
@@ -3221,24 +3225,54 @@ export const BotToolsSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
 
   const handleConnectorLevel = (cid: string, lvl: ToolPermissionLevel) => {
     if (!botPerms) return;
-    void persistPerms({
-      ...botPerms,
-      connectors: { ...botPerms.connectors, [cid]: lvl },
-    });
+    const isCua = cid === 'computer' || cid === 'cua-driver';
+    const nextConnectors: Record<string, ToolPermissionLevel> = {
+      ...botPerms.connectors,
+      [cid]: lvl,
+    };
+    const connectorsPatch: Record<string, ToolPermissionLevel | 'inherit'> = {
+      [cid]: lvl,
+    };
+    if (cid === 'computer') {
+      delete nextConnectors['cua-driver'];
+      connectorsPatch['cua-driver'] = 'inherit';
+    }
+    const nextTools: Record<string, ToolPermissionLevel> = { ...(botPerms.tools ?? {}) };
+    const toolsPatch: Record<string, ToolPermissionLevel | 'inherit'> = {};
+    const childKeys = isCua
+      ? [...CUA_TOOLS.map((t) => t.id), 'computer_driver']
+      : Object.keys(botPerms.tools ?? {}).filter(
+          (k) => k.startsWith(`${cid}:`) || k.startsWith(`${cid}__`) || k.startsWith(`conn_${cid}__`),
+        );
+    for (const k of childKeys) {
+      if (k in nextTools) {
+        delete nextTools[k];
+        toolsPatch[k] = 'inherit';
+      }
+    }
+    void persistPerms(
+      { ...botPerms, connectors: nextConnectors, tools: nextTools },
+      {
+        connectors: connectorsPatch,
+        ...(Object.keys(toolsPatch).length > 0 ? { tools: toolsPatch } : {}),
+      },
+    );
   };
 
   const handleToolOverride = (toolId: string, rawVal: string) => {
     if (!botPerms) return;
     const nextTools = { ...(botPerms.tools ?? {}) };
+    const patchVal: ToolPermissionLevel | 'inherit' =
+      rawVal === 'inherit' ? 'inherit' : (rawVal as ToolPermissionLevel);
     if (rawVal === 'inherit') {
       delete nextTools[toolId];
     } else {
       nextTools[toolId] = rawVal as ToolPermissionLevel;
     }
-    void persistPerms({
-      ...botPerms,
-      tools: nextTools,
-    });
+    void persistPerms(
+      { ...botPerms, tools: nextTools },
+      { tools: { [toolId]: patchVal } },
+    );
   };
 
   const connectorIds = ['computer', ...connectors.map((c) => c.id).filter((id) => id !== 'computer' && id !== 'cua-driver')];
@@ -3281,10 +3315,10 @@ export const BotToolsSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
                 { value: 'deny', label: bi('默认拒绝', 'Default: Deny', lang) },
               ]}
               onChange={(val) =>
-                void persistPerms({
-                  ...botPerms,
-                  defaultLevel: val as ToolPermissionLevel,
-                })
+                void persistPerms(
+                  { ...botPerms, defaultLevel: val as ToolPermissionLevel },
+                  { defaultLevel: val as ToolPermissionLevel },
+                )
               }
               className="rounded-lg"
             />

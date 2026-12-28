@@ -3926,8 +3926,8 @@ export class RokBotApi {
     agentId: string,
     body: {
       defaultLevel?: ToolPermissionLevel;
-      tools?: Record<string, ToolPermissionLevel>;
-      connectors?: Record<string, ToolPermissionLevel>;
+      tools?: Record<string, ToolPermissionLevel | 'inherit' | '' | null>;
+      connectors?: Record<string, ToolPermissionLevel | 'inherit' | '' | null>;
     },
   ): Promise<BotToolPermissions> {
     const r = await this.transport.request<BotToolPermissions>({

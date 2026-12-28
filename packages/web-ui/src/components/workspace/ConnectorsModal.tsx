@@ -647,19 +647,53 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
     level: ToolPermissionLevel,
   ) => {
     if (!permAgentId || !botPerms) return;
+    const nextConnectors: Record<string, ToolPermissionLevel> = { ...botPerms.connectors };
+    const nextTools: Record<string, ToolPermissionLevel> = { ...botPerms.tools };
+    const connectorsPatch: Record<string, ToolPermissionLevel | 'inherit'> = {};
+    const toolsPatch: Record<string, ToolPermissionLevel | 'inherit'> = {};
+    if (targetKind === 'connector') {
+      nextConnectors[key] = level;
+      connectorsPatch[key] = level;
+      if (key === 'computer') {
+        delete nextConnectors['cua-driver'];
+        connectorsPatch['cua-driver'] = 'inherit';
+      }
+      const isCua = key === 'computer' || key === 'cua-driver';
+      const childKeys = isCua
+        ? [
+            'computer_observe',
+            'computer_zoom',
+            'computer_act',
+            'computer_window',
+            'computer_displays',
+            'computer_permissions',
+            'computer_driver',
+          ]
+        : Object.keys(botPerms.tools ?? {}).filter(
+            (k) => k.startsWith(`${key}:`) || k.startsWith(`${key}__`) || k.startsWith(`conn_${key}__`),
+          );
+      for (const k of childKeys) {
+        if (k in nextTools) {
+          delete nextTools[k];
+          toolsPatch[k] = 'inherit';
+        }
+      }
+    } else {
+      nextTools[key] = level;
+      toolsPatch[key] = level;
+    }
     const next: BotToolPermissions = {
       ...botPerms,
-      connectors:
-        targetKind === 'connector' ? { ...botPerms.connectors, [key]: level } : botPerms.connectors,
-      tools: targetKind === 'tool' ? { ...botPerms.tools, [key]: level } : botPerms.tools,
+      connectors: nextConnectors,
+      tools: nextTools,
     };
     setBotPerms(next);
     try {
-      await api.updateBotToolPermissions(permAgentId, {
-        defaultLevel: next.defaultLevel,
-        connectors: next.connectors,
-        tools: next.tools,
+      const saved = await api.updateBotToolPermissions(permAgentId, {
+        ...(Object.keys(connectorsPatch).length > 0 ? { connectors: connectorsPatch } : {}),
+        ...(Object.keys(toolsPatch).length > 0 ? { tools: toolsPatch } : {}),
       });
+      if (saved) setBotPerms(saved);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Update failed', 'danger');
     }

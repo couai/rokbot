@@ -288,6 +288,7 @@ export interface DriveOptions {
   fallbacks?: readonly PreStreamFallback[];
   signal?: AbortSignal;
   idleTimeoutMs?: number;
+  onResponseHeaders?: (headers: Headers, status: number) => void;
 }
 
 export function joinUrl(baseUrl: string, path: string): string {
@@ -326,7 +327,9 @@ export function extractErrorEnvelope(
   const trimmed = text.trim();
   if (trimmed) {
     try {
-      const j = JSON.parse(trimmed) as Record<string, unknown>;
+      const parsed = JSON.parse(trimmed) as unknown;
+      const raw = Array.isArray(parsed) ? parsed[0] : parsed;
+      const j = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
       const nestedResp =
         j.response && typeof j.response === 'object' ? (j.response as Record<string, unknown>) : undefined;
       const errObj =
@@ -355,8 +358,9 @@ export function extractErrorEnvelope(
 
 /** Extracts a human-readable message from common error envelope shapes. */
 export function pickErrorMessage(j: unknown): string | undefined {
-  if (!j || typeof j !== 'object') return typeof j === 'string' && j ? j : undefined;
-  const o = j as Record<string, unknown>;
+  const raw = Array.isArray(j) ? j[0] : j;
+  if (!raw || typeof raw !== 'object') return typeof raw === 'string' && raw ? raw : undefined;
+  const o = raw as Record<string, unknown>;
   const err = o.error;
   if (typeof err === 'string' && err) return err;
   if (err && typeof err === 'object') {
@@ -487,14 +491,30 @@ export async function* driveSseStream(opts: DriveOptions, decoder: StreamDecoder
         }
       }
       const resolvedHeaders = typeof opts.headers === 'function' ? opts.headers(rawBody) : opts.headers;
+      const reqHeaders: Record<string, string> = {};
+      let hasContentType = false;
+      for (const [k, v] of Object.entries(resolvedHeaders)) {
+        const low = k.toLowerCase();
+        // Never allow non-streaming OAuth/provider Accept headers to clobber SSE negotiation.
+        if (low === 'accept') continue;
+        if (low === 'content-type') hasContentType = true;
+        reqHeaders[k] = v;
+      }
+      if (!hasContentType) {
+        reqHeaders['content-type'] = 'application/json';
+      }
+      reqHeaders.accept = 'text/event-stream';
       const { attemptController, resetIdleTimer } = armAttemptGuards();
       try {
         res = await opts.fetchImpl(opts.url, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', accept: 'text/event-stream', ...resolvedHeaders },
+          headers: reqHeaders,
           body: JSON.stringify(rawBody),
           signal: attemptController.signal,
         });
+        if (res.headers) {
+          opts.onResponseHeaders?.(res.headers, res.status);
+        }
       } catch (e) {
         clearAttemptGuards();
         if (idleTimedOut && !signal?.aborted) {

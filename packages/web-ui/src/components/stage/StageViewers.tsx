@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import type { CanvasMetadata } from '@rokbot/protocol';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
 import { resolveEffectiveTheme } from '@/lib/theme';
 import { useSessionStore } from '@/stores/session-store';
@@ -290,7 +291,7 @@ export const StageViewerPane: React.FC<{
         ? `${base}${raw.startsWith('/') ? raw : `/${raw}`}`
         : raw;
     try {
-      await navigator.clipboard?.writeText(full);
+      await copyTextToClipboard(full);
       setCopiedPublicUrl(true);
       setTimeout(() => setCopiedPublicUrl(false), 1500);
       pushToast(bi('已复制公开链接', 'Public URL copied', lang), 'success');

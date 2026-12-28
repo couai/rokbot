@@ -17,8 +17,9 @@ import type { HostDatabase } from '../storage/db.js';
 import { badRequest, notFound } from '../util/http.js';
 import { uuid } from '../util/ids.js';
 import { decryptVaultSecret, encryptVaultSecret, type EncryptedSecretBlob } from '../util/vault-crypto.js';
-import { classifyModelModality } from './model-catalog.js';
+import { classifyModelModality, inferModelContextWindow } from './model-catalog.js';
 import { validateOAuthUrl, type ModelOAuthManager } from './oauth-providers.js';
+import { EFFORTS, resolveModelCapabilities } from './providers/model-policy.js';
 import type { FetchLike } from './providers/types.js';
 
 export const MAGPIE_MARKET_URL = 'https://raw.githubusercontent.com/yetone/magpie/main/internal/plugin/market.json';
@@ -1226,6 +1227,7 @@ export class MagpiePluginHost {
   async createRuntimeFetch(
     magpieProviderId: string,
     accountId: string,
+    ctx?: { sessionId?: string; modelId?: string; agentId?: string },
   ): Promise<{
     baseUrl: string;
     apiKey: string;
@@ -1238,29 +1240,53 @@ export class MagpiePluginHost {
     const stored = await getAuth();
     const fallbackKey = String(stored?.access || stored?.key || 'magpie-plugin-session');
 
-    if (typeof loaderFn !== 'function') {
-      return {
-        baseUrl: bundle.summary.baseUrl,
-        apiKey: fallbackKey,
-        headers: {},
-      };
+    let baseUrl = bundle.summary.baseUrl;
+    let apiKey = fallbackKey;
+    const headers: Record<string, string> = {};
+    let fetchImpl: FetchLike | undefined;
+
+    if (typeof loaderFn === 'function') {
+      const opts = await this.authScope.run({ providerId: magpieProviderId, accountId }, async () =>
+        (await loaderFn(getAuth, JSON.parse(JSON.stringify(bundle.providerConfig)))) as Record<string, unknown> | null,
+      );
+      baseUrl =
+        typeof opts?.baseURL === 'string' && opts.baseURL.trim()
+          ? opts.baseURL.trim()
+          : bundle.summary.baseUrl;
+      apiKey = typeof opts?.apiKey === 'string' ? opts.apiKey : fallbackKey;
+      if (opts?.headers && typeof opts.headers === 'object') {
+        for (const [k, v] of Object.entries(opts.headers as Record<string, unknown>)) {
+          if (typeof v === 'string') headers[k] = v;
+        }
+      }
+      fetchImpl = typeof opts?.fetch === 'function' ? (opts.fetch as FetchLike) : undefined;
     }
 
-    const opts = await this.authScope.run({ providerId: magpieProviderId, accountId }, async () =>
-      (await loaderFn(getAuth, JSON.parse(JSON.stringify(bundle.providerConfig)))) as Record<string, unknown> | null,
-    );
-    const baseUrl =
-      typeof opts?.baseURL === 'string' && opts.baseURL.trim()
-        ? opts.baseURL.trim()
-        : bundle.summary.baseUrl;
-    const apiKey = typeof opts?.apiKey === 'string' ? opts.apiKey : fallbackKey;
-    const headers: Record<string, string> = {};
-    if (opts?.headers && typeof opts.headers === 'object') {
-      for (const [k, v] of Object.entries(opts.headers as Record<string, unknown>)) {
-        if (typeof v === 'string') headers[k] = v;
+    const chatHeadersHook = bundle.hooks['chat.headers'];
+    if (typeof chatHeadersHook === 'function') {
+      try {
+        const hookOut: { headers: Record<string, string> } = { headers: { ...headers } };
+        await this.authScope.run({ providerId: magpieProviderId, accountId }, async () =>
+          (chatHeadersHook as (i: unknown, o: { headers: Record<string, string> }) => Promise<void> | void)(
+            {
+              sessionID: ctx?.sessionId ?? '',
+              agent: ctx?.agentId ?? '',
+              model: { id: ctx?.modelId ?? '', providerID: magpieProviderId },
+              provider: { info: { id: magpieProviderId } },
+            },
+            hookOut,
+          ),
+        );
+        if (hookOut.headers && typeof hookOut.headers === 'object') {
+          for (const [k, v] of Object.entries(hookOut.headers)) {
+            if (typeof v === 'string') headers[k] = v;
+          }
+        }
+      } catch {
+        // Never allow a misbehaving third-party plugin chat.headers hook to break inference.
       }
     }
-    const fetchImpl = typeof opts?.fetch === 'function' ? (opts.fetch as FetchLike) : undefined;
+
     return {
       baseUrl,
       apiKey,
@@ -1304,17 +1330,29 @@ export class MagpiePluginHost {
       const ctxNum = Number(limit.context);
       const outNum = Number(limit.output);
       const name = typeof m?.name === 'string' && m.name.trim() ? m.name.trim() : id;
-      const variants =
+      const rawVariants =
         m?.variants && typeof m.variants === 'object' && !Array.isArray(m.variants)
           ? Object.keys(m.variants as Record<string, unknown>)
-          : undefined;
+          : [];
+      const normalizedVariants = new Set(
+        rawVariants.map((v) => {
+          const low = v.trim().toLowerCase();
+          return low === 'off' ? 'none' : low;
+        }),
+      );
+      const matchedEfforts = EFFORTS.filter((e) => normalizedVariants.has(e));
+      const efforts =
+        matchedEfforts.length > 0 ? [...matchedEfforts] : resolveModelCapabilities(id).efforts;
+      const modality = classifyModelModality(id);
+      const rawCtx = Number.isFinite(ctxNum) && ctxNum > 0 ? Math.round(ctxNum) : undefined;
+      const contextWindowTokens = modality === 'chat' ? inferModelContextWindow(id, rawCtx) : rawCtx;
       entries.push({
         id,
         displayName: name,
-        modality: classifyModelModality(id),
-        ...(Number.isFinite(ctxNum) && ctxNum > 0 ? { contextWindowTokens: Math.round(ctxNum) } : {}),
+        modality,
+        ...(contextWindowTokens ? { contextWindowTokens } : {}),
         ...(Number.isFinite(outNum) && outNum > 0 ? { maxOutputTokens: Math.round(outNum) } : {}),
-        ...(variants && variants.length > 0 ? { efforts: variants } : {}),
+        ...(efforts.length > 0 ? { efforts } : {}),
         source: modelsFn ? 'live' : 'builtin',
       });
     }

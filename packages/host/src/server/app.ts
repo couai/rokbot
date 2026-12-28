@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hashPassword, verifyPassword } from '../auth/passwords.js';
 import { AuthService, WEB_COOKIE_NAME, type AuthContext } from '../auth/service.js';
-import { BoxManager, type BoxMode } from '../box/client.js';
+import { BoxManager, type BoxMode, type HostWorkspaceIsolationMode } from '../box/client.js';
 import { HOST_LOCAL_COMPUTER_ID, HostCuaExecutor } from '../box/host-cua-driver.js';
 import { detectHostGuiCapabilities } from '../box/host-os-drivers.js';
 import { BoxUpdaterService } from '../box/updater.js';
@@ -166,6 +166,7 @@ export interface HostServerOptions {
   boxDesktopVncUrl?: string;
   boxToken?: string;
   hostBoxWorkspaceDir?: string;
+  hostBoxWorkspaceIsolation?: HostWorkspaceIsolationMode;
   hostBoxAllowedRoots?: string[];
   hostBoxFullFs?: boolean;
   hostBoxGuiEnabled?: boolean;
@@ -320,6 +321,7 @@ export class HostServer {
       defaultDesktopVncUrl: opts.boxDesktopVncUrl,
       defaultBoxToken: opts.boxToken,
       hostWorkspaceDir: opts.hostBoxWorkspaceDir,
+      hostWorkspaceIsolation: opts.hostBoxWorkspaceIsolation,
       hostAllowedRoots: opts.hostBoxAllowedRoots,
       hostFullFs: opts.hostBoxFullFs,
       hostGuiEnabled: opts.hostBoxGuiEnabled,

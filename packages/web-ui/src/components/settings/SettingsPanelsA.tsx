@@ -2050,31 +2050,54 @@ export const ModelsSettingsPanel: React.FC = () => {
             <span className="text-[12px] text-[var(--rok-text-secondary)] font-medium">
               {bi('推理强度', 'Reasoning effort', lang)}
             </span>
-            <div className="inline-flex items-center gap-0.5 p-0.5 rounded-full bg-[var(--rok-bg-surface-2)]">
-              {(
-                [
-                  { id: 'default', zh: '默认', en: 'Default' },
-                  { id: 'low', zh: '低', en: 'Low' },
-                  { id: 'medium', zh: '中', en: 'Med' },
-                  { id: 'high', zh: '高', en: 'High' },
-                ] as const
-              ).map((ef) => (
-                <button
-                  key={ef.id}
-                  type="button"
-                  disabled={!canEditDefault || savingDefault}
-                  onClick={() => void updateDefaultRoute(defaultProfile.id, ef.id)}
-                  className={`h-6 px-2.5 rounded-full text-[11.5px] font-semibold transition ${
-                    canEditDefault ? 'cursor-pointer' : 'cursor-default'
-                  } ${
-                    activeEffort === ef.id
-                      ? 'bg-[var(--rok-bg-card)] text-[var(--rok-text-primary)] shadow-xs'
-                      : 'text-[var(--rok-text-muted)] hover:text-[var(--rok-text-primary)]'
-                  }`}
-                >
-                  {bi(ef.zh, ef.en, lang)}
-                </button>
-              ))}
+            <div className="inline-flex items-center gap-0.5 p-0.5 rounded-full bg-[var(--rok-bg-surface-2)] max-w-full overflow-x-auto rok-no-scrollbar">
+              {(() => {
+                const raw = defaultProfile.efforts && defaultProfile.efforts.length > 0
+                  ? defaultProfile.efforts
+                  : ['low', 'medium', 'high'];
+                const choices: EffortLevel[] = ['default'];
+                for (const item of raw) {
+                  if (item && !choices.includes(item as EffortLevel)) {
+                    choices.push(item as EffortLevel);
+                  }
+                }
+                if (activeEffort && !choices.includes(activeEffort)) {
+                  choices.push(activeEffort);
+                }
+                const labelOf = (ef: string) => {
+                  switch (ef) {
+                    case 'default': return bi('默认', 'Default', lang);
+                    case 'auto': return bi('自动', 'Auto', lang);
+                    case 'none': return bi('关闭', 'Off', lang);
+                    case 'minimal': return bi('极低', 'Min', lang);
+                    case 'low': return bi('低', 'Low', lang);
+                    case 'medium': return bi('中', 'Med', lang);
+                    case 'high': return bi('高', 'High', lang);
+                    case 'xhigh': return bi('极高', 'XHigh', lang);
+                    case 'max': return bi('最大', 'Max', lang);
+                    case 'ultra': return bi('超高', 'Ultra', lang);
+                    case 'persistent': return bi('持久', 'Persistent', lang);
+                    default: return ef;
+                  }
+                };
+                return choices.map((ef) => (
+                  <button
+                    key={ef}
+                    type="button"
+                    disabled={!canEditDefault || savingDefault}
+                    onClick={() => void updateDefaultRoute(defaultProfile.id, ef)}
+                    className={`h-6 px-2.5 rounded-full text-[11.5px] font-semibold whitespace-nowrap shrink-0 transition ${
+                      canEditDefault ? 'cursor-pointer' : 'cursor-default'
+                    } ${
+                      activeEffort === ef
+                        ? 'bg-[var(--rok-bg-card)] text-[var(--rok-text-primary)] shadow-xs'
+                        : 'text-[var(--rok-text-muted)] hover:text-[var(--rok-text-primary)]'
+                    }`}
+                  >
+                    {labelOf(ef)}
+                  </button>
+                ));
+              })()}
             </div>
           </div>
         )}
@@ -2823,10 +2846,41 @@ export const ModelsSettingsPanel: React.FC = () => {
                                   }}
                                   className="h-6 px-1.5 rounded-md bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border-subtle)] text-[10.5px] text-[var(--rok-text-secondary)] shrink-0"
                                 >
-                                  <option value="default">{bi('默认', 'Def', lang)}</option>
-                                  <option value="low">{bi('低', 'Low', lang)}</option>
-                                  <option value="medium">{bi('中', 'Med', lang)}</option>
-                                  <option value="high">{bi('高', 'High', lang)}</option>
+                                  {(() => {
+                                    const fbProf = summaryProfiles.find((p) => p.id === fb.profileId);
+                                    const raw = fbProf?.efforts && fbProf.efforts.length > 0
+                                      ? fbProf.efforts
+                                      : ['low', 'medium', 'high'];
+                                    const opts: string[] = ['default'];
+                                    for (const e of raw) if (e && !opts.includes(e)) opts.push(e);
+                                    const cur = fb.effort || 'default';
+                                    if (!opts.includes(cur)) opts.push(cur);
+                                    return opts.map((ef) => (
+                                      <option key={ef} value={ef}>
+                                        {ef === 'default'
+                                          ? bi('默认', 'Def', lang)
+                                          : ef === 'none'
+                                            ? bi('关闭', 'Off', lang)
+                                            : ef === 'minimal'
+                                              ? bi('极低', 'Min', lang)
+                                              : ef === 'low'
+                                                ? bi('低', 'Low', lang)
+                                                : ef === 'medium'
+                                                  ? bi('中', 'Med', lang)
+                                                  : ef === 'high'
+                                                    ? bi('高', 'High', lang)
+                                                    : ef === 'xhigh'
+                                                      ? bi('极高', 'XHigh', lang)
+                                                      : ef === 'max'
+                                                        ? bi('最大', 'Max', lang)
+                                                        : ef === 'ultra'
+                                                          ? bi('超高', 'Ultra', lang)
+                                                          : ef === 'persistent'
+                                                            ? bi('持久', 'Persistent', lang)
+                                                            : ef}
+                                      </option>
+                                    ));
+                                  })()}
                                 </select>
                                 <button
                                   type="button"

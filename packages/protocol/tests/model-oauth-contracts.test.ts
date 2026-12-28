@@ -160,9 +160,13 @@ describe('M0 model summary, per-bot route, OAuth & SSE contracts', () => {
     });
     expect(withFallbacks.fallbacks).toHaveLength(1);
 
+    expect(SetBotModelRouteSchema.parse({ profileId: 'prof-1', effort: 'none' }).effort).toBe('none');
+    expect(SetBotModelRouteSchema.parse({ profileId: 'prof-1', effort: 'ultra' }).effort).toBe('ultra');
+    expect(SetBotModelRouteSchema.parse({ profileId: 'prof-1', effort: 'persistent' }).effort).toBe('persistent');
+
     expect(() => SetBotModelRouteSchema.parse({ profileId: '' })).toThrow();
     expect(() =>
-      SetBotModelRouteSchema.parse({ profileId: 'prof-1', effort: 'ultra' }),
+      SetBotModelRouteSchema.parse({ profileId: 'prof-1', effort: 'bogus-effort' }),
     ).toThrow();
 
     const immediateResp = SetBotModelRouteResponseSchema.parse({

@@ -10,6 +10,7 @@ import {
   Terminal,
   Trash2,
 } from 'lucide-react';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
 import { isMemberAccount } from '@/lib/permissions';
 import { useSessionStore } from '@/stores/session-store';
@@ -68,7 +69,7 @@ export const McpBridgeSettingsPanel: React.FC = () => {
   const copyText = useCallback(
     async (text: string, key: string, label?: string) => {
       try {
-        await navigator.clipboard.writeText(text);
+        await copyTextToClipboard(text);
         setCopiedKey(key);
         setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1800);
         pushToast(label || bi('已复制到剪贴板', 'Copied to clipboard', lang), 'success');

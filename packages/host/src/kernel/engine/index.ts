@@ -37,3 +37,4 @@ export * from './eval-harness.js';
 export * from './frontdesk-triage.js';
 export * from './context-slimming.js';
 export * from './voice-screen-timeline.js';
+export * from './historical-tool-replay.js';

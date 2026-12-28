@@ -7,6 +7,8 @@
  * `max_tokens` <-> `max_completion_tokens` 400 fallback, and optional-param auto-strip.
  */
 
+import { randomUUID } from 'node:crypto';
+import { isOpenRouterBaseUrl } from '../model-catalog.js';
 import {
   canonicalJsonStringify,
   computeSessionPromptCacheKey,
@@ -46,6 +48,7 @@ const OPTIONAL_PARAMS = [
   'thinking',
   'max_completion_tokens',
   'prompt_cache_key',
+  'cache_control',
 ] as const;
 
 interface PendingToolCall {
@@ -408,11 +411,33 @@ class OpenAiChatDecoder implements StreamDecoder {
   }
 }
 
+function findHeaderIgnoreCase(headers: Record<string, string> | undefined, targetLower: string): string | undefined {
+  if (!headers) return undefined;
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === targetLower && typeof v === 'string' && v.trim()) {
+      return v.trim();
+    }
+  }
+  return undefined;
+}
+
 export function createOpenAiChatProvider(
   cfg: ProviderConfig,
   fetchImpl: FetchLike = globalThis.fetch as FetchLike,
 ): LlmProvider {
   const url = joinUrl(cfg.baseUrl, '/chat/completions');
+  const baseLower = cfg.baseUrl.toLowerCase();
+  const isGitHubCopilot =
+    cfg.oauthProviderId === 'github-copilot' || baseLower.includes('githubcopilot.com');
+  const isCursor =
+    cfg.oauthProviderId === 'cursor' || baseLower.includes('api2.cursor.sh');
+  const isQwenPortal =
+    cfg.oauthProviderId === 'qwen-portal' ||
+    baseLower.includes('portal.qwen.ai') ||
+    baseLower.includes('dashscope.aliyuncs.com');
+  const isGeminiOpenAi =
+    cfg.oauthProviderId === 'google-gemini' || baseLower.includes('generativelanguage.googleapis.com');
+  const isLoopback = isLoopbackBaseUrl(cfg.baseUrl);
   const defaultAdaptation: ProviderAdaptationState = createProviderAdaptationState();
 
   return {
@@ -422,60 +447,181 @@ export function createOpenAiChatProvider(
       const adaptation = req.providerAdaptation ?? defaultAdaptation;
       const level = explicitEffort(req.effort);
       const isDeepSeek = /deepseek/i.test(req.model);
+      const isClaudeModel = /claude/i.test(req.model);
 
-      const headers: Record<string, string> = {};
-      if (cfg.apiKey) {
-        headers.Authorization = `Bearer ${cfg.apiKey}`;
-      }
-      if (cfg.headers) {
-        for (const [hk, hv] of Object.entries(cfg.headers)) {
-          if (hk.toLowerCase() === 'authorization' && (!String(hv ?? '').trim() || headers.Authorization)) {
-            continue;
-          }
-          headers[hk] = hv;
+      const sysJoined = req.messages
+        .filter((m): m is Extract<ChatMessage, { role: 'system' }> => m.role === 'system' && Boolean(m.content))
+        .map((m) => m.content)
+        .join('\n\n');
+      const firstUser = req.messages.find((m): m is Extract<ChatMessage, { role: 'user' }> => m.role === 'user');
+      const hasAgentId =
+        typeof req.metadata?.agentId === 'string' && req.metadata.agentId.trim().length > 0;
+      const sessionKey =
+        hasAgentId || (isCursor && req.promptCache)
+          ? computeSessionPromptCacheKey(
+              req.model,
+              sysJoined || undefined,
+              firstUser?.content ?? undefined,
+              req.metadata,
+            )
+          : undefined;
+
+      const buildHeaders = (_body: Record<string, unknown>): Record<string, string> => {
+        const headers: Record<string, string> = {};
+        if (cfg.apiKey) {
+          headers.Authorization = `Bearer ${cfg.apiKey}`;
         }
-      }
+        if (cfg.headers) {
+          for (const [hk, hv] of Object.entries(cfg.headers)) {
+            const low = hk.toLowerCase();
+            if (low === 'accept') continue;
+            if (low === 'authorization' && (!String(hv ?? '').trim() || headers.Authorization)) {
+              continue;
+            }
+            headers[hk] = hv;
+          }
+        }
+        if (isGitHubCopilot) {
+          const lastRole = req.messages[req.messages.length - 1]?.role;
+          const isAgentInitiated =
+            lastRole === 'tool' ||
+            lastRole === 'assistant' ||
+            Boolean(
+              req.metadata?.subagentId ||
+                req.metadata?.subagentType ||
+                req.metadata?.isAutomated ||
+                req.metadata?.background,
+            );
+          if (!findHeaderIgnoreCase(headers, 'x-initiator')) {
+            headers['X-Initiator'] = isAgentInitiated ? 'agent' : 'user';
+          }
+          const hasImages = req.messages.some(
+            (m) => m.role === 'user' && Array.isArray(m.images) && m.images.length > 0,
+          );
+          if (hasImages && !findHeaderIgnoreCase(headers, 'copilot-vision-request')) {
+            headers['Copilot-Vision-Request'] = 'true';
+          }
+          if (!findHeaderIgnoreCase(headers, 'x-request-id')) {
+            headers['X-Request-Id'] = randomUUID();
+          }
+          if (sessionKey) {
+            if (!findHeaderIgnoreCase(headers, 'x-interaction-id')) {
+              headers['X-Interaction-Id'] = sessionKey;
+            }
+            if (!findHeaderIgnoreCase(headers, 'session-id')) {
+              headers['session-id'] = sessionKey;
+            }
+          }
+        } else if (isCursor) {
+          if (sessionKey && !findHeaderIgnoreCase(headers, 'x-magpie-cursor-session')) {
+            headers['x-magpie-cursor-session'] = sessionKey;
+          }
+        } else if (isQwenPortal) {
+          if (req.promptCache && !findHeaderIgnoreCase(headers, 'x-dashscope-cachecontrol')) {
+            headers['X-DashScope-CacheControl'] = 'enable';
+          }
+          if (sessionKey && !findHeaderIgnoreCase(headers, 'session-id')) {
+            headers['session-id'] = sessionKey;
+          }
+        } else if (!isLoopback && !isGeminiOpenAi && sessionKey) {
+          if (!findHeaderIgnoreCase(headers, 'session-id')) {
+            headers['session-id'] = sessionKey;
+          }
+        }
+        return headers;
+      };
 
       const buildPayload = (): Record<string, unknown> => {
+        const mappedMessages = mapMessages(req.messages, {
+          model: req.model,
+          providerId: cfg.id,
+          replayReasoning: !adaptation.stripReasoning,
+        });
+        if (
+          req.promptCache &&
+          isOpenRouterBaseUrl(cfg.baseUrl) &&
+          /(?:claude|anthropic|gemini)/i.test(req.model) &&
+          !adaptation.dropped.has('cache_control')
+        ) {
+          // Attach up to 2 explicit ephemeral cache breakpoints (system + last non-reminder user/tool block).
+          let marked = 0;
+          const sysMsg = mappedMessages.find((m) => m.role === 'system' && typeof m.content === 'string' && m.content.length > 0);
+          if (sysMsg) {
+            sysMsg.content = [
+              { type: 'text', text: sysMsg.content, cache_control: { type: 'ephemeral' } },
+            ];
+            marked += 1;
+          }
+          if (marked < 2) {
+            for (let i = mappedMessages.length - 1; i >= 0; i--) {
+              const m = mappedMessages[i]!;
+              if (m.role !== 'user' && m.role !== 'tool') continue;
+              if (typeof m.content !== 'string' || !m.content.trim()) continue;
+              if (/^\s*<(?:system-reminder|system-message)>/i.test(m.content)) continue;
+              m.content = [
+                { type: 'text', text: m.content, cache_control: { type: 'ephemeral' } },
+              ];
+              break;
+            }
+          }
+        }
         const payload: Record<string, unknown> = {
           model: req.model,
-          messages: mapMessages(req.messages, {
-            model: req.model,
-            providerId: cfg.id,
-            replayReasoning: !adaptation.stripReasoning,
-          }),
+          messages: mappedMessages,
           stream: true,
           stream_options: { include_usage: true },
         };
 
-        if (req.tools && req.tools.length > 0) {
-          payload.tools = sortToolsDeterministically(req.tools).map((t) => ({
-            type: 'function',
-            function: {
-              name: t.name,
-              description: t.description,
-              parameters: t.parameters,
-            },
-          }));
+        const mappedTools =
+          req.tools && req.tools.length > 0
+            ? sortToolsDeterministically(req.tools).map((t) => ({
+                type: 'function',
+                function: {
+                  name: t.name,
+                  description: t.description,
+                  parameters: t.parameters,
+                },
+              }))
+            : undefined;
+        if (mappedTools) {
+          payload.tools = mappedTools;
+        }
+
+        const useCopilotClaudeCache =
+          isGitHubCopilot &&
+          Boolean(req.promptCache) &&
+          isClaudeModel &&
+          !adaptation.dropped.has('copilot_cache_control');
+
+        if (useCopilotClaudeCache) {
+          let lastSysIdx = -1;
+          let lastNonSysIdx = -1;
+          for (let i = 0; i < mappedMessages.length; i++) {
+            if (mappedMessages[i]?.role === 'system') lastSysIdx = i;
+            else lastNonSysIdx = i;
+          }
+          if (lastSysIdx >= 0) {
+            mappedMessages[lastSysIdx]!.copilot_cache_control = { type: 'ephemeral' };
+          }
+          if (lastNonSysIdx >= 0) {
+            mappedMessages[lastNonSysIdx]!.copilot_cache_control = { type: 'ephemeral' };
+          }
+          if (mappedTools && mappedTools.length > 0) {
+            (mappedTools[mappedTools.length - 1] as Record<string, unknown>).copilot_cache_control = {
+              type: 'ephemeral',
+            };
+          }
         }
 
         if (
           req.promptCache &&
           !adaptation.dropped.has('prompt_cache_key') &&
-          !isLoopbackBaseUrl(cfg.baseUrl) &&
-          typeof req.metadata?.agentId === 'string' &&
-          req.metadata.agentId.trim().length > 0
+          !isLoopback &&
+          !isGeminiOpenAi &&
+          !(isGitHubCopilot && isClaudeModel) &&
+          sessionKey
         ) {
-          const sysJoined = req.messages
-            .filter((m): m is Extract<ChatMessage, { role: 'system' }> => m.role === 'system' && Boolean(m.content))
-            .map((m) => m.content)
-            .join('\n\n');
-          payload.prompt_cache_key = computeSessionPromptCacheKey(
-            req.model,
-            sysJoined || undefined,
-            undefined,
-            req.metadata,
-          );
+          payload.prompt_cache_key = sessionKey;
         }
 
         if (level) {
@@ -500,6 +646,25 @@ export function createOpenAiChatProvider(
       };
 
       const fallbacks = [
+        {
+          name: 'drop copilot_cache_control',
+          applies: (err: ProviderError, body: Record<string, unknown>) => {
+            if (err.status !== 400 || adaptation.dropped.has('copilot_cache_control')) return false;
+            const msgs = Array.isArray(body.messages) ? (body.messages as Record<string, unknown>[]) : [];
+            const tools = Array.isArray(body.tools) ? (body.tools as Record<string, unknown>[]) : [];
+            const hasFlag =
+              msgs.some((m) => m.copilot_cache_control !== undefined) ||
+              tools.some((t) => t.copilot_cache_control !== undefined);
+            if (!hasFlag) return false;
+            return (
+              /copilot_cache_control/i.test(err.param ?? '') ||
+              /copilot_cache_control/i.test(err.message)
+            );
+          },
+          apply: () => {
+            adaptation.dropped.add('copilot_cache_control');
+          },
+        },
         {
           name: 'switch max_tokens to max_completion_tokens',
           applies: (err: ProviderError, body: Record<string, unknown>) =>
@@ -530,6 +695,22 @@ export function createOpenAiChatProvider(
             adaptation.stripReasoning = true;
           },
         },
+        {
+          name: 'retry without OpenRouter cache_control markers',
+          applies: (err: ProviderError, body: Record<string, unknown>) => {
+            if (err.status !== 400 || adaptation.dropped.has('cache_control')) return false;
+            const msgs = Array.isArray(body.messages) ? (body.messages as Record<string, unknown>[]) : [];
+            const hasCc = msgs.some(
+              (m) =>
+                Array.isArray(m.content) &&
+                (m.content as Record<string, unknown>[]).some((b) => b && typeof b === 'object' && 'cache_control' in b),
+            );
+            return hasCc && /cache_control/i.test(`${err.param ?? ''} ${err.message}`);
+          },
+          apply: () => {
+            adaptation.dropped.add('cache_control');
+          },
+        },
       ];
 
       return driveSseStream(
@@ -537,7 +718,7 @@ export function createOpenAiChatProvider(
           providerId: cfg.id,
           fetchImpl,
           url,
-          headers,
+          headers: buildHeaders,
           buildPayload,
           apiKey: cfg.apiKey,
           optionalParams: OPTIONAL_PARAMS,

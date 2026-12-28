@@ -85,9 +85,15 @@ fun IncomingCallOverlayHost(
     val homeState by repository.homeState.collectAsState()
     val context = LocalContext.current
 
-    LaunchedEffect(incomingCall?.callId) {
-        if (incomingCall != null) {
-            dev.rokbot.nativeapp.NotificationService.cancelIncomingCallNotification(context)
+    LaunchedEffect(incomingCall?.callId, incomingCall?.expiresAtMs) {
+        val cur = incomingCall ?: return@LaunchedEffect
+        dev.rokbot.nativeapp.NotificationService.cancelIncomingCallNotification(context)
+        val remainingMs = cur.expiresAtMs - System.currentTimeMillis()
+        if (remainingMs <= 0L) {
+            repository.dismissIncomingCall(cur.callId)
+        } else {
+            kotlinx.coroutines.delay(remainingMs)
+            repository.dismissIncomingCall(cur.callId)
         }
     }
 

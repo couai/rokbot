@@ -975,7 +975,7 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
 
     var permEditorHtml = '';
     if (selected && selectedPerms) {
-      var connList = [{ id: 'computer', name: '内置电脑控制 (Native CUA)' }].concat(
+      var connList = [{ id: 'computer', name: t('内置电脑控制 (Native CUA)', 'Native Computer Control (CUA)') }].concat(
         (state.connectors || []).filter(function (c) { return c.id !== 'cua-driver' && c.id !== 'computer'; }).map(function (c) { return { id: c.id, name: c.name || c.id }; })
       );
       var connRows = connList.map(function (c) {
@@ -1174,13 +1174,14 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
       var connEls = document.querySelectorAll('[data-bot-conn-perm]');
       for (var c = 0; c < connEls.length; c++) {
         var cid = connEls[c].getAttribute('data-bot-conn-perm');
-        if (connEls[c].value) connectors[cid] = connEls[c].value;
+        connectors[cid] = connEls[c].value || 'inherit';
+        if (cid === 'computer') connectors['cua-driver'] = 'inherit';
       }
       var tools = {};
       var toolEls = document.querySelectorAll('[data-bot-tool-perm]');
       for (var k = 0; k < toolEls.length; k++) {
         var tid = toolEls[k].getAttribute('data-bot-tool-perm');
-        if (toolEls[k].value) tools[tid] = toolEls[k].value;
+        tools[tid] = toolEls[k].value || 'inherit';
       }
       try {
         var updated = await api('/agents/' + encodeURIComponent(botId) + '/tool-permissions', {

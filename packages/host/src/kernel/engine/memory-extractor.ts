@@ -127,6 +127,7 @@ export class MemoryExtractionController {
   private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly turnsSinceExtract = new Map<string, number>();
   private readonly lastActivityAt = new Map<string, number>();
+  private readonly dreamBackoffByAgent = new Map<string, { failures: number; nextRetryAtMs: number }>();
 
   constructor(
     private readonly deps: {
@@ -297,9 +298,14 @@ export class MemoryExtractionController {
         });
         if (!saved) continue;
         if (op.op === 'SUPERSEDE' && op.targetId && params.existingIds.has(op.targetId)) {
-          const ok = this.deps.db.supersedeMemoryItem(op.targetId, saved.id, now);
-          if (ok) superseded += 1;
-          else added += 1;
+          const target = this.deps.db.getMemoryItemById(op.targetId);
+          if (target && (target.pinned || target.source === 'manual')) {
+            added += 1;
+          } else {
+            const ok = this.deps.db.supersedeMemoryItem(op.targetId, saved.id, now);
+            if (ok) superseded += 1;
+            else added += 1;
+          }
         } else {
           added += 1;
         }
@@ -336,7 +342,7 @@ export class MemoryExtractionController {
 
   async extractIncrementalForAgent(
     agentId: string,
-    opts: { force?: boolean; source?: 'auto_extract' | 'pre_compaction' | 'manual_extract' } = {},
+    opts: { force?: boolean; source?: 'auto_extract' | 'pre_compaction' | 'manual_extract'; signal?: AbortSignal } = {},
   ): Promise<MemoryExtractResult> {
     if (this.inFlightExtract.has(agentId)) {
       return { ok: true, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'in_flight' };
@@ -412,6 +418,11 @@ export class MemoryExtractionController {
       if (!this.deps.isDemoLlmMode()) {
         const ac = new AbortController();
         const timeout = setTimeout(() => ac.abort(new Error('memory extraction timeout')), 30_000);
+        const onOuterAbort = () => ac.abort(opts.signal?.reason ?? new Error('memory extraction aborted'));
+        if (opts.signal) {
+          if (opts.signal.aborted) onOuterAbort();
+          else opts.signal.addEventListener('abort', onOuterAbort, { once: true });
+        }
         try {
           rawReply = await this.deps.streamMemoryLlmFn({
             agentId,
@@ -422,6 +433,7 @@ export class MemoryExtractionController {
           });
         } finally {
           clearTimeout(timeout);
+          opts.signal?.removeEventListener('abort', onOuterAbort);
         }
       }
 
@@ -495,16 +507,20 @@ export class MemoryExtractionController {
   async flushBeforeCompaction(agentId: string): Promise<void> {
     const cfg = this.deps.db.getMemoryConfigRaw();
     if (!cfg.enabled || !cfg.preCompactionFlush || cfg.perBotDisabledAgentIds.includes(agentId)) return;
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 15_000);
+    t.unref?.();
     try {
       await Promise.race([
-        this.extractIncrementalForAgent(agentId, { force: true, source: 'pre_compaction' }),
+        this.extractIncrementalForAgent(agentId, { force: true, source: 'pre_compaction', signal: ac.signal }),
         new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 15_000);
-          t.unref?.();
+          ac.signal.addEventListener('abort', () => resolve(), { once: true });
         }),
       ]);
     } catch {
       // Never block compaction on memory flush failures
+    } finally {
+      clearTimeout(t);
     }
   }
 
@@ -528,6 +544,10 @@ export class MemoryExtractionController {
 
     for (const agent of allAgents) {
       if (this.inFlightDream.has(agent.id)) continue;
+      if (!params.force) {
+        const backoff = this.dreamBackoffByAgent.get(agent.id);
+        if (backoff && now < backoff.nextRetryAtMs) continue;
+      }
       const cursor = this.deps.db.getMemoryExtractionCursor(agent.id);
       const lastAct = this.lastActivityAt.get(agent.id) ?? agent.updatedAtMs ?? 0;
       const idleMinutes = (now - lastAct) / 60_000;
@@ -613,6 +633,7 @@ export class MemoryExtractionController {
           }
         }
 
+        this.dreamBackoffByAgent.delete(agent.id);
         this.deps.db.upsertMemoryExtractionCursor(agent.id, {
           lastDreamAtMs: Date.now(),
           itemsSinceDream: 0,
@@ -621,6 +642,10 @@ export class MemoryExtractionController {
       } catch (err) {
         const msg = sanitizeMemoryWarning(err);
         console.warn(msg);
+        const prevFail = this.dreamBackoffByAgent.get(agent.id)?.failures ?? 0;
+        const failures = Math.min(prevFail + 1, 6);
+        const delayMs = Math.min(6 * 60 * 60_000, 10 * 60_000 * Math.pow(2, failures - 1));
+        this.dreamBackoffByAgent.set(agent.id, { failures, nextRetryAtMs: Date.now() + delayMs });
         this.deps.db.upsertMemoryExtractionCursor(agent.id, { lastError: msg });
       } finally {
         this.inFlightDream.delete(agent.id);

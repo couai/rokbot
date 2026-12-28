@@ -24,6 +24,9 @@ export function resolveVaultMasterKey(dataDir: string): Buffer {
       KEY_CACHE.set(dataDir, buf);
       return buf;
     }
+    throw new Error(
+      `Vault master key file is corrupted (${keyFile}). Refusing to overwrite it and orphan existing encrypted secrets. Restore from backup or set ROKBOT_VAULT_KEY.`,
+    );
   }
 
   fs.mkdirSync(dataDir, { recursive: true });

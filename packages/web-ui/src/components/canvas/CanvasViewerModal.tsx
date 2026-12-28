@@ -21,6 +21,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
 import { resolveEffectiveTheme } from '@/lib/theme';
 import { useSessionStore } from '@/stores/session-store';
@@ -384,7 +385,7 @@ export const CanvasViewerModal: React.FC<CanvasViewerModalProps> = ({
   const handleCopyShareLink = async () => {
     if (!fullShareUrl) return;
     try {
-      await navigator.clipboard?.writeText(fullShareUrl);
+      await copyTextToClipboard(fullShareUrl);
       setCopiedLink(true);
       setTimeout(() => setCopiedLink(false), 1600);
       pushToast(bi('已复制分享链接', 'Share link copied', lang), 'success');

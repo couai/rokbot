@@ -69,6 +69,12 @@ export interface BoxClientLike {
   parkFork(id: number, parked?: boolean): Promise<BoxdFork & { parked?: boolean }>;
 }
 
+export interface HostIsolatedParentGuard {
+  parentRoot: string;
+  exceptSubtree: string;
+  alsoAllowSubtree?: string;
+}
+
 export interface HostLocalBoxConfig {
   agentId: string;
   workspaceRoot: string;
@@ -79,6 +85,7 @@ export interface HostLocalBoxConfig {
   vncAvailable: boolean;
   blockedPaths: string[];
   hostDataDir: string;
+  isolatedParentGuards?: HostIsolatedParentGuard[];
   osDriver?: HostOsDriver;
 }
 
@@ -135,7 +142,7 @@ function encodeStreamOutput(buf: Buffer): { text: string; isBase64: boolean } {
   return { text: buf.toString('base64'), isBase64: true };
 }
 
-function isSubPathOrSame(candidate: string, root: string): boolean {
+export function isSubPathOrSame(candidate: string, root: string): boolean {
   const normCand = path.resolve(candidate);
   const normRoot = path.resolve(root);
   if (process.platform === 'win32') {
@@ -146,7 +153,7 @@ function isSubPathOrSame(candidate: string, root: string): boolean {
   return normCand === normRoot || normCand.startsWith(normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep);
 }
 
-function resolveLongestExistingRealPath(targetPath: string): string {
+export function resolveLongestExistingRealPath(targetPath: string): string {
   const abs = path.resolve(targetPath);
   const parts: string[] = [];
   let cur = abs;
@@ -163,6 +170,44 @@ function resolveLongestExistingRealPath(targetPath: string): string {
     if (parent === cur) return abs;
     parts.push(path.basename(cur));
     cur = parent;
+  }
+}
+
+export function assertNotProtectedHostPath(resolvedPath: string, blockedPaths: readonly string[] = []): void {
+  const abs = path.resolve(resolvedPath);
+  if (process.platform !== 'win32') {
+    for (const prefix of ALWAYS_DENIED_PREFIXES) {
+      if (abs === prefix || abs.startsWith(prefix + '/')) {
+        throw new BoxdError(403, 'path_forbidden', `Access denied to protected system path: ${abs}`);
+      }
+    }
+    // Also handle macOS /private/etc/...
+    if (abs.startsWith('/private/')) {
+      const stripped = abs.slice('/private'.length);
+      for (const prefix of ALWAYS_DENIED_PREFIXES) {
+        if (stripped === prefix || stripped.startsWith(prefix + '/')) {
+          throw new BoxdError(403, 'path_forbidden', `Access denied to protected system path: ${abs}`);
+        }
+      }
+    }
+  }
+  for (const blocked of blockedPaths) {
+    if (isSubPathOrSame(abs, blocked)) {
+      throw new BoxdError(403, 'path_forbidden', `Access denied to protected Host file: ${path.basename(blocked)}`);
+    }
+  }
+  const base = path.basename(abs).toLowerCase();
+  if (
+    base === '.vault-key' ||
+    base === 'vault.key' ||
+    base === 'host.db' ||
+    base === 'host.db-wal' ||
+    base === 'host.db-shm' ||
+    base === 'host.sqlite' ||
+    base === 'host.sqlite-wal' ||
+    base === 'host.sqlite-shm'
+  ) {
+    throw new BoxdError(403, 'path_forbidden', `Access denied to protected Host credential/database file: ${base}`);
   }
 }
 
@@ -198,6 +243,7 @@ export class HostLocalBoxClient implements BoxClientLike {
   private readonly runningExecs = new Map<string, ChildProcess>();
   private readonly allowedRoots: string[];
   private readonly blockedPaths: string[];
+  private readonly isolatedParentGuards: HostIsolatedParentGuard[];
   private readonly osDriver: HostOsDriver;
   private timezone: string = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   private readonly startedAtMs = Date.now();
@@ -234,10 +280,21 @@ export class HostLocalBoxClient implements BoxClientLike {
         [...defaultBlocked, ...this.cfg.blockedPaths].map((p) => resolveLongestExistingRealPath(path.resolve(p))),
       ),
     ];
+    this.isolatedParentGuards = (this.cfg.isolatedParentGuards ?? []).map((g) => ({
+      parentRoot: resolveLongestExistingRealPath(path.resolve(g.parentRoot)),
+      exceptSubtree: resolveLongestExistingRealPath(path.resolve(g.exceptSubtree)),
+      ...(g.alsoAllowSubtree
+        ? { alsoAllowSubtree: resolveLongestExistingRealPath(path.resolve(g.alsoAllowSubtree)) }
+        : {}),
+    }));
   }
 
   getWorkspaceRoot(): string {
     return this.cfg.workspaceRoot;
+  }
+
+  getAllowedRoots(): readonly string[] {
+    return this.allowedRoots;
   }
 
   getOsDriver(): HostOsDriver {
@@ -249,41 +306,7 @@ export class HostLocalBoxClient implements BoxClientLike {
   }
 
   private assertNotDenied(resolvedPath: string): void {
-    const abs = path.resolve(resolvedPath);
-    if (process.platform !== 'win32') {
-      for (const prefix of ALWAYS_DENIED_PREFIXES) {
-        if (abs === prefix || abs.startsWith(prefix + '/')) {
-          throw new BoxdError(403, 'path_forbidden', `Access denied to protected system path: ${abs}`);
-        }
-      }
-      // Also handle macOS /private/etc/...
-      if (abs.startsWith('/private/')) {
-        const stripped = abs.slice('/private'.length);
-        for (const prefix of ALWAYS_DENIED_PREFIXES) {
-          if (stripped === prefix || stripped.startsWith(prefix + '/')) {
-            throw new BoxdError(403, 'path_forbidden', `Access denied to protected system path: ${abs}`);
-          }
-        }
-      }
-    }
-    for (const blocked of this.blockedPaths) {
-      if (isSubPathOrSame(abs, blocked)) {
-        throw new BoxdError(403, 'path_forbidden', `Access denied to protected Host file: ${path.basename(blocked)}`);
-      }
-    }
-    const base = path.basename(abs).toLowerCase();
-    if (
-      base === '.vault-key' ||
-      base === 'vault.key' ||
-      base === 'host.db' ||
-      base === 'host.db-wal' ||
-      base === 'host.db-shm' ||
-      base === 'host.sqlite' ||
-      base === 'host.sqlite-wal' ||
-      base === 'host.sqlite-shm'
-    ) {
-      throw new BoxdError(403, 'path_forbidden', `Access denied to protected Host credential/database file: ${base}`);
-    }
+    assertNotProtectedHostPath(resolvedPath, this.blockedPaths);
   }
 
   resolvePath(inputPath: string): string {
@@ -323,6 +346,19 @@ export class HostLocalBoxClient implements BoxClientLike {
     this.assertNotDenied(real);
 
     if (!this.cfg.fullFs) {
+      for (const guard of this.isolatedParentGuards) {
+        if (
+          isSubPathOrSame(real, guard.parentRoot) &&
+          !isSubPathOrSame(real, guard.exceptSubtree) &&
+          (!guard.alsoAllowSubtree || !isSubPathOrSame(real, guard.alsoAllowSubtree))
+        ) {
+          throw new BoxdError(
+            403,
+            'path_forbidden',
+            `Path outside isolated bot workspace: ${trimmed}`,
+          );
+        }
+      }
       const ok = this.allowedRoots.some((root) => isSubPathOrSame(real, root));
       if (!ok) {
         throw new BoxdError(

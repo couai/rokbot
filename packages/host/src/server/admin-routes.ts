@@ -8,7 +8,8 @@ import { isBlockedIpv4, isBlockedIpv6, isForbiddenHostname } from './link-previe
 import { hashPassword } from '../auth/passwords.js';
 import { ADMIN_COOKIE_NAME, type AuthService } from '../auth/service.js';
 import os from 'node:os';
-import { SUPPORTED_LOCALES, normalizeLocaleCode, isSupportedLocale, parseAcceptLanguageHeader } from '@rokbot/protocol';
+import { SUPPORTED_LOCALES, normalizeLocaleCode, isSupportedLocale, parseAcceptLanguageHeader, type EffortLevel } from '@rokbot/protocol';
+import { resolveModelCapabilities } from '../kernel/providers/model-policy.js';
 import type { BoxManager } from '../box/client.js';
 import {
   InstaboxClient,
@@ -3122,14 +3123,18 @@ export async function handleAdminApi(
         let prof = cfg.profiles.find((pr) => pr.providerId === providerId && pr.model === model);
         if (!prof) {
           const ctx = meta?.contextWindowTokens ?? 128_000;
+          const inferredEfforts =
+            meta?.efforts && meta.efforts.length > 0
+              ? meta.efforts
+              : resolveModelCapabilities(model).efforts;
           prof = {
             id: `prof-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
             name: `${provider.name} · ${meta?.displayName || displayName}`,
             providerId,
             model,
-            efforts: (meta?.efforts && meta.efforts.length > 0
-              ? ['default', ...meta.efforts.filter((e) => e !== 'default')]
-              : ['default', 'low', 'medium', 'high']) as Array<'default' | 'low' | 'medium' | 'high'>,
+            efforts: (inferredEfforts.length > 0
+              ? ['default', ...inferredEfforts.filter((e) => e !== 'default')]
+              : ['default', 'low', 'medium', 'high']) as EffortLevel[],
             contextWindowTokens: ctx,
             summaryThresholdTokens: Math.round(ctx * 0.75),
           };
@@ -5806,6 +5811,7 @@ export async function handleAdminApi(
       providerKinds: ['local', 'remote', 'instabox'],
       boxes: regBoxes,
       bindings: deps.boxManager.listBotBindings(),
+      botWorkspaceDirs: deps.boxManager.listBotWorkspaceDirs(),
       userBoxes: deps.boxManager.listUserBoxes(),
       tenantBoxPolicy: deps.boxManager.getTenantBoxPolicy(),
       runtimeBoxes: deps.boxManager.listBoxes().map(({ token, ...rest }) => ({
@@ -6005,16 +6011,21 @@ export async function handleAdminApi(
     const botId = decodeURIComponent(botBoxMatch[1]!);
     deps.auth.assertAgentAccess(auth, botId);
     if (method === 'GET') {
+      const caps = deps.boxManager.resolveExecutionCapabilitiesForAgent(botId);
       sendJson(res, 200, {
         ok: true,
         botId,
         executionBoxId: deps.boxManager.getBotBinding(botId),
-        resolved: deps.boxManager.resolveBoxForAgent(botId),
+        workspaceDir: deps.boxManager.getBotWorkspaceDir(botId),
+        effectiveWorkspaceRoot: caps.workspaceRoot ?? null,
+        resolved: caps.resolved,
       });
       return true;
     }
     if (method === 'PUT' || method === 'POST' || method === 'PATCH') {
       const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+      const hasExecutionBoxId = Object.prototype.hasOwnProperty.call(body, 'executionBoxId');
+      const hasWorkspaceDir = Object.prototype.hasOwnProperty.call(body, 'workspaceDir');
       if (body.executionBoxId === 'host') {
         const ag = deps.db.getAgentRecord(botId);
         const ownerRole = ag ? deps.db.getUserById(ag.ownerUserId)?.role : undefined;
@@ -6022,22 +6033,46 @@ export async function handleAdminApi(
           throw forbidden('host execution mode is restricted to admin-owned bots');
         }
       }
-      const updated = deps.boxManager.setBotBinding(botId, body.executionBoxId);
-      deps.bus.publish('forever-box', { agentId: botId, executionBoxId: updated.executionBoxId, updatedAtMs: Date.now() });
+      if (hasWorkspaceDir && body.workspaceDir !== null && body.workspaceDir !== '') {
+        const ag = deps.db.getAgentRecord(botId);
+        const ownerRole = ag ? deps.db.getUserById(ag.ownerUserId)?.role : undefined;
+        if (ownerRole !== 'admin') {
+          throw forbidden('host workspaceDir override is restricted to admin-owned bots');
+        }
+      }
+      const updated = deps.boxManager.updateBotBoxConfig(botId, {
+        ...(hasExecutionBoxId ? { executionBoxId: body.executionBoxId } : {}),
+        ...(hasWorkspaceDir ? { workspaceDir: body.workspaceDir } : {}),
+      });
+      deps.bus.publish('forever-box', {
+        agentId: botId,
+        executionBoxId: updated.executionBoxId,
+        workspaceDir: updated.workspaceDir,
+        updatedAtMs: Date.now(),
+      });
+      const caps = deps.boxManager.resolveExecutionCapabilitiesForAgent(botId);
       sendJson(res, 200, {
         ok: true,
         ...updated,
-        resolved: deps.boxManager.resolveBoxForAgent(botId),
+        effectiveWorkspaceRoot: caps.workspaceRoot ?? null,
+        resolved: caps.resolved,
       });
       return true;
     }
     if (method === 'DELETE') {
       const cleared = deps.boxManager.clearBotBinding(botId);
-      deps.bus.publish('forever-box', { agentId: botId, executionBoxId: null, updatedAtMs: Date.now() });
+      deps.bus.publish('forever-box', {
+        agentId: botId,
+        executionBoxId: null,
+        workspaceDir: null,
+        updatedAtMs: Date.now(),
+      });
+      const caps = deps.boxManager.resolveExecutionCapabilitiesForAgent(botId);
       sendJson(res, 200, {
         ok: true,
         ...cleared,
-        resolved: deps.boxManager.resolveBoxForAgent(botId),
+        effectiveWorkspaceRoot: caps.workspaceRoot ?? null,
+        resolved: caps.resolved,
       });
       return true;
     }
@@ -6070,7 +6105,12 @@ export async function handleAdminApi(
       actorUserId: auth.user.id,
       targetId: next.mode,
       outcome: 'allowed',
-      detail: { mode: next.mode, hostFullFs: next.hostFullFs, hostGuiEnabled: next.hostGuiEnabled },
+      detail: {
+        mode: next.mode,
+        hostFullFs: next.hostFullFs,
+        hostGuiEnabled: next.hostGuiEnabled,
+        hostWorkspaceIsolation: next.hostWorkspaceIsolation,
+      },
     });
     sendJson(res, 200, {
       ok: true,
@@ -6273,7 +6313,7 @@ export async function handleAdminApi(
       });
       return {
         ...merged,
-        dualBrainFrontdesk: merged.dualBrainFrontdesk !== false,
+        dualBrainFrontdesk: merged.dualBrainFrontdesk === true,
         dualBrainFrontdeskEnvForced: process.env.ROKBOT_DUAL_BRAIN_FRONTDESK === '1',
         userTimeZone: resolvedTz,
         timeZone: resolvedTz,
@@ -6970,21 +7010,30 @@ export async function handleAdminApi(
       sendJson(res, 200, { ok: false, latencyMs: 0, detail: 'No external memory provider selected' });
       return true;
     }
-    const apiKey =
-      typeof body.apiKey === 'string' && body.apiKey.trim()
-        ? body.apiKey.trim()
-        : deps.db.getExternalMemoryApiKey();
+    const requestedBaseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : saved.baseUrl;
+    const sameOriginAsSaved = (() => {
+      try {
+        if (!saved.baseUrl?.trim()) return false;
+        const a = new URL(requestedBaseUrl || saved.baseUrl);
+        const b = new URL(saved.baseUrl);
+        return a.origin === b.origin && provider === saved.provider;
+      } catch {
+        return false;
+      }
+    })();
+    const providedApiKey = typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : null;
+    const apiKey = providedApiKey ?? (sameOriginAsSaved ? deps.db.getExternalMemoryApiKey() : null);
     const adapter = createExternalMemoryProvider(
       {
         provider,
         mode: body.mode === 'recall_and_write' ? 'recall_and_write' : saved.mode,
-        baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : saved.baseUrl,
+        baseUrl: requestedBaseUrl,
         hasApiKey: Boolean(apiKey),
         apiKeyMasked: '',
         namespace: typeof body.namespace === 'string' ? body.namespace : saved.namespace,
         timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : saved.timeoutMs,
         allowLocalhost: typeof body.allowLocalhost === 'boolean' ? body.allowLocalhost : saved.allowLocalhost,
-        headers: saved.headers,
+        headers: sameOriginAsSaved ? saved.headers : {},
       },
       apiKey,
     );

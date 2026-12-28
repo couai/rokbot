@@ -44,6 +44,7 @@ import {
   type ToolResultTranscriptEntry,
 } from '@rokbot/protocol';
 import { resolveAvatarColorHex } from '@/lib/avatar-shapes';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi, formatExactClock } from '@/lib/i18n';
 import {
   clearLinkFaviconCacheForTesting,
@@ -2426,10 +2427,10 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
     const textToCopy = selected || textContent;
     setSelectionToolbar(null);
     try {
-      await navigator.clipboard?.writeText(textToCopy);
+      await copyTextToClipboard(textToCopy);
       pushToast(bi('已复制', 'Copied', lang), 'success');
     } catch {
-      // ignore
+      pushToast(bi('复制失败', 'Copy failed', lang), 'danger');
     }
   };
 
@@ -2857,19 +2858,32 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
                 })
                 .then(async (res) => {
                   const textToCopy = res.handoff.mcpPrompt || res.handoff.prompt;
+                  let copiedOk = false;
                   try {
-                    await navigator.clipboard.writeText(textToCopy);
+                    await copyTextToClipboard(textToCopy);
+                    copiedOk = true;
                   } catch {
-                    // ignore clipboard fallback
+                    copiedOk = false;
                   }
-                  pushToast(
-                    bi(
-                      `已复制交接指令 (${res.handoff.id})，可粘贴到 Antigravity / Cursor / Claude Code / Codex`,
-                      `Copied MCP handoff (${res.handoff.id}) for Antigravity / Cursor / Claude Code / Codex`,
-                      lang,
-                    ),
-                    'success',
-                  );
+                  if (copiedOk) {
+                    pushToast(
+                      bi(
+                        `已复制交接指令 (${res.handoff.id})，可粘贴到 Antigravity / Cursor / Claude Code / Codex`,
+                        `Copied MCP handoff (${res.handoff.id}) for Antigravity / Cursor / Claude Code / Codex`,
+                        lang,
+                      ),
+                      'success',
+                    );
+                  } else {
+                    pushToast(
+                      bi(
+                        `已生成交接指令 (${res.handoff.id})，但复制失败，请手动复制`,
+                        `MCP handoff (${res.handoff.id}) created, but copy failed`,
+                        lang,
+                      ),
+                      'warning',
+                    );
+                  }
                 })
                 .catch((err) => {
                   pushToast(err instanceof Error ? err.message : bi('生成交接单失败', 'Failed to create handoff', lang), 'danger');
@@ -4052,6 +4066,15 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
                                   new ClipboardItem({ 'image/png': blob }),
                                 ]);
                                 pushToast(bi('已复制图片', 'Image copied', lang), 'success');
+                              } else {
+                                pushToast(
+                                  bi(
+                                    '当前环境不支持复制图片，请使用 HTTPS 或 localhost 访问',
+                                    'Image copy requires HTTPS or localhost',
+                                    lang,
+                                  ),
+                                  'warning',
+                                );
                               }
                             } catch {
                               pushToast(bi('复制图片失败', 'Copy image failed', lang), 'warning');

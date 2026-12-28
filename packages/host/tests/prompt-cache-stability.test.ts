@@ -734,4 +734,157 @@ describe('prompt cache stability', () => {
     const afterCmpReq = mockLlm.bodies.at(-1)!;
     expect(String(afterCmpReq.messages[0]!.content)).toContain('PhoenixCache');
   });
+
+  it('sends Codex OAuth session-id / session_id / x-client-request-id / sticky x-codex-turn-state and isolates across credentials', async () => {
+    const captured: Array<{ headers: Record<string, string>; body: Record<string, unknown> }> = [];
+    let callNum = 0;
+
+    const fakeFetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+      const idx = callNum++;
+      const hdrs: Record<string, string> = {};
+      if (init?.headers && typeof init.headers === 'object') {
+        for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+          hdrs[k.toLowerCase()] = v;
+        }
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      captured.push({ headers: hdrs, body });
+      expect(String(input)).toContain('/backend-api/codex/responses');
+
+      if (idx === 2) {
+        return new Response(JSON.stringify({ error: { message: 'bad turn state' } }), {
+          status: 500,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+
+      const respHeaders: Record<string, string> = { 'content-type': 'text/event-stream' };
+      if (idx === 0) respHeaders['x-codex-turn-state'] = 'turn-state-acct-a-1';
+      return new Response(
+        'event: response.completed\ndata: {"type":"response.completed","response":{"output":[],"usage":{"input_tokens":100,"output_tokens":5,"input_tokens_details":{"cached_tokens":95}}}}\n\n',
+        { status: 200, headers: respHeaders },
+      );
+    };
+
+    const provA = createOpenAiResponsesProvider(
+      {
+        id: 'prov-codex',
+        name: 'ChatGPT OAuth',
+        apiFormat: 'openai-responses',
+        baseUrl: 'https://chatgpt.com/backend-api/codex',
+        apiKey: 'tok-acct-a',
+        authMode: 'oauth',
+        // Simulate router buildOAuthHeaders() passing Accept: application/json for non-streaming calls.
+        headers: { Accept: 'application/json', 'chatgpt-account-id': 'acct-a' },
+      },
+      fakeFetch as typeof fetch,
+    );
+
+    const reqBase = {
+      model: 'gpt-6.3-astra',
+      promptCache: true,
+      metadata: { agentId: 'conv-codex-1', botId: 'bot-1' },
+      messages: [
+        { role: 'system' as const, content: 'Codex system prompt' },
+        { role: 'user' as const, content: 'Turn 1' },
+      ],
+    };
+
+    // Call 0: first turn -> no turn state yet, must send UUID session-id == session_id == prompt_cache_key and Accept: text/event-stream.
+    await collectEvents(provA.stream(reqBase));
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    const sid0 = captured[0]!.headers['session-id'];
+    expect(sid0).toMatch(uuidRe);
+    expect(captured[0]!.headers['session_id']).toBe(sid0);
+    expect(captured[0]!.body.prompt_cache_key).toBe(sid0);
+    expect(captured[0]!.headers['x-client-request-id']).toBeTruthy();
+    expect(captured[0]!.headers['accept']).toBe('text/event-stream');
+    expect(captured[0]!.headers['x-codex-turn-state']).toBeUndefined();
+
+    // Call 1: fresh provider instance with SAME credentials -> must replay sticky x-codex-turn-state.
+    const provA2 = createOpenAiResponsesProvider(
+      {
+        id: 'prov-codex',
+        name: 'ChatGPT OAuth',
+        apiFormat: 'openai-responses',
+        baseUrl: 'https://chatgpt.com/backend-api/codex',
+        apiKey: 'tok-acct-a',
+        authMode: 'oauth',
+        headers: { Accept: 'application/json', 'chatgpt-account-id': 'acct-a' },
+      },
+      fakeFetch as typeof fetch,
+    );
+    await collectEvents(provA2.stream({
+      ...reqBase,
+      messages: [
+        { role: 'system', content: 'Codex system prompt' },
+        { role: 'user', content: 'Turn 2 after reload' },
+      ],
+    }));
+    expect(captured[1]!.headers['session-id']).toBe(sid0);
+    expect(captured[1]!.headers['x-codex-turn-state']).toBe('turn-state-acct-a-1');
+    expect(captured[1]!.headers['x-client-request-id']).not.toBe(captured[0]!.headers['x-client-request-id']);
+
+    // Call 2: returns 500 -> clears cached turn state.
+    await expect(collectEvents(provA2.stream(reqBase))).rejects.toThrow();
+
+    // Call 3: after 500, turn state must have been cleared.
+    await collectEvents(provA2.stream(reqBase));
+    expect(captured[3]!.headers['x-codex-turn-state']).toBeUndefined();
+
+    // Call 4: different credentials -> isolated cache namespace (must NOT leak acct-a turn state).
+    await collectEvents(provA2.stream(reqBase)); // re-check clean
+    const provB = createOpenAiResponsesProvider(
+      {
+        id: 'prov-codex',
+        name: 'ChatGPT OAuth',
+        apiFormat: 'openai-responses',
+        baseUrl: 'https://chatgpt.com/backend-api/codex',
+        apiKey: 'tok-acct-b',
+        authMode: 'oauth',
+        headers: { 'chatgpt-account-id': 'acct-b' },
+      },
+      fakeFetch as typeof fetch,
+    );
+    await collectEvents(provB.stream(reqBase));
+    expect(captured.at(-1)!.headers['x-codex-turn-state']).toBeUndefined();
+    expect(captured.at(-1)!.headers['session-id']).toBe(sid0);
+
+    // Concurrent subagent metadata produces isolated session-id.
+    await collectEvents(
+      provA2.stream({
+        ...reqBase,
+        metadata: { agentId: 'conv-codex-1', botId: 'bot-1', subagentId: 'sub-99', subagentType: 'computerUse' },
+      }),
+    );
+    const subReq = captured.at(-1)!;
+    expect(subReq.headers['session-id']).not.toBe(sid0);
+    expect(subReq.headers['x-openai-subagent']).toBe('computerUse');
+
+    // Non-loopback standard Responses relay sends hyphenated session-id matching prompt_cache_key (no session_id underscore).
+    const relayCaptured: Record<string, string>[] = [];
+    const relayProv = createOpenAiResponsesProvider(
+      {
+        id: 'prov-relay',
+        name: 'Relay',
+        apiFormat: 'openai-responses',
+        baseUrl: 'https://relay.example.com/v1',
+        apiKey: 'sk-relay',
+      },
+      (async (_url, init) => {
+        const hdrs: Record<string, string> = {};
+        for (const [k, v] of Object.entries((init?.headers ?? {}) as Record<string, string>)) {
+          hdrs[k.toLowerCase()] = v;
+        }
+        relayCaptured.push(hdrs);
+        return new Response(
+          'event: response.completed\ndata: {"type":"response.completed","response":{"output":[],"usage":{"input_tokens":10,"output_tokens":2}}}\n\n',
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        );
+      }) as typeof fetch,
+    );
+    await collectEvents(relayProv.stream(reqBase));
+    expect(relayCaptured[0]!['session-id']).toBeTruthy();
+    expect(relayCaptured[0]!['session_id']).toBeUndefined();
+  });
 });

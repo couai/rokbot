@@ -168,6 +168,25 @@ export class HostLocalWorkbenchProxy {
   }
 
   private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const hostHdr = req.headers.host;
+    if (hostHdr && !/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(hostHdr.trim())) {
+      sendJson(res, 403, { ok: false, error: 'Forbidden Host header' });
+      return;
+    }
+    const originHdr = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (originHdr && originHdr !== 'null' && !originHdr.startsWith('file://') && !originHdr.startsWith('app://')) {
+      try {
+        const parsedOrigin = new URL(originHdr);
+        const h = parsedOrigin.hostname.toLowerCase();
+        if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') {
+          sendJson(res, 403, { ok: false, error: 'Forbidden cross-origin request' });
+          return;
+        }
+      } catch {
+        sendJson(res, 403, { ok: false, error: 'Forbidden Origin header' });
+        return;
+      }
+    }
     const method = (req.method ?? 'GET').toUpperCase();
     const u = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = u.pathname;

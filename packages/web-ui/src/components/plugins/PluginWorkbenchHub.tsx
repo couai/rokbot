@@ -145,6 +145,15 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
   const promptRef = useRef<{ prompt?: string; handoffId?: string; nonce?: number }>({});
   promptRef.current = { prompt, handoffId, nonce: promptNonce };
 
+  const resolvePostMessageOrigin = useCallback((): string => {
+    try {
+      const target = resolvedUrl || window.location.href;
+      return new URL(target, window.location.href).origin;
+    } catch {
+      return window.location.origin;
+    }
+  }, [resolvedUrl]);
+
   const postPrefillPrompt = useCallback(() => {
     const p = promptRef.current;
     if (!p.prompt && !p.handoffId) return;
@@ -156,12 +165,12 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
           handoffId: p.handoffId ?? '',
           nonce: p.nonce ?? Date.now(),
         },
-        '*',
+        resolvePostMessageOrigin(),
       );
     } catch {
       // ignore cross-origin postMessage restrictions
     }
-  }, []);
+  }, [resolvePostMessageOrigin]);
 
   const loadUrl = useCallback(
     async (force = false) => {
@@ -233,12 +242,12 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
           theme: effectiveTheme,
           lang: lang === 'en' ? 'en' : 'zh',
         },
-        '*',
+        resolvePostMessageOrigin(),
       );
     } catch {
       // ignore cross-origin postMessage restrictions
     }
-  }, [effectiveTheme, lang]);
+  }, [effectiveTheme, lang, resolvePostMessageOrigin]);
 
   // Live handoff prompt prefill without reloading a keep-alive iframe
   useEffect(() => {
@@ -304,7 +313,7 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
                       theme: effectiveTheme,
                       lang: lang === 'en' ? 'en' : 'zh',
                     },
-                    '*',
+                    resolvePostMessageOrigin(),
                   );
                   postPrefillPrompt();
                 } catch {

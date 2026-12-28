@@ -322,8 +322,7 @@ export function usePluginRuntime(
     (force = false) => {
       if (!enabled) return;
       const fn = api.getPluginRuntime;
-      if (!authenticated && typeof fn !== 'function') return;
-      if (typeof fn !== 'function') return;
+      if (!authenticated || typeof fn !== 'function') return;
       const cacheMap = getFnCacheMap(runtimeCacheByFn, fn);
       const inflightMap = getFnCacheMap(runtimeInFlightByFn, fn);
       if (!force) {
@@ -346,7 +345,6 @@ export function usePluginRuntime(
             return normalized;
           })
           .catch(() => {
-            cacheMap.set(cacheKey, { revision: pluginRuntimeRevision, data: null });
             return null;
           })
           .finally(() => {
@@ -739,7 +737,7 @@ export const PluginSlotRenderer: React.FC<PluginSlotRendererProps> = ({
       } else if (result.openPanelUrl) {
         let resolvedUrl = result.openPanelUrl;
         if (
-          (resolvedUrl.startsWith('/plugin-ui/') || resolvedUrl.startsWith('/plugins/agy-remote')) &&
+          (resolvedUrl.startsWith('/plugin-ui/') || resolvedUrl.startsWith('/plugins/')) &&
           !resolvedUrl.includes('ticket=')
         ) {
           try {

@@ -521,6 +521,14 @@ export async function runConfigCli(argv: string[]): Promise<void> {
         const r = readFlagValue(args, i, '--workspace');
         patch.hostWorkspaceDir = r.value;
         i = r.nextIdx;
+      } else if (a === '--workspace-isolation' || a.startsWith('--workspace-isolation=')) {
+        const r = readFlagValue(args, i, '--workspace-isolation');
+        const iso = r.value.trim().toLowerCase();
+        if (iso !== 'shared' && iso !== 'isolated') {
+          fail(`invalid --workspace-isolation: ${iso} (expected shared|isolated)`, 2, wantJson);
+        }
+        patch.hostWorkspaceIsolation = iso;
+        i = r.nextIdx;
       } else if (a === '--roots' || a.startsWith('--roots=')) {
         const r = readFlagValue(args, i, '--roots');
         patch.hostAllowedRoots = r.value.split(':').map((s) => s.trim()).filter(Boolean);

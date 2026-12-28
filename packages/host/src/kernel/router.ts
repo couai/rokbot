@@ -42,6 +42,7 @@ import type { MagpiePluginHost } from './magpie-plugin-host.js';
 import { OAuthTransientError, type ModelOAuthManager } from './oauth-providers.js';
 import { mergeProviderHeaders, resolveCommonProviderDefaultHeaders } from './provider-catalog.js';
 import { isTransientNetworkError } from '../util/fetch-retry.js';
+import { computeSessionPromptCacheKey } from './providers/canonical-json.js';
 import { createCursorChatFetch, fetchCursorModels } from './providers/cursor-adapter.js';
 import { DemoLlmProvider } from './providers/demo.js';
 import {
@@ -60,6 +61,7 @@ import {
   clampSupportedEffort,
   extractProviderContextWindow,
   extractProviderEfforts,
+  resolveModelCapabilities,
   summaryThresholdFor,
 } from './providers/model-policy.js';
 import { joinUrl } from './providers/sse-lines.js';
@@ -78,6 +80,52 @@ import { createProviderAdaptationState,
   type StreamEvent,
   type StreamRequest,
 } from './providers/types.js';
+
+function isDefaultFourEffortSeed(efforts?: readonly string[]): boolean {
+  if (!efforts || efforts.length === 0) return true;
+  const nonDefault = efforts.filter((e) => e !== 'default');
+  return (
+    nonDefault.length === 3 &&
+    nonDefault.includes('low') &&
+    nonDefault.includes('medium') &&
+    nonDefault.includes('high')
+  );
+}
+
+function resolveEffectiveProfileEfforts(
+  profile: Pick<ModelProfile, 'model' | 'efforts' | 'effortsMode'>,
+  syncedList?: readonly SyncedModelEntry[],
+): EffortLevel[] {
+  if (profile.effortsMode === 'manual' && profile.efforts && profile.efforts.length > 0) {
+    return profile.efforts;
+  }
+  const modelLower = profile.model.toLowerCase();
+  const liveHit = Array.isArray(syncedList)
+    ? syncedList.find((m) => m && typeof m.id === 'string' && m.id.toLowerCase() === modelLower)
+    : undefined;
+  const inferred =
+    liveHit?.efforts && liveHit.efforts.length > 0
+      ? liveHit.efforts
+      : resolveModelCapabilities(profile.model).efforts;
+  const existing = profile.efforts ?? [];
+  const existingNonDefault: string[] = existing.filter((e) => e !== 'default');
+  if (
+    inferred &&
+    inferred.length > 0 &&
+    (existing.length === 0 ||
+      isDefaultFourEffortSeed(existing) ||
+      inferred.some((e: string) => e !== 'default' && !existingNonDefault.includes(e)))
+  ) {
+    const merged: EffortLevel[] = ['default'];
+    for (const e of inferred) {
+      if (e !== 'default' && !merged.includes(e as EffortLevel)) {
+        merged.push(e as EffortLevel);
+      }
+    }
+    return merged;
+  }
+  return existing.length > 0 ? existing : ['default', 'low', 'medium', 'high'];
+}
 
 export const OBSERVED_CEILING_TTL_MS = 6 * 60 * 60 * 1000;
 export const OBSERVED_PERSIST_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -100,6 +148,25 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
     timer.unref?.();
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+/**
+ * Context limits a profile actually sets. The legacy Host stored "auto" as 0, so a non-positive window counts as unset;
+ * a 0 threshold (no automatic summary) is only honored next to an explicit window that is not in auto mode.
+ */
+function configuredContextLimits(profile: {
+  contextWindowTokens?: number;
+  summaryThresholdTokens?: number;
+  contextMode?: 'auto' | 'manual';
+}): { contextWindowTokens?: number; summaryThresholdTokens?: number } {
+  const { contextWindowTokens: window, summaryThresholdTokens: threshold } = profile;
+  const hasWindow = window !== undefined && window > 0;
+  const hasThreshold =
+    threshold !== undefined && (threshold > 0 || (hasWindow && profile.contextMode !== 'auto'));
+  return {
+    ...(hasWindow ? { contextWindowTokens: window } : {}),
+    ...(hasThreshold ? { summaryThresholdTokens: threshold } : {}),
+  };
 }
 
 export function normalizeApiKeyInput(raw: unknown): string | undefined {
@@ -552,8 +619,10 @@ export class ModelRouter {
           syncedCatalogs: rawSynced,
           mdCache,
         });
+        const effectiveEfforts = resolveEffectiveProfileEfforts(pr, rawSynced[pr.providerId]?.models);
         return {
           ...pr,
+          efforts: effectiveEfforts,
           ...(resolvedPricing ? { pricing: resolvedPricing } : {}),
         };
       }),
@@ -1556,6 +1625,7 @@ export class ModelRouter {
         baseUrl,
         apiKey,
         authMode,
+        ...(provCfg.oauthProviderId ? { oauthProviderId: provCfg.oauthProviderId } : {}),
         ...(headers ? { headers } : {}),
       },
       this.opts.fetchImpl,
@@ -1774,19 +1844,21 @@ export class ModelRouter {
               baseUrl: activeCred.baseUrl,
               apiKey: activeCred.apiKey,
               authMode: provCfg.authType === 'oauth' ? 'oauth' : 'api-key',
+              ...(provCfg.oauthProviderId ? { oauthProviderId: provCfg.oauthProviderId } : {}),
               ...(activeCred.headers ? { headers: activeCred.headers } : {}),
             },
             this.opts.fetchImpl,
           );
 
+      const configuredLimits = configuredContextLimits(profile);
       const baseCtx =
         provCfg.modelContextWindows?.[profile.model] ??
-        profile.contextWindowTokens ??
+        configuredLimits.contextWindowTokens ??
         provCfg.defaultContextWindowTokens ??
         128_000;
       const baseSummary =
         provCfg.modelSummaryThresholds?.[profile.model] ??
-        profile.summaryThresholdTokens ??
+        configuredLimits.summaryThresholdTokens ??
         provCfg.defaultSummaryThresholdTokens ??
         Math.round(baseCtx * 0.75);
       const observed = this.getObservedContextCeiling(activeCred.apiFormat, activeCred.baseUrl, profile.model, now);
@@ -1794,8 +1866,9 @@ export class ModelRouter {
       const effectiveSummary = observed
         ? Math.min(baseSummary, observed.summaryThresholdTokens, Math.max(1, effectiveCtx - 1))
         : baseSummary;
-      const clampedEffort = clampSupportedEffort(item.effort, profile.efforts) ?? item.effort;
       const syncedList = syncedCatalogs[provCfg.id]?.models;
+      const effectiveEfforts = resolveEffectiveProfileEfforts(profile, syncedList);
+      const clampedEffort = clampSupportedEffort(item.effort, effectiveEfforts) ?? item.effort;
       const modelLower = profile.model.toLowerCase();
       const syncedHit = Array.isArray(syncedList)
         ? syncedList.find((m) => m && typeof m.id === 'string' && m.id.toLowerCase() === modelLower)
@@ -1819,7 +1892,7 @@ export class ModelRouter {
         profileId: profile.id,
         model: profile.model,
         effort: clampedEffort,
-        ...(profile.efforts && profile.efforts.length > 0 ? { efforts: profile.efforts } : {}),
+        ...(effectiveEfforts.length > 0 ? { efforts: effectiveEfforts } : {}),
         contextWindowTokens: effectiveCtx,
         summaryThresholdTokens: effectiveSummary,
         supportsVision,
@@ -1896,12 +1969,22 @@ export class ModelRouter {
         'anthropic-beta': 'oauth-2025-04-20',
       };
     }
+    if (oauthProviderId === 'qwen-portal') {
+      const ua = `QwenCode/0.10.3 (${process.platform}; ${process.arch})`;
+      return {
+        'X-DashScope-AuthType': 'qwen-oauth',
+        'X-DashScope-CacheControl': 'enable',
+        'X-DashScope-UserAgent': ua,
+        'User-Agent': ua,
+      };
+    }
     return undefined;
   }
 
   private async buildProviderForCandidate(
     cand: ResolvedCandidate,
     forceRefresh = false,
+    reqCtx?: { agentId?: string; metadata?: Record<string, unknown> },
   ): Promise<LlmProvider> {
     const provCfg = cand.providerConfig;
     if (
@@ -1927,7 +2010,19 @@ export class ModelRouter {
         provCfg.oauthAccountId
       ) {
         const mpId = provCfg.oauthProviderId.slice('magpie:'.length);
-        const rt = await this.magpiePlugins.createRuntimeFetch(mpId, provCfg.oauthAccountId);
+        const sessionMeta = {
+          ...(reqCtx?.metadata ?? {}),
+          ...(reqCtx?.agentId ? { agentId: reqCtx.agentId } : {}),
+        };
+        const sessionId =
+          typeof sessionMeta.agentId === 'string' && sessionMeta.agentId.trim().length > 0
+            ? computeSessionPromptCacheKey(cand.model, undefined, undefined, sessionMeta)
+            : undefined;
+        const rt = await this.magpiePlugins.createRuntimeFetch(mpId, provCfg.oauthAccountId, {
+          ...(sessionId ? { sessionId } : {}),
+          modelId: cand.model,
+          ...(reqCtx?.agentId ? { agentId: reqCtx.agentId } : {}),
+        });
         return createProvider(
           {
             id: provCfg.id,
@@ -1936,6 +2031,7 @@ export class ModelRouter {
             baseUrl: rt.baseUrl || provCfg.baseUrl,
             apiKey: rt.apiKey || meta.token,
             authMode: 'oauth',
+            oauthProviderId: provCfg.oauthProviderId,
             headers: { ...(oauthHeaders ?? {}), ...(provCfg.headers ?? {}), ...rt.headers },
           },
           rt.fetchImpl ?? this.opts.fetchImpl,
@@ -1954,6 +2050,7 @@ export class ModelRouter {
           baseUrl: provCfg.baseUrl,
           apiKey: meta.token,
           authMode: 'oauth',
+          ...(provCfg.oauthProviderId ? { oauthProviderId: provCfg.oauthProviderId } : {}),
           ...((oauthHeaders || provCfg.headers) ? { headers: { ...(oauthHeaders ?? {}), ...(provCfg.headers ?? {}) } } : {}),
         },
         fetchFn,
@@ -2054,7 +2151,10 @@ export class ModelRouter {
         attemptLoop: while (true) {
         try {
           if (!activeProvider) {
-            activeProvider = await this.buildProviderForCandidate(cand, false);
+            activeProvider = await this.buildProviderForCandidate(cand, false, {
+              agentId,
+              metadata: req.metadata,
+            });
           }
           const effectiveMaxOutput =
             req.maxOutputTokens ??
@@ -2178,18 +2278,22 @@ export class ModelRouter {
           ) {
             retriedOAuth = true;
             try {
-              activeProvider = await this.buildProviderForCandidate(cand, true);
+              activeProvider = await this.buildProviderForCandidate(cand, true, {
+                agentId,
+                metadata: req.metadata,
+              });
               continue attemptLoop;
             } catch (refreshErr) {
               lastError = refreshErr;
             }
           }
-          // Adaptive unsupported-param drop (e.g. reasoning_effort / temperature unsupported)
+          // Adaptive unsupported-param drop (only when the error explicitly names effort/temperature, never unrelated params)
           if (
             !emittedVisibleOutput &&
             !strippedParams &&
             status === 400 &&
-            /(?:unsupported|unknown|invalid).*(?:effort|reasoning|temperature|parameter)/i.test(errMsg)
+            /(?:unsupported|unknown|invalid)[^\n]*(?:reasoning_effort|reasoning\.effort|\beffort\b|\btemperature\b)/i.test(errMsg) &&
+            !/reasoning\.summary/i.test(errMsg)
           ) {
             strippedParams = true;
             continue attemptLoop;
@@ -2532,6 +2636,7 @@ export class ModelRouter {
               baseUrl: magpieRuntime?.baseUrl || baseUrl,
               ...(magpieRuntime?.apiKey || tok ? { apiKey: magpieRuntime?.apiKey || tok } : {}),
               ...(isOAuth ? { authMode: 'oauth' as const } : {}),
+              ...(savedProvider?.oauthProviderId ? { oauthProviderId: savedProvider.oauthProviderId } : {}),
               ...(mergedHdrs ? { headers: mergedHdrs } : {}),
             },
             customFetch ?? this.opts.fetchImpl,
@@ -2821,12 +2926,15 @@ export class ModelRouter {
         const exists = cfg.profiles.find((pr) => pr.providerId === providerId && pr.model === modelId);
         if (!exists) {
           const ctx = entry.contextWindowTokens ?? 128_000;
+          const inferredEfforts = resolveModelCapabilities(modelId).efforts;
           const prof: ModelProfile = {
             id: `prof-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
             name: `${provider.name} · ${entry.displayName}`,
             providerId,
             model: modelId,
-            efforts: ['default', 'low', 'medium', 'high'],
+            efforts: (inferredEfforts.length > 0
+              ? ['default', ...inferredEfforts]
+              : ['default', 'low', 'medium', 'high']) as EffortLevel[],
             contextWindowTokens: ctx,
             summaryThresholdTokens: Math.round(ctx * 0.75),
           };
@@ -2962,7 +3070,7 @@ export class ModelRouter {
     };
 
     const syncProfilesFromLive = (entries: SyncedModelEntry[]): boolean => {
-      if (!opts.autoImportChatProfiles || !provider) return false;
+      if (!provider) return false;
       const liveChat = entries.filter((m) => m.modality === 'chat' && !m.hidden);
       if (liveChat.length === 0) return false;
 
@@ -2971,20 +3079,35 @@ export class ModelRouter {
         const provProfiles = cfg.profiles.filter((p) => p.providerId === providerId);
         const liveById = new Map(liveChat.map((m) => [m.id, m]));
 
-        // Update context window / efforts on existing profiles that match live metadata
+        // Always update context window / efforts on existing profiles that match live metadata
         for (const p of provProfiles) {
           const live = liveById.get(p.model);
           if (live) {
-            if (live.contextWindowTokens && p.contextWindowTokens !== live.contextWindowTokens) {
+            if (
+              live.contextWindowTokens &&
+              p.contextMode !== 'manual' &&
+              p.contextWindowTokens !== live.contextWindowTokens
+            ) {
               p.contextWindowTokens = live.contextWindowTokens;
               p.summaryThresholdTokens = Math.round(live.contextWindowTokens * 0.75);
               changed = true;
             }
-            if (live.efforts && live.efforts.length > 0 && !p.effortsMode) {
-              p.efforts = ['default', ...live.efforts.filter((e) => e !== 'default')] as EffortLevel[];
-              changed = true;
+            if (live.efforts && live.efforts.length > 0 && p.effortsMode !== 'manual') {
+              const nextEfforts = ['default', ...live.efforts.filter((e) => e !== 'default')] as EffortLevel[];
+              const prevEfforts = p.efforts ?? [];
+              if (
+                prevEfforts.length !== nextEfforts.length ||
+                prevEfforts.some((val, idx) => val !== nextEfforts[idx])
+              ) {
+                p.efforts = nextEfforts;
+                changed = true;
+              }
             }
           }
+        }
+
+        if (!opts.autoImportChatProfiles) {
+          return { config: cfg };
         }
 
         // Determine if current profiles are exclusively outdated static fallback guesses
@@ -3015,13 +3138,17 @@ export class ModelRouter {
             }
             usedIds.add(candId);
             const ctx = entry.contextWindowTokens ?? 128_000;
+            const inferredEfforts =
+              entry.efforts && entry.efforts.length > 0
+                ? entry.efforts
+                : resolveModelCapabilities(entry.id).efforts;
             created.push({
               id: candId,
               name: `${provider.name} · ${entry.displayName}`,
               providerId,
               model: entry.id,
-              efforts: (entry.efforts && entry.efforts.length > 0
-                ? ['default', ...entry.efforts.filter((e) => e !== 'default')]
+              efforts: (inferredEfforts.length > 0
+                ? ['default', ...inferredEfforts.filter((e) => e !== 'default')]
                 : ['default', 'low', 'medium', 'high']) as EffortLevel[],
               contextWindowTokens: ctx,
               summaryThresholdTokens: Math.round(ctx * 0.75),
@@ -3249,15 +3376,20 @@ export class ModelRouter {
         // Anthropic OAuth tokens often receive 403/404 on /v1/models; fall back cleanly to curated models
         if (isOAuth && oauthProviderId === 'anthropic-claude' && (resp.status === 403 || resp.status === 404)) {
           const fallbackIds = ['claude-opus-4-6', 'claude-sonnet-4-6', 'claude-haiku-4-5'];
-          const fallbackEntries: SyncedModelEntry[] = fallbackIds.map((id) => ({
-            id,
-            displayName: inferModelDisplayName(id),
-            modality: 'chat',
-            contextWindowTokens: 200_000,
-            family: extractModelFamily(id),
-            source: 'fallback',
-          }));
+          const fallbackEntries: SyncedModelEntry[] = fallbackIds.map((id) => {
+            const capEfforts = resolveModelCapabilities(id).efforts;
+            return {
+              id,
+              displayName: inferModelDisplayName(id),
+              modality: 'chat',
+              contextWindowTokens: inferModelContextWindow(id),
+              ...(capEfforts.length > 0 ? { efforts: capEfforts } : {}),
+              family: extractModelFamily(id),
+              source: 'fallback',
+            };
+          });
           const saved = persistSyncedEntries(fallbackEntries, 'fallback', null);
+          const profilesUpdated = syncProfilesFromLive(saved.mergedWithBuiltins);
           return {
             ok: true,
             providerId,
@@ -3269,6 +3401,7 @@ export class ModelRouter {
             models: saved.mergedWithBuiltins,
             source: 'fallback',
             counts: countModelsByModality(saved.mergedWithBuiltins),
+            profilesUpdated,
             error: null,
           };
         }
@@ -3409,6 +3542,7 @@ export class ModelRouter {
 
   listCatalog() {
     const { config } = this.db.getModelConfigRow();
+    const syncedCatalogs = this.getSyncedCatalogV2();
     const models: {
       id: string;
       efforts: EffortLevel[];
@@ -3417,10 +3551,11 @@ export class ModelRouter {
       summaryThresholdTokens: number;
     }[] = config.profiles.map((p) => ({
       id: p.model,
-      efforts: p.efforts ?? (['default', 'low', 'medium', 'high'] as EffortLevel[]),
+      efforts: resolveEffectiveProfileEfforts(p, syncedCatalogs[p.providerId]?.models),
       source: 'provider' as const,
-      contextWindowTokens: p.contextWindowTokens ?? 128_000,
-      summaryThresholdTokens: p.summaryThresholdTokens ?? 96_000,
+      contextWindowTokens: 128_000,
+      summaryThresholdTokens: 96_000,
+      ...configuredContextLimits(p),
     }));
     const syncedMap = this.db.getJsonScope<Record<string, string[]>>('model_catalog_synced', {});
     for (const ids of Object.values(syncedMap)) {

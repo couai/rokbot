@@ -1,7 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { GOLDEN_TRANSCRIPT_ENTRIES } from '@rokbot/protocol/fixtures';
-import { computeHostId, HostLocalCache } from '@/storage/local-cache';
-import { BrowserTransport } from '@/transport/browser-transport';
+import {
+  computeHostId,
+  HostLocalCache,
+  loadBrowserAccounts,
+  saveBrowserAccounts,
+  saveLastAccountId,
+} from '@/storage/local-cache';
+import {
+  BrowserTransport,
+  isPrivateOrLoopbackUrl,
+  resolveCanonicalBrowserGatewayUrl,
+} from '@/transport/browser-transport';
 import { DESKTOP_BRIDGE_VERSION, type RokBotDesktopBridge } from '@/transport/desktop-bridge';
 import { DesktopTransport } from '@/transport/desktop-transport';
 
@@ -187,5 +197,176 @@ describe('local-cache & transport', () => {
     const res = await transport.request({ method: 'GET', path: '/health' });
     expect(res.data).toEqual({ ok: true });
     expect(transport.routeType).toBe('relay');
+  });
+
+  it('classifies loopback, RFC1918, CGNAT, link-local, IPv6 private/mapped, and single-label URLs', () => {
+    expect(isPrivateOrLoopbackUrl('http://127.0.0.1:18990')).toBe(true);
+    expect(isPrivateOrLoopbackUrl('http://localhost:18990')).toBe(true);
+    expect(isPrivateOrLoopbackUrl('http://[::1]:18990')).toBe(true);
+    expect(isPrivateOrLoopbackUrl('http://192.168.1.50:18990')).toBe(true);
+    expect(isPrivateOrLoopbackUrl('http://10.0.0.5:18990')).toBe(true);
+    expect(isPrivateOrLoopbackUrl('http://172.16.0.1:18990')).toBe(true);
+    expect(isPrivateOrLoopbackUrl('http://172.31.255.254:18990')).toBe(true);
+    expect(isPrivateOrLoopbackUrl('http://100.64.0.1:18990')).toBe(true);
+    expect(isPrivateOrLoopbackUrl('http://169.254.1.1:18990')).toBe(true);
+    expect(isPrivateOrLoopbackUrl('http://[::ffff:192.168.1.50]:18990')).toBe(true);
+    expect(isPrivateOrLoopbackUrl('http://[fd12:3456::1]:18990')).toBe(true);
+    expect(isPrivateOrLoopbackUrl('http://[fe80::1]:18990')).toBe(true);
+    expect(isPrivateOrLoopbackUrl('http://rokbot:18990')).toBe(true);
+
+    expect(isPrivateOrLoopbackUrl('https://rokbot.example.com')).toBe(false);
+    expect(isPrivateOrLoopbackUrl('http://203.0.113.10:28990')).toBe(false);
+    expect(isPrivateOrLoopbackUrl('http://172.32.0.1:18990')).toBe(false);
+    expect(isPrivateOrLoopbackUrl('not-a-url')).toBe(false);
+  });
+
+  it('preserves reachable gatewayUrl behind FRP, reverse proxies, and HTTPS termination', () => {
+    expect(
+      resolveCanonicalBrowserGatewayUrl(
+        'https://rokbot.example.com/',
+        'http://192.168.1.50:18990/',
+        'https://rokbot.example.com',
+      ),
+    ).toBe('https://rokbot.example.com');
+
+    expect(
+      resolveCanonicalBrowserGatewayUrl(
+        'http://192.168.1.10:8080',
+        'http://172.17.0.2:18990',
+        'http://192.168.1.10:8080',
+      ),
+    ).toBe('http://192.168.1.10:8080');
+
+    expect(
+      resolveCanonicalBrowserGatewayUrl(
+        'http://203.0.113.10:28990',
+        'http://192.168.1.50:18990',
+        'https://panel.example.com',
+      ),
+    ).toBe('http://203.0.113.10:28990');
+
+    expect(
+      resolveCanonicalBrowserGatewayUrl(
+        'https://rokbot.example.com',
+        'http://rokbot.example.com:18990',
+        'https://panel.example.com',
+      ),
+    ).toBe('https://rokbot.example.com');
+  });
+
+  it('keeps public FRP gatewayUrl after pair() so /events and /notifications/events never hit LAN IP', async () => {
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith('/connect/login')) {
+        return new Response(
+          JSON.stringify({
+            deviceId: 'dev-frp',
+            token: 'B'.repeat(43),
+            gatewayUrl: 'http://192.168.1.50:18990',
+            notificationUrl: 'http://192.168.1.50:18990/notifications/events',
+            user: { id: 'u1', username: 'joe', displayName: 'Joe', role: 'admin' },
+          }),
+          { status: 201, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            init?.signal?.addEventListener('abort', () => {
+              try {
+                controller.close();
+              } catch {
+                // ignore already closed
+              }
+            });
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+    });
+
+    const transport = new BrowserTransport(fetchMock as unknown as typeof fetch, {
+      getPageOrigin: () => 'https://rokbot.example.com',
+    });
+    const account = await transport.pair({
+      gatewayUrl: 'https://rokbot.example.com',
+      username: 'joe',
+      password: 'secret-password',
+    });
+    expect(account.gatewayUrl).toBe('https://rokbot.example.com');
+
+    const unsub = transport.subscribeEvents({ onEvent: () => {} });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(requestedUrls.some((u) => u.startsWith('https://rokbot.example.com/events'))).toBe(true);
+      expect(
+        requestedUrls.some((u) => u.startsWith('https://rokbot.example.com/notifications/events')),
+      ).toBe(true);
+      expect(requestedUrls.some((u) => u.includes('192.168.1.50'))).toBe(false);
+    } finally {
+      unsub();
+    }
+  });
+
+  it('self-heals a cached LAN-IP gatewayUrl in init() when current public origin authenticates the session', async () => {
+    saveBrowserAccounts([
+      {
+        id: 'h-stale',
+        gatewayUrl: 'http://192.168.1.50:18990',
+        deviceId: 'dev-nas',
+        token: 'T'.repeat(43),
+        label: 'NAS',
+        user: { id: 'u1', username: 'joe', displayName: 'Joe', role: 'admin' },
+        pairedAt: Date.now(),
+      },
+    ]);
+    saveLastAccountId('h-stale');
+
+    const fetchOk = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === 'https://rokbot.example.com/web/api/session') {
+        return new Response(
+          JSON.stringify({
+            authenticated: true,
+            deviceId: 'dev-nas',
+            user: { id: 'u1', username: 'joe', displayName: 'Joe', role: 'admin' },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('unexpected', { status: 500 });
+    });
+
+    const transport = new BrowserTransport(fetchOk as unknown as typeof fetch, {
+      getPageOrigin: () => 'https://rokbot.example.com',
+    });
+    const healed = await transport.init();
+    expect(healed?.gatewayUrl).toBe('https://rokbot.example.com');
+    expect(loadBrowserAccounts()[0]?.gatewayUrl).toBe('https://rokbot.example.com');
+    expect(fetchOk.mock.calls.some(([u]) => String(u).includes('192.168.1.50'))).toBe(false);
+
+    // If the public origin returns 404, leave the existing cached account untouched.
+    saveBrowserAccounts([
+      {
+        id: 'h-stale-2',
+        gatewayUrl: 'http://192.168.1.50:18990',
+        deviceId: 'dev-nas-2',
+        token: 'T'.repeat(43),
+        label: 'NAS 2',
+        user: { id: 'u2', username: 'bob', displayName: 'Bob', role: 'member' },
+        pairedAt: Date.now(),
+      },
+    ]);
+    saveLastAccountId('h-stale-2');
+
+    const fetch404 = vi.fn(async () => new Response('not found', { status: 404 }));
+    const transport2 = new BrowserTransport(fetch404 as unknown as typeof fetch, {
+      getPageOrigin: () => 'https://rokbot.example.com',
+    });
+    const untouched = await transport2.init();
+    expect(untouched?.gatewayUrl).toBe('http://192.168.1.50:18990');
+    expect(loadBrowserAccounts()[0]?.gatewayUrl).toBe('http://192.168.1.50:18990');
   });
 });

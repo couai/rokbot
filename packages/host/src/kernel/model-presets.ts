@@ -1,4 +1,5 @@
-import type { ModelProfile, ModelProvider, ModelRoutingConfig, SyncedModelEntry } from '@rokbot/protocol';
+import type { EffortLevel, ModelProfile, ModelProvider, ModelRoutingConfig, SyncedModelEntry } from '@rokbot/protocol';
+import { resolveModelCapabilities } from './providers/model-policy.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, notFound } from '../util/http.js';
 import { classifyModelModality, extractModelFamily } from './model-catalog.js';
@@ -498,12 +499,15 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
         continue;
       }
       const id = makeUniqueProfileId(preset.id, modelName, existingProfileIds);
+      const inferredEfforts = resolveModelCapabilities(modelName).efforts;
       profiles.push({
         id,
         name: `${providerName} · ${modelName}`,
         providerId,
         model: modelName,
-        efforts: ['default', 'low', 'medium', 'high'],
+        efforts: (inferredEfforts.length > 0
+          ? ['default', ...inferredEfforts]
+          : ['default', 'low', 'medium', 'high']) as EffortLevel[],
         contextWindowTokens: 128_000,
         summaryThresholdTokens: 96_000,
       });

@@ -331,6 +331,26 @@ export class SubagentRuntime {
     return aborted;
   }
 
+  abortAllForConversation(
+    conversationAgentId: string,
+    reason: string = 'Conversation run interrupted',
+    opts?: { excludeOrigin?: SubagentRecord['origin'] },
+  ): number {
+    let aborted = 0;
+    for (const rec of this.registry.values()) {
+      if (
+        (rec.conversationAgentId === conversationAgentId || rec.parentAgentId === conversationAgentId) &&
+        rec.status === 'running' &&
+        (!opts?.excludeOrigin || rec.origin !== opts.excludeOrigin)
+      ) {
+        if (this.abortSubagent(rec.id, reason)) {
+          aborted += 1;
+        }
+      }
+    }
+    return aborted;
+  }
+
   getSubagent(subagentId: string): SubagentRecord | undefined {
     const rec = this.registry.get(subagentId);
     return rec ? { ...rec } : undefined;
@@ -350,11 +370,61 @@ export class SubagentRuntime {
     return this.listSubagents(parentAgentId).filter((r) => r.status === 'running');
   }
 
+  listRunningForConversation(
+    conversationAgentId: string,
+    opts?: { excludeOrigin?: SubagentRecord['origin'] },
+  ): SubagentRecord[] {
+    const out: SubagentRecord[] = [];
+    const seen = new Set<string>();
+    for (const rec of this.listRunningSubagents(conversationAgentId)) {
+      if (opts?.excludeOrigin && rec.origin === opts.excludeOrigin) continue;
+      seen.add(rec.id);
+      out.push(rec);
+    }
+    for (const rec of this.registry.values()) {
+      if (
+        !seen.has(rec.id) &&
+        rec.status === 'running' &&
+        rec.conversationAgentId === conversationAgentId &&
+        (!opts?.excludeOrigin || rec.origin !== opts.excludeOrigin)
+      ) {
+        out.push({ ...rec });
+      }
+    }
+    return out.sort((a, b) => b.startedAtMs - a.startedAtMs);
+  }
+
   hasRunningSubagents(parentAgentId: string): boolean {
     for (const rec of this.registry.values()) {
       if (rec.parentAgentId === parentAgentId && rec.status === 'running') return true;
     }
     return false;
+  }
+
+  hasRunningForConversation(
+    conversationAgentId: string,
+    opts?: { excludeOrigin?: SubagentRecord['origin'] },
+  ): boolean {
+    for (const rec of this.registry.values()) {
+      if (
+        rec.status === 'running' &&
+        (rec.conversationAgentId === conversationAgentId || rec.parentAgentId === conversationAgentId) &&
+        (!opts?.excludeOrigin || rec.origin !== opts.excludeOrigin)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  abortAll(reason: string = 'Host shutting down'): number {
+    let aborted = 0;
+    for (const rec of this.registry.values()) {
+      if (rec.status === 'running' && this.abortSubagent(rec.id, reason)) {
+        aborted += 1;
+      }
+    }
+    return aborted;
   }
 
   async drainBackgroundSubagents(parentAgentId?: string): Promise<void> {

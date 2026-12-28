@@ -6490,12 +6490,15 @@ public struct ModelSummaryProfile: Sendable, Hashable, Identifiable, Codable {
         switch effort.lowercased() {
         case "default", "": return L10n.t("默认", "Default")
         case "auto": return L10n.t("自动", "Auto")
+        case "none": return L10n.t("关闭", "Off")
         case "minimal": return L10n.t("极简", "Minimal")
         case "low": return L10n.t("低", "Low")
         case "medium": return L10n.t("中", "Med")
         case "high": return L10n.t("高", "High")
         case "xhigh": return "xHigh"
         case "max": return "Max"
+        case "ultra": return L10n.t("超高", "Ultra")
+        case "persistent": return L10n.t("持久", "Persistent")
         default: return effort.capitalized
         }
     }

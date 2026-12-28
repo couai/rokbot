@@ -919,8 +919,15 @@ struct WeatherCardView: View {
 
     private func convert(_ raw: String?) -> String? {
         guard let raw, !raw.isEmpty else { return nil }
-        guard let val = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)) else { return raw }
-        if baseIsFahrenheit == useFahrenheit {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitF = trimmed.range(of: #"(?:°\s*F|℉|F)$"#, options: [.regularExpression, .caseInsensitive]) != nil
+        let explicitC = trimmed.range(of: #"(?:°\s*C|℃|C)$"#, options: [.regularExpression, .caseInsensitive]) != nil
+        let cleaned = trimmed
+            .replacingOccurrences(of: #"\s*(?:°\s*[CFcf]|℃|℉|°|[CFcf])$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let val = Double(cleaned) else { return raw }
+        let sourceIsFahrenheit = explicitF ? true : (explicitC ? false : baseIsFahrenheit)
+        if sourceIsFahrenheit == useFahrenheit {
             return "\(Int(val.rounded()))"
         }
         let converted = useFahrenheit ? (val * 9.0 / 5.0 + 32.0) : ((val - 32.0) * 5.0 / 9.0)

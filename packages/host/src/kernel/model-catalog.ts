@@ -107,7 +107,13 @@ export function extractChatGptPlanFromToken(token?: string | null): string | nul
 export function buildCodexOAuthHeaders(
   accessToken: string,
   chatgptAccountId?: string | null,
-  opts?: { stream?: boolean },
+  opts?: {
+    stream?: boolean;
+    sessionId?: string;
+    turnState?: string;
+    clientRequestId?: string;
+    subagent?: string;
+  },
 ): Record<string, string> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${accessToken}`,
@@ -119,6 +125,23 @@ export function buildCodexOAuthHeaders(
   const acctId = chatgptAccountId?.trim() || extractChatGptAccountIdFromToken(accessToken);
   if (acctId) {
     headers['chatgpt-account-id'] = acctId;
+  }
+  const sessionId = opts?.sessionId?.trim();
+  if (sessionId) {
+    headers['session-id'] = sessionId;
+    headers['session_id'] = sessionId;
+  }
+  const clientRequestId = opts?.clientRequestId?.trim();
+  if (clientRequestId) {
+    headers['x-client-request-id'] = clientRequestId;
+  }
+  const turnState = opts?.turnState?.trim();
+  if (turnState) {
+    headers['x-codex-turn-state'] = turnState;
+  }
+  const subagent = opts?.subagent?.trim();
+  if (subagent) {
+    headers['x-openai-subagent'] = subagent;
   }
   return headers;
 }

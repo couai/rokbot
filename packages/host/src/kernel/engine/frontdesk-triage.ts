@@ -69,7 +69,7 @@ const CONTINUE_WORKER_EN_RE =
   /\b(?:continue|keep going|also fix|also add|follow up|that task|the previous|same branch|same file|commit it|push it|merge it|re-?run|retry)\b/i;
 
 const WORKER_EXEC_HINT_RE =
-  /(?:写代码|改代码|重构|修复|排查|调试|运行测试|跑测试|编译|构建|部署|打包|安装|卸载|执行命令|终端|脚本|创建文件|编辑文件|修改文件|打开应用|点击|截屏|操作桌面|操作电脑|控制电脑|浏览器自动化|登录网站|填写表单|拉取|提交|推送|开\s*pr|仓库|代码库|版本|发布说明|更新内容|更新日志|提交记录|帖子|论坛|主页|账号|反重力|\bagy\b|会话记录|在做什么任务|在跑什么|登录态|ego-browser|小红书|linux\.?do|squash|merge|refactor|debug|implement|patch|edit file|write file|run tests?|build|deploy|compile|ssh|docker|curl|git\s+|changelog|release notes|commits?|tags?|click|screenshot|desktop|browser automation|multi-step|benchmark|延迟测试|测一下|测下)/i;
+  /(?:写代码|改代码|重构|修复|排查|调试|运行测试|跑测试|编译|构建|部署|打包|安装|卸载|执行命令|终端|脚本|创建文件|编辑文件|修改文件|打开应用|点击|截屏|操作桌面|操作电脑|控制电脑|浏览器自动化|登录网站|填写表单|拉取|提交|推送|开\s*pr|仓库|代码库|版本|发布说明|更新内容|更新日志|提交记录|帖子|论坛|主页|账号|反重力|\bagy\b|会话记录|在做什么任务|在跑什么|登录态|ego-browser|小红书|linux\.?do|飞书|钉钉|企业微信|发邮件|发个邮件|查邮件|发消息到|日历|github\s*issue|jira|notion|slack|linear|mcp|连接器|connector|coding.?workbench|工作流|workflow|squash|merge|refactor|debug|implement|patch|edit file|write file|run tests?|build|deploy|compile|ssh|docker|curl|git\s+|changelog|release notes|commits?|tags?|click|screenshot|desktop|browser automation|multi-step|benchmark|延迟测试|测一下|测下)/i;
 
 const FAST_READ_HINT_RE =
   /(?:查一下|搜一下|搜索|看看天气|最新新闻|查文档|读一下|总结一下网页|打开链接|回忆|记忆里|笔记里|待办|日程|任务列表|有哪些|是什么时候|多少|what is|search for|look up|check my notes|recall|list tasks|weather|latest news|read this url|summarize this link)/i;
@@ -103,12 +103,16 @@ const CODE_WORKSPACE_DOMAIN_RE =
   /(?:代码|文件|目录|仓库|分支|提交|重构|调试|报错|测试|编译|构建|脚本|函数|类|接口|数据库|sql|git|pr|typescript|python|swift|kotlin|rust|node|pnpm|npm|vitest|pytest|jest|code|repo|branch|commit|refactor|debug|error|stack|test|build|grep|glob|edit)/i;
 
 const ADMIN_MCP_DOMAIN_RE =
-  /(?:mcp|连接器|connector|oauth|插件|plugin|日历|calendar|邮件|email|gmail|notion|linear|slack|github\s*issue|jira|飞书|钉钉|企业微信|自动化|routine|webhook|权限|审批|secret|vault)/i;
+  /(?:mcp|连接器|connector|oauth|插件|plugin|反重力|\bagy\b|coding.?workbench|日历|calendar|邮件|email|gmail|outlook|gdrive|google\s*(?:drive|docs|sheets|calendar)|notion|linear|slack|github|jira|confluence|asana|airtable|sqlite|飞书|钉钉|企业微信|telegram|discord|自动化|routine|webhook|权限|审批|secret|vault)/i;
 
 export const FRONTDESK_SLIM_TOOLS: ReadonlySet<string> = new Set([
+  // Core communication, voice, media & interactive UI
   'SendToUser',
   'ReactToMessage',
   'SendVoiceNote',
+  'CallUser',
+  'TransferVoiceCall',
+  'TranscribeAudio',
   'GenerateImage',
   'GenerateVideo',
   'render_pdf',
@@ -117,7 +121,25 @@ export const FRONTDESK_SLIM_TOOLS: ReadonlySet<string> = new Set([
   'render_card',
   'emit_widget',
   'emit_user_form',
+  // Bot-to-bot & group chat coordination
   'ListAgents',
+  'message_agent',
+  'CreateGroupChat',
+  'ListGroupBots',
+  'ReadGroupChat',
+  'PostToGroupChat',
+  // Bot self profile
+  'UpdateProfile',
+  'UpdateAvatar',
+  // Skills (load always-on; editing/deleting on demand)
+  'load_skill',
+  // Everyday routines & proactive scheduling
+  'ListRoutines',
+  'CreateRoutine',
+  'UpdateRoutine',
+  'SetRoutineEnabled',
+  'proactive_schedule_hint',
+  // Memory, notes, documents & tracked tasks
   'RecallMemory',
   'UpdateMemory',
   'ListTrackedTasks',
@@ -127,14 +149,57 @@ export const FRONTDESK_SLIM_TOOLS: ReadonlySet<string> = new Set([
   'ReadNote',
   'WriteNote',
   'SearchNotes',
+  'DeleteNote',
+  'ListAttachments',
+  'doc_extract_text',
+  'search_transcripts',
+  'ReadSpilledOutput',
+  // Canvas (primary read/write always-on; list/delete on demand)
+  'canvas_create',
+  'canvas_update',
+  'canvas_read',
+  // On-demand schema loader
+  'ToolSearch',
+  // Quick web lookup
   'WebSearch',
   'WebFetch',
-  'ListAttachments',
-  'ReadSpilledOutput',
+  // Dual-brain worker orchestration
   'DispatchWorkerTask',
   'CheckWorkerStatus',
   'MessageWorker',
   'CancelWorker',
+]);
+
+/**
+ * Heavy orchestration and low-frequency admin tools that stay deferred by default on
+ * Dual-Brain Frontdesk, discoverable via ToolSearch or surfaced automatically when active.
+ */
+export const FRONTDESK_ON_DEMAND_TOOLS: ReadonlySet<string> = new Set([
+  // Heavy orchestration
+  'ManagePlan',
+  'ManageGoal',
+  'RunRalphLoop',
+  'TeamTasks',
+  'RunWorkflow',
+  'ListBackgroundJobs',
+  'ReadBackgroundJob',
+  'StopBackgroundJob',
+  // Low-frequency admin / destructive tools (keeps casual frontdesk schema lean)
+  'CreateAgent',
+  'UpdateAgent',
+  'DeleteAgent',
+  'ManageGroupMembers',
+  'UpdateSkill',
+  'DeleteSkill',
+  'ProposeSkillUpdate',
+  'DeleteRoutine',
+  'InspectRoutineSchedule',
+  'canvas_list',
+  'canvas_delete',
+  'ListPlugins',
+  'ManagePlugin',
+  'HostSystemInfo',
+  'request_connector_auth',
 ]);
 
 const WORKER_CORE_KEEP_TOOLS: ReadonlySet<string> = new Set([
@@ -144,6 +209,12 @@ const WORKER_CORE_KEEP_TOOLS: ReadonlySet<string> = new Set([
   'ReadSpilledOutput',
   'ToolSearch',
   'ListAttachments',
+  'doc_extract_text',
+  'search_transcripts',
+  'TranscribeAudio',
+  'CopyToBox',
+  'CopyFromBox',
+  'load_skill',
   'RecallMemory',
   'UpdateMemory',
   'ListTrackedTasks',
@@ -151,7 +222,35 @@ const WORKER_CORE_KEEP_TOOLS: ReadonlySet<string> = new Set([
   'UpdateTrackedTasks',
   'ListNotes',
   'ReadNote',
+  'WriteNote',
   'SearchNotes',
+  'DeleteNote',
+  // Bot-to-bot & group chat coordination
+  'message_agent',
+  'ListAgents',
+  'ListGroupBots',
+  'ReadGroupChat',
+  'PostToGroupChat',
+  'CreateGroupChat',
+  'ManageGroupMembers',
+  // Canvas & profile/team management
+  'canvas_create',
+  'canvas_update',
+  'canvas_read',
+  'canvas_list',
+  'canvas_delete',
+  'UpdateProfile',
+  'UpdateAvatar',
+  'CreateAgent',
+  'UpdateAgent',
+  'DeleteAgent',
+  'CallUser',
+  // Active orchestration & background shell job control
+  'ManagePlan',
+  'ManageGoal',
+  'ListBackgroundJobs',
+  'ReadBackgroundJob',
+  'StopBackgroundJob',
 ]);
 
 const DOMAIN_TOOL_PREDICATES: Record<Exclude<WorkerToolDomain, 'GENERAL'>, (name: string) => boolean> = {
@@ -165,9 +264,12 @@ const DOMAIN_TOOL_PREDICATES: Record<Exclude<WorkerToolDomain, 'GENERAL'>, (name
     /^(?:WebSearch|WebFetch|browser_|oasis_|box_browser_|doc_extract|search_transcripts)/i.test(n) ||
     /(?:search|fetch|browse|web|url|link)/i.test(n),
   ADMIN_MCP: (n) =>
-    /^(?:mcp_|connector_|vault_|ListRoutines|InspectRoutine|CreateRoutine|UpdateRoutine|DeleteRoutine|ListPlugins|ListAgents|ListGroupBots|ReadGroupChat|HostSystemInfo)/i.test(
+    /^(?:mcp_|connector_|vault_|ListRoutines|InspectRoutine|CreateRoutine|UpdateRoutine|DeleteRoutine|SetRoutineEnabled|ListPlugins|ManagePlugin|request_connector_auth|proactive_schedule_hint|ListAgents|ListGroupBots|ReadGroupChat|HostSystemInfo)/i.test(
       n,
-    ) || /(?:routine|webhook|plugin|mcp|connector|calendar|mail|notion|slack|linear)/i.test(n),
+    ) ||
+    /(?:routine|webhook|plugin|mcp|connector|calendar|mail|gmail|gcal|gdrive|gdocs|gsheets|outlook|notion|slack|linear|feishu|dingtalk|wecom|telegram|discord|github|jira|confluence|asana|airtable|sqlite)/i.test(
+      n,
+    ),
 };
 
 function isUsableDecisionProvider(provider: DecisionProvider | null | undefined): provider is DecisionProvider {
@@ -496,7 +598,13 @@ export async function classifyWorkerToolDomain(params: {
 export function filterToolsForWorkerDomain(tools: ToolSpec[], domain: WorkerToolDomain): ToolSpec[] {
   if (domain === 'GENERAL') return tools;
   const matcher = DOMAIN_TOOL_PREDICATES[domain];
-  const filtered = tools.filter((t) => WORKER_CORE_KEEP_TOOLS.has(t.name) || matcher(t.name));
+  const filtered = tools.filter(
+    (t) =>
+      WORKER_CORE_KEEP_TOOLS.has(t.name) ||
+      t.source === 'connector' ||
+      t.source === 'plugin' ||
+      matcher(t.name),
+  );
   // Safety guard: if narrowing removed every domain tool (e.g. custom MCP naming), return original list.
   const hasDomainTool = filtered.some((t) => !WORKER_CORE_KEEP_TOOLS.has(t.name));
   return hasDomainTool ? filtered : tools;

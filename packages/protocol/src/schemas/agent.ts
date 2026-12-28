@@ -225,6 +225,7 @@ export function parseTolerantAgentSummary(raw: unknown): AgentSummary | null {
     lastEntry: rec.lastEntry,
     pendingAction: rec.pendingAction,
     awaitingUserResponse: rec.awaitingUserResponse ?? null,
+    ...('activeProgress' in rec ? { activeProgress: rec.activeProgress ?? null } : {}),
     ...(typeof rec.isHiddenFromSidebar === 'boolean' ? { isHiddenFromSidebar: rec.isHiddenFromSidebar } : {}),
     ...(typeof rec.notificationsEnabled === 'boolean' ? { notificationsEnabled: rec.notificationsEnabled } : {}),
     ...(typeof rec.notifyOnUpdatesEnabled === 'boolean' ? { notifyOnUpdatesEnabled: rec.notifyOnUpdatesEnabled } : {}),

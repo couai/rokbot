@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -90,10 +91,29 @@ function parseCommandString(raw: string): { command: string; args: string[] } | 
   return { command: parts[0]!, args: parts.slice(1) };
 }
 
+function resolveNearestRealPath(target: string): string {
+  let cur = path.resolve(target);
+  const suffix: string[] = [];
+  while (true) {
+    try {
+      const real = fsSync.realpathSync(cur);
+      return suffix.length > 0 ? path.join(real, ...suffix.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(target);
+      suffix.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
 function isPathInsideRoot(candidate: string, root: string): boolean {
   const absRoot = path.resolve(root);
   const absCand = path.resolve(absRoot, candidate);
-  return absCand === absRoot || absCand.startsWith(absRoot + path.sep);
+  if (absCand !== absRoot && !absCand.startsWith(absRoot + path.sep)) return false;
+  const realRoot = resolveNearestRealPath(absRoot);
+  const realCand = resolveNearestRealPath(absCand);
+  return realCand === realRoot || realCand.startsWith(realRoot + path.sep);
 }
 
 function extractTextFromContent(content: unknown): string {
@@ -542,6 +562,11 @@ export class AcpAgentClient {
       }
       try {
         const abs = path.resolve(this.opts.cwd, rel);
+        const stat = await fs.stat(abs);
+        if (stat.size > 5 * 1024 * 1024) {
+          this.sendRaw({ jsonrpc: '2.0', id, error: { code: -32602, message: 'File exceeds 5 MiB read limit' } });
+          return;
+        }
         const content = await fs.readFile(abs, 'utf8');
         this.sendRaw({ jsonrpc: '2.0', id, result: { content } });
       } catch (err) {
@@ -560,8 +585,27 @@ export class AcpAgentClient {
         this.sendRaw({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Path outside workspace root' } });
         return;
       }
+      if (this.opts.permissionMode !== 'fullAccess') {
+        const approvalId = `acp-write-${++this.approvalCounter}-${Date.now()}`;
+        const decision = await this.opts.callbacks.onApprovalRequest({
+          id: approvalId,
+          kind: 'file_change',
+          title: `Write file: ${rel}`,
+          detail: `ACP agent requested fs/write_text_file on ${rel}`,
+          filePath: path.resolve(this.opts.cwd, rel),
+          cwd: this.opts.cwd,
+        });
+        if (decision === 'decline') {
+          this.sendRaw({ jsonrpc: '2.0', id, error: { code: -32001, message: 'File write declined by user' } });
+          return;
+        }
+      }
       try {
         const abs = path.resolve(this.opts.cwd, rel);
+        if (!isPathInsideRoot(abs, this.opts.cwd)) {
+          this.sendRaw({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Path outside workspace root' } });
+          return;
+        }
         await fs.mkdir(path.dirname(abs), { recursive: true });
         await fs.writeFile(abs, String(params.content ?? ''), 'utf8');
         this.sendRaw({ jsonrpc: '2.0', id, result: null });

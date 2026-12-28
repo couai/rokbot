@@ -193,4 +193,183 @@ struct Perf60FpsTests {
         #expect(session.home.agent(for: "bot-send")?.hasUnread == false)
         #expect(session.home.agent(for: "bot-send")?.unreadCount == 0)
     }
+
+    @Test("ModelSummaryProfile.effortLabel supports none, ultra, and persistent")
+    func effortLabelsExtended() {
+        #expect(!ModelSummaryProfile.effortLabel("none").isEmpty)
+        #expect(!ModelSummaryProfile.effortLabel("ultra").isEmpty)
+        #expect(!ModelSummaryProfile.effortLabel("persistent").isEmpty)
+    }
+
+    @Test("mergeTranscriptEventIntoCache skips SQLite saveTail while streaming and persists on finalization")
+    @MainActor
+    func mergeTranscriptCacheSkipsStreamingDiskWrites() async throws {
+        let (session, store) = try makeSession()
+        let profile = HostProfile(gatewayUrl: "http://127.0.0.1:18990", deviceId: "dev-1", user: nil)
+        session.setHostProfileForTesting(profile)
+        let hostId = profile.hostId
+
+        let streamEv1 = HostSSEEvent(
+            id: "s1",
+            event: nil,
+            channel: "transcript",
+            payload: [
+                "type": .string("appended"),
+                "agentId": .string("bot-stream"),
+                "entry": .object([
+                    "id": .string("reply-1"),
+                    "kind": .string("send-message"),
+                    "streaming": .bool(true),
+                    "timestampMs": .number(1000),
+                    "seq": .number(1),
+                    "message": .object(["type": .string("text"), "content": .string("Hel")]),
+                ]),
+            ],
+            rawData: ""
+        )
+        session.mergeTranscriptEventIntoCache(streamEv1)
+        #expect(session.cachedTranscriptTail(for: "bot-stream")?.last?.content == "Hel")
+        try await Task.sleep(nanoseconds: 80_000_000)
+        // Must NOT have written streaming partial entry to SQLite yet.
+        let diskWhileStreaming = await store.loadTail(hostId: hostId, agentId: "bot-stream")
+        #expect(diskWhileStreaming.isEmpty)
+
+        let streamEv2 = HostSSEEvent(
+            id: "s2",
+            event: nil,
+            channel: "transcript",
+            payload: [
+                "type": .string("updated"),
+                "agentId": .string("bot-stream"),
+                "entry": .object([
+                    "id": .string("reply-1"),
+                    "kind": .string("send-message"),
+                    "streaming": .bool(true),
+                    "timestampMs": .number(1000),
+                    "seq": .number(1),
+                    "message": .object(["type": .string("text"), "content": .string("Hello world")]),
+                ]),
+            ],
+            rawData: ""
+        )
+        session.mergeTranscriptEventIntoCache(streamEv2)
+        #expect(session.cachedTranscriptTail(for: "bot-stream")?.last?.content == "Hello world")
+
+        let finalEv = HostSSEEvent(
+            id: "s3",
+            event: nil,
+            channel: "transcript",
+            payload: [
+                "type": .string("updated"),
+                "agentId": .string("bot-stream"),
+                "entry": .object([
+                    "id": .string("reply-1"),
+                    "kind": .string("send-message"),
+                    "streaming": .bool(false),
+                    "timestampMs": .number(1000),
+                    "seq": .number(1),
+                    "message": .object(["type": .string("text"), "content": .string("Hello world!")]),
+                ]),
+            ],
+            rawData: ""
+        )
+        session.mergeTranscriptEventIntoCache(finalEv)
+        let cachedAfterFinal = session.cachedTranscriptTail(for: "bot-stream")
+        #expect(cachedAfterFinal?.last?.content == "Hello world!")
+        #expect(cachedAfterFinal?.last?.isStreaming == false)
+        var diskAfterFinal: [TranscriptEntry] = []
+        for _ in 0..<40 {
+            diskAfterFinal = await store.loadTail(hostId: hostId, agentId: "bot-stream")
+            if !diskAfterFinal.isEmpty { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        #expect(diskAfterFinal.last?.content == "Hello world!")
+        #expect(diskAfterFinal.last?.isStreaming == false)
+    }
+
+    @Test("SSEStreamClient chunked reader decodes multi-chunk split UTF-8 lines and blank-line event delimiters")
+    func sseChunkedReaderHandlesSplitUTF8AndDelimiters() async throws {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [SplitChunkSSEURLProtocol.self]
+        let urlSession = URLSession(configuration: cfg)
+
+        let sse = SSEStreamClient(
+            baseURL: URL(string: "http://127.0.0.1:18996")!,
+            token: "tok",
+            path: "/events",
+            silenceTimeoutSeconds: 10,
+            headerTimeoutSeconds: 5,
+            session: urlSession
+        )
+
+        final class Collector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var events: [HostSSEEvent] = []
+            func append(_ e: HostSSEEvent) {
+                lock.lock()
+                events.append(e)
+                lock.unlock()
+            }
+            func all() -> [HostSSEEvent] {
+                lock.lock()
+                defer { lock.unlock() }
+                return events
+            }
+        }
+        let collector = Collector()
+
+        await sse.setHandlers(
+            onEvent: { ev in
+                collector.append(ev)
+            },
+            onState: { _ in },
+            onUnauthorized: { }
+        )
+
+        await sse.start()
+        for _ in 0..<50 {
+            if collector.all().count >= 2 { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        await sse.stop()
+
+        let received = collector.all()
+        #expect(received.count >= 2)
+        #expect(received[0].channel == "transcript")
+        #expect(received[0].payload["text"]?.text == "你好世界🚀")
+        #expect(received[1].channel == "ping")
+    }
+}
+
+private final class SplitChunkSSEURLProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url,
+              let resp = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "text/event-stream"]
+              ) else { return }
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+
+        let fullPayload = Data(
+            "id: 1\r\ndata: {\"channel\":\"transcript\",\"payload\":{\"text\":\"你好世界🚀\"}}\r\n\r\n"
+                .appending(":heartbeat\n\nid: 2\ndata: {\"channel\":\"ping\",\"payload\":{}}\n\n")
+                .utf8
+        )
+        // Split right through multi-byte UTF-8 and CRLF delimiters.
+        let chunkSize = 7
+        var offset = 0
+        while offset < fullPayload.count {
+            let end = min(offset + chunkSize, fullPayload.count)
+            client?.urlProtocol(self, didLoad: fullPayload.subdata(in: offset..<end))
+            offset = end
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

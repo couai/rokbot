@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ForeverBoxStatusResponse } from '@rokbot/protocol';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
 import { getDesktopBridge, isMacDesktopFrameless, isWindowsDesktopOverlay } from '@/transport/desktop-bridge';
 import { useRosterStore } from '@/stores/roster-store';
@@ -1003,7 +1004,7 @@ export const CloudComputerModal: React.FC = () => {
   const handleCopyRemoteClipboard = async () => {
     if (!remoteClipboard) return;
     try {
-      await navigator.clipboard?.writeText(remoteClipboard);
+      await copyTextToClipboard(remoteClipboard);
       pushToast(bi('已复制远程剪贴板到本机', 'Copied remote clipboard locally', lang), 'success');
     } catch {
       setClipboardText(remoteClipboard);

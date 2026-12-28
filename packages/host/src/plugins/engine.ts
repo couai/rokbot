@@ -1048,6 +1048,18 @@ export class PluginEngine {
 
     workbenchTabs.sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
 
+    const mountedPlugins = enabledPlugins.map((p) => ({
+      id: p.id,
+      mountPrefix: p.id === 'coding-workbench' || p.id === 'agy-remote' ? `/plugins/${p.id}` : `/plugin-ui/${encodeURIComponent(p.id)}`,
+      hasUi: Boolean(p.hasUi),
+      capabilities: {
+        workbenchTabs: (p.manifest?.ui?.workbenchTabs?.length ?? 0) > 0,
+        deepLinks: this.collectPluginDeepLinks(p).length > 0,
+        tools: (p.manifest?.tools?.length ?? 0) > 0,
+        slashCommands: (p.manifest?.slashCommands?.length ?? 0) > 0,
+      },
+    }));
+
     return {
       ok: true,
       themeTokens,
@@ -1057,7 +1069,8 @@ export class PluginEngine {
       slashCommands,
       tools,
       plugins: enabledPlugins,
-    };
+      mountedPlugins,
+    } as PluginRuntimePayload;
   }
 
   getEffectiveUserPlugins(): Array<{

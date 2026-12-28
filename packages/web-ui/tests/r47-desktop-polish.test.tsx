@@ -85,8 +85,15 @@ describe('R47 desktop chat parity, images, sidebar drag-collapse, and token abbr
     });
   });
 
+  const originalInnerWidth = window.innerWidth;
+
   afterEach(() => {
     cleanup();
+    Object.defineProperty(window, 'innerWidth', {
+      writable: true,
+      configurable: true,
+      value: originalInnerWidth,
+    });
   });
 
   it('extractEntryAttachments handles legacy Host direct send-message images, singular image, selectedImages, and plain web url skip', () => {
@@ -223,5 +230,66 @@ describe('R47 desktop chat parity, images, sidebar drag-collapse, and token abbr
     fireEvent.mouseMove(window, { clientX: 290 });
     fireEvent.mouseUp(window);
     expect(screen.getByTestId('sidebar')).toBeInTheDocument();
+    expect(screen.getByTestId('workspace-chat-column').className).toContain('min-w-[424px]');
+  });
+
+  it('keeps sidebar resize handle usable at 900px (< 1024px) for resize, drag-collapse, and double-click toggle (#475)', () => {
+    Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 900 });
+    vi.spyOn(api, 'listAgents').mockResolvedValue(useRosterStore.getState().agents);
+    vi.spyOn(api, 'getHostSettings').mockResolvedValue(useSessionStore.getState().hostSettings);
+
+    render(<WorkspacePage />);
+    const pane = screen.getByTestId('sidebar-pane');
+    const handle = screen.getByTestId('sidebar-resize-handle');
+    expect(pane.style.width).toBe('280px');
+
+    fireEvent.mouseDown(handle, { clientX: 280 });
+    fireEvent.mouseMove(window, { clientX: 330 });
+    fireEvent.mouseUp(window);
+    expect(useUiStore.getState().sidebarWidth).toBe(330);
+    expect(pane.style.width).toBe('330px');
+
+    fireEvent.mouseDown(handle, { clientX: 330 });
+    fireEvent.mouseMove(window, { clientX: 120 });
+    fireEvent.mouseUp(window);
+    expect(screen.getByTestId('sidebar-collapsed-rail')).toBeInTheDocument();
+
+    fireEvent.doubleClick(handle);
+    expect(screen.getByTestId('sidebar')).toBeInTheDocument();
+  });
+
+  it('clamps rendered and dragged sidebar width at 700px without overwriting stored width on render (#475)', () => {
+    Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 700 });
+    useUiStore.setState({ sidebarWidth: 340, sidebarCollapsed: false });
+    vi.spyOn(api, 'listAgents').mockResolvedValue(useRosterStore.getState().agents);
+    vi.spyOn(api, 'getHostSettings').mockResolvedValue(useSessionStore.getState().hostSettings);
+
+    render(<WorkspacePage />);
+    const pane = screen.getByTestId('sidebar-pane');
+    const handle = screen.getByTestId('sidebar-resize-handle');
+    // 700 - 424 = 276px max allowed rendered width; stored width stays 340 until user drags.
+    expect(pane.style.width).toBe('276px');
+    expect(useUiStore.getState().sidebarWidth).toBe(340);
+
+    fireEvent.mouseDown(handle, { clientX: 276 });
+    fireEvent.mouseMove(window, { clientX: 400 });
+    fireEvent.mouseUp(window);
+    expect(useUiStore.getState().sidebarWidth).toBe(276);
+    expect(pane.style.width).toBe('276px');
+  });
+
+  it('clamps sidebar width to 220px floor at 620px while keeping resize handle visible (#475)', () => {
+    Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 620 });
+    useUiStore.setState({ sidebarWidth: 280, sidebarCollapsed: false });
+    vi.spyOn(api, 'listAgents').mockResolvedValue(useRosterStore.getState().agents);
+    vi.spyOn(api, 'getHostSettings').mockResolvedValue(useSessionStore.getState().hostSettings);
+
+    render(<WorkspacePage />);
+    const pane = screen.getByTestId('sidebar-pane');
+    expect(screen.getByTestId('sidebar-resize-handle')).toBeInTheDocument();
+    expect(pane.style.width).toBe('220px');
+    expect(useUiStore.getState().sidebarWidth).toBe(280);
+    expect(screen.getByTestId('workspace-chat-column').className).toContain('min-w-0');
+    expect(screen.getByTestId('workspace-chat-column').className).not.toContain('min-w-[424px]');
   });
 });

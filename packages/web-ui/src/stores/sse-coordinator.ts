@@ -632,6 +632,21 @@ export function startRealtimeSync(): Unsub {
         default: {
           const rawChannel = (env as { channel?: string }).channel;
           if (rawChannel === 'task-progress') {
+            const p = ((env as { payload?: unknown }).payload ?? {}) as {
+              agentId?: unknown;
+              snapshot?: { activeProgress?: unknown } | unknown;
+              activeProgress?: unknown;
+            };
+            const agentId = typeof p.agentId === 'string' ? p.agentId : '';
+            const snap = p.snapshot && typeof p.snapshot === 'object' ? (p.snapshot as Record<string, unknown>) : null;
+            const nextProgress = snap && 'activeProgress' in snap ? snap.activeProgress : p.activeProgress;
+            if (agentId && (nextProgress !== undefined)) {
+              useRosterStore.setState((s) => ({
+                agents: s.agents.map((a) =>
+                  a.id === agentId ? { ...a, activeProgress: (nextProgress ?? null) as typeof a.activeProgress } : a,
+                ),
+              }));
+            }
             useUiStore.getState().bumpTaskProgressRevision();
           } else if (rawChannel === 'notifications-read') {
             useSessionStore.getState().clearUnreadNotifications();

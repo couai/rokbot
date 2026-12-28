@@ -12,6 +12,7 @@ import {
 import type { ConnectorCatalogItem } from '@rokbot/protocol';
 import { Modal } from '@/components/common/Modal';
 import { RokBotSelect } from '@/components/common/RokBotSelect';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
 import { launchConnectorOAuthFlow } from '@/lib/oauth-flow';
 import { isAdminAccount } from '@/lib/permissions';
@@ -182,7 +183,7 @@ export const ConnectorAuthModal: React.FC<ConnectorAuthModalProps> = ({
 
   const copyText = async (key: string, value: string) => {
     try {
-      await navigator.clipboard.writeText(value);
+      await copyTextToClipboard(value);
       setCopiedKey(key);
       setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
       pushToast(bi('已复制', 'Copied', lang), 'success');

@@ -46,6 +46,8 @@ export interface PendingWorkEntry {
   lastSeenAtMs: number;
   toolCallCount?: number;
   lastActivity?: string;
+  /** Worker is blocked waiting for the user to settle an interactive approval card. */
+  awaitingApproval?: boolean;
   interruptedAtMs?: number;
   interruptedReason?: string;
   stallNotices?: number;
@@ -367,7 +369,7 @@ export class PendingWorkLedger {
   updateSubagentProgress(
     agentId: string,
     workId: string,
-    update: { lastActivity?: string; toolCallCount?: number },
+    update: { lastActivity?: string; toolCallCount?: number; awaitingApproval?: boolean },
     now = Date.now(),
   ): void {
     const key = workKey(agentId, 'subagent', workId);
@@ -379,6 +381,7 @@ export class PendingWorkLedger {
       lastSeenAtMs: now,
       ...(update.lastActivity !== undefined ? { lastActivity: clip(update.lastActivity, 600) } : {}),
       ...(update.toolCallCount !== undefined ? { toolCallCount: update.toolCallCount } : {}),
+      ...(update.awaitingApproval !== undefined ? { awaitingApproval: update.awaitingApproval } : {}),
     });
     this.flush();
   }
@@ -468,6 +471,8 @@ export class BackgroundWorkWatchdog {
     let noticed = 0;
     for (const entry of this.ledger.listLiveWork()) {
       if (entry.kind === 'turn') continue;
+      // Approval waits can last up to the 30-minute card TTL; they are not a stalled worker.
+      if (entry.awaitingApproval) continue;
       if ((entry.stallNotices ?? 0) >= this.maxStallNotices) continue;
       if (entry.nextStallNoticeAtMs && now < entry.nextStallNoticeAtMs) continue;
       const idleMs = Math.max(0, now - (entry.lastProgressAtMs || entry.startedAtMs || now));

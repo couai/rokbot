@@ -16,8 +16,10 @@ import type {
   ToolCallTranscriptEntry,
   ToolResultTranscriptEntry,
 } from '@rokbot/protocol';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi, formatExactClock } from '@/lib/i18n';
 import { useSessionStore } from '@/stores/session-store';
+import { useUiStore } from '@/stores/ui-store';
 
 interface ToolDetailDrawerProps {
   toolCall: ToolCallTranscriptEntry | null;
@@ -81,11 +83,11 @@ export const ToolDetailDrawer: React.FC<ToolDetailDrawerProps> = ({
 
   const copyText = async (key: 'input' | 'cmd' | 'output', text: string) => {
     try {
-      await navigator.clipboard?.writeText(text);
+      await copyTextToClipboard(text);
       setCopiedKey(key);
       setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1400);
     } catch {
-      // ignore
+      useUiStore.getState().pushToast(bi('复制失败', 'Copy failed', lang), 'danger');
     }
   };
 

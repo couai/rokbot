@@ -6,7 +6,7 @@
  * and `claudeTraits` in `host/runtime/anthropic-messages.mjs`.
  */
 
-export const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+export const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
 export type ReasoningEffort = (typeof EFFORTS)[number];
 
 /** An explicit effort level; `'default'` and `'auto'` mean let the model decide. */
@@ -84,7 +84,7 @@ export function supportedClaudeEffort(
   efforts: readonly ReasoningEffort[],
 ): ReasoningEffort | undefined {
   if (!level || efforts.length === 0) return undefined;
-  const order: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+  const order: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
   let index = order.indexOf(level === 'minimal' ? 'low' : level);
   while (index >= 0 && !efforts.includes(order[index]!)) index--;
   return index >= 0 ? order[index] : efforts[0];
@@ -428,9 +428,16 @@ export function effortLevels(model: string): ReasoningEffort[] {
     ];
   }
   if (/^o[134](?:-|$)/.test(id)) return ['low', 'medium', 'high'];
+  if (/^gpt-6\.3(?:-|$)/.test(id)) return ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
+  if (/^gpt-6(?:\.\d+)?(?:-|$)/.test(id)) return ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+  if (/^gpt-5\.[6-9](?:-|$)/.test(id)) return ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
   if (/^gpt-5(?:-mini|-nano)?$/.test(id)) return ['minimal', 'low', 'medium', 'high'];
   if (/^gpt-5\.1/.test(id)) return ['none', 'low', 'medium', 'high'];
-  if (/^gpt-5\.[2-9]/.test(id)) return ['none', 'low', 'medium', 'high', 'xhigh'];
+  if (/^gpt-5\.[2-5]/.test(id)) return ['none', 'low', 'medium', 'high', 'xhigh'];
+  if (/^gemini-2\.5-pro(?:-|$)/.test(id)) return ['low', 'medium', 'high'];
+  if (/^gemini-2\.5-flash(?:-|$)/.test(id)) return ['none', 'low', 'medium', 'high'];
+  if (/^gemini-[34](?:\.\d+)?(?:-|$)/.test(id)) return ['minimal', 'low', 'medium', 'high'];
+  if (/^(?:qwen-?[34]|qwq)(?:-|$)/.test(id)) return ['none', 'low', 'medium', 'high'];
   if (/^grok-4/.test(id)) return ['minimal', 'low', 'medium', 'high', 'xhigh'];
   return [];
 }

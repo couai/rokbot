@@ -21,7 +21,8 @@ export function canonicalJsonStringify(value: unknown): string {
 export function sortToolsDeterministically(tools: readonly ToolSpec[]): ToolSpec[] {
   return tools
     .map((t) => ({
-      ...t,
+      name: t.name,
+      description: t.description,
       parameters: canonicalizeJson(t.parameters) as Record<string, unknown>,
     }))
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -31,25 +32,57 @@ export function sortToolsDeterministically(tools: readonly ToolSpec[]): ToolSpec
  * Derive a stable prompt-cache routing key bound to the conversation/agent when metadata carries `agentId`,
  * falling back to hashing the first user message when called without session metadata.
  */
+function buildSessionScopeTuple(
+  model: string,
+  instructions: string | undefined,
+  inputFirstUser: unknown,
+  metadata?: Record<string, unknown>,
+): unknown[] {
+  const agentId = typeof metadata?.agentId === 'string' ? metadata.agentId.trim() : '';
+  if (agentId) {
+    const botId = typeof metadata?.botId === 'string' ? metadata.botId : '';
+    const mode = metadata?.voiceCall ? 'voice' : 'chat';
+    const subagentId = typeof metadata?.subagentId === 'string' ? metadata.subagentId.trim() : '';
+    return subagentId
+      ? [model, agentId, botId, mode, subagentId, instructions ?? '']
+      : [model, agentId, botId, mode, instructions ?? ''];
+  }
+  return [model, instructions ?? '', inputFirstUser ?? null];
+}
+
 export function computeSessionPromptCacheKey(
   model: string,
   instructions: string | undefined,
   inputFirstUser: unknown,
   metadata?: Record<string, unknown>,
 ): string {
-  const agentId = typeof metadata?.agentId === 'string' ? metadata.agentId.trim() : '';
-  if (agentId) {
-    const botId = typeof metadata?.botId === 'string' ? metadata.botId : '';
-    const mode = metadata?.voiceCall ? 'voice' : 'chat';
-    return createHash('sha256')
-      .update(JSON.stringify([model, agentId, botId, mode, instructions ?? '']))
-      .digest('hex')
-      .slice(0, 48);
-  }
   return createHash('sha256')
-    .update(JSON.stringify([model, instructions ?? '', inputFirstUser ?? null]))
+    .update(JSON.stringify(buildSessionScopeTuple(model, instructions, inputFirstUser, metadata)))
     .digest('hex')
     .slice(0, 48);
+}
+
+/**
+ * Derive a deterministic RFC-4122 UUID v4-formatted session ID for Codex backend affinity
+ * (`session-id` / `session_id` / `prompt_cache_key`), matching Codex CLI's UUID ThreadId format.
+ */
+export function computeCodexSessionId(
+  model: string,
+  instructions: string | undefined,
+  inputFirstUser: unknown,
+  metadata?: Record<string, unknown>,
+): string {
+  const buf = Buffer.from(
+    createHash('sha256')
+      .update(JSON.stringify(buildSessionScopeTuple(model, instructions, inputFirstUser, metadata)))
+      .digest()
+      .subarray(0, 16),
+  );
+  // Set RFC-4122 version 4 and variant 10xx bits for strict UUID validators.
+  buf[6] = (buf[6]! & 0x0f) | 0x40;
+  buf[8] = (buf[8]! & 0x3f) | 0x80;
+  const hex = buf.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
 export function isLoopbackBaseUrl(baseUrl: string): boolean {

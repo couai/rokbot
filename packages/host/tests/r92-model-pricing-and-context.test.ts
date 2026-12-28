@@ -165,6 +165,41 @@ describe('r92: default model pricing (Magpie/models.dev) & fast active-model con
     expect(Math.abs((cost ?? 0) - 0.156)).toBeLessThan(1e-9);
   });
 
+  it('treats the legacy Host "auto" value 0 as unset instead of a 0-token window', () => {
+    const db = new HostDatabase(makeTmpDir('r92-auto-window-'));
+    try {
+      const router = new ModelRouter(db);
+      const limitsFor = (limits: Record<string, unknown>) => {
+        router.updateConfig({
+          version: 1,
+          providers: [
+            { id: 'prov', name: 'P', apiFormat: 'openai', baseUrl: 'https://llm.example/v1', apiKey: 'sk-test-key' },
+          ],
+          profiles: [{ id: 'prof', name: 'm', providerId: 'prov', model: 'custom-model', ...limits }],
+          defaultRoute: { profileId: 'prof', effort: 'default', fallbacks: [] },
+          botRoutes: {},
+          scenarioRoutes: {},
+        });
+        const cand = router.resolveCandidates('bot-1', 'subagent')[0]!;
+        const listed = router.listCatalog().models.find((m) => m.id === 'custom-model')!;
+        const pick = (x: { contextWindowTokens: number; summaryThresholdTokens: number }) => [
+          x.contextWindowTokens,
+          x.summaryThresholdTokens,
+        ];
+        expect(pick(listed)).toEqual(pick(cand));
+        return pick(cand);
+      };
+
+      expect(limitsFor({ contextWindowTokens: 0, summaryThresholdTokens: 0, contextMode: 'auto' })).toEqual([128_000, 96_000]);
+      expect(limitsFor({ contextWindowTokens: 0, summaryThresholdTokens: 0 })).toEqual([128_000, 96_000]);
+      // An explicit window with threshold 0 still means "no automatic summary".
+      expect(limitsFor({ contextWindowTokens: 200_000, summaryThresholdTokens: 0, contextMode: 'manual' })).toEqual([200_000, 0]);
+      expect(limitsFor({ contextWindowTokens: 200_000, summaryThresholdTokens: 150_000 })).toEqual([200_000, 150_000]);
+    } finally {
+      db.close();
+    }
+  });
+
   it('auto-populates pricing, exports usage-prices.json, supports updateProfileQuick, and prices null-cost rows', () => {
     const tmpDir = makeTmpDir('r92-router-');
     const prevEnv = process.env.ROKBOT_DISABLE_MODELS_DEV_SYNC;

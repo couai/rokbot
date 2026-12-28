@@ -157,7 +157,7 @@ describe('r74 workbench, deep-link, drag guard & streaming dictation', () => {
       await waitFor(() => {
         expect(postMessageSpy).toHaveBeenCalledWith(
           { type: 'rokbot:theme', theme: 'dark', lang: 'en' },
-          '*',
+          'https://host.rokbot.test',
         );
       });
       // Theme/language change must NOT reload the iframe or re-issue ticket

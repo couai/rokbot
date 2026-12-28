@@ -286,7 +286,13 @@ object HostEventDecoder {
             "task-progress" -> {
                 val obj = payload as? JsonObject ?: return null
                 val agentId = obj["agentId"]?.jsonPrimitive?.contentOrNull ?: return null
-                val snap = obj["snapshot"]?.let {
+                val rawSnap = obj["snapshot"]
+                val progressEl = when {
+                    rawSnap is JsonObject && rawSnap.containsKey("activeProgress") -> rawSnap["activeProgress"]
+                    rawSnap != null -> rawSnap
+                    else -> obj["activeProgress"]
+                }
+                val snap = progressEl?.takeUnless { it is JsonNull }?.let {
                     runCatching { json.decodeFromJsonElement<ActiveProgress>(it) }.getOrNull()
                 }
                 HostEvent.TaskProgressUpdated(agentId, snap)

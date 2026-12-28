@@ -116,6 +116,10 @@ describe('Admin UI (/admin/) cleanroom console', () => {
     expect(ADMIN_HTML).not.toContain('newWebhookForm');
     expect(ADMIN_HTML).toContain('/model/oauth/catalog');
     expect(ADMIN_HTML).toContain('oauthOnboardingPanel');
+    expect(ADMIN_HTML).toContain('boxHostWorkspaceIsolation');
+    expect(ADMIN_HTML).toContain('data-edit-bot-ws');
+    expect(ADMIN_HTML).toContain('botWorkspaceDirs');
+    expect(ADMIN_HTML).toContain('opsOpenBotWorkspaceModal');
     expect(ADMIN_HTML).toContain('/web/');
     // Custom non-native controls & sidebar button layout polish
     expect(ADMIN_HTML).toContain('enhanceCustomSelects');

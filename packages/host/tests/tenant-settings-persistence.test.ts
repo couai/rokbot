@@ -45,9 +45,21 @@ describe('Admin /admin/api/tenant-settings persistence across global defaults & 
     expect(body1.userTimeZone).toBe('Asia/Shanghai');
     expect(body1.timeZone).toBe('Asia/Shanghai');
     expect(body1.suggestions?.enabled).toBe(true);
-    expect(body1.dualBrainFrontdesk).toBe(true);
+    expect(body1.dualBrainFrontdesk).toBe(false);
+    expect(server.kernel.isDualBrainFrontdeskEnabled(admin.id)).toBe(false);
+    expect(server.kernel.isDualBrainFrontdeskEnabled(member.id)).toBe(false);
 
     // 2. PUT updates global userTimeZone, localToolPermission, global notifications, suggestions scope, and dualBrainFrontdesk
+    const putOnRes = await fetch(`${server.url}/admin/api/tenant-settings`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ dualBrainFrontdesk: true }),
+    });
+    expect(putOnRes.status).toBe(200);
+    expect(((await putOnRes.json()) as Record<string, any>).dualBrainFrontdesk).toBe(true);
+    expect(server.kernel.isDualBrainFrontdeskEnabled(admin.id)).toBe(true);
+    expect(server.kernel.isDualBrainFrontdeskEnabled(member.id)).toBe(true);
+
     const putOffRes = await fetch(`${server.url}/admin/api/tenant-settings`, {
       method: 'PUT',
       headers,

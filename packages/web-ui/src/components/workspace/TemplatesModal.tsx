@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { RokBotSelect } from '@/components/common/RokBotSelect';
 import { Copy, Download, Loader2, Share2, Sparkles, Upload } from 'lucide-react';
 import type { BotTemplate } from '@rokbot/protocol';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
 import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
@@ -104,10 +105,9 @@ export const TemplatesModal: React.FC = () => {
   const copyShareLink = (tmpl: BotTemplate) => {
     const sharePayload = JSON.stringify(tmpl);
     const shareUrl = `rokbot://template/import?data=${encodeURIComponent(sharePayload)}`;
-    if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      void navigator.clipboard.writeText(shareUrl);
-    }
-    pushToast(bi('已复制分享链接', 'Copied share link', lang), 'success');
+    void copyTextToClipboard(shareUrl)
+      .then(() => pushToast(bi('已复制分享链接', 'Copied share link', lang), 'success'))
+      .catch(() => pushToast(bi('复制失败', 'Copy failed', lang), 'danger'));
   };
 
   return (
@@ -117,7 +117,7 @@ export const TemplatesModal: React.FC = () => {
       title={bi('Bot 模板库 (导入 / 导出)', 'Bot Templates (Export / Import)', lang)}
       maxWidthClass="max-w-xl"
     >
-      <div data-testid="templates-modal" className="space-y-4">
+      <div data-testid="templates-modal" className="p-4 space-y-4">
         <form
           onSubmit={handleExport}
           className="p-3.5 rounded-[14px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-surface-2)]/50 space-y-2.5"

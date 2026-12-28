@@ -510,6 +510,12 @@ const CANCEL_OR_REDIRECT_ZH_RE =
 const CANCEL_OR_REDIRECT_EN_RE =
   /^(?:stop|cancel|abort|halt|kill it|stop searching|stop scanning|stop that|skip that|skip this step|never ?mind|try another way|try a faster way|switch approach|just test it)(?:[,.\s!?].*)?$/i;
 
+const PURE_STOP_ONLY_ZH_RE =
+  /^(?:停|停止|停下|停下来|停一下|停一停|先停一下|暂停|先停|别扫了|别搜了|别找了|别查了|别跑了|不用查了|不用找了|不用扫了|取消|中止|终止|打断|别弄了|算了)[，,。.！!？?\s]*$/i;
+
+const PURE_STOP_ONLY_EN_RE =
+  /^(?:stop|cancel|abort|halt|kill it|stop searching|stop scanning|stop that|never ?mind)[,.\s!?]*$/i;
+
 /**
  * Deterministic zero-LLM detector for explicit stop/cancel/redirect directives that should
  * abort a hanging tool immediately rather than waiting for its timeout.
@@ -518,6 +524,16 @@ export function isCancelOrRedirectToolMessage(text: string): boolean {
   const s = String(text ?? '').trim();
   if (!s || s.length > 64) return false;
   return CANCEL_OR_REDIRECT_ZH_RE.test(s) || CANCEL_OR_REDIRECT_EN_RE.test(s);
+}
+
+/**
+ * Deterministic detector for standalone stop/cancel messages with NO follow-up pivot instruction.
+ * Returns false for redirect phrases like "停一下，改成查 B" or "stop and run tests instead".
+ */
+export function isPureStopOnlyMessage(text: string): boolean {
+  const s = String(text ?? '').trim();
+  if (!s || s.length > 32) return false;
+  return PURE_STOP_ONLY_ZH_RE.test(s) || PURE_STOP_ONLY_EN_RE.test(s);
 }
 
 export function formatLiveStatusReply(

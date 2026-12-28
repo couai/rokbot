@@ -5,12 +5,15 @@ export type ApiFormat = z.infer<typeof ApiFormatSchema>;
 
 export const EffortLevelSchema = z.enum([
   'default',
+  'none',
   'minimal',
   'low',
   'medium',
   'high',
   'xhigh',
   'max',
+  'ultra',
+  'persistent',
   'auto',
 ]);
 export type EffortLevel = z.infer<typeof EffortLevelSchema>;

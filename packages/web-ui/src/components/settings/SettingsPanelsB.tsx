@@ -37,6 +37,7 @@ import type {
   SuggestionsSettings,
 } from '@rokbot/protocol';
 import { compareSemver, isNewerSemver, WEB_UI_VERSION } from '@/lib/app-version';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi, type Lang } from '@/lib/i18n';
 import { isAdminAccount, isMemberAccount } from '@/lib/permissions';
 import { useSessionStore } from '@/stores/session-store';
@@ -2544,8 +2545,7 @@ export const MigrateSettingsPanel: React.FC = () => {
   }, []);
 
   const copyText = (text: string, label: string) => {
-    void navigator.clipboard
-      ?.writeText(text)
+    void copyTextToClipboard(text)
       .then(() => pushToast(bi(`已复制${label}`, `Copied ${label}`, lang), 'success'))
       .catch(() => pushToast(bi('复制失败', 'Copy failed', lang), 'danger'));
   };

@@ -766,13 +766,18 @@ fun AudioWaveformBubble(
             }
             loading = true
             val wasWaiting = waitingForSynthesis
-            waitingForSynthesis = false
             if (wasWaiting) {
                 AudioBubbleCoordinator.activate(memoKey)
             }
-            loadOrSynthesizeAudio()
-            if (streamSpec == null) {
-                AudioBubbleCoordinator.pauseActive(memoKey)
+            try {
+                loadOrSynthesizeAudio()
+                if (streamSpec == null) {
+                    AudioBubbleCoordinator.pauseActive(memoKey)
+                }
+            } finally {
+                if (wasWaiting) {
+                    waitingForSynthesis = false
+                }
             }
         }
     }

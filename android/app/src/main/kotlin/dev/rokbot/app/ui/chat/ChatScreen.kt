@@ -1400,8 +1400,8 @@ fun ChatScreen(
         focusComposerIme()
     }
 
-    // Load top task progress snapshot when the top popover opens OR when activeProgress reports background work
-    LaunchedEffect(showTaskProgressPopover, agentId, agent.activeProgress) {
+    // Load top task progress snapshot when the top popover opens OR when activeProgress toggles on/off
+    LaunchedEffect(showTaskProgressPopover, agentId, agent.activeProgress != null) {
         if (showTaskProgressPopover || agent.activeProgress != null) {
             if (showTaskProgressPopover && taskProgressSnapshot == null) loadingTaskProgress = true
             val snap = withContext(Dispatchers.IO) {
@@ -1416,12 +1416,12 @@ fun ChatScreen(
     }
 
     // Desktop-parity SessionProjection polling for the bottom-left activity popover (3s interval, ZERO loading flicker)
-    LaunchedEffect(showActivityPopover, agentId, isRunning, agent.activeProgress) {
+    LaunchedEffect(showActivityPopover, agentId, isRunning, agent.activeProgress != null) {
         if (!showActivityPopover) return@LaunchedEffect
-        val bgCount = countActiveBackgroundWorkers(agent.activeProgress)
         while (isActive) {
             val proj = repository.api.getSessionProjection(agentId)
             if (proj != null) sessionProjection = proj
+            val bgCount = countActiveBackgroundWorkers(agent.activeProgress)
             if (!isRunning && bgCount == 0 && proj?.status?.isRunning != true) break
             delay(3000L)
         }

@@ -324,7 +324,11 @@ describe('Memory v2: schema, extraction, flush, Auto Dream, PromptAssembler, pro
       content: 'The release target date is 2027-01-15 for RokBot v2.0',
     } as never);
     await ctx.server.kernel.memoryExtractor.flushBeforeCompaction(ctx.agentId);
-    expect(spy).toHaveBeenCalledWith(ctx.agentId, { force: true, source: 'pre_compaction' });
+    expect(spy).toHaveBeenCalledWith(ctx.agentId, {
+      force: true,
+      source: 'pre_compaction',
+      signal: expect.any(AbortSignal),
+    });
     const saved = ctx.server.db.listMemoryItems({ owners: [{ scope: 'agent', ownerId: ctx.agentId }], status: 'active' });
     expect(saved.some((i) => i.content.includes('2027-01-15'))).toBe(true);
   });

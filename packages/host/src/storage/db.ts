@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
@@ -208,7 +208,7 @@ export const DEFAULT_HOST_SETTINGS: HostSettings = {
   autoReviewInstructions: { isEnabled: false, allowInstructions: [], blockInstructions: [] },
   localToolPermission: 'ask',
   highRiskCommandApprovalEnabled: true,
-  dualBrainFrontdesk: true,
+  dualBrainFrontdesk: false,
   webauthnProxyEnabled: true,
   pinnedAgentIds: [],
   sidebarSections: [],
@@ -1929,17 +1929,25 @@ export class HostDatabase {
           (full as { replyTo?: string }).replyTo ?? null,
           JSON.stringify(full),
         );
-      this.search.indexTranscriptEntry(agentId, full);
+      if (!(full as { streaming?: boolean }).streaming) {
+        this.search.indexTranscriptEntry(agentId, full);
+      }
       return full;
     });
     return tx();
   }
 
-  updateTranscriptEntry(agentId: string, entry: TolerantTranscriptEntry): TolerantTranscriptEntry {
+  updateTranscriptEntry(
+    agentId: string,
+    entry: TolerantTranscriptEntry,
+    opts?: { skipSearchIndex?: boolean; knownSeq?: number; knownTimestampMs?: number },
+  ): TolerantTranscriptEntry {
     const id = String(entry.id);
-    const existing = this.getTranscriptEntry(agentId, id);
-    const seq = typeof entry.seq === 'number' ? entry.seq : existing?.seq ?? this.nextSeq(agentId);
-    const ts = typeof entry.timestampMs === 'number' ? entry.timestampMs : existing?.timestampMs ?? Date.now();
+    const hasSeq = typeof entry.seq === 'number' || typeof opts?.knownSeq === 'number';
+    const hasTs = typeof entry.timestampMs === 'number' || typeof opts?.knownTimestampMs === 'number';
+    const existing = hasSeq && hasTs ? null : this.getTranscriptEntry(agentId, id);
+    const seq = typeof entry.seq === 'number' ? entry.seq : opts?.knownSeq ?? existing?.seq ?? this.nextSeq(agentId);
+    const ts = typeof entry.timestampMs === 'number' ? entry.timestampMs : opts?.knownTimestampMs ?? existing?.timestampMs ?? Date.now();
     const full = { ...entry, id, seq, timestampMs: ts } as TolerantTranscriptEntry;
     this.db
       .prepare(
@@ -1964,7 +1972,9 @@ export class HostDatabase {
         (full as { replyTo?: string }).replyTo ?? null,
         JSON.stringify(full),
       );
-    this.search.indexTranscriptEntry(agentId, full);
+    if (!opts?.skipSearchIndex && !(full as { streaming?: boolean }).streaming) {
+      this.search.indexTranscriptEntry(agentId, full);
+    }
     return full;
   }
 
@@ -2301,10 +2311,13 @@ export class HostDatabase {
     return { ok: true, branchedIds };
   }
 
-  markBranchedFromSeq(agentId: string, minSeq: number): string[] {
+  markBranchedFromSeq(agentId: string, minSeq: number, compactionBoundarySeq?: number): string[] {
+    const compactionBoundary = compactionBoundarySeq ?? minSeq;
     const rows = this.db
-      .prepare('SELECT id, payload_json FROM transcript_entries WHERE agent_id = ? AND seq >= ? AND branched = 0 ORDER BY seq ASC')
-      .all(agentId, minSeq) as { id: string; payload_json: string }[];
+      .prepare(
+        'SELECT id, kind, payload_json FROM transcript_entries WHERE agent_id = ? AND seq >= ? AND branched = 0 ORDER BY seq ASC',
+      )
+      .all(agentId, minSeq) as { id: string; kind: string; payload_json: string }[];
     const ids: string[] = [];
     const tx = this.db.transaction(() => {
       const upd = this.db.prepare(
@@ -2312,6 +2325,20 @@ export class HostDatabase {
       );
       for (const r of rows) {
         const obj = JSON.parse(r.payload_json) as Record<string, unknown>;
+        if (r.kind === 'context-compaction') {
+          const compactedThroughSeq = obj.compactedThroughSeq;
+          // A compaction checkpoint whose compacted range lies strictly before the compaction
+          // boundary contains no discarded history and must stay active instead of being voided.
+          // The boundary defaults to minSeq; editMessage passes the edited message's own seq so a
+          // checkpoint that compacted that (now-modified) message is still branched.
+          if (
+            typeof compactedThroughSeq === 'number' &&
+            Number.isFinite(compactedThroughSeq) &&
+            compactedThroughSeq < compactionBoundary
+          ) {
+            continue;
+          }
+        }
         obj.branched = true;
         upd.run(JSON.stringify(obj), agentId, r.id);
         ids.push(r.id);
@@ -2682,7 +2709,7 @@ export class HostDatabase {
       blockInstructions: Array.isArray(rawAuto?.blockInstructions) ? rawAuto.blockInstructions.map(String) : [],
     };
     merged.highRiskCommandApprovalEnabled = globalSettings.highRiskCommandApprovalEnabled !== false;
-    merged.dualBrainFrontdesk = globalSettings.dualBrainFrontdesk !== false;
+    merged.dualBrainFrontdesk = globalSettings.dualBrainFrontdesk === true;
     if (!Array.isArray(merged.pinnedAgentIds)) {
       merged.pinnedAgentIds = [];
     }
@@ -2706,9 +2733,10 @@ export class HostDatabase {
           .prepare('SELECT id FROM registered_computers WHERE user_id = ?')
           .all(userId) as Array<{ id: string }>;
         const ownedIds = new Set(ownedRows.map((r) => r.id));
+        const syntheticBoxIds = new Set(['boxd-primary', 'local-virtual', 'host-local']);
         const scoped: Record<string, LocalToolPermission> = {};
         for (const [mid, mode] of Object.entries(sanitized)) {
-          if (ownedIds.has(mid)) {
+          if (ownedIds.has(mid) || syntheticBoxIds.has(mid)) {
             scoped[mid] = mode;
           }
         }
@@ -4968,6 +4996,7 @@ export class HostDatabase {
   private syncMemoryItemFtsRow(row: MemoryItemRow): void {
     try {
       this.db.prepare('DELETE FROM memory_items_fts WHERE item_id = ?').run(row.id);
+      if (row.status !== 'active') return;
       this.db
         .prepare(
           'INSERT INTO memory_items_fts (item_id, scope, owner_id, title, content, tags) VALUES (?, ?, ?, ?, ?, ?)',
@@ -5098,7 +5127,7 @@ export class HostDatabase {
     const nextHash =
       patch.contentHash ??
       (patch.content !== undefined
-        ? createHmac('sha256', 'rokbot-mem').update(nextContent.toLowerCase().replace(/\s+/g, ' ').trim()).digest('hex').slice(0, 24)
+        ? createHash('sha256').update(nextContent.toLowerCase().replace(/\s+/g, ' ').trim()).digest('hex').slice(0, 24)
         : existing.contentHash);
     const nextStatus = patch.status ?? existing.status;
     const nextInvalid =
@@ -5173,7 +5202,15 @@ export class HostDatabase {
          WHERE id = ? AND status = 'active'`,
       )
       .run(newId, nowMs, nowMs, oldId);
-    return res.changes > 0;
+    if (res.changes > 0) {
+      try {
+        this.db.prepare('DELETE FROM memory_items_fts WHERE item_id = ?').run(oldId);
+      } catch {
+        // ignore if FTS unavailable
+      }
+      return true;
+    }
+    return false;
   }
 
   reinforceMemoryItem(id: string, nowMs = Date.now(), addEntryIds: string[] = []): MemoryItemRow | null {

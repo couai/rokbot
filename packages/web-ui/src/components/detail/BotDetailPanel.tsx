@@ -1726,13 +1726,27 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
                       >
                         {ef === 'default'
                           ? bi('默认', 'Default', lang)
-                          : ef === 'low'
-                            ? bi('低', 'Low', lang)
-                            : ef === 'medium'
-                              ? bi('中', 'Med', lang)
-                              : ef === 'high'
-                                ? bi('高', 'High', lang)
-                                : ef}
+                          : ef === 'auto'
+                            ? bi('自动', 'Auto', lang)
+                            : ef === 'none'
+                              ? bi('关闭', 'Off', lang)
+                              : ef === 'minimal'
+                                ? bi('极简', 'Minimal', lang)
+                                : ef === 'low'
+                                  ? bi('低', 'Low', lang)
+                                  : ef === 'medium'
+                                    ? bi('中', 'Med', lang)
+                                    : ef === 'high'
+                                      ? bi('高', 'High', lang)
+                                      : ef === 'xhigh'
+                                        ? bi('极高', 'XHigh', lang)
+                                        : ef === 'max'
+                                          ? bi('最大', 'Max', lang)
+                                          : ef === 'ultra'
+                                            ? bi('超高', 'Ultra', lang)
+                                            : ef === 'persistent'
+                                              ? bi('持久', 'Persistent', lang)
+                                              : ef}
                       </button>
                     ))}
                   </div>
@@ -1829,10 +1843,49 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
                               }}
                               className="h-6 px-2 rounded-[7px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] text-[11px] text-[var(--rok-text-secondary)]"
                             >
-                              <option value="default">{bi('默认强度', 'Default', lang)}</option>
-                              <option value="low">{bi('低', 'Low', lang)}</option>
-                              <option value="medium">{bi('中', 'Med', lang)}</option>
-                              <option value="high">{bi('高', 'High', lang)}</option>
+                              {(() => {
+                                const fbProfile = summaryProfiles.find((p) => p.id === fb.profileId);
+                                const raw =
+                                  fbProfile?.efforts && fbProfile.efforts.length > 0
+                                    ? fbProfile.efforts
+                                    : ['low', 'medium', 'high'];
+                                const choices: EffortLevel[] = ['default'];
+                                for (const item of raw) {
+                                  if (item && !choices.includes(item as EffortLevel)) {
+                                    choices.push(item as EffortLevel);
+                                  }
+                                }
+                                if (fb.effort && !choices.includes(fb.effort as EffortLevel)) {
+                                  choices.push(fb.effort as EffortLevel);
+                                }
+                                return choices.map((ef) => (
+                                  <option key={ef} value={ef}>
+                                    {ef === 'default'
+                                      ? bi('默认强度', 'Default', lang)
+                                      : ef === 'auto'
+                                        ? bi('自动', 'Auto', lang)
+                                        : ef === 'none'
+                                          ? bi('关闭', 'Off', lang)
+                                          : ef === 'minimal'
+                                            ? bi('极简', 'Minimal', lang)
+                                            : ef === 'low'
+                                              ? bi('低', 'Low', lang)
+                                              : ef === 'medium'
+                                                ? bi('中', 'Med', lang)
+                                                : ef === 'high'
+                                                  ? bi('高', 'High', lang)
+                                                  : ef === 'xhigh'
+                                                    ? bi('极高', 'XHigh', lang)
+                                                    : ef === 'max'
+                                                      ? bi('最大', 'Max', lang)
+                                                      : ef === 'ultra'
+                                                        ? bi('超高', 'Ultra', lang)
+                                                        : ef === 'persistent'
+                                                          ? bi('持久', 'Persistent', lang)
+                                                          : ef}
+                                  </option>
+                                ));
+                              })()}
                             </select>
                             <div className="flex items-center gap-0.5 shrink-0">
                               <button

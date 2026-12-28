@@ -9,8 +9,8 @@ import {
   type ResolvedExecutionCapabilities,
 } from '../box/client.js';
 import { HOST_LOCAL_COMPUTER_ID } from '../box/host-cua-driver.js';
-import { HostLocalBoxClient } from '../box/host-local-box.js';
-import { detectHostSecretScanCommand } from '../box/os-sandbox.js';
+import { HostLocalBoxClient, sanitizeHostChildEnv } from '../box/host-local-box.js';
+import { detectHostSecretScanCommand, resolveHostSandboxMode, wrapCommandWithOsSandbox } from '../box/os-sandbox.js';
 import { CUA_DRIVER_TOOLS } from '../connectors/catalog.js';
 import type { ConnectorsManager } from '../connectors/manager.js';
 import { getPluginEngine } from '../plugins/engine.js';
@@ -52,6 +52,7 @@ import { runBoxBrowserAction, validateBrowserUrl, validateUploadPaths } from './
 import { DeferredInteractionPauseError, READ_ONLY_CONCURRENT_TOOLS } from './engine/tool-framework.js';
 import type { BackgroundJobManager, PersistentShellTracker } from './engine/background-jobs.js';
 import { searchDeferredTools } from './engine/deferred-tools.js';
+import { FRONTDESK_ON_DEMAND_TOOLS, FRONTDESK_SLIM_TOOLS } from './engine/frontdesk-triage.js';
 import { DEFAULT_GOAL_MAX_ROUNDS, HARD_GOAL_MAX_ROUNDS, type GoalMode } from './engine/goal-driver.js';
 import { HybridMemoryEngine } from './engine/memory-engine.js';
 import type { MemoryExtractionController } from './engine/memory-extractor.js';
@@ -1251,6 +1252,11 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
           description:
             'When true in a git workspace, run the subagent inside an isolated git worktree branch.',
         },
+        bubbleApprovals: {
+          type: 'boolean',
+          description:
+            'When true, bubble interactive approval requests to the parent conversation instead of returning an error. Defaults to true for background dispatch.',
+        },
       },
       required: ['prompt'],
     },
@@ -1266,6 +1272,10 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
         message: { type: 'string' },
         awaitResult: { type: 'boolean', description: 'Wait for resumed/running subagent completion before returning.' },
         timeoutMs: { type: 'number' },
+        bubbleApprovals: {
+          type: 'boolean',
+          description: 'When true, bubble interactive approval requests to the parent conversation.',
+        },
       },
       required: ['subagentId', 'message'],
     },
@@ -1566,6 +1576,10 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
         background: { type: 'boolean', description: 'Run asynchronously in background (default true; always forced true in Dual-Brain Frontdesk mode).' },
         reuseSticky: { type: 'boolean', description: 'Resume the recent sticky worker for this conversation when available.' },
         maxSteps: { type: 'number' },
+        bubbleApprovals: {
+          type: 'boolean',
+          description: 'When true, interactive approval requests raise a card in the conversation instead of failing the tool. Defaults to true for background workers.',
+        },
       },
       required: ['prompt'],
     },
@@ -1591,6 +1605,10 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
         message: { type: 'string', description: 'Follow-up instruction for the worker.' },
         awaitResult: { type: 'boolean', description: 'Ignored in Dual-Brain Frontdesk mode (always asynchronous).' },
         timeoutMs: { type: 'number' },
+        bubbleApprovals: {
+          type: 'boolean',
+          description: 'When true, interactive approval requests raise a card in the conversation instead of failing the tool.',
+        },
       },
       required: ['message'],
     },
@@ -2435,6 +2453,7 @@ export interface ToolRunnerHooks {
     userId: string;
     awaitResult?: boolean;
     timeoutMs?: number;
+    bubbleApprovals?: boolean;
   }) => Promise<Record<string, unknown>>;
   dispatchWorkerTaskFn?: (params: {
     parentAgentId: string;
@@ -2447,6 +2466,7 @@ export interface ToolRunnerHooks {
     background?: boolean;
     reuseSticky?: boolean;
     maxSteps?: number;
+    bubbleApprovals?: boolean;
   }) => Promise<Record<string, unknown>>;
   checkWorkerStatusFn?: (params: {
     parentAgentId: string;
@@ -2461,6 +2481,7 @@ export interface ToolRunnerHooks {
     message: string;
     awaitResult?: boolean;
     timeoutMs?: number;
+    bubbleApprovals?: boolean;
   }) => Promise<Record<string, unknown>>;
   cancelWorkerFn?: (params: {
     parentAgentId: string;
@@ -2568,7 +2589,7 @@ export interface ToolRunnerHooks {
   fetchImpl?: FetchLike;
 }
 
-const DEMO_ONLY_TOOL_NAMES = new Set(['demo_calculator', 'generate_demo_image']);
+export const DEMO_ONLY_TOOL_NAMES = new Set(['demo_calculator', 'generate_demo_image']);
 
 export function extractCommandBinary(command: string): string {
   const tokens = command.trim().split(/\s+/).filter(Boolean);
@@ -2994,25 +3015,26 @@ export class ToolRunner {
       const targetUserIdForCua = opts?.userId ?? this.db.getAgentRecord(agentId)?.ownerUserId;
       const targetRoleForCua: 'admin' | 'member' =
         targetUserIdForCua && this.db.getUserById(targetUserIdForCua)?.role === 'admin' ? 'admin' : 'member';
-      const computerPermDenied =
-        botPerms?.connectors['computer'] === 'deny' ||
-        botPerms?.connectors['cua-driver'] === 'deny';
-      if (!computerPermDenied) {
-        for (const spec of NATIVE_COMPUTER_TOOLS) {
-          if (botPerms?.tools[spec.name] === 'deny') continue;
-          if (!seen.has(spec.name)) {
-            specs.push(spec);
-            seen.add(spec.name);
-          }
+      const computerConnectorPerm =
+        botPerms?.connectors['computer'] ?? botPerms?.connectors['cua-driver'];
+      const isCuaToolDenied = (toolName: string): boolean => {
+        const effective = botPerms?.tools[toolName] ?? computerConnectorPerm ?? botPerms?.defaultLevel;
+        return effective === 'deny';
+      };
+      for (const spec of NATIVE_COMPUTER_TOOLS) {
+        if (isCuaToolDenied(spec.name)) continue;
+        if (!seen.has(spec.name)) {
+          specs.push({ ...spec, source: 'computer' });
+          seen.add(spec.name);
         }
-        if (
-          this.cuaRelay.hasCapability('trycua-driver', targetUserIdForCua, targetRoleForCua) &&
-          botPerms?.tools[COMPUTER_DRIVER_TOOL_NAME] !== 'deny' &&
-          !seen.has(COMPUTER_DRIVER_TOOL_NAME)
-        ) {
-          specs.push(COMPUTER_DRIVER_TOOL_SPEC);
-          seen.add(COMPUTER_DRIVER_TOOL_NAME);
-        }
+      }
+      if (
+        this.cuaRelay.hasCapability('trycua-driver', targetUserIdForCua, targetRoleForCua) &&
+        !isCuaToolDenied(COMPUTER_DRIVER_TOOL_NAME) &&
+        !seen.has(COMPUTER_DRIVER_TOOL_NAME)
+      ) {
+        specs.push({ ...COMPUTER_DRIVER_TOOL_SPEC, source: 'computer' });
+        seen.add(COMPUTER_DRIVER_TOOL_NAME);
       }
     }
 
@@ -3039,7 +3061,7 @@ export class ToolRunner {
           botPerms?.tools[`${connector.id}__${tool.name}`] ??
           botPerms?.tools[`conn_${connector.id}__${tool.name}`] ??
           botPerms?.tools[tool.name];
-        const effectivePerm = explicitToolPerm ?? botPerms?.connectors[connector.id];
+        const effectivePerm = explicitToolPerm ?? botPerms?.connectors[connector.id] ?? botPerms?.defaultLevel;
         if (effectivePerm === 'deny') {
           continue;
         }
@@ -3049,6 +3071,7 @@ export class ToolRunner {
             name: exposedName,
             description: `[${connector.name}] ${tool.description}`,
             parameters: tool.inputSchema ?? { type: 'object', properties: {} },
+            source: 'connector',
           });
           seen.add(exposedName);
         }
@@ -3071,6 +3094,7 @@ export class ToolRunner {
           name: tool.name,
           description: `[plugin:${pluginId}] ${tool.description}`,
           parameters: tool.parameters ?? { type: 'object', properties: {} },
+          source: 'plugin',
         });
         seen.add(tool.name);
       }
@@ -3129,12 +3153,13 @@ export class ToolRunner {
     toolName: string,
     args: Record<string, unknown>,
     requestId?: string,
+    conversationAgentId?: string,
   ): ApprovalCheck {
     const settings = this.db.getHostSettings(userId);
     const sig = buildActionSignature(toolName, args);
     const legacySig = `${toolName}:${JSON.stringify(args)}`;
 
-    if (this.hooks.planMode?.isToolBlockedByPlanMode(agentId, toolName, args)) {
+    if (this.hooks.planMode?.isToolBlockedByPlanMode(conversationAgentId ?? agentId, toolName, args)) {
       return {
         required: false,
         blocked: true,
@@ -3981,6 +4006,7 @@ export class ToolRunner {
       requestId?: string;
       author?: { id: string; name: string; kind: 'agent' };
       hostApproved?: boolean;
+      frontdeskOnly?: boolean;
       signal?: AbortSignal;
       timeoutMs?: number;
     },
@@ -4035,6 +4061,7 @@ export class ToolRunner {
       requestId?: string;
       author?: { id: string; name: string; kind: 'agent' };
       hostApproved?: boolean;
+      frontdeskOnly?: boolean;
       signal?: AbortSignal;
       timeoutMs?: number;
     },
@@ -4138,7 +4165,12 @@ export class ToolRunner {
 
     if (toolName === 'ToolSearch') {
       const allPermitted = this.getToolsForAgent(agentId, { conversationAgentId: convId, userId });
-      const matched = searchDeferredTools(allPermitted, {
+      const searchable = opts?.frontdeskOnly
+        ? allPermitted.filter(
+            (t) => FRONTDESK_SLIM_TOOLS.has(t.name) || FRONTDESK_ON_DEMAND_TOOLS.has(t.name),
+          )
+        : allPermitted;
+      const matched = searchDeferredTools(searchable, {
         ...(typeof args.query === 'string' ? { query: args.query } : {}),
         ...(Array.isArray(args.names) ? { names: args.names.map(String) } : {}),
         ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
@@ -5774,7 +5806,7 @@ export class ToolRunner {
           maxSteps,
           ...(args.fork === true ? { fork: true } : {}),
           ...(args.worktree === true ? { worktree: true } : {}),
-          ...(args.bubbleApprovals === true ? { bubbleApprovals: true } : {}),
+          bubbleApprovals: typeof args.bubbleApprovals === 'boolean' ? args.bubbleApprovals : true,
         });
         return {
           output: { ok: bg.ok, subagentId: bg.subagentId, status: bg.status, subagentType, ...(bg.error ? { error: bg.error } : {}) },
@@ -6354,6 +6386,7 @@ export class ToolRunner {
           subagentType,
           ...(args.fork === true ? { fork: true } : {}),
           ...(args.worktree === true ? { worktree: true } : {}),
+          bubbleApprovals: typeof args.bubbleApprovals === 'boolean' ? args.bubbleApprovals : true,
         });
         return {
           output: {
@@ -6377,6 +6410,7 @@ export class ToolRunner {
           subagentType,
           ...(args.fork === true ? { fork: true } : {}),
           ...(args.worktree === true ? { worktree: true } : {}),
+          ...(args.bubbleApprovals === true ? { bubbleApprovals: true } : {}),
         });
         return { output: { taskId, status: 'completed', ...res } };
       }
@@ -6400,6 +6434,7 @@ export class ToolRunner {
         userId,
         awaitResult: args.awaitResult === true,
         ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}),
+        ...(typeof args.bubbleApprovals === 'boolean' ? { bubbleApprovals: args.bubbleApprovals } : {}),
       });
       return { output: res, isError: res.ok === false };
     }
@@ -6460,6 +6495,7 @@ export class ToolRunner {
           ...(args.background !== undefined ? { background: args.background === true } : { background: true }),
           ...(args.reuseSticky === true ? { reuseSticky: true } : {}),
           ...(typeof args.maxSteps === 'number' ? { maxSteps: args.maxSteps } : {}),
+          ...(typeof args.bubbleApprovals === 'boolean' ? { bubbleApprovals: args.bubbleApprovals } : {}),
         });
         return { output: res, isError: res.ok === false };
       }
@@ -6472,6 +6508,7 @@ export class ToolRunner {
           subagentType,
           ...(args.fork === true ? { fork: true } : {}),
           ...(args.worktree === true ? { worktree: true } : {}),
+          bubbleApprovals: typeof args.bubbleApprovals === 'boolean' ? args.bubbleApprovals : true,
         });
         return {
           output: {
@@ -6514,6 +6551,7 @@ export class ToolRunner {
           message,
           awaitResult: args.awaitResult === true,
           ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}),
+          ...(typeof args.bubbleApprovals === 'boolean' ? { bubbleApprovals: args.bubbleApprovals } : {}),
         });
         return { output: res, isError: res.ok === false };
       }
@@ -6526,6 +6564,7 @@ export class ToolRunner {
           userId,
           awaitResult: args.awaitResult === true,
           ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}),
+          ...(typeof args.bubbleApprovals === 'boolean' ? { bubbleApprovals: args.bubbleApprovals } : {}),
         });
         return { output: res, isError: res.ok === false };
       }
@@ -6607,18 +6646,49 @@ export class ToolRunner {
       }
       const { env, plaintexts } = getDecryptedEnvForAgent(this.db, userId, convId);
       const sessionId = typeof args.sessionId === 'string' && args.sessionId.trim() ? args.sessionId.trim() : undefined;
-      if (args.background === true && this.hooks.backgroundJobs && this.boxManager.getMode() === 'host') {
-        const caps = this.boxManager.resolveExecutionCapabilitiesForAgent(convId, userId);
-        const sessionState = sessionId ? this.hooks.shellSessions?.get(convId, sessionId) : undefined;
-        const job = this.hooks.backgroundJobs.startJob({
-          agentId: convId,
-          command: cmd,
-          cwd: typeof args.cwd === 'string' ? args.cwd : sessionState?.cwd ?? caps.workspaceRoot,
-          env: { ...(sessionState?.env ?? {}), ...env },
-          timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
-        });
-        this.hooks.onProgressStateChanged?.(convId);
-        return { output: { ok: true, background: true, job } };
+      if (args.background === true && this.hooks.backgroundJobs) {
+        const hostClient = this.boxManager.getClientForAgent(convId, userId);
+        if (hostClient instanceof HostLocalBoxClient) {
+          const caps = this.boxManager.resolveExecutionCapabilitiesForAgent(convId, userId);
+          const sessionState = sessionId ? this.hooks.shellSessions?.get(convId, sessionId) : undefined;
+          const rawCwd = typeof args.cwd === 'string' ? args.cwd : sessionState?.cwd;
+          let resolvedCwd = caps.workspaceRoot;
+          const hasExplicitCwd = Boolean(rawCwd && rawCwd.trim());
+          if (hasExplicitCwd) {
+            try {
+              resolvedCwd = hostClient.resolvePath(rawCwd!);
+            } catch (err) {
+              return {
+                output: { error: err instanceof Error ? err.message : String(err) },
+                isError: true,
+              };
+            }
+          }
+          if (resolvedCwd && (!hasExplicitCwd || resolvedCwd === caps.workspaceRoot)) {
+            fs.mkdirSync(resolvedCwd, { recursive: true });
+          }
+          const sanitizedBaseEnv = sanitizeHostChildEnv(process.env);
+          const bgShellCmd = process.platform === 'win32' ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh';
+          const bgShellArgs = process.platform === 'win32' ? ['/c', cmd] : ['-c', cmd];
+          const wrappedBg = wrapCommandWithOsSandbox(bgShellCmd, bgShellArgs, {
+            mode: resolveHostSandboxMode(),
+            workspaceRoot: caps.workspaceRoot,
+            allowedRoots: hostClient.getAllowedRoots(),
+          });
+          const job = this.hooks.backgroundJobs.startJob({
+            agentId: convId,
+            command: cmd,
+            cwd: resolvedCwd,
+            baseEnv: sanitizedBaseEnv,
+            env: { ...(sessionState?.env ?? {}), ...env },
+            secretsToScrub: plaintexts,
+            spawnCommand: wrappedBg.cmd,
+            spawnArgs: wrappedBg.args,
+            timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+          });
+          this.hooks.onProgressStateChanged?.(convId);
+          return { output: { ok: true, background: true, job } };
+        }
       }
       if (sessionId && args.resetSession === true) {
         this.hooks.shellSessions?.reset(convId, sessionId);

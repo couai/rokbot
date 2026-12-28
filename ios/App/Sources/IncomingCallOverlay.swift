@@ -17,6 +17,7 @@ struct IncomingCallOverlayView: View {
     @State private var ringOpacity2: Double = 0.45
     @State private var acceptPulse = false
     @State private var ringTask: Task<Void, Never>?
+    @State private var expiryTask: Task<Void, Never>?
 
     private var agent: AgentSummary? {
         session.home.agent(for: call.agentId)
@@ -240,10 +241,24 @@ struct IncomingCallOverlayView: View {
                 acceptPulse = true
             }
             startRingLoop()
+            expiryTask?.cancel()
+            let nowMs = Date().timeIntervalSince1970 * 1000.0
+            let remainingMs = call.expiresAtMs - nowMs
+            if remainingMs <= 0 {
+                onDecline()
+            } else {
+                expiryTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: UInt64(remainingMs * 1_000_000))
+                    guard !Task.isCancelled else { return }
+                    onDecline()
+                }
+            }
         }
         .onDisappear {
             ringTask?.cancel()
             ringTask = nil
+            expiryTask?.cancel()
+            expiryTask = nil
         }
     }
 

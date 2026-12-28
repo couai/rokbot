@@ -83,6 +83,7 @@ async function safeJsonRequest(params: {
   await assertSafeFetchUrl(params.url, params.allowLocalhost, params.lookupFn);
   const res = await params.fetchImpl(params.url, {
     method: params.method,
+    redirect: 'error',
     headers: {
       'content-type': 'application/json',
       ...params.headers,
@@ -176,30 +177,47 @@ class Mem0Adapter implements ExternalMemoryProviderAdapter {
 
   async recall(params: Parameters<ExternalMemoryProviderAdapter['recall']>[0]): Promise<ExternalMemoryHit[]> {
     try {
-      const ownerKey = this.config.namespace || params.userId;
-      const res = await safeJsonRequest({
-        url: `${this.baseUrl}/v1/memories/search/`,
-        method: 'POST',
-        headers: this.headers(),
-        body: {
-          query: params.query,
-          user_id: ownerKey,
-          ...(params.scope === 'agent' ? { agent_id: params.agentId } : {}),
-          limit: params.limit,
-        },
-        timeoutMs: this.config.timeoutMs,
-        allowLocalhost: this.config.allowLocalhost,
-        signal: params.signal,
-        fetchImpl: this.fetchImpl,
-        lookupFn: this.lookupFn,
-      });
-      if (!res.ok) return [];
-      const arr = Array.isArray(res.data)
-        ? res.data
-        : Array.isArray((res.data as { results?: unknown[] } | null)?.results)
-          ? (res.data as { results: unknown[] }).results
-          : [];
-      return extractHitsFromArray(arr, this.kind, params.limit);
+      const ns = this.config.namespace?.trim();
+      const ownerKey = ns ? `${ns}:${params.userId}` : params.userId;
+      const runSearch = async (includeAgent: boolean): Promise<ExternalMemoryHit[]> => {
+        const res = await safeJsonRequest({
+          url: `${this.baseUrl}/v1/memories/search/`,
+          method: 'POST',
+          headers: this.headers(),
+          body: {
+            query: params.query,
+            user_id: ownerKey,
+            ...(includeAgent ? { agent_id: params.agentId } : {}),
+            limit: params.limit,
+          },
+          timeoutMs: this.config.timeoutMs,
+          allowLocalhost: this.config.allowLocalhost,
+          signal: params.signal,
+          fetchImpl: this.fetchImpl,
+          lookupFn: this.lookupFn,
+        });
+        if (!res.ok) return [];
+        const arr = Array.isArray(res.data)
+          ? res.data
+          : Array.isArray((res.data as { results?: unknown[] } | null)?.results)
+            ? (res.data as { results: unknown[] }).results
+            : [];
+        return extractHitsFromArray(arr, this.kind, params.limit);
+      };
+      if (params.scope === 'all') {
+        const [uHits, aHits] = await Promise.all([runSearch(false), runSearch(true)]);
+        const seen = new Set<string>();
+        const merged: ExternalMemoryHit[] = [];
+        for (const h of [...aHits, ...uHits]) {
+          const key = h.id ?? h.content;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          merged.push(h);
+          if (merged.length >= params.limit) break;
+        }
+        return merged;
+      }
+      return await runSearch(params.scope === 'agent');
     } catch {
       return [];
     }
@@ -208,7 +226,8 @@ class Mem0Adapter implements ExternalMemoryProviderAdapter {
   async retain(params: Parameters<ExternalMemoryProviderAdapter['retain']>[0]) {
     if (params.items.length === 0) return { ok: true, written: 0 };
     try {
-      const ownerKey = this.config.namespace || params.userId;
+      const ns = this.config.namespace?.trim();
+      const ownerKey = ns ? `${ns}:${params.userId}` : params.userId;
       const res = await safeJsonRequest({
         url: `${this.baseUrl}/v1/memories/`,
         method: 'POST',
@@ -282,12 +301,17 @@ class SupermemoryAdapter implements ExternalMemoryProviderAdapter {
 
   async recall(params: Parameters<ExternalMemoryProviderAdapter['recall']>[0]): Promise<ExternalMemoryHit[]> {
     try {
-      const tag = this.config.namespace || (params.scope === 'agent' ? `agent:${params.agentId}` : `user:${params.userId}`);
+      const ns = this.config.namespace?.trim();
+      const prefix = ns ? `${ns}:` : '';
+      const tags =
+        params.scope === 'all'
+          ? [`${prefix}user:${params.userId}`, `${prefix}agent:${params.agentId}`]
+          : [params.scope === 'agent' ? `${prefix}agent:${params.agentId}` : `${prefix}user:${params.userId}`];
       const res = await safeJsonRequest({
         url: `${this.baseUrl}/v3/search`,
         method: 'POST',
         headers: this.headers(),
-        body: { q: params.query, limit: params.limit, containerTags: [tag] },
+        body: { q: params.query, limit: params.limit, containerTags: tags },
         timeoutMs: this.config.timeoutMs,
         allowLocalhost: this.config.allowLocalhost,
         signal: params.signal,
@@ -307,7 +331,9 @@ class SupermemoryAdapter implements ExternalMemoryProviderAdapter {
   async retain(params: Parameters<ExternalMemoryProviderAdapter['retain']>[0]) {
     if (params.items.length === 0) return { ok: true, written: 0 };
     try {
-      const tag = this.config.namespace || (params.scope === 'agent' ? `agent:${params.agentId}` : `user:${params.userId}`);
+      const ns = this.config.namespace?.trim();
+      const prefix = ns ? `${ns}:` : '';
+      const tag = params.scope === 'agent' ? `${prefix}agent:${params.agentId}` : `${prefix}user:${params.userId}`;
       let written = 0;
       for (const item of params.items.slice(0, 10)) {
         const res = await safeJsonRequest({
@@ -386,27 +412,43 @@ class HonchoAdapter implements ExternalMemoryProviderAdapter {
   async recall(params: Parameters<ExternalMemoryProviderAdapter['recall']>[0]): Promise<ExternalMemoryHit[]> {
     try {
       const ws = encodeURIComponent(this.config.namespace || 'rokbot');
-      const peer = encodeURIComponent(params.scope === 'agent' ? params.agentId : params.userId);
-      const res = await safeJsonRequest({
-        url: `${this.baseUrl}/v2/workspaces/${ws}/peers/${peer}/search`,
-        method: 'POST',
-        headers: this.headers(),
-        body: { query: params.query, limit: params.limit },
-        timeoutMs: this.config.timeoutMs,
-        allowLocalhost: this.config.allowLocalhost,
-        signal: params.signal,
-        fetchImpl: this.fetchImpl,
-        lookupFn: this.lookupFn,
-      });
-      if (!res.ok) return [];
-      const arr = Array.isArray(res.data)
-        ? res.data
-        : Array.isArray((res.data as { items?: unknown[]; results?: unknown[] } | null)?.items)
-          ? (res.data as { items: unknown[] }).items
-          : Array.isArray((res.data as { results?: unknown[] } | null)?.results)
-            ? (res.data as { results: unknown[] }).results
-            : [];
-      return extractHitsFromArray(arr, this.kind, params.limit);
+      const runRecall = async (peerId: string): Promise<ExternalMemoryHit[]> => {
+        const peer = encodeURIComponent(peerId);
+        const res = await safeJsonRequest({
+          url: `${this.baseUrl}/v2/workspaces/${ws}/peers/${peer}/search`,
+          method: 'POST',
+          headers: this.headers(),
+          body: { query: params.query, limit: params.limit },
+          timeoutMs: this.config.timeoutMs,
+          allowLocalhost: this.config.allowLocalhost,
+          signal: params.signal,
+          fetchImpl: this.fetchImpl,
+          lookupFn: this.lookupFn,
+        });
+        if (!res.ok) return [];
+        const arr = Array.isArray(res.data)
+          ? res.data
+          : Array.isArray((res.data as { items?: unknown[]; results?: unknown[] } | null)?.items)
+            ? (res.data as { items: unknown[] }).items
+            : Array.isArray((res.data as { results?: unknown[] } | null)?.results)
+              ? (res.data as { results: unknown[] }).results
+              : [];
+        return extractHitsFromArray(arr, this.kind, params.limit);
+      };
+      if (params.scope === 'all') {
+        const [uHits, aHits] = await Promise.all([runRecall(params.userId), runRecall(params.agentId)]);
+        const seen = new Set<string>();
+        const merged: ExternalMemoryHit[] = [];
+        for (const h of [...aHits, ...uHits]) {
+          const key = h.id ?? h.content;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          merged.push(h);
+          if (merged.length >= params.limit) break;
+        }
+        return merged;
+      }
+      return await runRecall(params.scope === 'agent' ? params.agentId : params.userId);
     } catch {
       return [];
     }
@@ -491,27 +533,44 @@ class HindsightAdapter implements ExternalMemoryProviderAdapter {
 
   async recall(params: Parameters<ExternalMemoryProviderAdapter['recall']>[0]): Promise<ExternalMemoryHit[]> {
     try {
-      const bank = encodeURIComponent(this.config.namespace || (params.scope === 'agent' ? params.agentId : params.userId));
-      const res = await safeJsonRequest({
-        url: `${this.baseUrl}/v1/default/banks/${bank}/memories/recall`,
-        method: 'POST',
-        headers: this.headers(),
-        body: { query: params.query, limit: params.limit },
-        timeoutMs: this.config.timeoutMs,
-        allowLocalhost: this.config.allowLocalhost,
-        signal: params.signal,
-        fetchImpl: this.fetchImpl,
-        lookupFn: this.lookupFn,
-      });
-      if (!res.ok) return [];
-      const arr = Array.isArray(res.data)
-        ? res.data
-        : Array.isArray((res.data as { results?: unknown[]; memories?: unknown[] } | null)?.results)
-          ? (res.data as { results: unknown[] }).results
-          : Array.isArray((res.data as { memories?: unknown[] } | null)?.memories)
-            ? (res.data as { memories: unknown[] }).memories
-            : [];
-      return extractHitsFromArray(arr, this.kind, params.limit);
+      const ns = this.config.namespace?.trim();
+      const bank = (peerId: string) => encodeURIComponent(ns ? `${ns}:${peerId}` : peerId);
+      const runRecall = async (peerId: string): Promise<ExternalMemoryHit[]> => {
+        const res = await safeJsonRequest({
+          url: `${this.baseUrl}/v1/default/banks/${bank(peerId)}/memories/recall`,
+          method: 'POST',
+          headers: this.headers(),
+          body: { query: params.query, limit: params.limit },
+          timeoutMs: this.config.timeoutMs,
+          allowLocalhost: this.config.allowLocalhost,
+          signal: params.signal,
+          fetchImpl: this.fetchImpl,
+          lookupFn: this.lookupFn,
+        });
+        if (!res.ok) return [];
+        const arr = Array.isArray(res.data)
+          ? res.data
+          : Array.isArray((res.data as { results?: unknown[]; memories?: unknown[] } | null)?.results)
+            ? (res.data as { results: unknown[] }).results
+            : Array.isArray((res.data as { memories?: unknown[] } | null)?.memories)
+              ? (res.data as { memories: unknown[] }).memories
+              : [];
+        return extractHitsFromArray(arr, this.kind, params.limit);
+      };
+      if (params.scope === 'all') {
+        const [uHits, aHits] = await Promise.all([runRecall(params.userId), runRecall(params.agentId)]);
+        const seen = new Set<string>();
+        const merged: ExternalMemoryHit[] = [];
+        for (const h of [...aHits, ...uHits]) {
+          const key = h.id ?? h.content;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          merged.push(h);
+          if (merged.length >= params.limit) break;
+        }
+        return merged;
+      }
+      return await runRecall(params.scope === 'agent' ? params.agentId : params.userId);
     } catch {
       return [];
     }
@@ -520,7 +579,9 @@ class HindsightAdapter implements ExternalMemoryProviderAdapter {
   async retain(params: Parameters<ExternalMemoryProviderAdapter['retain']>[0]) {
     if (params.items.length === 0) return { ok: true, written: 0 };
     try {
-      const bank = encodeURIComponent(this.config.namespace || (params.scope === 'agent' ? params.agentId : params.userId));
+      const ns = this.config.namespace?.trim();
+      const peerId = params.scope === 'agent' ? params.agentId : params.userId;
+      const bank = encodeURIComponent(ns ? `${ns}:${peerId}` : peerId);
       const res = await safeJsonRequest({
         url: `${this.baseUrl}/v1/default/banks/${bank}/memories`,
         method: 'POST',

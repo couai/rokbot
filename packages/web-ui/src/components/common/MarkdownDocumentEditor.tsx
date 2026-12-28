@@ -12,8 +12,10 @@ import {
   Save,
 } from 'lucide-react';
 import type { BotMemoryEntry } from '@/transport/api-client';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
 import { useSessionStore } from '@/stores/session-store';
+import { useUiStore } from '@/stores/ui-store';
 import { MarkdownContent } from '@/components/chat/MarkdownContent';
 
 export interface MarkdownDocumentEditorProps {
@@ -134,11 +136,11 @@ export const MarkdownDocumentEditor: React.FC<MarkdownDocumentEditorProps> = ({
   const handleCopy = async () => {
     if (!value) return;
     try {
-      await navigator.clipboard?.writeText(value);
+      await copyTextToClipboard(value);
       setCopied(true);
       setTimeout(() => setCopied(false), 1400);
     } catch {
-      // ignore
+      useUiStore.getState().pushToast(bi('复制失败', 'Copy failed', lang), 'danger');
     }
   };
 

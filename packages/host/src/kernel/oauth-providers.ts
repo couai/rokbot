@@ -3,6 +3,7 @@ import http from 'node:http';
 import net from 'node:net';
 import type {
   ApiFormat,
+  EffortLevel,
   ModelOAuthStatus,
   ModelProfile,
   ModelProvider,
@@ -20,12 +21,14 @@ import {
   extractChatGptAccountIdFromToken,
   extractChatGptPlanFromToken,
   formatPlanTypeLabel,
+  inferModelContextWindow,
 } from './model-catalog.js';
 import {
   decodeJwtExpiryMs,
   exchangeCursorApiKey,
   fetchCursorAccountIdentity,
 } from './providers/cursor-adapter.js';
+import { resolveModelCapabilities, summaryThresholdFor } from './providers/model-policy.js';
 import type { FetchLike } from './providers/types.js';
 
 export class OAuthTransientError extends Error {
@@ -1812,14 +1815,19 @@ button{border:0;background:#141414;color:#FFF;padding:9px 18px;border-radius:999
             const exists = cfg.profiles.find((p) => p.providerId === providerId && p.model === modelName);
             if (!exists) {
               const id = makeUniqueProfileId(oauthProviderId, modelName, existingProfileIds);
+              const inferredEfforts = resolveModelCapabilities(modelName).efforts;
+              const ctx = inferModelContextWindow(modelName);
               const prof: ModelProfile = {
                 id,
                 name: `${providerName} · ${modelName}`,
                 providerId,
                 model: modelName,
-                efforts: ['default', 'low', 'medium', 'high'],
-                contextWindowTokens: oauthProviderId === 'anthropic-claude' ? 200_000 : 128_000,
-                summaryThresholdTokens: oauthProviderId === 'anthropic-claude' ? 150_000 : 96_000,
+                efforts: (inferredEfforts.length > 0
+                  ? ['default', ...inferredEfforts]
+                  : ['default', 'low', 'medium', 'high']) as EffortLevel[],
+                contextWindowTokens: ctx,
+                summaryThresholdTokens:
+                  summaryThresholdFor(ctx, { apiFormat, model: modelName }) || Math.round(ctx * 0.75),
               };
               cfg.profiles.push(prof);
               profilesCreated.push(prof);
@@ -2599,14 +2607,19 @@ button{border:0;background:#141414;color:#FFF;padding:9px 18px;border-radius:999
               candId = `prof-${safeSlug.slice(0, 12)}-${mSlug}-${n++}`;
             }
             usedIds.add(candId);
+            const inferredEfforts = resolveModelCapabilities(trimmed).efforts;
+            const ctx = inferModelContextWindow(trimmed);
             cfg.profiles.push({
               id: candId,
               name: `${input.providerDisplayName} · ${trimmed}`,
               providerId,
               model: trimmed,
-              efforts: ['default', 'low', 'medium', 'high'],
-              contextWindowTokens: 128_000,
-              summaryThresholdTokens: 96_000,
+              efforts: (inferredEfforts.length > 0
+                ? ['default', ...inferredEfforts]
+                : ['default', 'low', 'medium', 'high']) as EffortLevel[],
+              contextWindowTokens: ctx,
+              summaryThresholdTokens:
+                summaryThresholdFor(ctx, { apiFormat: input.apiFormat, model: trimmed }) || Math.round(ctx * 0.75),
             });
           }
         }

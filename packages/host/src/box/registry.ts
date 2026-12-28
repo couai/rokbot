@@ -156,6 +156,7 @@ export interface TenantBoxPolicy {
 export interface BoxRegistryState {
   boxes: RegisteredBoxRecord[];
   botBindings: Record<string, string>;
+  botWorkspaceDirs: Record<string, string>;
   userBoxes: Record<string, UserBoxConfig>;
   tenantBoxPolicy: TenantBoxPolicy;
 }
@@ -749,6 +750,7 @@ export function normalizeBoxRegistryState(raw: unknown): BoxRegistryState {
   const empty: BoxRegistryState = {
     boxes: [],
     botBindings: {},
+    botWorkspaceDirs: {},
     userBoxes: {},
     tenantBoxPolicy: defaultTenantBoxPolicy(),
   };
@@ -762,6 +764,14 @@ export function normalizeBoxRegistryState(raw: unknown): BoxRegistryState {
     for (const [k, v] of Object.entries(o.botBindings as Record<string, unknown>)) {
       if (k && typeof v === 'string' && v.trim()) {
         botBindings[k] = v.trim();
+      }
+    }
+  }
+  const botWorkspaceDirs: Record<string, string> = {};
+  if (o.botWorkspaceDirs && typeof o.botWorkspaceDirs === 'object' && !Array.isArray(o.botWorkspaceDirs)) {
+    for (const [k, v] of Object.entries(o.botWorkspaceDirs as Record<string, unknown>)) {
+      if (k && typeof v === 'string' && v.trim()) {
+        botWorkspaceDirs[k] = v.trim();
       }
     }
   }
@@ -788,6 +798,7 @@ export function normalizeBoxRegistryState(raw: unknown): BoxRegistryState {
   return {
     boxes,
     botBindings,
+    botWorkspaceDirs,
     userBoxes,
     tenantBoxPolicy: normalizeTenantBoxPolicy(o.tenantBoxPolicy),
   };

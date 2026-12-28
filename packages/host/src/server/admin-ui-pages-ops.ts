@@ -244,6 +244,63 @@ export const ADMIN_UI_PAGES_OPS_JS = `
     });
   }
 
+  function opsOpenBotWorkspaceModal(agent, currentWorkspaceDir, boxConfig, onDone) {
+    var bc = (boxConfig && boxConfig.config) || {};
+    var wsBase = bc.hostWorkspaceDir || '';
+    var isoMode = bc.hostWorkspaceIsolation === 'isolated' ? 'isolated' : 'shared';
+    var extraRoots = Array.isArray(bc.hostAllowedRoots) ? bc.hostAllowedRoots : [];
+    var placeholder = (wsBase || '/path/to/host-workspace') + '/' + (agent.id || 'bot');
+    var infoHtml =
+      '<div style="font-size:12px;color:var(--text-secondary);line-height:1.5;margin-bottom:12px;padding:10px 12px;border-radius:10px;background:var(--bg-surface-2);border:1px solid var(--border-subtle)">' +
+      '<div>' + t('当前隔离模式：', 'Isolation mode: ') + '<span class="mono">' + esc(isoMode) + '</span></div>' +
+      '<div>' + t('全局工作目录：', 'Global workspace dir: ') + '<span class="mono">' + esc(wsBase || t('未设置', 'unset')) + '</span></div>' +
+      (extraRoots.length > 0 ? '<div>' + t('允许的额外根目录：', 'Allowed extra roots: ') + '<span class="mono">' + esc(extraRoots.join(':')) + '</span></div>' : '') +
+      '</div>';
+    var body =
+      '<form id="botWsModalForm">' +
+      infoHtml +
+      '<div class="field-group"><label class="field-label">' + t('显式工作目录覆盖（绝对路径）', 'Explicit Workspace Override (absolute path)') + '</label>' +
+      '<input class="input mono" id="bwWorkspaceDir" value="' + esc(currentWorkspaceDir || '') + '" placeholder="' + esc(placeholder) + '" /></div>' +
+      '<p style="margin:-4px 0 16px;font-size:11.5px;color:var(--text-muted);line-height:1.5">' +
+      t('必须是位于宿主工作目录或允许的额外根目录内的绝对路径，禁止包含 <code>..</code>，不能指向其他 Bot 的默认隔离目录或共享根目录本身。设置显式覆盖后，即使全局处于 <code>shared</code> 模式，该 Bot 的允许根目录也会收敛到该目录。', 'Must be an absolute path inside hostWorkspaceDir or hostAllowedRoots, without <code>..</code>, and cannot point to another Bot default isolated directory or the shared root itself. Setting an override narrows this Bot allowed roots even when global mode is <code>shared</code>.') +
+      '</p>' +
+      '<p style="margin:-10px 0 16px;font-size:11.5px;color:var(--text-muted);line-height:1.5">' +
+      t('注意：workspaceDir 只限制文件工具与 shell 默认 cwd。Shell 隔离需要设置环境变量 <code>ROKBOT_HOST_SANDBOX=workspace-write</code>（bwrap / Seatbelt）；未设置时 <code>box_exec</code> 仍可读写工作目录之外的文件。即使开启沙箱，读取共享目录仍然可行（--ro-bind / /），<code>os.tmpdir()</code> 保持可写；前台与后台的 <code>box_exec</code>（包括 background: true）都会被包进操作系统沙箱。', 'Note: workspaceDir only confines the file tools and the default shell cwd. Shell confinement requires <code>ROKBOT_HOST_SANDBOX=workspace-write</code> (bwrap / Seatbelt); without it <code>box_exec</code> can still read and write outside the workspace dir. Even with the sandbox, reads of shared directories remain possible (--ro-bind / /) and <code>os.tmpdir()</code> stays writable; both foreground and background <code>box_exec</code> (background: true) are wrapped in the OS sandbox.') +
+      '</p>' +
+      '<div class="row" style="justify-content:space-between">' +
+      '<button type="button" class="btn btn-secondary btn-sm" id="bwClearBtn">' + t('清除覆盖', 'Clear Override') + '</button>' +
+      '<button type="submit" class="btn btn-sm">' + t('保存工作目录', 'Save Workspace Dir') + '</button>' +
+      '</div>' +
+      '</form>';
+
+    openModal(t('配置 Bot 工作目录：', 'Bot Workspace Override: ') + (agent.name || agent.id), body, function (close) {
+      document.getElementById('bwClearBtn').onclick = async function () {
+        try {
+          await api('/bots/' + encodeURIComponent(agent.id) + '/box', {
+            method: 'PUT',
+            body: JSON.stringify({ workspaceDir: null })
+          });
+          close();
+          toast(t('已清除 Bot 工作目录覆盖', 'Cleared Bot workspace override'), 'success');
+          if (onDone) await onDone();
+        } catch (err) { toast(err.message, 'danger'); }
+      };
+      document.getElementById('botWsModalForm').onsubmit = async function (ev) {
+        ev.preventDefault();
+        var val = document.getElementById('bwWorkspaceDir').value.trim();
+        try {
+          await api('/bots/' + encodeURIComponent(agent.id) + '/box', {
+            method: 'PUT',
+            body: JSON.stringify({ workspaceDir: val || null })
+          });
+          close();
+          toast(val ? t('Bot 工作目录覆盖已保存', 'Bot workspace override saved') : t('已清除 Bot 工作目录覆盖', 'Cleared Bot workspace override'), 'success');
+          if (onDone) await onDone();
+        } catch (err) { toast(err.message, 'danger'); }
+      };
+    });
+  }
+
   function opsOpenTenantBoxPolicyModal(policy, onDone) {
     var p = policy || {
       mode: 'shared',
@@ -269,8 +326,8 @@ export const ADMIN_UI_PAGES_OPS_JS = `
       '<div id="tbpPanelPerUser" style="' + (p.mode === 'per-user' ? '' : 'display:none') + '">' +
       '<div class="grid-2">' +
       '<div class="field-group"><label class="field-label">' + t('默认规格预设', 'Default Preset') + '</label><select class="select" id="tbpPerUserPreset">' +
-      '<option value="standard"' + ((p.perUser && p.perUser.defaultPreset) === 'standard' ? ' selected' : '') + '>2核 4G (standard)</option>' +
-      '<option value="high"' + ((p.perUser && p.perUser.defaultPreset) === 'high' ? ' selected' : '') + '>4核 8G (high)</option>' +
+      '<option value="standard"' + ((p.perUser && p.perUser.defaultPreset) === 'standard' ? ' selected' : '') + '>' + t('2核 4G (standard)', '2 vCPU / 4G (standard)') + '</option>' +
+      '<option value="high"' + ((p.perUser && p.perUser.defaultPreset) === 'high' ? ' selected' : '') + '>' + t('4核 8G (high)', '4 vCPU / 8G (high)') + '</option>' +
       '</select></div>' +
       '<div class="field-group"><label class="field-label">' + t('同时运行上限', 'Max Running') + '</label><input class="input" id="tbpPerUserMax" type="number" min="1" max="256" value="' + esc(String((p.perUser && p.perUser.maxRunning) || 8)) + '" /></div>' +
       '</div></div>' +
@@ -284,8 +341,8 @@ export const ADMIN_UI_PAGES_OPS_JS = `
       '</div>' +
       '<div class="field-group"><label class="field-label">' + t('外部管理服务 URL (externalUrl)', 'External URL') + '</label><input class="input mono" id="tbpAdvUrl" value="' + esc((p.advanced && p.advanced.externalUrl) || '') + '" placeholder="https://box-manager.internal:9100" /></div>' +
       '<div class="field-group"><label class="field-label">' + t('默认池规格预设', 'Pool Default Preset') + '</label><select class="select" id="tbpAdvPreset">' +
-      '<option value="standard"' + ((p.advanced && p.advanced.pool && p.advanced.pool.defaultPreset) === 'standard' ? ' selected' : '') + '>2核 4G (standard)</option>' +
-      '<option value="high"' + ((p.advanced && p.advanced.pool && p.advanced.pool.defaultPreset) === 'high' ? ' selected' : '') + '>4核 8G (high)</option>' +
+      '<option value="standard"' + ((p.advanced && p.advanced.pool && p.advanced.pool.defaultPreset) === 'standard' ? ' selected' : '') + '>' + t('2核 4G (standard)', '2 vCPU / 4G (standard)') + '</option>' +
+      '<option value="high"' + ((p.advanced && p.advanced.pool && p.advanced.pool.defaultPreset) === 'high' ? ' selected' : '') + '>' + t('4核 8G (high)', '4 vCPU / 8G (high)') + '</option>' +
       '</select></div>' +
       '</div>' +
       '<div class="row" style="justify-content:flex-end;margin-top:14px"><button type="submit" class="btn btn-sm">' + t('保存分配策略', 'Save Policy') + '</button></div>' +
@@ -341,6 +398,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
     return {
       mode: mode,
       hostWorkspaceDir: bc.hostWorkspaceDir || '',
+      hostWorkspaceIsolation: bc.hostWorkspaceIsolation === 'isolated' ? 'isolated' : 'shared',
       hostAllowedRoots: Array.isArray(bc.hostAllowedRoots) ? bc.hostAllowedRoots.join(':') : (bc.hostAllowedRoots || ''),
       hostVncUrl: bc.hostVncUrl || '',
       hostVncUsername: bc.hostVncUsername || '',
@@ -362,6 +420,8 @@ export const ADMIN_UI_PAGES_OPS_JS = `
     var el;
     el = document.getElementById('boxHostWorkspace');
     if (el) state.execBoxDraft.hostWorkspaceDir = el.value;
+    el = document.getElementById('boxHostWorkspaceIsolation');
+    if (el) state.execBoxDraft.hostWorkspaceIsolation = el.checked ? 'isolated' : 'shared';
     el = document.getElementById('boxHostRoots');
     if (el) state.execBoxDraft.hostAllowedRoots = el.value;
     el = document.getElementById('boxHostVncUrl');
@@ -671,6 +731,9 @@ export const ADMIN_UI_PAGES_OPS_JS = `
     var reg = state.boxRegistry || { boxes: [], bindings: {}, userBoxes: {}, defaultBoxId: null };
     var regBoxes = reg.boxes || [];
     var botBindings = reg.bindings || {};
+    var botWorkspaceDirs = reg.botWorkspaceDirs || {};
+    var savedIsolation = bc.hostWorkspaceIsolation === 'isolated' ? 'isolated' : 'shared';
+    var savedHostWs = bc.hostWorkspaceDir || '';
     var defaultBoxId = reg.defaultBoxId || (regBoxes[0] && regBoxes[0].id) || null;
     var defaultBoxObj = regBoxes.find(function (b) { return b.id === defaultBoxId; }) || null;
     var policy = state.tenantBoxPolicy || reg.tenantBoxPolicy || { mode: 'shared' };
@@ -752,12 +815,15 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         t('建议将 websockify / noVNC 仅绑定本机回环：<code>websockify --web &lt;novnc&gt; 127.0.0.1:6080 127.0.0.1:5900</code>（macOS 屏幕共享 / Linux x11vnc）。填写上方凭据后，Host 服务端会自动完成 ARD / VncAuth 鉴权，客户端打开即直连桌面且密码永不下发到浏览器。', 'Bind websockify / noVNC to loopback only: <code>websockify --web &lt;novnc&gt; 127.0.0.1:6080 127.0.0.1:5900</code> (macOS Screen Sharing / Linux x11vnc). When credentials are set above, the Host authenticates ARD / VncAuth server-side so browsers connect passwordlessly without ever receiving the password.') +
         '</div>' +
         '<div style="display:flex;flex-direction:column;gap:12px;margin-top:6px;padding-top:12px;border-top:1px solid var(--border-subtle)">' +
+        '<div class="row" style="justify-content:space-between;flex-wrap:nowrap"><div><div style="font-size:13px;font-weight:600">' + t('按 Bot 隔离宿主工作目录 (isolated)', 'Per-Bot Workspace Isolation (isolated)') + '</div><div style="font-size:11.5px;color:var(--text-muted)">' + t('开启后每个 Bot 默认隔离到 &lt;hostWorkspaceDir&gt;/&lt;botId&gt;，不再放行全局额外根目录（除非为该 Bot 显式指定覆盖目录）', 'When enabled, each Bot defaults to &lt;hostWorkspaceDir&gt;/&lt;botId&gt; and global extra roots are no longer shared unless overridden per Bot') + '</div></div>' + switchHtml('boxHostWorkspaceIsolation', draft.hostWorkspaceIsolation === 'isolated') + '</div>' +
         '<div class="row" style="justify-content:space-between;flex-wrap:nowrap"><div><div style="font-size:13px;font-weight:600">' + t('启用宿主桌面 GUI 工具', 'Enable Host GUI Tools') + '</div><div style="font-size:11.5px;color:var(--text-muted)">' + t('允许具备桌面权限的 Bot 操作屏幕与键鼠（若宿主机支持）', 'Allow bots to control host desktop GUI when supported') + '</div></div>' + switchHtml('boxHostGuiEnabled', Boolean(draft.hostGuiEnabled)) + '</div>' +
         '<div class="row" style="justify-content:space-between;flex-wrap:nowrap"><div><div style="font-size:13px;font-weight:600">' + t('允许访问部署机完整文件系统', 'Allow Full Host Filesystem Access') + '</div><div style="font-size:11.5px;color:var(--text-muted)">' + t('解除工作目录与额外目录沙箱限制', 'Bypass workspace & extra-root directory jail') + '</div></div>' + switchHtml('boxHostFullFs', Boolean(draft.hostFullFs)) + '</div>' +
         '</div>' +
         '<div class="danger-callout" style="margin-top:14px;display:flex;align-items:flex-start;gap:9px;padding:11px 13px;border-radius:12px;background:' + calloutBg + ';border:1px solid ' + calloutBorder + ';color:' + calloutColor + ';font-size:12.5px;line-height:1.45">' +
         opsSvgIcon('warn', calloutColor, 17) +
-        '<span>' + t('高危权限提示：开启后 Bot 可读写整台部署机文件，仅建议个人可信环境使用。', 'High-risk permission notice: when enabled, bots can read and write the entire host filesystem. Use only in trusted personal environments.') + '</span>' +
+        '<span>' + ((draft.hostFullFs && draft.hostWorkspaceIsolation === 'isolated')
+          ? t('高危权限提示：已同时开启完整文件系统访问与工作目录隔离。每个 Bot 的 workspaceRoot 与 /workspace 仍会映射到各自隔离目录，但完整文件系统访问会绕过目录沙箱拦截（敏感系统路径与 Host 数据库仍受保护），仅建议个人可信环境使用。', 'High-risk permission notice: full host filesystem access is enabled alongside workspace isolation. Each Bot workspaceRoot and /workspace still map to its isolated folder, while full-FS bypasses the directory sandbox jail (protected system paths and Host DB remain blocked). Use only in trusted personal environments.')
+          : t('高危权限提示：开启后 Bot 可读写整台部署机文件，仅建议个人可信环境使用。', 'High-risk permission notice: when enabled, bots can read and write the entire host filesystem. Use only in trusted personal environments.')) + '</span>' +
         '</div>' +
         '</div>';
     } else if (isBoxModeCard) {
@@ -848,6 +914,8 @@ export const ADMIN_UI_PAGES_OPS_JS = `
     /* ----- Per-Bot Box Assignment ----- */
     var botRowsHtml = (state.agents || []).map(function (ag) {
       var boundVal = botBindings[ag.id] || 'default';
+      var wsOverride = botWorkspaceDirs[ag.id] || '';
+      var usesHost = boundVal === 'host' || (boundVal === 'default' && savedMode === 'host');
       var effHint = boundVal === 'none'
         ? t('不使用 Box（禁止执行命令/文件/桌面）', 'No Box (tools disabled)')
         : (boundVal === 'host'
@@ -855,6 +923,11 @@ export const ADMIN_UI_PAGES_OPS_JS = `
           : (boundVal === 'default'
             ? t('跟随用户 / 全局默认：', 'Follow user / default: ') + ((defaultBoxObj && defaultBoxObj.name) || t('未设置', 'unset'))
             : t('单独指定：', 'Dedicated: ') + ((regBoxes.find(function (x) { return x.id === boundVal; }) || {}).name || (boundVal + ' (' + t('已删除/不可用', 'missing') + ')'))));
+      var wsHintHtml = wsOverride
+        ? '<div class="mono" style="font-size:11px;color:var(--text-muted);margin-top:2px" data-private>' + t('工作目录覆盖: ', 'Workspace override: ') + esc(wsOverride) + '</div>'
+        : ((usesHost && savedIsolation === 'isolated')
+          ? '<div class="mono" style="font-size:11px;color:var(--text-muted);margin-top:2px" data-private>' + t('隔离工作目录: ', 'Isolated workspace: ') + esc((savedHostWs || '<host-workspace>') + '/' + ag.id) + '</div>'
+          : '');
       return (
         '<div class="box-bind-row">' +
         '<div class="row" style="gap:10px;min-width:0;flex:1">' +
@@ -862,11 +935,15 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         '<div style="min-width:0">' +
         '<div style="font-size:13.5px;font-weight:600;color:var(--text-primary)">' + esc(ag.name || ag.id) + (ag.isGroup ? ' <span class="badge badge-info">' + t('群聊', 'Group') + '</span>' : '') + '</div>' +
         '<div style="font-size:11.5px;color:var(--text-secondary)">' + esc(effHint) + '</div>' +
+        wsHintHtml +
         '</div>' +
         '</div>' +
+        '<div class="row" style="gap:8px;flex-wrap:wrap">' +
         '<select class="select" style="width:240px;max-width:100%" data-bot-box-select="' + esc(ag.id) + '">' +
         opsBuildBoxSelectOptions(regBoxes, boundVal, { includeDefault: true }) +
         '</select>' +
+        '<button type="button" class="btn btn-secondary btn-xs" data-edit-bot-ws="' + esc(ag.id) + '">' + (wsOverride ? t('工作目录 ✓', 'Workspace ✓') : t('工作目录', 'Workspace')) + '</button>' +
+        '</div>' +
         '</div>'
       );
     }).join('');
@@ -875,7 +952,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
     var userBoxRowsHtml = (state.users || []).map(function (u) {
       var uCfg = (u.boxConfig) || (reg.userBoxes && reg.userBoxes[u.id]) || null;
       var curBoxVal = (uCfg && uCfg.enabled === false) ? 'none' : ((uCfg && uCfg.executionBoxId) || 'default');
-      var presetLabel = (uCfg && uCfg.preset === 'high') ? '4核 8G' : '2核 4G';
+      var presetLabel = (uCfg && uCfg.preset === 'high') ? t('4核 8G', '4 vCPU / 8G') : t('2核 4G', '2 vCPU / 4G');
       return (
         '<div class="box-bind-row">' +
         '<div style="min-width:0;flex:1">' +
@@ -1045,6 +1122,12 @@ export const ADMIN_UI_PAGES_OPS_JS = `
       if (inp) inp.oninput = opsSyncBoxDraftFromDom;
     }
 
+    var isoSw = document.getElementById('boxHostWorkspaceIsolation');
+    if (isoSw) isoSw.onchange = function () {
+      opsSyncBoxDraftFromDom();
+      renderPartial();
+    };
+
     var guiSw = document.getElementById('boxHostGuiEnabled');
     if (guiSw) guiSw.onchange = opsSyncBoxDraftFromDom;
 
@@ -1088,6 +1171,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
       var payload = {
         mode: draft.mode || 'host',
         hostWorkspaceDir: String(draft.hostWorkspaceDir || '').trim(),
+        hostWorkspaceIsolation: draft.hostWorkspaceIsolation === 'isolated' ? 'isolated' : 'shared',
         hostAllowedRoots: rootsRaw.split(':').map(function (s) { return s.trim(); }).filter(Boolean),
         hostFullFs: Boolean(draft.hostFullFs),
         hostGuiEnabled: Boolean(draft.hostGuiEnabled),
@@ -1358,16 +1442,27 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         var val = sel.value;
         sel.disabled = true;
         try {
-          if (val === 'default') {
-            await api('/bots/' + encodeURIComponent(botId) + '/box', { method: 'DELETE' });
-          } else {
-            await api('/bots/' + encodeURIComponent(botId) + '/box', { method: 'PUT', body: JSON.stringify({ executionBoxId: val }) });
-          }
+          await api('/bots/' + encodeURIComponent(botId) + '/box', { method: 'PUT', body: JSON.stringify({ executionBoxId: val === 'default' ? 'default' : val }) });
           toast(t('Bot Box 绑定已保存', 'Bot Box binding saved'), 'success');
           await loadExecution();
           renderPartial();
         } catch (e) { toast(e.message, 'danger'); }
         finally { sel.disabled = false; }
+      };
+    }
+
+    var botWsBtns = document.querySelectorAll('[data-edit-bot-ws]');
+    for (var bw = 0; bw < botWsBtns.length; bw++) {
+      botWsBtns[bw].onclick = function () {
+        var botId = this.getAttribute('data-edit-bot-ws');
+        var agent = (state.agents || []).find(function (a) { return a.id === botId; });
+        var wsMap = (state.boxRegistry && state.boxRegistry.botWorkspaceDirs) || {};
+        if (agent) {
+          opsOpenBotWorkspaceModal(agent, wsMap[botId] || '', state.boxConfig, async function () {
+            await loadExecution();
+            renderPartial();
+          });
+        }
       };
     }
 
@@ -2249,7 +2344,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         var foundBox = regBoxes.find(function (b) { return b.id === uCfg.executionBoxId; });
         boxSummary = (foundBox && foundBox.name) || uCfg.executionBoxId;
       }
-      var presetLabel = (uCfg && uCfg.preset === 'high') ? '4核8G' : '2核4G';
+      var presetLabel = (uCfg && uCfg.preset === 'high') ? t('4核8G', '4 vCPU / 8G') : t('2核4G', '2 vCPU / 4G');
       return (
         '<tr>' +
         '<td data-private><strong>' + esc(u.username) + '</strong></td>' +
@@ -2316,7 +2411,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
       '<input class="input" id="newUserPassword" type="password" style="width:160px" placeholder="' + t('初始密码', 'Password') + '" required />' +
       '<select class="select" id="newUserRole" style="width:110px"><option value="member">member</option><option value="admin">admin</option></select>' +
       '<select class="select" id="newUserBoxId" style="width:170px">' + opsBuildBoxSelectOptions(regBoxes, 'default', { includeDefault: true, defaultLabel: t('默认 Box', 'Default Box') }) + '</select>' +
-      '<select class="select" id="newUserBoxPreset" style="width:110px"><option value="standard">2核 4G</option><option value="high">4核 8G</option></select>' +
+      '<select class="select" id="newUserBoxPreset" style="width:110px"><option value="standard">' + t('2核 4G', '2 vCPU / 4G') + '</option><option value="high">' + t('4核 8G', '4 vCPU / 8G') + '</option></select>' +
       '<button type="submit" class="btn btn-sm">' + t('创建', 'Create') + '</button>' +
       '</form>' +
       '</div>' +
@@ -2929,7 +3024,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         '<div class="row">' + switchHtml('tsNotifEnabled', tsNotif.isEnabled !== false) + '<span style="font-size:13px">' + t('默认开启桌面/主机通知', 'Enable notifications by default') + '</span></div>' +
         '<div class="row">' + switchHtml('tsSuggEnabled', tsSugg.enabled !== false) + '<span style="font-size:13px">' + t('默认开启输入建议与补全', 'Enable input suggestions & completion') + '</span></div>' +
         '<div class="row">' + switchHtml('tsHighRiskApproval', ts.highRiskCommandApprovalEnabled !== false) + '<span style="font-size:13px">' + t('高危命令二次审批（仅管理员可关闭）', 'High-risk command approval (admin-only override)') + '</span></div>' +
-        '<div class="row">' + switchHtml('tsDualBrainFrontdesk', ts.dualBrainFrontdesk !== false) + '<span style="font-size:13px">' + t('双脑前台统筹模式（主线程快速统筹，重任务走后台子线程）', 'Dual-brain frontdesk orchestration (fast main thread, background workers for heavy tasks)') + '</span></div>' +
+        '<div class="row">' + switchHtml('tsDualBrainFrontdesk', Boolean(ts.dualBrainFrontdesk)) + '<span style="font-size:13px">' + t('双脑前台统筹模式（主线程快速统筹，重任务走后台子线程）', 'Dual-brain frontdesk orchestration (fast main thread, background workers for heavy tasks)') + '</span></div>' +
         '</div>' +
         '</div>' +
         '</div>' +

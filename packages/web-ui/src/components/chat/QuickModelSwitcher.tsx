@@ -18,12 +18,15 @@ interface QuickModelSwitcherProps {
 const EFFORT_LABELS: Record<string, { zh: string; en: string }> = {
   default: { zh: '默认', en: 'Default' },
   auto: { zh: '自动', en: 'Auto' },
+  none: { zh: '关闭', en: 'Off' },
   minimal: { zh: '极低', en: 'Min' },
   low: { zh: '低', en: 'Low' },
   medium: { zh: '中', en: 'Med' },
   high: { zh: '高', en: 'High' },
   xhigh: { zh: '极高', en: 'XHigh' },
   max: { zh: '最大', en: 'Max' },
+  ultra: { zh: '超高', en: 'Ultra' },
+  persistent: { zh: '持久', en: 'Persistent' },
 };
 
 function formatEffortLabel(effort: string, lang: import('@/lib/i18n').Lang): string {

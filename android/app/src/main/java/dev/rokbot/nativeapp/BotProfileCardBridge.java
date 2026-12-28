@@ -693,6 +693,8 @@ public final class BotProfileCardBridge {
             case "high": return "高";
             case "xhigh": return "极高";
             case "max": return "最大";
+            case "ultra": return "超高";
+            case "persistent": return "持久";
             default: return effort;
         }
     }

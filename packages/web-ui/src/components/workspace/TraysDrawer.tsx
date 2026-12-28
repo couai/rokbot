@@ -52,7 +52,7 @@ export const TraysDrawer: React.FC = () => {
       title={bi('异常与托盘通知中心', 'Failures & Trays Center', lang)}
       maxWidthClass="max-w-lg"
     >
-      <div data-testid="trays-drawer" className="space-y-3">
+      <div data-testid="trays-drawer" className="p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <span className="text-[12.5px] text-[var(--rok-text-secondary)]">
             {bi(`共 ${trays.length} 条系统提示`, `${trays.length} active tray items`, lang)}

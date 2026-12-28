@@ -48,11 +48,17 @@ export function createBuiltinMcpResources(deps: BuiltinMcpResourceDeps): {
       description: 'Newest pending or claimed RokBot handoff ticket.',
       mimeType: 'application/json',
       requiredScope: 'handoff',
-      read: async (auth) => ({
-        uri: 'rokbot://handoffs/latest',
-        mimeType: 'application/json',
-        text: JSON.stringify({ handoff: deps.store.getHandoff(auth.user.id, 'latest') }, null, 2),
-      }),
+      read: async (auth) => {
+        const handoff = deps.store.getHandoff(auth.user.id, 'latest');
+        if (handoff?.agentId) {
+          assertMcpAgentAccess(auth, deps.db, handoff.agentId);
+        }
+        return {
+          uri: 'rokbot://handoffs/latest',
+          mimeType: 'application/json',
+          text: JSON.stringify({ handoff }, null, 2),
+        };
+      },
     },
     {
       uri: 'rokbot://bots',
@@ -103,11 +109,17 @@ export function createBuiltinMcpResources(deps: BuiltinMcpResourceDeps): {
         const m = /^rokbot:\/\/handoffs\/([^/?#]+)$/.exec(uri);
         return m?.[1] ? { handoffId: decodeURIComponent(m[1]) } : null;
       },
-      read: async (uri, params, auth) => ({
-        uri,
-        mimeType: 'application/json',
-        text: JSON.stringify({ handoff: deps.store.getHandoff(auth.user.id, params.handoffId ?? '') }, null, 2),
-      }),
+      read: async (uri, params, auth) => {
+        const handoff = deps.store.getHandoff(auth.user.id, params.handoffId ?? '');
+        if (handoff?.agentId) {
+          assertMcpAgentAccess(auth, deps.db, handoff.agentId);
+        }
+        return {
+          uri,
+          mimeType: 'application/json',
+          text: JSON.stringify({ handoff }, null, 2),
+        };
+      },
     },
     {
       uriTemplate: 'rokbot://bots/{agentId}/transcript',
@@ -140,6 +152,9 @@ export function createBuiltinMcpResources(deps: BuiltinMcpResourceDeps): {
       get: async (args, auth) => {
         const id = args.handoff_id?.trim() || 'latest';
         const handoff = deps.store.getHandoff(auth.user.id, id);
+        if (handoff?.agentId) {
+          assertMcpAgentAccess(auth, deps.db, handoff.agentId);
+        }
         return {
           description: handoff ? `Continue RokBot handoff ${handoff.id}` : 'Pick up latest RokBot handoff',
           messages: [
@@ -164,18 +179,23 @@ export function createBuiltinMcpResources(deps: BuiltinMcpResourceDeps): {
         { name: 'agent_id', description: 'Target RokBot agent ID.', required: true },
         { name: 'limit', description: 'Number of recent messages to load.', required: false },
       ],
-      get: async (args) => ({
-        description: `Load recent context from RokBot bot ${args.agent_id || ''}`,
-        messages: [
-          {
-            role: 'user',
-            content: {
-              type: 'text',
-              text: `Call rokbot_chat_read(agentId: "${args.agent_id ?? ''}", limit: ${Number(args.limit) || 20}) and rokbot_attachments_list(agentId: "${args.agent_id ?? ''}") to understand the full context before proceeding.`,
+      get: async (args, auth) => {
+        if (args.agent_id?.trim()) {
+          assertMcpAgentAccess(auth, deps.db, args.agent_id.trim());
+        }
+        return {
+          description: `Load recent context from RokBot bot ${args.agent_id || ''}`,
+          messages: [
+            {
+              role: 'user',
+              content: {
+                type: 'text',
+                text: `Call rokbot_chat_read(agentId: "${args.agent_id ?? ''}", limit: ${Number(args.limit) || 20}) and rokbot_attachments_list(agentId: "${args.agent_id ?? ''}") to understand the full context before proceeding.`,
+              },
             },
-          },
-        ],
-      }),
+          ],
+        };
+      },
     },
     {
       name: 'report_back',
@@ -185,20 +205,25 @@ export function createBuiltinMcpResources(deps: BuiltinMcpResourceDeps): {
         { name: 'agent_id', description: 'Target RokBot agent ID.', required: true },
         { name: 'handoff_id', description: 'Optional handoff ID to complete.', required: false },
       ],
-      get: async (args) => ({
-        description: 'Report progress back to RokBot',
-        messages: [
-          {
-            role: 'user',
-            content: {
-              type: 'text',
-              text: args.handoff_id
-                ? `Call rokbot_handoff_complete(handoffId: "${args.handoff_id}", summary: "...", details: "...", artifacts: [...]) to report your final results back to RokBot.`
-                : `Call rokbot_chat_post(agentId: "${args.agent_id ?? ''}", title: "Progress Report", content: "...", mode: "note") and rokbot_notify if user attention is needed.`,
+      get: async (args, auth) => {
+        if (args.agent_id?.trim()) {
+          assertMcpAgentAccess(auth, deps.db, args.agent_id.trim());
+        }
+        return {
+          description: 'Report progress back to RokBot',
+          messages: [
+            {
+              role: 'user',
+              content: {
+                type: 'text',
+                text: args.handoff_id
+                  ? `Call rokbot_handoff_complete(handoffId: "${args.handoff_id}", summary: "...", details: "...", artifacts: [...]) to report your final results back to RokBot.`
+                  : `Call rokbot_chat_post(agentId: "${args.agent_id ?? ''}", title: "Progress Report", content: "...", mode: "note") and rokbot_notify if user attention is needed.`,
+              },
             },
-          },
-        ],
-      }),
+          ],
+        };
+      },
     },
   ];
 

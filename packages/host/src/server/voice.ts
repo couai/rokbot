@@ -802,7 +802,10 @@ export async function* synthesizeSpeechStreamAudio(opts: {
         yieldedAny = true;
         yield chunk;
       }
-      if (yieldedAny) return;
+      if (!yieldedAny && !opts.signal?.aborted) {
+        opts.onError?.('Configured TTS returned no audio');
+      }
+      return;
     } catch (err) {
       if (opts.signal?.aborted) return;
       opts.onError?.(err instanceof Error ? err.message : String(err));
@@ -1410,8 +1413,12 @@ export class VoiceGateway {
               inc.status = 'accepted';
               inc.acceptedByDeviceId = params.deviceId ?? null;
               this.publishIncomingCallEvent(inc);
+              return inc;
             }
-            return inc.status === 'accepted' ? inc : null;
+            if (inc.status === 'accepted' && inc.acceptedByDeviceId === (params.deviceId ?? null)) {
+              return inc;
+            }
+            return null;
           })()
         : null;
 
@@ -2268,8 +2275,22 @@ export class VoiceGateway {
             mimeType: synth.contentType,
           });
         } else if (!synth.isFallback || this.isDemoVoiceMode(session.agentId)) {
+          const extractWavData = (buf: Buffer): Buffer => {
+            if (!isValidWavBuffer(buf)) return buf;
+            let offset = 12;
+            while (offset + 8 <= buf.length) {
+              const chunkId = buf.toString('ascii', offset, offset + 4);
+              const chunkSize = buf.readUInt32LE(offset + 4);
+              const dataStart = offset + 8;
+              if (chunkId === 'data') {
+                return buf.subarray(dataStart, Math.min(buf.length, dataStart + chunkSize));
+              }
+              offset = dataStart + chunkSize + (chunkSize % 2);
+            }
+            return buf.subarray(44);
+          };
           const botPcm = isValidWavBuffer(synth.buffer)
-            ? synth.buffer.subarray(44)
+            ? extractWavData(synth.buffer)
             : synthesizeDemoWav(speakable, activeCall.voice).pcm;
           const chunkBytes = 4800;
           for (let off = 0; off < botPcm.length; off += chunkBytes) {
@@ -2483,8 +2504,10 @@ export class VoiceGateway {
     let postPlaybackCooldownUntilMs = 0;
     let lastAssistantEchoContext: { text: string; atMs: number } | null = null;
     let bargeInCaptureActive = false;
+    let bargeInCaptureStartedAtMs = 0;
     let bargeInCaptureBuffers: Buffer[] = [];
     let bargeInCaptureBytes = 0;
+    const BARGE_IN_CAPTURE_MAX_MS = 4_000;
     const cancelledOutputItemIds = new Set<string>();
     let suppressPlaybackDoneUntilNextResponse = false;
     let inSpeech = false;
@@ -2524,6 +2547,7 @@ export class VoiceGateway {
       }
       if (!inSpeech && !bargeInCaptureActive) {
         bargeInCaptureActive = true;
+        bargeInCaptureStartedAtMs = Date.now();
         bargeInCaptureBuffers = preRollFrames.slice();
         bargeInCaptureBytes = bargeInCaptureBuffers.reduce((acc, b) => acc + b.length, 0);
       }
@@ -2824,9 +2848,15 @@ export class VoiceGateway {
             if (preRollFrames.length > PRE_ROLL_FRAMES) {
               preRollFrames.shift();
             }
-            if (bargeInCaptureActive && bargeInCaptureBytes + frame.length <= MAX_USER_PCM_BYTES) {
-              bargeInCaptureBuffers.push(frame);
-              bargeInCaptureBytes += frame.length;
+            if (bargeInCaptureActive) {
+              if (Date.now() - bargeInCaptureStartedAtMs > BARGE_IN_CAPTURE_MAX_MS) {
+                bargeInCaptureActive = false;
+                bargeInCaptureBuffers = [];
+                bargeInCaptureBytes = 0;
+              } else if (bargeInCaptureBytes + frame.length <= MAX_USER_PCM_BYTES) {
+                bargeInCaptureBuffers.push(frame);
+                bargeInCaptureBytes += frame.length;
+              }
             }
           }
 
@@ -3110,7 +3140,7 @@ export class VoiceGateway {
         }
         const targetAgent = this.db.getAgentRecord(toAgentId);
         const caller = this.db.getUserById(session.userId);
-        if (!targetAgent || (caller?.role !== 'admin' && targetAgent.ownerUserId !== session.userId)) {
+        if (!targetAgent || targetAgent.isGroup || (caller?.role !== 'admin' && targetAgent.ownerUserId !== session.userId)) {
           sendEvent('error', { error: { type: 'invalid_request_error', code: 'forbidden_target', message: 'access denied to target agent' } });
           return;
         }
@@ -3692,6 +3722,12 @@ export class VoiceGateway {
   }
 
   closeAll(): void {
+    for (const t of this.incomingCallTimers.values()) {
+      clearTimeout(t);
+    }
+    this.incomingCallTimers.clear();
+    this.incomingCallsById.clear();
+    this.pending.clear();
     for (const c of this.activeCallsByDevice.values()) {
       c.ws.close(1001, 'server shutting down');
     }

@@ -15,8 +15,10 @@ import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
 import android.webkit.WebView
 import android.widget.Toast
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
@@ -30,7 +32,9 @@ import java.util.concurrent.Executors
  */
 object WebViewDownloadHelper {
     private const val JS_BRIDGE_NAME = "RokBotWebDownload"
-    private val ioExecutor = Executors.newCachedThreadPool()
+    private const val MAX_DOWNLOAD_BYTES = 512L * 1024L * 1024L
+    private const val MAX_REDIRECTS = 5
+    private val ioExecutor = Executors.newFixedThreadPool(3)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     fun resolveDownloadFileName(
@@ -115,17 +119,17 @@ object WebViewDownloadHelper {
                     }
                 }
                 url.startsWith("blob:", ignoreCase = true) -> {
-                    val escapedUrl = url.replace("\\", "\\\\").replace("'", "\\'")
-                    val escapedName = fileName.replace("\\", "\\\\").replace("'", "\\'")
-                    val escapedMime = safeMime.replace("\\", "\\\\").replace("'", "\\'")
+                    val quotedUrl = JSONObject.quote(url)
+                    val quotedName = JSONObject.quote(fileName)
+                    val quotedMime = JSONObject.quote(safeMime)
                     val js = """
                         (function() {
-                          fetch('$escapedUrl')
+                          fetch($quotedUrl)
                             .then(function(r) { return r.blob(); })
                             .then(function(blob) {
                               var reader = new FileReader();
                               reader.onloadend = function() {
-                                window.$JS_BRIDGE_NAME.saveBase64(reader.result || '', '$escapedName', blob.type || '$escapedMime');
+                                window.$JS_BRIDGE_NAME.saveBase64(reader.result || '', $quotedName, blob.type || $quotedMime);
                               };
                               reader.readAsDataURL(blob);
                             })
@@ -232,31 +236,115 @@ object WebViewDownloadHelper {
         toast(context, if (isZh) "开始下载 $fileName" else "Downloading $fileName")
         var conn: HttpURLConnection? = null
         try {
-            conn = (URL(downloadUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 60_000
-                instanceFollowRedirects = true
-                if (!userAgent.isNullOrBlank()) setRequestProperty("User-Agent", userAgent)
-                if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", cookie)
-                if (!bearerToken.isNullOrBlank()) setRequestProperty("Authorization", "Bearer $bearerToken")
+            var currentUrl = downloadUrl
+            var currentCookie = cookie
+            var currentBearer = bearerToken
+            var code = 0
+            for (hop in 0..MAX_REDIRECTS) {
+                conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15_000
+                    readTimeout = 60_000
+                    instanceFollowRedirects = false
+                    if (!userAgent.isNullOrBlank()) setRequestProperty("User-Agent", userAgent)
+                    if (!currentCookie.isNullOrBlank()) setRequestProperty("Cookie", currentCookie)
+                    if (!currentBearer.isNullOrBlank()) setRequestProperty("Authorization", "Bearer $currentBearer")
+                }
+                code = conn.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val loc = conn.getHeaderField("Location")
+                    conn.disconnect()
+                    if (loc.isNullOrBlank() || hop == MAX_REDIRECTS) {
+                        throw IllegalStateException("Redirect failed: HTTP $code")
+                    }
+                    val nextUrl = URL(URL(currentUrl), loc).toString()
+                    if (!shouldAttachBearerAuth(nextUrl, currentUrl)) {
+                        currentBearer = null
+                        currentCookie = null
+                    }
+                    currentUrl = nextUrl
+                    continue
+                }
+                break
             }
-            val code = conn.responseCode
-            if (code !in 200..299) {
+            if (code !in 200..299 || conn == null) {
                 throw IllegalStateException("HTTP $code")
             }
             val resolvedName = resolveDownloadFileName(
-                downloadUrl,
+                currentUrl,
                 conn.getHeaderField("Content-Disposition"),
                 conn.contentType?.substringBefore(';') ?: mimeType
             )
             val resolvedMime = conn.contentType?.substringBefore(';')?.trim()?.takeIf { it.isNotEmpty() } ?: mimeType
-            val bytes = conn.inputStream.use { it.readBytes() }
-            writeBytesToDownloads(context, resolvedName, resolvedMime, bytes, isZh)
+            conn.inputStream.use { input ->
+                writeStreamToDownloads(context, resolvedName, resolvedMime, input, isZh)
+            }
         } catch (_: Throwable) {
             toast(context, if (isZh) "下载失败" else "Download failed")
         } finally {
             runCatching { conn?.disconnect() }
         }
+    }
+
+    private fun writeStreamToDownloads(
+        context: Context,
+        fileName: String,
+        mimeType: String,
+        input: InputStream,
+        isZh: Boolean
+    ) {
+        val safeName = sanitizeFileName(fileName)
+        val buffer = ByteArray(16 * 1024)
+        var total = 0L
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("MediaStore insert failed")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_DOWNLOAD_BYTES) throw IllegalStateException("File too large")
+                        out.write(buffer, 0, n)
+                    }
+                    out.flush()
+                } ?: throw IllegalStateException("OutputStream null")
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            } catch (err: Throwable) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw err
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (!dir.exists()) dir.mkdirs()
+            val target = uniqueFile(dir, safeName)
+            try {
+                FileOutputStream(target).use { out ->
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_DOWNLOAD_BYTES) throw IllegalStateException("File too large")
+                        out.write(buffer, 0, n)
+                    }
+                    out.flush()
+                }
+            } catch (err: Throwable) {
+                runCatching { target.delete() }
+                throw err
+            }
+        }
+        toast(context, if (isZh) "已保存到下载目录：$safeName" else "Saved to Downloads: $safeName")
     }
 
     private fun writeBytesToDownloads(

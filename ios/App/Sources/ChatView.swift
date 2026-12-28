@@ -943,9 +943,13 @@ private struct ChatContentView: View {
                         .onChange(of: vm.bottomStreamingLength) { _, _ in
                             if isPinnedToBottom && !scrollMetricsBox.isUserDragging && !scrollMetricsBox.isUserInteracting && !vm.isLoadingOlder && !showFindBar && highlightedEntryId == nil {
                                 let nowNs = DispatchTime.now().uptimeNanoseconds
-                                if nowNs &- scrollMetricsBox.lastStreamScrollNs >= 100_000_000 {
+                                if nowNs &- scrollMetricsBox.lastStreamScrollNs >= 150_000_000 {
                                     scrollMetricsBox.lastStreamScrollNs = nowNs
-                                    proxy.scrollTo("transcript-tail", anchor: .bottom)
+                                    var tx = Transaction()
+                                    tx.disablesAnimations = true
+                                    withTransaction(tx) {
+                                        proxy.scrollTo("transcript-tail", anchor: .bottom)
+                                    }
                                 }
                             }
                         }
@@ -6452,7 +6456,8 @@ private struct TranscriptRowView: View, Equatable {
 
     @ViewBuilder
     private func assistantProseAndTables(text: String, mdAccent: Color, palette p: RokBotPalette) -> some View {
-        let segments = MarkdownBlockParser.segmentBlocks(from: text)
+        let isCacheable = !entry.isStreaming
+        let segments = MarkdownBlockParser.segmentBlocks(from: text, cacheable: isCacheable)
         if segments.isEmpty && entry.isStreaming {
             MarkdownRenderer(
                 text: text,
@@ -6467,7 +6472,8 @@ private struct TranscriptRowView: View, Equatable {
                 wrapContentWidth: true,
                 onTapBotMention: onTapBotChip,
                 onOpenDeepLink: onOpenDeepLink,
-                onTableDragActive: onTableDragActive
+                onTableDragActive: onTableDragActive,
+                cacheable: false
             )
             .padding(.horizontal, 15)
             .padding(.vertical, 11)
@@ -6491,7 +6497,8 @@ private struct TranscriptRowView: View, Equatable {
                         wrapContentWidth: true,
                         onTapBotMention: onTapBotChip,
                         onOpenDeepLink: onOpenDeepLink,
-                        onTableDragActive: onTableDragActive
+                        onTableDragActive: onTableDragActive,
+                        cacheable: isCacheable
                     )
                     .padding(.horizontal, 15)
                     .padding(.vertical, 11)

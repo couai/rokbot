@@ -7,6 +7,7 @@ import type { SyncedModelEntry } from '@rokbot/protocol';
 import { badRequest } from '../../util/http.js';
 import { extractModelFamily, inferModelContextWindow, inferModelDisplayName } from '../model-catalog.js';
 import { CursorAuthPlugin, type CursorAuthPluginInstance } from './cursor-bridge/index.mjs';
+import { EFFORTS, resolveModelCapabilities } from './model-policy.js';
 import type { FetchLike } from './types.js';
 
 export const CURSOR_API_BASE = 'https://api2.cursor.sh';
@@ -187,11 +188,13 @@ function parseDirectCursorModels(payloads: Array<Record<string, unknown>>): Sync
         if (typeof item === 'string') {
           const id = item.trim();
           if (!id || byId.has(id)) continue;
+          const capEfforts = resolveModelCapabilities(id).efforts;
           byId.set(id, {
             id,
             displayName: inferModelDisplayName(id),
             modality: 'chat',
             contextWindowTokens: inferModelContextWindow(id),
+            ...(capEfforts.length > 0 ? { efforts: capEfforts } : {}),
             family: extractModelFamily(id),
             source: 'live',
           });
@@ -210,11 +213,13 @@ function parseDirectCursorModels(payloads: Array<Record<string, unknown>>): Sync
         const ctxRaw = Number(obj.maxContextWindow ?? obj.contextWindow ?? obj.contextWindowTokens ?? 0);
         const contextWindowTokens =
           Number.isFinite(ctxRaw) && ctxRaw > 0 ? ctxRaw : inferModelContextWindow(id);
+        const capEfforts = resolveModelCapabilities(id).efforts;
         byId.set(id, {
           id,
           displayName: inferModelDisplayName(id, displayRaw),
           modality: 'chat',
           contextWindowTokens,
+          ...(capEfforts.length > 0 ? { efforts: capEfforts } : {}),
           family: extractModelFamily(id),
           source: 'live',
         });
@@ -264,7 +269,15 @@ export async function fetchCursorModels(
       const ctxRaw = Number(meta?.limit?.context ?? 0);
       const contextWindowTokens = Number.isFinite(ctxRaw) && ctxRaw > 0 ? ctxRaw : inferModelContextWindow(id);
       const variants = meta?.variants && typeof meta.variants === 'object' ? Object.keys(meta.variants) : [];
-      const efforts = variants.filter((v) => v === 'low' || v === 'medium' || v === 'high' || v === 'xhigh');
+      const normalizedVariants = new Set(
+        variants.map((v) => {
+          const low = v.trim().toLowerCase();
+          return low === 'off' ? 'none' : low;
+        }),
+      );
+      const matchedEfforts = EFFORTS.filter((e) => normalizedVariants.has(e));
+      const efforts =
+        matchedEfforts.length > 0 ? [...matchedEfforts] : resolveModelCapabilities(id).efforts;
       out.push({
         id,
         displayName: inferModelDisplayName(id, typeof meta?.name === 'string' ? meta.name : undefined),

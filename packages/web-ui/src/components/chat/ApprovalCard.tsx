@@ -14,6 +14,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import type { ApprovalTranscriptEntry } from '@rokbot/protocol';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi, formatExactClock } from '@/lib/i18n';
 import { useChatStore } from '@/stores/chat-store';
 import { useSessionStore } from '@/stores/session-store';
@@ -41,11 +42,11 @@ export const ApprovalDetailModal: React.FC<{
   const handleCopyCmd = async () => {
     if (!cmd) return;
     try {
-      await navigator.clipboard?.writeText(cmd);
+      await copyTextToClipboard(cmd);
       setCopied(true);
       setTimeout(() => setCopied(false), 1400);
     } catch {
-      // ignore
+      useUiStore.getState().pushToast(bi('复制失败', 'Copy failed', lang), 'danger');
     }
   };
 
@@ -319,11 +320,11 @@ const ApprovalCardInner: React.FC<{
   const handleCopyCommand = async () => {
     if (!cmdText) return;
     try {
-      await navigator.clipboard?.writeText(cmdText);
+      await copyTextToClipboard(cmdText);
       setCmdCopied(true);
       setTimeout(() => setCmdCopied(false), 1400);
     } catch {
-      // ignore
+      pushToast(bi('复制失败', 'Copy failed', lang), 'danger');
     }
   };
 

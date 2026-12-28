@@ -1167,7 +1167,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     s.primeFromCache(agentId);
 
-    const req = api.openAgentWindowed({ id: agentId, limit: 80 });
+    const req = api.getAgentTranscriptWindow({ id: agentId, limit: 80 });
     openWindowInFlightByAgent.set(agentId, req);
     set((cur) => ({
       openingWindowByAgent: { ...cur.openingWindowByAgent, [agentId]: true },

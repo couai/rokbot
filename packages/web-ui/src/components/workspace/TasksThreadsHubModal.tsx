@@ -128,7 +128,7 @@ export const TasksThreadsHubModal: React.FC = () => {
       title={bi('任务与线程中心', 'Tasks & Threads Hub', lang)}
       maxWidthClass="max-w-2xl"
     >
-      <div data-testid="tasks-hub-modal" className="space-y-4">
+      <div data-testid="tasks-hub-modal" className="p-4 space-y-4">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-1 p-1 rounded-full bg-[var(--rok-bg-surface-2)]">
             <button

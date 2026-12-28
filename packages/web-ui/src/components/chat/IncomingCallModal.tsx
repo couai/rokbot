@@ -38,13 +38,23 @@ export const IncomingCallModal: React.FC = () => {
       void playNotificationSound('ping-4-chime-a');
       triggerHaptic([120, 80, 120]);
     }, 3200);
+    let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+    if (typeof incomingCall.expiresAtMs === 'number' && Number.isFinite(incomingCall.expiresAtMs)) {
+      const remaining = incomingCall.expiresAtMs - Date.now();
+      if (remaining <= 0) {
+        clearIncomingCall(incomingCall.callId);
+      } else {
+        expiryTimer = setTimeout(() => clearIncomingCall(incomingCall.callId), remaining);
+      }
+    }
     return () => {
+      if (expiryTimer) clearTimeout(expiryTimer);
       if (ringTimerRef.current) {
         clearInterval(ringTimerRef.current);
         ringTimerRef.current = null;
       }
     };
-  }, [incomingCall?.callId]);
+  }, [incomingCall?.callId, incomingCall?.expiresAtMs, clearIncomingCall]);
 
   if (!incomingCall) return null;
 
@@ -75,14 +85,14 @@ export const IncomingCallModal: React.FC = () => {
     setResponding('accept');
     const callId = incomingCall.callId;
     const targetAgentId = incomingCall.agentId;
-    setPendingIncomingCallId(callId);
-    setVoiceCallAgentId(targetAgentId);
-    setVoiceCallMeta({ voiceCallMinimized: false, voiceCallPhase: 'connecting' });
-    selectAgent(targetAgentId);
-    setMobileView('chat');
-    clearIncomingCall(callId);
     try {
       await api.respondIncomingCall(callId, 'accept');
+      setPendingIncomingCallId(callId);
+      setVoiceCallAgentId(targetAgentId);
+      setVoiceCallMeta({ voiceCallMinimized: false, voiceCallPhase: 'connecting' });
+      selectAgent(targetAgentId);
+      setMobileView('chat');
+      clearIncomingCall(callId);
       window.dispatchEvent(
         new CustomEvent('rokbot:voice-call-expand', { detail: { agentId: targetAgentId } }),
       );

@@ -138,21 +138,24 @@ describe('Worker adaptive routing, resource locks, and dual-brain frontdesk', ()
     expect(lock.acquire('desktop-gui', 'w2')).toEqual({ acquired: true });
   });
 
-  it('enables dualBrainFrontdesk by default (true) and respects settings opt-out and env overrides', () => {
+  it('disables dualBrainFrontdesk by default (false) and respects settings opt-in and env overrides', () => {
     const server = new HostServer({ dataDir: makeTempDir('rokbot-db-mode-'), forceDemo: true });
     servers.push(server);
-    expect(server.kernel.isDualBrainFrontdeskEnabled('owner')).toBe(true);
-    process.env.ROKBOT_DUAL_BRAIN_FRONTDESK = '0';
     expect(server.kernel.isDualBrainFrontdeskEnabled('owner')).toBe(false);
     process.env.ROKBOT_DUAL_BRAIN_FRONTDESK = '1';
     expect(server.kernel.isDualBrainFrontdeskEnabled('owner')).toBe(true);
+    process.env.ROKBOT_DUAL_BRAIN_FRONTDESK = '0';
+    expect(server.kernel.isDualBrainFrontdeskEnabled('owner')).toBe(false);
     delete process.env.ROKBOT_DUAL_BRAIN_FRONTDESK;
+    server.db.setHostSettings('owner', 'admin', { dualBrainFrontdesk: true });
+    expect(server.kernel.isDualBrainFrontdeskEnabled('owner')).toBe(true);
     server.db.setHostSettings('owner', 'admin', { dualBrainFrontdesk: false });
     expect(server.kernel.isDualBrainFrontdeskEnabled('owner')).toBe(false);
     expect(FRONTDESK_SLIM_TOOLS.has('DispatchWorkerTask')).toBe(true);
     expect(FRONTDESK_SLIM_TOOLS.has('CheckWorkerStatus')).toBe(true);
     expect(FRONTDESK_SLIM_TOOLS.has('MessageWorker')).toBe(true);
     expect(FRONTDESK_SLIM_TOOLS.has('CancelWorker')).toBe(true);
+    expect(FRONTDESK_SLIM_TOOLS.has('message_agent')).toBe(true);
     expect(FRONTDESK_SLIM_TOOLS.has('box_exec')).toBe(false);
   });
 

@@ -61,7 +61,9 @@ describe('buildChatHistory turn ordering (#333)', () => {
         kind: 'tool-call',
         id: `tc-${i}`,
         toolCallId: callId,
-        name: 'get_task_status',
+        // Must stay in the current permitted tool set so this exercises structured orphaned
+        // tool-turn dropping rather than plain-text historical degradation.
+        name: 'ListNotes',
         input: { step: i },
         status: 'done',
         timestampMs: baseTs + i * 2 + 1,
@@ -119,7 +121,9 @@ describe('buildChatHistory turn ordering (#333)', () => {
       kind: 'tool-call',
       id: 'tc-1',
       toolCallId: 'call_check_1',
-      name: 'bridge_health',
+      // Must be a tool still permitted in the current tool set; retired/unknown tools are
+      // degraded to plain historical summaries by buildChatHistory.
+      name: 'ListNotes',
       input: {},
       status: 'done',
       timestampMs: baseTs + 20,

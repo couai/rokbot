@@ -109,20 +109,22 @@ describe('r75 instant bot switch & original fluid orb', () => {
     });
 
     let resolveWindow!: (v: { entries: TolerantTranscriptEntry[]; nextBeforeSeq: number | null }) => void;
-    const windowSpy = vi.spyOn(api, 'openAgentWindowed').mockImplementation(
+    const windowSpy = vi.spyOn(api, 'getAgentTranscriptWindow').mockImplementation(
       () =>
         new Promise((resolve) => {
           resolveWindow = resolve;
         }),
     );
+    const openWindowSpy = vi.spyOn(api, 'openAgentWindowed');
     const markReadSpy = vi.spyOn(api, 'markAgentRead').mockResolvedValue({ ok: true } as never);
     const markViewedSpy = vi.spyOn(api, 'markAgentViewed').mockResolvedValue({ ok: true } as never);
 
     const pPrefetch = useChatStore.getState().prefetchChat('bot-pf');
     const pOpen = useChatStore.getState().openChat('bot-pf');
 
-    // Only one HTTP request even though prefetch and open overlapped
+    // Only one HTTP request even though prefetch and open overlapped, and prefetch uses read-only window RPC
     expect(windowSpy).toHaveBeenCalledTimes(1);
+    expect(openWindowSpy).not.toHaveBeenCalled();
     // Prefetch itself hasn't marked read before completion
     expect(markReadSpy).not.toHaveBeenCalled();
 

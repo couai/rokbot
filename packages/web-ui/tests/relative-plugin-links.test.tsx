@@ -67,6 +67,7 @@ describe('Hot-pluggable plugin deep links (Web & Desktop)', () => {
   });
 
   it('hot-activates links for any enabled plugin and degrades gracefully to non-clickable text when disabled', async () => {
+    useSessionStore.setState({ authenticated: true });
     let agyEnabled = true;
     let ciEnabled = false;
     vi.spyOn(api, 'getPluginRuntime').mockImplementation(async () => ({
@@ -183,6 +184,7 @@ describe('Hot-pluggable plugin deep links (Web & Desktop)', () => {
   });
 
   it('PluginWorkbenchHub builds iframe URL preserving both /c/<id> and ?project=<id>', async () => {
+    useSessionStore.setState({ authenticated: true });
     vi.spyOn(api, 'getPluginRuntime').mockResolvedValue({
       ok: true,
       agentId: 'main',

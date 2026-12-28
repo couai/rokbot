@@ -70,6 +70,53 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     return cleaned;
   }
 
+  function effortLabel(ef) {
+    var k = String(ef || 'default').toLowerCase();
+    if (k === 'default' || k === '') return t('默认', 'Default');
+    if (k === 'auto') return t('自动', 'Auto');
+    if (k === 'none') return t('关闭', 'Off');
+    if (k === 'minimal') return t('极简', 'Minimal');
+    if (k === 'low') return t('低', 'Low');
+    if (k === 'medium') return t('中', 'Med');
+    if (k === 'high') return t('高', 'High');
+    if (k === 'xhigh') return 'xHigh';
+    if (k === 'max') return 'Max';
+    if (k === 'ultra') return 'Ultra';
+    if (k === 'persistent') return t('持久', 'Persistent');
+    return k.charAt(0).toUpperCase() + k.slice(1);
+  }
+
+  function getCatalogModelEfforts(providerId, modelId) {
+    var syncedMap = state.syncedCatalogs || (state.modelResp && state.modelResp.syncedCatalogs) || {};
+    var entry = syncedMap[providerId];
+    var list = (entry && Array.isArray(entry.models)) ? entry.models : [];
+    var low = String(modelId || '').toLowerCase();
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i];
+      if (m && String(m.id || '').toLowerCase() === low && Array.isArray(m.efforts) && m.efforts.length > 0) {
+        return m.efforts;
+      }
+    }
+    return null;
+  }
+
+  function getProfileEfforts(profile, selectedEffort) {
+    var out = ['default'];
+    var raw = (profile && Array.isArray(profile.efforts) && profile.efforts.length > 0)
+      ? profile.efforts
+      : (profile ? getCatalogModelEfforts(profile.providerId, profile.model) : null);
+    if (!raw || raw.length === 0) raw = ['low', 'medium', 'high'];
+    for (var i = 0; i < raw.length; i++) {
+      var e = String(raw[i] || '').trim();
+      if (e && out.indexOf(e) === -1) out.push(e);
+    }
+    var sel = String(selectedEffort || '').trim();
+    if (sel && sel !== 'default' && out.indexOf(sel) === -1) {
+      out.push(sel);
+    }
+    return out;
+  }
+
   function pruneRemovedProfilesFromRoutes(cfg) {
     var valid = {};
     for (var i = 0; i < (cfg.profiles || []).length; i++) valid[cfg.profiles[i].id] = true;
@@ -327,7 +374,10 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     var d = new Date(Number(ts));
     var hh = String(d.getHours()).padStart(2, '0');
     var mm = String(d.getMinutes()).padStart(2, '0');
-    return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hh + ':' + mm;
+    return t(
+      (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hh + ':' + mm,
+      (d.getMonth() + 1) + '/' + d.getDate() + ' ' + hh + ':' + mm,
+    );
   }
 
   function resolveProviderWebsite(p) {
@@ -2162,10 +2212,15 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     var overrideCount = SCENARIOS.filter(function (sc) { return Boolean(scRoutes[sc.key] && scRoutes[sc.key].profileId); }).length;
     var fbCount = (defRoute.fallbacks || []).length;
 
-    var effortPillsHtml = ['default', 'low', 'medium', 'high'].map(function (ef) {
-      var label = ef === 'default' ? t('默认', 'Default') : ef === 'low' ? t('低', 'Low') : ef === 'medium' ? t('中', 'Med') : t('高', 'High');
+    var customBotOverrideCount = Object.keys(botRoutes).filter(function (bid) {
+      var br = botRoutes[bid];
+      if (!br || !br.profileId) return false;
+      return br.profileId !== defRoute.profileId || (br.effort || 'default') !== (defRoute.effort || 'default');
+    }).length;
+    var heroEffortChoices = getProfileEfforts(defProfile, defRoute.effort);
+    var effortPillsHtml = heroEffortChoices.map(function (ef) {
       var isAct = (defRoute.effort || 'default') === ef;
-      return '<button type="button" class="effort-pill' + (isAct ? ' active' : '') + '" data-hero-effort="' + ef + '">' + esc(label) + '</button>';
+      return '<button type="button" class="effort-pill' + (isAct ? ' active' : '') + '" data-hero-effort="' + esc(ef) + '">' + esc(effortLabel(ef)) + '</button>';
     }).join('');
 
     var heroTestHtml = '';
@@ -2257,6 +2312,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '<div class="row" style="gap:6px"><span style="font-size:12px;color:var(--text-muted);font-weight:600">' + esc(t('当前默认主模型', 'Active Primary Model')) + '</span>' +
       (defProfile ? '<span class="badge badge-success">' + esc(t('已就绪', 'Active')) + '</span>' : '<span class="badge badge-warning">' + esc(t('未指定', 'Unset')) + '</span>') +
       (fbCount > 0 ? '<span class="badge">' + fbCount + esc(t(' 个备用', ' fallback')) + '</span>' : '') +
+      (customBotOverrideCount > 0 ? '<button type="button" class="badge badge-info" style="border:none;cursor:pointer" data-models-subtab="routing" title="' + esc(t('查看单 Bot 专属路由覆盖', 'View per-Bot route overrides')) + '">' + esc(customBotOverrideCount + t(' 个 Bot 已独立配置', ' Bot(s) customized')) + '</button>' : '') +
       '</div>' +
       '<div class="row" style="gap:6px;margin-top:3px">' +
       '<button type="button" class="mp-hero-switch" id="heroModelPickerBtn" title="' + esc(t('点击切换默认模型', 'Click to switch default model')) + '">' +
@@ -2269,8 +2325,8 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       heroMetaPillsHtml +
       '</div>' +
       '</div>' +
-      '<div class="row" style="gap:8px">' +
-      '<div class="effort-pills" title="' + esc(t('推理强度', 'Reasoning effort')) + '">' + effortPillsHtml + '</div>' +
+      '<div class="row" style="gap:8px;flex-wrap:wrap;justify-content:flex-end">' +
+      '<div class="effort-pills" style="flex-wrap:wrap;max-width:100%" title="' + esc(t('推理强度', 'Reasoning effort')) + '">' + effortPillsHtml + '</div>' +
       (defProfile ? '<button type="button" class="btn btn-secondary btn-sm" id="testDefaultModelBtn">' + esc(t('测试', 'Test')) + '</button>' : '') +
       '</div>' +
       '</div>' +
@@ -2440,15 +2496,13 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         ? (oauthPanelHtml + connectedProvidersHtml + subscriptionPanelHtml + commonCatalogPanelHtml)
         : (connectedProvidersHtml + oauthPanelHtml + subscriptionPanelHtml + commonCatalogPanelHtml);
     } else if (state.modelsSubTab === 'routing') {
-      var effortOpts = function (selectedEffort) {
+      var effortOpts = function (selectedEffort, profileId) {
         var curEf = selectedEffort || 'default';
-        return [
-          ['default', t('默认', 'Default')],
-          ['low', t('低', 'Low')],
-          ['medium', t('中', 'Medium')],
-          ['high', t('高', 'High')]
-        ].map(function (pair) {
-          return '<option value="' + pair[0] + '"' + (pair[0] === curEf ? ' selected' : '') + '>' + esc(pair[1]) + '</option>';
+        var pf = profileId ? profiles.find(function (x) { return x.id === profileId; }) : null;
+        var list = getProfileEfforts(pf || defProfile, curEf);
+        if (curEf === 'auto' && list.indexOf('auto') === -1) list.unshift('auto');
+        return list.map(function (ef) {
+          return '<option value="' + esc(ef) + '"' + (ef === curEf ? ' selected' : '') + '>' + esc(effortLabel(ef)) + '</option>';
         }).join('');
       };
 
@@ -2473,7 +2527,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
             wrapStyle: 'flex:1;min-width:180px'
           }) +
           profileTunePill(fb.profileId) +
-          '<select class="select" data-select-compact="1" style="width:96px;flex-shrink:0" data-fb-effort="' + idx + '">' + effortOpts(fb.effort) + '</select>' +
+          '<select class="select" data-select-compact="1" style="width:108px;flex-shrink:0" data-fb-effort="' + idx + '">' + effortOpts(fb.effort, fb.profileId) + '</select>' +
           '<button type="button" class="route-del-btn" data-del-fb="' + idx + '" title="' + esc(t('移除备用模型', 'Remove fallback')) + '">' + CLOSE_X_SVG + '</button>' +
           '</div>'
         );
@@ -2509,7 +2563,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
             triggerDataVal: sc.key,
             wrapStyle: 'flex:1;min-width:140px'
           }) +
-          '<select class="select" data-select-compact="1"' + (!isCustomSc ? ' data-select-muted="1"' : '') + ' style="width:96px;flex-shrink:0" data-sc-effort="' + esc(sc.key) + '">' + effortOpts(cur.effort) + '</select>' +
+          '<select class="select" data-select-compact="1"' + (!isCustomSc ? ' data-select-muted="1"' : '') + ' style="width:108px;flex-shrink:0" data-sc-effort="' + esc(sc.key) + '">' + effortOpts(cur.effort, cur.profileId || defRoute.profileId) + '</select>' +
           '</div>' +
           '</div>'
         );
@@ -2537,7 +2591,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
                   wrapStyle: 'flex:1;min-width:160px'
                 }) +
                 profileTunePill(fb.profileId) +
-                '<select class="select" data-select-compact="1" style="width:92px;flex-shrink:0" data-bot-fb-effort="' + esc(b.id) + '" data-bot-fb-index="' + fi + '">' + effortOpts(fb.effort) + '</select>' +
+                '<select class="select" data-select-compact="1" style="width:104px;flex-shrink:0" data-bot-fb-effort="' + esc(b.id) + '" data-bot-fb-index="' + fi + '">' + effortOpts(fb.effort, fb.profileId) + '</select>' +
                 '<div class="bot-fb-move-group">' +
                 '<button type="button" class="bot-fb-move-btn" data-move-bot-fb-up="' + esc(b.id) + '" data-bot-fb-index="' + fi + '"' + (fi === 0 ? ' disabled' : '') + ' title="' + esc(t('上移', 'Move up')) + '">↑</button>' +
                 '<button type="button" class="bot-fb-move-btn" data-move-bot-fb-down="' + esc(b.id) + '" data-bot-fb-index="' + fi + '"' + (fi >= botFbs.length - 1 ? ' disabled' : '') + ' title="' + esc(t('下移', 'Move down')) + '">↓</button>' +
@@ -2572,7 +2626,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
             wrapStyle: 'width:240px;max-width:42vw'
           }) +
           (isCustomBot ? profileTunePill(curBr.profileId) : '') +
-          '<select class="select" data-select-compact="1"' + (!isCustomBot ? ' data-select-muted="1"' : '') + ' style="width:92px;flex-shrink:0" data-bot-override-effort="' + esc(b.id) + '">' + effortOpts(curBr.effort) + '</select>' +
+          '<select class="select" data-select-compact="1"' + (!isCustomBot ? ' data-select-muted="1"' : '') + ' style="width:104px;flex-shrink:0" data-bot-override-effort="' + esc(b.id) + '">' + effortOpts(curBr.effort, curBr.profileId || defRoute.profileId) + '</select>' +
           (botFbs.length < 12 ? '<button type="button" class="btn btn-secondary btn-xs" style="white-space:nowrap;flex-shrink:0" data-add-bot-fb="' + esc(b.id) + '" title="' + esc(t('为该 Bot 添加次选回退模型', 'Add fallback model for this Bot')) + '">+ ' + esc(t('次选', 'FB')) + '</button>' : '') +
           '</div>' +
           '</div>' +
@@ -2626,7 +2680,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           wrapStyle: 'flex:1;min-width:180px'
         }) +
         profileTunePill(defRoute.profileId) +
-        '<select class="select" data-select-compact="1" id="defRouteEffort" style="width:96px;flex-shrink:0">' + effortOpts(defRoute.effort) + '</select>' +
+        '<select class="select" data-select-compact="1" id="defRouteEffort" style="width:108px;flex-shrink:0">' + effortOpts(defRoute.effort, defRoute.profileId) + '</select>' +
         '<span class="route-row-spacer" aria-hidden="true"></span></div>' +
         fallbacksHtml +
         '<div class="row" style="margin-top:4px;justify-content:flex-end"><button type="button" class="btn btn-secondary btn-sm" id="addFallbackBtn">+ ' + esc(t('添加备用模型', 'Add Fallback')) + '</button></div>' +
@@ -2638,14 +2692,14 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
 
         (function () {
           var ts = state.tenantSettings || {};
-          var dbEnabled = ts.dualBrainFrontdesk !== false;
+          var dbEnabled = Boolean(ts.dualBrainFrontdesk);
           var envForced = Boolean(ts.dualBrainFrontdeskEnvForced);
           return (
             '<div class="card-flush" style="margin-bottom:16px" id="dualBrainFrontdeskCard">' +
             '<div class="row" style="padding:14px 18px;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center">' +
             '<div style="flex:1;min-width:240px"><strong style="font-size:14px">' + esc(t('双脑前台统筹模式', 'Dual-Brain Frontdesk Orchestration')) + '</strong>' +
             (envForced ? ' <span class="badge">' + esc(t('环境变量强制开启', 'Forced by env')) + '</span>' : '') +
-            '<div style="font-size:12px;color:var(--text-muted);margin-top:2px">' + esc(t('主线程仅负责快速回复与统筹协调，将耗时工具执行（命令、改代码、桌面/浏览器操作、长调研等）自动派发给独立后台工作子线程，避免主线程阻塞与上下文污染（默认开启，可在此关闭或配合 JEV 决策模型使用）', 'Keeps the main thread focused on fast replies and coordination while automatically delegating heavy tool tasks (shell, code edits, desktop/browser automation, deep research) to isolated background workers (enabled by default; can be toggled off here or paired with a JEV decision model)')) + '</div></div>' +
+            '<div style="font-size:12px;color:var(--text-muted);margin-top:2px">' + esc(t('主线程仅负责快速回复与统筹协调，将耗时工具执行（命令、改代码、桌面/浏览器操作、长调研等）自动派发给独立后台工作子线程，避免主线程阻塞与上下文污染（默认关闭，可在此开启或配合 JEV 决策模型使用）', 'Keeps the main thread focused on fast replies and coordination while automatically delegating heavy tool tasks (shell, code edits, desktop/browser automation, deep research) to isolated background workers (disabled by default; opt in here or pair with a JEV decision model)')) + '</div></div>' +
             '<div class="row" style="gap:10px;align-items:center">' +
             switchHtml('dualBrainFrontdeskToggle', dbEnabled || envForced) +
             '<span style="font-size:12.5px">' + esc((dbEnabled || envForced) ? t('已启用', 'Enabled') : t('已关闭', 'Disabled')) + '</span>' +
@@ -2695,7 +2749,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
               '<div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">' +
               '<span style="min-width:86px;font-size:12.5px;font-weight:600;color:var(--text-secondary)">' + esc(t(td.zh, td.en)) + '</span>' +
               '<select class="select" style="flex:1;min-width:180px;height:32px;font-size:12px" data-adaptive-tier-profile="' + esc(td.key) + '">' + profOpts + '</select>' +
-              '<select class="select" data-select-compact="1" style="width:96px;flex-shrink:0" data-adaptive-tier-effort="' + esc(td.key) + '">' + effortOpts(curTier.effort || 'auto') + '</select>' +
+              '<select class="select" data-select-compact="1" style="width:108px;flex-shrink:0" data-adaptive-tier-effort="' + esc(td.key) + '">' + effortOpts(curTier.effort || 'auto', curTier.profileId || defRoute.profileId) + '</select>' +
               '</div>'
             );
           }).join('');
@@ -3144,12 +3198,14 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           pruneRemovedProfilesFromRoutes(cfgC);
         } else {
           var provC = cfgC.providers.find(function (p) { return p.id === pidC; });
+          var liveEffC = getCatalogModelEfforts(pidC, midC);
+          var profEffC = liveEffC ? ['default'].concat(liveEffC.filter(function (e) { return e !== 'default'; })) : ['default', 'low', 'medium', 'high'];
           cfgC.profiles.push({
             id: 'prof-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 5),
             name: ((provC && provC.name) || pidC) + ' · ' + mnameC,
             providerId: pidC,
             model: midC,
-            efforts: ['default', 'low', 'medium', 'high'],
+            efforts: profEffC,
             contextWindowTokens: mctxC,
             summaryThresholdTokens: Math.round(mctxC * 0.75)
           });
@@ -3560,12 +3616,15 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         targetListSA.forEach(function (m) {
           if (!cfgSA.profiles.some(function (pr) { return pr.providerId === pidSA && pr.model === m.id; })) {
             var ctxSA = m.contextWindowTokens || 128000;
+            var profEffSA = (Array.isArray(m.efforts) && m.efforts.length > 0)
+              ? ['default'].concat(m.efforts.filter(function (e) { return e !== 'default'; }))
+              : ['default', 'low', 'medium', 'high'];
             cfgSA.profiles.push({
               id: 'prof-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
               name: ((provSA && provSA.name) || pidSA) + ' · ' + (m.displayName || m.id),
               providerId: pidSA,
               model: m.id,
-              efforts: ['default', 'low', 'medium', 'high'],
+              efforts: profEffSA,
               contextWindowTokens: ctxSA,
               summaryThresholdTokens: Math.round(ctxSA * 0.75)
             });
@@ -4141,6 +4200,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
             captureRoutingFormDraft(cfg);
             cfg.defaultRoute = cfg.defaultRoute || { profileId: nextProfileId, effort: 'default', fallbacks: [] };
             cfg.defaultRoute.profileId = nextProfileId;
+            render();
           }
         });
       };
@@ -4158,6 +4218,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
             captureRoutingFormDraft(cfg);
             if (cfg.defaultRoute && cfg.defaultRoute.fallbacks && cfg.defaultRoute.fallbacks[idx]) {
               cfg.defaultRoute.fallbacks[idx].profileId = nextProfileId;
+              render();
             }
           }
         });
@@ -4176,22 +4237,13 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
             captureRoutingFormDraft(cfg);
             cfg.scenarioRoutes = cfg.scenarioRoutes || {};
             if (nextProfileId) {
-              var prevSc = cfg.scenarioRoutes[scKey] || {};
-              cfg.scenarioRoutes[scKey] = { profileId: nextProfileId, effort: prevSc.effort || 'default' };
+              var prevSc = cfg.scenarioRoutes[scKey];
+              var scDefEff = (cfg.defaultRoute && cfg.defaultRoute.effort) || 'default';
+              cfg.scenarioRoutes[scKey] = { profileId: nextProfileId, effort: (prevSc && prevSc.effort) || scDefEff };
             } else {
               delete cfg.scenarioRoutes[scKey];
             }
-            var scCard = document.querySelector('[data-sc-card="' + scKey + '"]');
-            if (scCard) scCard.classList.toggle('is-custom', Boolean(nextProfileId));
-            var scBadge = document.querySelector('[data-sc-badge="' + scKey + '"]');
-            if (scBadge) {
-              scBadge.className = nextProfileId ? 'badge badge-info' : 'scenario-pill-inherit';
-              scBadge.textContent = nextProfileId ? t('已自定义', 'Custom') : (scKey === 'voiceCall' ? t('跟随 Bot', 'Follow Bot') : t('沿用默认', 'Default'));
-            }
-            var scEfEl = document.querySelector('[data-sc-effort="' + scKey + '"]');
-            if (scEfEl && scEfEl.parentNode && scEfEl.parentNode.classList && scEfEl.parentNode.classList.contains('rok-select')) {
-              scEfEl.parentNode.classList.toggle('is-inherit-muted', !nextProfileId);
-            }
+            render();
           }
         });
       };
@@ -4209,11 +4261,12 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
             captureRoutingFormDraft(cfg);
             cfg.botRoutes = cfg.botRoutes || {};
             if (nextProfileId) {
-              var prevBr = cfg.botRoutes[botId] || {};
+              var prevBr = cfg.botRoutes[botId];
+              var botDefEff = (cfg.defaultRoute && cfg.defaultRoute.effort) || 'default';
               cfg.botRoutes[botId] = {
                 profileId: nextProfileId,
-                effort: prevBr.effort || 'default',
-                fallbacks: Array.isArray(prevBr.fallbacks) ? prevBr.fallbacks : []
+                effort: (prevBr && prevBr.effort) || botDefEff,
+                fallbacks: (prevBr && Array.isArray(prevBr.fallbacks)) ? prevBr.fallbacks : []
               };
             } else {
               delete cfg.botRoutes[botId];
@@ -6175,12 +6228,14 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           if (!existingModelSet[mid]) {
             existingModelSet[mid] = true;
             var ctxTok = parsedCtx || 128000;
+            var liveEffPM = getCatalogModelEfforts(provId, mid);
+            var profEffPM = liveEffPM ? ['default'].concat(liveEffPM.filter(function (e) { return e !== 'default'; })) : ['default', 'low', 'medium', 'high'];
             cfg.profiles.push({
               id: 'prof-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
               name: name + ' · ' + mid,
               providerId: provId,
               model: mid,
-              efforts: ['low', 'medium', 'high'],
+              efforts: profEffPM,
               contextWindowTokens: ctxTok,
               summaryThresholdTokens: Math.round(ctxTok * 0.75)
             });
@@ -6378,12 +6433,14 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         var cfg = JSON.parse(JSON.stringify(state.modelResp.config));
         var ctxVal = parseTokenShorthand(document.getElementById('prfCtx').value) || 128000;
         var sumVal = parseTokenShorthand(document.getElementById('prfSum').value) || Math.round(ctxVal * 0.75);
+        var liveEffPr = getCatalogModelEfforts(document.getElementById('prfProvider').value, document.getElementById('prfModel').value.trim());
+        var profEffPr = (existing && existing.efforts) || (liveEffPr ? ['default'].concat(liveEffPr.filter(function (e) { return e !== 'default'; })) : ['default', 'low', 'medium', 'high']);
         var nextItem = {
           id: existing ? existing.id : ('prof-' + Date.now().toString(36)),
           name: document.getElementById('prfName').value.trim(),
           providerId: document.getElementById('prfProvider').value,
           model: document.getElementById('prfModel').value.trim(),
-          efforts: (existing && existing.efforts) || ['low', 'medium', 'high'],
+          efforts: profEffPr,
           contextWindowTokens: ctxVal,
           summaryThresholdTokens: sumVal,
           contextMode: 'manual'
@@ -6443,7 +6500,9 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           btns[i].onclick = async function () {
             var mid = this.getAttribute('data-quick-add-model');
             var cfg = JSON.parse(JSON.stringify(state.modelResp.config));
-            cfg.profiles.push({ id: 'prof-' + Date.now().toString(36), name: mid, providerId: providerId, model: mid, efforts: ['low', 'medium', 'high'] });
+            var liveEffQ = getCatalogModelEfforts(providerId, mid);
+            var profEffQ = liveEffQ ? ['default'].concat(liveEffQ.filter(function (e) { return e !== 'default'; })) : ['default', 'low', 'medium', 'high'];
+            cfg.profiles.push({ id: 'prof-' + Date.now().toString(36), name: mid, providerId: providerId, model: mid, efforts: profEffQ });
             try {
               state.modelResp = await api('/model', { method: 'PUT', body: JSON.stringify(cfg) });
               close();
@@ -6636,7 +6695,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     state.ttsFetchQuery = state.ttsFetchQuery || '';
     state.ttsFetchedPreview = state.ttsFetchedPreview || null;
     state.ttsFetchSelectedIds = state.ttsFetchSelectedIds || {};
-    state.ttsTestText = state.ttsTestText || '你好，欢迎使用 RokBot 语音合成，当前正在试听音色效果。';
+    state.ttsTestText = state.ttsTestText || t('你好，欢迎使用 RokBot 语音合成，当前正在试听音色效果。', 'Hello, welcome to RokBot text-to-speech. This is a voice preview.');
     state.ttsAudioPreview = state.ttsAudioPreview || null;
     state.ttsPlayingVoiceId = state.ttsPlayingVoiceId || '';
     state.ttsLoadingVoiceId = state.ttsLoadingVoiceId || '';
@@ -6647,11 +6706,11 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     state.sttTestResult = state.sttTestResult || null;
     state.sttRecording = Boolean(state.sttRecording);
     state.sttRecSeconds = state.sttRecSeconds || 0;
-    state.imgTestPrompt = state.imgTestPrompt || '一只戴着墨镜在海边喝冰美式的柴犬，胶片摄影风格，阳光明媚，高清细节';
+    state.imgTestPrompt = state.imgTestPrompt || t('一只戴着墨镜在海边喝冰美式的柴犬，胶片摄影风格，阳光明媚，高清细节', 'A Shiba Inu wearing sunglasses drinking iced coffee on a sunny beach, film photography, crisp detail');
     state.imgTestResult = state.imgTestResult || null;
-    state.vidTestPrompt = state.vidTestPrompt || '阳光洒在海面上的缓慢航拍镜头，海浪轻拍金色沙滩，电影感画质';
+    state.vidTestPrompt = state.vidTestPrompt || t('阳光洒在海面上的缓慢航拍镜头，海浪轻拍金色沙滩，电影感画质', 'Slow aerial drone shot over a sunlit ocean with gentle waves hitting a golden beach, cinematic quality');
     state.vidTestResult = state.vidTestResult || null;
-    state.wsTestQuery = state.wsTestQuery || '今日 AI 科技新闻';
+    state.wsTestQuery = state.wsTestQuery || t('今日 AI 科技新闻', 'today AI technology news');
     state.wsTestResult = state.wsTestResult || null;
   }
 
@@ -8342,7 +8401,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         syncActiveMediaEditorToState();
         var act = getActiveMediaConn('videoGen');
         var vPayload = buildSingleConnPayload('videoGen', act.conn);
-        var prompt = (document.getElementById('vidTestPrompt') && document.getElementById('vidTestPrompt').value.trim()) || state.vidTestPrompt || '阳光洒在海面上的缓慢航拍镜头';
+        var prompt = (document.getElementById('vidTestPrompt') && document.getElementById('vidTestPrompt').value.trim()) || state.vidTestPrompt || t('阳光洒在海面上的缓慢航拍镜头', 'Slow aerial drone shot over a sunlit ocean');
         state.vidTestPrompt = prompt;
         vidGenBtn.disabled = true;
         vidGenBtn.textContent = t('生成中...', 'Generating...');
@@ -8381,7 +8440,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
 
     var playVoicePreview = async function (voiceId, voiceName, directPreviewUrl) {
       var tc = getTtsConnNow();
-      var txt = (document.getElementById('ttsTestText') && document.getElementById('ttsTestText').value.trim()) || state.ttsTestText || '你好，欢迎使用 RokBot 语音合成，当前正在试听音色效果。';
+      var txt = (document.getElementById('ttsTestText') && document.getElementById('ttsTestText').value.trim()) || state.ttsTestText || t('你好，欢迎使用 RokBot 语音合成，当前正在试听音色效果。', 'Hello, welcome to RokBot text-to-speech. This is a voice preview.');
       state.ttsTestText = txt;
       if (voiceId && state.ttsPlayingVoiceId === voiceId && !state.ttsLoadingVoiceId) {
         stopActiveTtsAudio();
@@ -8881,7 +8940,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
             method: 'POST',
             body: JSON.stringify({
               connectionId: act.conn.id,
-              autoSampleText: '你好，这是一段语音识别测试。',
+              autoSampleText: t('你好，这是一段语音识别测试。', 'Hello, this is a speech recognition test.'),
               config: sttPayload
             })
           });
@@ -8902,7 +8961,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         syncActiveMediaEditorToState();
         var act = getActiveMediaConn('imageGen');
         var imgPayload = buildSingleConnPayload('imageGen', act.conn);
-        var prompt = (document.getElementById('imgTestPrompt') && document.getElementById('imgTestPrompt').value.trim()) || state.imgTestPrompt || '一只戴着墨镜在海边喝冰美式的柴犬，胶片摄影风格，阳光明媚，高清细节';
+        var prompt = (document.getElementById('imgTestPrompt') && document.getElementById('imgTestPrompt').value.trim()) || state.imgTestPrompt || t('一只戴着墨镜在海边喝冰美式的柴犬，胶片摄影风格，阳光明媚，高清细节', 'A Shiba Inu wearing sunglasses drinking iced coffee on a sunny beach, film photography, crisp detail');
         state.imgTestPrompt = prompt;
         var elapsed = 0;
         imgGenBtn.disabled = true;
@@ -8944,7 +9003,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         syncActiveMediaEditorToState();
         var act = getActiveMediaConn('webSearch');
         var wsPayload = buildSingleConnPayload('webSearch', act.conn);
-        var q = (document.getElementById('wsTestQuery') && document.getElementById('wsTestQuery').value.trim()) || state.wsTestQuery || '今日 AI 科技新闻';
+        var q = (document.getElementById('wsTestQuery') && document.getElementById('wsTestQuery').value.trim()) || state.wsTestQuery || t('今日 AI 科技新闻', 'today AI technology news');
         state.wsTestQuery = q;
         wsRunBtn.disabled = true;
         wsRunBtn.textContent = t('搜索中...', 'Searching...');
