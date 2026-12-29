@@ -37,14 +37,11 @@ npx rokbot init --mode native --box-mode none --start    # 3) No-Box 模式（�
 `box/docker-compose.yml` 提供开箱即用的 `host` + `box` 组合：
 
 ```bash
-# 1. 先构建 Host 与 Web UI
-pnpm install
-pnpm --filter @rokbot/protocol build
-pnpm --filter @rokbot/design-tokens build
-pnpm --filter @rokbot/web-ui build
-pnpm --filter @rokbot/host build
+# 方式 1：直接拉取 GHCR 预构建多架构镜像（最快，推荐）
+cd box
+docker compose pull && docker compose up -d
 
-# 2. 启动容器
+# 方式 2：直接从当前源码本地构建（packages/host/Dockerfile 会在缺少 dist/ 时自动通过 pnpm 构建）
 cd box
 docker compose up -d --build
 ```

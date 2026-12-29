@@ -761,6 +761,14 @@ const PHANTOM_DISPATCH_ZH_RE =
   /(?:我先去|我现在去|我去|这就去|马上去|马上帮你|我来帮你|正在帮你|已派出|已经派出|已转交|重新派一次|先去统计|先去查|先去排查|先去看看).{0,80}(?:再告诉你|稍后|完成后|结果发给你|回复你|查一下|统计|看看|处理|(?<!安)排查|汇报|告诉你|同步给你)/;
 const PHANTOM_DISPATCH_EN_RE =
   /\b(?:i(?:'ll| will) (?:go |start )?(?:check|investigate|run|count|look into|dispatch|inspect)|dispatched|re-?dispatched|starting that now)\b.{0,80}\b(?:get back to you|let you know|shortly|once done|when it finishes|report back|in a moment)\b/i;
+const PREAMBLE_ONLY_ZH_RE =
+  /^(?:(?:好的|收到|明白|行|嗯|那)[，,。！!、\s]*)?(?:我|咱们)?(?:先|来|这就|马上|现在|去|再)?(?:看一看|看一下(?!午)|查一下|查一查|检查一下|拉取|查看|翻一下|翻看|搜一下|搜索一下|确认一下|核实一下|核对一下|看看|查查|读一下|读取|跑一下|测一下|试一下)/;
+const PREAMBLE_ONLY_ZH_EXCLUDE_RE =
+  /(?:已经|刚查|查过|看过|结果|目前|暂时|没有|找不到|无法|不能|没法|需要你|请提供|请问|了一下)/;
+const PREAMBLE_ONLY_EN_RE =
+  /^(?:(?:sure|ok(?:ay)?|got it|alright)[,!. ]+)?(?:let me|i(?:'ll| will|'m going to| am going to)) (?:check|look up|look into|fetch|pull|inspect|query|read|run|search|verify|see|grab|get)\b/i;
+const PREAMBLE_ONLY_EN_EXCLUDE_RE =
+  /(?:\balready\b|\bfound\b|\bhere (?:is|are)\b|\bcannot\b|\bcan't\b|\bunable\b|\bplease provide\b)/i;
 
 /**
  * Detect short replies that promise background/deferred execution without delivering a
@@ -773,5 +781,14 @@ export function detectPhantomDispatchText(text: string): boolean {
   if (s.includes('```') || /\n\s*[-*]\s+/.test(s) || /\|\s*[^|]+\s*\|/.test(s)) return false;
   // Exclude questions asking the user for clarification/confirmation
   if (/[？?]\s*$/.test(s)) return false;
-  return PHANTOM_DISPATCH_ZH_RE.test(s) || PHANTOM_DISPATCH_EN_RE.test(s);
+  if (PHANTOM_DISPATCH_ZH_RE.test(s) || PHANTOM_DISPATCH_EN_RE.test(s)) return true;
+  if (!s.includes('\n') && !/[:：]/.test(s)) {
+    if (s.length <= 120 && PREAMBLE_ONLY_ZH_RE.test(s) && !PREAMBLE_ONLY_ZH_EXCLUDE_RE.test(s)) {
+      return true;
+    }
+    if (s.length <= 160 && PREAMBLE_ONLY_EN_RE.test(s) && !PREAMBLE_ONLY_EN_EXCLUDE_RE.test(s)) {
+      return true;
+    }
+  }
+  return false;
 }

@@ -149,7 +149,6 @@ export function buildSetupWizardHtml(options: {
     --accent-fg: #FFFFFF;
     --mist-1: rgba(56, 189, 248, 0.13);
     --mist-2: rgba(167, 139, 250, 0.08);
-    --shadow: 0 18px 46px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.08);
   }
   html.dark {
     --bg: #111114;
@@ -166,7 +165,6 @@ export function buildSetupWizardHtml(options: {
     --accent-fg: #0B0B0B;
     --mist-1: rgba(37, 99, 235, 0.2);
     --mist-2: rgba(124, 58, 237, 0.12);
-    --shadow: 0 22px 54px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(255, 255, 255, 0.12);
   }
   * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
   html, body {
@@ -179,9 +177,9 @@ export function buildSetupWizardHtml(options: {
   }
   .shell {
     width: 100%; height: 100%;
+    border: 1px solid var(--border);
     border-radius: 18px;
     background: var(--bg);
-    box-shadow: var(--shadow);
     overflow: hidden;
     display: flex;
     flex-direction: column;

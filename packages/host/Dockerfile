@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 # Cleanroom @rokbot/host container image.
-# Supports build context = repository root (used by docker-compose.yml,
-# bundling packages/web-ui/dist into /app/web-dist when present) or packages/host,
-# after `pnpm --filter @rokbot/host build` (and optionally `pnpm --filter @rokbot/web-ui build`).
+# Supports build context = repository root (used by box/docker-compose.yml):
+# reuses pre-built packages/host/dist and packages/web-ui/dist when present (CI fast path),
+# and builds missing bundles automatically via pnpm on a fresh checkout.
+# Also supports standalone build context = packages/host after `pnpm --filter @rokbot/host build`.
 FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS tailcat-build
 ARG TARGETOS=linux
 ARG TARGETARCH
@@ -20,7 +21,7 @@ RUN set -e; \
     chmod 755 /out/rokbot-tailcat; \
   fi
 
-FROM node:22-bookworm-slim AS build
+FROM node:24-bookworm-slim AS build
 
 ARG DEBIAN_MIRROR=
 
@@ -39,11 +40,37 @@ RUN if [ -n "${DEBIAN_MIRROR}" ]; then \
 COPY . /src
 WORKDIR /app
 
-RUN set -e; \
+RUN --mount=type=cache,id=rokbot-pnpm-store,target=/pnpm-store \
+  set -e; \
   if [ -f /src/packages/host/package.json ]; then \
     PKG=/src/packages/host; \
+    if [ -f /src/pnpm-workspace.yaml ] && { [ ! -f "$PKG/dist/cli.standalone.mjs" ] || [ ! -f /src/packages/web-ui/dist/index.html ]; }; then \
+      cd /src; \
+      export COREPACK_ENABLE_DOWNLOAD_PROMPT=0; \
+      export PNPM_STORE_DIR=/pnpm-store; \
+      PNPM_SPEC="$(node -p "require('./package.json').packageManager || 'pnpm@12.16.1'")"; \
+      if command -v corepack >/dev/null 2>&1; then \
+        corepack enable && corepack prepare "${PNPM_SPEC}" --activate; \
+      else \
+        npm install -g "${PNPM_SPEC}"; \
+      fi; \
+      pnpm install --frozen-lockfile --filter @rokbot/host... --filter @rokbot/web-ui...; \
+      pnpm --filter @rokbot/protocol build; \
+      if [ ! -f "$PKG/dist/cli.standalone.mjs" ]; then \
+        pnpm --filter @rokbot/host build; \
+      fi; \
+      if [ ! -f /src/packages/web-ui/dist/index.html ]; then \
+        pnpm --filter @rokbot/design-tokens build; \
+        pnpm --filter @rokbot/web-ui build; \
+      fi; \
+      cd /app; \
+    fi; \
   else \
     PKG=/src; \
+  fi; \
+  if [ ! -f "$PKG/dist/cli.standalone.mjs" ]; then \
+    echo "Missing $PKG/dist/cli.standalone.mjs; build @rokbot/host first or build with repository root context." >&2; \
+    exit 1; \
   fi; \
   cp "$PKG/package.json" /app/package.json; \
   cp -r "$PKG/dist" /app/dist; \
@@ -57,7 +84,7 @@ RUN set -e; \
   node -e "const p=JSON.parse(require('fs').readFileSync('/app/package.json','utf8')); delete p.dependencies['@rokbot/protocol']; delete p.devDependencies; require('fs').writeFileSync('/app/package.json', JSON.stringify(p,null,2));"; \
   npm install --omit=dev --no-audit --no-fund
 
-FROM node:22-bookworm-slim AS runtime
+FROM node:24-bookworm-slim AS runtime
 ARG DEBIAN_MIRROR=
 WORKDIR /app
 RUN if [ -n "${DEBIAN_MIRROR}" ]; then \

@@ -91,6 +91,7 @@ import { handlePublicFederationIncoming } from './federation.js';
 import { renderInvitePageHtml, resolveInviteToken, type InviteTokenRecord } from './invite-page.js';
 import { LinkPreviewService, type DnsLookupFn } from './link-preview.js';
 import { LocalExecBridge } from './local-exec.js';
+import type { HotReloadResult, HotReloadScope } from './hot-reload.js';
 import { handleLocalRoute } from './local-routes.js';
 import { handlePublicMigrationInbox } from './migrate.js';
 import { HOST_BOOT_ID, HOST_VERSION, RpcRouter } from './rpc.js';
@@ -186,21 +187,7 @@ export interface HostServerOptions {
   }) => void;
 }
 
-export type HotReloadScope = 'all' | 'models' | 'api' | 'media';
-
-export interface HotReloadResult {
-  ok: true;
-  pid: number;
-  uptimeSec: number;
-  scope: HotReloadScope;
-  changedAgentId?: string;
-  reload?: {
-    revision: string;
-    status: string;
-    error: string | null;
-    updatedAt: string;
-  };
-}
+export type { HotReloadResult, HotReloadScope } from './hot-reload.js';
 
 export class HostServer {
   readonly db: HostDatabase;
@@ -396,7 +383,7 @@ export class HostServer {
           lastSeenAtMs: Date.now(),
         };
       },
-      execute: (action, args, timeoutMs) => hostCuaExecutor.execute(action, args, timeoutMs),
+      execute: (action, args, timeoutMs, options) => hostCuaExecutor.execute(action, args, timeoutMs, options),
       emergencyStop: (reason) => hostCuaExecutor.emergencyStop(reason),
       resetEmergencyStop: () => hostCuaExecutor.resetEmergencyStop(),
     });
@@ -1019,6 +1006,7 @@ export class HostServer {
       hardTimeout = setTimeout(done, 3_000);
       hardTimeout.unref?.();
     });
+    this.boxManager.releaseAllHostClients();
     this.db.close();
   }
 

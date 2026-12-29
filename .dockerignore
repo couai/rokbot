@@ -6,7 +6,8 @@ dist
 release-artifacts
 android
 ios
-desktop
+desktop/**
+!desktop/package.json
 site
 docs
 cloudflare

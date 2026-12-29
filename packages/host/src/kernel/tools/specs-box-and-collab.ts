@@ -48,7 +48,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'doc_extract_text',
-    description: 'Extract readable UTF-8 text from .docx, .xlsx, .pptx, .pdf, or text attachments in agent storage.',
+    description: 'Read DOCX, XLSX, PPTX, PDF or text attachments.',
     parameters: {
       type: 'object',
       properties: { path: { type: 'string' }, maxChars: { type: 'number' } },
@@ -57,7 +57,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'search_transcripts',
-    description: 'Full-text FTS5 search over accessible bot conversation transcripts.',
+    description: 'Search accessible bot transcripts.',
     parameters: {
       type: 'object',
       properties: {
@@ -70,28 +70,16 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'spawn_subagent',
-    description: 'Launch an asynchronous subagent background task and track its taskId.',
+    description: 'Background Task. Returns taskId. Approvals bubble by default.',
     parameters: {
       type: 'object',
       properties: {
         prompt: { type: 'string' },
         description: { type: 'string' },
         subagentType: { type: 'string', enum: ['generalPurpose', 'computerUse', 'browserUse', 'automation'] },
-        fork: {
-          type: 'boolean',
-          description:
-            'Reuse parent prefix, prompt, route and schemas.',
-        },
-        worktree: {
-          type: 'boolean',
-          description:
-            'Isolate in a git worktree.',
-        },
-        bubbleApprovals: {
-          type: 'boolean',
-          description:
-            'Route approvals to parent instead of failing (default true).',
-        },
+        fork: { type: 'boolean' },
+        worktree: { type: 'boolean' },
+        bubbleApprovals: { type: 'boolean' },
       },
       required: ['prompt'],
     },
@@ -118,7 +106,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'TeamTasks',
     description:
-      'Shared multi-agent task board for coordinating work between the parent agent and subagents (create, list, claim with CAS, complete, block). ONLY use for complex multi-agent engineering/research collaborations when explicitly requested or warranted. NEVER use for casual chat, simple questions, or quick single-turn edits.',
+      'Shared task board for complex multi-agent work only. Claim with expectedVersion. NEVER use for casual chat, simple questions or quick edits.',
     parameters: {
       type: 'object',
       properties: {
@@ -137,14 +125,14 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'ReadSpilledOutput',
     description:
-      'Read lines or search spilled tool output (32 KiB page).',
+      'Read spill from line 1 or grep by regex/substring. Default 200 lines, max 500 or 32 KiB.',
     parameters: {
       type: 'object',
       properties: {
         spillId: { type: 'string' },
-        offset: { type: 'number', description: 'First line, default 1.' },
-        limit: { type: 'number', description: 'Lines/matches, default 200, max 500.' },
-        grep: { type: 'string', description: 'Regex or substring.' },
+        offset: { type: 'number' },
+        limit: { type: 'number' },
+        grep: { type: 'string' },
         caseInsensitive: { type: 'boolean' },
       },
       required: ['spillId'],
@@ -153,7 +141,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'ToolSearch',
     description:
-      'Find and activate built-in, MCP or plugin schemas by query or exact names.',
+      'Activate tool schemas by query or exact names.',
     parameters: {
       type: 'object',
       properties: {
@@ -219,7 +207,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ReadBackgroundJob',
-    description: 'Read buffered output (tail, line slice, or grep) of a managed background shell job.',
+    description: 'Read job status and buffered output.',
     parameters: {
       type: 'object',
       properties: {
@@ -355,7 +343,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'await_subagent',
-    description: 'Wait for a background subagent to settle and return its final outcome.',
+    description: 'Await a subagent result.',
     parameters: {
       type: 'object',
       properties: {
@@ -400,21 +388,18 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'DispatchWorkerTask',
     description:
-      'Delegate code, desktop, browser, connector or research work. Independent tasks can run in parallel. Frontdesk: reply briefly in the same step and stop. Completion wakes you.',
+      'Delegate in parallel. Background by default (required on Frontdesk, reply briefly then stop). Completion wakes you. Fork shares context. Worktree isolates files. Approvals bubble by default.',
     parameters: {
       type: 'object',
       properties: {
         prompt: { type: 'string' },
         subagentType: { type: 'string', enum: ['generalPurpose', 'computerUse', 'browserUse', 'automation'] },
-        fork: { type: 'boolean', description: 'Inherit parent prefix for cache reuse.' },
-        worktree: { type: 'boolean', description: 'Isolated git worktree, bypasses workspace lock.' },
-        background: { type: 'boolean', description: 'Default true, required in Frontdesk.' },
-        reuseSticky: { type: 'boolean', description: 'Resume recent worker if available.' },
+        fork: { type: 'boolean' },
+        worktree: { type: 'boolean' },
+        background: { type: 'boolean' },
+        reuseSticky: { type: 'boolean', description: 'Resume recent worker.' },
         maxSteps: { type: 'number' },
-        bubbleApprovals: {
-          type: 'boolean',
-          description: 'Show approval card instead of failing (default true in background).',
-        },
+        bubbleApprovals: { type: 'boolean' },
       },
       required: ['prompt'],
     },
@@ -462,7 +447,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   // Bot team management tools (local-state-tools.mjs parity)
   {
     name: 'ListAgents',
-    description: 'List all bots and group chats accessible to the current user (id, name, title, description, isGroup, memberIds).',
+    description: 'List accessible bots and groups with IDs.',
     parameters: {
       type: 'object',
       properties: {},
@@ -589,16 +574,15 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   // Group chat orchestration tools (local-group-tools.mjs parity)
   {
     name: 'CreateGroupChat',
-    description: 'Create a group chat room with 1 to 6 accessible teammate bots.',
+    description: 'Group 1-6 accessible non-group bots from ListAgents.',
     parameters: {
       type: 'object',
       properties: {
-        name: { type: 'string', description: 'Group chat name.' },
-        description: { type: 'string', description: 'Optional room purpose/topic.' },
+        name: { type: 'string' },
+        description: { type: 'string' },
         memberAgentIds: {
           type: 'array',
           items: { type: 'string' },
-          description: '1 to 6 non-group bot IDs from ListAgents.',
         },
       },
       required: ['name', 'memberAgentIds'],
@@ -606,7 +590,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ListGroupBots',
-    description: 'List all group chats accessible to the current user along with their member bots.',
+    description: 'List accessible groups and members.',
     parameters: {
       type: 'object',
       properties: {},
@@ -614,25 +598,25 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ReadGroupChat',
-    description: 'Read recent messages from a group chat room.',
+    description: 'Recent group messages (20, max 50).',
     parameters: {
       type: 'object',
       properties: {
         groupId: { type: 'string' },
-        limit: { type: 'number', description: 'Default 20, max 50.' },
+        limit: { type: 'number' },
       },
       required: ['groupId'],
     },
   },
   {
     name: 'PostToGroupChat',
-    description: 'Post a message into a group chat room as this bot.',
+    description: 'Post as this bot. replyTo quotes an entry ID.',
     parameters: {
       type: 'object',
       properties: {
         groupId: { type: 'string' },
         message: { type: 'string' },
-        replyTo: { type: 'string', description: 'Group entry ID to quote.' },
+        replyTo: { type: 'string' },
         triggerReplies: { type: 'boolean', description: 'Wake group members.' },
       },
       required: ['groupId', 'message'],
@@ -640,7 +624,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ManageGroupMembers',
-    description: 'Add, remove, or replace members of an accessible group chat (1 to 6 non-group bots).',
+    description: 'Change group membership (1-6 non-group bots).',
     parameters: {
       type: 'object',
       properties: {
@@ -654,7 +638,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   // Notes, routines & host system tools (local-notes/routine/system-tools.mjs parity)
   {
     name: 'ListNotes',
-    description: 'List saved notes/documents for this conversation with previews and timestamps.',
+    description: 'List conversation note previews.',
     parameters: {
       type: 'object',
       properties: {},
@@ -662,7 +646,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'ReadNote',
-    description: 'Read the full content of a saved note by docId or title.',
+    description: 'Read a note by ID or title.',
     parameters: {
       type: 'object',
       properties: {
@@ -673,7 +657,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'WriteNote',
-    description: 'Create or update a persistent note/document in this conversation library.',
+    description: 'Save or update a conversation note.',
     parameters: {
       type: 'object',
       properties: {
@@ -687,7 +671,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'SearchNotes',
-    description: 'Search saved notes by keyword across titles and content.',
+    description: 'Search note titles and content.',
     parameters: {
       type: 'object',
       properties: {
@@ -699,7 +683,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'DeleteNote',
-    description: 'Delete a saved note belonging to this conversation by docId.',
+    description: 'Delete a conversation note.',
     parameters: {
       type: 'object',
       properties: {
@@ -753,16 +737,16 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'box_edit_file',
     description:
-      'Replace exact UTF-8 text on the box. Prefer over box_write_file for edits.',
+      'Prefer exact UTF-8 edits at absolute paths. Unique match unless replaceAll. expectedSha256 guards against stale edits.',
     parameters: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Absolute path.' },
+        path: { type: 'string' },
         oldString: { type: 'string' },
         newString: { type: 'string' },
-        replaceAll: { type: 'boolean', description: 'Allow multiple matches and replace all.' },
-        expectedSha256: { type: 'string', description: 'Guard against stale file content.' },
-        force: { type: 'boolean', description: 'Skip stale-observation / read-before-edit guard.' },
+        replaceAll: { type: 'boolean' },
+        expectedSha256: { type: 'string' },
+        force: { type: 'boolean', description: 'Bypass stale/read-first guard.' },
       },
       required: ['path', 'oldString', 'newString'],
     },
@@ -817,28 +801,28 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_glob',
-    description: 'Find files matching a glob pattern under a directory on the box (e.g. "**/*.ts").',
+    description: 'Glob relative to path (default /workspace). Default 100 results, max 500.',
     parameters: {
       type: 'object',
       properties: {
-        pattern: { type: 'string', description: 'Relative to path.' },
-        path: { type: 'string', description: 'Default /workspace.' },
-        maxResults: { type: 'number', description: 'Default 100, max 500.' },
+        pattern: { type: 'string' },
+        path: { type: 'string' },
+        maxResults: { type: 'number' },
       },
       required: ['pattern'],
     },
   },
   {
     name: 'box_grep',
-    description: 'Search file contents on the box using an extended regular expression.',
+    description: 'Extended regex in file or directory (default /workspace). Default 100 lines, max 300.',
     parameters: {
       type: 'object',
       properties: {
         pattern: { type: 'string' },
-        path: { type: 'string', description: 'File or directory, default /workspace.' },
-        glob: { type: 'string', description: 'Filename filter.' },
+        path: { type: 'string' },
+        glob: { type: 'string' },
         caseInsensitive: { type: 'boolean' },
-        maxResults: { type: 'number', description: 'Lines, default 100, max 300.' },
+        maxResults: { type: 'number' },
       },
       required: ['pattern'],
     },

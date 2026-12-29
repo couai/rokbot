@@ -239,7 +239,7 @@ export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Pro
       const ownedAgents = deps.db.listOwnedAgentRecords(targetId);
       for (const ag of ownedAgents) {
         try {
-          deps.kernel?.interruptAgentRun(ag.id);
+          deps.kernel?.interruptAgentRun(ag.id, { discardSteers: true });
         } catch {
           // ignore
         }
@@ -276,8 +276,10 @@ export async function handleAdminUsersDevicesRoutes(ctx: AdminRouteContext): Pro
         // ignore
       }
       deps.db.deleteUser(targetId);
-      // 4. Remove disk artifacts (agent dirs & user memory file)
+      // The foreign-key cascade bypasses the normal deleteAgents RPC.
       for (const ag of ownedAgents) {
+        if (deps.kernel) deps.kernel.resetAgentRuntime(ag.id, { deleted: true });
+        else deps.boxManager.releaseHostClient(ag.id);
         const agDir = path.join(deps.db.agentsDir, ag.id);
         try {
           fs.rmSync(agDir, { recursive: true, force: true });

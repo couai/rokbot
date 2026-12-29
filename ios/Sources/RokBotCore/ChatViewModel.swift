@@ -693,8 +693,10 @@ public final class ChatViewModel {
         let (remoteDraft, _, _) = await (remoteDraftTask, pluginRuntimeTask, prefetchSugTask)
 
         if let remote = remoteDraft,
-           !remote.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+           (!remote.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !(remote.replyTo ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty),
+           composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           quote == nil,
+           attachments.isEmpty {
             isHydratingRemoteDraft = true
             composerText = remote.text
             if let replyId = remote.replyTo, !replyId.isEmpty {
@@ -870,7 +872,9 @@ public final class ChatViewModel {
         var finalPrompt = rawText
         if let quote {
             let quotedLines = quote.excerpt.split(separator: "\n").map { "> \($0)" }.joined(separator: "\n")
-            finalPrompt = rawText.isEmpty ? quotedLines : "\(quotedLines)\n\n\(rawText)"
+            if !quotedLines.isEmpty {
+                finalPrompt = rawText.isEmpty ? quotedLines : "\(quotedLines)\n\n\(rawText)"
+            }
         }
 
         let nonce = UUID().uuidString.lowercased()

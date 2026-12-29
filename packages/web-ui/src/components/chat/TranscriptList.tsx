@@ -10,7 +10,7 @@ import type {
 import { bi, formatChatDividerTime } from '@/lib/i18n';
 import { extractEntryAttachments } from '@/lib/entry-attachments';
 import { isEntryRenderable, useChatStore, type OptimisticMessage } from '@/stores/chat-store';
-import { useOutboxStore } from '@/stores/outbox-store';
+import { promptKey, useOutboxStore } from '@/stores/outbox-store';
 import type { OutboxItem } from '@/storage/local-cache';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore, type LightboxImageItem, type RightPanelTab } from '@/stores/ui-store';
@@ -357,6 +357,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
   const cancelQueuedSend = useChatStore((s) => s.cancelQueuedSend);
 
   const outboxItems = useOutboxStore((s) => s.items);
+  const pendingRetries = useOutboxStore((s) => s.items.length ? s.pendingKeys : undefined);
   const retryOutbox = useOutboxStore((s) => s.retryItem);
   const discardOutbox = useOutboxStore((s) => s.discardItem);
   const pendingJumpEntryId = useUiStore((s) => s.pendingJumpEntryId);
@@ -719,8 +720,9 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
   const virtuosoEpoch = virtuosoEpochRef.current.epoch;
 
   const hasFailedSend =
-    agentOutbox.length > 0 || optimistic.some((o) => o.status === 'failed');
-  const hasOptimisticSending = optimistic.some((o) => o.status === 'sending' && !o.queued);
+    agentOutbox.some((item) => !pendingRetries?.has(promptKey(agentId, item.clientNonce))) ||
+    optimistic.some((o) => o.status === 'failed');
+  const hasAdmittedSend = optimistic.some((o) => o.status === 'admitted' && !o.queued);
   const hasStreamingEntry = useMemo(
     () => streamingRepliesEnabled && hasVisibleStreamingMessage(entries),
     [entries, streamingRepliesEnabled],
@@ -738,7 +740,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
     (typeof apBgObj?.runningWorkers === 'number' && Number.isFinite(apBgObj.runningWorkers) && apBgObj.runningWorkers > 0) ||
     (typeof apBgObj?.runningJobs === 'number' && Number.isFinite(apBgObj.runningJobs) && apBgObj.runningJobs > 0) ||
     (Array.isArray(apBgObj?.workersPreview) && apBgObj.workersPreview.length > 0);
-  const effectiveIsRunning = isRunning || hasOptimisticSending || inferredRunning;
+  const effectiveIsRunning = isRunning || hasAdmittedSend || inferredRunning;
   const includeActivityRow =
     !hasFailedSend &&
     !hasStreamingEntry &&
@@ -1818,6 +1820,11 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
                         {opt.prompt}
                       </div>
                     </div>
+                    {opt.status === 'sending' && !opt.queued && (
+                      <span role="status" className="mt-1 text-[11.5px] text-[var(--rok-text-muted)]">
+                        {bi('发送中…', 'Sending…', lang)}
+                      </span>
+                    )}
                     {opt.queued && (
                       <div className="mt-1 flex items-center gap-2 text-[11.5px] text-[var(--rok-text-muted)]">
                         <span>{bi('已排队等待当前回复', 'Queued', lang)}</span>
@@ -1849,27 +1856,33 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
                         {outboxItem.prompt}
                       </div>
                     </div>
-                    <div className="mt-1 flex items-center gap-2 text-[12px] text-[var(--rok-danger)]">
-                      <AlertTriangle className="w-3.5 h-3.5" />
-                      <span>{outboxItem.lastError || bi('发送失败', 'Failed to send', lang)}</span>
-                      <button
-                        type="button"
-                        data-testid={`outbox-retry-${outboxItem.clientNonce}`}
-                        onClick={() => void retryOutbox(outboxItem.id, true)}
-                        className="underline font-semibold flex items-center gap-1 cursor-pointer"
-                      >
-                        <RefreshCw className="w-3 h-3" />
-                        <span>{bi('点按重试', 'Tap to retry', lang)}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => discardOutbox(outboxItem.id)}
-                        className="text-[var(--rok-text-muted)] hover:text-[var(--rok-danger)] cursor-pointer"
-                        aria-label={bi('丢弃', 'Discard', lang)}
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </div>
+                    {pendingRetries?.has(promptKey(agentId, outboxItem.clientNonce)) ? (
+                      <span role="status" className="mt-1 text-[12px] text-[var(--rok-text-muted)]">
+                        {bi('正在重试…', 'Retrying…', lang)}
+                      </span>
+                    ) : (
+                      <div className="mt-1 flex items-center gap-2 text-[12px] text-[var(--rok-danger)]">
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                        <span>{outboxItem.lastError || bi('发送失败', 'Failed to send', lang)}</span>
+                        <button
+                          type="button"
+                          data-testid={`outbox-retry-${outboxItem.clientNonce}`}
+                          onClick={() => void retryOutbox(outboxItem.id, true)}
+                          className="underline font-semibold flex items-center gap-1 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>{bi('点按重试', 'Tap to retry', lang)}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => discardOutbox(outboxItem.id)}
+                          className="text-[var(--rok-text-muted)] hover:text-[var(--rok-danger)] cursor-pointer"
+                          aria-label={bi('丢弃', 'Discard', lang)}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
               );
@@ -2042,6 +2055,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       lang,
       cancelQueuedSend,
       retryOutbox,
+      pendingRetries,
       discardOutbox,
       agentName,
       avatarStyle,

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import type { BoxClientLike } from '../../box/host-local-box.js';
+import { HostLocalBoxClient, type BoxClientLike } from '../../box/host-local-box.js';
+import { resolveHostSandboxMode } from '../../box/os-sandbox.js';
 import type { HostDatabase, TurnFileSnapshotRow } from '../../storage/db.js';
 import { uuid } from '../../util/ids.js';
 
@@ -182,6 +183,7 @@ export async function capturePreWriteSnapshot(
     requestId: string;
     filePath: string;
     afterSha256?: string;
+    workspaceOnly?: boolean;
     preReadState?: { existed: boolean; data?: Buffer; sha256?: string; eof?: boolean };
     maxSnapshotBytes?: number;
   },
@@ -200,6 +202,7 @@ export async function capturePreWriteSnapshot(
       agentId: params.agentId,
       requestId: params.requestId,
       filePath: params.filePath,
+      workspaceOnly: params.workspaceOnly,
       existed: state.existed,
       beforeContentB64: state.existed && state.data ? state.data.toString('base64') : null,
       beforeSha256: state.existed ? (state.sha256 ?? null) : null,
@@ -236,9 +239,9 @@ export async function rollbackSnapshotsForRequests(
   const earliestByPath = new Map<string, TurnFileSnapshotRow>();
   for (const snap of snapshots) {
     const key = normalizeObservedPath(snap.filePath);
-    if (!earliestByPath.has(key)) {
-      earliestByPath.set(key, snap);
-    }
+    const earliest = earliestByPath.get(key);
+    if (!earliest) earliestByPath.set(key, snap);
+    else if (snap.workspaceOnly) earliest.workspaceOnly = true;
   }
 
   const restored: string[] = [];
@@ -249,6 +252,12 @@ export async function rollbackSnapshotsForRequests(
   const targets = [...earliestByPath.values()].reverse();
   for (const snap of targets) {
     try {
+      // A later undo must preserve the original workspace boundary, even if
+      // the agent has since rebound to a different Host root or a remote box.
+      if (snap.workspaceOnly && (
+        !(client instanceof HostLocalBoxClient) || resolveHostSandboxMode() === 'read-only' ||
+        client.resolveWorkspaceFile(snap.filePath) !== snap.filePath
+      )) throw new Error('Original writable Host workspace is required to undo this batch');
       if (snap.existed) {
         await client.writeFileChunk({
           path: snap.filePath,
@@ -257,11 +266,16 @@ export async function rollbackSnapshotsForRequests(
           truncate: true,
           mkdirs: true,
           final: true,
+          ...(snap.workspaceOnly ? { workspaceOnly: true } : {}),
         });
         restored.push(snap.filePath);
       } else {
         try {
-          await client.removeFile(snap.filePath, false);
+          if (snap.workspaceOnly && client instanceof HostLocalBoxClient) {
+            await client.removeFile(snap.filePath, false, true);
+          } else {
+            await client.removeFile(snap.filePath, false);
+          }
         } catch (err) {
           if (!isNotFoundBoxError(err)) throw err;
         }
@@ -275,9 +289,7 @@ export async function rollbackSnapshotsForRequests(
     }
   }
 
-  db.deleteTurnFileSnapshots(
-    agentId,
-    snapshots.map((s) => s.id),
-  );
+  const failed = new Set(errors.map((e) => normalizeObservedPath(e.path)));
+  db.deleteTurnFileSnapshots(agentId, snapshots.filter(s => !failed.has(normalizeObservedPath(s.filePath))).map(s => s.id));
   return { restored, removed, errors };
 }

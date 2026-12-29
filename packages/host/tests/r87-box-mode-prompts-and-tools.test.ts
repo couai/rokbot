@@ -206,6 +206,42 @@ describe('Mode-aware prompts, tool schemas & descriptions across box modes and l
     expect(String((navRes.output as { error?: string }).error)).toContain('E_NO_BOX_BROWSER');
   });
 
+  it('keeps Host batch and shell guidance aligned with permissions across discoveries and policy changes', async () => {
+    const { server, adminUser: { id: userId } } = await setupHost({ boxMode: 'host', hostBoxGuiEnabled: false });
+    const bot = server.db.getAgentRecord('main')!;
+    const system = () => server.kernel['buildChatHistory'](bot.id, bot, { userId, pinSystemBaseline: true })[0]!.content;
+    server.connectors.setBotToolPermissions(bot.id, {
+      defaultLevel: 'deny',
+      tools: { box_read_file: 'allow', box_read_files: 'allow', box_edit_file: 'allow', box_apply_edits: 'allow' },
+    });
+    const restricted = system();
+    expect(restricted).toContain('Parallelize independent read-only calls in one turn');
+    expect(restricted).toContain('box_read_files');
+    expect(restricted).toContain('box_apply_edits');
+    expect(restricted).toContain('Host shell disabled');
+    expect(restricted).not.toContain('box_exec');
+    const search = await server.kernel.tools.execute(bot.id, userId, 'ToolSearch', { names: ['ListTurnFileChanges'] });
+    expect(search.output).toMatchObject({ activated: ['ListTurnFileChanges'] });
+    expect(system()).toBe(restricted);
+    server.connectors.setBotToolPermissions(bot.id, { tools: { box_exec: 'ask', box_edit_file: 'deny' } });
+    const updated = system();
+    expect(updated).toContain('box_exec');
+    expect(updated).not.toContain('Host shell disabled');
+    expect(updated).not.toContain('box_apply_edits');
+    expect(updated).not.toContain('box_edit_file');
+  });
+
+  it('does not advertise a connector as a permitted Host shell in the Chinese prompt', () => {
+    const prompt = buildBasePromptForRole('parent', {
+      boxMode: 'host', permittedTools: [{ name: 'box_exec', source: 'connector' }, { name: 'box_read_files' }],
+    }, { locale: 'zh' });
+    expect(prompt).toContain('宿主机 shell 已禁用');
+    expect(prompt).toContain('同一轮并行');
+    expect(prompt).toContain('box_read_files');
+    expect(prompt).not.toContain('box_apply_edits');
+    expect(prompt).not.toContain('box_exec');
+  });
+
   it('toggles box_request_takeover dynamically when hostVncUrl is configured and cleared', async () => {
     const ctx = await setupHost({ boxMode: 'host', hostBoxGuiEnabled: false });
     expect(ctx.server.kernel.tools.getToolsForAgent('main').map((t) => t.name)).not.toContain('box_request_takeover');

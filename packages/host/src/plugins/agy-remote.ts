@@ -32,7 +32,7 @@ import {
   type AgyConnectRpcFn,
   type AgyProjectInfo,
 } from './agy-remote-client.js';
-import type { PluginEngine } from './engine.js';
+import type { RemotePluginHost } from './types.js';
 import type { PluginTriggerEngine } from './triggers.js';
 
 export const AGY_REMOTE_PLUGIN_ID = 'agy-remote';
@@ -1484,7 +1484,7 @@ function rewriteHeaderUrl(raw: string | undefined, upstreamUrl: string): string 
 
 export interface AgyRemoteHttpDeps {
   db: HostDatabase;
-  engine: PluginEngine;
+  engine: RemotePluginHost;
   bus: EventBus;
   runtime?: AgyRuntimeContext;
 }
@@ -2069,7 +2069,7 @@ export class AgyRemoteEventBridge {
   constructor(
     private readonly db: HostDatabase,
     private readonly bus: EventBus,
-    private readonly engine: PluginEngine,
+    private readonly engine: RemotePluginHost,
     private readonly runtime?: AgyRuntimeContext,
     private readonly triggers?: PluginTriggerEngine,
     opts?: { pollIntervalMs?: number },

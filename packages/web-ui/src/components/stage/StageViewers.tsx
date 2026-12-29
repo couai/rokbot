@@ -18,8 +18,7 @@ import {
 import type { CanvasMetadata } from '@rokbot/protocol';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
-import { resolveEffectiveTheme } from '@/lib/theme';
-import { useSessionStore } from '@/stores/session-store';
+import { selectEffectiveTheme, useSessionStore } from '@/stores/session-store';
 import { useUiStore, type StageItem } from '@/stores/ui-store';
 import { api } from '@/transport';
 import { MarkdownContent, renderMermaidSvgMarkup } from '@/components/chat/MarkdownContent';
@@ -205,8 +204,7 @@ export const StageViewerPane: React.FC<{
   onClose?: () => void;
 }> = ({ item, onClose }) => {
   const lang = useSessionStore((s) => s.lang);
-  const appearance = useSessionStore((s) => s.appearance);
-  const stageTheme = resolveEffectiveTheme(appearance);
+  const stageTheme = useSessionStore(selectEffectiveTheme);
   const isDarkTheme = stageTheme === 'dark';
   const activeAccount = useSessionStore((s) => s.activeAccount);
   const setPendingComposerQuote = useUiStore((s) => s.setPendingComposerQuote);

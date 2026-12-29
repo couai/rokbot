@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
+import { compactUiTreePayload } from './compact-ui-tree.js';
 
 export interface TryCuaMcpToolSpec {
   name: string;
@@ -597,7 +598,9 @@ export class TryCuaDriverClient {
     }
 
     const text = textParts.length > 0 ? textParts.join('\n') : undefined;
-    const structured = sanitizeStructured(rawResult?.structuredContent);
+    const sanitized = sanitizeStructured(rawResult?.structuredContent);
+    const structured = sanitized && (cleanTool === 'get_window_state' || cleanTool === 'get_desktop_state' || cleanTool === 'computer')
+      ? compactUiTreePayload(sanitized) : sanitized;
     const width = asFiniteNumber(structured?.screenshot_width);
     const height = asFiniteNumber(structured?.screenshot_height);
     const logicalWidth = asFiniteNumber(structured?.screen_width);

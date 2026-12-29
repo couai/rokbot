@@ -15,11 +15,15 @@ import type {
 import {
   applyAppearance,
   applyDocumentLocale,
+  applyEffectiveTheme,
   readStoredAppearance,
   readStoredLocale,
+  readSystemTheme,
   resolveLanguage,
   saveLocale,
+  SYSTEM_DARK_QUERY,
   type AppearanceMode,
+  type EffectiveTheme,
   type LocaleMode,
 } from '@/lib/theme';
 import { loadLocalePack, type Lang } from '@/lib/i18n';
@@ -330,6 +334,7 @@ interface SessionState {
   cache: HostLocalCache | null;
 
   appearance: AppearanceMode;
+  systemTheme: EffectiveTheme;
   localeMode: LocaleMode;
   lang: Lang;
   localePackVersion: number;
@@ -342,6 +347,7 @@ interface SessionState {
   canConfigureModel: boolean;
   hostVersion: string | null;
   connectionState: HostConnectionState['state'];
+  isInitialConnecting: boolean;
   boxDiskPressure: DiskPressureState | null;
   trays: TrayAlert[];
 
@@ -399,7 +405,10 @@ interface SessionState {
   setSoundId: (id: SoundName) => void;
   setPlayNotificationSound: (enabled: boolean) => void;
   setHapticsEnabled: (enabled: boolean) => void;
-  setConnectionState: (state: HostConnectionState['state']) => void;
+  setConnectionState: (
+    state: HostConnectionState['state'],
+    opts?: { isInitialConnecting?: boolean },
+  ) => void;
   setBoxDiskPressure: (p: DiskPressureState | null) => void;
   setHostSettingsLocal: (s: HostSettings) => void;
   pushNotification: (n: NotificationItem) => void;
@@ -478,6 +487,7 @@ export function resetWorkspaceForAccountSwitch(opts?: {
     trays: [],
     boxDiskPressure: null,
     connectionState: 'closed',
+    isInitialConnecting: false,
     modelSummary: null,
   });
 
@@ -505,9 +515,14 @@ export function resetWorkspaceForAccountSwitch(opts?: {
 let inFlightModelSummary: Promise<ModelSummaryResponse | null> | null = null;
 let lastSyncedHostLocaleKey: string | null = null;
 
+export function selectEffectiveTheme({ appearance, systemTheme }: Pick<SessionState, 'appearance' | 'systemTheme'>): EffectiveTheme {
+  return appearance === 'auto' ? systemTheme : appearance;
+}
+
 export const useSessionStore = create<SessionState>((set, get) => {
   const initialAppearance = readStoredAppearance();
-  applyAppearance(initialAppearance);
+  const initialSystemTheme = readSystemTheme();
+  applyAppearance(initialAppearance, selectEffectiveTheme({ appearance: initialAppearance, systemTheme: initialSystemTheme }));
   const initialLocale = readStoredLocale();
   const initialResolvedLang = resolveLanguage(initialLocale);
   applyDocumentLocale(initialResolvedLang);
@@ -530,6 +545,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
     cache: null,
 
     appearance: initialAppearance,
+    systemTheme: initialSystemTheme,
     localeMode: initialLocale,
     lang: initialResolvedLang,
     localePackVersion: 0,
@@ -542,6 +558,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
     canConfigureModel: false,
     hostVersion: null,
     connectionState: 'closed',
+    isInitialConnecting: false,
     boxDiskPressure: null,
     trays: [],
 
@@ -1064,8 +1081,9 @@ export const useSessionStore = create<SessionState>((set, get) => {
     },
 
     setAppearance: (appearance) => {
-      applyAppearance(appearance);
-      set({ appearance });
+      const systemTheme = readSystemTheme();
+      applyAppearance(appearance, selectEffectiveTheme({ appearance, systemTheme }));
+      set({ appearance, systemTheme });
     },
 
     setLocaleMode: (localeMode) => {
@@ -1103,7 +1121,12 @@ export const useSessionStore = create<SessionState>((set, get) => {
       set({ hapticsEnabled });
     },
 
-    setConnectionState: (connectionState) => set({ connectionState }),
+    setConnectionState: (connectionState, opts) =>
+      set({
+        connectionState,
+        isInitialConnecting:
+          connectionState === 'connecting' ? Boolean(opts?.isInitialConnecting) : false,
+      }),
     setBoxDiskPressure: (boxDiskPressure) => set({ boxDiskPressure: sanitizeDiskPressure(boxDiskPressure) }),
     setHostSettingsLocal: (hostSettings) => set({ hostSettings }),
     pushNotification: (n) =>
@@ -1319,3 +1342,12 @@ export const useSessionStore = create<SessionState>((set, get) => {
       }),
   };
 });
+
+const systemThemeQuery = typeof window !== 'undefined' ? window.matchMedia?.(SYSTEM_DARK_QUERY) : undefined;
+const onSystemThemeChange = ({ matches }: MediaQueryListEvent) => {
+  const systemTheme = matches ? 'dark' : 'light';
+  if (useSessionStore.getState().appearance === 'auto') applyEffectiveTheme(systemTheme);
+  useSessionStore.setState({ systemTheme });
+};
+systemThemeQuery?.addEventListener?.('change', onSystemThemeChange);
+import.meta.hot?.dispose(() => systemThemeQuery?.removeEventListener?.('change', onSystemThemeChange));

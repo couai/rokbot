@@ -13,6 +13,7 @@
     "build": "pnpm -r build",
     "test": "pnpm -r test",
     "typecheck": "pnpm -r typecheck",
+    "bench:competitor": "pnpm --filter @rokbot/host bench:competitor --",
     "bench:arch": "pnpm --filter @rokbot/host bench:arch",
     "bench:host": "pnpm --filter @rokbot/host bench --"
   }

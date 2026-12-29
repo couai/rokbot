@@ -1,6 +1,7 @@
 import {
   ConnectPairResponseSchema,
   HostSseEnvelopeSchema,
+  SseReplayCursor,
   SseStreamClient,
   type HostSseEnvelope,
   type NotificationItem,
@@ -161,7 +162,8 @@ export class BrowserTransport implements RokBotTransport {
   private accounts: StoredBrowserAccount[] = [];
   private activeAccount: StoredBrowserAccount | null = null;
   private adminPassword: string | undefined;
-  private _lastEventId: string | undefined;
+  private eventsCursor?: SseReplayCursor;
+  private notificationsCursor?: SseReplayCursor;
   private _routeType: 'direct' | 'relay' | null = null;
   private readonly pageOriginProvider: () => string;
 
@@ -177,7 +179,15 @@ export class BrowserTransport implements RokBotTransport {
   }
 
   get lastEventId(): string | undefined {
-    return this._lastEventId;
+    return this.eventsCursor?.lastEventId;
+  }
+
+  private setActiveAccount(account: StoredBrowserAccount | null, reset = false): void {
+    if (reset || account?.id !== this.activeAccount?.id || account?.gatewayUrl !== this.activeAccount?.gatewayUrl) {
+      this.eventsCursor = undefined;
+      this.notificationsCursor = undefined;
+    }
+    this.activeAccount = account;
   }
 
   get routeType(): 'direct' | 'relay' | null {
@@ -207,7 +217,7 @@ export class BrowserTransport implements RokBotTransport {
     this.accounts = loadBrowserAccounts();
     const lastId = loadLastAccountId();
     const matched = lastId ? this.accounts.find((a) => a.id === lastId) : undefined;
-    this.activeAccount = matched ?? this.accounts[0] ?? null;
+    this.setActiveAccount(matched ?? this.accounts[0] ?? null);
 
     const pageOrigin = this.getPageOrigin();
     // Self-heal cached accounts poisoned with a loopback/private LAN IP when opened from a public origin.
@@ -252,7 +262,7 @@ export class BrowserTransport implements RokBotTransport {
               user: sessionData.user ?? stale.user,
             };
             this.accounts = this.accounts.map((a) => (a.id === stale.id ? repaired : a));
-            this.activeAccount = repaired;
+            this.setActiveAccount(repaired);
             saveBrowserAccounts(this.accounts);
             return repaired;
           }
@@ -291,7 +301,7 @@ export class BrowserTransport implements RokBotTransport {
           );
           if (existing) {
             existing.user = res.data.user ?? existing.user;
-            this.activeAccount = existing;
+            this.setActiveAccount(existing);
             saveBrowserAccounts(this.accounts);
             saveLastAccountId(existing.id);
             return existing;
@@ -305,7 +315,7 @@ export class BrowserTransport implements RokBotTransport {
             pairedAt: Date.now(),
           };
           this.accounts = [created, ...this.accounts];
-          this.activeAccount = created;
+          this.setActiveAccount(created);
           saveBrowserAccounts(this.accounts);
           saveLastAccountId(created.id);
           return created;
@@ -460,8 +470,7 @@ export class BrowserTransport implements RokBotTransport {
         return true;
       }),
     ];
-    this.activeAccount = account;
-    this._lastEventId = undefined;
+    this.setActiveAccount(account, true);
     saveBrowserAccounts(this.accounts);
     saveLastAccountId(id);
     return account;
@@ -470,8 +479,7 @@ export class BrowserTransport implements RokBotTransport {
   async switchAccount(id: string): Promise<TransportAccount> {
     const found = this.accounts.find((a) => a.id === id);
     if (!found) throw new TransportError('Account not found', 404);
-    this.activeAccount = found;
-    this._lastEventId = undefined;
+    this.setActiveAccount(found, true);
     saveLastAccountId(found.id);
     return found;
   }
@@ -479,8 +487,7 @@ export class BrowserTransport implements RokBotTransport {
   async removeAccount(id: string): Promise<void> {
     this.accounts = this.accounts.filter((a) => a.id !== id);
     if (this.activeAccount?.id === id) {
-      this.activeAccount = this.accounts[0] ?? null;
-      this._lastEventId = undefined;
+      this.setActiveAccount(this.accounts[0] ?? null);
       saveLastAccountId(this.activeAccount?.id ?? null);
     }
     saveBrowserAccounts(this.accounts);
@@ -614,23 +621,23 @@ export class BrowserTransport implements RokBotTransport {
     const cookieFetch: typeof fetch = (input, init) =>
       this.fetchImpl(input, { ...init, credentials: 'include' });
 
+    // Copy the resume windows so a closing or parallel subscription cannot
+    // consume IDs for this listener or mutate another account's cursors.
+    this.eventsCursor = new SseReplayCursor(this.eventsCursor);
+    this.notificationsCursor = new SseReplayCursor(this.notificationsCursor);
     handlers.onConnection?.({ stream: 'events', state: 'connecting' });
     const eventsClient = new SseStreamClient({
       url: `${base}/events`,
       token,
       channels: opts?.channels,
       headers: commonHeaders,
-      initialLastEventId: this._lastEventId,
+      replayCursor: this.eventsCursor,
       fetchImpl: cookieFetch,
       stopOnAuthError: true,
       onOpen: () => {
         handlers.onConnection?.({ stream: 'events', state: 'open' });
       },
-      onFrame: (frame) => {
-        if (frame.id) this._lastEventId = frame.id;
-      },
       onEvent: (env, frame) => {
-        if (frame.id) this._lastEventId = frame.id;
         handlers.onEvent(env, frame.id);
       },
       onError: (err, _attempt, nextDelayMs) => {
@@ -655,6 +662,7 @@ export class BrowserTransport implements RokBotTransport {
     const notifClient = new SseStreamClient({
       url: `${base}/notifications/events`,
       token,
+      replayCursor: this.notificationsCursor,
       headers: {
         ...commonHeaders,
         'x-rokbot-foreground': lastForeground ? '1' : '0',
@@ -675,10 +683,10 @@ export class BrowserTransport implements RokBotTransport {
           // ignore malformed notification frame
         }
       },
-      onEvent: (env) => {
+      onEvent: (env, frame) => {
         // Fallback if Host wraps notification in envelope
         const parsed = HostSseEnvelopeSchema.safeParse(env);
-        if (parsed.success) handlers.onEvent(parsed.data);
+        if (parsed.success) handlers.onEvent(parsed.data, frame.id);
       },
       onError: (_err, _attempt, nextDelayMs) => {
         handlers.onConnection?.({

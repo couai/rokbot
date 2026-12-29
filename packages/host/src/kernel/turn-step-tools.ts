@@ -1,0 +1,51 @@
+import { StreamingToolPrefetcher } from './engine/tool-framework.js';
+import type { ToolCall, ToolSpec } from './providers/types.js';
+import type { ToolExecutionResult, ToolRunner } from './tools.js';
+import type { ToolInteraction } from './turn-tool-pause.js';
+
+interface StepToolContext extends Pick<ToolInteraction, 'speaker' | 'userId' | 'requestId' | 'author'> {
+  convId: string;
+  dualBrainEnabled: boolean;
+  offeredTools: ToolSpec[];
+  offeredToolNames: ReadonlySet<string>;
+  stepSignal: AbortSignal;
+}
+
+/** Use one execution context for streamed reads, normal reads and journaled writes.
+ * Permission checks are repeated at execution time, even for prefetched reads. */
+export function createStepTools(tools: ToolRunner, context: StepToolContext) {
+  const { speaker, userId, convId, requestId, author, dualBrainEnabled, offeredTools, offeredToolNames, stepSignal } = context;
+  const isReadOnly = (tc: ToolCall) => tools.isReadOnlyTool(speaker.id, tc.name, tc.arguments, { userId });
+  const checkAutoReview = (tc: ToolCall) => tools.checkAutoReview(speaker.id, userId, tc.name, tc.arguments, requestId);
+  const prefetcher = new StreamingToolPrefetcher<ToolExecutionResult>({ maxConcurrency: 8, isReadOnly });
+
+  function executeApproved(tc: ToolCall, signal: AbortSignal) {
+    return tools.execute(speaker.id, userId, tc.name, tc.arguments, {
+      conversationAgentId: convId,
+      requestId,
+      author,
+      hostApproved: true,
+      frontdeskOnly: dualBrainEnabled,
+      sessionTools: offeredTools,
+      signal,
+    });
+  }
+
+  return {
+    isReadOnly,
+    checkAutoReview,
+    executeApproved,
+    prefetch(tc: ToolCall) {
+      if (!offeredToolNames.has(tc.name) || !isReadOnly(tc)) return;
+      const review = checkAutoReview(tc);
+      const allowed = !review.required && !review.blocked && !stepSignal.aborted;
+      prefetcher.maybePrefetch(tc, allowed, () => executeApproved(tc, stepSignal));
+    },
+    read(tc: ToolCall, signal: AbortSignal) {
+      return prefetcher.take(tc.id) ?? executeApproved(tc, signal);
+    },
+    discardAll: () => prefetcher.discardAll(),
+  };
+}
+
+export type StepTools = ReturnType<typeof createStepTools>;

@@ -4,8 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { sha256Hex, uuid } from '../util/ids.js';
-import type { BoxdExecRequest, BoxdExecResult, BoxdFork } from './client.js';
-import { BoxdError } from './client.js';
+import { BoxdError, type BoxdExecRequest, type BoxdExecResult, type BoxdFork } from './boxd-types.js';
 import { classifyShellCommandSafety, resolveHostSandboxMode, sandboxRuntimePath, wrapCommandWithOsSandbox } from './os-sandbox.js';
 import {
   clearHostGuiCapabilityCache,
@@ -244,23 +243,29 @@ function killProcessGroup(child: ChildProcess, signal: 'SIGTERM' | 'SIGKILL'): v
 
 export class HostLocalBoxClient implements BoxClientLike {
   private readonly runningExecs = new Map<string, ChildProcess>();
+  readonly workspaceRealRoot: string;
   private readonly allowedRoots: string[];
   private readonly blockedPaths: string[];
   private readonly isolatedParentGuards: HostIsolatedParentGuard[];
-  private readonly osDriver: HostOsDriver;
+  private driver?: HostOsDriver;
+  private pendingOperations = 0;
+  private retired = false;
   private timezone: string = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   private readonly startedAtMs = Date.now();
 
-  constructor(private readonly cfg: HostLocalBoxConfig) {
-    this.osDriver = cfg.osDriver ?? createHostOsDriver();
+  constructor(
+    private readonly cfg: HostLocalBoxConfig,
+    private onIdle?: () => void,
+  ) {
+    this.driver = cfg.osDriver;
     fs.mkdirSync(this.cfg.workspaceRoot, { recursive: true });
     fs.mkdirSync(this.cfg.agentHomeDir, { recursive: true });
+    this.workspaceRealRoot = resolveLongestExistingRealPath(this.cfg.workspaceRoot);
     const rawRoots = [
-      this.cfg.workspaceRoot,
       this.cfg.agentHomeDir,
       ...this.cfg.allowedRoots,
     ];
-    const dedup = new Set<string>();
+    const dedup = new Set([this.workspaceRealRoot]);
     for (const r of rawRoots) {
       if (!r || !r.trim()) continue;
       dedup.add(resolveLongestExistingRealPath(path.resolve(r)));
@@ -291,8 +296,109 @@ export class HostLocalBoxClient implements BoxClientLike {
     }));
   }
 
+  // Capability probes and filesystem-only clients need no OS helper processes.
+  private get osDriver(): HostOsDriver {
+    this.assertAvailable();
+    return this.driver ??= createHostOsDriver();
+  }
+
+  private assertAvailable(): void {
+    if (this.retired && !this.pendingOperations) {
+      throw new BoxdError(503, 'unavailable', 'Host client has been released');
+    }
+  }
+
+  get released(): boolean { return this.retired; }
+
+  get busy(): boolean {
+    return this.runningExecs.size > 0 || this.pendingOperations > 0;
+  }
+
+  /** Explicit invalidation removes the cache entry immediately. Keep the
+   * underlying driver alive until outstanding calls and execs have drained. */
+  disposeWhenIdle(): void {
+    this.retired = true;
+    this.onIdle = undefined;
+    this.notifyIdle();
+  }
+
+  private notifyIdle(): void {
+    if (this.busy) return;
+    if (this.retired) {
+      const driver = this.driver;
+      this.driver = undefined;
+      try {
+        driver?.dispose?.();
+      } catch {
+        // A helper that already exited must not prevent an exec from settling.
+      }
+    } else {
+      this.onIdle?.();
+    }
+  }
+
+  /** A multi-step tool can await a settle delay between two driver calls. */
+  async withOperation<T>(run: () => Promise<T>): Promise<T> {
+    this.assertAvailable();
+    this.pendingOperations++;
+    try {
+      return await run();
+    } finally {
+      this.pendingOperations--;
+      this.notifyIdle();
+    }
+  }
+
+  private withDriver<T>(run: (driver: HostOsDriver) => Promise<T>): Promise<T> {
+    return this.withOperation(() => run(this.osDriver));
+  }
+
   getWorkspaceRoot(): string {
     return this.cfg.workspaceRoot;
+  }
+
+  /** Batch tools are restricted to the pinned workspace, even with fullFs or extra roots. */
+  resolveWorkspaceFile(input: string, openedFd?: number): string {
+    const name = input.replace(/\\/g, '/');
+    const root = this.workspaceRealRoot;
+    let target: string;
+    if (path.isAbsolute(name) && isSubPathOrSame(name, this.cfg.workspaceRoot)) {
+      target = path.resolve(root, path.relative(this.cfg.workspaceRoot, name));
+    } else if (name.startsWith('/workspace/')) {
+      target = path.resolve(root, name.slice('/workspace/'.length));
+    } else {
+      target = path.resolve(root, name);
+    }
+    if (!isSubPathOrSame(target, root) || target === root || this.checkPath(target, input) !== target) {
+      throw new BoxdError(403, 'path_forbidden', 'Expected a workspace file without symlinks');
+    }
+    const st = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (st && (!st.isFile() || st.nlink > 1)) {
+      throw new BoxdError(403, 'path_forbidden', 'Expected a regular workspace file without links');
+    }
+    if (openedFd !== undefined) {
+      // Revalidate the opened inode before reading or truncating, including
+      // platforms where O_NOFOLLOW is unavailable.
+      const opened = fs.fstatSync(openedFd);
+      if (!st || opened.nlink !== 1 || opened.dev !== st.dev || opened.ino !== st.ino) {
+        throw new BoxdError(403, 'path_forbidden', 'Workspace file changed while opening');
+      }
+    }
+    return target;
+  }
+
+  /** Undo only directories this call created, and only while they remain empty. */
+  createWorkspaceParents(filePath: string): (() => void) | undefined {
+    const parent = path.dirname(this.resolveWorkspaceFile(filePath));
+    const first = fs.mkdirSync(parent, { recursive: true });
+    if (!first) return;
+    return () => {
+      for (let dir = parent; isSubPathOrSame(dir, first); dir = path.dirname(dir)) {
+        if (this.checkPath(dir, dir) !== dir) throw new Error('Workspace directory changed');
+        fs.rmdirSync(dir);
+        if (dir === first) break;
+      }
+    };
   }
 
   getAllowedRoots(): readonly string[] {
@@ -343,6 +449,10 @@ export class HostLocalBoxClient implements BoxClientLike {
       candidate = path.resolve(this.cfg.workspaceRoot, trimmed);
     }
 
+    return this.checkPath(candidate, trimmed);
+  }
+
+  private checkPath(candidate: string, trimmed: string): string {
     const real = resolveLongestExistingRealPath(candidate);
     this.assertNotDenied(candidate);
     this.assertNotDenied(real);
@@ -563,6 +673,7 @@ export class HostLocalBoxClient implements BoxClientLike {
         if (killTimer) clearTimeout(killTimer);
         if (signal) signal.removeEventListener('abort', onExternalAbort);
         this.runningExecs.delete(id);
+        this.notifyIdle();
         cancelled = Boolean((child as ChildProcess & { __rokbotCancelled?: boolean }).__rokbotCancelled);
         if (errText && stderrBytes === 0) {
           stderrChunks.push(Buffer.from(errText, 'utf8'));
@@ -699,6 +810,7 @@ export class HostLocalBoxClient implements BoxClientLike {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       this.runningExecs.delete(id);
+      this.notifyIdle();
       done = true;
       push({ type: 'error', error: { code: 'internal', message: err.message } });
     });
@@ -706,6 +818,7 @@ export class HostLocalBoxClient implements BoxClientLike {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       this.runningExecs.delete(id);
+      this.notifyIdle();
       const cancelled = Boolean((child as ChildProcess & { __rokbotCancelled?: boolean }).__rokbotCancelled);
       done = true;
       push({
@@ -804,6 +917,7 @@ export class HostLocalBoxClient implements BoxClientLike {
     filePath: string,
     offset = 0,
     length = 1048576,
+    workspaceOnly = false,
   ): Promise<{
     path: string;
     offset: number;
@@ -813,7 +927,7 @@ export class HostLocalBoxClient implements BoxClientLike {
     data: string;
     sha256: string;
   }> {
-    const resolved = this.resolvePath(filePath);
+    const resolved = workspaceOnly ? this.resolveWorkspaceFile(filePath) : this.resolvePath(filePath);
     if (!fs.existsSync(resolved)) {
       throw new BoxdError(404, 'not_found', `File not found: ${filePath}`);
     }
@@ -839,7 +953,9 @@ export class HostLocalBoxClient implements BoxClientLike {
     const buf = Buffer.alloc(toRead);
     const fd = fs.openSync(resolved, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     try {
-      fs.readSync(fd, buf, 0, toRead, safeOffset);
+      if (workspaceOnly) this.resolveWorkspaceFile(resolved, fd);
+      const read = fs.readSync(fd, buf, 0, toRead, safeOffset);
+      if (workspaceOnly && read !== toRead) throw new BoxdError(409, 'short_read', 'Incomplete workspace read');
     } finally {
       fs.closeSync(fd);
     }
@@ -863,8 +979,9 @@ export class HostLocalBoxClient implements BoxClientLike {
     mkdirs?: boolean;
     final?: boolean;
     fileSha256?: string;
+    workspaceOnly?: boolean;
   }): Promise<Record<string, unknown>> {
-    const resolved = this.resolvePath(params.path);
+    const resolved = params.workspaceOnly ? this.resolveWorkspaceFile(params.path) : this.resolvePath(params.path);
     const buf = Buffer.from(params.data ?? '', 'base64');
     if (buf.length > MAX_CHUNK_BYTES) {
       throw new BoxdError(413, 'too_large', `Chunk exceeds ${MAX_CHUNK_BYTES} bytes`);
@@ -879,11 +996,13 @@ export class HostLocalBoxClient implements BoxClientLike {
     const safeOffset = Math.max(0, Math.floor(params.offset ?? 0));
     const fd = fs.openSync(resolved, fs.constants.O_RDWR | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0));
     try {
+      if (params.workspaceOnly) this.resolveWorkspaceFile(resolved, fd);
       if (params.truncate) {
         fs.ftruncateSync(fd, safeOffset);
       }
       if (buf.length > 0) {
-        fs.writeSync(fd, buf, 0, buf.length, safeOffset);
+        const written = fs.writeSync(fd, buf, 0, buf.length, safeOffset);
+        if (params.workspaceOnly && written !== buf.length) throw new BoxdError(409, 'short_write', 'Incomplete workspace write');
       }
       if (params.final) {
         fs.ftruncateSync(fd, safeOffset + buf.length);
@@ -915,8 +1034,8 @@ export class HostLocalBoxClient implements BoxClientLike {
     return { ok: true };
   }
 
-  async removeFile(filePath: string, recursive = false): Promise<{ ok: boolean }> {
-    const resolved = this.resolvePath(filePath);
+  async removeFile(filePath: string, recursive = false, workspaceOnly = false): Promise<{ ok: boolean }> {
+    const resolved = workspaceOnly ? this.resolveWorkspaceFile(filePath) : this.resolvePath(filePath);
     if (this.allowedRoots.some((r) => path.resolve(r) === path.resolve(resolved))) {
       throw new BoxdError(403, 'path_forbidden', 'Cannot remove allowed root directory itself');
     }
@@ -933,7 +1052,7 @@ export class HostLocalBoxClient implements BoxClientLike {
       throw new BoxdError(501, 'unsupported', 'Host GUI is unavailable on this machine (headless/disabled)');
     }
     try {
-      const displays = await this.osDriver.getDisplays();
+      const displays = await this.withDriver((driver) => driver.getDisplays());
       const primary = displays.find((d) => d.isPrimary) ?? displays[0];
       if (primary) {
         return {
@@ -966,7 +1085,7 @@ export class HostLocalBoxClient implements BoxClientLike {
       throw new BoxdError(501, 'unsupported', 'Host screenshot is unavailable on this machine (headless/disabled)');
     }
     try {
-      const shot = await this.osDriver.screenshot({ format, quality, scale });
+      const shot = await this.withDriver((driver) => driver.screenshot({ format, quality, scale }));
       return {
         bytes: shot.bytes,
         contentType: shot.contentType,
@@ -988,7 +1107,7 @@ export class HostLocalBoxClient implements BoxClientLike {
       return { windows: [] };
     }
     try {
-      const windows = await this.osDriver.listWindows();
+      const windows = await this.withDriver((driver) => driver.listWindows());
       return { windows: windows as unknown as Record<string, unknown>[] };
     } catch {
       return { windows: [] };
@@ -1000,7 +1119,7 @@ export class HostLocalBoxClient implements BoxClientLike {
     if (!gui.available) {
       throw new BoxdError(501, 'unsupported', 'Host GUI is unavailable');
     }
-    const ok = await this.osDriver.focusWindow({ windowId: id, appName: id, title: id });
+    const ok = await this.withDriver((driver) => driver.focusWindow({ windowId: id, appName: id, title: id }));
     return { ok };
   }
 
@@ -1010,6 +1129,10 @@ export class HostLocalBoxClient implements BoxClientLike {
     method?: 'GET' | 'POST',
   ): Promise<Record<string, unknown>> {
     void method;
+    return this.withDriver(() => this.performWindowAction(route, body));
+  }
+
+  private async performWindowAction(route: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
     const gui = this.getGuiCapability();
     if (route === '/v1/screen') {
       return await this.screenInfo();
@@ -1141,12 +1264,12 @@ export class HostLocalBoxClient implements BoxClientLike {
   }
 
   async clipboardGet(): Promise<{ text: string }> {
-    return await this.osDriver.clipboardGet();
+    return await this.withDriver((driver) => driver.clipboardGet());
   }
 
   async clipboardSet(text: string): Promise<{ ok: boolean }> {
     try {
-      return await this.osDriver.clipboardSet(text);
+      return await this.withDriver((driver) => driver.clipboardSet(text));
     } catch (err) {
       throw new BoxdError(503, 'unavailable', err instanceof Error ? err.message : 'Clipboard write failed');
     }

@@ -4,7 +4,8 @@ import type {
   CuaPermissionStatus,
   RegisteredDesktopComputer,
 } from '@rokbot/protocol';
-import { HOST_LOCAL_COMPUTER_ID } from '../box/host-cua-driver.js';
+import { compactUiTreePayload } from '../box/compact-ui-tree.js';
+import { HOST_LOCAL_COMPUTER_ID, type HostCuaExecutionOptions } from '../box/host-cua-driver.js';
 import { CUA_DRIVER_TOOLS } from '../connectors/catalog.js';
 import type { HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
@@ -91,7 +92,7 @@ function compareSemverBasic(a: string, b: string): number {
 export interface HostCuaProvider {
   isAvailable(): boolean;
   getComputerDescriptor(): ExtendedDesktopComputer | null;
-  execute(action: string, args: Record<string, unknown>, timeoutMs: number): Promise<CuaActionResult>;
+  execute(action: string, args: Record<string, unknown>, timeoutMs: number, options?: HostCuaExecutionOptions): Promise<CuaActionResult>;
   emergencyStop?(reason?: string): void;
   resetEmergencyStop?(): void;
 }
@@ -648,6 +649,7 @@ export class CuaRelay {
       userId?: string;
       role?: 'admin' | 'member';
       hostApproved?: boolean;
+      hostOptions?: HostCuaExecutionOptions;
       agentId?: string;
       conversationAgentId?: string;
     },
@@ -669,7 +671,7 @@ export class CuaRelay {
           error: 'Host-local CUA is unavailable (requires boxMode=host with hostGuiEnabled=true and GUI support)',
         };
       }
-      return await this.hostCuaProvider.execute(action, sanitizedArgs, effectiveTimeout);
+      return await this.hostCuaProvider.execute(action, sanitizedArgs, effectiveTimeout, caller?.hostOptions);
     }
 
     const isImplicitDefault = !computerId || computerId === 'local' || computerId === 'local-virtual';
@@ -699,7 +701,7 @@ export class CuaRelay {
         if (caller?.userId && caller.role !== 'admin') {
           throw new HttpError(403, 'Access denied: host-local CUA requires admin');
         }
-        return await this.hostCuaProvider.execute(action, sanitizedArgs, effectiveTimeout);
+        return await this.hostCuaProvider.execute(action, sanitizedArgs, effectiveTimeout, caller?.hostOptions);
       }
       if (computerId === 'local' || computerId === 'local-virtual') {
         return {
@@ -888,7 +890,8 @@ export class CuaRelay {
     }
 
     const result: CuaActionResult = {
-      ...payload,
+      ...(inflight.command.action === 'cua_ui_tree' || inflight.command.action === 'cua_observe'
+        ? compactUiTreePayload(payload) : payload),
       ...normalized,
       ...(metadata ? { metadata } : {}),
     };

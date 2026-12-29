@@ -5,7 +5,7 @@ import { ADMIN_COOKIE_NAME } from '../../../auth/service.js';
 import { SUPPORTED_LOCALES, normalizeLocaleCode, isSupportedLocale } from '@rokbot/protocol';
 import { cookie, forbidden, HttpError, isHttpsRequest, readJson, sendJson } from '../../../util/http.js';
 import { HOST_BOOT_ID, HOST_VERSION } from '../../rpc.js';
-import type { AdminDeps } from '../../admin-routes.js';
+import type { AdminDeps } from '../../route-deps.js';
 import { adminRateLimiter } from './context.js';
 
 export async function handleAdminPublicRoutes(

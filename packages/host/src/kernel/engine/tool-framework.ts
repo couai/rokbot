@@ -83,6 +83,7 @@ export function classifyToolError(err: unknown): ToolErrorClassification {
 export const READ_ONLY_CONCURRENT_TOOLS: ReadonlySet<string> = new Set([
   'box_list_files',
   'box_read_file',
+  'box_read_files',
   'box_screenshot',
   'box_glob',
   'box_grep',

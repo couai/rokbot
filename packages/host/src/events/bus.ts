@@ -22,6 +22,12 @@ export interface BufferedEvent {
 type ReplayAnchor = Pick<BufferedEvent, 'seq' | 'channel' | 'ownerUserId' | 'agentId'>;
 type SseFrame = Pick<BufferedEvent, 'id' | 'channel' | 'payload'>;
 
+function bufferedEventId(): string {
+  // Node can return UUIDs as trees of concatenated strings. Flatten the ASCII
+  // once for long-lived replay events and anchors, keeping the exact wire ID.
+  return Buffer.from(uuid(), 'ascii').toString('ascii');
+}
+
 function serializeFrame({ id, channel, payload }: SseFrame): string {
   return `id: ${id}\ndata: ${JSON.stringify({ channel, payload })}\n\n`;
 }
@@ -188,7 +194,7 @@ export class EventBus {
     // API_CONTRACT §7.2: voice-call-stream is never delivered to devices
     if (channel === 'voice-call-stream') return '';
 
-    const id = uuid();
+    const id = bufferedEventId();
     const evt: BufferedEvent = {
       id,
       seq: ++this.currentSeq,
@@ -237,7 +243,7 @@ export class EventBus {
 
   publishAgentsSnapshot(forUserId?: string): void {
     // Emit a fresh agents snapshot, scoped per subscriber
-    const id = uuid();
+    const id = bufferedEventId();
     const evt: BufferedEvent = {
       id,
       seq: ++this.currentSeq,

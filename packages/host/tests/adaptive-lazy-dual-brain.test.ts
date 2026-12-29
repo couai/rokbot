@@ -377,11 +377,19 @@ describe('RokBot Harness v4: Adaptive Lazy Dual-Brain', () => {
       expect(detectPhantomDispatchText('好的，我先去统计 MBP 上这个仓库的代码量，再告诉你结果。')).toBe(true);
       expect(detectPhantomDispatchText('上一条派出的统计任务没有真正跑起来，我重新派一次，随后立刻把结果发给你。')).toBe(true);
       expect(detectPhantomDispatchText("I'll go check the logs and get back to you shortly.")).toBe(true);
+      expect(detectPhantomDispatchText('我看一下反重力那边几个任务现在的状态。')).toBe(true);
+      expect(detectPhantomDispatchText('我拉取反重力最近会话的状态，查看具体卡在哪一步。')).toBe(true);
+      expect(detectPhantomDispatchText('我查一下反重力那边的任务状态。')).toBe(true);
+      expect(detectPhantomDispatchText('Let me check the current status of the Antigravity tasks.')).toBe(true);
 
       // Non-phantom replies
       expect(detectPhantomDispatchText('你是想统计包含测试代码还是只看业务代码？')).toBe(false);
       expect(detectPhantomDispatchText('统计结果如下：\n- host: 120k lines\n- web-ui: 80k lines')).toBe(false);
       expect(detectPhantomDispatchText('```ts\nconsole.log("hi");\n```')).toBe(false);
+      expect(detectPhantomDispatchText('我查了一下，目前没有正在运行的任务。')).toBe(false);
+      expect(detectPhantomDispatchText('我已经帮你查过了，状态正常。')).toBe(false);
+      expect(detectPhantomDispatchText('我看一下午都在忙这个，没来得及。')).toBe(false);
+      expect(detectPhantomDispatchText('在的，有什么需要我做的？')).toBe(false);
 
       // Independent NEW_TASK heuristics
       expect(isIndependentNewTaskHeuristic('另外帮我查一下今天的部署日志')).toBe(true);

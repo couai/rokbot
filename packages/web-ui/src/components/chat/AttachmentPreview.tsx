@@ -39,8 +39,7 @@ import {
   setMemoryMediaUrl,
   writeCachedMediaDataUrl,
 } from '@/lib/media-cache';
-import { resolveEffectiveTheme } from '@/lib/theme';
-import { useSessionStore } from '@/stores/session-store';
+import { selectEffectiveTheme, useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
 import { api } from '@/transport';
 import { Modal } from '@/components/common/Modal';
@@ -675,8 +674,8 @@ export const DocumentPreviewModal: React.FC<{
   lang?: import('@/lib/i18n').Lang;
   onDownload?: () => void;
 }> = ({ open, onClose, agentId, name, mimeType, path, streamUrl, loadBase64, lang = 'zh', onDownload }) => {
-  const appearance = useSessionStore((s) => s.appearance);
-  const theme = resolveEffectiveTheme(appearance) === 'dark' ? 'github-dark' : 'github-light';
+  const effectiveTheme = useSessionStore(selectEffectiveTheme);
+  const theme = effectiveTheme === 'dark' ? 'github-dark' : 'github-light';
   const kind = detectDocumentPreviewKind(name, mimeType) ?? 'text';
   const [loading, setLoading] = useState(false);
   const [textContent, setTextContent] = useState<string>('');

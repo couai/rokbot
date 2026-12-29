@@ -52,7 +52,6 @@ import {
   seedOriginFavicon,
   useVerifiedFavicon,
 } from '@/lib/link-favicon';
-import { resolveEffectiveTheme } from '@/lib/theme';
 import {
   appendThumbnailWidthParam,
   computeConstrainedImageBox,
@@ -69,7 +68,7 @@ import { loadAttachmentBlobUrlViaChunks } from '@/lib/legacy-media-fallback';
 import { useTtsStore } from '@/lib/tts-player';
 import { useChatStore } from '@/stores/chat-store';
 import { useRosterStore } from '@/stores/roster-store';
-import { useSessionStore } from '@/stores/session-store';
+import { selectEffectiveTheme, useSessionStore } from '@/stores/session-store';
 import { useUiStore, type LightboxImageItem, type RightPanelTab } from '@/stores/ui-store';
 import { api } from '@/transport';
 import { RokBotLivingAvatar } from '@/components/common/LivingAvatar';
@@ -373,8 +372,7 @@ function setCanvasPreviewCache(
 
 const CanvasPreviewCard: React.FC<{ target: CanvasPreviewTarget }> = ({ target }) => {
   const lang = useSessionStore((s) => s.lang);
-  const appearance = useSessionStore((s) => s.appearance);
-  const effectiveTheme = resolveEffectiveTheme(appearance);
+  const effectiveTheme = useSessionStore(selectEffectiveTheme);
   const cachedInit = canvasPreviewCache.get(target.id);
   const [fetchedTitle, setFetchedTitle] = useState<string | null>(() => cachedInit?.title ?? null);
   const [fetchedHtml, setFetchedHtml] = useState<string | null>(() => cachedInit?.html ?? null);

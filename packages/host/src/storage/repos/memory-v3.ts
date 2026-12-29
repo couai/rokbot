@@ -2,11 +2,26 @@ import { createHash } from 'node:crypto';
 import type { AgentMemoryPolicy, AgentSharedMemoryAccess, ExternalMemoryCustomEndpoints, ExternalMemoryMcpTools, ExternalMemoryProviderKind, ExternalMemoryProviderMode, ExternalMemoryScopePolicy, MemoryCategory, MemoryExtractionSettings, MemoryStatus } from '@rokbot/protocol';
 import { uuid } from '../../util/ids.js';
 import { decryptVaultSecret, encryptVaultSecret } from '../../util/vault-crypto.js';
-import type { HostDatabase } from '../db.js';
 import type { MemoryItemRow, MemoryExtractionCursorRow, RawMemoryConfig } from '../db-types.js';
 import { safeJsonParse } from '../db-helpers.js';
+import type { BoundOperation, SqliteStore, JsonScopes } from './context.js';
+import type { getAgentMemory, getUserMemory } from './settings-locale.js';
 
-function mapMemoryItemRow(self: HostDatabase, r: Record<string, unknown>): MemoryItemRow {
+interface MemoryStore extends SqliteStore, JsonScopes {
+  readonly dataDir: string;
+  getAgentMemory: BoundOperation<typeof getAgentMemory>;
+  getUserMemory: BoundOperation<typeof getUserMemory>;
+  getMemoryItemById: BoundOperation<typeof getMemoryItemById>;
+  getMemoryExtractionCursor: BoundOperation<typeof getMemoryExtractionCursor>;
+  getMemoryConfigPublic: BoundOperation<typeof getMemoryConfigPublic>;
+  getMemoryConfigRaw: BoundOperation<typeof getMemoryConfigRaw>;
+  getAgentMemoryPolicy: BoundOperation<typeof getAgentMemoryPolicy>;
+  setAgentMemoryPolicy: BoundOperation<typeof setAgentMemoryPolicy>;
+  listMemoryItems: BoundOperation<typeof listMemoryItems>;
+  saveMemoryConfig: BoundOperation<typeof saveMemoryConfig>;
+}
+
+function mapMemoryItemRow(self: MemoryStore, r: Record<string, unknown>): MemoryItemRow {
   const rawCat = String(r.category ?? 'fact');
   const validCats = new Set(['profile', 'preference', 'feedback', 'project', 'fact', 'reference']);
   const rawStatus = String(r.status ?? 'active');
@@ -35,7 +50,7 @@ function mapMemoryItemRow(self: HostDatabase, r: Record<string, unknown>): Memor
   };
 }
 
-function syncMemoryItemFtsRow(self: HostDatabase, row: MemoryItemRow): void {
+function syncMemoryItemFtsRow(self: MemoryStore, row: MemoryItemRow): void {
   try {
     self.db.prepare('DELETE FROM memory_items_fts WHERE item_id = ?').run(row.id);
     if (row.status !== 'active') return;
@@ -49,12 +64,12 @@ function syncMemoryItemFtsRow(self: HostDatabase, row: MemoryItemRow): void {
   }
 }
 
-export function getMemoryItemById(self: HostDatabase, id: string): MemoryItemRow | null {
+export function getMemoryItemById(self: MemoryStore, id: string): MemoryItemRow | null {
   const row = self.db.prepare('SELECT * FROM memory_items WHERE id = ?').get(id) as Record<string, unknown> | undefined;
   return row ? mapMemoryItemRow(self, row) : null;
 }
 
-export function upsertMemoryItem(self: HostDatabase, params: {
+export function upsertMemoryItem(self: MemoryStore, params: {
     scope: 'agent' | 'user';
     ownerId: string;
     category?: MemoryCategory;
@@ -143,7 +158,7 @@ export function upsertMemoryItem(self: HostDatabase, params: {
   return mapped;
 }
 
-export function updateMemoryItem(self: HostDatabase, id: string, patch: Partial<{
+export function updateMemoryItem(self: MemoryStore, id: string, patch: Partial<{
       title: string;
       content: string;
       contentHash: string;
@@ -232,7 +247,7 @@ export function updateMemoryItem(self: HostDatabase, id: string, patch: Partial<
   return updated;
 }
 
-export function supersedeMemoryItem(self: HostDatabase, oldId: string, newId: string, nowMs = Date.now()): boolean {
+export function supersedeMemoryItem(self: MemoryStore, oldId: string, newId: string, nowMs = Date.now()): boolean {
   if (!oldId || !newId || oldId === newId) return false;
   const res = self.db
     .prepare(
@@ -252,7 +267,7 @@ export function supersedeMemoryItem(self: HostDatabase, oldId: string, newId: st
   return false;
 }
 
-export function reinforceMemoryItem(self: HostDatabase, id: string, nowMs = Date.now(), addEntryIds: string[] = []): MemoryItemRow | null {
+export function reinforceMemoryItem(self: MemoryStore, id: string, nowMs = Date.now(), addEntryIds: string[] = []): MemoryItemRow | null {
   const existing = self.getMemoryItemById(id);
   if (!existing) return null;
   const mergedIds = [...new Set([...existing.sourceEntryIds, ...addEntryIds.filter(Boolean)])].slice(-20);
@@ -269,7 +284,7 @@ export function reinforceMemoryItem(self: HostDatabase, id: string, nowMs = Date
   return self.getMemoryItemById(id);
 }
 
-export function deleteMemoryItem(self: HostDatabase, id: string): boolean {
+export function deleteMemoryItem(self: MemoryStore, id: string): boolean {
   const res = self.db.prepare('DELETE FROM memory_items WHERE id = ?').run(id);
   try {
     self.db.prepare('DELETE FROM memory_items_fts WHERE item_id = ?').run(id);
@@ -279,7 +294,7 @@ export function deleteMemoryItem(self: HostDatabase, id: string): boolean {
   return res.changes > 0;
 }
 
-export function deleteMemoryItemsForOwner(self: HostDatabase, scope: 'agent' | 'user', ownerId: string): number {
+export function deleteMemoryItemsForOwner(self: MemoryStore, scope: 'agent' | 'user', ownerId: string): number {
   let deleted = 0;
   try {
     const rows = self.db
@@ -306,7 +321,7 @@ export function deleteMemoryItemsForOwner(self: HostDatabase, scope: 'agent' | '
   return deleted;
 }
 
-export function runMemoryV3MigrationIfNeeded(self: HostDatabase): void {
+export function runMemoryV3MigrationIfNeeded(self: MemoryStore): void {
   try {
     const sentinel = self.getJsonScope<{ version?: number } | null>('memory_v3_migrated', null);
     if (sentinel && Number(sentinel.version ?? 0) >= 3) return;
@@ -380,7 +395,7 @@ export function runMemoryV3MigrationIfNeeded(self: HostDatabase): void {
   }
 }
 
-export function listMemoryItems(self: HostDatabase, params: {
+export function listMemoryItems(self: MemoryStore, params: {
     owners: Array<{ scope: 'agent' | 'user'; ownerId: string }>;
     status?: MemoryStatus | 'all';
     category?: MemoryCategory | string;
@@ -408,11 +423,11 @@ export function listMemoryItems(self: HostDatabase, params: {
   return rows.map((r) => mapMemoryItemRow(self, r));
 }
 
-export function listMemoryItemsForOwners(self: HostDatabase, owners: Array<{ scope: 'agent' | 'user'; ownerId: string }>, limit = 250): MemoryItemRow[] {
+export function listMemoryItemsForOwners(self: MemoryStore, owners: Array<{ scope: 'agent' | 'user'; ownerId: string }>, limit = 250): MemoryItemRow[] {
   return self.listMemoryItems({ owners, status: 'active', limit });
 }
 
-export function getMemoryExtractionCursor(self: HostDatabase, agentId: string): MemoryExtractionCursorRow {
+export function getMemoryExtractionCursor(self: MemoryStore, agentId: string): MemoryExtractionCursorRow {
   const row = self.db
     .prepare('SELECT * FROM memory_extraction_cursors WHERE agent_id = ?')
     .get(agentId) as Record<string, unknown> | undefined;
@@ -438,7 +453,7 @@ export function getMemoryExtractionCursor(self: HostDatabase, agentId: string): 
   };
 }
 
-export function upsertMemoryExtractionCursor(self: HostDatabase, agentId: string, patch: Partial<Omit<MemoryExtractionCursorRow, 'agentId' | 'updatedAtMs'>>): MemoryExtractionCursorRow {
+export function upsertMemoryExtractionCursor(self: MemoryStore, agentId: string, patch: Partial<Omit<MemoryExtractionCursorRow, 'agentId' | 'updatedAtMs'>>): MemoryExtractionCursorRow {
   const cur = self.getMemoryExtractionCursor(agentId);
   const now = Date.now();
   const next: MemoryExtractionCursorRow = {
@@ -475,7 +490,7 @@ export function upsertMemoryExtractionCursor(self: HostDatabase, agentId: string
   return next;
 }
 
-export function getMemoryStats(self: HostDatabase): {
+export function getMemoryStats(self: MemoryStore): {
     totalActive: number;
     totalArchived: number;
     totalSuperseded: number;
@@ -502,7 +517,7 @@ export function getMemoryStats(self: HostDatabase): {
   };
 }
 
-export function getMemoryConfigRaw(self: HostDatabase): RawMemoryConfig {
+export function getMemoryConfigRaw(self: MemoryStore): RawMemoryConfig {
   const defaults: RawMemoryConfig = {
     configVersion: 3,
     enabled: false,
@@ -643,7 +658,7 @@ export function getMemoryConfigRaw(self: HostDatabase): RawMemoryConfig {
   };
 }
 
-export function getMemoryConfigPublic(self: HostDatabase): MemoryExtractionSettings {
+export function getMemoryConfigPublic(self: MemoryStore): MemoryExtractionSettings {
   const raw = self.getMemoryConfigRaw();
   return {
     enabled: raw.enabled,
@@ -687,7 +702,7 @@ export function getMemoryConfigPublic(self: HostDatabase): MemoryExtractionSetti
   };
 }
 
-export function getExternalMemoryApiKey(self: HostDatabase): string | null {
+export function getExternalMemoryApiKey(self: MemoryStore): string | null {
   const blob = self.getMemoryConfigRaw().externalProvider.apiKeyEncrypted;
   if (!blob) return null;
   try {
@@ -697,7 +712,7 @@ export function getExternalMemoryApiKey(self: HostDatabase): string | null {
   }
 }
 
-export function saveMemoryConfig(self: HostDatabase, patch: {
+export function saveMemoryConfig(self: MemoryStore, patch: {
     enabled?: boolean;
     fallbackToChatModel?: boolean;
     extractFromCron?: boolean;
@@ -820,7 +835,7 @@ export function saveMemoryConfig(self: HostDatabase, patch: {
   return self.getMemoryConfigPublic();
 }
 
-export function getAgentMemoryPolicy(self: HostDatabase, agentId: string): AgentMemoryPolicy {
+export function getAgentMemoryPolicy(self: MemoryStore, agentId: string): AgentMemoryPolicy {
   const cur = self.getMemoryConfigRaw();
   const stored = cur.perBotPolicies[agentId];
   const learnEnabled = cur.perBotDisabledAgentIds.includes(agentId)
@@ -837,7 +852,7 @@ export function getAgentMemoryPolicy(self: HostDatabase, agentId: string): Agent
   };
 }
 
-export function setAgentMemoryPolicy(self: HostDatabase, agentId: string, patch: Partial<AgentMemoryPolicy>): AgentMemoryPolicy {
+export function setAgentMemoryPolicy(self: MemoryStore, agentId: string, patch: Partial<AgentMemoryPolicy>): AgentMemoryPolicy {
   const cur = self.getMemoryConfigRaw();
   const prev = self.getAgentMemoryPolicy(agentId);
   const nextPolicy: AgentMemoryPolicy = {
@@ -865,15 +880,15 @@ export function setAgentMemoryPolicy(self: HostDatabase, agentId: string, patch:
   return nextPolicy;
 }
 
-export function setAgentMemoryLearnEnabled(self: HostDatabase, agentId: string, learnEnabled: boolean): boolean {
+export function setAgentMemoryLearnEnabled(self: MemoryStore, agentId: string, learnEnabled: boolean): boolean {
   return self.setAgentMemoryPolicy(agentId, { learnEnabled }).learnEnabled;
 }
 
-export function isAgentMemoryLearnEnabled(self: HostDatabase, agentId: string): boolean {
+export function isAgentMemoryLearnEnabled(self: MemoryStore, agentId: string): boolean {
   return self.getAgentMemoryPolicy(agentId).learnEnabled;
 }
 
-export function searchMemoryItemsFts(self: HostDatabase, owners: Array<{ scope: 'agent' | 'user'; ownerId: string }>, query: string, limit = 60): Map<string, number> {
+export function searchMemoryItemsFts(self: MemoryStore, owners: Array<{ scope: 'agent' | 'user'; ownerId: string }>, query: string, limit = 60): Map<string, number> {
   const out = new Map<string, number>();
   if (owners.length === 0 || !query.trim()) return out;
   const tokens = query

@@ -111,7 +111,7 @@ export class WorkingStateProjector {
       }
       return;
     }
-    if (toolName === 'box_apply_patch' && !isError && Array.isArray(args.edits)) {
+    if ((toolName === 'box_apply_patch' || toolName === 'box_apply_edits') && !isError && Array.isArray(args.edits)) {
       for (const edit of args.edits) {
         const p =
           edit && typeof edit === 'object' && typeof (edit as { path?: unknown }).path === 'string'

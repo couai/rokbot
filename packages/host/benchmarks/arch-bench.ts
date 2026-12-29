@@ -5,7 +5,9 @@ import type { ServerResponse } from 'node:http';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import ts from 'typescript';
-import { computeHostScreenBufferDiffRatio } from '../src/box/host-cua-driver.js';
+import { compactUiTree } from '../src/box/compact-ui-tree.js';
+import { computeHostScreenBufferDiffRatio, HostCuaExecutor } from '../src/box/host-cua-driver.js';
+import type { HostOsDriver } from '../src/box/host-os-drivers.js';
 import { EventBus } from '../src/events/bus.js';
 import { CuaRelay } from '../src/kernel/cua-relay.js';
 import { ContextCacheTracker } from '../src/kernel/engine/context-cache-tracker.js';
@@ -174,6 +176,58 @@ async function journalWrites({ kernel, db }: HostServer) {
   return timingStats('ToolExecutionJournal.run (intent + completion at retention limit)', samples);
 }
 
+// Exercise the production executor with deterministic buffers, never the OS.
+// Compare the same repeated frame through the public and local transports.
+async function cuaFrameTimings(previous: Buffer, next: Buffer) {
+  let bytes = previous;
+  const driver = {
+    getDisplays: async () => [],
+    executeInput: async () => {
+      bytes = bytes === previous ? next : previous;
+      return {};
+    },
+    screenshot: async () => ({
+      bytes, contentType: 'image/png', displayId: 'fixture', width: 800, height: 600,
+      logicalWidth: 800, logicalHeight: 600, scaleFactor: 1,
+    }),
+  } satisfies Partial<HostOsDriver>;
+  const executor = new HostCuaExecutor({ osDriver: driver as unknown as HostOsDriver });
+  const initial = await executor.execute('cua_screenshot');
+  const encodedBytes = initial.screenshotBase64!.length;
+  assert.equal(encodedBytes, Math.ceil(previous.length / 3) * 4);
+  const timings = [];
+  for (const local of [false, true]) {
+    const samples: number[] = [];
+    let delivered = 0;
+    const options = local ? { onFrame: (frame: { bytes: Buffer }) => {
+      if (frame.bytes === previous) delivered++;
+    } } : {};
+    for (let i = 0; i < warmups + 100; i++) {
+      const start = performance.now();
+      const result = await executor.execute('cua_screenshot', {}, 15_000, options);
+      const elapsed = performance.now() - start;
+      assert.equal(result.screenUnchanged, true);
+      assert.equal(result.screenshotBase64, local ? undefined : initial.screenshotBase64);
+      if (i >= warmups) samples.push(elapsed);
+    }
+    if (local) assert.equal(delivered, warmups + 100);
+    timings.push(timingStats(`CUA repeat frame (512 KiB, ${local ? 0 : encodedBytes} B base64)`, samples));
+  }
+  const samples: number[] = [];
+  for (let i = 0; i < warmups + 10; i++) {
+    const start = performance.now();
+    const result = await executor.execute('cua_act', {
+      action: 'click', x: 1, y: 1, expectChange: true, captureAfter: false,
+    });
+    const elapsed = performance.now() - start;
+    assert.equal(result.stoppedReason, 'completed');
+    assert.ok(Array.isArray(result.steps) && result.steps[0]?.changed === true);
+    if (i >= warmups) samples.push(elapsed);
+  }
+  timings.push(timingStats('CUA expectChange (immediate change, 150 ms budget)', samples));
+  return timings;
+}
+
 async function cuaHotPaths({ db }: HostServer, userId: string) {
   const previous = Buffer.alloc(512 * 1024, 32);
   const next = Buffer.from(previous);
@@ -193,7 +247,31 @@ async function cuaHotPaths({ db }: HostServer, userId: string) {
     assert.equal(duplicates, 0);
     if (i >= warmups) samples.push(elapsed);
   }
-  return [diff, timingStats(`CUA relay burst (${pairs} dispatch + pull + submit)`, samples)];
+  return [diff, timingStats(`CUA relay burst (${pairs} dispatch + pull + submit)`, samples),
+    ...await cuaFrameTimings(previous, next)];
+}
+
+function uiTreeCompaction() {
+  const nodes = Array.from({ length: 20 }, (_, i) => {
+    const bounds = { x: 8, y: i * 24, width: 120, height: 20 };
+    return [
+      { role: 'AXGroup', title: '', ...bounds },
+      { role: 'ControlType.Pane', ...bounds, width: 0, title: 'Hidden' },
+      { role: 'AXButton', id: i, title: 'Open   file', description: 'Open file', ...bounds },
+      { role: 'separator', ...bounds },
+      { role: 'AXStaticText', value: 'Document preview. '.repeat(30), ...bounds },
+      { role: 'ControlType.Edit', title: '搜索', ...bounds },
+    ];
+  }).flat();
+  const tree = { appName: 'Editor', windowTitle: 'Files', nodes };
+  const sample = compactUiTree(tree);
+  const name = `CUA compactUiTree (${nodes.length} → ${sample.tree.nodes.length} nodes, ${sample.rawNodeBytes} → ${sample.compactNodeBytes} B)`;
+  return measure(name, 500, () => compactUiTree(tree), (out) => {
+    assert.equal(out.prunedNodes, 60);
+    assert.equal(out.tree.nodes.length, 60);
+    assert.equal(out.tree.nodes[57]!.id, 19);
+    assert.ok(out.compactNodeBytes < out.rawNodeBytes);
+  });
 }
 
 async function hotPaths(server: HostServer, userId: string) {
@@ -268,7 +346,7 @@ async function hotPaths(server: HostServer, userId: string) {
     return store.read(agent.id, record.spillId, { grep: 'CHECKPOINT' });
   }, (out) => assert.ok(out.ok && out.matchCount === 1 && out.content?.includes('CHECKPOINT-4321')));
   return [prompt, cold, warm, transcript, list, usage, search, cache, spill,
-    fanout(server, userId), await journalWrites(server), ...await cuaHotPaths(server, userId)];
+    fanout(server, userId), await journalWrites(server), uiTreeCompaction(), ...await cuaHotPaths(server, userId)];
 }
 
 function snapshot(server: HostServer) {

@@ -1,0 +1,405 @@
+export const ADMIN_UI_OPS_EXECUTION_EVENTS_JS = `
+  function bindExecutionEvents() {
+    var modeBtns = document.querySelectorAll('[data-select-box-mode]');
+    for (var mi = 0; mi < modeBtns.length; mi++) {
+      modeBtns[mi].onclick = function () {
+        opsSyncBoxDraftFromDom();
+        state.execBoxDraft = state.execBoxDraft || opsBuildBoxDraft(state.boxConfig, state.diagnostics);
+        state.execBoxDraft.mode = this.getAttribute('data-select-box-mode');
+        renderPartial();
+      };
+    }
+
+    var liveIds = [
+      'boxHostWorkspace', 'boxHostRoots', 'boxHostVncUrl',
+      'boxRemoteExecUrl', 'boxRemoteWindowUrl', 'boxRemoteVncUrl',
+      'boxRemoteDesktopVncUrl', 'boxRemoteToken'
+    ];
+    for (var li = 0; li < liveIds.length; li++) {
+      var inp = document.getElementById(liveIds[li]);
+      if (inp) inp.oninput = opsSyncBoxDraftFromDom;
+    }
+
+    var isoSw = document.getElementById('boxHostWorkspaceIsolation');
+    if (isoSw) isoSw.onchange = function () {
+      opsSyncBoxDraftFromDom();
+      renderPartial();
+    };
+
+    var guiSw = document.getElementById('boxHostGuiEnabled');
+    if (guiSw) guiSw.onchange = opsSyncBoxDraftFromDom;
+
+    var fullFsSw = document.getElementById('boxHostFullFs');
+    if (fullFsSw) fullFsSw.onchange = function () {
+      opsSyncBoxDraftFromDom();
+      renderPartial();
+    };
+
+    var goConn = document.getElementById('execGoConnectorsBtn');
+    if (goConn) goConn.onclick = function () { navigate('connectors'); };
+    var execBoxUpdBtn = document.getElementById('execOpenBoxUpdateBtn');
+    if (execBoxUpdBtn) execBoxUpdBtn.onclick = function () { void openSystemUpdateModal(true); };
+
+    async function runDoctorAction() {
+      var btn = document.getElementById('runBoxDoctorBtn');
+      if (btn) btn.disabled = true;
+      try {
+        var r = await api('/box/doctor', { method: 'POST', body: JSON.stringify({ agentId: 'main' }) });
+        state.boxDoctor = r.doctor || r;
+        var passed = state.boxDoctor && state.boxDoctor.ok !== false && !state.boxDoctor.error;
+        toast(passed ? t('Box 自检通过', 'Box doctor passed') : t('Box 自检发现问题', 'Box doctor reported an issue'), passed ? 'success' : 'danger');
+        renderPartial();
+      } catch (e) {
+        toast(e.message, 'danger');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    var docBtn = document.getElementById('runBoxDoctorBtn');
+    if (docBtn) docBtn.onclick = runDoctorAction;
+    var docEmptyBtn = document.getElementById('doctorEmptyRunBtn');
+    if (docEmptyBtn) docEmptyBtn.onclick = runDoctorAction;
+
+    var saveBtn = document.getElementById('saveBoxConfigBtn');
+    if (saveBtn) saveBtn.onclick = async function () {
+      opsSyncBoxDraftFromDom();
+      var draft = state.execBoxDraft || opsBuildBoxDraft(state.boxConfig, state.diagnostics);
+      var rootsRaw = String(draft.hostAllowedRoots || '');
+      var payload = {
+        mode: draft.mode || 'host',
+        hostWorkspaceDir: String(draft.hostWorkspaceDir || '').trim(),
+        hostWorkspaceIsolation: draft.hostWorkspaceIsolation === 'isolated' ? 'isolated' : 'shared',
+        hostAllowedRoots: rootsRaw.split(':').map(function (s) { return s.trim(); }).filter(Boolean),
+        hostFullFs: Boolean(draft.hostFullFs),
+        hostGuiEnabled: Boolean(draft.hostGuiEnabled),
+        hostVncUrl: String(draft.hostVncUrl || '').trim(),
+        hostVncUsername: String(draft.hostVncUsername || '').trim(),
+        remoteExecUrl: String(draft.remoteExecUrl || '').trim(),
+        remoteWindowUrl: String(draft.remoteWindowUrl || '').trim(),
+        remoteVncUrl: String(draft.remoteVncUrl || '').trim(),
+        remoteDesktopVncUrl: String(draft.remoteDesktopVncUrl || '').trim()
+      };
+      if (draft.remoteToken && String(draft.remoteToken).trim()) {
+        payload.remoteToken = String(draft.remoteToken).trim();
+      }
+      if (draft.hostVncPassword && String(draft.hostVncPassword).trim()) {
+        payload.hostVncPassword = String(draft.hostVncPassword);
+      }
+      saveBtn.disabled = true;
+      try {
+        state.boxConfig = await api('/box/config', { method: 'PUT', body: JSON.stringify(payload) });
+        state.boxDoctor = null;
+        state.execBoxDraft = opsBuildBoxDraft(state.boxConfig, state.diagnostics);
+        toast(t('Box 运行模式已保存并生效', 'Box runtime mode saved & applied'), 'success');
+        await loadExecution();
+        renderPartial();
+      } catch (e) {
+        toast(e.message, 'danger');
+      } finally {
+        saveBtn.disabled = false;
+      }
+    };
+
+    var compToggles = document.querySelectorAll('[data-toggle-comp-cua]');
+    for (var ct = 0; ct < compToggles.length; ct++) {
+      compToggles[ct].onchange = async function () {
+        var cid = this.getAttribute('data-toggle-comp-cua');
+        var checked = Boolean(this.checked);
+        try {
+          await api('/computers/' + encodeURIComponent(cid), { method: 'PATCH', body: JSON.stringify({ cuaEnabled: checked }) });
+          toast(checked ? t('节点 CUA 已开启', 'Node CUA enabled') : t('节点 CUA 已暂停', 'Node CUA disabled'), 'success');
+          await loadExecution();
+          renderPartial();
+        } catch (e) { toast(e.message, 'danger'); }
+      };
+    }
+
+    var compStopBtns = document.querySelectorAll('[data-stop-comp-cua]');
+    for (var cs = 0; cs < compStopBtns.length; cs++) {
+      compStopBtns[cs].onclick = async function () {
+        var cid = this.getAttribute('data-stop-comp-cua');
+        try {
+          await api('/computers/' + encodeURIComponent(cid) + '/cua/stop', { method: 'POST', body: JSON.stringify({ reason: 'Admin UI emergency stop' }) });
+          toast(t('已发送紧急停止指令', 'Emergency stop sent'), 'success');
+          await loadExecution();
+          renderPartial();
+        } catch (e) { toast(e.message, 'danger'); }
+      };
+    }
+
+    var renBtns = document.querySelectorAll('[data-rename-comp]');
+    for (var rn = 0; rn < renBtns.length; rn++) {
+      renBtns[rn].onclick = function () {
+        var cid = this.getAttribute('data-rename-comp');
+        var comp = (state.computers || []).find(function (x) { return x.id === cid; });
+        var body =
+          '<form id="renameCompForm">' +
+          '<div class="field-group"><label class="field-label">' + t('节点名称', 'Machine Label') + '</label><input class="input" id="rcLabel" value="' + esc((comp && comp.label) || cid) + '" required /></div>' +
+          '<div class="row" style="justify-content:flex-end;margin-top:14px"><button type="submit" class="btn btn-sm">' + t('保存', 'Save') + '</button></div>' +
+          '</form>';
+        openModal(t('重命名桌面节点', 'Rename Desktop Node'), body, function (close) {
+          document.getElementById('renameCompForm').onsubmit = async function (ev) {
+            ev.preventDefault();
+            try {
+              await api('/computers/' + encodeURIComponent(cid), { method: 'PATCH', body: JSON.stringify({ label: document.getElementById('rcLabel').value.trim() }) });
+              close();
+              toast(t('节点已重命名', 'Machine renamed'), 'success');
+              await loadExecution();
+              renderPartial();
+            } catch (e) { toast(e.message, 'danger'); }
+          };
+        });
+      };
+    }
+
+    var delComps = document.querySelectorAll('[data-del-comp]');
+    for (var dc = 0; dc < delComps.length; dc++) {
+      delComps[dc].onclick = function () {
+        var cid = this.getAttribute('data-del-comp');
+        var comp = (state.computers || []).find(function (x) { return x.id === cid; });
+        var label = (comp && comp.label) || cid;
+        confirmModal(
+          t('移除桌面节点', 'Remove Desktop Node'),
+          t('确认移除桌面 CUA 节点「', 'Remove Desktop CUA node "') + esc(label) + t('」？移除后需重新配对接入。', '"? It must re-pair to reconnect.'),
+          async function () {
+            try {
+              await api('/computers/' + encodeURIComponent(cid), { method: 'DELETE' });
+              toast(t('桌面节点已移除', 'Desktop node removed'), 'success');
+              await loadExecution();
+              renderPartial();
+            } catch (e) { toast(e.message, 'danger'); }
+          },
+          { danger: true, confirmLabel: t('确认移除', 'Remove') }
+        );
+      };
+    }
+
+    var mainVncBtn = document.getElementById('execOpenMainVncBtn');
+    if (mainVncBtn) mainVncBtn.onclick = function () { opsOpenVncViewer('main', 'desktop'); };
+
+    var vncBtns = document.querySelectorAll('[data-open-vnc-agent]');
+    for (var vi = 0; vi < vncBtns.length; vi++) {
+      vncBtns[vi].onclick = function () {
+        opsOpenVncViewer(this.getAttribute('data-open-vnc-agent'), this.getAttribute('data-open-vnc-slot'));
+      };
+    }
+
+    var addBoxBtn = document.getElementById('addRegisteredBoxBtn');
+    if (addBoxBtn) addBoxBtn.onclick = function () {
+      opsOpenBoxModal(null, async function () { await loadExecution(); renderPartial(); });
+    };
+
+    var defSel = document.getElementById('execDefaultBoxSelect');
+    if (defSel) defSel.onchange = async function () {
+      var bid = this.value;
+      defSel.disabled = true;
+      try {
+        await api('/boxes/' + encodeURIComponent(bid) + '/default', { method: 'POST' });
+        toast(t('已更新全局默认 Box', 'Default Box updated'), 'success');
+        await loadExecution();
+        renderPartial();
+      } catch (e) { toast(e.message, 'danger'); }
+      finally { defSel.disabled = false; }
+    };
+
+    var testBtns = document.querySelectorAll('[data-test-box-id]');
+    for (var tb = 0; tb < testBtns.length; tb++) {
+      testBtns[tb].onclick = async function () {
+        var btn = this;
+        var bid = btn.getAttribute('data-test-box-id');
+        btn.disabled = true;
+        try {
+          var r = await api('/boxes/' + encodeURIComponent(bid) + '/test', { method: 'POST' });
+          toast(r.ok ? t('Box 连接正常', 'Box healthy') : (t('Box 连接失败：', 'Box failed: ') + (r.error || r.status)), r.ok ? 'success' : 'danger');
+          await loadExecution();
+          renderPartial();
+        } catch (e) { toast(e.message, 'danger'); }
+        finally { btn.disabled = false; }
+      };
+    }
+
+    var setDefBtns = document.querySelectorAll('[data-default-box-id]');
+    for (var sd = 0; sd < setDefBtns.length; sd++) {
+      setDefBtns[sd].onclick = async function () {
+        var bid = this.getAttribute('data-default-box-id');
+        try {
+          await api('/boxes/' + encodeURIComponent(bid) + '/default', { method: 'POST' });
+          toast(t('已设为全局默认 Box', 'Set as global default Box'), 'success');
+          await loadExecution();
+          renderPartial();
+        } catch (e) { toast(e.message, 'danger'); }
+      };
+    }
+
+    var editBoxBtns = document.querySelectorAll('[data-edit-box-id]');
+    for (var eb = 0; eb < editBoxBtns.length; eb++) {
+      editBoxBtns[eb].onclick = function () {
+        var bid = this.getAttribute('data-edit-box-id');
+        var list = (state.boxRegistry && state.boxRegistry.boxes) || [];
+        var found = list.find(function (x) { return x.id === bid; });
+        if (found) opsOpenBoxModal(found, async function () { await loadExecution(); renderPartial(); });
+      };
+    }
+
+    var delBoxBtns = document.querySelectorAll('[data-del-box-id]');
+    for (var db = 0; db < delBoxBtns.length; db++) {
+      delBoxBtns[db].onclick = function () {
+        var bid = this.getAttribute('data-del-box-id');
+        confirmModal(
+          t('删除 Box 节点', 'Delete Box Node'),
+          t('确认删除 Box「', 'Delete Box "') + esc(bid) + t('」？已显式绑定该 Box 的 Bot 将无法执行工具（不会静默回退）。', '"? Bots explicitly bound to it will fail closed without silent fallback.'),
+          async function () {
+            try {
+              await api('/boxes/' + encodeURIComponent(bid), { method: 'DELETE' });
+              toast(t('Box 节点已删除', 'Box deleted'), 'success');
+              await loadExecution();
+              renderPartial();
+            } catch (e) { toast(e.message, 'danger'); }
+          },
+          { danger: true, confirmLabel: t('确认删除', 'Delete') }
+        );
+      };
+    }
+
+    var ibAdvBtn = document.getElementById('instaboxAdvToggle');
+    if (ibAdvBtn) ibAdvBtn.onclick = function () {
+      state.instaboxAdvOpen = !state.instaboxAdvOpen;
+      renderPartial();
+    };
+
+    var ibFetchBtn = document.getElementById('instaboxFetchMachinesBtn');
+    if (ibFetchBtn) ibFetchBtn.onclick = async function () {
+      var keyEl = document.getElementById('instaboxApiKey');
+      var apiKey = keyEl ? keyEl.value.trim() : '';
+      if (!apiKey) return toast(t('请先填写 Instabox API Key', 'Enter Instabox API Key first'), 'danger');
+      ibFetchBtn.disabled = true;
+      try {
+        var r = await api('/boxes/instabox/machines', { method: 'POST', body: JSON.stringify({ apiKey: apiKey }) });
+        state.instaboxMachines = r.machines || [];
+        toast(t('已查询到 ', 'Found ') + state.instaboxMachines.length + t(' 台机器', ' machine(s)'), 'success');
+        renderPartial();
+      } catch (e) { toast(e.message, 'danger'); }
+      finally { ibFetchBtn.disabled = false; }
+    };
+
+    var ibPickBtns = document.querySelectorAll('[data-pick-ib-machine]');
+    for (var pm = 0; pm < ibPickBtns.length; pm++) {
+      ibPickBtns[pm].onclick = function () {
+        var idEl = document.getElementById('instaboxMachineId');
+        if (idEl) idEl.value = this.getAttribute('data-pick-ib-machine') || '';
+      };
+    }
+
+    var ibForm = document.getElementById('instaboxOnboardForm');
+    if (ibForm) ibForm.onsubmit = async function (ev) {
+      ev.preventDefault();
+      var keyEl = document.getElementById('instaboxApiKey');
+      var apiKey = keyEl ? keyEl.value.trim() : '';
+      if (!apiKey) return toast(t('请输入 Instabox API Key', 'Enter Instabox API Key'), 'danger');
+      var payload = {
+        apiKey: apiKey,
+        machineId: (document.getElementById('instaboxMachineId') && document.getElementById('instaboxMachineId').value.trim()) || undefined,
+        name: (document.getElementById('instaboxName') && document.getElementById('instaboxName').value.trim()) || undefined
+      };
+      if (state.instaboxAdvOpen) {
+        var vc = Number((document.getElementById('instaboxVcpus') && document.getElementById('instaboxVcpus').value) || 4);
+        var mm = Number((document.getElementById('instaboxMem') && document.getElementById('instaboxMem').value) || 8192);
+        var gp = Number((document.getElementById('instaboxPort') && document.getElementById('instaboxPort').value) || 18443);
+        payload.spec = { vcpus: vc, memMiB: mm };
+        payload.gatewayPort = gp;
+        var bi = document.getElementById('instaboxBoxImage') && document.getElementById('instaboxBoxImage').value.trim();
+        if (bi) payload.boxImage = bi;
+        payload.setAsDefault = Boolean(document.getElementById('instaboxSetDefault') && document.getElementById('instaboxSetDefault').checked);
+        var ab = document.getElementById('instaboxAssignBot') && document.getElementById('instaboxAssignBot').value;
+        if (ab) payload.assignBotId = ab;
+        var au = document.getElementById('instaboxAssignUser') && document.getElementById('instaboxAssignUser').value;
+        if (au) payload.assignUserId = au;
+      }
+      var cBtn = document.getElementById('instaboxConnectBtn');
+      if (cBtn) cBtn.disabled = true;
+      try {
+        var res = await api('/boxes/instabox', { method: 'POST', body: JSON.stringify(payload) });
+        state.instaboxResult = res;
+        toast(res.ok ? t('Instabox 云电脑已接入并就绪', 'Instabox connected & ready') : t('已注册 Instabox，等待节点就绪', 'Instabox registered, awaiting readiness'), res.ok ? 'success' : 'warning');
+        await loadExecution();
+        renderPartial();
+      } catch (e) {
+        toast(e.message, 'danger');
+      } finally {
+        if (keyEl) keyEl.value = '';
+        if (cBtn) cBtn.disabled = false;
+      }
+    };
+
+    var botBoxSels = document.querySelectorAll('[data-bot-box-select]');
+    for (var bb = 0; bb < botBoxSels.length; bb++) {
+      botBoxSels[bb].onchange = async function () {
+        var sel = this;
+        var botId = sel.getAttribute('data-bot-box-select');
+        var val = sel.value;
+        sel.disabled = true;
+        try {
+          await api('/bots/' + encodeURIComponent(botId) + '/box', { method: 'PUT', body: JSON.stringify({ executionBoxId: val === 'default' ? 'default' : val }) });
+          toast(t('Bot Box 绑定已保存', 'Bot Box binding saved'), 'success');
+          await loadExecution();
+          renderPartial();
+        } catch (e) { toast(e.message, 'danger'); }
+        finally { sel.disabled = false; }
+      };
+    }
+
+    var botWsBtns = document.querySelectorAll('[data-edit-bot-ws]');
+    for (var bw = 0; bw < botWsBtns.length; bw++) {
+      botWsBtns[bw].onclick = function () {
+        var botId = this.getAttribute('data-edit-bot-ws');
+        var agent = (state.agents || []).find(function (a) { return a.id === botId; });
+        var wsMap = (state.boxRegistry && state.boxRegistry.botWorkspaceDirs) || {};
+        if (agent) {
+          opsOpenBotWorkspaceModal(agent, wsMap[botId] || '', state.boxConfig, async function () {
+            await loadExecution();
+            renderPartial();
+          });
+        }
+      };
+    }
+
+    var userBoxSels = document.querySelectorAll('[data-user-box-select]');
+    for (var ub = 0; ub < userBoxSels.length; ub++) {
+      userBoxSels[ub].onchange = async function () {
+        var sel = this;
+        var uid = sel.getAttribute('data-user-box-select');
+        var val = sel.value;
+        sel.disabled = true;
+        try {
+          if (val === 'default') {
+            await api('/users/' + encodeURIComponent(uid) + '/box', { method: 'PUT', body: JSON.stringify({ executionBoxId: 'default', enabled: true }) });
+          } else if (val === 'none') {
+            await api('/users/' + encodeURIComponent(uid) + '/box', { method: 'PUT', body: JSON.stringify({ executionBoxId: 'none', enabled: false }) });
+          } else {
+            await api('/users/' + encodeURIComponent(uid) + '/box', { method: 'PUT', body: JSON.stringify({ executionBoxId: val, enabled: true }) });
+          }
+          toast(t('用户 Box 分配已更新', 'User Box assignment updated'), 'success');
+          await loadExecution();
+          renderPartial();
+        } catch (e) { toast(e.message, 'danger'); }
+        finally { sel.disabled = false; }
+      };
+    }
+
+    var editUserBoxBtns = document.querySelectorAll('[data-exec-edit-user-box]');
+    for (var eu = 0; eu < editUserBoxBtns.length; eu++) {
+      editUserBoxBtns[eu].onclick = function () {
+        var uid = this.getAttribute('data-exec-edit-user-box');
+        var user = (state.users || []).find(function (u) { return u.id === uid; });
+        var boxes = (state.boxRegistry && state.boxRegistry.boxes) || [];
+        if (user) opsOpenUserBoxModal(user, boxes, async function () { await loadExecution(); renderPartial(); });
+      };
+    }
+
+    var policyBtn = document.getElementById('execConfigTenantPolicyBtn');
+    if (policyBtn) policyBtn.onclick = function () {
+      opsOpenTenantBoxPolicyModal(state.tenantBoxPolicy, async function () { await loadExecution(); renderPartial(); });
+    };
+  }
+`;

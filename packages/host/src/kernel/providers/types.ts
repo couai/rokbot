@@ -74,6 +74,8 @@ export interface StreamRequest {
   model: string;
   messages: ChatMessage[];
   tools?: ToolSpec[];
+  /** The Host has already ordered the canonical base and the session's discovery tail. */
+  toolOrder?: 'session';
   /** "default" or a provider-specific effort string such as "low" | "medium" | "high". */
   effort?: string;
   maxOutputTokens?: number;

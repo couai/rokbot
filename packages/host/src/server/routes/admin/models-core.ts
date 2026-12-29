@@ -16,7 +16,7 @@ import { createDedicatedDecisionProvider, detectDecisionProviderKind } from '../
 import { ProviderError, type FetchLike } from '../../../kernel/providers/types.js';
 
 import { badRequest, notFound, readJson, sendJson } from '../../../util/http.js';
-import { HotReloadScope } from '../../app.js';
+import type { HotReloadScope } from '../../hot-reload.js';
 import { clearExternalServiceConfigCache } from '../../external-services.js';
 import { deriveMediaEndpointForProvider, detectMediaProviderKind, getOriginOrCleanBase, normalizeMediaConfig, redactMediaConfig, resolveMediaSectionFromModelProvider } from '../../admin-media-config.js';
 import { getMediaProviderDescriptor } from '../../media-provider-registry.js';

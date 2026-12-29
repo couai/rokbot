@@ -32,7 +32,7 @@ export class TurnVerificationTracker {
       }
       return;
     }
-    if (toolName === 'box_apply_patch' && Array.isArray(args.edits)) {
+    if ((toolName === 'box_apply_patch' || toolName === 'box_apply_edits') && Array.isArray(args.edits)) {
       for (const edit of args.edits) {
         const p =
           edit && typeof edit === 'object' && typeof (edit as { path?: unknown }).path === 'string'
@@ -140,6 +140,7 @@ const EXPLORATORY_TOOLS: ReadonlySet<string> = new Set([
   'box_exec',
   'await_shell',
   'box_read_file',
+  'box_read_files',
   'box_glob',
   'box_grep',
   'box_list_files',
@@ -159,6 +160,7 @@ const DELIVERABLE_PROGRESS_TOOLS: ReadonlySet<string> = new Set([
   'box_write_file',
   'box_edit_file',
   'box_apply_patch',
+  'box_apply_edits',
   'GenerateImage',
   'GenerateVideo',
   'render_pdf',

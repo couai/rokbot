@@ -53,3 +53,40 @@ export function atomicWriteFileSync(filePath: string, data: string | Buffer): vo
 export function atomicWriteJsonSync(filePath: string, value: unknown): void {
   atomicWriteFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`);
 }
+
+/** Flush a snapshot off the event loop. A newer checkpoint may supersede it during I/O. */
+export async function publishJsonSnapshot(
+  filePath: string, value: unknown, stillCurrent: () => boolean,
+): Promise<void> {
+  const target = path.resolve(filePath);
+  const dir = path.dirname(target);
+  const tmp = path.join(dir, `.${path.basename(target)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+  await fs.promises.mkdir(dir, { recursive: true });
+  if (!stillCurrent()) return;
+  const data = `${JSON.stringify(value, null, 2)}\n`;
+  const file = await fs.promises.open(tmp, 'wx', 0o600);
+  let published = false;
+  try {
+    try {
+      await file.writeFile(data);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    // No await between the generation check and rename. A synchronous progress
+    // checkpoint or shutdown must never be overwritten by an older admission.
+    if (!stillCurrent()) return;
+    fs.renameSync(tmp, target);
+    published = true;
+    const directory = await fs.promises.open(dir, 'r').catch(() => null);
+    if (directory) {
+      try {
+        await directory.sync().catch(() => {});
+      } finally {
+        await directory.close();
+      }
+    }
+  } finally {
+    if (!published) await fs.promises.unlink(tmp).catch(() => {});
+  }
+}

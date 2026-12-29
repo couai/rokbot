@@ -178,7 +178,7 @@ export function buildReleaseMarkdown({
   lines.push('- **Linux**: Run `chmod +x *.AppImage && ./RokBot-*.AppImage`, or install via `sudo dpkg -i RokBot-*.deb`.');
   lines.push('- **Android**: Install the `.apk` directly. Signed builds support seamless in-place upgrades and `RBDELTA1` delta OTA.');
   lines.push('- **iOS**: Join the [TestFlight Public Beta](https://testflight.apple.com/join/fkxkCeAz) for one-tap install and auto-updates, or sideload the `.ipa` using AltStore, Sideloadly, TrollStore, or your Apple Developer team signing.');
-  lines.push('- **Web & Host**: Extract `rokbot-host-*.tar.gz` and `rokbot-web-*.tar.gz`, run `curl -fsSL https://updates.rokbot.cosfoc.com/install-host.sh | sh`, or start via `cd box && docker compose up -d --build`.');
+  lines.push('- **Web & Host**: Extract `rokbot-host-*.tar.gz` and `rokbot-web-*.tar.gz`, run `curl -fsSL https://updates.rokbot.cosfoc.com/install-host.sh | sh`, or deploy with Docker (`cd box && docker compose pull && docker compose up -d` for prebuilt GHCR images, or `cd box && docker compose up -d --build` to build from source).');
   lines.push('- **Tailcat Helper**: `rokbot-tailcat-<os>-<arch>.*` static P2P helper binaries (auto-downloaded by `npx rokbot tailcat install`, and baked into `ghcr.io/hongfaqiu/rokbot-host`).');
   lines.push('- **Verify Checksums**: `shasum -a 256 -c SHA256SUMS.txt`');
   lines.push('');
@@ -212,7 +212,7 @@ export function buildReleaseMarkdown({
   lines.push('- **Linux**：执行 `chmod +x *.AppImage && ./RokBot-*.AppImage`，或使用 `sudo dpkg -i RokBot-*.deb` 安装。');
   lines.push('- **Android**：直接安装 `.apk`。签名版本支持无缝覆盖升级与 `RBDELTA1` 增量 OTA。');
   lines.push('- **iOS**：推荐加入 [TestFlight 公测](https://testflight.apple.com/join/fkxkCeAz) 一键安装并自动更新，或通过 AltStore、Sideloadly、TrollStore、Apple 开发者团队签名侧载安装 `.ipa`。');
-  lines.push('- **Web & Host**：解压 `rokbot-host-*.tar.gz` 与 `rokbot-web-*.tar.gz`，执行一键安装 `curl -fsSL https://updates.rokbot.cosfoc.com/install-host.sh | sh`，或通过 `cd box && docker compose up -d --build` 启动。');
+  lines.push('- **Web & Host**：解压 `rokbot-host-*.tar.gz` 与 `rokbot-web-*.tar.gz`，执行一键安装 `curl -fsSL https://updates.rokbot.cosfoc.com/install-host.sh | sh`，或使用 Docker 部署（预构建 GHCR 镜像：`cd box && docker compose pull && docker compose up -d`；源码本地构建：`cd box && docker compose up -d --build`）。');
   lines.push('- **Tailcat Helper**：`rokbot-tailcat-<os>-<arch>.*` 静态 P2P 穿透辅助二进制（`npx rokbot tailcat install` 支持自动下载并校验，同时已内置于 `ghcr.io/hongfaqiu/rokbot-host` 镜像）。');
   lines.push('- **校验文件完整性**：`shasum -a 256 -c SHA256SUMS.txt`');
   lines.push('');

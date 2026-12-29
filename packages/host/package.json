@@ -28,6 +28,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "typecheck:bench": "tsc -p tsconfig.bench.json --noEmit",
     "bench": "node scripts/run-bench.mjs",
+    "bench:competitor": "node scripts/run-competitor-bench.mjs",
     "bench:arch": "node --expose-gc scripts/run-arch-bench.mjs",
     "test:source": "vitest run --exclude \"**/*.cli.test.ts\"",
     "test:cli": "pnpm run build && vitest run .cli.test.ts",

@@ -1,40 +1,46 @@
-import type { HostDatabase } from '../db.js';
 import type { UserRole, UserRow, DeviceRow } from '../db-types.js';
 import { safeJsonParse } from '../db-helpers.js';
+import type { BoundOperation, SqliteStore } from './context.js';
 
-export function countUsers(self: HostDatabase): number {
+interface UserStore extends SqliteStore {
+  getDeviceById: BoundOperation<typeof getDeviceById>;
+  getUserById: BoundOperation<typeof getUserById>;
+  getUserQuota: BoundOperation<typeof getUserQuota>;
+}
+
+export function countUsers(self: UserStore): number {
   const row = self.db.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number };
   return row.c;
 }
 
-export function hasAdminUser(self: HostDatabase): boolean {
+export function hasAdminUser(self: UserStore): boolean {
   const row = self.db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'admin'").get() as { c: number };
   return row.c > 0;
 }
 
-export function getUserById(self: HostDatabase, id: string): UserRow | null {
+export function getUserById(self: UserStore, id: string): UserRow | null {
   const r = self.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as Record<string, unknown> | undefined;
   return r ? mapUser(self, r) : null;
 }
 
-export function getUserByUsername(self: HostDatabase, username: string): UserRow | null {
+export function getUserByUsername(self: UserStore, username: string): UserRow | null {
   const r = self.db.prepare('SELECT * FROM users WHERE username = ?').get(username) as Record<string, unknown> | undefined;
   return r ? mapUser(self, r) : null;
 }
 
-export function getFirstAdminUser(self: HostDatabase): UserRow | null {
+export function getFirstAdminUser(self: UserStore): UserRow | null {
   const r = self.db
     .prepare("SELECT * FROM users WHERE role = 'admin' ORDER BY created_at_ms ASC LIMIT 1")
     .get() as Record<string, unknown> | undefined;
   return r ? mapUser(self, r) : null;
 }
 
-export function listUsers(self: HostDatabase): UserRow[] {
+export function listUsers(self: UserStore): UserRow[] {
   const rows = self.db.prepare('SELECT * FROM users ORDER BY created_at_ms ASC').all() as Record<string, unknown>[];
   return rows.map((r) => mapUser(self, r));
 }
 
-export function insertUser(self: HostDatabase, user: UserRow): void {
+export function insertUser(self: UserStore, user: UserRow): void {
   self.db
     .prepare(
       `INSERT INTO users (id, username, display_name, role, password_hash, avatar_data_url, created_at_ms, updated_at_ms)
@@ -52,7 +58,7 @@ export function insertUser(self: HostDatabase, user: UserRow): void {
     );
 }
 
-export function updateUserProfile(self: HostDatabase, userId: string, patch: { displayName?: string; avatarDataUrl?: string | null }): UserRow | null {
+export function updateUserProfile(self: UserStore, userId: string, patch: { displayName?: string; avatarDataUrl?: string | null }): UserRow | null {
   const u = self.getUserById(userId);
   if (!u) return null;
   const now = Date.now();
@@ -64,13 +70,13 @@ export function updateUserProfile(self: HostDatabase, userId: string, patch: { d
   return self.getUserById(userId);
 }
 
-export function updateUserPassword(self: HostDatabase, userId: string, passwordHash: string): void {
+export function updateUserPassword(self: UserStore, userId: string, passwordHash: string): void {
   self.db
     .prepare('UPDATE users SET password_hash = ?, updated_at_ms = ? WHERE id = ?')
     .run(passwordHash, Date.now(), userId);
 }
 
-export function updateUserAdmin(self: HostDatabase, userId: string, patch: { displayName?: string; role?: UserRole }): UserRow | null {
+export function updateUserAdmin(self: UserStore, userId: string, patch: { displayName?: string; role?: UserRole }): UserRow | null {
   const u = self.getUserById(userId);
   if (!u) return null;
   const nextDisplay = patch.displayName !== undefined ? patch.displayName : u.displayName;
@@ -81,12 +87,12 @@ export function updateUserAdmin(self: HostDatabase, userId: string, patch: { dis
   return self.getUserById(userId);
 }
 
-export function deleteUser(self: HostDatabase, userId: string): boolean {
+export function deleteUser(self: UserStore, userId: string): boolean {
   const res = self.db.prepare('DELETE FROM users WHERE id = ?').run(userId);
   return res.changes > 0;
 }
 
-function mapUser(self: HostDatabase, r: Record<string, unknown>): UserRow {
+function mapUser(self: UserStore, r: Record<string, unknown>): UserRow {
   return {
     id: String(r.id),
     username: String(r.username),
@@ -99,31 +105,31 @@ function mapUser(self: HostDatabase, r: Record<string, unknown>): UserRow {
   };
 }
 
-export function countActiveDevices(self: HostDatabase): number {
+export function countActiveDevices(self: UserStore): number {
   const row = self.db.prepare('SELECT COUNT(*) AS c FROM devices WHERE revoked_at_ms IS NULL').get() as { c: number };
   return row.c;
 }
 
-export function getDeviceByTokenHash(self: HostDatabase, tokenHash: string): DeviceRow | null {
+export function getDeviceByTokenHash(self: UserStore, tokenHash: string): DeviceRow | null {
   const r = self.db
     .prepare('SELECT * FROM devices WHERE token_hash = ? AND revoked_at_ms IS NULL')
     .get(tokenHash) as Record<string, unknown> | undefined;
   return r ? mapDevice(self, r) : null;
 }
 
-export function getDeviceById(self: HostDatabase, id: string): DeviceRow | null {
+export function getDeviceById(self: UserStore, id: string): DeviceRow | null {
   const r = self.db.prepare('SELECT * FROM devices WHERE id = ?').get(id) as Record<string, unknown> | undefined;
   return r ? mapDevice(self, r) : null;
 }
 
-export function findDeviceByInstall(self: HostDatabase, platform: string, clientDeviceId: string, userId: string): DeviceRow | null {
+export function findDeviceByInstall(self: UserStore, platform: string, clientDeviceId: string, userId: string): DeviceRow | null {
   const r = self.db
     .prepare('SELECT * FROM devices WHERE platform = ? AND client_device_id = ? AND user_id = ?')
     .get(platform, clientDeviceId, userId) as Record<string, unknown> | undefined;
   return r ? mapDevice(self, r) : null;
 }
 
-export function upsertDevice(self: HostDatabase, dev: DeviceRow): void {
+export function upsertDevice(self: UserStore, dev: DeviceRow): void {
   const existing = self.getDeviceById(dev.id);
   if (existing) {
     self.db
@@ -173,25 +179,25 @@ export function upsertDevice(self: HostDatabase, dev: DeviceRow): void {
   }
 }
 
-export function touchDevice(self: HostDatabase, deviceId: string): void {
+export function touchDevice(self: UserStore, deviceId: string): void {
   self.db.prepare('UPDATE devices SET last_seen_at_ms = ? WHERE id = ?').run(Date.now(), deviceId);
 }
 
-export function revokeDevice(self: HostDatabase, deviceId: string): void {
+export function revokeDevice(self: UserStore, deviceId: string): void {
   self.db.prepare('UPDATE devices SET revoked_at_ms = ? WHERE id = ?').run(Date.now(), deviceId);
 }
 
-export function deleteDevice(self: HostDatabase, deviceId: string): boolean {
+export function deleteDevice(self: UserStore, deviceId: string): boolean {
   const res = self.db.prepare('DELETE FROM devices WHERE id = ?').run(deviceId);
   return res.changes > 0;
 }
 
-export function deleteRevokedDevices(self: HostDatabase): number {
+export function deleteRevokedDevices(self: UserStore): number {
   const res = self.db.prepare('DELETE FROM devices WHERE revoked_at_ms IS NOT NULL').run();
   return res.changes;
 }
 
-export function revokeOtherDevices(self: HostDatabase, userId: string, exceptDeviceId: string | null): number {
+export function revokeOtherDevices(self: UserStore, userId: string, exceptDeviceId: string | null): number {
   const now = Date.now();
   const res = exceptDeviceId
     ? self.db
@@ -203,21 +209,21 @@ export function revokeOtherDevices(self: HostDatabase, userId: string, exceptDev
   return res.changes;
 }
 
-export function deleteAdminSessionsForUser(self: HostDatabase, userId: string, exceptSessionHash?: string | null): number {
+export function deleteAdminSessionsForUser(self: UserStore, userId: string, exceptSessionHash?: string | null): number {
   const res = exceptSessionHash
     ? self.db.prepare('DELETE FROM admin_sessions WHERE user_id = ? AND id != ?').run(userId, exceptSessionHash)
     : self.db.prepare('DELETE FROM admin_sessions WHERE user_id = ?').run(userId);
   return res.changes;
 }
 
-export function listDevices(self: HostDatabase, userId?: string): DeviceRow[] {
+export function listDevices(self: UserStore, userId?: string): DeviceRow[] {
   const rows = userId
     ? (self.db.prepare('SELECT * FROM devices WHERE user_id = ? ORDER BY last_seen_at_ms DESC, created_at_ms DESC').all(userId) as Record<string, unknown>[])
     : (self.db.prepare('SELECT * FROM devices ORDER BY last_seen_at_ms DESC, created_at_ms DESC').all() as Record<string, unknown>[]);
   return rows.map((r) => mapDevice(self, r));
 }
 
-function mapDevice(self: HostDatabase, r: Record<string, unknown>): DeviceRow {
+function mapDevice(self: UserStore, r: Record<string, unknown>): DeviceRow {
   return {
     id: String(r.id),
     userId: String(r.user_id),
@@ -237,7 +243,7 @@ function mapDevice(self: HostDatabase, r: Record<string, unknown>): DeviceRow {
   };
 }
 
-export function getUserQuota(self: HostDatabase, userId: string): {
+export function getUserQuota(self: UserStore, userId: string): {
     userId: string;
     enabled: boolean;
     allowedProfileIds: string[] | null;
@@ -291,7 +297,7 @@ export function getUserQuota(self: HostDatabase, userId: string): {
   };
 }
 
-export function setUserQuota(self: HostDatabase, userId: string, patch: {
+export function setUserQuota(self: UserStore, userId: string, patch: {
       enabled?: boolean;
       allowedProfileIds?: string[] | null;
       allowedProviderIds?: string[] | null;
@@ -353,7 +359,7 @@ export function setUserQuota(self: HostDatabase, userId: string, patch: {
   return self.getUserQuota(userId);
 }
 
-export function getUserSpendAndTokens(self: HostDatabase, userId: string, sinceMs: number): { spendUsd: number; totalTokens: number } {
+export function getUserSpendAndTokens(self: UserStore, userId: string, sinceMs: number): { spendUsd: number; totalTokens: number } {
   const row = self.db
     .prepare(
       `SELECT
@@ -369,7 +375,7 @@ export function getUserSpendAndTokens(self: HostDatabase, userId: string, sinceM
   };
 }
 
-export function getProviderSpendUsd(self: HostDatabase, providerId: string, sinceMs: number): number {
+export function getProviderSpendUsd(self: UserStore, providerId: string, sinceMs: number): number {
   const row = self.db
     .prepare(
       `SELECT COALESCE(SUM(COALESCE(cost_usd, 0)), 0) AS spend_usd

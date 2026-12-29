@@ -7,7 +7,7 @@ import type { FetchLike } from '../../../kernel/providers/types.js';
 import type { AgentRecord, HostDatabase } from '../../../storage/db.js';
 import { forbidden, HttpError } from '../../../util/http.js';
 import { RateLimiter } from '../../../util/rate-limit.js';
-import type { LocalDeps } from '../../local-routes.js';
+import type { LocalDeps } from '../../route-deps.js';
 
 export interface LocalRouteContext {
   req: IncomingMessage;

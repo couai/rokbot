@@ -16,6 +16,7 @@ import { PromptAssembler } from '../src/kernel/prompt-assembler.js';
 import { createAnthropicProvider } from '../src/kernel/providers/anthropic.js';
 import { createOpenAiChatProvider } from '../src/kernel/providers/openai-chat.js';
 import type { FetchLike } from '../src/kernel/providers/types.js';
+import { capToolResultContent } from '../src/kernel/tool-results.js';
 import { createHostServer, type HostServer } from '../src/server/app.js';
 
 const servers: HostServer[] = [];
@@ -121,6 +122,26 @@ describe('Cache, workflow & efficiency optimizations', () => {
     expect(r1.path).toBe(r2.path);
     expect(r3.spillId).not.toBe(r1.spillId);
     expect(writeSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['box_exec', 'await_shell'])('keeps a compact %s preview and retrieves omitted lines by spill ID', (toolName) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-command-preview-'));
+    tmpDirs.push(dir);
+    const spillStore = new ToolSpillStore(dir);
+    const log = 'event 📦\n'.repeat(3_000);
+    const raw = { exitCode: 1, stdout: `start\n${log}diagnostic=42\n${log}`, stderr: 'build failed' };
+    const preview = capToolResultContent(raw, { agentId: 'bot', spillStore, toolName });
+    expect(preview.length).toBeLessThan(2_400);
+    expect(preview).toBe(Buffer.from(preview).toString('utf8'));
+    expect(preview).toContain('{"exitCode":1}\nstdout:\nstart');
+    expect(preview).toMatch(/stderr:\nbuild failed$/);
+    expect(preview).not.toContain('diagnostic=42');
+    expect(preview).toContain('ReadSpilledOutput');
+    const id = /spillId="(sp-[a-f0-9]+)"/.exec(preview)?.[1];
+    expect(id).toBeDefined();
+    expect(spillStore.read('bot', id!, { grep: '^diagnostic=' })).toMatchObject({
+      ok: true, matchCount: 1, content: '3004: diagnostic=42',
+    });
   });
 
   it('#4 keeps PromptAssembler.staticDigest unchanged when syncedAttachments change', () => {

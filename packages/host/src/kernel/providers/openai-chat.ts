@@ -574,7 +574,7 @@ export function createOpenAiChatProvider(
 
         const mappedTools =
           req.tools && req.tools.length > 0
-            ? sortToolsDeterministically(req.tools).map((t) => ({
+            ? sortToolsDeterministically(req.tools, req.toolOrder).map((t) => ({
                 type: 'function',
                 function: {
                   name: t.name,

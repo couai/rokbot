@@ -16,6 +16,7 @@ export const PLAN_MUTATING_TOOLS: ReadonlySet<string> = new Set([
   'box_write_file',
   'box_edit_file',
   'box_apply_patch',
+  'box_apply_edits',
   'box_mkdir',
   'box_exec',
   'await_shell',

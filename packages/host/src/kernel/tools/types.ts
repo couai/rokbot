@@ -1,3 +1,4 @@
+import { computeToolFingerprint } from '../engine/tool-journal.js';
 import { CUA_TOOL_PREFIX } from './specs.js';
 import path from 'node:path';
 import type { BoxClientLike, BoxManager } from '../../box/client.js';
@@ -17,6 +18,9 @@ import type { WorkflowResult, WorkflowSpec } from '../engine/workflow-engine.js'
 import type { PromptLocale, PromptRole } from '../prompt-assembler.js';
 import type { FetchLike, ToolSpec } from '../providers/types.js';
 import type { AutomationScheduler } from '../scheduler.js';
+import type { ToolExecutionResult } from './result.js';
+
+export type { ToolExecutionResult, VisionImageRef } from './result.js';
 
 export function evalArithmetic(expr: string): number {
   const cleaned = expr.replace(/\s+/g, '');
@@ -73,65 +77,6 @@ export interface ApprovalCheck {
   approvalType: 'auto-review-approval' | 'local-tool-permission' | 'connector-grant';
   actionSignature: string;
   reason?: string;
-}
-
-export interface VisionImageRef {
-  path: string;
-  mimeType: string;
-  width?: number;
-  height?: number;
-  sizeBytes?: number;
-  observationNote?: string;
-}
-
-export interface ToolExecutionResult {
-  output: unknown;
-  isError?: boolean;
-  /** Images attached strictly to the model's multimodal visual context (never auto-posted to user chat). */
-  visionAttachments?: VisionImageRef[];
-  imageAttachment?: {
-    path: string;
-    fileName: string;
-    mimeType: string;
-    width: number;
-    height: number;
-    sizeBytes: number;
-    caption?: string;
-  };
-  fileAttachment?: {
-    path: string;
-    fileName: string;
-    mimeType: string;
-    sizeBytes: number;
-    caption?: string;
-  };
-  voiceAttachment?: {
-    path: string;
-    fileName: string;
-    mimeType: string;
-    sizeBytes: number;
-    durationMs: number;
-    transcript: string;
-  };
-  videoAttachment?: {
-    path: string;
-    fileName: string;
-    mimeType: string;
-    sizeBytes: number;
-    caption?: string;
-  };
-  handoffCard?: {
-    boxId: string;
-    vncUrl: string;
-    reason: string;
-  };
-  renderedCard?: {
-    cardType: string;
-    title?: string;
-    subtitle?: string;
-    summary?: string;
-    data: Record<string, unknown>;
-  };
 }
 
 export type AgentMessageDispatchFn = (params: {
@@ -408,6 +353,9 @@ export function extractCommandBinary(command: string): string {
 }
 
 export function buildActionSignature(toolName: string, args: Record<string, unknown>): string {
+  if (toolName === 'box_read_files' || toolName === 'box_apply_edits') {
+    return `${toolName}:${computeToolFingerprint(toolName, args)}`;
+  }
   if (toolName === 'request_approval') {
     const innerTool = String(args.toolName ?? 'box_exec');
     return buildActionSignature(innerTool, {
@@ -446,6 +394,8 @@ export function buildActionSignature(toolName: string, args: Record<string, unkn
 
 export interface ToolExecOpts {
   conversationAgentId?: string;
+  /** Streamed ToolSearch is speculative. The owning loop activates results in replay order. */
+  sessionTools?: readonly ToolSpec[];
   requestId?: string;
   author?: { id: string; name: string; kind: 'agent' };
   hostApproved?: boolean;

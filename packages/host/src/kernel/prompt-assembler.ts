@@ -10,6 +10,7 @@ import { HttpError } from '../util/http.js';
 import { estimateTextTokens } from './engine/context-cache-tracker.js';
 import { DURABLE_MEMORY_GUARD_NOTE, HybridMemoryEngine } from './engine/memory-engine.js';
 import { modelSupportsNativeVision } from './model-catalog.js';
+import type { ToolSpec } from './providers/types.js';
 
 export type PromptRole = 'parent' | 'automation' | 'generalPurpose' | 'computerUse' | 'browserUse';
 export type PromptLocale = 'en' | 'zh';
@@ -198,6 +199,8 @@ const GROUP_LABELS: Record<string, string> = {
 };
 
 export interface ExecutionPromptEnv {
+  /** Full permitted catalog, independent of which deferred schemas are active. */
+  permittedTools?: readonly Pick<ToolSpec, 'name' | 'source'>[];
   boxMode?: BoxMode;
   boxAvailable?: boolean;
   boxWorkspaceRoot?: string;
@@ -455,6 +458,18 @@ function replaceMarkdownSection(text: string, headingRegex: RegExp, replacement:
   return replacement ? `${before}${replacement}${after}` : `${before.replace(/\n+$/, '')}${after}`;
 }
 
+function hostWorkspaceGuidance(tools: ExecutionPromptEnv['permittedTools'], zh: boolean): string {
+  // A connector can expose a name omitted by Host policy.
+  const allows = (name: string) => tools?.some(t => t.name === name && (!t.source || t.source === 'builtin')) ?? true;
+  const hints: string[] = [];
+  if (allows('box_read_files')) hints.push(zh ? '多文件读取用 `box_read_files`。' : 'Batch reads with `box_read_files`.');
+  if (allows('box_apply_edits')) hints.push(zh ? '多文件编辑用 `box_apply_edits`。' : 'Batch multi-file edits with `box_apply_edits`.');
+  if (allows('box_edit_file')) hints.push(zh ? '单文件优先 `box_edit_file` 精确替换。' : 'Prefer `box_edit_file` for single edits.');
+  if (allows('box_exec')) hints.push(zh ? '命令用 `box_exec`。' : 'Run commands with `box_exec`.');
+  else if (!allows('await_shell')) hints.push(zh ? '宿主机 shell 已禁用，无需搜索。' : 'Host shell disabled. Do not search for it.');
+  return hints.length ? `- ${hints.join(zh ? '' : ' ')}` : '';
+}
+
 export function adaptBasePromptForExecutionEnv(
   baseContent: string,
   role: PromptRole,
@@ -490,7 +505,7 @@ export function adaptBasePromptForExecutionEnv(
       }
       const guiBulletZh = env?.boxGuiAvailable
         ? '- 原生桌面控制（`computer_observe`/`computer_zoom`/`computer_act`/`computer_window`/`computer_displays`/`computer_permissions`）直接作用于宿主机（`host-local`）。截图自动附带视觉上下文，勿写临时 OCR 脚本；小目标先 `computer_zoom`（点击仍用全屏坐标），连续动作合并 `computer_act(actions=[...])`。'
-        : '- 宿主机无界面（`boxGuiAvailable=false`），勿调 GUI/截图工具，仅用 shell/文件工具。';
+        : '- 宿主机无界面（`boxGuiAvailable=false`），勿调 GUI/截图工具，仅用已授权的工作区工具。';
       const vncBulletZh = env?.boxVncAvailable
         ? '- 需人工登录/CAPTCHA/2FA 时调用 `box_request_takeover`。'
         : '- 未配置 VNC 接管流（`box_request_takeover` 不可用）。';
@@ -524,18 +539,18 @@ export function adaptBasePromptForExecutionEnv(
 
     let outZh = baseContent;
     if (mode === 'host') {
-      const guiListZh = env?.boxGuiAvailable ? '、`box_screenshot`、`box_gui_action`' : '';
       const guiNoteZh = env?.boxGuiAvailable
         ? '- 原生桌面控制（`computer_*`，未配对时自动路由至 `host-local`）与 `box_screenshot`/`box_gui_action` 可通过 `ToolSearch` 按需加载；截图自动进入视觉上下文，勿写临时 OCR 或 shell GUI 脚本。'
-        : '- 宿主机无界面（GUI 已禁用），仅使用 shell 与文件工具。';
+        : '- 宿主机无界面（GUI 已禁用）。';
       const vncNoteZh = env?.boxVncAvailable
         ? '- 已配置宿主机 VNC 接管（`box_request_takeover`）。'
         : '- 未配置 VNC 接管流（`box_request_takeover` 不可用）。';
       outZh = outZh.replace(
         /- \*\*云电脑与精确改码\*\*：[^\n]*/,
-        `- **宿主机工作区与精确改码**：直接操作宿主机工作区（\`${wsRoot}\`，虚拟别名 \`/workspace\`），用 \`box_read_file\`、\`box_edit_file\`（优先精确替换）、\`box_write_file\`、\`box_glob\`、\`box_grep\`、\`box_list_files\`、\`box_mkdir\`、\`box_exec\`、\`await_shell\`${guiListZh}。\`boxMode=host\` 无独立容器（\`/home/box\`）。`,
+        hostWorkspaceGuidance(env?.permittedTools, true),
       );
-      outZh = outZh.replace(/对内叫 box，对用户叫“我的电脑”。/, '命令与文件操作直接运行在宿主机工作区（非独立容器）。');
+      outZh = outZh.replace(/对内叫 box，对用户叫“我的电脑”。/, '');
+      outZh = outZh.replace('云电脑 shell/浏览器/桌面', '已授权的宿主机工具');
       outZh = replaceMarkdownSection(
         outZh,
         /^## 5\.\s*云电脑与本地执行$/m,
@@ -618,7 +633,7 @@ export function adaptBasePromptForExecutionEnv(
     }
     const guiBullet = env?.boxGuiAvailable
       ? '- Built-in native computer control tools (`computer_observe`, `computer_zoom`, `computer_act`, `computer_window`, `computer_displays`, `computer_permissions`) operate directly on the deployment Host (`host-local`) across macOS, Windows, and Linux. Screenshots are **automatically attached to your multimodal visual context** — inspect them directly with vision instead of writing ad-hoc OCR scripts (`VNRecognizeTextRequest`, `tesseract`, Python OCR). Use `computer_zoom` for small UI targets (keeping full-screen click coordinates), and batch sequential actions with `computer_act(actions=[...])` including `intent` and `expectChange`.'
-      : '- Host is running headless (`boxGuiAvailable=false`); do NOT call GUI/screenshot actions. Use shell and file tools (`box_exec`, `box_read_file`, `box_edit_file`, `box_write_file`) directly inside the Host workspace.';
+      : '- Host is headless (`boxGuiAvailable=false`). Use permitted workspace tools only. Do not call GUI/screenshot actions.';
     const vncBullet = env?.boxVncAvailable
       ? '- Host VNC takeover (`box_request_takeover`) is configured when interactive login/CAPTCHA/2FA is needed.'
       : '- No VNC takeover stream is configured on this Host (`box_request_takeover` is unavailable).';
@@ -661,32 +676,31 @@ export function adaptBasePromptForExecutionEnv(
   let out = baseContent;
 
   if (mode === 'host') {
-    const guiToolsList = env?.boxGuiAvailable ? ', `box_screenshot`, and `box_gui_action`' : '';
     const vncNote = env?.boxVncAvailable
       ? '- When user login, 2FA, CAPTCHA, or human GUI intervention is required on the Host desktop, call `box_request_takeover`.'
-      : '- No VNC live takeover stream is configured on this Host (`box_request_takeover` is unavailable).';
+      : '- No VNC takeover (`box_request_takeover` unavailable).';
     const guiNote = env?.boxGuiAvailable
       ? '- Built-in native computer control tools (`computer_observe`, `computer_zoom`, `computer_act`, `computer_window`, `computer_displays`, `computer_permissions`, auto-routed to `host-local` when no external desktop is paired) and `box_screenshot`/`box_gui_action` operate natively across macOS, Windows, and Linux with logical or normalized `0–999` coordinates. Screenshots (`computer_observe`, `computer_zoom`, `computer_act`, `box_screenshot`, and `box_read_file` on images) are **automatically attached to your multimodal visual context** even when `shareToChat` is `false` — always inspect them directly with vision (optionally passing `includeUiTree: true`). For small buttons, call `computer_zoom` (subsequent clicks still use full-screen coordinates). Batch sequential steps with `computer_act(actions=[...], intent, expectChange)` and set `safetyDecision: "require_confirmation"` for destructive/sensitive steps. **Do NOT write or run ad-hoc OCR scripts (such as macOS Vision/`VNRecognizeTextRequest`, `tesseract`, or Python OCR) or raw `osascript`/`cliclick`/PowerShell GUI scripts via `box_exec`** unless the user explicitly asks for OCR extraction.'
-      : '- This Host is running headless (no GUI tools enabled); use shell and file tools rather than GUI/screenshot actions.';
+      : '- Headless Host. No GUI actions.';
 
     out = out.replace(
       /- \*\*Cloud computer & surgical code editing\*\*:[^\n]*/,
-      `- **Host workspace**: Prefer exact \`box_edit_file\` over full \`box_write_file\`. Use \`box_read_file\`, \`box_glob\`, \`box_grep\`, \`box_list_files\`, \`box_mkdir\`, \`box_exec\`, \`await_shell\`${guiToolsList}.`,
+      hostWorkspaceGuidance(env?.permittedTools, false),
     );
     out = out.replace(
-      /Internally your workspace computer is the box; to the user call it "my computer"\./,
-      'Commands run on the Host.',
+      / Internally your workspace computer is the box; to the user call it "my computer"\./,
+      '',
     );
     out = out.replace(
       /cloud computer shell\/browser\/desktop/,
-      env?.boxGuiAvailable ? 'Host shell/file/GUI tools' : 'Host shell/file tools',
+      'permitted Host tools',
     );
     out = replaceMarkdownSection(
       out,
       /^## 5\. Cloud computer & local execution$/m,
       [
-        '## 5. Host execution environment (direct on deployment machine)',
-        `- \`boxMode=host\` runs directly on ${platformLabel} in \`${wsRoot}\` (alias \`/workspace\`). NO separate Docker/Linux Box container, container paths, stealth daemons or bundled Office.`,
+        '## 5. Host execution environment',
+        `- Run directly on ${platformLabel}. File tools alias the workspace as \`/workspace\`. No container paths, stealth daemons or bundled Office.`,
         '- Stay within allowed paths. Never run destructive system-wide commands or access Host auth, database or vault files.',
         guiNote,
         vncNote,
@@ -698,7 +712,7 @@ export function adaptBasePromptForExecutionEnv(
       [
         '## Browser',
         ...(oasisLine ? [oasisLine] : []),
-        '- Use `WebSearch`/`WebFetch` for static pages, paired Desktop CUA for interactive apps. Container `box_browser_*` CDP tools are **NOT available** in `boxMode=host`.',
+        '- Static pages via `WebSearch`/`WebFetch`, interactive apps via paired CUA. `box_browser_*` CDP **NOT available** in `boxMode=host`.',
         '- Never solve or bypass CAPTCHAs or anti-bot checks. Ask the user to complete them.',
       ].join('\n'),
     );
@@ -992,7 +1006,7 @@ export function buildBasePromptForRole(
       '',
       '## 4. 工具纪律与升级顺序',
       '- 升级顺序：上下文/记忆/文件 → 已连接 MCP → 联网（`WebSearch`/`WebFetch`）→ 云电脑 shell/浏览器/桌面 → 询问用户。',
-      '- 先批量只读查证；变更前核前置条件、变更后验结果；未用 `ToolSearch` 检查可用/延迟工具前，勿声称“没有该工具/接口”。',
+      '- 独立只读调用在同一轮并行发出。变更前核前置条件，变更后验结果。声称工具缺失前用 `ToolSearch` 核实，已禁用的除外。',
       '',
       '## 5. 云电脑与本地执行',
       '- 工作区 `/workspace`（家目录 `/home/box`），勿死循环轮询；文件须经 `send_file(path, caption)` 交付。',
@@ -1124,7 +1138,7 @@ export function buildBasePromptForRole(
     '',
     '## 4. Tool discipline & escalation order',
     '- Escalate: context/memory/files → connected MCP apps → web (`WebSearch`/`WebFetch`) → cloud computer shell/browser/desktop → ask user.',
-    '- Batch read-only inspection first; check preconditions and verify outcomes. Never claim a tool cannot act without checking available/deferred tools via `ToolSearch`.',
+    '- Parallelize independent read-only calls in one turn. Check preconditions and verify results. Before declaring a tool missing, use `ToolSearch` unless disabled.',
     '',
     '## 5. Cloud computer & local execution',
     '- Workspace: `/workspace` (home `/home/box`). Avoid tight polling loops; share files via `send_file(path, caption)`.',
@@ -1625,7 +1639,7 @@ export interface PromptSection {
   content: string;
 }
 
-export interface AssemblePromptParams {
+export interface AssemblePromptParams extends ExecutionPromptEnv {
   role?: PromptRole;
   locale?: PromptLocale;
   speaker: AgentRecord;
@@ -1635,19 +1649,6 @@ export interface AssemblePromptParams {
   voiceCallMode?: boolean;
   dualBrainFrontdesk?: boolean;
   proactiveCallEnabled?: boolean;
-  boxAvailable?: boolean;
-  boxMode?: BoxMode;
-  boxWorkspaceRoot?: string;
-  boxGuiAvailable?: boolean;
-  boxVncAvailable?: boolean;
-  boxHostname?: string;
-  boxPlatform?: string;
-  boxArch?: string;
-  hostFullFs?: boolean;
-  hostAllowedRoots?: string[];
-  oasisAvailable?: boolean;
-  cuaAvailable?: boolean;
-  tryCuaDriverAvailable?: boolean;
   publicUrl?: string;
   scenario?: ScenarioKey;
   modelSupportsVision?: boolean;
@@ -1756,25 +1757,10 @@ export class PromptAssembler {
     )
       .trim()
       .replace(/\/+$/, '');
-    const execEnv: ExecutionPromptEnv = {
-      boxMode: params.boxMode,
-      boxAvailable: params.boxAvailable,
-      boxWorkspaceRoot: params.boxWorkspaceRoot,
-      boxGuiAvailable: params.boxGuiAvailable,
-      boxVncAvailable: params.boxVncAvailable,
-      boxHostname: params.boxHostname,
-      boxPlatform: params.boxPlatform,
-      boxArch: params.boxArch,
-      hostFullFs: params.hostFullFs,
-      hostAllowedRoots: params.hostAllowedRoots,
-      oasisAvailable: params.oasisAvailable,
-      cuaAvailable: params.cuaAvailable,
-      tryCuaDriverAvailable: params.tryCuaDriverAvailable,
-    };
     const isDualBrainFrontdesk = role === 'parent' && params.dualBrainFrontdesk === true;
     let baseContent: string;
     if (isDualBrainFrontdesk && basePrompt.revision === 0) {
-      baseContent = buildDualBrainFrontdeskBasePrompt(execEnv, { publicUrl: hostPublicUrl || undefined });
+      baseContent = buildDualBrainFrontdeskBasePrompt(params, { publicUrl: hostPublicUrl || undefined });
     } else {
       baseContent =
         params.locale && params.locale !== basePrompt.locale && !basePrompt.modified
@@ -1798,7 +1784,7 @@ export class PromptAssembler {
       // Always adapt base prompt to live execution environment so both default and legacy/customized prompts stay accurate.
       // Customized dual-brain base prompts skip adaptation to avoid re-introducing non-frontdesk tool names.
       if (!isDualBrainFrontdesk) {
-        baseContent = adaptBasePromptForExecutionEnv(baseContent, role, execEnv, { locale: promptLocale });
+        baseContent = adaptBasePromptForExecutionEnv(baseContent, role, params, { locale: promptLocale });
       }
     }
     const shouldIncludeDesktopPlaybook =
@@ -2072,7 +2058,7 @@ export class PromptAssembler {
         : params.hostAllowedRoots && params.hostAllowedRoots.length > 0
           ? isZh
             ? `文件范围：\`${wsRoot}\` 及授权目录（${params.hostAllowedRoots.map((r) => `\`${r}\``).join(', ')}）。`
-            : `Filesystem access: scoped to \`${wsRoot}\` and allowed roots (${params.hostAllowedRoots.map((r) => `\`${r}\``).join(', ')}).`
+            : `Access limited to this workspace and ${params.hostAllowedRoots.map((r) => `\`${r}\``).join(', ')}.`
           : isZh
             ? `文件范围：仅工作区 \`${wsRoot}\`。`
             : `Filesystem access: scoped to workspace \`${wsRoot}\`.`;
@@ -2081,8 +2067,8 @@ export class PromptAssembler {
           ? '原生桌面控制（`computer_*`）与 `box_screenshot`/`box_gui_action` 可按需 `ToolSearch` 加载；截图自动进视觉上下文，勿写临时 OCR 或 shell GUI 脚本。'
           : 'Native desktop control (`computer_*`, routed to `host-local` when unpaired) and `box_screenshot`/`box_gui_action` are available (load via `ToolSearch`). Screenshots auto-attach to vision; do not run ad-hoc OCR or shell GUI scripts.'
         : isZh
-          ? '宿主机无界面（GUI 禁用），仅用 shell/文件工具。'
-          : 'Host is headless (GUI tools disabled); use shell/file tools only.';
+          ? '宿主机无界面（GUI 禁用）。'
+          : 'Host is headless (GUI tools disabled).';
       const vncNote = params.boxVncAvailable
         ? isZh
           ? '已配置宿主机 VNC 接管（`box_request_takeover`）。'
@@ -2107,8 +2093,8 @@ export class PromptAssembler {
               `- Running directly on **${hostName}** (${platformLabel}) — NO separate Docker/Linux Box container.`,
               `- Workspace root: \`${wsRoot}\` (alias \`/workspace\`). ${fsScopeNote}`,
               `- ${guiNote} ${vncNote}`,
-              '- Container `box_browser_*` CDP and container Office suites are unavailable. Commands run on the Host OS — avoid destructive system-wide commands or Host auth/DB/vault files. Deliver files via `send_file`.',
-              '- **Runtime environment precedence**: Follow THIS live `boxMode=host` environment over any older Docker/Box instructions in memory or skills.',
+              '- No container CDP or Office. Never run destructive system-wide commands or access Host auth/DB/vault files. Deliver via `send_file`.',
+              '- **Runtime environment precedence**. This Host setting overrides older Box instructions in memory or skills.',
             ].join('\n'),
       });
     } else {

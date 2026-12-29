@@ -57,6 +57,10 @@ export class IdleCompactionScheduler {
     });
   }
 
+  forgetAgent(agentId: string): void {
+    this.states.delete(agentId);
+  }
+
   recordCompacted(agentId: string, remainingTokens = 0): void {
     const prev = this.states.get(agentId);
     if (!prev) return;

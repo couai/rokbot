@@ -17,6 +17,177 @@ export interface WorktreeDiffSummary {
   diffStat: string;
 }
 
+export interface RebaseWorktreeOptions {
+  /** Optional main workspace/repo root; absolute paths inside it (outside worktreeRoot) are rebased into worktreeRoot. */
+  mainWorkspaceRoot?: string;
+}
+
+export class WorktreePathEscapeError extends Error {
+  readonly code = 'worktree_path_escape';
+
+  constructor(rawPath: string, worktreeRoot: string) {
+    super(`Path escapes isolated worktree (${worktreeRoot}): ${rawPath}`);
+    this.name = 'WorktreePathEscapeError';
+  }
+}
+
+const WORKTREE_PATH_TOOLS = new Set([
+  'box_read_file',
+  'box_write_file',
+  'box_edit_file',
+  'box_mkdir',
+  'send_file',
+  'box_send_file',
+]);
+
+const WORKTREE_DEFAULT_PATH_TOOLS = new Set([
+  'box_list_files',
+  'box_glob',
+  'box_grep',
+]);
+
+const WORKTREE_CWD_TOOLS = new Set([
+  'box_exec',
+  'await_shell',
+]);
+
+function isWithinRoot(candidate: string, root: string): boolean {
+  const normCand = path.resolve(candidate);
+  const normRoot = path.resolve(root);
+  const rootPrefix = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
+  if (process.platform === 'win32') {
+    const c = normCand.toLowerCase();
+    const r = normRoot.toLowerCase();
+    return c === r || c.startsWith(rootPrefix.toLowerCase());
+  }
+  return normCand === normRoot || normCand.startsWith(rootPrefix);
+}
+
+function startsWithRawRootPrefix(normPosixPath: string, resolvedRoot: string): boolean {
+  const rootPosix = resolvedRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (process.platform === 'win32') {
+    const p = normPosixPath.toLowerCase();
+    const r = rootPosix.toLowerCase();
+    return p === r || p.startsWith(r + '/');
+  }
+  return normPosixPath === rootPosix || normPosixPath.startsWith(rootPosix + '/');
+}
+
+export function rebaseWorktreePath(
+  rawPath: string,
+  worktreeRoot: string,
+  opts?: RebaseWorktreeOptions,
+): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return rawPath;
+
+  const resolvedRoot = path.resolve(worktreeRoot);
+  const normPosix = trimmed.replace(/\\/g, '/');
+
+  if (normPosix === '/workspace' || normPosix.startsWith('/workspace/')) {
+    const rel = normPosix === '/workspace' ? '' : normPosix.slice('/workspace/'.length).replace(/^\/+/, '');
+    const candidate = rel ? path.resolve(resolvedRoot, rel) : resolvedRoot;
+    if (!isWithinRoot(candidate, resolvedRoot)) {
+      throw new WorktreePathEscapeError(rawPath, resolvedRoot);
+    }
+    return candidate;
+  }
+
+  if (path.isAbsolute(trimmed)) {
+    const candidate = path.resolve(trimmed);
+    if (isWithinRoot(candidate, resolvedRoot)) {
+      return candidate;
+    }
+    if (startsWithRawRootPrefix(normPosix, resolvedRoot)) {
+      throw new WorktreePathEscapeError(rawPath, resolvedRoot);
+    }
+    if (opts?.mainWorkspaceRoot) {
+      const resolvedMain = path.resolve(opts.mainWorkspaceRoot);
+      if (resolvedMain !== resolvedRoot && isWithinRoot(candidate, resolvedMain)) {
+        const relFromMain = path.relative(resolvedMain, candidate);
+        const firstSeg = relFromMain.split(/[\\/]/)[0];
+        if (firstSeg !== '.rokbot-worktrees') {
+          const rebased = relFromMain ? path.resolve(resolvedRoot, relFromMain) : resolvedRoot;
+          if (!isWithinRoot(rebased, resolvedRoot)) {
+            throw new WorktreePathEscapeError(rawPath, resolvedRoot);
+          }
+          return rebased;
+        }
+      }
+    }
+    return trimmed;
+  }
+
+  const candidate = path.resolve(resolvedRoot, trimmed);
+  if (!isWithinRoot(candidate, resolvedRoot)) {
+    throw new WorktreePathEscapeError(rawPath, resolvedRoot);
+  }
+  return candidate;
+}
+
+export function rebaseWorktreeToolArgs(
+  toolName: string,
+  args: Record<string, unknown>,
+  worktreeRoot: string,
+  opts?: RebaseWorktreeOptions,
+): Record<string, unknown> {
+  const resolvedRoot = path.resolve(worktreeRoot);
+
+  if (WORKTREE_PATH_TOOLS.has(toolName)) {
+    if (typeof args.path === 'string' && args.path.trim().length > 0) {
+      return { ...args, path: rebaseWorktreePath(args.path, resolvedRoot, opts) };
+    }
+    return args;
+  }
+
+  if (WORKTREE_DEFAULT_PATH_TOOLS.has(toolName)) {
+    if (typeof args.path === 'string' && args.path.trim().length > 0) {
+      return { ...args, path: rebaseWorktreePath(args.path, resolvedRoot, opts) };
+    }
+    return { ...args, path: resolvedRoot };
+  }
+
+  if (toolName === 'box_read_files') {
+    if (Array.isArray(args.paths)) {
+      return {
+        ...args,
+        paths: args.paths.map((entry) =>
+          typeof entry === 'string' && entry.trim().length > 0
+            ? rebaseWorktreePath(entry, resolvedRoot, opts)
+            : entry,
+        ),
+      };
+    }
+    return args;
+  }
+
+  if (toolName === 'box_apply_edits' || toolName === 'box_apply_patch') {
+    if (Array.isArray(args.edits)) {
+      return {
+        ...args,
+        edits: args.edits.map((entry) => {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+          const rec = entry as Record<string, unknown>;
+          if (typeof rec.path === 'string' && rec.path.trim().length > 0) {
+            return { ...rec, path: rebaseWorktreePath(rec.path, resolvedRoot, opts) };
+          }
+          return entry;
+        }),
+      };
+    }
+    return args;
+  }
+
+  if (WORKTREE_CWD_TOOLS.has(toolName)) {
+    if (typeof args.cwd === 'string' && args.cwd.trim().length > 0) {
+      return { ...args, cwd: rebaseWorktreePath(args.cwd, resolvedRoot, opts) };
+    }
+    return { ...args, cwd: resolvedRoot };
+  }
+
+  return args;
+}
+
 function sanitizeId(raw: string): string {
   return String(raw || 'sub')
     .replace(/[^a-zA-Z0-9_-]/g, '-')

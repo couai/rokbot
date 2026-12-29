@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import { BoxdClient, type BoxClientLike, type BoxManager } from '../box/client.js';
+import { HostLocalBoxClient } from '../box/host-local-box.js';
 import type { ConnectorsManager } from '../connectors/manager.js';
 import type { HostDatabase } from '../storage/db.js';
 import { sha256Hex, uuid } from '../util/ids.js';
@@ -45,6 +46,7 @@ import {
 } from './tools/types.js';
 import * as voiceMemo from './tools/voice-memo.js';
 import * as autoReview from './tools/auto-review.js';
+import { ToolLookupCache } from './tools/tool-lookup.js';
 import { executeBoxGuiAction as runBoxGuiAction } from './tools/box-gui.js';
 import { execMemoryPlanTool } from './tools/exec-memory-plan.js';
 import { execAgentsNotesRoutinesTool } from './tools/exec-agents-notes-routines.js';
@@ -88,6 +90,7 @@ const TOOL_EXECUTORS = [
 
 export class ToolRunner implements ToolRunnerAccess {
   private hooks: ToolRunnerHooks = {};
+  private readonly toolLookup = new ToolLookupCache();
   readonly pendingVoiceSyntheses = new Map<string, { promise: Promise<void>; abort: AbortController }>();
 
   constructor(
@@ -138,10 +141,15 @@ export class ToolRunner implements ToolRunnerAccess {
 
   setHooks(hooks: ToolRunnerHooks): void {
     this.hooks = { ...this.hooks, ...hooks };
+    this.toolLookup.invalidate();
+  }
+
+  invalidateToolLookup(agentId: string): void {
+    this.toolLookup.invalidate(agentId);
   }
 
   getToolsForAgent(agentId: string, opts?: { conversationAgentId?: string; userId?: string; modelSupportsVision?: boolean }): ToolSpec[] {
-    return autoReview.getToolsForAgent(this, agentId, opts);
+    return this.toolLookup.get(this, agentId, opts);
   }
 
   isReadOnlyTool(agentId: string, toolName: string, args?: Record<string, unknown>, opts?: { userId?: string }): boolean {
@@ -212,10 +220,15 @@ export class ToolRunner implements ToolRunnerAccess {
     userId: string | undefined,
     fn: (client: BoxClientLike) => Promise<T>,
   ): Promise<{ missing: true } | { missing: false; value: T }> {
-    const client = await this.ensureBoxClient(agentId, userId);
+    const client = this.boxManager.currentClientForOperation(
+      await this.ensureBoxClient(agentId, userId), agentId, userId,
+    );
     if (!client) return { missing: true };
     try {
-      return { missing: false, value: await fn(client) };
+      const value = client instanceof HostLocalBoxClient
+        ? await client.withOperation(() => fn(client))
+        : await fn(client);
+      return { missing: false, value };
     } catch (err) {
       if (client instanceof BoxdClient && this.boxManager.isTransportError(err)) {
         const recovered = await this.boxManager.recoverAgentBoxClient(agentId, userId);
@@ -236,15 +249,7 @@ export class ToolRunner implements ToolRunnerAccess {
     userId: string,
     toolName: string,
     args: Record<string, unknown>,
-    opts?: {
-      conversationAgentId?: string;
-      requestId?: string;
-      author?: { id: string; name: string; kind: 'agent' };
-      hostApproved?: boolean;
-      frontdeskOnly?: boolean;
-      signal?: AbortSignal;
-      timeoutMs?: number;
-    },
+    opts?: ToolExecOpts,
   ): Promise<ToolExecutionResult> {
     opts?.signal?.throwIfAborted();
     const timeoutMs = resolveToolTimeoutMs(toolName, opts?.timeoutMs);

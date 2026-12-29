@@ -5,7 +5,7 @@ import path from 'node:path';
 import { assertSafeFetchUrl } from '../connectors/local-mcp.js';
 import type { EventBus } from '../events/bus.js';
 import type { McpStore } from '../mcp/store.js';
-import type { ToolExecutionResult } from '../kernel/tools.js';
+import type { ToolExecutionResult } from '../kernel/tools/result.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, forbidden, notFound } from '../util/http.js';
@@ -88,6 +88,7 @@ import {
   validatePluginManifest,
   type I18nText,
   type InstalledPluginRecord,
+  type UiTicketEntry,
   type MarketplacePluginItem,
   type PluginActionResult,
   type PluginManifest,
@@ -102,12 +103,6 @@ import {
 } from './types.js';
 
 const UI_TICKET_TTL_MS = 5 * 60_000;
-
-interface UiTicketEntry {
-  pluginId: string;
-  userId: string;
-  expiresAtMs: number;
-}
 
 const REMOVED_LEGACY_PLUGIN_IDS = [
   'ui-aurora-theme',
@@ -2226,6 +2221,7 @@ export class PluginEngine {
           method: 'POST',
           headers,
           body: bodyStr,
+          redirect: 'error',
           signal: AbortSignal.timeout(15_000),
         },
         { delaysMs: [350] },

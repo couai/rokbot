@@ -2,11 +2,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { NOTIFICATION_SOUND_IDS, normalizeLocaleCode, type HostSettings, type LocalToolPermission, type ModelRoutingConfig, type NotificationSound, type SupportedLocale } from '@rokbot/protocol';
 import { badRequest, forbidden } from '../../util/http.js';
-import type { HostDatabase } from '../db.js';
 import type { UserRole } from '../db-types.js';
 import { DEFAULT_HOST_SETTINGS, USER_SCOPED_SETTING_KEYS, normalizeExecutionMode, isLocalToolPermission, isValidMachinePermissionKey, sanitizeLocalToolPermissionMap, normalizeSidebarSections, normalizeCollapsedSectionIds, normalizeAvatarStyle, safeJsonParse } from '../db-helpers.js';
+import type { BoundOperation, SqliteStore, JsonScopes } from './context.js';
+import type { getUserById, getFirstAdminUser, listDevices } from './users-devices-quotas.js';
 
-export function getHostSettings(self: HostDatabase, userId: string): HostSettings {
+interface SettingsStore extends SqliteStore, JsonScopes {
+  readonly agentsDir: string;
+  readonly userMemoryDir: string;
+  getUserById: BoundOperation<typeof getUserById>;
+  getFirstAdminUser: BoundOperation<typeof getFirstAdminUser>;
+  listDevices: BoundOperation<typeof listDevices>;
+  getAgentMemoryPath: BoundOperation<typeof getAgentMemoryPath>;
+  getUserMemoryPath: BoundOperation<typeof getUserMemoryPath>;
+  getDeviceLocale: BoundOperation<typeof getDeviceLocale>;
+  getHostSettings: BoundOperation<typeof getHostSettings>;
+  getModelConfigRow: BoundOperation<typeof getModelConfigRow>;
+  mutateModelConfig: BoundOperation<typeof mutateModelConfig>;
+}
+
+export function getHostSettings(self: SettingsStore, userId: string): HostSettings {
   const globalRow = self.db
     .prepare('SELECT settings_json FROM host_settings WHERE scope = ?')
     .get('global') as { settings_json: string } | undefined;
@@ -71,7 +86,7 @@ export function getHostSettings(self: HostDatabase, userId: string): HostSetting
   return merged;
 }
 
-export function setHostSettings(self: HostDatabase, userId: string, role: UserRole, patch: Record<string, unknown>): { settings: HostSettings; fields: string[]; userScopedOnly: boolean } {
+export function setHostSettings(self: SettingsStore, userId: string, role: UserRole, patch: Record<string, unknown>): { settings: HostSettings; fields: string[]; userScopedOnly: boolean } {
   const now = Date.now();
   const fields: string[] = [];
 
@@ -247,7 +262,7 @@ export function setHostSettings(self: HostDatabase, userId: string, role: UserRo
   };
 }
 
-export function setDeviceLocale(self: HostDatabase, deviceId: string, rawLocale: string): SupportedLocale {
+export function setDeviceLocale(self: SettingsStore, deviceId: string, rawLocale: string): SupportedLocale {
   const normalized = normalizeLocaleCode(rawLocale);
   const map = { ...self.getJsonScope<Record<string, string>>('device_locales', {}) };
   map[deviceId] = normalized;
@@ -263,13 +278,13 @@ export function setDeviceLocale(self: HostDatabase, deviceId: string, rawLocale:
   return normalized;
 }
 
-export function getDeviceLocale(self: HostDatabase, deviceId: string): SupportedLocale | undefined {
+export function getDeviceLocale(self: SettingsStore, deviceId: string): SupportedLocale | undefined {
   const map = self.getJsonScope<Record<string, string>>('device_locales', {});
   const val = map[deviceId];
   return typeof val === 'string' && val.trim() ? normalizeLocaleCode(val) : undefined;
 }
 
-export function resolveUserPreferredLocale(self: HostDatabase, userId: string, opts?: { deviceId?: string; fallbackLocale?: string }): SupportedLocale {
+export function resolveUserPreferredLocale(self: SettingsStore, userId: string, opts?: { deviceId?: string; fallbackLocale?: string }): SupportedLocale {
   if (opts?.deviceId) {
     const devLocale = self.getDeviceLocale(opts.deviceId);
     if (devLocale) return devLocale;
@@ -324,11 +339,11 @@ export function resolveUserPreferredLocale(self: HostDatabase, userId: string, o
   return 'en';
 }
 
-export function getAgentMemoryPath(self: HostDatabase, agentId: string): string {
+export function getAgentMemoryPath(self: SettingsStore, agentId: string): string {
   return path.join(self.agentsDir, agentId, 'memory', 'profile.md');
 }
 
-export function getUserMemoryPath(self: HostDatabase, userId?: string): string {
+export function getUserMemoryPath(self: SettingsStore, userId?: string): string {
   if (!userId) {
     return path.join(self.userMemoryDir, 'profile.md');
   }
@@ -336,7 +351,7 @@ export function getUserMemoryPath(self: HostDatabase, userId?: string): string {
   return path.join(self.userMemoryDir, `${safeUserId}.md`);
 }
 
-export function getAgentMemory(self: HostDatabase, agentId: string): { agentId: string; content: string; updatedAtMs: number } {
+export function getAgentMemory(self: SettingsStore, agentId: string): { agentId: string; content: string; updatedAtMs: number } {
   const row = self.db
     .prepare('SELECT content, updated_at_ms FROM agent_memory WHERE agent_id = ?')
     .get(agentId) as { content: string; updated_at_ms: number } | undefined;
@@ -356,7 +371,7 @@ export function getAgentMemory(self: HostDatabase, agentId: string): { agentId: 
   return { agentId, content: '', updatedAtMs: 0 };
 }
 
-export function setAgentMemory(self: HostDatabase, agentId: string, content: string): { agentId: string; content: string; updatedAtMs: number } {
+export function setAgentMemory(self: SettingsStore, agentId: string, content: string): { agentId: string; content: string; updatedAtMs: number } {
   const now = Date.now();
   self.db
     .prepare(
@@ -370,7 +385,7 @@ export function setAgentMemory(self: HostDatabase, agentId: string, content: str
   return { agentId, content, updatedAtMs: now };
 }
 
-export function getUserMemory(self: HostDatabase, userId: string): { userId: string; content: string; updatedAtMs: number } {
+export function getUserMemory(self: SettingsStore, userId: string): { userId: string; content: string; updatedAtMs: number } {
   const row = self.db
     .prepare('SELECT content, updated_at_ms FROM user_memory WHERE user_id = ?')
     .get(userId) as { content: string; updated_at_ms: number } | undefined;
@@ -404,7 +419,7 @@ export function getUserMemory(self: HostDatabase, userId: string): { userId: str
   return { userId, content: '', updatedAtMs: 0 };
 }
 
-export function setUserMemory(self: HostDatabase, userId: string, content: string): { userId: string; content: string; updatedAtMs: number } {
+export function setUserMemory(self: SettingsStore, userId: string, content: string): { userId: string; content: string; updatedAtMs: number } {
   const now = Date.now();
   self.db
     .prepare(
@@ -418,7 +433,7 @@ export function setUserMemory(self: HostDatabase, userId: string, content: strin
   return { userId, content, updatedAtMs: now };
 }
 
-export function setJsonScope(self: HostDatabase, scope: string, val: unknown, opts?: { requireWrite?: boolean }): void {
+export function setJsonScope(self: SettingsStore, scope: string, val: unknown, opts?: { requireWrite?: boolean }): void {
   const write = self.db
     .prepare(
       'INSERT INTO host_settings (scope, settings_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(scope) DO UPDATE SET settings_json = excluded.settings_json, updated_at_ms = excluded.updated_at_ms',
@@ -427,7 +442,7 @@ export function setJsonScope(self: HostDatabase, scope: string, val: unknown, op
   if (opts?.requireWrite && write.changes !== 1) throw new Error('Required settings row was not written');
 }
 
-export function getModelConfigRow(self: HostDatabase): {
+export function getModelConfigRow(self: SettingsStore): {
     config: ModelRoutingConfig;
     revision: number;
     status: string;
@@ -444,7 +459,7 @@ export function getModelConfigRow(self: HostDatabase): {
   };
 }
 
-export function saveModelConfig(self: HostDatabase, config: ModelRoutingConfig, status = 'ok', error: string | null = null): {
+export function saveModelConfig(self: SettingsStore, config: ModelRoutingConfig, status = 'ok', error: string | null = null): {
     revision: number;
     status: string;
     error: string | null;
@@ -459,7 +474,7 @@ export function saveModelConfig(self: HostDatabase, config: ModelRoutingConfig, 
   };
 }
 
-export function mutateModelConfig<T = void>(self: HostDatabase, updater: (config: ModelRoutingConfig) => {
+export function mutateModelConfig<T = void>(self: SettingsStore, updater: (config: ModelRoutingConfig) => {
       config: ModelRoutingConfig;
       result?: T;
       status?: string;

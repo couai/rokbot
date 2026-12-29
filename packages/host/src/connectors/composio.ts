@@ -189,6 +189,7 @@ export class ComposioGatewayManager {
       method: init.method ?? 'GET',
       headers,
       ...(bodyStr !== undefined ? { body: bodyStr } : {}),
+      redirect: 'error',
     });
     const text = await resp.text();
     let parsed: unknown = null;

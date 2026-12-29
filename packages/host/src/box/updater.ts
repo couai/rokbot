@@ -86,16 +86,29 @@ interface DockerContainerSummary {
   Labels?: Record<string, string>;
 }
 
-interface DockerContainerInspect {
+export interface DockerImageConfig {
+  Env?: string[] | null;
+  Cmd?: string[] | null;
+  Entrypoint?: string[] | null;
+  [key: string]: unknown;
+}
+
+export interface DockerContainerConfig {
+  Image?: string;
+  Hostname?: string;
+  Env?: string[] | null;
+  Cmd?: string[] | null;
+  Entrypoint?: string[] | null;
+  Labels?: Record<string, string>;
+  [key: string]: unknown;
+}
+
+export interface DockerContainerInspect {
   Id: string;
   Name: string;
   Image: string;
   State?: { Running?: boolean; Status?: string; Health?: { Status?: string } };
-  Config?: Record<string, unknown> & {
-    Image?: string;
-    Env?: string[];
-    Labels?: Record<string, string>;
-  };
+  Config?: DockerContainerConfig;
   HostConfig?: Record<string, unknown>;
   NetworkSettings?: {
     Networks?: Record<string, Record<string, unknown>>;
@@ -106,6 +119,82 @@ interface DockerImageInspect {
   Id: string;
   RepoTags?: string[];
   RepoDigests?: string[];
+  Config?: DockerImageConfig;
+}
+
+export type DockerRequestFn = (
+  method: string,
+  apiPath: string,
+  opts?: { body?: unknown; timeoutMs?: number; rawStream?: boolean },
+) => Promise<{ status: number; text: string }>;
+
+const STRIPPED_BAKED_ENV_NAMES = new Set(['BOXD_IMAGE_VERSION', 'BOXD_IMAGE_DIGEST']);
+
+function isStrippedBakedEnv(entry: string): boolean {
+  const eqIdx = entry.indexOf('=');
+  const key = eqIdx >= 0 ? entry.slice(0, eqIdx) : entry;
+  return STRIPPED_BAKED_ENV_NAMES.has(key);
+}
+
+function stringArraysEqual(
+  a: readonly string[] | null | undefined,
+  b: readonly string[] | null | undefined,
+): boolean {
+  if (!Array.isArray(a) || !Array.isArray(b)) return false;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function isDocker2xx(status: number): boolean {
+  return status >= 200 && status < 300;
+}
+
+function isDockerStartOrStopOk(status: number): boolean {
+  return isDocker2xx(status) || status === 304;
+}
+
+function isDockerDeleteOk(status: number): boolean {
+  return isDocker2xx(status) || status === 404;
+}
+
+export function buildRecreatedContainerConfig(
+  oldInsp: Pick<DockerContainerInspect, 'Id' | 'Config'>,
+  targetImage: string,
+  oldImageConfig?: DockerImageConfig | null,
+): Record<string, unknown> {
+  const nextConfig: Record<string, unknown> = {
+    ...(oldInsp.Config ?? {}),
+    Image: targetImage,
+  };
+
+  if (Array.isArray(oldInsp.Config?.Env)) {
+    const oldImageEnvSet = new Set(Array.isArray(oldImageConfig?.Env) ? oldImageConfig.Env : []);
+    const filteredEnv = oldInsp.Config.Env.filter(
+      (entry) => !isStrippedBakedEnv(entry) && !oldImageEnvSet.has(entry),
+    );
+    if (filteredEnv.length > 0) {
+      nextConfig.Env = filteredEnv;
+    } else {
+      delete nextConfig.Env;
+    }
+  }
+
+  const autoHostname = oldInsp.Id ? oldInsp.Id.slice(0, 12) : '';
+  if (autoHostname && typeof nextConfig.Hostname === 'string' && nextConfig.Hostname === autoHostname) {
+    delete nextConfig.Hostname;
+  }
+
+  if (stringArraysEqual(oldInsp.Config?.Cmd, oldImageConfig?.Cmd)) {
+    delete nextConfig.Cmd;
+  }
+  if (stringArraysEqual(oldInsp.Config?.Entrypoint, oldImageConfig?.Entrypoint)) {
+    delete nextConfig.Entrypoint;
+  }
+
+  return nextConfig;
 }
 
 interface PersistedBoxUpdaterState {
@@ -322,6 +411,7 @@ export class BoxUpdaterService {
     private readonly opts: {
       fetchImpl?: FetchLike;
       dockerSocketPath?: string;
+      dockerRequestFn?: DockerRequestFn;
       registryBaseOverride?: string;
       healthTimeoutMs?: number;
       healthCheckFn?: () => Promise<{ ok: boolean; version?: string; imageVersion?: string; imageDigest?: string }>;
@@ -366,6 +456,9 @@ export class BoxUpdaterService {
   }
 
   private resolveDockerSocketPath(): string | null {
+    if (this.opts.dockerRequestFn) {
+      return this.opts.dockerSocketPath || 'mock://docker';
+    }
     if (this.opts.dockerSocketPath) {
       return fs.existsSync(this.opts.dockerSocketPath) ? this.opts.dockerSocketPath : null;
     }
@@ -394,6 +487,9 @@ export class BoxUpdaterService {
     apiPath: string,
     opts: { body?: unknown; timeoutMs?: number; rawStream?: boolean } = {},
   ): Promise<{ status: number; text: string }> {
+    if (this.opts.dockerRequestFn) {
+      return this.opts.dockerRequestFn(method, apiPath, opts);
+    }
     return new Promise((resolve, reject) => {
       const payload = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
       const req = http.request(
@@ -828,6 +924,17 @@ export class BoxUpdaterService {
     }
   }
 
+  private publishBoxUpdateEvent(payload: Record<string, unknown>): void {
+    try {
+      this.bus.publish('box-updating', payload);
+    } catch (err) {
+      console.warn(
+        '[rokbot-host] box updater: failed to publish box-updating event:',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
   private async applyBoxUpdateInternal(opts: {
     image?: string;
     force?: boolean;
@@ -856,7 +963,7 @@ export class BoxUpdaterService {
       'GET',
       `/containers/${encodeURIComponent(status.containerId)}/json`,
     );
-    if (inspRes.status < 200 || inspRes.status >= 300 || !inspRes.data) {
+    if (!isDocker2xx(inspRes.status) || !inspRes.data) {
       throw new HttpError(502, `Failed to inspect Box container ${status.containerName}`);
     }
     const oldInsp = inspRes.data;
@@ -864,10 +971,23 @@ export class BoxUpdaterService {
     const origName = oldInsp.Name.replace(/^\/+/, '') || status.containerName;
     const backupName = `${origName}-bak-${Date.now()}`;
 
-    const newConfig: Record<string, unknown> = {
-      ...(oldInsp.Config ?? {}),
-      Image: targetImage,
-    };
+    let oldImageConfig: DockerImageConfig | null = null;
+    if (previousImageId) {
+      try {
+        const oldImgInsp = await this.dockerJson<DockerImageInspect>(
+          socketPath,
+          'GET',
+          `/images/${encodeURIComponent(previousImageId)}/json`,
+        );
+        if (isDocker2xx(oldImgInsp.status) && oldImgInsp.data?.Config) {
+          oldImageConfig = oldImgInsp.data.Config;
+        }
+      } catch {
+        // Best-effort: fall back to stripping baked BOXD_IMAGE_* vars only.
+      }
+    }
+
+    const newConfig = buildRecreatedContainerConfig(oldInsp, targetImage, oldImageConfig);
     // Preserve mounts, binds, port bindings, shm, restart policy, extra hosts, resource limits.
     const hostConfig: Record<string, unknown> = { ...(oldInsp.HostConfig ?? {}) };
     const networks = oldInsp.NetworkSettings?.Networks ?? {};
@@ -886,7 +1006,7 @@ export class BoxUpdaterService {
         : {}),
     };
 
-    this.bus.publish('box-updating', {
+    this.publishBoxUpdateEvent({
       phase: 'recreating',
       containerName: origName,
       targetImage,
@@ -899,29 +1019,30 @@ export class BoxUpdaterService {
       `/containers/${encodeURIComponent(oldInsp.Id)}/stop?t=10`,
       { timeoutMs: 25_000 },
     );
-    if (stopRes.status >= 400 && stopRes.status !== 304) {
+    if (!isDockerStartOrStopOk(stopRes.status)) {
       throw new HttpError(502, `Failed to stop old Box container (HTTP ${stopRes.status})`);
     }
 
-    const renRes = await this.dockerRequest(
-      socketPath,
-      'POST',
-      `/containers/${encodeURIComponent(oldInsp.Id)}/rename?name=${encodeURIComponent(backupName)}`,
-    );
-    if (renRes.status >= 400) {
-      await this.dockerRequest(socketPath, 'POST', `/containers/${encodeURIComponent(oldInsp.Id)}/start`);
-      throw new HttpError(502, `Failed to rename old Box container (HTTP ${renRes.status})`);
-    }
-
+    let renamedToBackup = false;
     let newContainerId: string | null = null;
     try {
+      const renRes = await this.dockerRequest(
+        socketPath,
+        'POST',
+        `/containers/${encodeURIComponent(oldInsp.Id)}/rename?name=${encodeURIComponent(backupName)}`,
+      );
+      if (!isDocker2xx(renRes.status)) {
+        throw new Error(`Failed to rename old Box container (HTTP ${renRes.status})`);
+      }
+      renamedToBackup = true;
+
       const createRes = await this.dockerJson<{ Id?: string; message?: string }>(
         socketPath,
         'POST',
         `/containers/create?name=${encodeURIComponent(origName)}`,
         createBody,
       );
-      if (createRes.status < 200 || createRes.status >= 300 || !createRes.data?.Id) {
+      if (!isDocker2xx(createRes.status) || !createRes.data?.Id) {
         throw new Error(createRes.data?.message || `Docker create failed (HTTP ${createRes.status})`);
       }
       newContainerId = createRes.data.Id;
@@ -931,7 +1052,7 @@ export class BoxUpdaterService {
         'POST',
         `/containers/${encodeURIComponent(newContainerId)}/start`,
       );
-      if (startRes.status >= 400 && startRes.status !== 304) {
+      if (!isDockerStartOrStopOk(startRes.status)) {
         throw new Error(`Docker start failed (HTTP ${startRes.status})`);
       }
 
@@ -948,14 +1069,109 @@ export class BoxUpdaterService {
       if (!healthy) {
         throw new Error('New Box container failed health check within timeout');
       }
+    } catch (err) {
+      const rollbackErrors: string[] = [];
 
+      // Remove failed container. If create timed out after Docker created it (newContainerId is null),
+      // clean up origName only after the backup container has been renamed away.
+      const cleanupTarget = newContainerId ?? (renamedToBackup ? origName : null);
+      if (cleanupTarget) {
+        try {
+          const delRes = await this.dockerRequest(
+            socketPath,
+            'DELETE',
+            `/containers/${encodeURIComponent(cleanupTarget)}?force=1`,
+          );
+          if (!isDockerDeleteOk(delRes.status)) {
+            rollbackErrors.push(`delete ${cleanupTarget} failed (HTTP ${delRes.status})`);
+          }
+        } catch (delErr) {
+          rollbackErrors.push(
+            `delete ${cleanupTarget} error: ${delErr instanceof Error ? delErr.message : String(delErr)}`,
+          );
+        }
+      }
+
+      let renameRestored = !renamedToBackup;
+      if (renamedToBackup) {
+        try {
+          const restoreRenRes = await this.dockerRequest(
+            socketPath,
+            'POST',
+            `/containers/${encodeURIComponent(oldInsp.Id)}/rename?name=${encodeURIComponent(origName)}`,
+          );
+          if (isDocker2xx(restoreRenRes.status)) {
+            renameRestored = true;
+          } else {
+            rollbackErrors.push(
+              `restore rename ${oldInsp.Id} to ${origName} failed (HTTP ${restoreRenRes.status})`,
+            );
+          }
+        } catch (renErr) {
+          rollbackErrors.push(
+            `restore rename error: ${renErr instanceof Error ? renErr.message : String(renErr)}`,
+          );
+        }
+      }
+
+      let oldStarted = false;
+      try {
+        const restoreStartRes = await this.dockerRequest(
+          socketPath,
+          'POST',
+          `/containers/${encodeURIComponent(oldInsp.Id)}/start`,
+        );
+        if (isDockerStartOrStopOk(restoreStartRes.status)) {
+          oldStarted = true;
+        } else {
+          rollbackErrors.push(`restore start ${oldInsp.Id} failed (HTTP ${restoreStartRes.status})`);
+        }
+      } catch (startErr) {
+        rollbackErrors.push(
+          `restore start error: ${startErr instanceof Error ? startErr.message : String(startErr)}`,
+        );
+      }
+
+      const msg = err instanceof Error ? err.message : String(err);
+      const rollbackSucceeded = renameRestored && oldStarted && rollbackErrors.length === 0;
+      if (rollbackSucceeded) {
+        this.publishBoxUpdateEvent({
+          phase: 'rolled_back',
+          containerName: origName,
+          error: msg,
+          at: new Date().toISOString(),
+        });
+        throw new HttpError(502, `Box 镜像更新失败（已自动回滚至旧版 Box 容器）: ${msg}`);
+      }
+
+      const rollbackDetail = rollbackErrors.join('; ');
+      console.warn(
+        `[rokbot-host] box updater: rollback failed for ${origName}${renamedToBackup ? ` (backup ${backupName})` : ''}: ${rollbackDetail}`,
+      );
+      this.publishBoxUpdateEvent({
+        phase: 'rollback_failed',
+        containerName: origName,
+        ...(renamedToBackup ? { backupContainerName: backupName } : {}),
+        error: msg,
+        rollbackError: rollbackDetail,
+        at: new Date().toISOString(),
+      });
+      throw new HttpError(
+        502,
+        `Box 镜像更新失败且自动回滚失败（原容器${renamedToBackup ? `备份名 ${backupName}` : ` ${origName}`}，请手动检查 Docker 容器）: ${msg}; rollback: ${rollbackDetail}`,
+      );
+    }
+
+    // Commit point reached: new container is healthy. Never roll back below this line.
+    let newImageId: string | null = null;
+    let newDigest: string | null = status.remoteDigest;
+    try {
       const newInsp = await this.dockerJson<DockerContainerInspect>(
         socketPath,
         'GET',
         `/containers/${encodeURIComponent(newContainerId)}/json`,
       );
-      const newImageId = newInsp.data?.Image ?? null;
-      let newDigest: string | null = status.remoteDigest;
+      newImageId = newInsp.data?.Image ?? null;
       if (newImageId) {
         const imgInsp = await this.dockerJson<DockerImageInspect>(
           socketPath,
@@ -967,15 +1183,33 @@ export class BoxUpdaterService {
           newDigest = normalizeDigest(firstDigest) ?? newDigest;
         }
       }
+    } catch (inspectErr) {
+      console.warn(
+        `[rokbot-host] box updater: post-commit inspect failed for ${newContainerId}:`,
+        inspectErr instanceof Error ? inspectErr.message : String(inspectErr),
+      );
+    }
 
-      // Clean up backup container after health verified.
-      await this.dockerRequest(
+    try {
+      const delBackupRes = await this.dockerRequest(
         socketPath,
         'DELETE',
         `/containers/${encodeURIComponent(oldInsp.Id)}?force=1`,
       );
+      if (!isDockerDeleteOk(delBackupRes.status)) {
+        console.warn(
+          `[rokbot-host] box updater: failed to delete backup container ${backupName} (${oldInsp.Id}): HTTP ${delBackupRes.status}`,
+        );
+      }
+    } catch (delErr) {
+      console.warn(
+        `[rokbot-host] box updater: error deleting backup container ${backupName} (${oldInsp.Id}):`,
+        delErr instanceof Error ? delErr.message : String(delErr),
+      );
+    }
 
-      const updatedAt = new Date().toISOString();
+    const updatedAt = new Date().toISOString();
+    try {
       this.saveState({
         lastAppliedDigest: newDigest,
         lastAppliedImageId: newImageId,
@@ -983,55 +1217,33 @@ export class BoxUpdaterService {
         lastAppliedAt: updatedAt,
         lastStatus: null,
       });
-      this.cachedAtMs = 0;
-
-      this.bus.publish('box-updating', {
-        phase: 'updated',
-        containerName: origName,
-        targetImage,
-        newImageId,
-        newDigest,
-        at: updatedAt,
-      });
-
-      return {
-        ok: true,
-        containerName: origName,
-        targetImage,
-        previousImageId,
-        newImageId,
-        newDigest,
-        pulled,
-        rolledBack: false,
-        updatedAt,
-      };
-    } catch (err) {
-      // Automatic rollback: remove failed container and restore backup container.
-      if (newContainerId) {
-        await this.dockerRequest(
-          socketPath,
-          'DELETE',
-          `/containers/${encodeURIComponent(newContainerId)}?force=1`,
-        ).catch(() => {});
-      }
-      await this.dockerRequest(
-        socketPath,
-        'POST',
-        `/containers/${encodeURIComponent(oldInsp.Id)}/rename?name=${encodeURIComponent(origName)}`,
-      ).catch(() => {});
-      await this.dockerRequest(
-        socketPath,
-        'POST',
-        `/containers/${encodeURIComponent(oldInsp.Id)}/start`,
-      ).catch(() => {});
-      const msg = err instanceof Error ? err.message : String(err);
-      this.bus.publish('box-updating', {
-        phase: 'rolled_back',
-        containerName: origName,
-        error: msg,
-        at: new Date().toISOString(),
-      });
-      throw new HttpError(502, `Box 镜像更新失败（已自动回滚至旧版 Box 容器）: ${msg}`);
+    } catch (saveErr) {
+      console.warn(
+        '[rokbot-host] box updater: failed to persist updater state after update:',
+        saveErr instanceof Error ? saveErr.message : String(saveErr),
+      );
     }
+    this.cachedAtMs = 0;
+
+    this.publishBoxUpdateEvent({
+      phase: 'updated',
+      containerName: origName,
+      targetImage,
+      newImageId,
+      newDigest,
+      at: updatedAt,
+    });
+
+    return {
+      ok: true,
+      containerName: origName,
+      targetImage,
+      previousImageId,
+      newImageId,
+      newDigest,
+      pulled,
+      rolledBack: false,
+      updatedAt,
+    };
   }
 }

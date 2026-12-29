@@ -394,7 +394,10 @@ export async function classifyAutoReviewAction(params: {
   const enforceHighRiskGuardrail =
     callerRole !== 'admin' || settings.highRiskCommandApprovalEnabled !== false;
 
-  const argsJson = JSON.stringify(params.args ?? {});
+  // Large first edits must not hide later destinations in the bounded classifier preview.
+  const batchPaths = params.toolName === 'box_apply_edits' && Array.isArray(params.args.edits)
+    ? params.args.edits.map(edit => edit?.path) : undefined;
+  const argsJson = JSON.stringify(batchPaths ? { batchPaths, edits: params.args.edits } : params.args ?? {});
   if (
     enforceHighRiskGuardrail &&
     (params.toolName === 'box_exec' || params.toolName === 'await_shell' || params.toolName.endsWith('exec'))
@@ -445,6 +448,9 @@ export async function classifyAutoReviewAction(params: {
     ...(params.purpose ? { purpose: params.purpose } : {}),
   };
   if (instr?.isEnabled && instrPolicy && params.router && !params.router.isDemoForced() && params.router.hasRealConfiguredKey()) {
+    if (batchPaths && JSON.stringify({ batchPaths }).length > 1500) {
+      return { decision: 'ask', source: 'heuristic', reason: 'Batch destinations exceed the review preview' };
+    }
     const policyHash = createHash('sha256').update(instrPolicy).digest('hex').slice(0, 12);
     const cacheKey = `${params.agentId}|${params.userId}|${policyHash}|${params.toolName}|${buildActionSignature(params.toolName, params.args)}`;
     if (params.cache) {

@@ -16,6 +16,7 @@ import type { DecisionProvider } from '../providers/decision.js';
 
 export interface SteerMessage {
   text: string;
+  replyTo?: string;
   entryId?: string;
   pendingWorkKey?: string;
   atMs: number;
@@ -307,7 +308,10 @@ export function summarizeToolDetail(toolName: string, args: Record<string, unkno
       return unwrapped ? scrubPreview(unwrapped, 64) : '';
     }
   }
-  if (norm === 'box_apply_patch' && Array.isArray(args.edits) && args.edits.length > 0) {
+  if (norm === 'box_read_files' && Array.isArray(args.paths) && typeof args.paths[0] === 'string') {
+    return scrubPreview(extractBasename(args.paths[0]), 48);
+  }
+  if ((norm === 'box_apply_patch' || norm === 'box_apply_edits') && Array.isArray(args.edits) && args.edits.length > 0) {
     const first = args.edits[0] as { path?: unknown } | null;
     if (first && typeof first.path === 'string' && first.path.trim()) {
       return scrubPreview(extractBasename(first.path), 48);
@@ -470,13 +474,13 @@ export function formatSemanticToolStep(
     if (rawDetail && (rawDetail.includes('/') || rawDetail.includes('\\'))) return extractBasename(rawDetail);
     return cleanDetail;
   })();
-  if (/^(?:box_read_file|read_file|doc_extract_text)$/.test(lower)) {
+  if (/^(?:box_read_files?|read_file|doc_extract_text)$/.test(lower)) {
     return withDetail(isZh ? '读取文件' : 'Reading file', scrubPreview(fileBase, 28));
   }
   if (/^(?:box_write_file|write_file)$/.test(lower)) {
     return withDetail(isZh ? '写入文件' : 'Writing file', scrubPreview(fileBase, 28));
   }
-  if (/^(?:box_edit_file|box_apply_patch|edit_file)$/.test(lower)) {
+  if (/^(?:box_edit_file|box_apply_patch|box_apply_edits|edit_file)$/.test(lower)) {
     return withDetail(isZh ? '修改代码' : 'Editing file', scrubPreview(fileBase, 28));
   }
   if (/^(?:box_grep|grep|search_files)$/.test(lower)) {
@@ -796,6 +800,7 @@ export class TurnSteerController {
     if (!slot) return { steered: false, preemptedIdleSample: false };
     slot.queue.push({
       text: msg.text,
+      ...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
       ...(msg.entryId ? { entryId: msg.entryId } : {}),
       ...(msg.pendingWorkKey ? { pendingWorkKey: msg.pendingWorkKey } : {}),
       atMs: Date.now(),

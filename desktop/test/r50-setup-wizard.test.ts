@@ -77,6 +77,13 @@ describe('R50 Embedded Electron Orbital Setup & Uninstall Wizard', () => {
     expect(unHtml).toContain('window.rokbotSetup.startUninstall');
   });
 
+  it.each(['install', 'uninstall'] as const)('uses an inner border on the %s wizard panel without a drop shadow', (mode) => {
+    const html = buildSetupWizardHtml({ mode, appIconDataUrl: '' });
+    const shell = html.match(/^\s*\.shell\s*\{([^}]+)\}/m)?.[1] ?? '';
+    expect(shell).toContain('border: 1px solid var(--border);');
+    expect(shell).not.toMatch(/\bbox-shadow\s*:|drop-shadow\(/);
+  });
+
   it('includes strict CSP meta tag and window.rokbotSetup guard in generated HTML', () => {
     const html = buildSetupWizardHtml({ mode: 'install', appIconDataUrl: 'data:image/png;base64,AAA' });
     expect(html).toContain('http-equiv="Content-Security-Policy"');

@@ -41,6 +41,7 @@ export function resolveToolTimeoutMs(toolName: string, requestedTimeoutMs?: numb
   }
   if (
     lower === 'box_read_file' ||
+    lower === 'box_read_files' ||
     lower === 'box_glob' ||
     lower === 'box_grep' ||
     lower === 'box_list_files'

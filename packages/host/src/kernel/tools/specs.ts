@@ -49,7 +49,7 @@ export function registerBuiltinToolHints(): void {
   ]) {
     registerToolHints(name, { pruningPolicy: 'keep' });
   }
-  for (const name of ['box_read_file', 'box_exec', 'box_grep', 'WebFetch', 'WebSearch', 'doc_extract_text', 'box_browser_eval']) {
+  for (const name of ['box_read_file', 'box_read_files', 'box_exec', 'box_grep', 'WebFetch', 'WebSearch', 'doc_extract_text', 'box_browser_eval']) {
     registerToolHints(name, { pruningPolicy: 'default' });
   }
 }

@@ -1,26 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { AuthService } from '../auth/service.js';
-import type { BoxManager } from '../box/client.js';
-import type { BoxUpdaterService } from '../box/updater.js';
-import type { ComposioGatewayManager } from '../connectors/composio.js';
-import type { ConnectorsManager } from '../connectors/manager.js';
-import type { OAuthPkceManager } from '../connectors/oauth.js';
-import type { EventBus } from '../events/bus.js';
-import type { CuaRelay } from '../kernel/cua-relay.js';
-import type { AgentKernel } from '../kernel/kernel.js';
-import type { MagpiePluginHost } from '../kernel/magpie-plugin-host.js';
-import type { ModelOAuthManager } from '../kernel/oauth-providers.js';
-import type { OAuthQuotaService } from '../kernel/oauth-quota.js';
-import type { ProviderPluginManager } from '../kernel/provider-plugins.js';
-import type { FetchLike } from '../kernel/providers/types.js';
-import type { ModelRouter } from '../kernel/router.js';
-import type { AutomationScheduler } from '../kernel/scheduler.js';
-import type { HostDatabase } from '../storage/db.js';
 import { assertSafeMutationOrigin, forbidden, notFound } from '../util/http.js';
-import type { HotReloadResult, HotReloadScope } from './app.js';
-import type { AttachmentService } from './attachments.js';
-import type { TailcatNetworkService } from './tailcat.js';
-import type { HostUpdatesService } from './updates.js';
+import type { AdminDeps } from './route-deps.js';
 import { isLoopbackAdminRequest, type AdminRouteContext } from './routes/admin/context.js';
 import { handleAdminPublicRoutes } from './routes/admin/public.js';
 import { handleAdminUsersDevicesRoutes } from './routes/admin/users-devices.js';
@@ -34,35 +14,8 @@ import { handleAdminComputersBoxesRoutes } from './routes/admin/computers-boxes.
 import { handleAdminWebhooksNetworkUpdatesRoutes } from './routes/admin/webhooks-network-updates.js';
 import { handleAdminMigrateMemoryRoutes } from './routes/admin/migrate-memory.js';
 
+export type { AdminDeps } from './route-deps.js';
 export { isLoopbackAdminRequest };
-
-export interface AdminDeps {
-  db: HostDatabase;
-  auth: AuthService;
-  bus: EventBus;
-  router: ModelRouter;
-  kernel?: AgentKernel;
-  modelOAuth?: ModelOAuthManager;
-  oauthQuota?: OAuthQuotaService;
-  providerPlugins?: ProviderPluginManager;
-  magpiePlugins?: MagpiePluginHost;
-  hotReloadConfig?: (scope: HotReloadScope, changedAgentId?: string) => HotReloadResult;
-  boxManager: BoxManager;
-  scheduler: AutomationScheduler;
-  connectors: ConnectorsManager;
-  oauth?: OAuthPkceManager;
-  composio?: ComposioGatewayManager;
-  cuaRelay: CuaRelay;
-  updates?: HostUpdatesService;
-  boxUpdater?: BoxUpdaterService;
-  tailcat?: TailcatNetworkService;
-  bootId?: string;
-  attachments?: AttachmentService;
-  origin?: string;
-  webDistDir?: string;
-  fetchImpl?: FetchLike;
-}
-
 
 const AUTH_ADMIN_SUB_ROUTERS: Array<(ctx: AdminRouteContext) => Promise<boolean>> = [
   handleAdminUsersDevicesRoutes,

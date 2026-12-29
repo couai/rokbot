@@ -31,7 +31,7 @@
 > **3 Ways to Try Right Now**
 > - 🌐 **Live Interactive Demo**: Zero-install preview at [rokbot.cosfoc.com](https://rokbot.cosfoc.com)
 > - ⚡ **Zero-Clone Full-Screen TUI**: `npx rokbot` (zero deps — setup, models, bots, box modes & Tailcat)
-> - 🐳 **One-Command Docker Compose**: `cd box && docker compose up -d --build` (Host + Linux sandbox)
+> - 🐳 **One-Command Docker Compose**: `cd box && docker compose pull && docker compose up -d` (prebuilt GHCR images; use `docker compose up -d --build` to build from source)
 
 ---
 
@@ -164,6 +164,10 @@ npx rokbot init --mode docker --box-mode local --start   # Full Container Box vi
 ### Option 2: Docker Compose (Host + Box)
 
 ```bash
+# Prebuilt multi-arch images from GHCR (fastest, recommended)
+cd box && docker compose pull && docker compose up -d
+
+# Or build Host & Box locally from source (no manual pnpm build required)
 cd box && docker compose up -d --build
 ```
 

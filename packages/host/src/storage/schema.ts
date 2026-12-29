@@ -1067,6 +1067,7 @@ export function openSqlite(dbPath: string): Database.Database {
       request_id TEXT NOT NULL,
       file_path TEXT NOT NULL,
       existed INTEGER NOT NULL,
+      workspace_only INTEGER NOT NULL DEFAULT 0,
       before_content_b64 TEXT,
       before_sha256 TEXT,
       after_sha256 TEXT,
@@ -1143,6 +1144,7 @@ export function openSqlite(dbPath: string): Database.Database {
   } catch {
     // FTS5 unavailable in this SQLite build; HybridMemoryEngine falls back to bigram+substring scoring.
   }
+  ensureColumn(db, 'turn_file_snapshots', 'workspace_only', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'memory_items', 'category', "TEXT NOT NULL DEFAULT 'fact'");
   ensureColumn(db, 'memory_items', 'status', "TEXT NOT NULL DEFAULT 'active'");
   ensureColumn(db, 'memory_items', 'confidence', 'REAL NOT NULL DEFAULT 1.0');

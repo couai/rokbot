@@ -1,5 +1,6 @@
 import { stat } from 'node:fs/promises';
 import { BoxdClient, type BoxClientLike } from '../../box/client.js';
+import { compactUiTreePayload } from '../../box/compact-ui-tree.js';
 import { HostLocalBoxClient } from '../../box/host-local-box.js';
 import { sha256Hex } from '../../util/ids.js';
 import { resolveNormalizedCoordinates } from '../computer-tools.js';
@@ -20,6 +21,8 @@ export async function saveScreenAttachment(
   fileName: string,
   shot: ScreenFrame,
   caption?: string,
+  // Only the in-process Host executor can supply the precomputed digest.
+  hostDigest?: string,
 ) {
   let cache = lastScreens.get(runner);
   if (!cache) {
@@ -27,7 +30,7 @@ export async function saveScreenAttachment(
     lastScreens.set(runner, cache);
   }
   const key = JSON.stringify([userId, convId, ...scope]);
-  const digest = sha256Hex(shot.bytes);
+  const digest = hostDigest ?? sha256Hex(shot.bytes);
   const screenHash = digest.slice(0, 16);
   const previous = cache.get(key);
   if (
@@ -346,10 +349,10 @@ export async function executeBoxGuiAction(runner: ToolRunnerAccess, client: BoxC
     }
     case 'ui_tree':
       return {
-        output: await client.windowAction('/v1/ui_tree', {
+        output: compactUiTreePayload(await client.windowAction('/v1/ui_tree', {
           ...(typeof args.maxDepth === 'number' ? { maxDepth: args.maxDepth } : {}),
           ...(typeof args.maxNodes === 'number' ? { maxNodes: args.maxNodes } : {}),
-        }),
+        })),
       };
     case 'launch_app':
       return await maybeCaptureSingle({

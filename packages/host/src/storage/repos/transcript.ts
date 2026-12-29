@@ -1,17 +1,28 @@
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import { uuid } from '../../util/ids.js';
-import type { HostDatabase } from '../db.js';
 import type { AgentRecord, SearchHitRow, CompactionArchiveRestoreReport } from '../db-types.js';
 import { isChatEntry, extractBotReplyPreview, isVisibleBotChatEntry, safeJsonParse, sanitizeTranscriptEntryForRead } from '../db-helpers.js';
+import type { BoundOperation, SqliteStore, AgentRecords } from './context.js';
+import type { SearchIndex } from '../search.js';
 
-export function nextSeq(self: HostDatabase, agentId: string): number {
+interface TranscriptStore extends SqliteStore, AgentRecords {
+  readonly search: SearchIndex;
+  getLatestActiveCompaction: BoundOperation<typeof getLatestActiveCompaction>;
+  getTranscriptEntry: BoundOperation<typeof getTranscriptEntry>;
+  getTranscriptTail: BoundOperation<typeof getTranscriptTail>;
+  markBranchedAfterReturningIds: BoundOperation<typeof markBranchedAfterReturningIds>;
+  markBranchedFromSeq: BoundOperation<typeof markBranchedFromSeq>;
+  nextSeq: BoundOperation<typeof nextSeq>;
+}
+
+export function nextSeq(self: TranscriptStore, agentId: string): number {
   const row = self.db
     .prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM transcript_entries WHERE agent_id = ?')
     .get(agentId) as { m: number };
   return row.m + 1;
 }
 
-export function getLatestVisibleBotEntryTimestampMsAfterSeq(self: HostDatabase, agentId: string, afterSeq: number): number | null {
+export function getLatestVisibleBotEntryTimestampMsAfterSeq(self: TranscriptStore, agentId: string, afterSeq: number): number | null {
   const rows = self.db
     .prepare(
       `SELECT payload_json, timestamp_ms FROM transcript_entries
@@ -30,7 +41,7 @@ export function getLatestVisibleBotEntryTimestampMsAfterSeq(self: HostDatabase, 
   return null;
 }
 
-export function getLatestVisibleBotReplyAfterSeq(self: HostDatabase, agentId: string, afterSeq: number): { timestampMs: number; preview: string } | null {
+export function getLatestVisibleBotReplyAfterSeq(self: TranscriptStore, agentId: string, afterSeq: number): { timestampMs: number; preview: string } | null {
   const rows = self.db
     .prepare(
       `SELECT payload_json, timestamp_ms FROM transcript_entries
@@ -53,7 +64,7 @@ export function getLatestVisibleBotReplyAfterSeq(self: HostDatabase, agentId: st
   return null;
 }
 
-export function listBotPostsAfterSeq(self: HostDatabase, agentId: string, afterSeq: number): Array<{ authorId: string | null; text: string }> {
+export function listBotPostsAfterSeq(self: TranscriptStore, agentId: string, afterSeq: number): Array<{ authorId: string | null; text: string }> {
   const rows = self.db
     .prepare(
       `SELECT payload_json FROM transcript_entries
@@ -69,7 +80,7 @@ export function listBotPostsAfterSeq(self: HostDatabase, agentId: string, afterS
   });
 }
 
-export function appendTranscriptEntry(self: HostDatabase, agentId: string, entry: TolerantTranscriptEntry): TolerantTranscriptEntry {
+export function appendTranscriptEntry(self: TranscriptStore, agentId: string, entry: TolerantTranscriptEntry): TolerantTranscriptEntry {
   const tx = self.db.transaction(() => {
     const seq = typeof entry.seq === 'number' && entry.seq > 0 ? entry.seq : self.nextSeq(agentId);
     const ts = typeof entry.timestampMs === 'number' ? entry.timestampMs : Date.now();
@@ -107,7 +118,7 @@ export function appendTranscriptEntry(self: HostDatabase, agentId: string, entry
   return tx();
 }
 
-export function updateTranscriptEntry(self: HostDatabase, agentId: string, entry: TolerantTranscriptEntry, opts?: { skipSearchIndex?: boolean; knownSeq?: number; knownTimestampMs?: number }): TolerantTranscriptEntry {
+export function updateTranscriptEntry(self: TranscriptStore, agentId: string, entry: TolerantTranscriptEntry, opts?: { skipSearchIndex?: boolean; knownSeq?: number; knownTimestampMs?: number }): TolerantTranscriptEntry {
   const id = String(entry.id);
   const hasSeq = typeof entry.seq === 'number' || typeof opts?.knownSeq === 'number';
   const hasTs = typeof entry.timestampMs === 'number' || typeof opts?.knownTimestampMs === 'number';
@@ -144,14 +155,14 @@ export function updateTranscriptEntry(self: HostDatabase, agentId: string, entry
   return full;
 }
 
-export function getTranscriptEntry(self: HostDatabase, agentId: string, entryId: string): TolerantTranscriptEntry | null {
+export function getTranscriptEntry(self: TranscriptStore, agentId: string, entryId: string): TolerantTranscriptEntry | null {
   const r = self.db
     .prepare('SELECT payload_json FROM transcript_entries WHERE agent_id = ? AND id = ?')
     .get(agentId, entryId) as { payload_json: string } | undefined;
   return r ? safeJsonParse<TolerantTranscriptEntry | null>(r.payload_json, null) : null;
 }
 
-export function getTranscriptTail(self: HostDatabase, agentId: string, beforeSeq?: number, limit = 500): { entries: TolerantTranscriptEntry[]; nextBeforeSeq?: number } {
+export function getTranscriptTail(self: TranscriptStore, agentId: string, beforeSeq?: number, limit = 500): { entries: TolerantTranscriptEntry[]; nextBeforeSeq?: number } {
   const capped = Math.max(1, Math.min(5000, limit));
   const rows =
     beforeSeq !== undefined
@@ -174,7 +185,7 @@ export function getTranscriptTail(self: HostDatabase, agentId: string, beforeSeq
   return nextBeforeSeq !== undefined ? { entries, nextBeforeSeq } : { entries };
 }
 
-export function getPromptBaseline(self: HostDatabase, cacheKey: string): {
+export function getPromptBaseline(self: TranscriptStore, cacheKey: string): {
     cacheKey: string;
     agentId: string;
     staticDigest: string;
@@ -200,7 +211,7 @@ export function getPromptBaseline(self: HostDatabase, cacheKey: string): {
   };
 }
 
-export function upsertPromptBaseline(self: HostDatabase, row: {
+export function upsertPromptBaseline(self: TranscriptStore, row: {
     cacheKey: string;
     agentId: string;
     staticDigest: string;
@@ -237,11 +248,11 @@ export function upsertPromptBaseline(self: HostDatabase, row: {
     );
 }
 
-export function clearPromptBaselines(self: HostDatabase, agentId: string): void {
+export function clearPromptBaselines(self: TranscriptStore, agentId: string): void {
   self.db.prepare('DELETE FROM prompt_baselines WHERE agent_id = ?').run(agentId);
 }
 
-export function clearPromptBaselinesForUser(self: HostDatabase, userId: string): void {
+export function clearPromptBaselinesForUser(self: TranscriptStore, userId: string): void {
   try {
     self.db
       .prepare('DELETE FROM prompt_baselines WHERE agent_id IN (SELECT id FROM agents WHERE owner_user_id = ?)')
@@ -251,7 +262,7 @@ export function clearPromptBaselinesForUser(self: HostDatabase, userId: string):
   }
 }
 
-export function getLatestActiveCompaction(self: HostDatabase, agentId: string): { seq: number; id: string; summary: string; compactedThroughSeq?: number; timestampMs?: number } | null {
+export function getLatestActiveCompaction(self: TranscriptStore, agentId: string): { seq: number; id: string; summary: string; compactedThroughSeq?: number; timestampMs?: number } | null {
   const row = self.db
     .prepare(
       "SELECT seq, id, timestamp_ms, payload_json FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND kind = 'context-compaction' ORDER BY seq DESC LIMIT 1",
@@ -273,7 +284,7 @@ export function getLatestActiveCompaction(self: HostDatabase, agentId: string): 
   };
 }
 
-export function getActiveTranscriptAfterSeq(self: HostDatabase, agentId: string, afterSeq: number, limit = 200, opts?: { windowStride?: number; excludeTurnMarkers?: boolean }): TolerantTranscriptEntry[] {
+export function getActiveTranscriptAfterSeq(self: TranscriptStore, agentId: string, afterSeq: number, limit = 200, opts?: { windowStride?: number; excludeTurnMarkers?: boolean }): TolerantTranscriptEntry[] {
   const capped = Math.max(1, Math.min(5000, limit));
   const kindFilter = opts?.excludeTurnMarkers
     ? "kind NOT IN ('reasoning', 'thinking', 'context-compaction', 'turn-started', 'turn-ended')"
@@ -300,7 +311,7 @@ export function getActiveTranscriptAfterSeq(self: HostDatabase, agentId: string,
   return rows.map((r) => JSON.parse(r.payload_json) as TolerantTranscriptEntry);
 }
 
-export function getTranscriptWindowForDisplay(self: HostDatabase, agentId: string, beforeSeq?: number, limit = 80): { entries: TolerantTranscriptEntry[]; nextBeforeSeq?: number } {
+export function getTranscriptWindowForDisplay(self: TranscriptStore, agentId: string, beforeSeq?: number, limit = 80): { entries: TolerantTranscriptEntry[]; nextBeforeSeq?: number } {
   const capped = Math.max(1, Math.min(500, limit));
   const hasBefore = beforeSeq !== undefined;
   const visWhere =
@@ -411,7 +422,7 @@ export function getTranscriptWindowForDisplay(self: HostDatabase, agentId: strin
   return nextBeforeSeq !== undefined ? { entries, nextBeforeSeq } : { entries };
 }
 
-export function getAgentExchange(self: HostDatabase, agentId: string, peerAgentId: string, limit = 100): TolerantTranscriptEntry[] {
+export function getAgentExchange(self: TranscriptStore, agentId: string, peerAgentId: string, limit = 100): TolerantTranscriptEntry[] {
   const capped = Math.max(1, Math.min(500, Math.floor(limit)));
   const rows = self.db
     .prepare(
@@ -434,7 +445,7 @@ export function getAgentExchange(self: HostDatabase, agentId: string, peerAgentI
   return matches.slice(-capped);
 }
 
-export function deleteTranscriptEntries(self: HostDatabase, agentId: string, ids: string[]): string[] {
+export function deleteTranscriptEntries(self: TranscriptStore, agentId: string, ids: string[]): string[] {
   const deleted: string[] = [];
   const tx = self.db.transaction(() => {
     const del = self.db.prepare('DELETE FROM transcript_entries WHERE agent_id = ? AND id = ?');
@@ -454,25 +465,25 @@ export function deleteTranscriptEntries(self: HostDatabase, agentId: string, ids
   return deleted;
 }
 
-export function countTranscriptEntries(self: HostDatabase, agentId: string): number {
+export function countTranscriptEntries(self: TranscriptStore, agentId: string): number {
   const row = self.db
     .prepare('SELECT COUNT(*) AS c FROM transcript_entries WHERE agent_id = ?')
     .get(agentId) as { c: number };
   return row.c;
 }
 
-export function markBranchedAfter(self: HostDatabase, agentId: string, toEntryId: string): boolean {
+export function markBranchedAfter(self: TranscriptStore, agentId: string, toEntryId: string): boolean {
   return self.markBranchedAfterReturningIds(agentId, toEntryId).ok;
 }
 
-export function markBranchedAfterReturningIds(self: HostDatabase, agentId: string, toEntryId: string): { ok: boolean; branchedIds: string[] } {
+export function markBranchedAfterReturningIds(self: TranscriptStore, agentId: string, toEntryId: string): { ok: boolean; branchedIds: string[] } {
   const target = self.getTranscriptEntry(agentId, toEntryId);
   if (!target || typeof target.seq !== 'number') return { ok: false, branchedIds: [] };
   const branchedIds = self.markBranchedFromSeq(agentId, target.seq + 1);
   return { ok: true, branchedIds };
 }
 
-export function markBranchedFromSeq(self: HostDatabase, agentId: string, minSeq: number, compactionBoundarySeq?: number): string[] {
+export function markBranchedFromSeq(self: TranscriptStore, agentId: string, minSeq: number, compactionBoundarySeq?: number): string[] {
   const compactionBoundary = compactionBoundarySeq ?? minSeq;
   const rows = self.db
     .prepare(
@@ -516,7 +527,7 @@ export function markBranchedFromSeq(self: HostDatabase, agentId: string, minSeq:
   return ids;
 }
 
-export function restoreCompactionArchivedEntries(self: HostDatabase): CompactionArchiveRestoreReport {
+export function restoreCompactionArchivedEntries(self: TranscriptStore): CompactionArchiveRestoreReport {
   const report: CompactionArchiveRestoreReport = {
     examinedAgents: 0,
     restoredEntries: 0,
@@ -591,7 +602,7 @@ export function restoreCompactionArchivedEntries(self: HostDatabase): Compaction
   return report;
 }
 
-function supersededTranscriptSeqRanges(self: HostDatabase, agentId: string): Array<[number, number]> {
+function supersededTranscriptSeqRanges(self: TranscriptStore, agentId: string): Array<[number, number]> {
   type Row = { seq: number; payload: Record<string, unknown> };
   const rows = (
     self.db
@@ -680,7 +691,7 @@ function supersededTranscriptSeqRanges(self: HostDatabase, agentId: string): Arr
   return merged;
 }
 
-export function expirePendingApprovalsForEntries(self: HostDatabase, agentId: string, entryIds: string[]): number {
+export function expirePendingApprovalsForEntries(self: TranscriptStore, agentId: string, entryIds: string[]): number {
   if (entryIds.length === 0) return 0;
   const now = Date.now();
   let changed = 0;
@@ -696,7 +707,7 @@ export function expirePendingApprovalsForEntries(self: HostDatabase, agentId: st
   return changed;
 }
 
-export function recomputeLastActivityAt(self: HostDatabase, agentId: string): AgentRecord | null {
+export function recomputeLastActivityAt(self: TranscriptStore, agentId: string): AgentRecord | null {
   const rec = self.getAgentRecord(agentId);
   if (!rec) return null;
   const tail = self.getTranscriptTail(agentId, undefined, 200).entries;
@@ -706,7 +717,7 @@ export function recomputeLastActivityAt(self: HostDatabase, agentId: string): Ag
   return self.updateAgentFields(agentId, { lastActivityAtMs: nextActivity });
 }
 
-export function searchTranscriptEntries(self: HostDatabase, params: {
+export function searchTranscriptEntries(self: TranscriptStore, params: {
     agents: AgentRecord[];
     query: string;
     limit: number;
@@ -727,7 +738,7 @@ export function searchTranscriptEntries(self: HostDatabase, params: {
   });
 }
 
-export function searchMediaEntries(self: HostDatabase, params: {
+export function searchMediaEntries(self: TranscriptStore, params: {
     allowedAgentIds: string[];
     query?: string;
     kinds?: Set<string> | null;
@@ -737,7 +748,7 @@ export function searchMediaEntries(self: HostDatabase, params: {
   return self.search.searchMedia(params);
 }
 
-export function listCanvasAnnotations(self: HostDatabase, canvasId: string): Array<{
+export function listCanvasAnnotations(self: TranscriptStore, canvasId: string): Array<{
     id: string;
     canvasId: string;
     userId: string;
@@ -764,7 +775,7 @@ export function listCanvasAnnotations(self: HostDatabase, canvasId: string): Arr
   }));
 }
 
-export function createCanvasAnnotation(self: HostDatabase, input: {
+export function createCanvasAnnotation(self: TranscriptStore, input: {
     canvasId: string;
     userId: string;
     xPct: number;
@@ -797,7 +808,7 @@ export function createCanvasAnnotation(self: HostDatabase, input: {
   };
 }
 
-export function updateCanvasAnnotationStatus(self: HostDatabase, canvasId: string, annotationId: string, status: 'open' | 'resolved') {
+export function updateCanvasAnnotationStatus(self: TranscriptStore, canvasId: string, annotationId: string, status: 'open' | 'resolved') {
   const res = self.db
     .prepare('UPDATE canvas_annotations SET status = ? WHERE canvas_id = ? AND id = ?')
     .run(status, canvasId, annotationId);
@@ -819,14 +830,14 @@ export function updateCanvasAnnotationStatus(self: HostDatabase, canvasId: strin
   };
 }
 
-export function deleteCanvasAnnotation(self: HostDatabase, canvasId: string, annotationId: string): boolean {
+export function deleteCanvasAnnotation(self: TranscriptStore, canvasId: string, annotationId: string): boolean {
   const res = self.db
     .prepare('DELETE FROM canvas_annotations WHERE canvas_id = ? AND id = ?')
     .run(canvasId, annotationId);
   return res.changes > 0;
 }
 
-export function clearTranscript(self: HostDatabase, agentId: string): void {
+export function clearTranscript(self: TranscriptStore, agentId: string): void {
   self.db.prepare('DELETE FROM transcript_entries WHERE agent_id = ?').run(agentId);
   self.search.removeAgent(agentId);
   try {

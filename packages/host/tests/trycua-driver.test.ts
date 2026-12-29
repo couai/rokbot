@@ -172,6 +172,32 @@ describe('trycua-driver integration (host)', () => {
     }
   });
 
+  it('compacts structured AX arrays while preserving opaque driver output and image sanitization', async () => {
+    const structuredContent = {
+      ui_tree: [{ role: 'AXGroup' }, { role: 'AXButton', id: 3, title: '   Save  ' }] as unknown,
+      screenshotBase64: 'duplicate', screen_width: 1440,
+    };
+    const client = new TryCuaDriverClient('/fake/cua-driver', {
+      spawnImpl: createFakeMcpSpawn((msg, _args, reply) => {
+        if (msg.id === undefined) return;
+        const result = msg.method === 'tools/call' ? { structuredContent } : { tools: [{ name: 'get_window_state' }] };
+        reply({ jsonrpc: '2.0', id: msg.id, result });
+      }),
+    });
+    try {
+      const res = await client.callTool('get_window_state', {});
+      expect(res.structured).toMatchObject({
+        ui_tree: [{ role: 'AXButton', id: 3, title: 'Save' }], rawNodeCount: 2, prunedNodes: 1,
+      });
+      expect(res.structured).not.toHaveProperty('screenshotBase64');
+      structuredContent.ui_tree = 'opaque AX representation';
+      const opaque = await client.callTool('get_window_state', {});
+      expect(opaque.structured).toEqual({ ui_tree: 'opaque AX representation', screen_width: 1440 });
+    } finally {
+      client.dispose();
+    }
+  });
+
   it('HostCuaExecutor executes cua_driver_call and rejects blocked tools', async () => {
     const executor = new HostCuaExecutor({ osDriver: makeFakeOsDriver(true) });
     expect(executor.hasTryCuaDriver()).toBe(true);

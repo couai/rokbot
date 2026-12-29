@@ -30,7 +30,7 @@
 > **3 种方式立刻体验**
 > - 🌐 **零安装在线演示**：[rokbot.cosfoc.com](https://rokbot.cosfoc.com) 直接体验真实桌面端与移动端工作台
 > - ⚡ **一行命令全屏 TUI**：`npx rokbot`（零依赖，向导式管理部署、模型、Bot、Box 模式与 Tailcat）
-> - 🐳 **Docker Compose 一键部署**：`cd box && docker compose up -d --build`（Host + Linux 桌面沙箱）
+> - 🐳 **Docker Compose 一键部署**：`cd box && docker compose pull && docker compose up -d`（预构建 GHCR 镜像；源码本地构建请使用 `docker compose up -d --build`）
 
 ---
 
@@ -163,6 +163,10 @@ npx rokbot init --mode docker --box-mode local --start   # Docker 全功能容�
 ### 方式二：Docker Compose 一键部署（Host + Box）
 
 ```bash
+# 使用 GHCR 预构建多架构镜像（最快，推荐）
+cd box && docker compose pull && docker compose up -d
+
+# 或直接从当前源码本地构建（无需预先手动执行 pnpm build）
 cd box && docker compose up -d --build
 ```
 

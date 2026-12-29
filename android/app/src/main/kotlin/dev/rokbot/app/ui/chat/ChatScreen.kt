@@ -1823,8 +1823,13 @@ fun ChatScreen(
         }
         if (draft != null) {
             textValue = TextFieldValue(draft.text, TextRange(draft.text.length))
-            if (!draft.quoteEntryId.isNullOrBlank() && !draft.quoteExcerpt.isNullOrBlank()) {
-                quoteState = QuoteState(draft.quoteEntryId, draft.quoteExcerpt)
+            if (!draft.quoteEntryId.isNullOrBlank()) {
+                val resolvedExcerpt = draft.quoteExcerpt?.takeIf { it.isNotBlank() }
+                    ?: repository.chatState.value.normalizedItems
+                        .firstOrNull { it.entryId == draft.quoteEntryId }
+                        ?.let { extractItemCopyText(it).lineSequence().firstOrNull { l -> l.isNotBlank() }?.take(120) }
+                    ?: trZh(isZh, "引用消息", "Quoted message")
+                quoteState = QuoteState(draft.quoteEntryId, resolvedExcerpt)
             }
             decodedAttachments.forEach { da ->
                 composerAttachments.add(

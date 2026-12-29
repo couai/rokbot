@@ -9,13 +9,23 @@ import { classifyAgentGroup, isAgentActivelyViewed, useRosterStore } from './ros
 import { sanitizeDiskPressure, useSessionStore } from './session-store';
 import { useUiStore } from './ui-store';
 
+export const INITIAL_CONNECT_GRACE_MS = 2_500;
+
 let activeUnsub: Unsub | null = null;
 let resumeUnsub: Unsub | null = null;
 let focusCleanup: (() => void) | null = null;
 let storeUnsubRoster: (() => void) | null = null;
 let storeUnsubSession: (() => void) | null = null;
+let initialConnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
 let lastMarkReadSentAt = 0;
 let activeIncomingCallWebNotif: { callId: string; notif: Notification } | null = null;
+
+function clearInitialConnectGraceTimer(): void {
+  if (initialConnectGraceTimer) {
+    clearTimeout(initialConnectGraceTimer);
+    initialConnectGraceTimer = null;
+  }
+}
 
 function closeIncomingCallWebNotif(callId?: string): void {
   if (!activeIncomingCallWebNotif) return;
@@ -125,16 +135,42 @@ export function isRealtimeSyncActive(): boolean {
   return activeUnsub !== null;
 }
 
-export function startRealtimeSync(): Unsub {
+export function startRealtimeSync(opts?: { isReconnect?: boolean }): Unsub {
   stopRealtimeSync();
 
-  let wasClosed = false;
+  let hasOpenedOnce = Boolean(opts?.isReconnect);
+  let wasClosed = Boolean(opts?.isReconnect);
+  let disposed = false;
   const streamStartedAtMs = Date.now();
 
   const unsub = api.transport.subscribeEvents({
     onConnection: (status) => {
       if (status.stream !== 'events') return;
-      useSessionStore.getState().setConnectionState(status.state);
+      const isRetry = typeof status.retryInMs === 'number' && status.retryInMs >= 0;
+      if (status.state === 'open') {
+        clearInitialConnectGraceTimer();
+        hasOpenedOnce = true;
+        useSessionStore.getState().setConnectionState('open');
+      } else if (status.state === 'connecting') {
+        if (!hasOpenedOnce && !isRetry) {
+          useSessionStore.getState().setConnectionState('connecting', { isInitialConnecting: true });
+          if (!initialConnectGraceTimer) {
+            initialConnectGraceTimer = setTimeout(() => {
+              initialConnectGraceTimer = null;
+              if (disposed || hasOpenedOnce) return;
+              if (useSessionStore.getState().connectionState === 'connecting') {
+                useSessionStore.getState().setConnectionState('connecting', { isInitialConnecting: false });
+              }
+            }, INITIAL_CONNECT_GRACE_MS);
+          }
+        } else {
+          clearInitialConnectGraceTimer();
+          useSessionStore.getState().setConnectionState('connecting', { isInitialConnecting: false });
+        }
+      } else {
+        clearInitialConnectGraceTimer();
+        useSessionStore.getState().setConnectionState(status.state);
+      }
       if (status.state === 'open') {
         // A live authenticated stream proves the session is real: a later 401 is a true expiry.
         useSessionStore.getState().markSessionActive();
@@ -174,7 +210,7 @@ export function startRealtimeSync(): Unsub {
           void useChatStore.getState().refreshTail(selected);
         }
         void useOutboxStore.getState().retryAllOnReconnect();
-      } else if (status.state === 'closed' || status.state === 'connecting') {
+      } else if (status.state === 'closed' || isRetry || (status.state === 'connecting' && hasOpenedOnce)) {
         wasClosed = true;
       }
     },
@@ -344,6 +380,8 @@ export function startRealtimeSync(): Unsub {
 
     onEvent: (env) => {
       if (useSessionStore.getState().connectionState !== 'open') {
+        hasOpenedOnce = true;
+        clearInitialConnectGraceTimer();
         useSessionStore.getState().setConnectionState('open');
         useSessionStore.getState().markSessionActive();
       }
@@ -813,13 +851,21 @@ export function startRealtimeSync(): Unsub {
     };
   }
 
-  activeUnsub = unsub;
-  return unsub;
+  const wrappedUnsub: Unsub = () => {
+    if (disposed) return;
+    disposed = true;
+    clearInitialConnectGraceTimer();
+    unsub();
+  };
+
+  activeUnsub = wrappedUnsub;
+  return wrappedUnsub;
 }
 
 export function stopRealtimeSync(): void {
   closeIncomingCallWebNotif();
   clearPendingRosterSyncs();
+  clearInitialConnectGraceTimer();
   lastBadgeCount = null;
   lastDocTitle = null;
   if (focusCleanup) {

@@ -5,16 +5,36 @@ import { newToken } from '../../util/ids.js';
 import { stripThinkTagBlocks } from '../../kernel/providers/think-tag-filter.js';
 import { hasVisibleText, stripInvisibleChars } from '../../util/silent-reply.js';
 import { uuid } from '../../util/ids.js';
-import type { HostDatabase } from '../db.js';
 import type { UserRole, AgentRecord } from '../db-types.js';
 import { normalizeAgentExecutionMode, normalizeAvatarStyle, formatTaskShortTitle, isChatEntry, extensionToKind, safeJsonParse, LEGACY_TASK_COUNTER_RE, pickLeadOpenTask } from '../db-helpers.js';
+import type { BoundOperation, SqliteStore, JsonScopes, ProgressHooks } from './context.js';
+import type { SearchIndex } from '../search.js';
+import type { deleteMemoryItemsForOwner } from './memory-v3.js';
+import type { listAgentTasks } from './tasks-habits-library.js';
+import type { getTranscriptTail } from './transcript.js';
+import type { getUserById } from './users-devices-quotas.js';
 
-export function getAgentRecord(self: HostDatabase, id: string): AgentRecord | null {
+interface AgentStore extends SqliteStore, JsonScopes, Pick<ProgressHooks, 'getLiveWorkersForAgent' | 'getLiveBackgroundJobsForAgent'> {
+  readonly search: Pick<SearchIndex, 'removeAgent'>;
+  readonly snapshotEpoch: number;
+  nextSnapshotSeq(): number;
+  deleteMemoryItemsForOwner: BoundOperation<typeof deleteMemoryItemsForOwner>;
+  getAgentRecord: BoundOperation<typeof getAgentRecord>;
+  getGroupMemberIds: BoundOperation<typeof getGroupMemberIds>;
+  getMainAgentId: BoundOperation<typeof getMainAgentId>;
+  getTranscriptTail: BoundOperation<typeof getTranscriptTail>;
+  getUserById: BoundOperation<typeof getUserById>;
+  listAgentTasks: BoundOperation<typeof listAgentTasks>;
+  listOwnedAgentRecords: BoundOperation<typeof listOwnedAgentRecords>;
+  signAvatarUrl: BoundOperation<typeof signAvatarUrl>;
+}
+
+export function getAgentRecord(self: AgentStore, id: string): AgentRecord | null {
   const r = self.db.prepare('SELECT * FROM agents WHERE id = ?').get(id) as Record<string, unknown> | undefined;
   return r ? mapAgentRecord(self, r) : null;
 }
 
-function getAvatarSecret(self: HostDatabase): string {
+function getAvatarSecret(self: AgentStore): string {
   const cur = self.getJsonScope<{ key?: string }>('avatar_ticket_secret', {});
   if (cur?.key && cur.key.length >= 16) return cur.key;
   const key = newToken();
@@ -22,14 +42,14 @@ function getAvatarSecret(self: HostDatabase): string {
   return key;
 }
 
-export function signAvatarUrl(self: HostDatabase, agentId: string, version: number | string): string {
+export function signAvatarUrl(self: AgentStore, agentId: string, version: number | string): string {
   return createHmac('sha256', getAvatarSecret(self))
     .update(`${agentId}|${String(version)}`)
     .digest('hex')
     .slice(0, 32);
 }
 
-export function verifyAvatarSig(self: HostDatabase, agentId: string, version: number | string | null | undefined, sig: string | null | undefined): boolean {
+export function verifyAvatarSig(self: AgentStore, agentId: string, version: number | string | null | undefined, sig: string | null | undefined): boolean {
   if (!sig || version === null || version === undefined || version === '') return false;
   const expected = self.signAvatarUrl(agentId, version);
   if (sig.length !== expected.length) return false;
@@ -40,7 +60,7 @@ export function verifyAvatarSig(self: HostDatabase, agentId: string, version: nu
   return diff === 0;
 }
 
-export function listOwnedAgentRecords(self: HostDatabase, userId: string): AgentRecord[] {
+export function listOwnedAgentRecords(self: AgentStore, userId: string): AgentRecord[] {
   if (!userId) return [];
   const rows = self.db
     .prepare('SELECT * FROM agents WHERE owner_user_id = ? ORDER BY updated_at_ms DESC')
@@ -48,7 +68,7 @@ export function listOwnedAgentRecords(self: HostDatabase, userId: string): Agent
   return rows.map((r) => mapAgentRecord(self, r));
 }
 
-export function listAllAgentRecords(self: HostDatabase, filter?: { ownerUserId?: string }): AgentRecord[] {
+export function listAllAgentRecords(self: AgentStore, filter?: { ownerUserId?: string }): AgentRecord[] {
   const rows = filter?.ownerUserId
     ? (self.db
         .prepare('SELECT * FROM agents WHERE owner_user_id = ? ORDER BY updated_at_ms DESC')
@@ -57,18 +77,18 @@ export function listAllAgentRecords(self: HostDatabase, filter?: { ownerUserId?:
   return rows.map((r) => mapAgentRecord(self, r));
 }
 
-export function listAgentRecordsForUser(self: HostDatabase, userId: string, _role: UserRole): AgentRecord[] {
+export function listAgentRecordsForUser(self: AgentStore, userId: string, _role: UserRole): AgentRecord[] {
   // Strictly owner-scoped: even admins cannot read other users' Bots.
   return self.listOwnedAgentRecords(userId);
 }
 
-export function canUserAccessAgent(self: HostDatabase, userId: string, _role: UserRole, agentId: string): AgentRecord | null {
+export function canUserAccessAgent(self: AgentStore, userId: string, _role: UserRole, agentId: string): AgentRecord | null {
   const rec = self.getAgentRecord(agentId);
   if (!rec) return null;
   return rec.ownerUserId === userId ? rec : null;
 }
 
-export function insertAgent(self: HostDatabase, rec: AgentRecord, memberIds: string[] = []): void {
+export function insertAgent(self: AgentStore, rec: AgentRecord, memberIds: string[] = []): void {
   const tx = self.db.transaction(() => {
     self.db
       .prepare(
@@ -121,7 +141,7 @@ export function insertAgent(self: HostDatabase, rec: AgentRecord, memberIds: str
   tx();
 }
 
-export function updateAgentFields(self: HostDatabase, id: string, patch: Partial<AgentRecord>): AgentRecord | null {
+export function updateAgentFields(self: AgentStore, id: string, patch: Partial<AgentRecord>): AgentRecord | null {
   const cur = self.getAgentRecord(id);
   if (!cur) return null;
   const next: AgentRecord = {
@@ -172,7 +192,7 @@ export function updateAgentFields(self: HostDatabase, id: string, patch: Partial
   return self.getAgentRecord(id);
 }
 
-export function setActiveAgent(self: HostDatabase, id: string): void {
+export function setActiveAgent(self: AgentStore, id: string): void {
   const tx = self.db.transaction(() => {
     const row = self.db.prepare('SELECT owner_user_id FROM agents WHERE id = ?').get(id) as
       | { owner_user_id?: string }
@@ -184,7 +204,7 @@ export function setActiveAgent(self: HostDatabase, id: string): void {
   tx();
 }
 
-export function deleteAgents(self: HostDatabase, ids: string[]): string[] {
+export function deleteAgents(self: AgentStore, ids: string[]): string[] {
   const deleted: string[] = [];
   const tx = self.db.transaction(() => {
     const del = self.db.prepare('DELETE FROM agents WHERE id = ?');
@@ -201,14 +221,14 @@ export function deleteAgents(self: HostDatabase, ids: string[]): string[] {
   return deleted;
 }
 
-export function getGroupMemberIds(self: HostDatabase, groupId: string): string[] {
+export function getGroupMemberIds(self: AgentStore, groupId: string): string[] {
   const rows = self.db
     .prepare('SELECT member_agent_id FROM group_members WHERE group_id = ? ORDER BY position ASC')
     .all(groupId) as { member_agent_id: string }[];
   return rows.map((r) => r.member_agent_id);
 }
 
-export function setGroupMembers(self: HostDatabase, groupId: string, memberIds: string[]): void {
+export function setGroupMembers(self: AgentStore, groupId: string, memberIds: string[]): void {
   const tx = self.db.transaction(() => {
     self.db.prepare('DELETE FROM group_members WHERE group_id = ?').run(groupId);
     const ins = self.db.prepare('INSERT INTO group_members (group_id, member_agent_id, position) VALUES (?, ?, ?)');
@@ -218,7 +238,7 @@ export function setGroupMembers(self: HostDatabase, groupId: string, memberIds: 
   tx();
 }
 
-export function toAgentSummary(self: HostDatabase, rec: AgentRecord, slimAvatar = false): AgentSummary {
+export function toAgentSummary(self: AgentStore, rec: AgentRecord, slimAvatar = false): AgentSummary {
   const tail = self.getTranscriptTail(rec.id, undefined, 48).entries;
   const chatEntries = tail.filter(isChatEntry);
   let newestChat = chatEntries.length > 0 ? chatEntries[chatEntries.length - 1]! : null;
@@ -491,7 +511,7 @@ export function toAgentSummary(self: HostDatabase, rec: AgentRecord, slimAvatar 
   };
 }
 
-export function getMainAgentId(self: HostDatabase, userId: string): string | null {
+export function getMainAgentId(self: AgentStore, userId: string): string | null {
   const row = self.db
     .prepare('SELECT settings_json FROM host_settings WHERE scope = ?')
     .get(`user:${userId}`) as { settings_json: string } | undefined;
@@ -502,7 +522,7 @@ export function getMainAgentId(self: HostDatabase, userId: string): string | nul
     : null;
 }
 
-export function setMainAgentId(self: HostDatabase, userId: string, agentId: string | null): void {
+export function setMainAgentId(self: AgentStore, userId: string, agentId: string | null): void {
   const now = Date.now();
   const row = self.db
     .prepare('SELECT settings_json FROM host_settings WHERE scope = ?')
@@ -516,7 +536,7 @@ export function setMainAgentId(self: HostDatabase, userId: string, agentId: stri
     .run(`user:${userId}`, JSON.stringify(cur), now);
 }
 
-export function listTrays(self: HostDatabase, userId: string) {
+export function listTrays(self: AgentStore, userId: string) {
   const rows = self.db
     .prepare('SELECT * FROM trays WHERE user_id = ? AND COALESCE(dismissed, 0) = 0 ORDER BY created_at_ms DESC')
     .all(userId) as Record<string, unknown>[];
@@ -536,7 +556,7 @@ export function listTrays(self: HostDatabase, userId: string) {
   }));
 }
 
-export function addTray(self: HostDatabase, params: {
+export function addTray(self: AgentStore, params: {
     userId: string;
     agentId?: string | null;
     category: string;
@@ -615,15 +635,15 @@ export function addTray(self: HostDatabase, params: {
   return id;
 }
 
-export function dismissTray(self: HostDatabase, userId: string, trayId: string): void {
+export function dismissTray(self: AgentStore, userId: string, trayId: string): void {
   self.db.prepare('UPDATE trays SET dismissed = 1 WHERE id = ? AND user_id = ?').run(trayId, userId);
 }
 
-export function clearTrays(self: HostDatabase, userId: string): void {
+export function clearTrays(self: AgentStore, userId: string): void {
   self.db.prepare('UPDATE trays SET dismissed = 1 WHERE user_id = ?').run(userId);
 }
 
-function mapAgentRecord(self: HostDatabase, r: Record<string, unknown>): AgentRecord {
+function mapAgentRecord(self: AgentStore, r: Record<string, unknown>): AgentRecord {
   return {
     id: String(r.id),
     ownerUserId: String(r.owner_user_id),

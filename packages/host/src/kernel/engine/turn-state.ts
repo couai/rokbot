@@ -111,6 +111,11 @@ export const LENGTH_REASONING_TRUNCATION_PROMPT =
 export const EMPTY_RESPONSE_NUDGE_PROMPT =
   '<system_reminder>Please continue. Respond to the user or make tool calls.</system_reminder>';
 
+export const DEFERRED_TOOL_EMPTY_RESPONSE_NUDGE_PROMPT =
+  '<system_reminder>Your previous step produced no visible reply and no tool call. ' +
+  'If you tried to call an on-demand/deferred tool whose schema is not yet loaded, the model gateway strips unloaded tool calls. ' +
+  'Call `ToolSearch({ names: ["..."] })` or `ToolSearch({ query: "..." })` first to load the tool schema, or reply directly to the user.</system_reminder>';
+
 /**
  * Dual-brain frontdesk empty-response recovery prompt. Strict gateways that silently strip
  * unoffered tool_calls return an empty body; explicitly restate the frontdesk tool boundary

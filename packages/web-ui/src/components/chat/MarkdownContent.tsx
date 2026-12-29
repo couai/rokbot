@@ -47,9 +47,8 @@ import {
   type ActivePluginDeepLinkRule,
 } from '@/lib/plugin-deeplink';
 import { usePluginRuntime } from '@/components/plugins/PluginSlotRenderer';
-import { resolveEffectiveTheme } from '@/lib/theme';
 import { useRosterStore } from '@/stores/roster-store';
-import { useSessionStore } from '@/stores/session-store';
+import { selectEffectiveTheme, useSessionStore } from '@/stores/session-store';
 import { useUiStore, type RightPanelTab, type SettingsAnchor } from '@/stores/ui-store';
 import { api } from '@/transport/api-client';
 import { Modal } from '@/components/common/Modal';
@@ -836,10 +835,10 @@ export function renderMermaidSvgMarkup(source: string, isDark: boolean): string 
 }
 
 const MermaidDiagramBlock: React.FC<{ code: string }> = ({ code }) => {
-  const appearance = useSessionStore((s) => s.appearance);
+  const effectiveTheme = useSessionStore(selectEffectiveTheme);
   const lang = useSessionStore((s) => s.lang);
   const openLightbox = useUiStore((s) => s.openLightbox);
-  const isDark = resolveEffectiveTheme(appearance) === 'dark';
+  const isDark = effectiveTheme === 'dark';
 
   const svgMarkup = useMemo(() => renderMermaidSvgMarkup(code, isDark), [code, isDark]);
   const svgDataUrl = useMemo(
@@ -886,9 +885,9 @@ const CodeBlock: React.FC<{
   streaming?: boolean;
   onReplyCode?: (snippet: string, language: string) => void;
 }> = React.memo(({ language, code, streaming = false, onReplyCode }) => {
-  const appearance = useSessionStore((s) => s.appearance);
+  const effectiveTheme = useSessionStore(selectEffectiveTheme);
   const lang = useSessionStore((s) => s.lang);
-  const theme = resolveEffectiveTheme(appearance) === 'dark' ? 'github-dark' : 'github-light';
+  const theme = effectiveTheme === 'dark' ? 'github-dark' : 'github-light';
   const meta = parseCodeFenceMeta(language);
   const normLang = meta.lang;
   const [highlightedHtml, setHighlightedHtml] = useState<string | null>(() =>

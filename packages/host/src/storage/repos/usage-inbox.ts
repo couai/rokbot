@@ -1,8 +1,12 @@
 import { uuid } from '../../util/ids.js';
-import type { HostDatabase } from '../db.js';
 import { safeJsonParse } from '../db-helpers.js';
+import type { BoundOperation, SqliteStore } from './context.js';
 
-export function recordUsage(self: HostDatabase, entry: {
+interface InboxStore extends SqliteStore {
+  createActivityItem: BoundOperation<typeof createActivityItem>;
+}
+
+export function recordUsage(self: InboxStore, entry: {
     id?: string;
     createdAtMs?: number;
     userId: string;
@@ -83,7 +87,7 @@ export function recordUsage(self: HostDatabase, entry: {
     );
 }
 
-export function getSubagentUsageTotals(self: HostDatabase, agentId: string): Map<
+export function getSubagentUsageTotals(self: InboxStore, agentId: string): Map<
     string,
     {
       totalTokens: number;
@@ -144,7 +148,7 @@ export function getSubagentUsageTotals(self: HostDatabase, agentId: string): Map
   return out;
 }
 
-export function createActivityItem(self: HostDatabase, params: {
+export function createActivityItem(self: InboxStore, params: {
     userId: string;
     agentId?: string | null;
     kind: string;
@@ -177,7 +181,7 @@ export function createActivityItem(self: HostDatabase, params: {
   };
 }
 
-export function upsertAutomationFailureActivity(self: HostDatabase, params: {
+export function upsertAutomationFailureActivity(self: InboxStore, params: {
     userId: string;
     agentId: string;
     automationId: string;
@@ -246,7 +250,7 @@ export function upsertAutomationFailureActivity(self: HostDatabase, params: {
   return { id: created.id, action: 'created' };
 }
 
-export function listActivityInbox(self: HostDatabase, userId: string, opts: { status?: string; unreadOnly?: boolean; agentId?: string; limit?: number } = {}) {
+export function listActivityInbox(self: InboxStore, userId: string, opts: { status?: string; unreadOnly?: boolean; agentId?: string; limit?: number } = {}) {
   const cap = Math.max(1, Math.min(200, opts.limit ?? 50));
   const where: string[] = ['user_id = ?'];
   const params: unknown[] = [userId];
@@ -280,7 +284,7 @@ export function listActivityInbox(self: HostDatabase, userId: string, opts: { st
   }));
 }
 
-export function markActivityRead(self: HostDatabase, userId: string, itemId?: string): number {
+export function markActivityRead(self: InboxStore, userId: string, itemId?: string): number {
   const now = Date.now();
   if (itemId) {
     return self.db
@@ -292,7 +296,7 @@ export function markActivityRead(self: HostDatabase, userId: string, itemId?: st
     .run(now, now, userId).changes;
 }
 
-export function resolveActivityItem(self: HostDatabase, userId: string, itemId: string, resolution?: string): boolean {
+export function resolveActivityItem(self: InboxStore, userId: string, itemId: string, resolution?: string): boolean {
   const now = Date.now();
   const row = self.db
     .prepare('SELECT payload_json FROM activity_inbox WHERE id = ? AND user_id = ?')
@@ -306,7 +310,7 @@ export function resolveActivityItem(self: HostDatabase, userId: string, itemId: 
   return true;
 }
 
-export function markAgentActivityRead(self: HostDatabase, userId: string, agentId: string, opts?: { includeApprovals?: boolean }): number {
+export function markAgentActivityRead(self: InboxStore, userId: string, agentId: string, opts?: { includeApprovals?: boolean }): number {
   const now = Date.now();
   if (opts?.includeApprovals) {
     return self.db
@@ -322,7 +326,7 @@ export function markAgentActivityRead(self: HostDatabase, userId: string, agentI
     .run(now, now, userId, agentId).changes;
 }
 
-export function resolveApprovalActivityItems(self: HostDatabase, userId: string, agentId: string, entryId?: string, resolution?: string): number {
+export function resolveApprovalActivityItems(self: InboxStore, userId: string, agentId: string, entryId?: string, resolution?: string): number {
   const now = Date.now();
   const rows = self.db
     .prepare(
@@ -346,7 +350,7 @@ export function resolveApprovalActivityItems(self: HostDatabase, userId: string,
   return updated;
 }
 
-export function reconcileStaleApprovalActivities(self: HostDatabase): number {
+export function reconcileStaleApprovalActivities(self: InboxStore): number {
   const now = Date.now();
   const rows = self.db
     .prepare("SELECT id, agent_id, payload_json FROM activity_inbox WHERE kind = 'approval-needed' AND status != 'resolved'")
@@ -377,7 +381,7 @@ export function reconcileStaleApprovalActivities(self: HostDatabase): number {
   return resolved;
 }
 
-export function setActivityItemState(self: HostDatabase, userId: string, itemId: string, state: 'unread' | 'read' | 'resolved', resolution?: string) {
+export function setActivityItemState(self: InboxStore, userId: string, itemId: string, state: 'unread' | 'read' | 'resolved', resolution?: string) {
   const now = Date.now();
   const row = self.db
     .prepare('SELECT * FROM activity_inbox WHERE id = ? AND user_id = ?')
@@ -421,7 +425,7 @@ export function setActivityItemState(self: HostDatabase, userId: string, itemId:
   };
 }
 
-export function recordSecurityAudit(self: HostDatabase, entry: {
+export function recordSecurityAudit(self: InboxStore, entry: {
     eventType: string;
     actorUserId?: string | null;
     actorDeviceId?: string | null;
@@ -453,7 +457,7 @@ export function recordSecurityAudit(self: HostDatabase, entry: {
   }
 }
 
-export function listSecurityAuditLogs(self: HostDatabase, limit = 100, eventType?: string): Array<{
+export function listSecurityAuditLogs(self: InboxStore, limit = 100, eventType?: string): Array<{
     id: string;
     eventType: string;
     actorUserId: string | null;

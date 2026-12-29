@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { RokBotSelect } from '@/components/common/RokBotSelect';
 import { bi, type Lang } from '@/lib/i18n';
-import { useSessionStore } from '@/stores/session-store';
+import { selectEffectiveTheme, useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
 import { getDesktopBridge, isMacDesktopFrameless, isWindowsDesktopOverlay } from '@/transport/desktop-bridge';
 import {
@@ -104,7 +104,7 @@ interface IframeTabPaneProps {
   prompt?: string;
   handoffId?: string;
   promptNonce?: number;
-  appearance: 'light' | 'dark' | 'system' | 'auto';
+  effectiveTheme: 'light' | 'dark';
   lang: Lang;
   reloadNonce: number;
 }
@@ -122,7 +122,7 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
   prompt,
   handoffId,
   promptNonce,
-  appearance,
+  effectiveTheme,
   lang,
   reloadNonce,
 }) => {
@@ -132,7 +132,6 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
   const [resolvedUrl, setResolvedUrl] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const effectiveTheme: 'light' | 'dark' = appearance === 'dark' ? 'dark' : 'light';
   const themeRef = useRef<'light' | 'dark'>(effectiveTheme);
   const langRef = useRef(lang);
   themeRef.current = effectiveTheme;
@@ -431,7 +430,7 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
 }) => {
   const isStandalone = Boolean(standaloneTabId);
   const lang = useSessionStore((s) => s.lang);
-  const appearance = useSessionStore((s) => s.appearance);
+  const effectiveTheme = useSessionStore(selectEffectiveTheme);
   const workspaceMode = useUiStore((s) => s.workspaceMode);
   const activeTabId = useUiStore((s) => s.activeWorkbenchTabId);
   const mountedTabs = useUiStore((s) => s.mountedWorkbenchTabs);
@@ -612,7 +611,7 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
       projectId: activeParams?.projectId,
       subPath: activeParams?.subPath,
       query: activeParams?.query,
-      theme: (appearance === 'dark' ? 'dark' : 'light') as 'light' | 'dark',
+      theme: effectiveTheme,
       lang: (lang === 'en' ? 'en' : 'zh') as 'en' | 'zh',
       machineId: effectiveMachineId,
     };
@@ -815,7 +814,7 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
             }}
             active={true}
             machineId={selectedWbMachineId || initialMachineId}
-            appearance={appearance}
+            effectiveTheme={effectiveTheme}
             lang={lang}
             reloadNonce={reloadCounter['coding-workbench'] ?? 0}
           />
@@ -833,7 +832,7 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
             }}
             active={true}
             machineId={selectedMachineId || initialMachineId}
-            appearance={appearance}
+            effectiveTheme={effectiveTheme}
             lang={lang}
             reloadNonce={reloadCounter['agy-remote'] ?? 0}
           />
@@ -942,7 +941,7 @@ export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
               prompt={params?.prompt}
               handoffId={params?.handoffId}
               promptNonce={params?.promptNonce}
-              appearance={appearance}
+              effectiveTheme={effectiveTheme}
               lang={lang}
               reloadNonce={nonce}
             />

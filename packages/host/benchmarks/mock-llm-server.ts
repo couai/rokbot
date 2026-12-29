@@ -153,7 +153,7 @@ function normalizeRequestMessages(body: RecordedChatRequestBody): RecordedChatMe
 }
 
 /** Ignore role, reasoning, tool arguments and usage frames when timing user-visible text. */
-function hasVisibleSseDelta(event: Record<string, unknown>, splitter: ThinkTagSplitter): boolean {
+export function hasVisibleSseDelta(event: Record<string, unknown>, splitter: ThinkTagSplitter): boolean {
   const visible = (value: unknown) =>
     typeof value === 'string' &&
     splitter.push(value).some((part) => part.type === 'text' && part.delta.trim().length > 0);

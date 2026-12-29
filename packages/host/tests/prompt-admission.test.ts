@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { HostHttpClient } from '@rokbot/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { publishJsonSnapshot } from '../src/kernel/engine/atomic-fs.js';
 import { PENDING_WORK_SCOPE } from '../src/kernel/turn-continuity.js';
 import { createHostServer, type HostServer } from '../src/server/app.js';
 
@@ -23,6 +24,40 @@ describe('atomic prompt admission', () => {
     vi.restoreAllMocks();
     await server.stop();
     fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('discards a staged snapshot superseded during the disk flush', async () => {
+    const target = path.join(dataDir, 'race.json');
+    fs.writeFileSync(target, '{}');
+    let checks = 0;
+    await publishJsonSnapshot(target, { stale: true }, () => ++checks === 1);
+    expect(checks).toBe(2);
+    expect(fs.readFileSync(target, 'utf8')).toBe('{}');
+    expect(fs.readdirSync(dataDir).filter(name => name.startsWith('.race.json.'))).toEqual([]);
+  });
+
+  it('coalesces admitted mirrors and never publishes stale work over a newer checkpoint', async () => {
+    const { db, kernel } = server;
+    const ledger = kernel.pendingWorkLedger;
+    const mirror = () => JSON.parse(fs.readFileSync(ledger.getMirrorPath()!, 'utf8'));
+    const admit = (prompt: string) => {
+      const staged = db.db.transaction(() => ledger.stageAdmittedTurn('main', userId, prompt, Date.now()))();
+      staged.commit();
+      return staged.key;
+    };
+    const first = admit('one');
+    const second = admit('two');
+    expect(db.getJsonScope(PENDING_WORK_SCOPE, null)).toMatchObject({ pending: [{ prompt: 'one' }, { prompt: 'two' }] });
+    await ledger.drainMirror();
+    expect(mirror()).toEqual(db.getJsonScope(PENDING_WORK_SCOPE, null));
+
+    const third = admit('three');
+    ledger.endTurn(first);
+    ledger.endTurn(second);
+    ledger.endTurn(third);
+    await ledger.drainMirror();
+    expect(mirror().pending).toEqual([]);
+    expect(fs.readdirSync(dataDir).filter(name => name.startsWith('.pending-work-handoff.'))).toEqual([]);
   });
 
   it.each(['transcript', 'pending', 'commit', 'ignored nonce', 'ignored transcript', 'ignored pending'])('rolls back a %s fault, then executes a retry exactly once', async (fault) => {

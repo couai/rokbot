@@ -1,0 +1,518 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { TolerantTranscriptEntry } from '@rokbot/protocol';
+import type { BoxManager } from '../box/client.js';
+import { mimeForFilename } from '../server/attachments.js';
+import type { HostDatabase } from '../storage/db.js';
+import { deferContextImages, MAX_CONTEXT_IMAGES, type ContextImageReference } from './engine/image-context.js';
+import { TOOL_SCREENSHOT_OBSERVATION_PREFIX } from './engine/index.js';
+import type { ChatMessage } from './providers/types.js';
+import type { ToolExecutionResult } from './tools.js';
+
+export interface AttachmentReader {
+  readImageDataUrl(rawPath: string, enforceImageMime?: boolean): { dataUrl: string };
+  readText(agentId: string, rawPath: string, maxBytes?: number): { text: string; truncated: boolean };
+  resolveAttachmentFile(agentId: string, rawPath: string): {
+    absPath: string;
+    size: number;
+    mtimeMs?: number;
+    ctimeMs?: number;
+    contentType: string;
+    name: string;
+  };
+  uploadSingle?(agentId: string, userId: string, filenameRaw: string, bytesBase64: string): { path: string };
+}
+
+export interface RawAttachmentRef {
+  path: string;
+  name?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+}
+
+export interface VisionFrame {
+  mimeType: string;
+  base64: string;
+  observationNote?: string;
+  screenUnchanged?: boolean;
+}
+
+const MAX_PROMPT_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_PROMPT_IMAGES_PER_TURN = MAX_CONTEXT_IMAGES;
+const MAX_PROMPT_TEXT_EXCERPT_BYTES = 32 * 1024;
+
+const MULTIMODAL_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const TEXT_ATTACHMENT_EXTS = new Set([
+  '.txt',
+  '.md',
+  '.markdown',
+  '.csv',
+  '.json',
+  '.yaml',
+  '.yml',
+  '.xml',
+  '.html',
+  '.css',
+  '.js',
+  '.ts',
+  '.tsx',
+  '.jsx',
+  '.py',
+  '.go',
+  '.rs',
+  '.kt',
+  '.swift',
+  '.java',
+  '.sh',
+  '.sql',
+  '.log',
+]);
+
+interface TurnAttachmentsDeps {
+  db: HostDatabase;
+  boxManager: BoxManager;
+  attachments: AttachmentReader | undefined;
+}
+
+/** Resolve user files, sync box paths, and feed deduplicated screenshots back to the model. */
+export class TurnAttachments {
+  private readonly boxAttachmentMap = new Map<string, Map<string, string>>();
+  private readonly boxHostDataAccessible = new Map<string, boolean>();
+  private readonly boxAttachmentSyncMeta = new Map<
+    string,
+    Map<string, { boxPath: string; size: number; mtimeMs: number }>
+  >();
+
+  constructor(private readonly deps: TurnAttachmentsDeps) {}
+
+  clear(agentId: string): void {
+    this.boxAttachmentMap.delete(agentId);
+    this.boxHostDataAccessible.delete(agentId);
+    this.boxAttachmentSyncMeta.delete(agentId);
+  }
+
+  extractInlineMessageAttachments(entry: Record<string, unknown>): RawAttachmentRef[] {
+    const refs: RawAttachmentRef[] = [];
+    if (Array.isArray(entry.attachments)) {
+      for (const item of entry.attachments) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const p =
+          typeof rec.path === 'string'
+            ? rec.path
+            : typeof rec.file_path === 'string'
+              ? rec.file_path
+              : typeof rec.filePath === 'string'
+                ? rec.filePath
+                : '';
+        if (!p) continue;
+        const name =
+          typeof rec.fileName === 'string'
+            ? rec.fileName
+            : typeof rec.file_name === 'string'
+              ? rec.file_name
+              : typeof rec.name === 'string'
+                ? rec.name
+                : undefined;
+        const mimeType =
+          typeof rec.mimeType === 'string'
+            ? rec.mimeType
+            : typeof rec.mime_type === 'string'
+              ? rec.mime_type
+              : typeof rec.contentType === 'string'
+                ? rec.contentType
+                : undefined;
+        const sizeBytes =
+          typeof rec.sizeBytes === 'number'
+            ? rec.sizeBytes
+            : typeof rec.size === 'number'
+              ? rec.size
+              : undefined;
+        refs.push({ path: p, name, mimeType, sizeBytes });
+      }
+    }
+    if (Array.isArray(entry.attachmentPaths)) {
+      const names = Array.isArray(entry.attachmentNames) ? entry.attachmentNames : [];
+      for (let idx = 0; idx < entry.attachmentPaths.length; idx++) {
+        const p = entry.attachmentPaths[idx];
+        if (typeof p !== 'string' || !p) continue;
+        const name = typeof names[idx] === 'string' ? (names[idx] as string) : undefined;
+        refs.push({ path: p, name });
+      }
+    }
+    return refs;
+  }
+
+  private resolveUserAttachments(
+    conversationAgentId: string,
+    refs: RawAttachmentRef[],
+    opts?: { skipImageLoad?: boolean; imageRefs?: ContextImageReference[] },
+  ): {
+    notes: string[];
+    images: { mimeType: string; base64: string }[];
+  } {
+    const notes: string[] = [];
+    const images: { mimeType: string; base64: string }[] = [];
+    const seenPaths = new Set<string>();
+
+    for (const ref of refs) {
+      const rawPath = ref.path.trim();
+      if (!rawPath || seenPaths.has(rawPath)) continue;
+      seenPaths.add(rawPath);
+
+      let resolvedAbsPath = rawPath;
+      let resolvedMtimeMs: number | undefined;
+      let resolvedCtimeMs: number | undefined;
+      let attachmentResolved = false;
+      let resolvedSize = typeof ref.sizeBytes === 'number' ? ref.sizeBytes : 0;
+      let resolvedName = (ref.name && ref.name.trim()) || path.basename(rawPath) || 'attachment';
+      let resolvedMime = (ref.mimeType && ref.mimeType.trim().toLowerCase()) || mimeForFilename(resolvedName);
+      if (resolvedMime === 'image/jpg') resolvedMime = 'image/jpeg';
+
+      if (this.deps.attachments) {
+        try {
+          const meta = this.deps.attachments.resolveAttachmentFile(conversationAgentId, rawPath);
+          resolvedAbsPath = meta.absPath;
+          resolvedMtimeMs = meta.mtimeMs;
+          resolvedCtimeMs = meta.ctimeMs;
+          attachmentResolved = true;
+          resolvedSize = meta.size;
+          if (!ref.name) resolvedName = meta.name;
+          if (!ref.mimeType || resolvedMime === 'application/octet-stream') {
+            resolvedMime = meta.contentType.toLowerCase();
+            if (resolvedMime === 'image/jpg') resolvedMime = 'image/jpeg';
+          }
+        } catch {
+          // Fall back to transcript metadata if attachment file is missing or external.
+        }
+      }
+
+      const promptPath = this.boxAttachmentMap.get(conversationAgentId)?.get(resolvedAbsPath) ?? resolvedAbsPath;
+
+      const ext = path.extname(resolvedName || resolvedAbsPath).toLowerCase();
+      const isSupportedImage =
+        MULTIMODAL_IMAGE_MIMES.has(resolvedMime) &&
+        resolvedSize <= MAX_PROMPT_IMAGE_BYTES &&
+        (opts?.imageRefs?.length ?? images.length) < MAX_PROMPT_IMAGES_PER_TURN;
+
+      if (isSupportedImage && this.deps.attachments && (!opts?.imageRefs || attachmentResolved)) {
+        if (opts?.imageRefs) {
+          opts.imageRefs.push({
+            path: resolvedAbsPath, mimeType: resolvedMime, sizeBytes: resolvedSize,
+            mtimeMs: resolvedMtimeMs, ctimeMs: resolvedCtimeMs,
+          });
+          notes.push(`[Attached image: "${resolvedName}" (${resolvedMime}, path: "${promptPath}")]`);
+          continue;
+        }
+        if (opts?.skipImageLoad) {
+          notes.push(
+            `[Earlier image omitted from context to reduce request size: "${resolvedName}" (path: "${promptPath}"); ask or re-read the file if needed.]`,
+          );
+          continue;
+        }
+        try {
+          const { dataUrl } = this.deps.attachments.readImageDataUrl(resolvedAbsPath, false);
+          const match = /^data:([^;]+);base64,(.+)$/.exec(dataUrl);
+          if (match) {
+            let mimeType = match[1]!.toLowerCase();
+            if (mimeType === 'image/jpg') mimeType = 'image/jpeg';
+            if (MULTIMODAL_IMAGE_MIMES.has(mimeType)) {
+              images.push({ mimeType, base64: match[2]! });
+              notes.push(`[Attached image: "${resolvedName}" (${mimeType}, path: "${promptPath}")]`);
+              continue;
+            }
+          }
+        } catch {
+          // Fall back to metadata manifest below.
+        }
+      }
+
+      const isOfficeDoc = ext === '.docx' || ext === '.xlsx' || ext === '.pptx';
+      const isTextLike =
+        TEXT_ATTACHMENT_EXTS.has(ext) ||
+        resolvedMime.startsWith('text/') ||
+        resolvedMime === 'application/json' ||
+        isOfficeDoc;
+
+      if (isTextLike && this.deps.attachments) {
+        try {
+          const { text, truncated } = this.deps.attachments.readText(
+            conversationAgentId,
+            resolvedAbsPath,
+            MAX_PROMPT_TEXT_EXCERPT_BYTES,
+          );
+          if (text.trim().length > 0 || !isOfficeDoc) {
+            const displayMime = resolvedMime === 'application/octet-stream' ? 'text/plain' : resolvedMime;
+            const header = `[Attached file: "${resolvedName}" (${displayMime}, ${resolvedSize} bytes, path: "${promptPath}")]`;
+            const body = `\`\`\`\n${text}\n\`\`\``;
+            notes.push(truncated ? `${header}\n${body}\n[truncated at 32 KiB]` : `${header}\n${body}`);
+            continue;
+          }
+        } catch {
+          // Fall back to metadata manifest below.
+        }
+      }
+
+      const streamUrl = `/local/attachments/stream?agentId=${encodeURIComponent(conversationAgentId)}&path=${encodeURIComponent(resolvedAbsPath)}`;
+      notes.push(
+        `[Attached media/file: name="${resolvedName}", mime="${resolvedMime}", sizeBytes=${resolvedSize}, workspacePath="${promptPath}", streamUrl="${streamUrl}"]`,
+      );
+    }
+
+    return { notes, images };
+  }
+
+  buildUserChatMessage(
+    conversationAgentId: string,
+    text: string,
+    refs: RawAttachmentRef[],
+    opts?: { skipImageLoad?: boolean; deferImageReads?: boolean },
+  ): ChatMessage {
+    if (refs.length === 0) {
+      return { role: 'user', content: text };
+    }
+    const imageRefs = opts?.deferImageReads ? [] as ContextImageReference[] : undefined;
+    const { notes, images } = this.resolveUserAttachments(conversationAgentId, refs, { ...opts, imageRefs });
+    const noteText = notes.join('\n\n');
+    const content = text && noteText ? `${text}\n\n${noteText}` : text || noteText;
+    if (imageRefs?.length) {
+      return deferContextImages(content, imageRefs, (ref) => this.readImageForVisionFeedback(ref));
+    }
+    return images.length > 0 ? { role: 'user', content, images } : { role: 'user', content };
+  }
+
+  async syncTurnAttachmentsToBox(
+    conversationAgentId: string,
+    tail: TolerantTranscriptEntry[],
+  ): Promise<Array<{ name: string; hostPath: string; boxPath: string }>> {
+    if (this.deps.boxManager.isBoxDisabledForAgent(conversationAgentId)) return [];
+    const client = this.deps.boxManager.getClientForAgent(conversationAgentId);
+    if (!client) return [];
+
+    if (process.env.ROKBOT_HOST_MEMORY_MOUNTS === '1') {
+      let hostDataMounted = this.boxHostDataAccessible.get(conversationAgentId);
+      if (hostDataMounted === undefined) {
+        try {
+          const st = await client.statFile(path.join(this.deps.db.agentsDir, conversationAgentId, 'attachments'));
+          hostDataMounted = st.exists !== false;
+        } catch {
+          hostDataMounted = false;
+        }
+        this.boxHostDataAccessible.set(conversationAgentId, hostDataMounted);
+      }
+      if (hostDataMounted) return [];
+    }
+
+    const refs: RawAttachmentRef[] = [];
+    for (let i = tail.length - 1; i >= 0; i--) {
+      const e = tail[i]!;
+      if (e.kind === 'user-attachment') {
+        const att = e as { file_path?: string; path?: string; file_name?: string; fileName?: string; name?: string };
+        const p = att.file_path ?? att.path ?? '';
+        if (p) refs.push({ path: p, name: att.file_name ?? att.fileName ?? att.name });
+      } else if (e.kind === 'message') {
+        const m = e as { role?: string } & Record<string, unknown>;
+        if (m.role === 'user') {
+          refs.push(...this.extractInlineMessageAttachments(m));
+        }
+      }
+    }
+    if (refs.length === 0) return [];
+
+    let map = this.boxAttachmentMap.get(conversationAgentId);
+    if (!map) {
+      map = new Map<string, string>();
+      this.boxAttachmentMap.set(conversationAgentId, map);
+    }
+    let syncMeta = this.boxAttachmentSyncMeta.get(conversationAgentId);
+    if (!syncMeta) {
+      syncMeta = new Map<string, { boxPath: string; size: number; mtimeMs: number }>();
+      this.boxAttachmentSyncMeta.set(conversationAgentId, syncMeta);
+    }
+    const boxScopeKey = `${this.deps.boxManager.getMode()}:${this.deps.boxManager.getDefaultEndpoint() ?? 'local'}`;
+
+    const synced: Array<{ name: string; hostPath: string; boxPath: string }> = [];
+    const seen = new Set<string>();
+    for (const ref of refs) {
+      const rawPath = ref.path.trim();
+      if (!rawPath || seen.has(rawPath)) continue;
+      seen.add(rawPath);
+      try {
+        const meta = this.deps.attachments
+          ? this.deps.attachments.resolveAttachmentFile(conversationAgentId, rawPath)
+          : { absPath: rawPath, size: fs.statSync(rawPath).size, name: ref.name || path.basename(rawPath) };
+        const displayName = ref.name || meta.name || path.basename(meta.absPath);
+        const safeBase = path.basename(displayName).replace(/[^A-Za-z0-9._-]/g, '_') || 'attachment.bin';
+        const ownerSeg = (this.deps.db.getAgentRecord(conversationAgentId)?.ownerUserId ?? 'shared').replace(/[^A-Za-z0-9._-]/g, '_');
+        const agentSeg = conversationAgentId.replace(/[^A-Za-z0-9._-]/g, '_');
+        const boxPath = `/workspace/u_${ownerSeg}/a_${agentSeg}/attachments/${safeBase}`;
+        const totalSize = meta.size;
+        let mtimeMs = 0;
+        try {
+          mtimeMs = fs.statSync(meta.absPath).mtimeMs;
+        } catch {
+          mtimeMs = 0;
+        }
+        const metaKey = `${boxScopeKey}:${meta.absPath}`;
+        const cachedSync = syncMeta.get(metaKey);
+        if (cachedSync && cachedSync.boxPath === boxPath && cachedSync.size === totalSize && cachedSync.mtimeMs === mtimeMs) {
+          map.set(meta.absPath, cachedSync.boxPath);
+          synced.push({ name: displayName, hostPath: meta.absPath, boxPath: cachedSync.boxPath });
+          continue;
+        }
+        if (totalSize <= 0) {
+          await client.writeFileChunk({
+            path: boxPath,
+            offset: 0,
+            data: '',
+            truncate: true,
+            mkdirs: true,
+            final: true,
+          });
+        } else {
+          const chunkSize = 1024 * 1024;
+          const chunkBuf = Buffer.allocUnsafe(chunkSize);
+          const fd = fs.openSync(meta.absPath, 'r');
+          try {
+            let offset = 0;
+            while (offset < totalSize) {
+              const toRead = Math.min(chunkSize, totalSize - offset);
+              const bytesRead = fs.readSync(fd, chunkBuf, 0, toRead, offset);
+              if (bytesRead <= 0) break;
+              const isFinal = offset + bytesRead >= totalSize;
+              await client.writeFileChunk({
+                path: boxPath,
+                offset,
+                data: chunkBuf.subarray(0, bytesRead).toString('base64'),
+                truncate: offset === 0,
+                mkdirs: offset === 0,
+                final: isFinal,
+              });
+              offset += bytesRead;
+            }
+          } finally {
+            fs.closeSync(fd);
+          }
+        }
+        syncMeta.set(metaKey, { boxPath, size: totalSize, mtimeMs });
+        map.set(meta.absPath, boxPath);
+        synced.push({ name: displayName, hostPath: meta.absPath, boxPath });
+      } catch {
+        // non-fatal if boxd is offline or attachment missing
+      }
+    }
+    return synced;
+  }
+
+  collectRecentTurnImages(
+    conversationAgentId: string,
+  ): Array<{ mimeType: string; base64: string }> {
+    const tail = this.deps.db.getTranscriptTail(conversationAgentId, undefined, 12).entries;
+    const refs: RawAttachmentRef[] = [];
+    for (let i = tail.length - 1; i >= 0; i--) {
+      const e = tail[i] as Record<string, unknown>;
+      if (e.kind === 'send-message') break;
+      if (e.kind === 'user-attachment') {
+        const p = typeof e.file_path === 'string' ? e.file_path : '';
+        if (p) {
+          refs.unshift({
+            path: p,
+            name: typeof e.file_name === 'string' ? e.file_name : undefined,
+          });
+        }
+      } else if (e.kind === 'message' && e.role === 'user') {
+        const inline = this.extractInlineMessageAttachments(e);
+        if (inline.length > 0) refs.unshift(...inline);
+      }
+    }
+    if (refs.length === 0) return [];
+    const { images } = this.resolveUserAttachments(conversationAgentId, refs);
+    return images.slice(-2);
+  }
+
+  collectVisionFrames(execRes: ToolExecutionResult): VisionFrame[] {
+    const out: VisionFrame[] = [];
+    const screenUnchanged = (execRes.output as { screenUnchanged?: boolean } | null)?.screenUnchanged === true;
+    const seenPaths = new Set<string>();
+    const candidates: Array<{
+      path: string;
+      mimeType: string;
+      sizeBytes?: number;
+      observationNote?: string;
+    }> = [];
+    if (Array.isArray(execRes.visionAttachments)) {
+      for (const ref of execRes.visionAttachments) {
+        candidates.push(ref);
+      }
+    }
+    if (execRes.imageAttachment) {
+      candidates.push(execRes.imageAttachment);
+    }
+    for (const ref of candidates) {
+      if (!ref?.path || seenPaths.has(ref.path)) continue;
+      seenPaths.add(ref.path);
+      const frame = this.readImageForVisionFeedback(ref);
+      if (frame) {
+        out.push({
+          ...frame,
+          ...(screenUnchanged ? { screenUnchanged } : {}),
+          ...(ref.observationNote ? { observationNote: ref.observationNote } : {}),
+        });
+      }
+    }
+    return out;
+  }
+
+  buildVisionObservationMessage(
+    frames: VisionFrame[],
+    sent: ChatMessage[],
+  ): ChatMessage | undefined {
+    // A cached file can outlive the model's context. Only omit a repeat if
+    // identical image bytes are still in the sent prompt or this tool batch.
+    if (frames.some((f) => f.screenUnchanged)) {
+      const last = sent.findLast((m) => m.role === 'user' && m.content.startsWith(TOOL_SCREENSHOT_OBSERVATION_PREFIX));
+      const previous = last?.role === 'user' ? last.images : undefined;
+      frames = frames.filter((f, i) => {
+        if (!f.screenUnchanged) return true;
+        const same = (img: VisionFrame) => img.mimeType === f.mimeType && img.base64 === f.base64;
+        return !previous?.some(same) && !frames.some((img, j) => j < i && same(img));
+      });
+      if (!frames.length) return undefined;
+    }
+    const notes = [...new Set(frames.map((f) => f.observationNote?.trim()).filter((n): n is string => Boolean(n)))];
+    const content =
+      notes.length > 0
+        ? `${TOOL_SCREENSHOT_OBSERVATION_PREFIX}\n${notes.join('\n')}`
+        : TOOL_SCREENSHOT_OBSERVATION_PREFIX;
+    return {
+      role: 'user',
+      content,
+      images: frames.map(({ mimeType, base64 }) => ({ mimeType, base64 })),
+    };
+  }
+
+  private readImageForVisionFeedback(imageAttachment: {
+    path: string;
+    mimeType: string;
+    sizeBytes?: number;
+  }): { mimeType: string; base64: string } | null {
+    if (!this.deps.attachments) return null;
+    let mime = (imageAttachment.mimeType || '').toLowerCase();
+    if (mime === 'image/jpg') mime = 'image/jpeg';
+    if (!MULTIMODAL_IMAGE_MIMES.has(mime)) return null;
+    if (typeof imageAttachment.sizeBytes === 'number' && imageAttachment.sizeBytes > MAX_PROMPT_IMAGE_BYTES) {
+      return null;
+    }
+    try {
+      const { dataUrl } = this.deps.attachments.readImageDataUrl(imageAttachment.path, false);
+      const match = /^data:([^;]+);base64,(.+)$/.exec(dataUrl);
+      if (!match || !match[1] || !match[2]) return null;
+      let resolvedMime = match[1].toLowerCase();
+      if (resolvedMime === 'image/jpg') resolvedMime = 'image/jpeg';
+      if (!MULTIMODAL_IMAGE_MIMES.has(resolvedMime)) return null;
+      return { mimeType: resolvedMime, base64: match[2] };
+    } catch {
+      return null;
+    }
+  }
+}

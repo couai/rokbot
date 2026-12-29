@@ -375,6 +375,15 @@ export async function handleConnectorRoutes(
     }
     if (connector && role !== 'admin') {
       const meta = getConnectorOwnerRow(connectors, connector.id);
+      if (
+        HOST_ONLY_CONNECTOR_IDS.has(connector.id.toLowerCase()) ||
+        (meta.catalogId && HOST_ONLY_CONNECTOR_IDS.has(meta.catalogId.toLowerCase())) ||
+        meta.kind === 'stdio' ||
+        meta.kind === 'local-mcp' ||
+        meta.kind === 'cua'
+      ) {
+        throw forbidden('admin permission required for host-local connector');
+      }
       if (meta.ownerUserId !== userId && !(meta.ownerUserId === null && meta.sharedWithMembers)) {
         throw forbidden('access denied to connector');
       }
@@ -775,7 +784,7 @@ export async function handleConnectorRoutes(
       let health: unknown;
       if (body.verify === true) {
         try {
-          health = await connectors.testConnector(connId);
+          health = await connectors.testConnector(connId, { accountId: account.id, userId, role });
         } catch (err) {
           health = { ok: false, error: err instanceof Error ? err.message : String(err) };
         }
@@ -804,7 +813,7 @@ export async function handleConnectorRoutes(
     const connId = decodeURIComponent(testMatch[1]!);
     assertConnectorManageAccess(connectors, connId, userId, role);
     await readJson(req, 16 * 1024).catch(() => ({}));
-    const result = await connectors.testConnector(connId);
+    const result = await connectors.testConnector(connId, { userId, role });
     sendJson(res, 200, result);
     return true;
   }

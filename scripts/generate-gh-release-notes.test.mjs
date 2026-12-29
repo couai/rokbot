@@ -80,6 +80,8 @@ test('scanArtifacts, buildSha256Sums, and buildReleaseMarkdown emit valid output
     assert.match(md, /https:\/\/updates\.rokbot\.cosfoc\.com\//);
     assert.match(md, /SHA256SUMS\.txt/);
     assert.match(md, /AGPL-3\.0-or-later \+ No Claude/);
+    assert.match(md, /cd box && docker compose pull && docker compose up -d/);
+    assert.match(md, /cd box && docker compose up -d --build/);
 
     const splitMd = buildReleaseMarkdown({
       tag: 'v0.1.24',

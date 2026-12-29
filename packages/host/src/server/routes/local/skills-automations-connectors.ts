@@ -1,4 +1,4 @@
-import { ConnectorsManager } from '../../../connectors/manager.js';
+import { ConnectorsManager, isHostOnlyConnectorMeta } from '../../../connectors/manager.js';
 import { handleConnectorRoutes } from '../../../connectors/routes.js';
 import { getPluginEngine } from '../../../plugins/engine.js';
 import { isValidCron } from '../../../kernel/scheduler.js';
@@ -372,7 +372,8 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
       return true;
     }
     if (rpcMethod === 'GetAvailableMcpServers') {
-      sendJson(res, 200, { servers: deps.connectors.listInstalled() });
+      const role: 'admin' | 'member' = auth.user.role === 'admin' ? 'admin' : 'member';
+      sendJson(res, 200, { servers: deps.connectors.listInstalledForUser(auth.user.id, role) });
       return true;
     }
     if (rpcMethod === 'SetRokBotMcpToolPermissions') {
@@ -551,6 +552,29 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
       const redirectUri = String(body.redirectUri ?? `${origin}/oauth/callback`).trim();
       if (!connectorId || !authorizeUrl || !clientId) {
         throw badRequest('connectorId, authorizeUrl, and clientId are required');
+      }
+      const role: 'admin' | 'member' = auth.user.role === 'admin' ? 'admin' : 'member';
+      const meta = deps.connectors.getConnectorOwnershipMeta(connectorId);
+      if (!meta.exists) {
+        throw notFound(`connector not found: ${connectorId}`);
+      }
+      if (role !== 'admin') {
+        const cat = deps.connectors.findCatalogEntry(meta.catalogId ?? connectorId);
+        if (
+          isHostOnlyConnectorMeta({
+            id: connectorId,
+            catalogId: meta.catalogId,
+            kind: meta.kind,
+            category: cat?.category ?? null,
+          })
+        ) {
+          throw forbidden('admin permission required for host-local connector');
+        }
+        if (meta.ownerUserId !== auth.user.id && !(meta.ownerUserId === null && meta.sharedWithMembers)) {
+          throw forbidden('access denied to connector');
+        }
+      } else if (meta.ownerUserId && meta.ownerUserId !== auth.user.id) {
+        throw forbidden('access denied to connector');
       }
       sendJson(
         res,

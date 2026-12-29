@@ -23,8 +23,7 @@ import {
 } from 'lucide-react';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi } from '@/lib/i18n';
-import { resolveEffectiveTheme } from '@/lib/theme';
-import { useSessionStore } from '@/stores/session-store';
+import { selectEffectiveTheme, useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
 import { api } from '@/transport';
 import { buildSandboxedHtmlSrcDoc } from '@/components/chat/AttachmentPreview';
@@ -154,8 +153,7 @@ export const CanvasViewerModal: React.FC<CanvasViewerModalProps> = ({
   onUpdated,
 }) => {
   const lang = useSessionStore((s) => s.lang);
-  const appearance = useSessionStore((s) => s.appearance);
-  const effectiveTheme = resolveEffectiveTheme(appearance);
+  const effectiveTheme = useSessionStore(selectEffectiveTheme);
   const activeAccount = useSessionStore((s) => s.activeAccount);
   const pushToast = useUiStore((s) => s.pushToast);
   const taskProgressRevision = useUiStore((s) => s.taskProgressRevision);

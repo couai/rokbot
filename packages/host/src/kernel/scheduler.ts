@@ -1335,6 +1335,7 @@ export class AutomationScheduler {
             'x-rokbot-signature-256': `sha256=${sig}`,
           },
           body,
+          redirect: 'error',
           signal: AbortSignal.timeout(15_000),
         },
         { delaysMs: [350] },

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isTtsConfigured, readVoiceConfig, synthesizeSpeechFromConfigWithResult } from '../../server/external-services.js';
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
-import { estimateMp3DurationMs, synthesizeSpeechAudio } from '../../server/voice.js';
+import { estimateMp3DurationMs, synthesizeSpeechAudio } from '../../server/voice-synthesis.js';
 import { sha256Hex, uuid } from '../../util/ids.js';
 import type { FetchLike } from '../providers/types.js';
 import type { ToolRunnerAccess } from './types.js';

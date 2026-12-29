@@ -45,6 +45,7 @@ import { EMOJI_CATALOG } from '@/lib/reactions';
 import { extractDroppedFiles, hasDraggedFiles, markFileDropHandled } from '@/lib/file-drop';
 import { generateNonce, useChatStore } from '@/stores/chat-store';
 import { TeachRecorderPanel } from './TeachRecorderPanel';
+import { promptKey, useOutboxStore } from '@/stores/outbox-store';
 import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
@@ -391,6 +392,10 @@ export const Composer: React.FC<ComposerProps> = ({
   const lang = useSessionStore((s) => s.lang);
   const hostId = useSessionStore((s) => s.hostId);
   const draft = useChatStore((s) => s.draftByAgent[agent.id] ?? EMPTY_DRAFT);
+  const sending = useOutboxStore((s) => !!draft.clientNonce && s.pendingKeys.has(promptKey(agent.id, draft.clientNonce)));
+  const failed = useOutboxStore((s) => draft.clientNonce
+    ? s.items.find((item) => item.agentId === agent.id && item.clientNonce === draft.clientNonce)
+    : undefined);
   const setDraftText = useChatStore((s) => s.setDraftText);
   const setQuote = useChatStore((s) => s.setQuote);
   const addDraftAttachment = useChatStore((s) => s.addDraftAttachment);
@@ -549,28 +554,35 @@ export const Composer: React.FC<ComposerProps> = ({
     !hasUploading &&
     (draft.text.trim().length > 0 || draft.attachments.some((a) => a.status === 'ready'));
 
-  const handleSend = useCallback(() => {
-    if (!canSend) return;
-    recordRecentSent(agent.id, draft.text);
-    setGhostCompletion('');
-    setDismissedGhostForText(null);
-    if (isRunning && draft.text.trim().length > 0) {
-      setSteerAckText(bi('已收到，将在下一步处理', 'Received — applying next step', lang));
-      if (steerAckTimerRef.current) clearTimeout(steerAckTimerRef.current);
-      steerAckTimerRef.current = setTimeout(() => {
-        setSteerAckText(null);
-      }, 3500);
-    }
-    onBeforeSend?.();
-    void sendMessage(agent.id);
-    onSent?.();
-  }, [canSend, agent.id, draft.text, isRunning, lang, sendMessage, onBeforeSend, onSent]);
-
+  const currentAgentRef = useRef<string | null>(agent.id);
   useEffect(() => {
+    currentAgentRef.current = agent.id;
+    setSteerAckText(null);
     return () => {
+      currentAgentRef.current = null;
       if (steerAckTimerRef.current) clearTimeout(steerAckTimerRef.current);
     };
-  }, []);
+  }, [agent.id]);
+
+  const submitDraft = useCallback(async (text: string) => {
+    setSteerAckText(null);
+    setGhostCompletion('');
+    setDismissedGhostForText(null);
+    onBeforeSend?.();
+    if (!(await sendMessage(agent.id))) return;
+    recordRecentSent(agent.id, text);
+    if (currentAgentRef.current !== agent.id) return;
+    if (isRunning && text.trim().length > 0) {
+      setSteerAckText(bi('已收到，将在下一步处理', 'Received — applying next step', lang));
+      if (steerAckTimerRef.current) clearTimeout(steerAckTimerRef.current);
+      steerAckTimerRef.current = setTimeout(() => setSteerAckText(null), 3500);
+    }
+    onSent?.();
+  }, [agent.id, isRunning, lang, sendMessage, onBeforeSend, onSent]);
+
+  const handleSend = useCallback(() => {
+    if (canSend && !sending) void submitDraft(draft.text);
+  }, [canSend, sending, submitDraft, draft.text]);
 
   const acceptGhostCompletion = useCallback(() => {
     if (!ghostCompletion) return;
@@ -1316,8 +1328,7 @@ export const Composer: React.FC<ComposerProps> = ({
         const merged = mergeDictationDraft(dictationBaseDraftRef.current, res.text);
         setDraftText(agent.id, merged);
         if (autoSend && merged.trim()) {
-          recordRecentSent(agent.id, merged);
-          void sendMessage(agent.id);
+          void submitDraft(merged);
         }
       }
       lastDictationBlobRef.current = null;
@@ -1506,8 +1517,7 @@ export const Composer: React.FC<ComposerProps> = ({
           );
           setDraftText(agent.id, merged);
           if (autoSend && merged.trim()) {
-            recordRecentSent(agent.id, merged);
-            void sendMessage(agent.id);
+            void submitDraft(merged);
           }
           lastDictationBlobRef.current = null;
           return;
@@ -1854,22 +1864,13 @@ export const Composer: React.FC<ComposerProps> = ({
                             textareaRef.current?.focus({ preventScroll: true });
                             return;
                           }
-                          recordRecentSent(agent.id, chip.text);
-                          setGhostCompletion('');
-                          setDismissedGhostForText(null);
                           if (!showRunningChipsBar) {
                             setSuggestions((prev) => prev.filter((s) => s.text !== chip.text));
                             setSuggestionsSuppressed(true);
-                          } else {
-                            setSteerAckText(bi('已收到，将在下一步处理', 'Received — applying next step', lang));
-                            if (steerAckTimerRef.current) clearTimeout(steerAckTimerRef.current);
-                            steerAckTimerRef.current = setTimeout(() => {
-                              setSteerAckText(null);
-                            }, 3500);
                           }
                           suppressNextFocusRestoreRef.current = true;
                           setDraftText(agent.id, chip.text);
-                          void sendMessage(agent.id);
+                          void submitDraft(chip.text);
                           textareaRef.current?.focus({ preventScroll: true });
                           queueMicrotask(() => {
                             suppressNextFocusRestoreRef.current = false;
@@ -2217,17 +2218,11 @@ export const Composer: React.FC<ComposerProps> = ({
           agent={agent}
           onClose={() => setTeachPanelOpen(false)}
           onRunSkill={(skillTitle) => {
-            void api
-              .sendPrompt({
-                agentId: agent.id,
-                prompt: bi(
-                  `请按刚学会的技能「${skillTitle}」执行一遍。`,
-                  `Please run the newly learned skill "${skillTitle}".`,
-                  lang,
-                ),
-                clientNonce: generateNonce(),
-              })
-              .catch(() => undefined);
+            void useChatStore.getState().retryMessage(agent.id, bi(
+              `请按刚学会的技能「${skillTitle}」执行一遍。`,
+              `Please run the newly learned skill "${skillTitle}".`,
+              lang,
+            ));
           }}
           onSendDraftToChat={(skillTitle, skillContent) => {
             const msg = bi(
@@ -2828,10 +2823,14 @@ export const Composer: React.FC<ComposerProps> = ({
               type="button"
               data-testid="composer-send-btn"
               onClick={handleSend}
-              aria-label={bi('发送', 'Send', lang)}
+              disabled={sending}
+              aria-busy={sending}
+              aria-label={sending ? bi('发送中', 'Sending', lang) : failed ? bi('重试发送', 'Retry send', lang) : bi('发送', 'Send', lang)}
+              title={sending ? undefined : failed?.lastError}
               className="w-8 h-8 rounded-full bg-[#141414] dark:bg-[var(--rok-accent)] text-white dark:text-[var(--rok-accent-text)] flex items-center justify-center hover:opacity-90 active:scale-95 transition cursor-pointer shrink-0"
             >
-              <ArrowUp className="w-4 h-4" />
+              {sending ? <Loader2 className="w-4 h-4 animate-spin" />
+                : failed ? <RefreshCw className="w-4 h-4" /> : <ArrowUp className="w-4 h-4" />}
             </button>
           ) : !isRunning && !hasSendingOptimistic ? (
             <button
@@ -2937,7 +2936,7 @@ export const Composer: React.FC<ComposerProps> = ({
             <button
               type="button"
               data-testid="composer-fullscreen-send-btn"
-              disabled={!canSend}
+              disabled={!canSend || sending}
               onClick={() => {
                 setFullscreenEditorOpen(false);
                 handleSend();

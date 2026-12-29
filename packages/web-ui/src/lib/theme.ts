@@ -26,8 +26,10 @@ export {
 };
 
 export type AppearanceMode = 'light' | 'dark' | 'auto';
+export type EffectiveTheme = Exclude<AppearanceMode, 'auto'>;
 export type UserBubbleAccent = 'monochrome' | 'blue';
 
+export const SYSTEM_DARK_QUERY = '(prefers-color-scheme: dark)';
 const APPEARANCE_KEY = 'rb:global:appearance';
 const LOCALE_KEY = 'rb:global:locale';
 const USER_BUBBLE_ACCENT_KEY = 'rb:global:userBubbleAccent';
@@ -67,36 +69,31 @@ export function readStoredAppearance(): AppearanceMode {
   return 'auto';
 }
 
-export function resolveEffectiveTheme(mode: AppearanceMode): 'light' | 'dark' {
-  if (mode === 'light' || mode === 'dark') return mode;
-  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    return window.matchMedia('(prefers-color-scheme: dark)')?.matches ? 'dark' : 'light';
-  }
-  return 'light';
+export function readSystemTheme(): EffectiveTheme {
+  return typeof window !== 'undefined' && window.matchMedia?.(SYSTEM_DARK_QUERY)?.matches ? 'dark' : 'light';
 }
 
-export function applyAppearance(mode: AppearanceMode): void {
+export function applyEffectiveTheme(theme: EffectiveTheme): void {
+  if (typeof document !== 'undefined') {
+    const root = document.documentElement;
+    root.dataset.theme = theme;
+    root.classList.toggle('dark', theme === 'dark');
+    root.style.colorScheme = theme;
+    root.style.backgroundColor = theme === 'dark' ? '#141414' : '#FCFCFC';
+  }
+  const desktopWindow = getDesktopBridge()?.window;
+  // The native window follows nativeTheme once the main process has applied the preference.
+  if (!desktopWindow?.setThemeSource) desktopWindow?.setTitleBarOverlayTone?.(theme);
+}
+
+export function applyAppearance(mode: AppearanceMode, theme: EffectiveTheme): void {
   try {
     localStorage.setItem(APPEARANCE_KEY, mode);
   } catch {
     // ignore
   }
-  if (typeof document !== 'undefined') {
-    const root = document.documentElement;
-    if (mode === 'auto') {
-      root.removeAttribute('data-theme');
-    } else {
-      root.setAttribute('data-theme', mode);
-    }
-    const effective = resolveEffectiveTheme(mode);
-    root.classList.toggle('dark', effective === 'dark');
-    root.style.colorScheme = effective;
-    root.style.backgroundColor = effective === 'dark' ? '#141414' : '#FCFCFC';
-  }
-  const bridge = getDesktopBridge();
-  const effective = resolveEffectiveTheme(mode);
-  bridge?.window.setThemeSource?.(mode === 'auto' ? 'system' : mode);
-  bridge?.window.setTitleBarOverlayTone?.(effective);
+  applyEffectiveTheme(theme);
+  getDesktopBridge()?.window?.setThemeSource?.(mode === 'auto' ? 'system' : mode);
 }
 
 export function readStoredLocale(): LocaleMode {

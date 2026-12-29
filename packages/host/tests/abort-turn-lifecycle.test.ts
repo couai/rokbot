@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { startMockLlmServer, type MockLlmServerHandle } from '../benchmarks/mock-llm-server.js';
 import { TurnLifecycle, type TurnGeneration } from '../src/kernel/turn-lifecycle.js';
+import { BackgroundJobReports } from '../src/kernel/background-completion.js';
 import { PENDING_WORK_SCOPE } from '../src/kernel/turn-continuity.js';
 import { createHostServer, type HostServer } from '../src/server/app.js';
 
@@ -45,6 +46,29 @@ it('seals before synchronous abort listeners run and keeps their successor gener
   expect(turns.current(agentId)).toBeUndefined();
   expect(turns.queued(agentId)).toBe(0);
   expect(turns.busy(agentId)).toBe(false);
+});
+
+it('only withdraws a matching completion after a later reply and leaves siblings and user turns queued', async () => {
+  const turns = new TurnLifecycle();
+  const reports = new BackgroundJobReports(turns, agentId);
+  const ran: string[] = [];
+  const cancelled: string[] = [];
+  for (const key of ['done', 'running', 'other-agent', 'error', undefined]) {
+    const name = key ?? 'user';
+    void turns.enqueue(agentId, async () => { ran.push(name); }, () => cancelled.push(name), key);
+  }
+  reports.observeRead({ ok: true, job: { agentId, jobId: 'done', status: 'completed' } }, 2);
+  reports.observeRead({ ok: true, job: { agentId, jobId: 'running', status: 'running' } }, 2);
+  reports.observeRead({ ok: true, job: { agentId: 'elsewhere', jobId: 'other-agent', status: 'completed' } }, 2);
+  reports.observeRead({ ok: false, job: { agentId, jobId: 'error', status: 'failed' } }, 2);
+  reports.delivered(2);
+  expect(cancelled).toEqual([]);
+  reports.delivered(3);
+  expect(turns.queued(agentId)).toBe(4);
+  await turns.drain(agentId);
+  expect(cancelled).toEqual(['done']);
+  expect(ran).toEqual(['running', 'other-agent', 'error', 'user']);
+  expect(turns.sizes()).toEqual({ queues: 0, waitingTurns: 0, activeTurns: 0 });
 });
 
 describe('generation-fenced turn cancellation', () => {
@@ -186,6 +210,42 @@ describe('generation-fenced turn cancellation', () => {
     expect(messages).toHaveLength(2);
     expect(messages[1]).toContain(recovery);
     expect(JSON.stringify([entries, events.mock.calls, messages])).not.toContain(lateOutput);
+    expectSettled();
+  });
+
+  it.each(['reported', 'SendToUser', 'unread', 'silent'])('settles a background exit during a foreground turn (%s)', async (mode) => {
+    const { kernel, db } = server;
+    let jobId = '';
+    const requests: string[] = [];
+    model.setScript(async (body, index) => {
+      const wire = JSON.stringify(body.messages);
+      requests.push(wire);
+      if (!index) {
+        await held;
+        if (mode === 'unread') return { text: 'Other work finished.' };
+        return { toolCalls: [{ id: 'read', name: 'ReadBackgroundJob', arguments: { jobId } }] };
+      }
+      if (wire.includes('[Background command finished')) return { text: 'Exit reported by wakeup.' };
+      if (mode === 'SendToUser' && index === 1) {
+        return { toolCalls: [{ id: 'report', name: 'SendToUser', arguments: { content: 'It failed.', end_turn: true } }] };
+      }
+      return { text: mode === 'silent' ? 'NO_REPLY' : 'The process failed with status 2.' };
+    });
+    submit(first);
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    jobId = kernel.backgroundJobs.startJob({ agentId, command: 'echo JOB_OUTPUT; exit 2' }).jobId;
+    await vi.waitFor(() => expect(kernel.backgroundJobs.readJob(agentId, jobId).job?.status).toBe('failed'));
+    release();
+    await kernel.drainAgent(agentId);
+    if (mode !== 'unread') expect(requests[1]).toContain('JOB_OUTPUT');
+    const wakeups = requests.filter((request) => request.includes('[Background command finished'));
+    const reported = mode === 'reported' || mode === 'SendToUser';
+    expect(wakeups).toHaveLength(reported ? 0 : 1);
+    expect(requests).toHaveLength(mode === 'silent' ? 3 : 2);
+    const entries = db.getTranscriptTail(agentId).entries;
+    expect(entries.filter((e) => e.kind === 'send-message')).toHaveLength(mode === 'unread' ? 2 : 1);
+    expect(entries.filter((e) => e.kind === 'turn-ended')).toHaveLength(reported ? 1 : 2);
+    expect(db.listActivityInbox(userId, { agentId }).filter(item => item.payload.jobId === jobId)).toHaveLength(1);
     expectSettled();
   });
 

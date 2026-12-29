@@ -1,182 +1,17 @@
 import { HOST_LOCAL_COMPUTER_ID } from '../../box/host-cua-driver.js';
 import { detectHostSecretScanCommand } from '../../box/os-sandbox.js';
-import type { ToolPermissionLevel } from '@rokbot/protocol';
 import { getPluginEngine } from '../../plugins/engine.js';
 import { resolveLocalToolPermission } from '../../storage/db.js';
 import { uuid } from '../../util/ids.js';
-import { COMPUTER_DRIVER_TOOL_NAME, COMPUTER_DRIVER_TOOL_SPEC, hasSafetyConfirmationRequest, NATIVE_COMPUTER_TOOLS } from '../computer-tools.js';
+import { hasSafetyConfirmationRequest } from '../computer-tools.js';
 import { READ_ONLY_CONCURRENT_TOOLS } from '../engine/tool-framework.js';
-import { isOasisAvailable } from '../oasis-browser.js';
-import { resolveEffectiveProactiveCallEnabled } from '../proactive.js';
-import type { ToolSpec } from '../providers/types.js';
-import { ALWAYS_ALLOW_TTL_MS, BOX_BROWSER_TOOLS, BOX_GUI_TOOLS, BOX_VNC_TOOLS, BOX_DISABLED_TOOLS, BOX_MUTATING_TOOLS, BOX_READ_ONLY_TOOLS, BOX_POLICY_EXTRA_TOOLS, isRedundantExternalVisionTool, adaptToolSpecForExecutionEnv, isBoxPolicyKernelTool } from './policy.js';
-import { KERNEL_TOOL_SPECS } from './specs.js';
-import { type ApprovalCheck, DEMO_ONLY_TOOL_NAMES, buildActionSignature, type ToolRunnerAccess } from './types.js';
+import { ALWAYS_ALLOW_TTL_MS, BOX_MUTATING_TOOLS, BOX_READ_ONLY_TOOLS, BOX_POLICY_EXTRA_TOOLS } from './policy.js';
+import { type ApprovalCheck, buildActionSignature, type ToolRunnerAccess } from './types.js';
 
-function boxPolicyListingPermission(runner: ToolRunnerAccess, agentId: string, userId: string | undefined, toolName: string): ToolPermissionLevel | null {
-  const botPerms = runner.connectors?.getBotToolPermissions(agentId);
-  if (!botPerms) return null;
-  const explicit =
-    botPerms.tools[toolName] ??
-    botPerms.tools[`box__${toolName}`] ??
-    botPerms.tools[`conn_box__${toolName}`];
-  if (explicit) return explicit;
-  const connectorPerm = botPerms.connectors['box'] ?? botPerms.connectors['conn_box'];
-  if (connectorPerm) return connectorPerm;
-
-  const boxComputerId =
-    runner.boxManager.getMode() === 'host'
-      ? HOST_LOCAL_COMPUTER_ID
-      : runner.boxManager.getDefaultEndpoint()
-        ? 'boxd-primary'
-        : 'local-virtual';
-  const ownerUserId = userId ?? runner.db.getAgentRecord(agentId)?.ownerUserId;
-  const settings = ownerUserId ? runner.db.getHostSettings(ownerUserId) : undefined;
-  const byMachine = (settings as { localToolPermissionByMachineId?: Record<string, string> } | undefined)
-    ?.localToolPermissionByMachineId;
-  const machinePerm = byMachine && typeof byMachine === 'object' ? byMachine[boxComputerId] : undefined;
-  if (machinePerm === 'always') return 'allow';
-  if (machinePerm === 'never') return 'deny';
-  if (machinePerm === 'ask') return 'ask';
-
-  const hasBotRow = Boolean(
-    runner.db.db.prepare('SELECT agent_id FROM bot_tool_permissions WHERE agent_id = ?').get(agentId),
-  );
-  if (hasBotRow) return botPerms.defaultLevel;
-  const hostPerm = settings?.localToolPermission;
-  if (hostPerm === 'never') return 'deny';
-  return null;
-}
-
-export function getToolsForAgent(runner: ToolRunnerAccess, agentId: string, opts?: { conversationAgentId?: string; userId?: string; modelSupportsVision?: boolean }): ToolSpec[] {
-  const excludeDemo = process.env.ROKBOT_DEMO_LLM === '0' || runner.getHooks().isDemoLlmMode?.() === false;
-  const caps = runner.boxManager.resolveExecutionCapabilitiesForAgent(
-    opts?.conversationAgentId ?? agentId,
-    opts?.userId,
-  );
-  const botPerms = runner.connectors?.getBotToolPermissions(agentId);
-  const oasisEnabled = isOasisAvailable();
-  const OASIS_TOOL_NAMES = new Set(['oasis_browse', 'oasis_act', 'oasis_print_pdf', 'oasis_render_png']);
-  const convForCallCheck = runner.db.getAgentRecord(opts?.conversationAgentId ?? agentId);
-  const targetUserForCall = opts?.userId ?? runner.db.getAgentRecord(agentId)?.ownerUserId;
-  const allowCallUser =
-    Boolean(convForCallCheck && !convForCallCheck.isGroup) &&
-    resolveEffectiveProactiveCallEnabled(runner.db, agentId, targetUserForCall);
-  const specs: ToolSpec[] = (
-    excludeDemo
-      ? KERNEL_TOOL_SPECS.filter((s) => !DEMO_ONLY_TOOL_NAMES.has(s.name))
-      : [...KERNEL_TOOL_SPECS]
-  )
-    .filter((s) => !(caps.boxMode === 'none' && BOX_DISABLED_TOOLS.has(s.name)))
-    .filter((s) => !(!caps.hasBoxBrowser && BOX_BROWSER_TOOLS.has(s.name)))
-    .filter((s) => !(!caps.hasGui && BOX_GUI_TOOLS.has(s.name)))
-    .filter((s) => !(!caps.hasVnc && BOX_VNC_TOOLS.has(s.name)))
-    .filter((s) => oasisEnabled || !OASIS_TOOL_NAMES.has(s.name))
-    .filter((s) => s.name !== 'CallUser' || allowCallUser)
-    .filter((s) => botPerms?.tools[s.name] !== 'deny')
-    .filter((s) => {
-      // Box-policy kernel tools follow the full box permission chain, so a bot
-      // with defaultLevel: deny does not see tools its calls would be blocked on.
-      if (!isBoxPolicyKernelTool(s.name)) return true;
-      const resolved = boxPolicyListingPermission(runner, agentId, opts?.userId, s.name);
-      return resolved !== 'deny';
-    })
-    .map((s) => adaptToolSpecForExecutionEnv(s, caps));
-  const seen = new Set(specs.map((s) => s.name));
-
-  if (runner.cuaRelay && runner.cuaRelay.isComputerControlEnabled()) {
-    const targetUserIdForCua = opts?.userId ?? runner.db.getAgentRecord(agentId)?.ownerUserId;
-    const targetRoleForCua: 'admin' | 'member' =
-      targetUserIdForCua && runner.db.getUserById(targetUserIdForCua)?.role === 'admin' ? 'admin' : 'member';
-    const computerConnectorPerm =
-      botPerms?.connectors['computer'] ?? botPerms?.connectors['cua-driver'];
-    const isCuaToolDenied = (toolName: string): boolean => {
-      const effective = botPerms?.tools[toolName] ?? computerConnectorPerm ?? botPerms?.defaultLevel;
-      return effective === 'deny';
-    };
-    for (const spec of NATIVE_COMPUTER_TOOLS) {
-      if (isCuaToolDenied(spec.name)) continue;
-      if (!seen.has(spec.name)) {
-        specs.push({ ...spec, source: 'computer' });
-        seen.add(spec.name);
-      }
-    }
-    if (
-      runner.cuaRelay.hasCapability('trycua-driver', targetUserIdForCua, targetRoleForCua) &&
-      !isCuaToolDenied(COMPUTER_DRIVER_TOOL_NAME) &&
-      !seen.has(COMPUTER_DRIVER_TOOL_NAME)
-    ) {
-      specs.push({ ...COMPUTER_DRIVER_TOOL_SPEC, source: 'computer' });
-      seen.add(COMPUTER_DRIVER_TOOL_NAME);
-    }
-  }
-
-  if (runner.connectors) {
-    const targetUserId = opts?.userId ?? runner.db.getAgentRecord(agentId)?.ownerUserId;
-    const targetRole: 'admin' | 'member' =
-      targetUserId && runner.db.getUserById(targetUserId)?.role === 'admin' ? 'admin' : 'member';
-    const connList = targetUserId
-      ? runner.connectors.listEnabledConnectorTools({ userId: targetUserId, role: targetRole })
-      : runner.connectors.listEnabledConnectorTools();
-    for (const { connector, tool, qualifiedName } of connList) {
-      if (
-        opts?.modelSupportsVision === true &&
-        isRedundantExternalVisionTool(tool, {
-          id: connector.id,
-          name: connector.name,
-          description: typeof connector.description === 'string' ? connector.description : undefined,
-        })
-      ) {
-        continue;
-      }
-      const explicitToolPerm =
-        botPerms?.tools[qualifiedName] ??
-        botPerms?.tools[`${connector.id}__${tool.name}`] ??
-        botPerms?.tools[`conn_${connector.id}__${tool.name}`] ??
-        botPerms?.tools[tool.name];
-      const effectivePerm = explicitToolPerm ?? botPerms?.connectors[connector.id] ?? botPerms?.defaultLevel;
-      if (effectivePerm === 'deny') {
-        continue;
-      }
-      const exposedName = seen.has(tool.name) ? qualifiedName : tool.name;
-      if (!seen.has(exposedName)) {
-        specs.push({
-          name: exposedName,
-          description: `[${connector.name}] ${tool.description}`,
-          parameters: tool.inputSchema ?? { type: 'object', properties: {} },
-          source: 'connector',
-        });
-        seen.add(exposedName);
-      }
-    }
-  }
-
-  const pluginEngine = getPluginEngine(runner.db);
-  for (const { pluginId, tool } of pluginEngine.listEnabledTools()) {
-    if (
-      opts?.modelSupportsVision === true &&
-      isRedundantExternalVisionTool(tool, { id: pluginId, name: pluginId })
-    ) {
-      continue;
-    }
-    if (botPerms?.tools[tool.name] === 'deny') {
-      continue;
-    }
-    if (!seen.has(tool.name)) {
-      specs.push({
-        name: tool.name,
-        description: `[plugin:${pluginId}] ${tool.description}`,
-        parameters: tool.parameters ?? { type: 'object', properties: {} },
-        source: 'plugin',
-      });
-      seen.add(tool.name);
-    }
-  }
-
-  return specs;
-}
+export { getToolsForAgent } from './tool-lookup.js';
 
 export function isReadOnlyTool(runner: ToolRunnerAccess, agentId: string, toolName: string, args?: Record<string, unknown>, opts?: { userId?: string }): boolean {
+  if (toolName === 'box_apply_edits') return false;
   if (READ_ONLY_CONCURRENT_TOOLS.has(toolName)) return true;
   if (
     toolName === 'box_gui_action' &&
@@ -207,10 +42,43 @@ export function isReadOnlyTool(runner: ToolRunnerAccess, agentId: string, toolNa
   return false;
 }
 
+function hasGrant(runner: ToolRunnerAccess, agentId: string, sig: string, legacySig = sig) {
+  return runner.db.db.prepare(
+    `SELECT id FROM approvals
+     WHERE agent_id = ? AND action_signature IN (?, ?) AND status = 'always-allowed' AND always_allow_until_ms > ?
+     LIMIT 1`,
+  ).get(agentId, sig, legacySig, Date.now());
+}
+
 export function checkAutoReview(runner: ToolRunnerAccess, agentId: string, userId: string, toolName: string, args: Record<string, unknown>, requestId?: string, conversationAgentId?: string): ApprovalCheck {
+  const isBatch = toolName === 'box_read_files' || toolName === 'box_apply_edits';
+  const batch = checkAction(runner, agentId, userId, toolName, args, requestId, conversationAgentId, isBatch);
+  if (batch.blocked || !isBatch) return batch;
+  // Check current policy on every item before considering an exact batch grant.
+  const reading = toolName === 'box_read_files';
+  const items = reading ? args.paths : args.edits;
+  if (!Array.isArray(items) || items.length > 10) return batch; // rejected by the executor
+  let review = batch;
+  for (const item of items) {
+    const entry: Record<string, unknown> = reading ? { path: item } : item;
+    if (!entry || typeof entry !== 'object') continue;
+    const single = reading ? 'box_read_file' : 'content' in entry ? 'box_write_file' : 'box_edit_file';
+    const check = checkAction(runner, agentId, userId, single, entry, requestId, conversationAgentId, true);
+    if (check.blocked) return { ...check, actionSignature: batch.actionSignature };
+    if (check.required) review = { ...check, actionSignature: batch.actionSignature };
+  }
+  if (review.required && hasGrant(runner, agentId, batch.actionSignature)) {
+    runner.connectors?.recordAudit({
+      agentId, requestId, toolName, command: batch.actionSignature, decision: 'allow', reason: '24h always-allow grant',
+    });
+    return { ...batch, required: false };
+  }
+  return review;
+}
+
+function checkAction(runner: ToolRunnerAccess, agentId: string, userId: string, toolName: string, args: Record<string, unknown>, requestId?: string, conversationAgentId?: string, inBatch = false): ApprovalCheck {
   const settings = runner.db.getHostSettings(userId);
   const sig = buildActionSignature(toolName, args);
-  const legacySig = `${toolName}:${JSON.stringify(args)}`;
 
   if (runner.getHooks().planMode?.isToolBlockedByPlanMode(conversationAgentId ?? agentId, toolName, args)) {
     return {
@@ -252,15 +120,7 @@ export function checkAutoReview(runner: ToolRunnerAccess, agentId: string, userI
   }
 
   // Check 24h always-allow grant on this Bot (matches reusable signature or legacy exact signature)
-  const now = Date.now();
-  const grant = runner.db.db
-    .prepare(
-      `SELECT id FROM approvals
-       WHERE agent_id = ? AND action_signature IN (?, ?) AND status = 'always-allowed' AND always_allow_until_ms > ?
-       LIMIT 1`,
-    )
-    .get(agentId, sig, legacySig, now);
-  if (grant) {
+  if (!inBatch && hasGrant(runner, agentId, sig, `${toolName}:${JSON.stringify(args)}`)) {
     runner.connectors?.recordAudit({
       agentId,
       requestId,
@@ -411,7 +271,8 @@ export function checkAutoReview(runner: ToolRunnerAccess, agentId: string, userI
         return { required: false, approvalType: 'local-tool-permission', actionSignature: sig };
       }
       const botPerms = runner.connectors.getBotToolPermissions(agentId);
-      const explicitAsk = botPerms.tools[toolName] === 'ask' || res.ruleId !== null;
+      const explicitAsk = (botPerms.tools[toolName] ?? botPerms.tools[`box__${toolName}`] ??
+        botPerms.tools[`conn_box__${toolName}`]) === 'ask' || res.ruleId !== null;
       if (!isReadOnly || explicitAsk) {
         return {
           required: true,

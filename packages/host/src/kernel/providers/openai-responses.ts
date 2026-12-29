@@ -651,7 +651,7 @@ export function createOpenAiResponsesProvider(
           payload.instructions = instructions;
         }
         if (req.tools && req.tools.length > 0) {
-          payload.tools = sortToolsDeterministically(req.tools).map((t) => ({
+          payload.tools = sortToolsDeterministically(req.tools, req.toolOrder).map((t) => ({
             type: 'function',
             name: t.name,
             description: t.description,

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getPluginEngine } from '../../plugins/engine.js';
 import { generateMediaImageWithResult, generateMediaVideoWithResult, isTtsConfigured, readSpeechConfig, runWebFetch, runWebSearch, transcribeAudioDirect } from '../../server/external-services.js';
-import { stripMarkdownForSpeech } from '../../server/voice.js';
+import { stripMarkdownForSpeech } from '../../server/voice-synthesis.js';
 import { mimeForFilename, readImageDimensions } from '../../server/attachments.js';
 import { sha256Hex, uuid } from '../../util/ids.js';
 import { fetchWithTransientRetry } from '../../util/fetch-retry.js';

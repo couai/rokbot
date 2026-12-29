@@ -35,6 +35,8 @@ export function isTransientNetworkError(err: unknown): boolean {
   if (name === 'AbortError' || name === 'TimeoutError') return false;
   const causeName = typeof e.cause?.name === 'string' ? e.cause.name : '';
   if (causeName === 'AbortError' || causeName === 'TimeoutError') return false;
+  const causeMsg = typeof e.cause?.message === 'string' ? e.cause.message : '';
+  if (/unexpected redirect/i.test(causeMsg)) return false;
 
   const codes = [
     typeof e.code === 'string' ? e.code.toUpperCase() : '',

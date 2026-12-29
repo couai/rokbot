@@ -2252,7 +2252,8 @@ public final class AppSessionViewModel {
                         clientNonce: item.clientNonce,
                         prompt: item.prompt,
                         attachmentPaths: committedPaths,
-                        attachmentNames: committedNames
+                        attachmentNames: committedNames,
+                        replyTo: item.replyTo
                     )
                 }
                 // Succeeded — drop from outbox!

@@ -1,11 +1,24 @@
 import { formatSemanticToolStep, summarizeTaskIntent } from '../../kernel/engine/turn-steer.js';
 import { badRequest } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
-import type { HostDatabase } from '../db.js';
-import type { UserRole, CanonicalTaskStatus, AgentTaskRow, SuggestionHabitRow, LibraryPinRow, LibraryDocRow } from '../db-types.js';
+import type { UserRole, AgentRecord, CanonicalTaskStatus, AgentTaskRow, SuggestionHabitRow, LibraryPinRow, LibraryDocRow } from '../db-types.js';
 import { normalizeTaskStatus, formatTaskShortTitle, safeJsonParse, pickLeadOpenTask } from '../db-helpers.js';
+import type { BoundOperation, SqliteStore, JsonScopes, ProgressHooks, AgentRecords } from './context.js';
+import type { getAgentGoal, getAgentPlan, getAgentWorkingState } from './orchestration.js';
 
-export function listAgentTasks(self: HostDatabase, agentId: string): AgentTaskRow[] {
+interface TaskStore extends SqliteStore, AgentRecords, ProgressHooks, Pick<JsonScopes, 'setJsonScope'> {
+  listAgentRecordsForUser(userId: string, role: UserRole): AgentRecord[];
+  getAgentGoal: BoundOperation<typeof getAgentGoal>;
+  getAgentPlan: BoundOperation<typeof getAgentPlan>;
+  getAgentWorkingState: BoundOperation<typeof getAgentWorkingState>;
+  getAgentProgressSnapshot: BoundOperation<typeof getAgentProgressSnapshot>;
+  getLibraryDoc: BoundOperation<typeof getLibraryDoc>;
+  listAgentTasks: BoundOperation<typeof listAgentTasks>;
+  listLibraryPins: BoundOperation<typeof listLibraryPins>;
+  recomputeActiveProgress: BoundOperation<typeof recomputeActiveProgress>;
+}
+
+export function listAgentTasks(self: TaskStore, agentId: string): AgentTaskRow[] {
   const rows = self.db
     .prepare('SELECT * FROM agent_tasks WHERE agent_id = ? ORDER BY pinned DESC, updated_at_ms DESC, created_at_ms DESC')
     .all(agentId) as Record<string, unknown>[];
@@ -29,7 +42,7 @@ export function listAgentTasks(self: HostDatabase, agentId: string): AgentTaskRo
   });
 }
 
-export function recomputeActiveProgress(self: HostDatabase, agentId: string): Record<string, unknown> | null {
+export function recomputeActiveProgress(self: TaskStore, agentId: string): Record<string, unknown> | null {
   const agent = self.getAgentRecord(agentId);
   if (!agent) return null;
   const tasks = self.listAgentTasks(agentId);
@@ -55,7 +68,7 @@ export function recomputeActiveProgress(self: HostDatabase, agentId: string): Re
     pendingApprovals = 0;
   }
 
-  let plan: ReturnType<HostDatabase['getAgentPlan']> = null;
+  let plan: ReturnType<TaskStore['getAgentPlan']> = null;
   try {
     plan = self.getAgentPlan(agentId);
   } catch {
@@ -65,7 +78,7 @@ export function recomputeActiveProgress(self: HostDatabase, agentId: string): Re
     plan && (plan.status === 'awaiting_approval' || plan.status === 'planning'),
   );
 
-  let goal: ReturnType<HostDatabase['getAgentGoal']> = null;
+  let goal: ReturnType<TaskStore['getAgentGoal']> = null;
   try {
     goal = self.getAgentGoal(agentId);
   } catch {
@@ -73,7 +86,7 @@ export function recomputeActiveProgress(self: HostDatabase, agentId: string): Re
   }
   const goalActive = Boolean(goal && (goal.status === 'active' || goal.status === 'blocked'));
 
-  let workingState: ReturnType<HostDatabase['getAgentWorkingState']> = null;
+  let workingState: ReturnType<TaskStore['getAgentWorkingState']> = null;
   try {
     workingState = self.getAgentWorkingState(agentId);
   } catch {
@@ -317,16 +330,16 @@ export function recomputeActiveProgress(self: HostDatabase, agentId: string): Re
   return activeProgress;
 }
 
-export function getAgentProgressSnapshot(self: HostDatabase, agentId: string) {
+export function getAgentProgressSnapshot(self: TaskStore, agentId: string) {
   const agent = self.getAgentRecord(agentId);
   if (!agent) return null;
   const tasks = self.listAgentTasks(agentId);
   const activeProgress = self.recomputeActiveProgress(agentId);
   const workers = self.getLiveWorkersForAgent?.(agentId) ?? [];
   const backgroundJobs = self.getLiveBackgroundJobsForAgent?.(agentId) ?? [];
-  let plan: ReturnType<HostDatabase['getAgentPlan']> = null;
-  let goal: ReturnType<HostDatabase['getAgentGoal']> = null;
-  let workingState: ReturnType<HostDatabase['getAgentWorkingState']> = null;
+  let plan: ReturnType<TaskStore['getAgentPlan']> = null;
+  let goal: ReturnType<TaskStore['getAgentGoal']> = null;
+  let workingState: ReturnType<TaskStore['getAgentWorkingState']> = null;
   let pendingApprovalsCount = 0;
   let fileSnapshotsCount = 0;
   try {
@@ -382,7 +395,7 @@ export function getAgentProgressSnapshot(self: HostDatabase, agentId: string) {
   };
 }
 
-export function getTasksOverview(self: HostDatabase, userId: string, role: UserRole) {
+export function getTasksOverview(self: TaskStore, userId: string, role: UserRole) {
   const agents = self.listAgentRecordsForUser(userId, role);
   const items: Record<string, unknown>[] = [];
   for (const ag of agents) {
@@ -415,7 +428,7 @@ export function getTasksOverview(self: HostDatabase, userId: string, role: UserR
   return items;
 }
 
-export function mutateAgentTask(self: HostDatabase, agentId: string, payload: {
+export function mutateAgentTask(self: TaskStore, agentId: string, payload: {
       op: string;
       id?: string;
       key?: string;
@@ -575,7 +588,7 @@ export function mutateAgentTask(self: HostDatabase, agentId: string, payload: {
   return self.getAgentProgressSnapshot(agentId)!;
 }
 
-export function recordSuggestionHabit(self: HostDatabase, userId: string, agentId: string, text: string, action: 'send' | 'tap' | 'dismiss'): void {
+export function recordSuggestionHabit(self: TaskStore, userId: string, agentId: string, text: string, action: 'send' | 'tap' | 'dismiss'): void {
   const cleaned = text.replace(/\s+/g, ' ').trim();
   if (cleaned.length < 2 || cleaned.length > 200) return;
   const normalizedKey = cleaned.toLowerCase();
@@ -597,7 +610,7 @@ export function recordSuggestionHabit(self: HostDatabase, userId: string, agentI
     .run(uuid(), userId, agentId, normalizedKey, cleaned, tapInc, sendInc, dismissInc, now);
 }
 
-export function listSuggestionHabits(self: HostDatabase, userId: string, agentId?: string, limit = 100): SuggestionHabitRow[] {
+export function listSuggestionHabits(self: TaskStore, userId: string, agentId?: string, limit = 100): SuggestionHabitRow[] {
   const rows = agentId
     ? (self.db
         .prepare(
@@ -628,13 +641,13 @@ export function listSuggestionHabits(self: HostDatabase, userId: string, agentId
   }));
 }
 
-export function clearSuggestionHabits(self: HostDatabase, userId: string): number {
+export function clearSuggestionHabits(self: TaskStore, userId: string): number {
   const res = self.db.prepare('DELETE FROM suggestion_habits WHERE user_id = ?').run(userId);
   self.setJsonScope(`habits:${userId}`, []);
   return res.changes;
 }
 
-export function listLibraryPins(self: HostDatabase, agentId: string): LibraryPinRow[] {
+export function listLibraryPins(self: TaskStore, agentId: string): LibraryPinRow[] {
   const rows = self.db
     .prepare('SELECT * FROM library_pins WHERE agent_id = ? ORDER BY pinned_at_ms DESC')
     .all(agentId) as Record<string, unknown>[];
@@ -651,7 +664,7 @@ export function listLibraryPins(self: HostDatabase, agentId: string): LibraryPin
   }));
 }
 
-export function setLibraryPin(self: HostDatabase, params: {
+export function setLibraryPin(self: TaskStore, params: {
     agentId: string;
     userId: string;
     targetKind: LibraryPinRow['targetKind'];
@@ -695,7 +708,7 @@ export function setLibraryPin(self: HostDatabase, params: {
   return { pinned: true, pin, pins };
 }
 
-export function deleteLibraryPin(self: HostDatabase, pinId: string): LibraryPinRow | null {
+export function deleteLibraryPin(self: TaskStore, pinId: string): LibraryPinRow | null {
   const r = self.db.prepare('SELECT * FROM library_pins WHERE id = ?').get(pinId) as Record<string, unknown> | undefined;
   if (!r) return null;
   self.db.prepare('DELETE FROM library_pins WHERE id = ?').run(pinId);
@@ -712,19 +725,19 @@ export function deleteLibraryPin(self: HostDatabase, pinId: string): LibraryPinR
   };
 }
 
-export function listLibraryDocs(self: HostDatabase, agentId: string): LibraryDocRow[] {
+export function listLibraryDocs(self: TaskStore, agentId: string): LibraryDocRow[] {
   const rows = self.db
     .prepare('SELECT * FROM library_docs WHERE agent_id = ? ORDER BY updated_at_ms DESC')
     .all(agentId) as Record<string, unknown>[];
   return rows.map((r) => mapLibraryDoc(self, r));
 }
 
-export function getLibraryDoc(self: HostDatabase, id: string): LibraryDocRow | null {
+export function getLibraryDoc(self: TaskStore, id: string): LibraryDocRow | null {
   const r = self.db.prepare('SELECT * FROM library_docs WHERE id = ?').get(id) as Record<string, unknown> | undefined;
   return r ? mapLibraryDoc(self, r) : null;
 }
 
-export function createLibraryDoc(self: HostDatabase, params: {
+export function createLibraryDoc(self: TaskStore, params: {
     agentId: string;
     userId: string;
     title: string;
@@ -742,7 +755,7 @@ export function createLibraryDoc(self: HostDatabase, params: {
   return self.getLibraryDoc(id)!;
 }
 
-export function updateLibraryDoc(self: HostDatabase, id: string, patch: { title?: string; content?: string; format?: string }): LibraryDocRow | null {
+export function updateLibraryDoc(self: TaskStore, id: string, patch: { title?: string; content?: string; format?: string }): LibraryDocRow | null {
   const cur = self.getLibraryDoc(id);
   if (!cur) return null;
   const now = Date.now();
@@ -758,12 +771,12 @@ export function updateLibraryDoc(self: HostDatabase, id: string, patch: { title?
   return self.getLibraryDoc(id);
 }
 
-export function deleteLibraryDoc(self: HostDatabase, id: string): boolean {
+export function deleteLibraryDoc(self: TaskStore, id: string): boolean {
   const res = self.db.prepare('DELETE FROM library_docs WHERE id = ?').run(id);
   return res.changes > 0;
 }
 
-function mapLibraryDoc(self: HostDatabase, r: Record<string, unknown>): LibraryDocRow {
+function mapLibraryDoc(self: TaskStore, r: Record<string, unknown>): LibraryDocRow {
   return {
     id: String(r.id),
     agentId: String(r.agent_id),
@@ -777,7 +790,7 @@ function mapLibraryDoc(self: HostDatabase, r: Record<string, unknown>): LibraryD
   };
 }
 
-export function getJsonScope<T>(self: HostDatabase, scope: string, fallback: T): T {
+export function getJsonScope<T>(self: TaskStore, scope: string, fallback: T): T {
   const r = self.db.prepare('SELECT settings_json FROM host_settings WHERE scope = ?').get(scope) as
     | { settings_json: string }
     | undefined;

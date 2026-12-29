@@ -1,7 +1,7 @@
 import { createSign } from 'node:crypto';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { DeviceRow, HostDatabase } from '../storage/db.js';
-import { validateWebhookTargetUrl } from '../kernel/kernel.js';
+import { validateWebhookTargetUrl } from '../kernel/webhooks.js';
 import { assertSafeFetchUrl, type DnsLookupFn } from '../util/ssrf.js';
 import {
   buildApnsLiveActivityPayload,
@@ -31,6 +31,7 @@ export interface PushPayload {
 }
 
 const DEFAULT_PUSH_SOUND_SLUG = 'ping-1-open-blip';
+const PUSH_FETCH_TIMEOUT_MS = 10_000;
 const VALID_PUSH_SOUND_SLUGS = new Set([
   'ping-1-open-blip',
   'ping-2-tick',
@@ -57,6 +58,13 @@ export interface PushDispatchResult {
 
 function base64Url(input: Buffer | string): string {
   return Buffer.from(input).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function encodeNtfyTitleHeader(raw: string): string {
+  const cleaned = raw.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1f\x7f]/g, '').trim();
+  if (!cleaned) return '';
+  if (/^[\x20-\x7e]+$/.test(cleaned)) return cleaned;
+  return `=?UTF-8?B?${Buffer.from(cleaned, 'utf8').toString('base64')}?=`;
 }
 
 function buildApnsJwt(keyId: string, teamId: string, privateKeyPem: string): string {
@@ -114,11 +122,14 @@ export class PushDispatcher {
         return { provider, delivered: false, configured: false, error: urlCheck.reason };
       }
       try {
+        const ntfyTitle = provider === 'ntfy' ? encodeNtfyTitleHeader(msg.title) : '';
         const resp = await this.fetchImpl(targetUrl, {
           method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(PUSH_FETCH_TIMEOUT_MS),
           headers: {
             'Content-Type': provider === 'ntfy' ? 'text/plain; charset=utf-8' : 'application/json',
-            ...(provider === 'ntfy' ? { Title: msg.title } : {}),
+            ...(provider === 'ntfy' && ntfyTitle ? { Title: ntfyTitle } : {}),
           },
           body:
             provider === 'ntfy'
@@ -151,6 +162,8 @@ export class PushDispatcher {
       try {
         const resp = await this.fetchImpl('https://api.pushover.net/1/messages.json', {
           method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(PUSH_FETCH_TIMEOUT_MS),
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ token: apiToken, user: userKey, title: msg.title, message: msg.body }),
         });
@@ -179,6 +192,8 @@ export class PushDispatcher {
           : { alert: { title: msg.title, body: msg.body }, sound: `${soundSlug}.wav` };
         const resp = await this.fetchImpl(`${host}/3/device/${encodeURIComponent(deviceToken)}`, {
           method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(PUSH_FETCH_TIMEOUT_MS),
           headers: {
             authorization: `bearer ${jwt}`,
             'apns-topic': topic,
@@ -206,6 +221,8 @@ export class PushDispatcher {
         const channelId = muted ? 'messages_v2_silent' : `messages_v2_${soundUnderscored}`;
         const resp = await this.fetchImpl(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`, {
           method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(PUSH_FETCH_TIMEOUT_MS),
           headers: {
             Authorization: `Bearer ${accessToken}`,
             'Content-Type': 'application/json',
@@ -252,6 +269,8 @@ export class PushDispatcher {
       try {
         const resp = await this.fetchImpl(endpoint, {
           method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(PUSH_FETCH_TIMEOUT_MS),
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             id: msg.notificationId ?? '',
@@ -309,6 +328,8 @@ export class PushDispatcher {
           : 5);
       const resp = await this.fetchImpl(`${host}/3/device/${encodeURIComponent(token)}`, {
         method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(PUSH_FETCH_TIMEOUT_MS),
         headers: {
           authorization: `bearer ${jwt}`,
           'apns-push-type': 'liveactivity',

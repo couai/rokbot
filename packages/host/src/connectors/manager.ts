@@ -32,7 +32,7 @@ import {
   executeNativeConnectorTool,
   testFeishuCredentials,
 } from './native-executors.js';
-import type { OAuthPkceManager } from './oauth.js';
+import type { AccountTokenRefresher } from './account-token.js';
 import { ConnectorPluginRegistry } from './plugin-registry.js';
 import { StdioMcpPool, type StdioMcpServerConfig } from './stdio-pool.js';
 
@@ -100,6 +100,30 @@ function prepareHttpMcpAuth(
   return auth;
 }
 
+export const HOST_ONLY_CONNECTOR_IDS = new Set([
+  'mcp-filesystem',
+  'mcp-git',
+  'mcp-sqlite',
+  'mcp-fetch',
+  'cua-driver',
+]);
+
+export function isHostOnlyConnectorMeta(meta: {
+  id?: string | null;
+  catalogId?: string | null;
+  kind?: string | null;
+  category?: string | null;
+}): boolean {
+  const id = typeof meta.id === 'string' ? meta.id.trim().toLowerCase() : '';
+  const catalogId = typeof meta.catalogId === 'string' ? meta.catalogId.trim().toLowerCase() : '';
+  const kind = typeof meta.kind === 'string' ? meta.kind.trim().toLowerCase() : '';
+  const category = typeof meta.category === 'string' ? meta.category.trim().toLowerCase() : '';
+  if (HOST_ONLY_CONNECTOR_IDS.has(id) || HOST_ONLY_CONNECTOR_IDS.has(catalogId)) return true;
+  if (kind === 'stdio' || kind === 'local-mcp' || kind === 'cua') return true;
+  if (category === 'local') return true;
+  return false;
+}
+
 function isAuthRequired(err: unknown): boolean {
   return (err as { code?: string } | null)?.code === 'AUTH_REQUIRED';
 }
@@ -129,7 +153,7 @@ export class ConnectorsManager {
   readonly stdioPool: StdioMcpPool;
   readonly pluginRegistry: ConnectorPluginRegistry;
   private bus?: EventBus;
-  private oauth?: OAuthPkceManager;
+  private oauth?: AccountTokenRefresher;
   private composio?: ComposioGatewayManager;
 
   constructor(
@@ -163,7 +187,7 @@ export class ConnectorsManager {
 
   setRuntimeDeps(deps: {
     bus?: EventBus;
-    oauth?: OAuthPkceManager;
+    oauth?: AccountTokenRefresher;
     composio?: ComposioGatewayManager;
   }): void {
     if (deps.bus) this.bus = deps.bus;
@@ -331,8 +355,11 @@ export class ConnectorsManager {
 
     const now = Date.now();
     const id = `acct-${uuid().slice(0, 12)}`;
-    const existing = this.listAccounts(connectorId);
-    const isDefault = input.setDefault === true || existing.length === 0;
+    const ownerUserId = input.ownerUserId ?? null;
+    const existingForOwner = this.db.db
+      .prepare('SELECT id FROM connector_accounts WHERE connector_id = ? AND owner_user_id IS ?')
+      .all(connectorId, ownerUserId) as { id: string }[];
+    const isDefault = input.setDefault === true || existingForOwner.length === 0;
     const isDemo = input.demo === true && !hasRealCred;
     const inferredProvider: ConnectorAccount['authProvider'] =
       input.authProvider ??
@@ -373,17 +400,10 @@ export class ConnectorsManager {
     };
 
     const tx = this.db.db.transaction(() => {
-      const ownerUserId = input.ownerUserId ?? null;
       if (isDefault) {
-        if (ownerUserId) {
-          this.db.db
-            .prepare('UPDATE connector_accounts SET is_default = 0 WHERE connector_id = ? AND owner_user_id = ?')
-            .run(connectorId, ownerUserId);
-        } else {
-          this.db.db
-            .prepare('UPDATE connector_accounts SET is_default = 0 WHERE connector_id = ? AND owner_user_id IS NULL')
-            .run(connectorId);
-        }
+        this.db.db
+          .prepare('UPDATE connector_accounts SET is_default = 0 WHERE connector_id = ? AND owner_user_id IS ?')
+          .run(connectorId, ownerUserId);
       }
       this.db.db
         .prepare(
@@ -428,11 +448,15 @@ export class ConnectorsManager {
   }
 
   setActiveAccount(connectorId: string, accountId: string): ConnectorAccount {
-    const acct = this.listAccounts(connectorId).find((a) => a.id === accountId);
-    if (!acct) throw new HttpError(404, `account not found: ${accountId}`);
+    const ownerUserId = this.getAccountOwnerUserId(connectorId, accountId);
+    if (ownerUserId === undefined) throw new HttpError(404, `account not found: ${accountId}`);
     const tx = this.db.db.transaction(() => {
-      this.db.db.prepare('UPDATE connector_accounts SET is_default = 0 WHERE connector_id = ?').run(connectorId);
-      this.db.db.prepare('UPDATE connector_accounts SET is_default = 1 WHERE id = ?').run(accountId);
+      this.db.db
+        .prepare('UPDATE connector_accounts SET is_default = 0 WHERE connector_id = ? AND owner_user_id IS ?')
+        .run(connectorId, ownerUserId);
+      this.db.db
+        .prepare('UPDATE connector_accounts SET is_default = 1 WHERE id = ? AND connector_id = ?')
+        .run(accountId, connectorId);
     });
     tx();
     return this.listAccounts(connectorId).find((a) => a.id === accountId)!;
@@ -483,14 +507,21 @@ export class ConnectorsManager {
 
   removeAccount(connectorId: string, accountId: string): void {
     const tx = this.db.db.transaction(() => {
+      const ownerUserId = this.getAccountOwnerUserId(connectorId, accountId);
+      if (ownerUserId === undefined) throw new HttpError(404, `account not found: ${accountId}`);
       const res = this.db.db
         .prepare('DELETE FROM connector_accounts WHERE id = ? AND connector_id = ?')
         .run(accountId, connectorId);
       if (res.changes === 0) throw new HttpError(404, `account not found: ${accountId}`);
-      const remaining = this.listAccounts(connectorId);
-      if (remaining.length > 0 && !remaining.some((a) => a.isDefault)) {
-        this.db.db.prepare('UPDATE connector_accounts SET is_default = 1 WHERE id = ?').run(remaining[0]!.id);
+      const remainingForOwner = this.db.db
+        .prepare(
+          'SELECT id, is_default FROM connector_accounts WHERE connector_id = ? AND owner_user_id IS ? ORDER BY is_default DESC, connected_at_ms ASC',
+        )
+        .all(connectorId, ownerUserId) as { id: string; is_default: number }[];
+      if (remainingForOwner.length > 0 && !remainingForOwner.some((a) => Boolean(a.is_default))) {
+        this.db.db.prepare('UPDATE connector_accounts SET is_default = 1 WHERE id = ?').run(remainingForOwner[0]!.id);
       }
+      const remaining = this.listAccounts(connectorId);
       if (remaining.length === 0) {
         this.db.db
           .prepare("UPDATE connectors SET status = 'auth-required', updated_at_ms = ? WHERE id = ? AND kind = 'oauth'")
@@ -591,16 +622,14 @@ export class ConnectorsManager {
               'SELECT * FROM connectors WHERE owner_user_id = ? OR (owner_user_id IS NULL AND shared_with_members = 1) ORDER BY created_at_ms ASC, name ASC',
             )
             .all(userId ?? '') as Record<string, unknown>[]);
-    const NEVER_SHARED = new Set(['mcp-filesystem', 'mcp-git', 'mcp-sqlite', 'cua-driver']);
     return rows
       .filter((r) => {
         if (role === 'admin') return true;
-        const cid = String(r.catalog_id ?? r.id ?? '').toLowerCase();
-        const kind = String(r.kind ?? '').toLowerCase();
-        if (NEVER_SHARED.has(cid) || kind === 'stdio' || kind === 'local-mcp' || kind === 'cua') {
-          return false;
-        }
-        return true;
+        return !isHostOnlyConnectorMeta({
+          id: String(r.id ?? ''),
+          catalogId: r.catalog_id ? String(r.catalog_id) : null,
+          kind: String(r.kind ?? ''),
+        });
       })
       .map((r) => this.mapConnector(r, { viewerUserId: userId, viewerRole: role }));
   }
@@ -740,15 +769,10 @@ export class ConnectorsManager {
         : 'unknown';
 
     const ownerUserId = input.ownerUserId ?? null;
-    const NEVER_SHARED = new Set(['mcp-filesystem', 'mcp-git', 'mcp-sqlite', 'cua-driver']);
-    const cidLower = String(catalogId ?? id).toLowerCase();
     const sharedWithMembers =
       ownerUserId === null &&
       input.sharedWithMembers === true &&
-      !NEVER_SHARED.has(cidLower) &&
-      kind !== 'stdio' &&
-      kind !== 'local-mcp' &&
-      kind !== 'cua'
+      !isHostOnlyConnectorMeta({ id, catalogId, kind })
         ? 1
         : 0;
 
@@ -818,22 +842,21 @@ export class ConnectorsManager {
       ...(patch.disabledTools !== undefined ? { disabledTools: patch.disabledTools } : {}),
     };
     const now = Date.now();
-    const NEVER_SHARED = new Set(['mcp-filesystem', 'mcp-git', 'mcp-sqlite', 'cua-driver']);
     const nextKind = patch.kind !== undefined ? patch.kind : String(cur.kind);
     const nextAuth = isHttpMcp(nextKind)
       ? prepareHttpMcpAuth(nextCfg, patch, curAuth)
       : { ...curAuth, ...patch.auth };
-    const cidLower = String(cur.catalog_id ?? id).toLowerCase();
     const nextOwner = cur.owner_user_id ? String(cur.owner_user_id) : null;
     const rawShared =
       patch.sharedWithMembers !== undefined ? Boolean(patch.sharedWithMembers) : Boolean(cur.shared_with_members);
     const nextShared =
       nextOwner === null &&
       rawShared &&
-      !NEVER_SHARED.has(cidLower) &&
-      nextKind !== 'stdio' &&
-      nextKind !== 'local-mcp' &&
-      nextKind !== 'cua'
+      !isHostOnlyConnectorMeta({
+        id,
+        catalogId: cur.catalog_id ? String(cur.catalog_id) : null,
+        kind: nextKind,
+      })
         ? 1
         : 0;
     this.db.db
@@ -861,8 +884,7 @@ export class ConnectorsManager {
     const urlChanged = patch.url !== undefined && patch.url !== String(cur.url ?? '');
     const authChanged = patch.auth !== undefined || patch.headers !== undefined || patch.config?.headers !== undefined;
     if (urlChanged || authChanged) {
-      this.mcpSessions.delete(id);
-      this.mcpSessionInitialized.delete(id);
+      this.clearMcpSessions(id);
     }
     this.emitConnectorsChanged({ type: 'updated', connectorId: id });
     return updated;
@@ -880,8 +902,7 @@ export class ConnectorsManager {
   deleteConnector(id: string): boolean {
     const res = this.db.db.prepare('DELETE FROM connectors WHERE id = ?').run(id);
     if (res.changes > 0) {
-      this.mcpSessions.delete(id);
-      this.mcpSessionInitialized.delete(id);
+      this.clearMcpSessions(id);
       this.emitConnectorsChanged({ type: 'deleted', connectorId: id });
     }
     return res.changes > 0;
@@ -889,20 +910,60 @@ export class ConnectorsManager {
 
   /* ---------------------- Remote MCP JSON-RPC & Health ---------------------- */
 
-  private buildConnectorHeaders(connectorId: string, overrideToken?: string): Record<string, string> {
+  private getMcpSessionKey(connectorId: string, accountId?: string): string {
+    return accountId ? `${connectorId}::${accountId}` : connectorId;
+  }
+
+  private clearMcpSessions(connectorId: string): void {
+    const prefix = `${connectorId}::`;
+    for (const key of [...this.mcpSessions.keys()]) {
+      if (key === connectorId || key.startsWith(prefix)) this.mcpSessions.delete(key);
+    }
+    for (const key of [...this.mcpSessionInitialized]) {
+      if (key === connectorId || key.startsWith(prefix)) this.mcpSessionInitialized.delete(key);
+    }
+  }
+
+  private hasDirectConnectorAuth(connectorId: string): boolean {
+    const row = this.db.db.prepare('SELECT auth_json, config_json FROM connectors WHERE id = ?').get(connectorId) as
+      | { auth_json: string; config_json: string }
+      | undefined;
+    if (!row) return false;
+    const auth = unsealSecretObject(this.db.dataDir, row.auth_json);
+    const cfg = safeJson<Record<string, unknown>>(row.config_json, {});
+    const customHeaders = auth.headers ?? cfg.headers;
+    const hasHeaders = Boolean(customHeaders && typeof customHeaders === 'object' && Object.keys(customHeaders).length > 0);
+    return Boolean(auth.apiKey || auth.bearerToken || auth.accessToken || auth.token || hasHeaders);
+  }
+
+  private buildConnectorHeaders(
+    connectorId: string,
+    opts?: {
+      overrideToken?: string;
+      sessionKey?: string;
+      suppressConnectorAuth?: boolean;
+      disableUnscopedAccountFallback?: boolean;
+    },
+  ): Record<string, string> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    };
+    const sessionId = this.mcpSessions.get(opts?.sessionKey ?? connectorId);
+    if (sessionId) {
+      headers['Mcp-Session-Id'] = sessionId;
+    }
+    if (opts?.suppressConnectorAuth) {
+      if (opts.overrideToken) {
+        headers.Authorization = `Bearer ${opts.overrideToken}`;
+      }
+      return headers;
+    }
     const row = this.db.db.prepare('SELECT auth_json, config_json FROM connectors WHERE id = ?').get(connectorId) as
       | { auth_json: string; config_json: string }
       | undefined;
     const auth = unsealSecretObject(this.db.dataDir, row?.auth_json);
     const cfg = safeJson<Record<string, unknown>>(row?.config_json, {});
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      Accept: 'application/json, text/event-stream',
-    };
-    const sessionId = this.mcpSessions.get(connectorId);
-    if (sessionId) {
-      headers['Mcp-Session-Id'] = sessionId;
-    }
     const customHeaders = auth.headers ?? cfg.headers;
     if (customHeaders && typeof customHeaders === 'object') {
       for (const [k, v] of Object.entries(customHeaders)) {
@@ -910,14 +971,14 @@ export class ConnectorsManager {
       }
     }
     const token =
-      overrideToken ||
+      opts?.overrideToken ||
       (typeof auth.bearerToken === 'string' && auth.bearerToken) ||
       (typeof auth.accessToken === 'string' && auth.accessToken) ||
       (typeof auth.token === 'string' && auth.token) ||
       (typeof auth.apiKey === 'string' && auth.apiKey);
     if (token) {
       headers.Authorization = `Bearer ${token}`;
-    } else if (!headers.Authorization) {
+    } else if (!headers.Authorization && !opts?.disableUnscopedAccountFallback) {
       const accts = this.listAccounts(connectorId);
       const active = accts.find((a) => a.isDefault) ?? accts[0];
       if (active) {
@@ -940,6 +1001,8 @@ export class ConnectorsManager {
       accountId?: string;
       userId?: string;
       overrideToken?: string;
+      suppressConnectorAuth?: boolean;
+      disableUnscopedAccountFallback?: boolean;
       retriedAuth?: boolean;
       retriedSession?: boolean;
       signal?: AbortSignal;
@@ -954,6 +1017,8 @@ export class ConnectorsManager {
     } catch (err) {
       throw new HttpError(403, err instanceof Error ? err.message : 'MCP endpoint blocked by SSRF guard');
     }
+
+    const sessionKey = this.getMcpSessionKey(connectorId, opts?.accountId);
 
     let tokenOverride = opts?.overrideToken;
     if (opts?.accountId && opts?.userId && this.oauth && !opts.retriedAuth) {
@@ -982,10 +1047,10 @@ export class ConnectorsManager {
     if (
       method !== 'initialize' &&
       !opts?.retriedSession &&
-      !this.mcpSessions.get(connectorId) &&
-      !this.mcpSessionInitialized.has(connectorId)
+      !this.mcpSessions.get(sessionKey) &&
+      !this.mcpSessionInitialized.has(sessionKey)
     ) {
-      let initPromise = this.mcpInitInFlight.get(connectorId);
+      let initPromise = this.mcpInitInFlight.get(sessionKey);
       if (!initPromise) {
         initPromise = this.mcpJsonRpc(
           connectorId,
@@ -1001,15 +1066,21 @@ export class ConnectorsManager {
           .then(() => undefined)
           .catch(ignoreUnsupportedInitialize)
           .finally(() => {
-            this.mcpInitInFlight.delete(connectorId);
+            this.mcpInitInFlight.delete(sessionKey);
           });
-        this.mcpInitInFlight.set(connectorId, initPromise);
+        this.mcpInitInFlight.set(sessionKey, initPromise);
       }
       await initPromise;
-      this.mcpSessionInitialized.add(connectorId);
+      this.mcpSessionInitialized.add(sessionKey);
     }
 
-    const headers = this.buildConnectorHeaders(connectorId, tokenOverride);
+    const sentToken = tokenOverride;
+    const headers = this.buildConnectorHeaders(connectorId, {
+      overrideToken: tokenOverride,
+      sessionKey,
+      suppressConnectorAuth: opts?.suppressConnectorAuth,
+      disableUnscopedAccountFallback: opts?.disableUnscopedAccountFallback,
+    });
     const body = JSON.stringify({
       jsonrpc: '2.0',
       id: uuid(),
@@ -1019,8 +1090,7 @@ export class ConnectorsManager {
     const hadSessionId = Boolean(headers['Mcp-Session-Id']);
     const resp = await this.fetchImpl(endpointUrl, {
       method: 'POST',
-      // Custom API-key headers can survive cross-origin redirects.
-      ...(connRow && isHttpMcp(connRow.kind) ? { redirect: 'error' as const } : {}),
+      redirect: 'error',
       headers,
       body,
       ...(opts?.signal ? { signal: opts.signal } : {}),
@@ -1028,23 +1098,32 @@ export class ConnectorsManager {
 
     const respSession = resp.headers.get('mcp-session-id');
     if (respSession && respSession.trim()) {
-      this.mcpSessions.set(connectorId, respSession.trim());
+      this.mcpSessions.set(sessionKey, respSession.trim());
     }
     if (method === 'initialize') {
       // Remember that initialize already ran for this connector (stateless
       // servers never return a session id, so this stops repeated round-trips).
-      this.mcpSessionInitialized.add(connectorId);
+      this.mcpSessionInitialized.add(sessionKey);
     }
 
     if (resp.status === 401 && opts?.accountId && opts?.userId && this.oauth && !opts.retriedAuth) {
+      void resp.body?.cancel().catch(() => undefined);
       try {
-        await this.oauth.refreshAccountToken({
-          userId: opts.userId,
-          connectorId,
-          accountId: opts.accountId,
-        });
-        const nextCreds = this.getAccountCredentials(opts.accountId);
-        const nextTok = typeof nextCreds.accessToken === 'string' ? nextCreds.accessToken : undefined;
+        const latestCreds = this.getAccountCredentials(opts.accountId);
+        const latestTok =
+          typeof latestCreds.accessToken === 'string' && latestCreds.accessToken
+            ? latestCreds.accessToken
+            : undefined;
+        let nextTok = latestTok;
+        if (!latestTok || !sentToken || latestTok === sentToken) {
+          await this.oauth.refreshAccountToken({
+            userId: opts.userId,
+            connectorId,
+            accountId: opts.accountId,
+          });
+          const nextCreds = this.getAccountCredentials(opts.accountId);
+          nextTok = typeof nextCreds.accessToken === 'string' ? nextCreds.accessToken : undefined;
+        }
         return await this.mcpJsonRpc(connectorId, endpointUrl, method, params, {
           ...opts,
           overrideToken: nextTok,
@@ -1062,8 +1141,8 @@ export class ConnectorsManager {
       void resp.body?.cancel().catch(() => undefined);
       const message = 'Authentication required (HTTP 401). Update credentials and test the connector.';
       if (connRow && isHttpMcp(connRow.kind)) {
-        this.mcpSessions.delete(connectorId);
-        this.mcpSessionInitialized.delete(connectorId);
+        this.mcpSessions.delete(sessionKey);
+        this.mcpSessionInitialized.delete(sessionKey);
         const now = Date.now();
         this.db.db
           .prepare("UPDATE connectors SET status = 'auth-required', last_checked_at_ms = ?, last_error = ?, updated_at_ms = ? WHERE id = ?")
@@ -1081,8 +1160,8 @@ export class ConnectorsManager {
         (resp.status === 400 && /no valid session|session.*(not found|invalid|expired)/i.test(text)) ||
         (resp.status === 404 && hadSessionId);
       if (sessionExpired && !opts?.retriedSession && method !== 'initialize') {
-        this.mcpSessions.delete(connectorId);
-        this.mcpSessionInitialized.delete(connectorId);
+        this.mcpSessions.delete(sessionKey);
+        this.mcpSessionInitialized.delete(sessionKey);
         await this.mcpJsonRpc(
           connectorId,
           endpointUrl,
@@ -1131,7 +1210,10 @@ export class ConnectorsManager {
     return rpcMsg.result;
   }
 
-  async testConnector(id: string): Promise<ConnectorHealthResult> {
+  async testConnector(
+    id: string,
+    caller?: { accountId?: string; userId?: string; role?: 'admin' | 'member' },
+  ): Promise<ConnectorHealthResult> {
     const conn = this.getConnector(id);
     if (!conn) throw new HttpError(404, `connector not found: ${id}`);
 
@@ -1176,7 +1258,13 @@ export class ConnectorsManager {
       if (!effectiveMcpUrl && (conn.kind === 'mcp-http' || conn.kind === 'mcp-sse' || conn.kind === 'mcp')) {
         throw new Error('MCP endpoint URL is required');
       }
-      const activeAcctForTest = this.listAccounts(id).find((a) => a.isDefault) ?? this.listAccounts(id)[0];
+      const candidateAccounts = caller?.userId
+        ? this.listAccountsForUser(id, caller.userId, caller.role ?? 'member')
+        : this.listAccounts(id);
+      const activeAcctForTest =
+        (caller?.accountId ? candidateAccounts.find((a) => a.id === caller.accountId) : undefined) ??
+        candidateAccounts.find((a) => a.isDefault) ??
+        candidateAccounts[0];
       const testCreds = activeAcctForTest ? this.getAccountCredentials(activeAcctForTest.id) : {};
       const testToken =
         (typeof testCreds.accessToken === 'string' && testCreds.accessToken) ||
@@ -1196,8 +1284,21 @@ export class ConnectorsManager {
         // Remote HTTP/SSE/Streamable-HTTP MCP discovery
         // Direct servers must use the same saved credentials for tests and calls.
         const testAuth = isHttpMcp(conn.kind)
-          ? undefined
-          : { accountId: activeAcctForTest?.id, overrideToken: testToken || undefined };
+          ? caller?.userId
+            ? {
+                accountId: activeAcctForTest?.id,
+                userId: caller.userId,
+                overrideToken: testToken || undefined,
+                disableUnscopedAccountFallback: true,
+              }
+            : undefined
+          : {
+              accountId: activeAcctForTest?.id,
+              userId: caller?.userId,
+              overrideToken: testToken || undefined,
+              disableUnscopedAccountFallback: Boolean(caller?.userId || caller?.accountId),
+              suppressConnectorAuth: Boolean(caller?.userId && (caller.role ?? 'member') !== 'admin'),
+            };
         try {
           await this.mcpJsonRpc(
             id,
@@ -1330,9 +1431,12 @@ export class ConnectorsManager {
       }
 
       if (conn.kind === 'oauth' || conn.kind === 'app') {
-        const accounts = this.listAccounts(id);
+        const accounts = candidateAccounts;
         const active = accounts.find((a) => a.status === 'active');
-        const hasCred = Boolean(active || conn.hasAuthCredentials);
+        const hasCred = Boolean(
+          active ||
+            ((!caller?.userId || caller.role === 'admin') && this.hasDirectConnectorAuth(id)),
+        );
         const now = Date.now();
         if (!hasCred) {
           this.db.db
@@ -1447,7 +1551,15 @@ export class ConnectorsManager {
     conn: ExtendedInstalledConnector,
     method: string,
     params: Record<string, unknown> = {},
-    opts?: { accountId?: string; userId?: string; overrideToken?: string; signal?: AbortSignal; timeoutMs?: number },
+    opts?: {
+      accountId?: string;
+      userId?: string;
+      overrideToken?: string;
+      suppressConnectorAuth?: boolean;
+      disableUnscopedAccountFallback?: boolean;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    },
   ): Promise<unknown> {
     if (conn.kind === 'stdio') {
       const cfg = this.getStdioConfig(conn);
@@ -1466,6 +1578,8 @@ export class ConnectorsManager {
       accountId: opts?.accountId,
       userId: opts?.userId,
       overrideToken: opts?.overrideToken,
+      suppressConnectorAuth: opts?.suppressConnectorAuth,
+      disableUnscopedAccountFallback: opts?.disableUnscopedAccountFallback,
       signal: opts?.signal,
     });
   }
@@ -1503,21 +1617,188 @@ export class ConnectorsManager {
     }
   }
 
+  private resolveAuthorizedConnectorAccess(
+    connectorId: string,
+    caller?: { userId?: string; role?: 'admin' | 'member' },
+  ):
+    | {
+        ok: true;
+        conn: ExtendedInstalledConnector;
+        meta: { exists: boolean; ownerUserId: string | null; sharedWithMembers: boolean; kind: string; catalogId: string | null };
+        callerRole: 'admin' | 'member';
+      }
+    | {
+        ok: false;
+        result: { output: { error: string }; isError: true };
+      } {
+    const meta = this.getConnectorOwnershipMeta(connectorId);
+    if (!meta.exists) {
+      return { ok: false, result: { output: { error: `Connector not found: ${connectorId}` }, isError: true } };
+    }
+    const callerRole: 'admin' | 'member' = caller?.role ?? 'admin';
+    if (caller?.userId) {
+      if (callerRole !== 'admin') {
+        if (isHostOnlyConnectorMeta({ id: connectorId, catalogId: meta.catalogId, kind: meta.kind })) {
+          return {
+            ok: false,
+            result: { output: { error: `Access denied: host-local connector ${connectorId} requires admin` }, isError: true },
+          };
+        }
+        if (meta.ownerUserId !== caller.userId && !(meta.ownerUserId === null && meta.sharedWithMembers)) {
+          return {
+            ok: false,
+            result: { output: { error: `Access denied to connector ${connectorId}` }, isError: true },
+          };
+        }
+      } else if (meta.ownerUserId && meta.ownerUserId !== caller.userId) {
+        return {
+          ok: false,
+          result: { output: { error: `Access denied to connector ${connectorId}` }, isError: true },
+        };
+      }
+    }
+    const conn = this.getConnector(connectorId);
+    if (!conn) {
+      return { ok: false, result: { output: { error: `Connector not found: ${connectorId}` }, isError: true } };
+    }
+    if (!conn.enabled) {
+      return { ok: false, result: { output: { error: `Connector is disabled: ${connectorId}` }, isError: true } };
+    }
+    return { ok: true, conn, meta, callerRole };
+  }
+
+  private resolveScopedAccountContext(
+    conn: ExtendedInstalledConnector,
+    meta: { ownerUserId: string | null; sharedWithMembers: boolean },
+    caller?: { userId?: string; role?: 'admin' | 'member' },
+  ):
+    | {
+        ok: true;
+        activeAcct: ConnectorAccount | undefined;
+        creds: Record<string, unknown>;
+        token: string;
+        isDemo: boolean;
+        hasGlobalCreds: boolean;
+      }
+    | {
+        ok: false;
+        result: {
+          output: { error: string; code: 'AUTH_REQUIRED'; connectorId: string; connectorName: string };
+          isError: true;
+          authRequired: { connectorId: string; connectorName: string; reason: string };
+        };
+      } {
+    const callerRole: 'admin' | 'member' = caller?.role ?? 'admin';
+    const scopedAccounts = caller?.userId
+      ? this.listAccountsForUser(conn.id, caller.userId, callerRole)
+      : conn.accounts;
+    const activeAcct = scopedAccounts.find((a) => a.isDefault) ?? scopedAccounts[0];
+    const hasGlobalCreds =
+      (!caller?.userId || callerRole === 'admin' || meta.ownerUserId === caller.userId) &&
+      this.hasDirectConnectorAuth(conn.id);
+    if (conn.kind === 'oauth' && !activeAcct && !hasGlobalCreds) {
+      const reason = `Connector ${conn.name} requires a personal authenticated account`;
+      return {
+        ok: false,
+        result: {
+          output: { error: reason, code: 'AUTH_REQUIRED', connectorId: conn.id, connectorName: conn.name },
+          isError: true,
+          authRequired: { connectorId: conn.id, connectorName: conn.name, reason },
+        },
+      };
+    }
+    const creds = activeAcct ? this.getAccountCredentials(activeAcct.id) : {};
+    const token =
+      typeof creds.accessToken === 'string' && creds.accessToken
+        ? creds.accessToken
+        : typeof creds.apiKey === 'string' && creds.apiKey
+          ? creds.apiKey
+          : '';
+    const isDemo = Boolean(creds.demo) || token.startsWith('demo-oauth-');
+    return { ok: true, activeAcct, creds, token, isDemo, hasGlobalCreds };
+  }
+
+  private async runScopedMcpMethod(
+    connectorId: string,
+    method: 'resources/list' | 'resources/read' | 'prompts/list',
+    params: Record<string, unknown>,
+    caller?: { userId?: string; role?: 'admin' | 'member' },
+    signal?: AbortSignal,
+  ): Promise<{ output: unknown; isError?: boolean }> {
+    const access = this.resolveAuthorizedConnectorAccess(connectorId, caller);
+    if (!access.ok) return access.result;
+    const { conn, meta, callerRole } = access;
+
+    if (conn.kind === 'stdio') {
+      try {
+        return { output: await this.mcpRequest(conn, method, params, { signal }) };
+      } catch (err) {
+        return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
+      }
+    }
+
+    const scoped = this.resolveScopedAccountContext(conn, meta, caller);
+    if (!scoped.ok) return scoped.result;
+    const { activeAcct, creds, token, hasGlobalCreds } = scoped;
+
+    if (isHttpMcp(conn.kind)) {
+      try {
+        return {
+          output: await this.mcpRequest(conn, method, params, {
+            accountId: activeAcct?.id,
+            userId: caller?.userId,
+            overrideToken: token || undefined,
+            disableUnscopedAccountFallback: Boolean(caller?.userId),
+            signal,
+          }),
+        };
+      } catch (err) {
+        return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
+      }
+    }
+
+    if (conn.kind === 'oauth' && !token && !hasGlobalCreds) {
+      const reason = `Connector ${conn.name} requires a personal authenticated account`;
+      return {
+        output: { error: reason, code: 'AUTH_REQUIRED', connectorId: conn.id, connectorName: conn.name },
+        isError: true,
+      };
+    }
+
+    const presetId = conn.catalogId ?? conn.id;
+    const catEntry = this.findCatalogEntry(presetId);
+    const effectiveMcpUrl =
+      (typeof creds.mcpEndpointUrl === 'string' && creds.mcpEndpointUrl) ||
+      conn.url ||
+      catEntry?.mcpEndpointUrl ||
+      '';
+    if (!effectiveMcpUrl) {
+      return { output: { error: `MCP connector "${conn.id}" has no endpoint URL` }, isError: true };
+    }
+
+    try {
+      const suppressConnectorAuth = Boolean(caller?.userId && callerRole !== 'admin' && meta.ownerUserId === null);
+      return {
+        output: await this.mcpJsonRpc(conn.id, effectiveMcpUrl, method, params, {
+          accountId: activeAcct?.id,
+          userId: caller?.userId,
+          overrideToken: token || undefined,
+          suppressConnectorAuth,
+          disableUnscopedAccountFallback: Boolean(caller?.userId),
+          signal,
+        }),
+      };
+    } catch (err) {
+      return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
+    }
+  }
+
   async listResources(
     connectorId: string,
     caller?: { userId?: string; role?: 'admin' | 'member' },
     signal?: AbortSignal,
   ): Promise<{ output: unknown; isError?: boolean }> {
-    const conn = this.getConnector(connectorId);
-    if (!conn || !conn.enabled) return { output: { error: `Connector unavailable: ${connectorId}` }, isError: true };
-    if (caller?.userId && (caller.role ?? 'admin') !== 'admin' && conn.kind === 'stdio') {
-      return { output: { error: `Access denied: stdio connector ${connectorId} requires admin` }, isError: true };
-    }
-    try {
-      return { output: await this.mcpRequest(conn, 'resources/list', {}, { signal }) };
-    } catch (err) {
-      return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
-    }
+    return this.runScopedMcpMethod(connectorId, 'resources/list', {}, caller, signal);
   }
 
   async readResource(
@@ -1526,16 +1807,7 @@ export class ConnectorsManager {
     caller?: { userId?: string; role?: 'admin' | 'member' },
     signal?: AbortSignal,
   ): Promise<{ output: unknown; isError?: boolean }> {
-    const conn = this.getConnector(connectorId);
-    if (!conn || !conn.enabled) return { output: { error: `Connector unavailable: ${connectorId}` }, isError: true };
-    if (caller?.userId && (caller.role ?? 'admin') !== 'admin' && conn.kind === 'stdio') {
-      return { output: { error: `Access denied: stdio connector ${connectorId} requires admin` }, isError: true };
-    }
-    try {
-      return { output: await this.mcpRequest(conn, 'resources/read', { uri }, { signal }) };
-    } catch (err) {
-      return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
-    }
+    return this.runScopedMcpMethod(connectorId, 'resources/read', { uri }, caller, signal);
   }
 
   async listPrompts(
@@ -1543,16 +1815,7 @@ export class ConnectorsManager {
     caller?: { userId?: string; role?: 'admin' | 'member' },
     signal?: AbortSignal,
   ): Promise<{ output: unknown; isError?: boolean }> {
-    const conn = this.getConnector(connectorId);
-    if (!conn || !conn.enabled) return { output: { error: `Connector unavailable: ${connectorId}` }, isError: true };
-    if (caller?.userId && (caller.role ?? 'admin') !== 'admin' && conn.kind === 'stdio') {
-      return { output: { error: `Access denied: stdio connector ${connectorId} requires admin` }, isError: true };
-    }
-    try {
-      return { output: await this.mcpRequest(conn, 'prompts/list', {}, { signal }) };
-    } catch (err) {
-      return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
-    }
+    return this.runScopedMcpMethod(connectorId, 'prompts/list', {}, caller, signal);
   }
 
   close(): void {
@@ -1571,22 +1834,9 @@ export class ConnectorsManager {
     isError?: boolean;
     authRequired?: { connectorId: string; connectorName: string; reason: string };
   }> {
-    const meta = this.getConnectorOwnershipMeta(connectorId);
-    if (!meta.exists) return { output: { error: `Connector not found: ${connectorId}` }, isError: true };
-    const callerRole: 'admin' | 'member' = caller?.role ?? 'admin';
-    if (caller?.userId && callerRole !== 'admin') {
-      const NEVER_SHARED = new Set(['mcp-filesystem', 'mcp-git', 'mcp-sqlite', 'cua-driver']);
-      const cidLower = (meta.catalogId ?? connectorId).toLowerCase();
-      if (NEVER_SHARED.has(cidLower) || meta.kind === 'stdio' || meta.kind === 'local-mcp' || meta.kind === 'cua') {
-        return { output: { error: `Access denied: host-local connector ${connectorId} requires admin` }, isError: true };
-      }
-      if (meta.ownerUserId !== caller.userId && !(meta.ownerUserId === null && meta.sharedWithMembers)) {
-        return { output: { error: `Access denied to connector ${connectorId}` }, isError: true };
-      }
-    }
-    const conn = this.getConnector(connectorId);
-    if (!conn) return { output: { error: `Connector not found: ${connectorId}` }, isError: true };
-    if (!conn.enabled) return { output: { error: `Connector is disabled: ${connectorId}` }, isError: true };
+    const access = this.resolveAuthorizedConnectorAccess(connectorId, caller);
+    if (!access.ok) return access.result;
+    const { conn, meta, callerRole } = access;
     if (conn.disabledTools.includes(toolName)) {
       return { output: { error: `Tool is disabled on connector ${connectorId}: ${toolName}` }, isError: true };
     }
@@ -1620,13 +1870,29 @@ export class ConnectorsManager {
       }
     }
 
+    // Scope accounts strictly to caller when provided
+    const scoped = this.resolveScopedAccountContext(conn, meta, caller);
+    if (!scoped.ok) return scoped.result;
+    const { activeAcct, creds, token, isDemo } = scoped;
+
     // 2. Direct custom/remote HTTP/SSE MCP
     if (conn.url && isHttpMcp(conn.kind)) {
       try {
-        const result = await this.mcpRequest(conn, 'tools/call', {
-          name: toolName,
-          arguments: args,
-        }, { signal });
+        const result = await this.mcpRequest(
+          conn,
+          'tools/call',
+          {
+            name: toolName,
+            arguments: args,
+          },
+          {
+            accountId: activeAcct?.id,
+            userId: caller?.userId,
+            overrideToken: token || undefined,
+            disableUnscopedAccountFallback: Boolean(caller?.userId),
+            signal,
+          },
+        );
         return { output: result };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1638,30 +1904,6 @@ export class ConnectorsManager {
         };
       }
     }
-
-    // Scope accounts strictly to caller when provided
-    const scopedAccounts = caller?.userId
-      ? this.listAccountsForUser(conn.id, caller.userId, callerRole)
-      : conn.accounts;
-    const activeAcct = scopedAccounts.find((a) => a.isDefault) ?? scopedAccounts[0];
-    const hasGlobalCreds = (!caller?.userId || callerRole === 'admin' || meta.ownerUserId === caller.userId) && conn.hasAuthCredentials;
-    if (conn.kind === 'oauth' && !activeAcct && !hasGlobalCreds) {
-      const reason = `Connector ${conn.name} requires a personal authenticated account`;
-      return {
-        output: { error: reason, code: 'AUTH_REQUIRED', connectorId: conn.id, connectorName: conn.name },
-        isError: true,
-        authRequired: { connectorId: conn.id, connectorName: conn.name, reason },
-      };
-    }
-
-    const creds = activeAcct ? this.getAccountCredentials(activeAcct.id) : {};
-    const token =
-      typeof creds.accessToken === 'string' && creds.accessToken
-        ? creds.accessToken
-        : typeof creds.apiKey === 'string' && creds.apiKey
-          ? creds.apiKey
-          : '';
-    const isDemo = Boolean(creds.demo) || token.startsWith('demo-oauth-');
 
     // 3. Composio-backed account execution
     if (!isDemo && creds.authProvider === 'composio' && this.composio && this.composio.isEnabled()) {
@@ -1688,6 +1930,7 @@ export class ConnectorsManager {
       const isNativePat = creds.authProvider !== 'mcp-oauth' && ['github', 'slack', 'notion'].includes(presetId);
       if (!isNativePat) {
         try {
+          const suppressConnectorAuth = Boolean(caller?.userId && callerRole !== 'admin' && meta.ownerUserId === null);
           const result = await this.mcpJsonRpc(
             conn.id,
             effectiveMcpUrl,
@@ -1697,6 +1940,8 @@ export class ConnectorsManager {
               accountId: activeAcct?.id,
               userId: caller?.userId,
               overrideToken: token,
+              suppressConnectorAuth,
+              disableUnscopedAccountFallback: Boolean(caller?.userId),
               signal,
             },
           );

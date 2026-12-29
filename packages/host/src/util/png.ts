@@ -1,4 +1,4 @@
-import { deflateSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -28,6 +28,75 @@ function pngChunk(type: string, data: Buffer): Buffer {
   const crc = Buffer.alloc(4);
   crc.writeUInt32BE(crc32(crcInput), 0);
   return Buffer.concat([len, typeBuf, data, crc]);
+}
+
+/** Bound both the compressed input and scanline buffer on the prompt path. */
+export const MAX_PNG_REFILTER_BYTES = 128 * 1024;
+
+/**
+ * Some encoders deflate unfiltered RGB(A) rows. Try PNG's lossless Paeth
+ * predictor on those images only. Keep all metadata and alpha verbatim and
+ * leave interlaced, animated, already filtered or malformed PNGs alone.
+ */
+export function refilterSmallPng(png: Buffer): Buffer | null {
+  if (png.length < 57 || png.length > MAX_PNG_REFILTER_BYTES ||
+      png.readBigUInt64BE(0) !== 0x89504e470d0a1a0an || png.readUInt32BE(8) !== 13 ||
+      png.toString('latin1', 12, 16) !== 'IHDR' || png[24] !== 8 ||
+      png[26] !== 0 || png[27] !== 0 || png[28] !== 0) return null;
+  const channels = png[25] === 2 ? 3 : png[25] === 6 ? 4 : 0;
+  const stride = 1 + png.readUInt32BE(16) * channels;
+  const size = stride * png.readUInt32BE(20);
+  if (stride <= 1 || size === 0 || size > MAX_PNG_REFILTER_BYTES) return null;
+
+  const data: Buffer[] = [];
+  let start = 0;
+  let end = 0;
+  let complete = false;
+  for (let i = 8; i + 12 <= png.length;) {
+    const next = i + 12 + png.readUInt32BE(i);
+    if (next > png.length || png.readUInt32BE(next - 4) !== crc32(png.subarray(i + 4, next - 4))) return null;
+    const type = png.toString('latin1', i + 4, i + 8);
+    if (type === 'acTL') return null;
+    if (type === 'IDAT') {
+      if (end && end !== i) return null;
+      start ||= i;
+      end = next;
+      data.push(png.subarray(i + 8, next - 4));
+    }
+    if (type === 'IEND') {
+      complete = next === png.length && next === i + 12;
+      break;
+    }
+    i = next;
+  }
+  if (!start || !complete) return null;
+
+  let raw: Buffer;
+  try {
+    raw = inflateSync(Buffer.concat(data), { maxOutputLength: size });
+  } catch {
+    return null;
+  }
+  if (raw.length !== size) return null;
+  // Work backwards so the left, above and upper-left samples are still raw.
+  for (let row = size - stride; row >= 0; row -= stride) {
+    if (raw[row] !== 0) return null;
+    for (let i = row + stride - 1; i > row; i--) {
+      const left = i > row + channels ? raw[i - channels]! : 0;
+      const up = row ? raw[i - stride]! : 0;
+      const corner = row && i > row + channels ? raw[i - stride - channels]! : 0;
+      const a = Math.abs(up - corner);
+      const b = Math.abs(left - corner);
+      const c = Math.abs(left + up - 2 * corner);
+      raw[i] = raw[i]! - (a <= b && a <= c ? left : b <= c ? up : corner);
+    }
+    raw[row] = 4;
+  }
+
+  const compressed = deflateSync(raw, { level: 3 });
+  return compressed.length + 12 < end - start
+    ? Buffer.concat([png.subarray(0, start), pngChunk('IDAT', compressed), png.subarray(end)])
+    : null;
 }
 
 /**

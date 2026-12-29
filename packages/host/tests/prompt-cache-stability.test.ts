@@ -341,6 +341,38 @@ describe('prompt cache stability', () => {
     expect(direct!.messages.find((m) => m.tool_call_id === 'direct')?.content).toContain('"ok":true');
     expect(names(discovered!).filter((name) => !names(initial!).includes(name))).toEqual(['ListPlugins']);
     expect(discovered!.tools!.filter((t) => t.function.name !== 'ListPlugins')).toEqual(initial!.tools);
+    expect(discovered!.tools!.slice(0, -1)).toEqual(initial!.tools);
+  });
+
+  it('appends discoveries in call order, keeps the tail across turns, and never replays the catalog', async () => {
+    const mock = await startMockOpenAiChatServer((_body, index) => {
+      if (index === 0) return { toolCalls: [
+        { id: 'team', name: 'ToolSearch', arguments: { names: ['TeamTasks', 'WebSearch'] } },
+        { id: 'plugins', name: 'ToolSearch', arguments: { names: ['ListPlugins', 'TeamTasks'] } },
+      ] };
+      if (index === 1) return { toolCalls: [{ id: 'profile', name: 'ToolSearch', arguments: { query: 'UpdateProfile' } }] };
+      return { text: 'Done.' };
+    });
+    cleanups.push(mock.close);
+    const { server, admin } = await makeHostWithMockLlm(mock.url);
+    for (const prompt of ['Load the tools.', 'What did you find?']) {
+      server.kernel.sendPrompt({ agentId: 'main', userId: admin.id, prompt, clientNonce: prompt });
+      await server.kernel.drainAgent('main');
+    }
+    expect(mock.bodies).toHaveLength(4);
+    const [cold, batch, more, follow] = mock.bodies as [RecordedChatBody, RecordedChatBody, RecordedChatBody, RecordedChatBody];
+    const names = (body: RecordedChatBody) => body.tools!.map(t => t.function.name);
+    expect(names(cold)).toEqual(names(cold).sort());
+    expect(names(batch)).toEqual([...names(cold), 'TeamTasks', 'ListPlugins']);
+    expect(names(more)).toEqual([...names(batch), 'UpdateProfile']);
+    expect(follow.tools).toEqual(more.tools);
+    for (let i = 1; i < mock.bodies.length; i++) {
+      const before = mock.bodies[i - 1]!;
+      const after = mock.bodies[i]!;
+      expect(after.tools!.slice(0, before.tools!.length)).toEqual(before.tools);
+      expect(after.messages.slice(0, before.messages.length)).toEqual(before.messages);
+    }
+    expect(JSON.stringify(follow.messages.slice(1))).not.toContain('## Additional tools');
   });
 
   it('preserves exact byte-for-byte prefix across turns including 15 KB tool output, automation, and voice turns', async () => {

@@ -8,10 +8,10 @@ import {
   type TolerantTranscriptEntry,
 } from '@rokbot/protocol';
 import type { AgentDraft, DraftAttachment } from '@/storage/local-cache';
-import { api, normaliseWidgetResponseValue, TransportError } from '@/transport';
+import { api, normaliseWidgetResponseValue } from '@/transport';
 import { applyReactionToggle } from '@/lib/reactions';
 import { extractEntryAttachments } from '@/lib/entry-attachments';
-import { useOutboxStore } from './outbox-store';
+import { promptKey, useOutboxStore, type PendingPrompt } from './outbox-store';
 import { useRosterStore, registerBeforeSelectAgentHook } from './roster-store';
 import { useSessionStore } from './session-store';
 import { useUiStore } from './ui-store';
@@ -23,7 +23,7 @@ export interface OptimisticMessage {
   attachmentNames: string[];
   replyTo?: string;
   timestampMs: number;
-  status: 'sending' | 'failed';
+  status: 'sending' | 'admitted' | 'failed';
   queued?: boolean;
   error?: string;
 }
@@ -956,7 +956,7 @@ interface ChatState {
   flushDraftSave: (agentId: string) => void;
 
   // Send & control
-  sendMessage: (agentId: string) => Promise<void>;
+  sendMessage: (agentId: string) => Promise<boolean>;
   cancelQueuedSend: (agentId: string, clientNonce: string) => void;
   interruptRun: (agentId: string) => Promise<void>;
   startFresh: (agentId: string) => Promise<void>;
@@ -1053,6 +1053,99 @@ async function runFormEntryAction(
   } catch (err) {
     rollback();
     throw err;
+  }
+}
+
+async function sendOptimistically(input: PendingPrompt): Promise<boolean> {
+  const { agentId, clientNonce, prompt, attachmentNames, replyTo } = input;
+  const agent = useRosterStore.getState().agents.find((a) => a.id === agentId);
+  const optimistic: OptimisticMessage = {
+    agentId, clientNonce, prompt, attachmentNames, replyTo,
+    timestampMs: Date.now(),
+    status: 'sending',
+  };
+  useChatStore.setState((s) => ({
+    optimisticByAgent: {
+      ...s.optimisticByAgent,
+      [agentId]: [...(s.optimisticByAgent[agentId] ?? []), optimistic],
+    },
+  }));
+  const admitted = await useOutboxStore.getState().submit(input);
+  useChatStore.setState((s) => {
+    const list = s.optimisticByAgent[agentId];
+    // The SSE echo may have reconciled this bubble while POST was pending.
+    if (!list?.includes(optimistic)) return s;
+    const confirmed: OptimisticMessage = {
+      ...optimistic, status: 'admitted', queued: !!(agent?.isRunning || agent?.isComposingMessage),
+    };
+    return {
+      optimisticByAgent: {
+        ...s.optimisticByAgent,
+        [agentId]: admitted
+          ? list.map((o) => o === optimistic ? confirmed : o)
+          : list.filter((o) => o !== optimistic),
+      },
+    };
+  });
+  return admitted;
+}
+
+// Admission can arrive via the original POST, a status probe or an outbox
+// retry (including before this chat has been rehydrated). Only clear the
+// submitted revision. Edits made while the request was pending are a new draft.
+export function acknowledgePrompt(
+  { agentId, clientNonce, prompt, attachmentNames }: PendingPrompt,
+  now: number,
+): void {
+  const cache = useSessionStore.getState().cache;
+  const chat = useChatStore.getState();
+  const draft = chat.draftByAgent[agentId] ?? cache?.readDraft(agentId);
+  const clearDraft = draft?.clientNonce === clientNonce;
+  useChatStore.setState((s) => ({
+    ...(clearDraft ? {
+      draftByAgent: { ...s.draftByAgent, [agentId]: { text: '', attachments: [], updatedAt: Date.now() } },
+    } : {}),
+    userSentSeqByAgent: { ...s.userSentSeqByAgent, [agentId]: (s.userSentSeqByAgent[agentId] ?? 0) + 1 },
+  }));
+  if (clearDraft) {
+    clearTimeout(remoteDraftTimers[agentId]);
+    delete remoteDraftTimers[agentId];
+    clearTimeout(draftTimers[agentId]);
+    delete draftTimers[agentId];
+    cache?.writeDraft(agentId, null);
+    useRosterStore.getState().setDraftPreview(agentId, null);
+    void api.clearAgentDraft?.(agentId).catch(() => undefined);
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('rokbot:user-sent', { detail: { agentId, clientNonce } }));
+  }
+  const activeAgent = useRosterStore.getState().agents.find((a) => a.id === agentId);
+  if (activeAgent && (activeAgent.lastMessageAt ?? 0) <= now) {
+    const singleLinePrompt = prompt.replace(/\s+/g, ' ').trim();
+    const truncatedPrompt =
+      singleLinePrompt.length > 160 ? `${singleLinePrompt.slice(0, 159)}…` : singleLinePrompt;
+    const lastEntry: AgentSummary['lastEntry'] = truncatedPrompt
+      ? { kind: 'text', text: truncatedPrompt }
+      : attachmentNames.length > 0
+        ? {
+            kind: 'attachment',
+            count: attachmentNames.length,
+            kinds: [{ kind: 'file', count: attachmentNames.length }],
+          }
+        : activeAgent.lastEntry ?? null;
+    useRosterStore.getState().upsertAgent({
+      ...activeAgent,
+      lastEntry,
+      lastMessagePreview: truncatedPrompt || null,
+      lastMessageAt: now,
+      lastActivityAt: now,
+      lastMessageAuthorId: 'user',
+      lastMessagePreviewSource: 'user',
+      isRunning: true,
+      hasUnread: false,
+      unreadCount: 0,
+      lastViewedAt: Math.max(now, activeAgent.lastViewedAt ?? 0),
+    });
   }
 }
 
@@ -1351,16 +1444,28 @@ export const useChatStore = create<ChatState>((set, get) => ({
             .getAgentDraft(agentId)
             .then((remote) => {
               const remoteText = typeof remote?.text === 'string' ? remote.text : '';
-              const currentLocal = get().draftByAgent[agentId]?.text?.trim() ?? '';
-              if (remoteText.trim() && !currentLocal) {
+              const remoteReplyTo = typeof remote?.replyTo === 'string' && remote.replyTo.trim()
+                ? remote.replyTo.trim()
+                : undefined;
+              const currentDraft = get().draftByAgent[agentId];
+              const currentLocal = currentDraft?.text?.trim() ?? '';
+              if ((remoteText.trim() || remoteReplyTo) && !currentLocal && !currentDraft?.quote) {
+                const targetEntry = remoteReplyTo
+                  ? (get().entriesByAgent[agentId] ?? []).find((e) => e.id === remoteReplyTo)
+                  : undefined;
+                const resolvedExcerpt = targetEntry
+                  ? String(
+                      (targetEntry as { content?: string }).content ??
+                        (targetEntry as { message?: { content?: string } }).message?.content ??
+                        '',
+                    ).slice(0, 140)
+                  : '';
                 const hydrated: AgentDraft = {
                   text: remoteText,
-                  attachments: get().draftByAgent[agentId]?.attachments ?? [],
-                  ...(remote.replyTo
-                    ? { quote: { entryId: remote.replyTo, excerpt: '' } }
-                    : get().draftByAgent[agentId]?.quote
-                      ? { quote: get().draftByAgent[agentId]!.quote }
-                      : {}),
+                  attachments: currentDraft?.attachments ?? [],
+                  ...(remoteReplyTo
+                    ? { quote: { entryId: remoteReplyTo, excerpt: resolvedExcerpt } }
+                    : {}),
                   updatedAt: remote.updatedAtMs ?? Date.now(),
                 };
                 set((s) => ({
@@ -1517,7 +1622,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
   setDraftText: (agentId, text) => {
     set((s) => {
       const prev = s.draftByAgent[agentId] ?? EMPTY_DRAFT;
-      const next: AgentDraft = { ...prev, text, updatedAt: Date.now() };
+      if (prev.text === text) return s;
+      const next: AgentDraft = { ...prev, text, clientNonce: undefined, updatedAt: Date.now() };
+      if (prev.clientNonce) useSessionStore.getState().cache?.writeDraft(agentId, next);
       return { draftByAgent: { ...s.draftByAgent, [agentId]: next } };
     });
     if (draftTimers[agentId]) clearTimeout(draftTimers[agentId]);
@@ -1548,7 +1655,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   setQuote: (agentId, quote) => {
     set((s) => {
       const prev = s.draftByAgent[agentId] ?? EMPTY_DRAFT;
-      const next: AgentDraft = { ...prev, quote, updatedAt: Date.now() };
+      const unchanged = prev.quote?.entryId === quote?.entryId && prev.quote?.excerpt === quote?.excerpt;
+      const next: AgentDraft = { ...prev, quote, clientNonce: unchanged ? prev.clientNonce : undefined, updatedAt: Date.now() };
       useSessionStore.getState().cache?.writeDraft(agentId, next);
       return { draftByAgent: { ...s.draftByAgent, [agentId]: next } };
     });
@@ -1560,6 +1668,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const prev = s.draftByAgent[agentId] ?? EMPTY_DRAFT;
       const next: AgentDraft = {
         ...prev,
+        clientNonce: undefined,
         attachments: [...prev.attachments, att],
         updatedAt: Date.now(),
       };
@@ -1572,9 +1681,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
   updateDraftAttachment: (agentId, attId, patch) => {
     set((s) => {
       const prev = s.draftByAgent[agentId] ?? EMPTY_DRAFT;
+      const attachment = prev.attachments.find((a) => a.id === attId);
+      if (!attachment) return s;
+      const patched = { ...attachment, ...patch };
+      const unchanged = attachment.status === patched.status && attachment.name === patched.name &&
+        attachment.committedPath === patched.committedPath;
       const next: AgentDraft = {
         ...prev,
-        attachments: prev.attachments.map((a) => (a.id === attId ? { ...a, ...patch } : a)),
+        clientNonce: unchanged ? prev.clientNonce : undefined,
+        attachments: prev.attachments.map((a) => (a.id === attId ? patched : a)),
         updatedAt: Date.now(),
       };
       useSessionStore.getState().cache?.writeDraft(agentId, next);
@@ -1587,6 +1702,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const prev = s.draftByAgent[agentId] ?? EMPTY_DRAFT;
       const next: AgentDraft = {
         ...prev,
+        clientNonce: undefined,
         attachments: prev.attachments.filter((a) => a.id !== attId),
         updatedAt: Date.now(),
       };
@@ -1611,7 +1727,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const nextArr = [...prev.attachments];
       const [moved] = nextArr.splice(fromIndex, 1);
       if (moved) nextArr.splice(toIndex, 0, moved);
-      const next: AgentDraft = { ...prev, attachments: nextArr, updatedAt: Date.now() };
+      const next: AgentDraft = { ...prev, clientNonce: undefined, attachments: nextArr, updatedAt: Date.now() };
       useSessionStore.getState().cache?.writeDraft(agentId, next);
       return { draftByAgent: { ...s.draftByAgent, [agentId]: next } };
     });
@@ -1637,134 +1753,29 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const draft = get().draftByAgent[agentId] ?? EMPTY_DRAFT;
     const trimmed = draft.text.trim();
     const readyAttachments = draft.attachments.filter((a) => a.status === 'ready' && a.committedPath);
-    if (!trimmed && readyAttachments.length === 0) return;
-    if (draft.attachments.some((a) => a.status === 'uploading')) return;
+    if (!trimmed && readyAttachments.length === 0) return false;
+    if (draft.attachments.some((a) => a.status === 'uploading')) return false;
 
-    const quotePrefix = draft.quote
-      ? `> ${draft.quote.excerpt.replace(/\n/g, '\n> ')}\n\n`
+    const quoteExcerpt = draft.quote?.excerpt?.trim() ?? '';
+    const quotePrefix = quoteExcerpt
+      ? `> ${quoteExcerpt.replace(/\n/g, '\n> ')}\n\n`
       : '';
     const prompt = `${quotePrefix}${draft.text}`;
-    const clientNonce = generateNonce();
+    const clientNonce = draft.clientNonce ?? generateNonce();
     const attachmentPaths = readyAttachments.map((a) => a.committedPath!);
     const attachmentNames = readyAttachments.map((a) => a.name);
 
-    const activeAgent = useRosterStore.getState().agents.find((a) => a.id === agentId);
-    const isAgentRunning = Boolean(activeAgent?.isRunning || activeAgent?.isComposingMessage);
+    const outbox = useOutboxStore.getState();
+    if (outbox.pendingKeys.has(promptKey(agentId, clientNonce))) return false;
+    const retry = outbox.items.find((i) => i.agentId === agentId && i.clientNonce === clientNonce);
+    if (retry) return outbox.retryItem(retry.id, true);
 
-    const optMsg: OptimisticMessage = {
-      clientNonce,
-      agentId,
-      prompt,
-      attachmentNames,
-      replyTo: draft.quote?.entryId,
-      timestampMs: Date.now(),
-      status: 'sending',
-      ...(isAgentRunning ? { queued: true } : {}),
-    };
-
-    // Clear draft immediately & show optimistic bubble (60% opacity)
-    set((s) => ({
-      draftByAgent: { ...s.draftByAgent, [agentId]: { text: '', attachments: [], updatedAt: Date.now() } },
-      optimisticByAgent: {
-        ...s.optimisticByAgent,
-        [agentId]: [...(s.optimisticByAgent[agentId] ?? []), optMsg],
-      },
-      userSentSeqByAgent: {
-        ...s.userSentSeqByAgent,
-        [agentId]: (s.userSentSeqByAgent[agentId] ?? 0) + 1,
-      },
-    }));
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('rokbot:user-sent', { detail: { agentId, clientNonce } }));
-    }
-    if (activeAgent) {
-      const now = optMsg.timestampMs;
-      const singleLinePrompt = prompt.replace(/\s+/g, ' ').trim();
-      const truncatedPrompt =
-        singleLinePrompt.length > 160 ? `${singleLinePrompt.slice(0, 159)}…` : singleLinePrompt;
-      const lastEntry: AgentSummary['lastEntry'] = truncatedPrompt
-        ? { kind: 'text', text: truncatedPrompt }
-        : attachmentNames.length > 0
-          ? {
-              kind: 'attachment',
-              count: attachmentNames.length,
-              kinds: [{ kind: 'file', count: attachmentNames.length }],
-            }
-          : activeAgent.lastEntry ?? null;
-      useRosterStore.getState().upsertAgent({
-        ...activeAgent,
-        lastEntry,
-        lastMessagePreview: truncatedPrompt || null,
-        lastMessageAt: now,
-        lastActivityAt: now,
-        lastMessageAuthorId: 'user',
-        lastMessagePreviewSource: 'user',
-        isRunning: true,
-        hasUnread: false,
-        unreadCount: 0,
-        lastViewedAt: Math.max(now, activeAgent.lastViewedAt ?? 0),
-      });
-    }
-    if (remoteDraftTimers[agentId]) {
-      clearTimeout(remoteDraftTimers[agentId]);
-      delete remoteDraftTimers[agentId];
-    }
-    useSessionStore.getState().cache?.writeDraft(agentId, null);
-    useRosterStore.getState().refreshDraftPreviews();
-
-    try {
-      await api.sendPrompt({
-        agentId,
-        clientNonce,
-        prompt,
-        ...(attachmentPaths.length > 0 ? { attachmentPaths, attachmentNames } : {}),
-        ...(draft.quote?.entryId ? { replyTo: draft.quote.entryId } : {}),
-      });
-      if (typeof api.clearAgentDraft === 'function') {
-        void api.clearAgentDraft(agentId).catch(() => undefined);
-      }
-    } catch (err) {
-      // Normative send pipeline: verify promptAcceptanceStatus before moving to outbox
-      let accepted = false;
-      try {
-        const statusRes = await api.promptAcceptanceStatus(clientNonce, agentId);
-        if (statusRes?.accepted) accepted = true;
-      } catch {
-        // still failed or 404
-      }
-      if (accepted) return;
-
-      const status = err instanceof TransportError ? err.status : 0;
-      const permanent = status === 400 || status === 403 || status === 404 || status === 413;
-      const errMsg = err instanceof Error ? err.message : 'Failed to send';
-
-      // Remove from optimistic list and enqueue in outbox retry queue
-      set((s) => ({
-        optimisticByAgent: {
-          ...s.optimisticByAgent,
-          [agentId]: (s.optimisticByAgent[agentId] ?? []).filter(
-            (o) => o.clientNonce !== clientNonce,
-          ),
-        },
-      }));
-      if (!isAgentRunning) {
-        const curAgent = useRosterStore.getState().agents.find((a) => a.id === agentId);
-        if (curAgent && curAgent.isRunning) {
-          useRosterStore.getState().upsertAgent({ ...curAgent, isRunning: false });
-        }
-      }
-
-      useOutboxStore.getState().enqueue({
-        agentId,
-        clientNonce,
-        prompt,
-        attachmentPaths,
-        attachmentNames,
-        replyTo: draft.quote?.entryId,
-        lastError: errMsg,
-        permanentError: permanent,
-      });
-    }
+    const pendingDraft = { ...draft, clientNonce };
+    set((s) => ({ draftByAgent: { ...s.draftByAgent, [agentId]: pendingDraft } }));
+    get().flushDraftSave(agentId);
+    return sendOptimistically({
+      agentId, clientNonce, prompt, attachmentNames, attachmentPaths, replyTo: draft.quote?.entryId,
+    });
   },
 
   cancelQueuedSend: (agentId, clientNonce) => {
@@ -1783,13 +1794,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
           ? {
               draftByAgent: {
                 ...s.draftByAgent,
-                [agentId]: { ...curDraft, text: curOpt.prompt, updatedAt: Date.now() },
+                [agentId]: { ...curDraft, clientNonce: undefined, text: curOpt.prompt, updatedAt: Date.now() },
               },
             }
           : {}),
       };
     });
-    useOutboxStore.getState().discardItem(`outbox-${clientNonce}`);
+    const outbox = useOutboxStore.getState();
+    const item = outbox.items.find((i) => i.agentId === agentId && i.clientNonce === clientNonce);
+    if (item) outbox.discardItem(item.id);
   },
 
   interruptRun: async (agentId) => {
@@ -2056,41 +2069,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
   retryMessage: async (agentId, prompt) => {
     const text = prompt.trim();
     if (!text) return;
-    const clientNonce = generateNonce();
-    const optMsg: OptimisticMessage = {
-      clientNonce,
-      agentId,
-      prompt: text,
-      attachmentNames: [],
-      timestampMs: Date.now(),
-      status: 'sending',
-    };
-    set((s) => ({
-      optimisticByAgent: {
-        ...s.optimisticByAgent,
-        [agentId]: [...(s.optimisticByAgent[agentId] ?? []), optMsg],
-      },
-      userSentSeqByAgent: {
-        ...s.userSentSeqByAgent,
-        [agentId]: (s.userSentSeqByAgent[agentId] ?? 0) + 1,
-      },
-    }));
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('rokbot:user-sent', { detail: { agentId, clientNonce } }));
-    }
-    try {
-      await api.sendPrompt({ agentId, clientNonce, prompt: text });
-    } catch (err) {
-      set((s) => ({
-        optimisticByAgent: {
-          ...s.optimisticByAgent,
-          [agentId]: (s.optimisticByAgent[agentId] ?? []).filter((o) => o.clientNonce !== clientNonce),
-        },
-      }));
-      useUiStore
-        .getState()
-        .pushToast(err instanceof Error ? err.message : 'Retry failed', 'danger');
-    }
+    await sendOptimistically({
+      agentId, clientNonce: generateNonce(), prompt: text, attachmentNames: [], attachmentPaths: [],
+    });
   },
 
   editMessage: async (agentId, entryId, content, rerun = true) => {

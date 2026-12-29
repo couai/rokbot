@@ -1,6 +1,8 @@
 import type { CuaActionResult } from '@rokbot/protocol';
+import { raceWithAbort } from '../kernel/engine/tool-timeout-policy.js';
 import { sha256Hex } from '../util/ids.js';
 import type { BoxdExecRequest, BoxdExecResult } from './client.js';
+import { compactUiTreePayload } from './compact-ui-tree.js';
 import {
   assertSafeHotkey,
   createHostOsDriver,
@@ -102,6 +104,30 @@ function waitForCua(durationMs: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+// Bound the number of expensive OS captures even for long settle budgets.
+// Capture time counts toward the next deadline. An explicit step delay is
+// a minimum, so an early change can never shorten a caller-requested pause.
+async function pollScreenChange(
+  before: HostScreenshotOutput | undefined,
+  capture: () => Promise<HostScreenshotOutput | undefined>,
+  budgetMs: number,
+  minimumMs: number,
+  signal: AbortSignal,
+) {
+  const start = performance.now();
+  let target = before ? Math.min(budgetMs, Math.max(40, minimumMs)) : budgetMs;
+  for (;;) {
+    const remaining = Math.ceil(target - (performance.now() - start));
+    if (remaining > 0) await waitForCua(remaining, signal);
+    signal.throwIfAborted();
+    const shot = await capture();
+    signal.throwIfAborted();
+    const changed = before && shot ? computeHostScreenBufferDiffRatio(before.bytes, shot.bytes) > 0.005 : undefined;
+    if (changed || target === budgetMs || performance.now() - start >= budgetMs) return { shot, changed };
+    target = target < 120 ? Math.min(120, budgetMs) : budgetMs;
+  }
+}
+
 const MAX_TEXT_LENGTH = 10_000;
 const CUA_BATCH_ALLOWED_TOOLS = new Set([
   'cua_click',
@@ -195,6 +221,12 @@ export interface HostCuaExecutorOptions {
   execFn?: (req: BoxdExecRequest) => Promise<BoxdExecResult>;
 }
 
+/** In-process only. These options never come from action JSON or go to a paired desktop. */
+export interface HostCuaExecutionOptions {
+  signal?: AbortSignal;
+  onFrame?: (frame: HostScreenshotOutput & { digest: string }) => void;
+}
+
 export class HostCuaExecutor {
   readonly osDriver: HostOsDriver;
   private readonly execFn?: (req: BoxdExecRequest) => Promise<BoxdExecResult>;
@@ -240,16 +272,20 @@ export class HostCuaExecutor {
     return displays;
   }
 
-  private screenPayload(shot: HostScreenshotOutput) {
-    const screenHash = sha256Hex(shot.bytes).slice(0, 16);
-    const screenUnchanged = this.screenHashes.get(shot.displayId) === screenHash;
+  private screenPayload(shot: HostScreenshotOutput, ifNoneMatchHash: unknown, onFrame?: HostCuaExecutionOptions['onFrame']) {
+    const digest = sha256Hex(shot.bytes);
+    const screenHash = digest.slice(0, 16);
+    const matched = ifNoneMatchHash === screenHash || ifNoneMatchHash === digest;
+    const screenUnchanged = typeof ifNoneMatchHash === 'string'
+      ? matched : this.screenHashes.get(shot.displayId) === screenHash;
     this.screenHashes.delete(shot.displayId);
     this.screenHashes.set(shot.displayId, screenHash);
     if (this.screenHashes.size > MAX_SCREEN_HASHES) {
       this.screenHashes.delete(this.screenHashes.keys().next().value!);
     }
+    onFrame?.({ ...shot, digest });
     return {
-      screenshotBase64: shot.bytes.toString('base64'),
+      ...(onFrame || matched ? {} : { screenshotBase64: shot.bytes.toString('base64') }),
       mimeType: shot.contentType,
       width: shot.width,
       height: shot.height,
@@ -318,6 +354,7 @@ export class HostCuaExecutor {
     rawAction: string,
     args: Record<string, unknown> = {},
     timeoutMs = 15_000,
+    options: HostCuaExecutionOptions = {},
   ): Promise<CuaActionResult> {
     const started = Date.now();
     const action = normalizeHostCuaAction(rawAction);
@@ -351,7 +388,9 @@ export class HostCuaExecutor {
     timer.unref?.();
 
     try {
-      const payload = await this.dispatch(action, args, ac.signal);
+      const signal = options.signal ? AbortSignal.any([ac.signal, options.signal]) : ac.signal;
+      const result = await this.dispatch(action, args, signal, undefined, options.onFrame);
+      const payload = action === 'cua_ui_tree' || action === 'cua_observe' ? compactUiTreePayload(result) : result;
       return {
         ok: payload.ok !== false,
         action,
@@ -377,6 +416,7 @@ export class HostCuaExecutor {
     args: Record<string, unknown>,
     signal: AbortSignal,
     cachedDisplays?: HostDisplayInfo[],
+    onFrame?: HostCuaExecutionOptions['onFrame'],
   ): Promise<Record<string, unknown>> {
     if (signal.aborted) throw new Error('Host CUA action timed out or aborted');
 
@@ -429,7 +469,7 @@ export class HostCuaExecutor {
           typeof args.scale === 'number' && Number.isFinite(args.scale) && args.scale > 0 && args.scale <= 1
             ? args.scale
             : 1;
-        return this.screenPayload(await this.osDriver.screenshot({ ...screenOptions(args), scale }));
+        return this.screenPayload(await this.osDriver.screenshot({ ...screenOptions(args), scale }), args.ifNoneMatchHash, onFrame);
       }
 
       case 'cua_ui_tree': {
@@ -457,7 +497,7 @@ export class HostCuaExecutor {
             : undefined,
         ]);
         return {
-          ...this.screenPayload(shot),
+          ...this.screenPayload(shot, args.ifNoneMatchHash, onFrame),
           displays,
           activeWindow,
           coordinateSpaces: ['logical', 'normalized (0-999)'],
@@ -526,7 +566,7 @@ export class HostCuaExecutor {
               cropApplied: false,
             };
         return {
-          ...this.screenPayload({ ...fullShot, ...cropped }),
+          ...this.screenPayload({ ...fullShot, ...cropped }, args.ifNoneMatchHash, onFrame),
           fullWidth: fullShot.logicalWidth,
           fullHeight: fullShot.logicalHeight,
           cropBounds: {
@@ -595,7 +635,7 @@ export class HostCuaExecutor {
         // consecutive checks compare like-for-like and the last capture is usable.
         const probe = async (displayId?: string) => {
           try {
-            return await this.osDriver.screenshot({ ...options, displayId });
+            return await raceWithAbort(this.osDriver.screenshot({ ...options, displayId }), signal, 'CUA change probe');
           } catch {
             this.displayCache = undefined;
             return undefined;
@@ -669,11 +709,14 @@ export class HostCuaExecutor {
             const effectiveTool = result.method === 'click-fallback' ? 'cua_click' : stepTool;
             const settle = needsCapture ? settleMs ?? stepDelay ?? defaultSettleMs(effectiveTool) : 0;
             const delayMs = Math.max(stepDelay ?? 0, settle);
-            if (delayMs > 0) await waitForCua(delayMs, signal);
-            if (expectChange && !signal.aborted) after = await probe(displayId);
-            const changed = before && after
-              ? computeHostScreenBufferDiffRatio(before.bytes, after.bytes) > 0.005
-              : undefined;
+            let changed: boolean | undefined;
+            if (expectChange) {
+              const polled = await pollScreenChange(before, () => probe(displayId), delayMs, stepDelay ?? 0, signal);
+              after = polled.shot;
+              changed = polled.changed;
+            } else if (delayMs > 0) {
+              await waitForCua(delayMs, signal);
+            }
             stepResults.push({
               index: i,
               ...label,
@@ -718,7 +761,7 @@ export class HostCuaExecutor {
           ? after
           : await this.osDriver.screenshot({ ...options, displayId });
         if (signal.aborted) return { ...summary, ok: false, stoppedReason: 'aborted', stoppedAtStep: rawSteps.length - 1 };
-        return { ...summary, ...this.screenPayload(finalShot) };
+        return { ...summary, ...this.screenPayload(finalShot, args.ifNoneMatchHash, onFrame) };
       }
 
       case 'cua_mouse_move': {

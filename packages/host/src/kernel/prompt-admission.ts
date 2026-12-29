@@ -40,6 +40,9 @@ function legacyFingerprint(db: HostDatabase, agentId: string, nonce: string): st
     const entry = JSON.parse(row.payload_json);
     if (entry.kind === 'user-attachment') {
       attachments.push({ file_path: entry.file_path, file_name: entry.file_name });
+      if (replyTo === undefined && typeof entry.replyTo === 'string' && entry.replyTo.trim()) {
+        replyTo = entry.replyTo.trim();
+      }
     } else if (entry.role === 'user') {
       prompt = entry.content;
       replyTo = entry.replyTo;
@@ -90,7 +93,9 @@ export function admitPrompt(db: HostDatabase, ledger: PendingWorkLedger, input: 
     const batchId = uuid();
     const appended: TolerantTranscriptEntry[] = attachments.map((attachment, i) => db.appendTranscriptEntry(agentId, {
       kind: 'user-attachment', id: `att-${uuid().slice(0, 12)}`, ...attachment,
-      batchId, clientNonce, timestampMs: now + i,
+      batchId, clientNonce,
+      ...(promptText.length === 0 && i === 0 && input.replyTo ? { replyTo: input.replyTo } : {}),
+      timestampMs: now + i,
     }));
     const lastActivityAtMs = now + attachments.length;
     const createdUserEntry = promptText.length ? db.appendTranscriptEntry(agentId, {

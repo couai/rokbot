@@ -1,4 +1,4 @@
-import { useSessionStore } from '@/stores/session-store';
+import { selectEffectiveTheme, useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
 import { api, type I18nText, type PluginRuntimePayload } from '@/transport';
 
@@ -364,7 +364,7 @@ export function openPluginDeepLink(
   if (mode === 'panel') {
     const session = useSessionStore.getState();
     const lang = session.lang === 'en' ? 'en' : 'zh';
-    const theme = session.appearance === 'dark' ? 'dark' : 'light';
+    const theme = selectEffectiveTheme(session);
     const title =
       (lang === 'zh' ? rule?.title?.zh || rule?.title?.en : rule?.title?.en || rule?.title?.zh) ||
       link.pluginId;

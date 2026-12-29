@@ -269,6 +269,7 @@ export interface CompactionArchiveRestoreReport {
 }
 
 export interface TurnFileSnapshotRow {
+  workspaceOnly?: boolean;
   id: string;
   agentId: string;
   requestId: string;

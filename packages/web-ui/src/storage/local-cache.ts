@@ -47,6 +47,8 @@ export interface DraftAttachment {
 }
 
 export interface AgentDraft {
+  /** Persisted before POST so a reload can retry this exact draft idempotently. */
+  clientNonce?: string;
   text: string;
   quote?: { entryId: string; excerpt: string; authorName?: string };
   attachments: DraftAttachment[];
@@ -65,6 +67,8 @@ export interface OutboxItem {
   nextAttemptAt: number;
   lastError?: string;
   permanentError?: boolean;
+  /** A 409 means status for this nonce may refer to a different payload. */
+  nonceConflict?: boolean;
   createdAt: number;
 }
 

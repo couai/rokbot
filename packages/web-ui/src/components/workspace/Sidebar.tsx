@@ -65,7 +65,7 @@ import {
   type RosterGroupKey,
 } from '@/stores/roster-store';
 import { useChatStore } from '@/stores/chat-store';
-import { useOutboxStore } from '@/stores/outbox-store';
+import { promptKey, useOutboxStore } from '@/stores/outbox-store';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
 import { api } from '@/transport';
@@ -432,12 +432,14 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
   const [outboxOpen, setOutboxOpen] = useState(false);
   const outboxContainerRef = useRef<HTMLDivElement>(null);
   const outboxItems = useOutboxStore((s) => s.items);
+  const pendingRetries = useOutboxStore((s) => s.items.length ? s.pendingKeys : undefined);
   const failedOutboxItems = useMemo(
     () =>
       outboxItems.filter(
-        (item) => Boolean(item.permanentError) || item.attempts > 1 || Boolean(item.lastError),
+        (item) => !pendingRetries?.has(promptKey(item.agentId, item.clientNonce)) &&
+          (Boolean(item.permanentError) || item.attempts > 1 || Boolean(item.lastError)),
       ),
-    [outboxItems],
+    [outboxItems, pendingRetries],
   );
   const [filterOpen, setFilterOpen] = useState(false);
   const [menuAgent, setMenuAgent] = useState<{ agent: AgentSummary; x: number; y: number } | null>(

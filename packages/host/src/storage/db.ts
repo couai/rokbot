@@ -3,6 +3,7 @@ import path from 'node:path';
 import type Database from 'better-sqlite3';
 import { openSqlite } from './schema.js';
 import { SearchIndex } from './search.js';
+import type { ProgressHooks } from './repos/context.js';
 import type { AgentMemoryPolicy, AgentSummary, ExternalMemoryCustomEndpoints, ExternalMemoryMcpTools, ExternalMemoryProviderKind, ExternalMemoryProviderMode, ExternalMemoryScopePolicy, HostSettings, MemoryCategory, MemoryExtractionSettings, MemoryStatus, ModelRoutingConfig, SupportedLocale, TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { UserRole, SubagentSessionRow, TeamTaskRow, MemoryItemRow, MemoryExtractionCursorRow, RawMemoryConfig, UserRow, DeviceRow, AgentRecord, AgentTaskRow, SearchHitRow, SuggestionHabitRow, LibraryPinRow, LibraryDocRow, CompactionArchiveRestoreReport, TurnFileSnapshotRow } from './db-types.js';
 export * from './db-types.js';
@@ -38,43 +39,10 @@ export class HostDatabase {
 
   private snapshotSeqCounter = 0;
 
-  onTaskCompleted?: (agentId: string, task: { id: string; title: string; status: string }) => void;
-
-  getLiveWorkersForAgent?: (agentId: string) => Array<{
-    kind: string;
-    workId: string;
-    title: string;
-    status: string;
-    elapsedMs: number;
-    toolCallCount: number;
-    lastActivity: string;
-    stalled: boolean;
-    model?: string;
-    startedAtMs?: number;
-    background?: boolean;
-  }>;
-
-  getLiveBackgroundJobsForAgent?: (agentId: string) => Array<{
-    jobId: string;
-    agentId: string;
-    command: string;
-    status: string;
-    startedAtMs: number;
-    endedAtMs?: number;
-    exitCode?: number | null;
-    outputBytes?: number;
-    cwd?: string;
-    pid?: number;
-  }>;
-
-  getLiveStepForAgent?: (agentId: string) => {
-    stepIndex: number;
-    toolName?: string;
-    detail?: string;
-    label?: string;
-    taskSummary?: string;
-    startedAtMs: number;
-  } | null;
+  onTaskCompleted?: ProgressHooks['onTaskCompleted'];
+  getLiveWorkersForAgent?: ProgressHooks['getLiveWorkersForAgent'];
+  getLiveBackgroundJobsForAgent?: ProgressHooks['getLiveBackgroundJobsForAgent'];
+  getLiveStepForAgent?: ProgressHooks['getLiveStepForAgent'];
 
   constructor(dataDir: string) {
     this.dataDir = path.resolve(dataDir);

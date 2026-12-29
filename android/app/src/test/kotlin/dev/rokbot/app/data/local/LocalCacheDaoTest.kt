@@ -56,13 +56,15 @@ class LocalCacheDaoTest {
         assertNull(db.draftDao().getDraft(draftKey))
 
         db.outboxDao().upsertItem(
-            OutboxItemEntity("o2", hostId, "bot-1", "n2", "second", "[]", "[]", "[]", 0, 0L, null, false, 200L)
+            OutboxItemEntity("o2", hostId, "bot-1", "n2", "second", "[]", "[]", "[]", 0, 0L, null, false, 200L, replyTo = "entry-orig-2")
         )
         db.outboxDao().upsertItem(
             OutboxItemEntity("o1", hostId, "bot-1", "n1", "first", "[]", "[]", "[]", 0, 0L, null, false, 100L)
         )
         val queue = db.outboxDao().getOutboxForAgent(hostId, "bot-1")
         assertEquals(listOf("o1", "o2"), queue.map { it.id })
+        assertNull(queue[0].replyTo)
+        assertEquals("entry-orig-2", queue[1].replyTo)
 
         db.sectionCollapseDao().upsertSection(SectionCollapseEntity("$hostId:read", hostId, "read", true))
         assertTrue(db.sectionCollapseDao().getSections(hostId).first().collapsed)

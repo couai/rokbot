@@ -21,7 +21,7 @@ import type { ConnectorAccount, InstalledConnector } from '@rokbot/protocol';
 import { bi, type Lang } from '@/lib/i18n';
 import { isAdminAccount } from '@/lib/permissions';
 import { launchOAuthPopupFlow } from '@/lib/oauth-flow';
-import { useSessionStore } from '@/stores/session-store';
+import { selectEffectiveTheme, useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
 import {
   api,
@@ -80,7 +80,7 @@ export const PluginMarketplacePanel: React.FC = () => {
   const lang = useSessionStore((s) => s.lang);
   const activeAccount = useSessionStore((s) => s.activeAccount);
   const isAdmin = isAdminAccount(activeAccount);
-  const appearance = useSessionStore((s) => s.appearance);
+  const themeParam = useSessionStore(selectEffectiveTheme);
   const pushToast = useUiStore((s) => s.pushToast);
   const setPluginStudioOpen = useUiStore((s) => s.setPluginStudioOpen);
   const bumpPluginRuntimeRevision = useUiStore((s) => s.bumpPluginRuntimeRevision);
@@ -526,7 +526,6 @@ export const PluginMarketplacePanel: React.FC = () => {
       ui.openWorkbenchTab(pluginId === 'coding-agents' ? 'coding-workbench' : pluginId);
       return;
     }
-    const themeParam = appearance === 'dark' ? 'dark' : 'light';
     try {
       const ticketRes = await api.issuePluginUiTicket(pluginId);
       const rawUrl =

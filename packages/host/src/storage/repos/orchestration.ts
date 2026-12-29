@@ -1,9 +1,13 @@
 import { uuid } from '../../util/ids.js';
-import type { HostDatabase } from '../db.js';
 import type { SubagentSessionRow, TeamTaskRow, TurnFileSnapshotRow } from '../db-types.js';
 import { safeJsonParse } from '../db-helpers.js';
+import type { BoundOperation, SqliteStore } from './context.js';
 
-function mapSubagentSessionRow(self: HostDatabase, r: Record<string, unknown>): SubagentSessionRow {
+interface OrchestrationStore extends SqliteStore {
+  getSubagentSession: BoundOperation<typeof getSubagentSession>;
+}
+
+function mapSubagentSessionRow(self: OrchestrationStore, r: Record<string, unknown>): SubagentSessionRow {
   return {
     id: String(r.id),
     parentAgentId: String(r.parent_agent_id),
@@ -27,7 +31,7 @@ function mapSubagentSessionRow(self: HostDatabase, r: Record<string, unknown>): 
   };
 }
 
-export function upsertSubagentSession(self: HostDatabase, row: Omit<SubagentSessionRow, 'updatedAtMs'> & { updatedAtMs?: number }): SubagentSessionRow {
+export function upsertSubagentSession(self: OrchestrationStore, row: Omit<SubagentSessionRow, 'updatedAtMs'> & { updatedAtMs?: number }): SubagentSessionRow {
   const now = row.updatedAtMs ?? Date.now();
   self.db
     .prepare(
@@ -75,33 +79,33 @@ export function upsertSubagentSession(self: HostDatabase, row: Omit<SubagentSess
   return self.getSubagentSession(row.id)!;
 }
 
-export function getSubagentSession(self: HostDatabase, id: string): SubagentSessionRow | null {
+export function getSubagentSession(self: OrchestrationStore, id: string): SubagentSessionRow | null {
   const r = self.db.prepare('SELECT * FROM subagent_sessions WHERE id = ?').get(id) as
     | Record<string, unknown>
     | undefined;
   return r ? mapSubagentSessionRow(self, r) : null;
 }
 
-export function listSubagentSessionsForParent(self: HostDatabase, parentAgentId: string, limit = 50): SubagentSessionRow[] {
+export function listSubagentSessionsForParent(self: OrchestrationStore, parentAgentId: string, limit = 50): SubagentSessionRow[] {
   const rows = self.db
     .prepare('SELECT * FROM subagent_sessions WHERE parent_agent_id = ? ORDER BY started_at_ms DESC LIMIT ?')
     .all(parentAgentId, Math.max(1, Math.min(200, limit))) as Record<string, unknown>[];
   return rows.map((r) => mapSubagentSessionRow(self, r));
 }
 
-export function listSubagentSessionsForConversation(self: HostDatabase, conversationAgentId: string, limit = 50): SubagentSessionRow[] {
+export function listSubagentSessionsForConversation(self: OrchestrationStore, conversationAgentId: string, limit = 50): SubagentSessionRow[] {
   const rows = self.db
     .prepare('SELECT * FROM subagent_sessions WHERE conversation_agent_id = ? ORDER BY started_at_ms DESC LIMIT ?')
     .all(conversationAgentId, Math.max(1, Math.min(200, limit))) as Record<string, unknown>[];
   return rows.map((r) => mapSubagentSessionRow(self, r));
 }
 
-export function deleteSubagentSession(self: HostDatabase, id: string): boolean {
+export function deleteSubagentSession(self: OrchestrationStore, id: string): boolean {
   const res = self.db.prepare('DELETE FROM subagent_sessions WHERE id = ?').run(id);
   return res.changes > 0;
 }
 
-export function pruneOldSubagentSessions(self: HostDatabase, parentAgentId: string, keep = 50): number {
+export function pruneOldSubagentSessions(self: OrchestrationStore, parentAgentId: string, keep = 50): number {
   const rows = self.db
     .prepare(
       `SELECT id FROM subagent_sessions
@@ -116,7 +120,7 @@ export function pruneOldSubagentSessions(self: HostDatabase, parentAgentId: stri
   return rows.length;
 }
 
-function mapTeamTaskRow(self: HostDatabase, r: Record<string, unknown>): TeamTaskRow {
+function mapTeamTaskRow(self: OrchestrationStore, r: Record<string, unknown>): TeamTaskRow {
   return {
     id: String(r.id),
     conversationAgentId: String(r.conversation_agent_id),
@@ -132,7 +136,7 @@ function mapTeamTaskRow(self: HostDatabase, r: Record<string, unknown>): TeamTas
   };
 }
 
-export function createTeamTask(self: HostDatabase, params: {
+export function createTeamTask(self: OrchestrationStore, params: {
     conversationAgentId: string;
     title: string;
     description?: string;
@@ -159,14 +163,14 @@ export function createTeamTask(self: HostDatabase, params: {
   return mapTeamTaskRow(self, row);
 }
 
-export function listTeamTasks(self: HostDatabase, conversationAgentId: string): TeamTaskRow[] {
+export function listTeamTasks(self: OrchestrationStore, conversationAgentId: string): TeamTaskRow[] {
   const rows = self.db
     .prepare('SELECT * FROM team_tasks WHERE conversation_agent_id = ? ORDER BY created_at_ms ASC')
     .all(conversationAgentId) as Record<string, unknown>[];
   return rows.map((r) => mapTeamTaskRow(self, r));
 }
 
-export function claimTeamTask(self: HostDatabase, conversationAgentId: string, taskId: string, ownerId: string, expectedVersion?: number): { ok: boolean; task?: TeamTaskRow; error?: string } {
+export function claimTeamTask(self: OrchestrationStore, conversationAgentId: string, taskId: string, ownerId: string, expectedVersion?: number): { ok: boolean; task?: TeamTaskRow; error?: string } {
   const now = Date.now();
   const res =
     expectedVersion !== undefined
@@ -192,7 +196,7 @@ export function claimTeamTask(self: HostDatabase, conversationAgentId: string, t
   return { ok: true, task: mapTeamTaskRow(self, row) };
 }
 
-export function completeTeamTask(self: HostDatabase, conversationAgentId: string, taskId: string, result?: string): { ok: boolean; task?: TeamTaskRow; error?: string } {
+export function completeTeamTask(self: OrchestrationStore, conversationAgentId: string, taskId: string, result?: string): { ok: boolean; task?: TeamTaskRow; error?: string } {
   const now = Date.now();
   const res = self.db
     .prepare(
@@ -207,7 +211,7 @@ export function completeTeamTask(self: HostDatabase, conversationAgentId: string
   return { ok: true, task: mapTeamTaskRow(self, row) };
 }
 
-export function blockTeamTask(self: HostDatabase, conversationAgentId: string, taskId: string, reason?: string): { ok: boolean; task?: TeamTaskRow; error?: string } {
+export function blockTeamTask(self: OrchestrationStore, conversationAgentId: string, taskId: string, reason?: string): { ok: boolean; task?: TeamTaskRow; error?: string } {
   const now = Date.now();
   const res = self.db
     .prepare(
@@ -222,7 +226,7 @@ export function blockTeamTask(self: HostDatabase, conversationAgentId: string, t
   return { ok: true, task: mapTeamTaskRow(self, row) };
 }
 
-export function getAgentPlan(self: HostDatabase, agentId: string): {
+export function getAgentPlan(self: OrchestrationStore, agentId: string): {
     agentId: string;
     status: 'inactive' | 'planning' | 'awaiting_approval' | 'approved' | 'rejected';
     title: string;
@@ -246,7 +250,7 @@ export function getAgentPlan(self: HostDatabase, agentId: string): {
   };
 }
 
-export function upsertAgentPlan(self: HostDatabase, plan: {
+export function upsertAgentPlan(self: OrchestrationStore, plan: {
     agentId: string;
     status: 'inactive' | 'planning' | 'awaiting_approval' | 'approved' | 'rejected';
     title: string;
@@ -271,7 +275,7 @@ export function upsertAgentPlan(self: HostDatabase, plan: {
   return plan;
 }
 
-export function getAgentWorkingState(self: HostDatabase, agentId: string): {
+export function getAgentWorkingState(self: OrchestrationStore, agentId: string): {
     touchedFiles: string[];
     verifications: Array<{ command: string; passed: boolean; summary: string; atMs: number }>;
     keyDecisions: string[];
@@ -295,7 +299,7 @@ export function getAgentWorkingState(self: HostDatabase, agentId: string): {
   };
 }
 
-export function upsertAgentWorkingState(self: HostDatabase, agentId: string, state: {
+export function upsertAgentWorkingState(self: OrchestrationStore, agentId: string, state: {
       touchedFiles: string[];
       verifications: Array<{ command: string; passed: boolean; summary: string; atMs: number }>;
       keyDecisions: string[];
@@ -312,7 +316,7 @@ export function upsertAgentWorkingState(self: HostDatabase, agentId: string, sta
     .run(agentId, JSON.stringify(state), Date.now());
 }
 
-export function getAgentGoal(self: HostDatabase, agentId: string): {
+export function getAgentGoal(self: OrchestrationStore, agentId: string): {
     agentId: string;
     objective: string;
     acceptanceCriteria: string;
@@ -357,7 +361,7 @@ export function getAgentGoal(self: HostDatabase, agentId: string): {
   };
 }
 
-export function upsertAgentGoal(self: HostDatabase, goal: {
+export function upsertAgentGoal(self: OrchestrationStore, goal: {
     agentId: string;
     objective: string;
     acceptanceCriteria: string;
@@ -423,16 +427,16 @@ export function upsertAgentGoal(self: HostDatabase, goal: {
   return goal;
 }
 
-export function clearAgentGoal(self: HostDatabase, agentId: string): void {
+export function clearAgentGoal(self: OrchestrationStore, agentId: string): void {
   self.db.prepare('DELETE FROM agent_goals WHERE agent_id = ?').run(agentId);
 }
 
-export function recordTurnFileSnapshot(self: HostDatabase, row: TurnFileSnapshotRow): void {
+export function recordTurnFileSnapshot(self: OrchestrationStore, row: TurnFileSnapshotRow): void {
   self.db
     .prepare(
       `INSERT OR REPLACE INTO turn_file_snapshots
-         (id, agent_id, request_id, file_path, existed, before_content_b64, before_sha256, after_sha256, created_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, agent_id, request_id, file_path, existed, workspace_only, before_content_b64, before_sha256, after_sha256, created_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       row.id,
@@ -440,6 +444,7 @@ export function recordTurnFileSnapshot(self: HostDatabase, row: TurnFileSnapshot
       row.requestId,
       row.filePath,
       row.existed ? 1 : 0,
+      row.workspaceOnly ? 1 : 0,
       row.beforeContentB64 ?? null,
       row.beforeSha256 ?? null,
       row.afterSha256 ?? null,
@@ -447,10 +452,10 @@ export function recordTurnFileSnapshot(self: HostDatabase, row: TurnFileSnapshot
     );
 }
 
-export function listTurnFileSnapshots(self: HostDatabase, agentId: string, limit = 100): TurnFileSnapshotRow[] {
+export function listTurnFileSnapshots(self: OrchestrationStore, agentId: string, limit = 100): TurnFileSnapshotRow[] {
   const rows = self.db
     .prepare(
-      `SELECT id, agent_id, request_id, file_path, existed, before_content_b64, before_sha256, after_sha256, created_at_ms
+      `SELECT id, agent_id, request_id, file_path, existed, workspace_only, before_content_b64, before_sha256, after_sha256, created_at_ms
        FROM turn_file_snapshots
        WHERE agent_id = ?
        ORDER BY created_at_ms DESC
@@ -463,6 +468,7 @@ export function listTurnFileSnapshots(self: HostDatabase, agentId: string, limit
     requestId: String(r.request_id),
     filePath: String(r.file_path),
     existed: Number(r.existed ?? 0) === 1,
+    workspaceOnly: r.workspace_only === 1,
     beforeContentB64: r.before_content_b64 == null ? null : String(r.before_content_b64),
     beforeSha256: r.before_sha256 == null ? null : String(r.before_sha256),
     afterSha256: r.after_sha256 == null ? null : String(r.after_sha256),
@@ -470,13 +476,13 @@ export function listTurnFileSnapshots(self: HostDatabase, agentId: string, limit
   }));
 }
 
-export function listTurnFileSnapshotsForRequests(self: HostDatabase, agentId: string, requestIds: readonly string[]): TurnFileSnapshotRow[] {
+export function listTurnFileSnapshotsForRequests(self: OrchestrationStore, agentId: string, requestIds: readonly string[]): TurnFileSnapshotRow[] {
   const unique = [...new Set(requestIds.map((x) => String(x).trim()).filter(Boolean))];
   if (unique.length === 0) return [];
   const placeholders = unique.map(() => '?').join(', ');
   const rows = self.db
     .prepare(
-      `SELECT id, agent_id, request_id, file_path, existed, before_content_b64, before_sha256, after_sha256, created_at_ms
+      `SELECT id, agent_id, request_id, file_path, existed, workspace_only, before_content_b64, before_sha256, after_sha256, created_at_ms
        FROM turn_file_snapshots
        WHERE agent_id = ? AND request_id IN (${placeholders})
        ORDER BY created_at_ms ASC`,
@@ -488,6 +494,7 @@ export function listTurnFileSnapshotsForRequests(self: HostDatabase, agentId: st
     requestId: String(r.request_id),
     filePath: String(r.file_path),
     existed: Number(r.existed ?? 0) === 1,
+    workspaceOnly: r.workspace_only === 1,
     beforeContentB64: r.before_content_b64 == null ? null : String(r.before_content_b64),
     beforeSha256: r.before_sha256 == null ? null : String(r.before_sha256),
     afterSha256: r.after_sha256 == null ? null : String(r.after_sha256),
@@ -495,7 +502,7 @@ export function listTurnFileSnapshotsForRequests(self: HostDatabase, agentId: st
   }));
 }
 
-export function deleteTurnFileSnapshots(self: HostDatabase, agentId: string, ids?: readonly string[]): number {
+export function deleteTurnFileSnapshots(self: OrchestrationStore, agentId: string, ids?: readonly string[]): number {
   if (!ids) {
     const res = self.db.prepare('DELETE FROM turn_file_snapshots WHERE agent_id = ?').run(agentId);
     return res.changes;

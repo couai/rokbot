@@ -7,6 +7,38 @@ export interface SseFrame {
   retry?: number;
 }
 
+// Host replay is capped at 150 events or 100 notifications per stream.
+const MAX_RECENT_EVENT_IDS = 256;
+
+/** A single stream's resume point. IDs are opaque, so an overlap must never rewind it. */
+export class SseReplayCursor {
+  private readonly seen: Set<string>;
+  private current?: string;
+
+  constructor(previous?: SseReplayCursor) {
+    this.seen = new Set(previous?.seen);
+    this.current = previous?.current;
+  }
+
+  get lastEventId(): string | undefined {
+    return this.current;
+  }
+
+  accept(id: string | undefined): boolean {
+    if (id === undefined) return true;
+    if (id === '') {
+      this.current = undefined;
+      this.seen.clear();
+      return true;
+    }
+    if (this.seen.has(id)) return false;
+    this.current = id;
+    this.seen.add(id);
+    if (this.seen.size > MAX_RECENT_EVENT_IDS) this.seen.delete(this.seen.values().next().value!);
+    return true;
+  }
+}
+
 export class SseHttpError extends Error {
   readonly status: number;
 
@@ -30,6 +62,8 @@ export interface SseStreamClientOptions {
   channels?: string[];
   headers?: Record<string, string>;
   initialLastEventId?: string;
+  /** Opt in to deduplication before raw and parsed callbacks, including across reconnects. */
+  replayCursor?: SseReplayCursor;
   initialRetryMs?: number;
   maxRetryMs?: number;
   backoffFactor?: number;
@@ -84,7 +118,8 @@ export class SseStreamClient {
     this.options = options;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.sleepFn = options.sleepFn ?? defaultSleep;
-    this.lastEventId = options.initialLastEventId;
+    this.lastEventId = options.replayCursor?.lastEventId ?? options.initialLastEventId;
+    if (this.lastEventId) options.replayCursor?.accept(this.lastEventId);
     this.baseRetryMs = options.initialRetryMs ?? 1000;
   }
 
@@ -197,7 +232,7 @@ export class SseStreamClient {
         if (this.options.token) {
           headers.Authorization = `Bearer ${this.options.token}`;
         }
-        if (this.lastEventId !== undefined) {
+        if (this.lastEventId) {
           headers['Last-Event-ID'] = this.lastEventId;
         }
 
@@ -302,6 +337,7 @@ export class SseStreamClient {
     const decoder = new TextDecoder();
     const silenceTimeoutMs = this.options.silenceTimeoutMs ?? 45_000;
     let buffer = '';
+    let endedWithCr = false;
 
     let currentEvent: string | undefined;
     let currentData: string[] = [];
@@ -321,16 +357,18 @@ export class SseStreamClient {
     };
 
     const dispatch = () => {
-      if (currentData.length === 0 && currentEvent === undefined && currentRetry === undefined) {
+      if (currentData.length === 0 && currentEvent === undefined &&
+          currentRetry === undefined && currentId === undefined) {
         return;
       }
-      if (currentId !== undefined) {
-        this.lastEventId = currentId;
+      const accepted = this.options.replayCursor?.accept(currentId) ?? true;
+      if (accepted && currentId !== undefined) {
+        this.lastEventId = currentId || undefined;
       }
       if (currentRetry !== undefined) {
         this.baseRetryMs = currentRetry;
       }
-      if (currentData.length > 0) {
+      if (accepted && currentData.length > 0) {
         const frame: SseFrame = {
           ...(currentId !== undefined ? { id: currentId } : {}),
           ...(currentEvent !== undefined ? { event: currentEvent } : {}),
@@ -361,12 +399,17 @@ export class SseStreamClient {
     try {
       while (!signal.aborted) {
         const { done, value } = await reader.read();
-        if (done) {
+        if (done || signal.aborted) {
           break;
         }
         resetSilenceTimer();
         this._lastActivityAt = Date.now();
-        buffer += decoder.decode(value, { stream: true });
+        const chunk = decoder.decode(value, { stream: true });
+        if (!chunk) continue;
+        // A CRLF split across reads is one separator, not an empty dispatch
+        // between the id and data lines of a single frame.
+        buffer += endedWithCr && chunk.startsWith('\n') ? chunk.slice(1) : chunk;
+        endedWithCr = chunk.endsWith('\r');
 
         let newlineIdx: number;
         while ((newlineIdx = buffer.search(/\r\n|\r|\n/)) !== -1) {
@@ -402,7 +445,9 @@ export class SseStreamClient {
       if (silenceTimedOut) {
         throw new SseSilenceTimeoutError(silenceTimeoutMs);
       }
-      dispatch();
+      // Only a blank line commits a resumable frame. Keep legacy EOF delivery
+      // for callers that do not opt into a replay cursor.
+      if (!signal.aborted && !this.options.replayCursor) dispatch();
     } finally {
       if (silenceTimer) clearTimeout(silenceTimer);
       reader.releaseLock();

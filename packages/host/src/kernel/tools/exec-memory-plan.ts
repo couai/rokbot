@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { getDecryptedEnvForAgent } from '../../server/r24-routes.js';
+import { getDecryptedEnvForAgent } from '../../storage/vault.js';
 import type { BackgroundJobManager } from '../engine/background-jobs.js';
 import { CORE_ALWAYS_ON_TOOLS, searchDeferredTools } from '../engine/deferred-tools.js';
 import { FRONTDESK_ON_DEMAND_TOOLS, FRONTDESK_SLIM_TOOLS } from '../engine/frontdesk-triage.js';
@@ -383,10 +383,11 @@ export async function execMemoryPlanTool(
           (t) => FRONTDESK_SLIM_TOOLS.has(t.name) || FRONTDESK_ON_DEMAND_TOOLS.has(t.name),
         )
       : allPermitted;
-    const activeNames = new Set<string>(CORE_ALWAYS_ON_TOOLS);
-    const activated = hooks.getActivatedDeferredToolsFn?.(convId);
-    if (activated) {
-      for (const name of activated) activeNames.add(name);
+    const activeNames = opts?.sessionTools
+      ? new Set(opts.sessionTools.map(t => t.name))
+      : new Set(opts?.frontdeskOnly ? FRONTDESK_SLIM_TOOLS : CORE_ALWAYS_ON_TOOLS);
+    if (!opts?.sessionTools) {
+      for (const name of hooks.getActivatedDeferredToolsFn?.(convId) ?? []) activeNames.add(name);
     }
     const matched = searchDeferredTools(searchable, {
       ...(typeof args.query === 'string' ? { query: args.query } : {}),
@@ -396,7 +397,7 @@ export async function execMemoryPlanTool(
     });
     const names = matched.map((t) => t.name);
     if (names.length > 0) {
-      hooks.activateDeferredToolsFn?.(convId, names);
+      if (!opts?.sessionTools) hooks.activateDeferredToolsFn?.(convId, names);
       return {
         output: {
           ok: true,

@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { crc32, deflateSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
 import {
   deferContextImages,
   imageSourceIdentity,
   MAX_CONTEXT_IMAGES,
   OMITTED_IMAGE_NOTE,
+  optimizeMessageImages,
   planContextImages,
   pruneHistoricalImages,
   TOOL_SCREENSHOT_OBSERVATION_PREFIX,
@@ -15,6 +17,7 @@ import {
 import { planContext, type SentPrefixState } from '../src/kernel/context-planner.js';
 import type { ChatMessage } from '../src/kernel/providers/types.js';
 import { createHostServer } from '../src/server/app.js';
+import { makeDemoPng, refilterSmallPng } from '../src/util/png.js';
 
 function upload(index: number, mtimeMs = 1): ContextImageReference {
   return { path: `image-${index}.png`, mimeType: 'image/png', sizeBytes: 1, mtimeMs };
@@ -27,6 +30,73 @@ function load(ref: ContextImageReference) {
 function imageParts(messages: ChatMessage[]) {
   return messages.flatMap((m) => m.role === 'user' ? m.images ?? [] : []);
 }
+
+describe('lossless PNG wire preparation', () => {
+  function chunk(type: string, bytes: Buffer) {
+    const result = Buffer.alloc(12 + bytes.length);
+    result.writeUInt32BE(bytes.length);
+    result.write(type, 4);
+    bytes.copy(result, 8);
+    result.writeUInt32BE(crc32(result.subarray(4, -4)), result.length - 4);
+    return result;
+  }
+
+  it.each([3, 4])('preserves the pixels and metadata of an unfiltered %i-channel PNG', async (channels) => {
+    const { createCanvas, loadImage } = await import('@napi-rs/canvas');
+    const width = 80;
+    const height = 48;
+    const seed = makeDemoPng(width, height);
+    const header = seed.subarray(16, 29);
+    header[9] = channels === 4 ? 6 : 2;
+    const stride = 1 + width * channels;
+    const rows = Buffer.alloc(height * stride);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = y * stride + 1 + x * channels;
+        rows[i] = x * 4;
+        rows[i + 1] = y * 7;
+        rows[i + 2] = x + y;
+        if (channels === 4) rows[i + 3] = x * 3;
+      }
+    }
+    const pixels = deflateSync(rows);
+    const prefix = Buffer.concat([seed.subarray(0, 8), chunk('IHDR', header), chunk('tEXt', Buffer.from('Title\0test'))]);
+    const suffix = Buffer.concat([chunk('tEXt', Buffer.from('Author\0test')), seed.subarray(-12)]);
+    const source = Buffer.concat([prefix, chunk('IDAT', pixels.subarray(0, 32)), chunk('IDAT', pixels.subarray(32)), suffix]);
+    const messages: ChatMessage[] = [{
+      role: 'user', content: 'image', images: [{ mimeType: 'image/png', base64: source.toString('base64') }],
+    }];
+    const output = await optimizeMessageImages(messages, { enabled: true });
+    const filtered = Buffer.from(imageParts(output)[0]!.base64, 'base64');
+    expect(filtered.length).toBeLessThan(source.length);
+    expect(filtered.subarray(0, prefix.length)).toEqual(prefix);
+    expect(filtered.subarray(-suffix.length)).toEqual(suffix);
+    const decode = async (bytes: Buffer) => {
+      const ctx = createCanvas(width, height).getContext('2d');
+      ctx.drawImage(await loadImage(bytes), 0, 0);
+      return Buffer.from(ctx.getImageData(0, 0, width, height).data);
+    };
+    expect((await decode(filtered)).equals(await decode(source))).toBe(true);
+    expect(refilterSmallPng(filtered)).toBeNull();
+    expect(imageParts(messages)[0]!.base64).toBe(source.toString('base64'));
+    const screenshot: ChatMessage[] = [{ ...messages[0]!, role: 'user', content: TOOL_SCREENSHOT_OBSERVATION_PREFIX }];
+    expect(await optimizeMessageImages(screenshot, { enabled: true })).toBe(screenshot);
+  });
+
+  it('skips corrupt, animated, oversized and over-inflating images', () => {
+    const image = makeDemoPng();
+    const damaged = Buffer.from(image);
+    damaged[44] = damaged[44]! ^ 1;
+    expect(refilterSmallPng(damaged)).toBeNull();
+    expect(refilterSmallPng(Buffer.concat([
+      image.subarray(0, 33), chunk('acTL', Buffer.alloc(8)), image.subarray(33),
+    ]))).toBeNull();
+    expect(refilterSmallPng(makeDemoPng(256, 256))).toBeNull();
+    expect(refilterSmallPng(Buffer.concat([
+      image.subarray(0, 33), chunk('IDAT', deflateSync(Buffer.alloc(512 * 1024))), image.subarray(-12),
+    ]))).toBeNull();
+  });
+});
 
 describe('fixed-batch context images', () => {
   it('crosses the absolute cap only at deliberate batch boundaries without rehydrating old images', () => {

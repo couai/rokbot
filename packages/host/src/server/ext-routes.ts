@@ -13,7 +13,7 @@ import type { AutomationScheduler } from '../kernel/scheduler.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, forbidden, notFound, readJson, sendJson } from '../util/http.js';
 import { newToken, uuid } from '../util/ids.js';
-import type { HotReloadResult, HotReloadScope } from './app.js';
+import type { HotReloadResult, HotReloadScope } from './hot-reload.js';
 
 export interface ExtRouteDeps {
   db: HostDatabase;

@@ -9,7 +9,7 @@
  */
 
 import { isOpenRouterBaseUrl } from '../model-catalog.js';
-import { canonicalizeJson } from './canonical-json.js';
+import { canonicalizeJson, sortToolsDeterministically } from './canonical-json.js';
 import { isReplayRejectedError } from './model-errors.js';
 import { claudeTraits, explicitEffort, supportedClaudeEffort } from './model-policy.js';
 import {
@@ -736,13 +736,8 @@ export function createAnthropicProvider(
 
       const convertedTools =
         req.tools && req.tools.length > 0
-          ? req.tools
-              .map((t) => ({
-                name: t.name,
-                description: t.description,
-                input_schema: cacheControl ? canonicalizeJson(t.parameters) : t.parameters,
-              }))
-              .sort((a, b) => (cacheControl ? (a.name < b.name ? -1 : a.name > b.name ? 1 : 0) : 0))
+          ? (cacheControl ? sortToolsDeterministically(req.tools, req.toolOrder) : req.tools)
+              .map(t => ({ name: t.name, description: t.description, input_schema: t.parameters }))
           : [];
       if (convertedTools.length > 0 && cacheControl) {
         (convertedTools[convertedTools.length - 1] as Record<string, unknown>).cache_control = { ...cacheControl };

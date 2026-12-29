@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AuthContext } from '../../../auth/service.js';
-import type { AdminDeps } from '../../admin-routes.js';
+import type { AdminDeps } from '../../route-deps.js';
 import { RateLimiter } from '../../../util/rate-limit.js';
 
 export const adminRateLimiter = new RateLimiter();

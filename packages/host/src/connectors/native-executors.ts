@@ -20,7 +20,7 @@ async function fetchJsonSafe(
   lookupFn?: DnsLookupFn,
 ): Promise<{ ok: boolean; status: number; data: unknown; text: string }> {
   await assertSafeFetchUrl(url, false, lookupFn);
-  const resp = await fetchImpl(url, init);
+  const resp = await fetchImpl(url, { ...init, redirect: 'error' });
   const text = await resp.text();
   let data: unknown = null;
   try {
@@ -512,6 +512,7 @@ export async function executeDeclarativeHttpAction(params: {
     method: action.method,
     headers,
     ...(body !== undefined ? { body } : {}),
+    redirect: 'error',
   });
   const text = await resp.text();
   let data: unknown = null;

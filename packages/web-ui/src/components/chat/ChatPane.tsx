@@ -119,6 +119,7 @@ export function computeActiveBackgroundTaskCount(agent: {
 export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) => {
   const lang = useSessionStore((s) => s.lang);
   const connectionState = useSessionStore((s) => s.connectionState);
+  const isInitialConnecting = useSessionStore((s) => s.isInitialConnecting);
   const refreshHostContext = useSessionStore((s) => s.refreshHostContext);
   const voiceCallNudge = useSessionStore((s) => s.voiceCallNudge);
   const dismissVoiceCallNudge = useSessionStore((s) => s.dismissVoiceCallNudge);
@@ -558,7 +559,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
     if (retryingConnection) return;
     setRetryingConnection(true);
     try {
-      startRealtimeSync();
+      startRealtimeSync({ isReconnect: true });
       await Promise.all([
         refreshHostContext().catch(() => undefined),
         loadAgents().catch(() => undefined),
@@ -572,7 +573,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
 
   const showConnectionBanner =
     !isOnline ||
-    connectionState === 'connecting' ||
+    (connectionState === 'connecting' && !isInitialConnecting) ||
     (isRealtimeSyncActive() && connectionState === 'closed');
 
   const chatImages = useMemo(() => {

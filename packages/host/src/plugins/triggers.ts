@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { EventBus } from '../events/bus.js';
-import type { ToolExecutionResult } from '../kernel/tools.js';
+import type { ToolExecutionResult } from '../kernel/tools/result.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, forbidden, notFound } from '../util/http.js';
 
@@ -801,10 +801,15 @@ export class PluginTriggerEngine {
     );
   }
 
-  hasEventfulPlugins(enabledPlugins: Array<{ events?: string[]; manifest?: { events?: string[] } | null }>): boolean {
+  hasRegisteredEvents(): boolean {
     for (const meta of this.pluginMeta.values()) {
       if (Array.isArray(meta.events) && meta.events.length > 0) return true;
     }
+    return false;
+  }
+
+  hasEventfulPlugins(enabledPlugins: Array<{ events?: string[]; manifest?: { events?: string[] } | null }>): boolean {
+    if (this.hasRegisteredEvents()) return true;
     if (this.readStore().triggers.length > 0) return true;
     return enabledPlugins.some((p) => {
       const ev = p.events ?? p.manifest?.events;

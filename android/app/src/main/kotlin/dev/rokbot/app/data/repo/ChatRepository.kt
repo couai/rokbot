@@ -3446,6 +3446,7 @@ class ChatRepository(
                     clientNonce = item.clientNonce,
                     role = "user",
                     content = item.prompt,
+                    replyTo = item.replyTo,
                     attachments = atts,
                     localStatus = when {
                         item.attempts == 0 && !item.permanentFailure -> initialLocalStatus
@@ -3666,7 +3667,8 @@ class ChatRepository(
             nextAttemptAt = now,
             lastError = null,
             permanentFailure = false,
-            createdAt = now
+            createdAt = now,
+            replyTo = replyTo
         )
         db.outboxDao().upsertItem(item)
 
@@ -3915,7 +3917,14 @@ class ChatRepository(
                     db.outboxDao().upsertItem(current)
                 }
             }
-            api.sendPrompt(current.agentId, current.clientNonce, current.prompt, paths, names)
+            api.sendPrompt(
+                agentId = current.agentId,
+                clientNonce = current.clientNonce,
+                prompt = current.prompt,
+                attachmentPaths = paths,
+                attachmentNames = names,
+                replyTo = current.replyTo
+            )
             db.outboxDao().deleteItem(current.id)
             clearDraft(current.agentId)
         } catch (e: Throwable) {
@@ -3939,6 +3948,7 @@ class ChatRepository(
                         clientNonce = current.clientNonce,
                         role = "user",
                         content = current.prompt,
+                        replyTo = current.replyTo,
                         attachments = buildOutboxAttachments(updated).takeIf { it.isNotEmpty() },
                         localStatus = "failed",
                         localError = updated.lastError

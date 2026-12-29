@@ -12,7 +12,7 @@ export class TurnGeneration {
   private discardSteers = false;
   private seal?: (discard: boolean) => void;
 
-  constructor(private readonly onQueuedCancel: () => void) {}
+  constructor(private readonly onQueuedCancel: () => void, readonly queueKey?: string) {}
 
   get state(): TurnPhase { return this.phase; }
 
@@ -93,6 +93,10 @@ export class TurnLifecycle {
   private readonly waiting = new Map<string, Set<TurnGeneration>>();
   private readonly active = new Map<string, TurnGeneration>();
 
+  constructor(private readonly onIdle?: () => void) {}
+
+  busyIds() { return this.tails.keys(); }
+
   sizes() {
     return { queues: this.tails.size, waitingTurns: this.waiting.size, activeTurns: this.active.size };
   }
@@ -101,8 +105,8 @@ export class TurnLifecycle {
   queued(id: string) { return this.waiting.get(id)?.size ?? 0; }
   busy(id: string) { return this.tails.has(id); }
 
-  enqueue(id: string, run: (turn: TurnGeneration) => Promise<void>, onQueuedCancel: () => void): Promise<void> {
-    const turn = new TurnGeneration(onQueuedCancel);
+  enqueue(id: string, run: (turn: TurnGeneration) => Promise<void>, onQueuedCancel: () => void, queueKey?: string): Promise<void> {
+    const turn = new TurnGeneration(onQueuedCancel, queueKey);
     const waiting = this.waiting.get(id) ?? new Set<TurnGeneration>();
     waiting.add(turn);
     this.waiting.set(id, waiting);
@@ -124,10 +128,26 @@ export class TurnLifecycle {
     const next = work.catch((err) => {
       console.error(`[rokbot-host] queued turn failed for agent ${id}:`, err instanceof Error ? err.message : err);
     }).finally(() => {
-      if (this.tails.get(id) === next) this.tails.delete(id);
+      if (this.tails.get(id) === next) {
+        this.tails.delete(id);
+        this.onIdle?.();
+      }
     });
     this.tails.set(id, next);
     return work;
+  }
+
+  /** Withdraw only a queued notice. Preserve the active generation and every other admission. */
+  cancelQueued(id: string, queueKey: string): void {
+    const waiting = this.waiting.get(id);
+    if (!waiting) return;
+    for (const turn of waiting) {
+      if (turn.queueKey !== queueKey) continue;
+      waiting.delete(turn);
+      if (!waiting.size) this.waiting.delete(id);
+      turn.cancel();
+      return;
+    }
   }
 
   interrupt(id: string, discardSteers = false): void {

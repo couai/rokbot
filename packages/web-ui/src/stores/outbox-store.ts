@@ -1,10 +1,21 @@
 import { create } from 'zustand';
 import type { OutboxItem } from '@/storage/local-cache';
 import { api, TransportError } from '@/transport';
+import { acknowledgePrompt } from './chat-store';
 import { useSessionStore } from './session-store';
 
 const MAX_AUTO_ATTEMPTS = 5;
-const PERMANENT_STATUSES = new Set([400, 403, 404, 413]);
+const PERMANENT_STATUSES = new Set([400, 403, 404, 409, 413]);
+
+export type PendingPrompt = Pick<OutboxItem,
+  'agentId' | 'clientNonce' | 'prompt' | 'attachmentPaths' | 'attachmentNames' | 'replyTo'
+>;
+
+// Each account has its own cache. Within that cache the Host permits the
+// same nonce for different agents, including concurrent submissions.
+export function promptKey(agentId: string, clientNonce: string): string {
+  return `outbox-${encodeURIComponent(agentId)}:${clientNonce}`;
+}
 
 function backoffDelayMs(attempts: number): number {
   const raw = 2000 * Math.pow(2, Math.max(0, attempts - 1));
@@ -14,6 +25,8 @@ function backoffDelayMs(attempts: number): number {
 interface OutboxState {
   items: OutboxItem[];
   processing: boolean;
+  pendingKeys: ReadonlySet<string>;
+  submit: (prompt: PendingPrompt | OutboxItem, manual?: boolean) => Promise<boolean>;
 
   hydrate: () => void;
   enqueue: (item: Omit<OutboxItem, 'id' | 'attempts' | 'nextAttemptAt' | 'createdAt'>) => OutboxItem;
@@ -49,6 +62,7 @@ function scheduleNextCheck(items: OutboxItem[]): void {
 export const useOutboxStore = create<OutboxState>((set, get) => ({
   items: [],
   processing: false,
+  pendingKeys: new Set(),
 
   hydrate: () => {
     const cache = useSessionStore.getState().cache;
@@ -60,7 +74,7 @@ export const useOutboxStore = create<OutboxState>((set, get) => ({
   enqueue: (input) => {
     const item: OutboxItem = {
       ...input,
-      id: `outbox-${input.clientNonce}`,
+      id: promptKey(input.agentId, input.clientNonce),
       attempts: 1,
       nextAttemptAt: input.permanentError ? 0 : Date.now() + backoffDelayMs(1),
       createdAt: Date.now(),
@@ -82,61 +96,89 @@ export const useOutboxStore = create<OutboxState>((set, get) => ({
     );
     if (earlier && !manual) return false;
 
+    return get().submit(target, manual);
+  },
+
+  // All entry points (Composer, transcript, background retries) share the
+  // same in-flight guard and admission rules, even if SSE beats the POST.
+  submit: async (input, manual = false) => {
+    const retry = 'id' in input ? input : undefined;
+    const startedAt = Date.now();
+    const { agentId, clientNonce, prompt, attachmentPaths, attachmentNames, replyTo } = input;
+    const key = promptKey(agentId, clientNonce);
+    if (get().pendingKeys.has(key)) return false;
+    const { cache, hostId, activeAccount } = useSessionStore.getState();
+    const sameSession = () => {
+      const current = useSessionStore.getState();
+      return current.cache === cache && current.hostId === hostId && current.activeAccount?.id === activeAccount?.id;
+    };
+    set({ pendingKeys: new Set(get().pendingKeys).add(key) });
     try {
-      // 1. Check idempotent promptAcceptanceStatus before resending
-      let alreadyAccepted = false;
-      try {
-        const status = await api.promptAcceptanceStatus(target.clientNonce, target.agentId);
-        if (status?.accepted) {
-          alreadyAccepted = true;
+      let accepted = false;
+      // Status only verifies the nonce. A 409 explicitly tells us that its
+      // payload differs, so only a successful replay can resolve that conflict.
+      if (retry && !retry.nonceConflict) {
+        try {
+          accepted = (await api.promptAcceptanceStatus(clientNonce, agentId))?.accepted === true;
+        } catch (err) {
+          const status = err instanceof TransportError ? err.status : 0;
+          if (status !== 404 && (!manual || (status > 0 && status < 500))) throw err;
         }
-      } catch (err) {
-        if (!(err instanceof TransportError && err.status === 404)) {
-          throw err;
-        }
+        if (!sameSession() || !get().items.some((i) => i.id === retry.id)) return false;
       }
 
-      // 2. Resend with same clientNonce if Host did not accept yet
-      if (!alreadyAccepted) {
-        await api.sendPrompt({
-          agentId: target.agentId,
-          clientNonce: target.clientNonce,
-          prompt: target.prompt,
-          ...(target.attachmentPaths.length > 0
-            ? {
-                attachmentPaths: target.attachmentPaths,
-                attachmentNames: target.attachmentNames,
-              }
-            : {}),
-          ...(target.replyTo ? { replyTo: target.replyTo } : {}),
-        });
+      if (!accepted) {
+        let result;
+        try {
+          result = await api.sendPrompt({
+            agentId, clientNonce, prompt,
+            ...(attachmentPaths.length ? { attachmentPaths, attachmentNames } : {}),
+            ...(replyTo ? { replyTo } : {}),
+          });
+        } catch (err) {
+          const status = err instanceof TransportError ? err.status : 0;
+          // A lost response is ambiguous. Reconcile against Host admission
+          // before scheduling a retry, but never mask an explicit rejection.
+          if (!sameSession() || retry?.nonceConflict || (status > 0 && status < 500)) throw err;
+          try {
+            accepted = (await api.promptAcceptanceStatus(clientNonce, agentId))?.accepted === true;
+          } catch { /* Keep the original transport error. */ }
+          if (!accepted) throw err;
+        }
+        // Older bridges return { ok: true } without an accepted field.
+        if (!accepted && result?.accepted !== true && !(result?.accepted === undefined && result?.ok === true)) {
+          throw new Error('Prompt was not accepted');
+        }
       }
-
-      const next = get().items.filter((i) => i.id !== id);
-      set({ items: next });
-      persistOutbox(next);
-      scheduleNextCheck(next);
-      return true;
     } catch (err) {
+      if (!sameSession()) return false;
       const status = err instanceof TransportError ? err.status : 0;
-      const permanent = PERMANENT_STATUSES.has(status);
-      const message = err instanceof Error ? err.message : 'Send failed';
-      const next = get().items.map((i) => {
-        if (i.id !== id) return i;
-        const attempts = manual ? i.attempts : i.attempts + 1;
-        return {
-          ...i,
-          attempts,
-          permanentError: permanent || attempts >= MAX_AUTO_ATTEMPTS,
-          nextAttemptAt: permanent || attempts >= MAX_AUTO_ATTEMPTS ? 0 : Date.now() + backoffDelayMs(attempts),
-          lastError: message,
-        };
-      });
-      set({ items: next });
-      persistOutbox(next);
-      scheduleNextCheck(next);
+      const nonceConflict = status === 409 || retry?.nonceConflict;
+      const permanent = PERMANENT_STATUSES.has(status) || !!nonceConflict;
+      const lastError = err instanceof Error ? err.message : 'Send failed';
+      if (!retry) {
+        get().enqueue({ ...input, lastError, permanentError: permanent, nonceConflict });
+      } else {
+        const attempts = manual ? retry.attempts : retry.attempts + 1;
+        const permanentError = permanent || attempts >= MAX_AUTO_ATTEMPTS;
+        const next = get().items.map((i) => i.id !== retry.id ? i : {
+          ...i, attempts, permanentError, nonceConflict, lastError,
+          nextAttemptAt: permanentError ? 0 : Date.now() + backoffDelayMs(attempts),
+        });
+        set({ items: next });
+        persistOutbox(next);
+        scheduleNextCheck(next);
+      }
       return false;
+    } finally {
+      const pendingKeys = new Set(get().pendingKeys);
+      pendingKeys.delete(key);
+      set({ pendingKeys });
     }
+    if (!sameSession()) return false;
+    if (retry) get().discardItem(retry.id);
+    acknowledgePrompt(input, retry?.createdAt ?? startedAt);
+    return true;
   },
 
   discardItem: (id) => {

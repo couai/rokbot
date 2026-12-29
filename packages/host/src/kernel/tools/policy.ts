@@ -33,9 +33,11 @@ export const BOX_DISABLED_TOOLS = new Set([
   'box_exec',
   'await_shell',
   'box_read_file',
+  'box_read_files',
   'box_write_file',
   'box_edit_file',
   'box_apply_patch',
+  'box_apply_edits',
   'ListTurnFileChanges',
   'RollbackTurnFiles',
   'ListBackgroundJobs',
@@ -148,15 +150,11 @@ export function adaptToolSpecForExecutionEnv(spec: ToolSpec, caps: ResolvedExecu
   // boxMode === 'host'
   const platformLabel = `${caps.platform ?? process.platform}/${caps.arch ?? process.arch}`;
   const wsRoot = caps.workspaceRoot ?? '<host-workspace>';
-  // The live prompt and box_exec carry the resolved root. File tools share
-  // this alias, including when the absolute workspace is scoped per bot.
-  const wsHint = 'in the Host workspace (/workspace)';
-
   switch (spec.name) {
     case 'box_exec':
       return {
         ...spec,
-        description: `Run shell directly on the deployment Host machine (${platformLabel}, ${wsRoot}, alias /workspace). Default 45s, raise timeoutMs for builds.`,
+        description: `Shell on deployment Host machine (${platformLabel}, ${wsRoot} as /workspace). Raise timeoutMs above 45s for builds.`,
       };
     case 'await_shell':
       return {
@@ -164,27 +162,15 @@ export function adaptToolSpecForExecutionEnv(spec: ToolSpec, caps: ResolvedExecu
         description: `Run or await shell on the deployment Host machine (${platformLabel}) with extended polling.`,
       };
     case 'box_read_file':
-      return { ...spec, description: `Read UTF-8 text content from a file ${wsHint}.` };
+      return { ...spec, description: 'Read a UTF-8 Host workspace file.' };
     case 'box_write_file':
-      return { ...spec, description: `Write UTF-8 text content to a file ${wsHint}.` };
-    case 'box_edit_file':
-      return {
-        ...spec,
-        description: `Replace exact UTF-8 text ${wsHint}. Prefer over box_write_file for edits.`,
-      };
-    case 'box_glob':
-      return { ...spec, description: `Find files matching a glob pattern under a directory ${wsHint} (e.g. "**/*.ts").` };
-    case 'box_grep':
-      return { ...spec, description: `Search file contents ${wsHint} using an extended regular expression.` };
+      return { ...spec, description: 'Write a UTF-8 Host workspace file.' };
     case 'box_list_files':
-      return { ...spec, description: `List files and directories ${wsHint}.` };
+      return { ...spec, description: 'List a Host workspace directory.' };
     case 'box_mkdir':
-      return { ...spec, description: `Create a directory ${wsHint}.` };
+      return { ...spec, description: 'Create a Host workspace directory.' };
     case 'send_file':
-      return cloneWithPathDesc(
-        'Send a file from the Host workspace or agent storage to chat.',
-        '/workspace, allowed Host path or current agent attachment.',
-      );
+      return cloneWithPathDesc('Send a Host workspace file, allowed path or agent attachment to chat.', 'Absolute path.');
     case 'box_send_file':
       return {
         ...spec,
@@ -221,10 +207,11 @@ export function adaptToolSpecForExecutionEnv(spec: ToolSpec, caps: ResolvedExecu
       return spec;
   }
 }
-export const BOX_MUTATING_TOOLS = new Set(['box_exec', 'await_shell', 'box_write_file', 'box_edit_file', 'box_apply_patch', 'box_mkdir']);
+export const BOX_MUTATING_TOOLS = new Set(['box_exec', 'await_shell', 'box_write_file', 'box_edit_file', 'box_apply_patch', 'box_apply_edits', 'box_mkdir']);
 export const BOX_READ_ONLY_TOOLS = new Set([
   'box_list_files',
   'box_read_file',
+  'box_read_files',
   'box_glob',
   'box_grep',
   'box_screenshot',
