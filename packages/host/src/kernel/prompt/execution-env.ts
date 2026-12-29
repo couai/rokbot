@@ -25,15 +25,16 @@ export const CODING_GUIDANCE = {
 function adaptHostCodingGuidance(base: string, env: ExecutionPromptEnv, zh: boolean): string {
   const allows = (name: string) => permitsBuiltin(env, name);
   const hints: string[] = [];
-  if (allows('box_read_files')) hints.push(zh ? '用 `box_read_files` 按相对路径一次读取源码和测试。'
-    : 'Read known paths directly. Batch source and relevant tests in `box_read_files` (relative paths).');
+  if (allows('box_read_files')) hints.push(zh ? '用 `box_read_files` 按相对路径一次批量读取多个文件（源码、测试或配置）。'
+    : 'Read known paths directly. Batch source and relevant tests—or any multi-file read—in one `box_read_files` (relative paths).');
   if (allows('box_grep')) hints.push(zh ? '日志、大文件即使路径已知也先用 `box_grep`。'
     : 'Use `box_grep` first for logs or large files, even at known paths.');
   const searches = ['box_grep', 'box_glob'].filter(allows);
   if (searches.length) {
     const names = searches.map(name => `\`${name}\``).join('/');
-    hints.push(zh ? `${names} 限定范围并行搜索，沿引用追踪。`
-      : `Run scoped ${names} in parallel. Follow imports.`);
+    const pairHint = allows('box_read_files') ? (zh ? '并可与 `box_read_files` 同轮并行，' : 'alongside `box_read_files` ') : '';
+    hints.push(zh ? `${names} 限定范围并行搜索${pairHint}，沿引用追踪。`
+      : `Run scoped ${names} in parallel ${pairHint}and follow imports.`);
   }
   if (allows('box_apply_edits')) hints.push(zh ? '同一文件多处或跨文件用一次 `box_apply_edits`。'
     : 'Group edits in one `box_apply_edits`, even within one file.');

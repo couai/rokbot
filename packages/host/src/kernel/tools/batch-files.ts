@@ -153,17 +153,31 @@ async function stageEdits({ runner, client, agent, secrets, opts }: Context, edi
     }
     const original = previous?.text ?? (before.data && safeContent(before.data, secrets));
     let text: string;
-    if (typeof edit.content === 'string' && Object.keys(edit).length === 2) {
+    const hasReplaceAll = typeof edit.replaceAll === 'boolean';
+    if (typeof edit.content === 'string' && !hasReplaceAll && Object.keys(edit).length === 2) {
       text = edit.content;
     } else if (typeof edit.oldString === 'string' && edit.oldString && typeof edit.newString === 'string' &&
-               Object.keys(edit).length === 3) {
+               Object.keys(edit).length === (hasReplaceAll ? 4 : 3)) {
       if (original === undefined) throw new BatchError(`edits[${i}]: Cannot replace text in a missing file`);
       const index = original.indexOf(edit.oldString);
       if (index < 0) throw new BatchError(`edits[${i}]: oldString not found. Match exact text after prior edits.`);
-      if (index !== original.lastIndexOf(edit.oldString)) {
-        throw new BatchError(`edits[${i}]: oldString matched multiple times. Include surrounding text.`);
+      if (edit.replaceAll === true) {
+        let count = 0;
+        let searchFrom = index;
+        while ((searchFrom = original.indexOf(edit.oldString, searchFrom)) >= 0) {
+          count += 1;
+          searchFrom += edit.oldString.length;
+        }
+        const projectedBytes =
+          Buffer.byteLength(original) + count * (Buffer.byteLength(edit.newString) - Buffer.byteLength(edit.oldString));
+        if (projectedBytes > EDIT_BYTES) throw new BatchError('Edit exceeds 2 MiB limit');
+        text = original.split(edit.oldString).join(edit.newString);
+      } else {
+        if (index !== original.lastIndexOf(edit.oldString)) {
+          throw new BatchError(`edits[${i}]: oldString matched multiple times. Include surrounding text.`);
+        }
+        text = original.slice(0, index) + edit.newString + original.slice(index + edit.oldString.length);
       }
-      text = original.slice(0, index) + edit.newString + original.slice(index + edit.oldString.length);
     } else {
       throw new BatchError(`edits[${i}]: Use path and either content or nonempty oldString + newString`);
     }

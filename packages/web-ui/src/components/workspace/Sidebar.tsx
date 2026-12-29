@@ -134,8 +134,10 @@ const TypingDots: React.FC<{ testId?: string }> = ({ testId }) => (
   </span>
 );
 
-const RichPreviewText: React.FC<{ text: string }> = ({ text }) => {
-  const segments = React.useMemo(() => parseRichPreviewDisplaySegments(text), [text]);
+const EMPTY_MEMBER_AGENTS: AgentSummary[] = [];
+
+const RichPreviewText: React.FC<{ text: string }> = React.memo(({ text }) => {
+  const segments = React.useMemo(() => parseRichPreviewDisplaySegments(text, true), [text]);
   if (segments.length === 0) return <>{text}</>;
   return (
     <>
@@ -186,7 +188,8 @@ const RichPreviewText: React.FC<{ text: string }> = ({ text }) => {
       })}
     </>
   );
-};
+});
+RichPreviewText.displayName = 'RichPreviewText';
 
 const PreviewMediaPill: React.FC<{
   badge: PreviewMediaBadge;
@@ -287,7 +290,7 @@ function renderPreviewText(
   agent: AgentSummary,
   groupKey: RosterGroupKey,
   draftText: string | undefined,
-  agentMap: Map<string, AgentSummary>,
+  authorName: string | undefined,
   lang: import('@/lib/i18n').Lang,
 ): {
   draft?: boolean;
@@ -337,13 +340,7 @@ function renderPreviewText(
     }
   }
 
-  let authorPrefix: string | undefined;
-  if (agent.isGroup && agent.lastMessageAuthorId) {
-    const author = agentMap.get(agent.lastMessageAuthorId);
-    if (author) {
-      authorPrefix = `${author.name}:`;
-    }
-  }
+  const authorPrefix = agent.isGroup && authorName ? `${authorName}:` : undefined;
   return {
     ...(authorPrefix ? { authorPrefix } : {}),
     ...(parsed.mediaBadge ? { mediaBadge: parsed.mediaBadge } : {}),
@@ -352,12 +349,365 @@ function renderPreviewText(
   };
 }
 
-export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) => {
+interface SidebarPinnedTileProps {
+  agent: AgentSummary;
+  isSelected: boolean;
+  isMain: boolean;
+  isCompact: boolean;
+  offline: boolean;
+  memberAgents: AgentSummary[];
+  tileSize: number;
+  lang: import('@/lib/i18n').Lang;
+  onSelect: (agentId: string) => void;
+  onHoverPrefetch: (agentId: string) => void;
+  onCancelHoverPrefetch: () => void;
+  onPressPrefetch: (agent: AgentSummary) => void;
+  onContextMenuOpen: (agent: AgentSummary, x: number, y: number) => void;
+}
+
+const SidebarPinnedTile: React.FC<SidebarPinnedTileProps> = React.memo(({
+  agent,
+  isSelected,
+  isMain,
+  isCompact,
+  offline,
+  memberAgents,
+  tileSize,
+  lang,
+  onSelect,
+  onHoverPrefetch,
+  onCancelHoverPrefetch,
+  onPressPrefetch,
+  onContextMenuOpen,
+}) => {
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressFiredRef = useRef(false);
+  const groupKey = classifyAgentGroup(agent);
+  const isUnread = agent.hasUnread || (agent.unreadCount ?? 0) > 0;
+
+  return (
+    <div
+      data-testid={`sidebar-agent-${agent.id}`}
+      role="button"
+      tabIndex={0}
+      draggable={!isCompact}
+      onDragStart={(e) => {
+        e.stopPropagation();
+        e.dataTransfer?.setData('text/plain', agent.id);
+      }}
+      onPointerEnter={(e) => {
+        if (e.pointerType !== 'touch') onHoverPrefetch(agent.id);
+      }}
+      onPointerLeave={onCancelHoverPrefetch}
+      onPointerDown={(e) => {
+        if (e.pointerType !== 'touch') onPressPrefetch(agent);
+      }}
+      onClick={() => {
+        if (longPressTimerRef.current) {
+          clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
+        if (longPressFiredRef.current) {
+          longPressFiredRef.current = false;
+          return;
+        }
+        onSelect(agent.id);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onSelect(agent.id);
+        }
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        onContextMenuOpen(agent, e.clientX, e.clientY);
+      }}
+      onTouchStart={(e) => {
+        longPressFiredRef.current = false;
+        const touch = e.touches[0];
+        if (!touch) return;
+        const { clientX, clientY } = touch;
+        longPressTimerRef.current = setTimeout(() => {
+          longPressFiredRef.current = true;
+          onContextMenuOpen(agent, clientX, clientY);
+        }, 450);
+      }}
+      onTouchEnd={() => {
+        if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+      }}
+      onTouchCancel={() => {
+        if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+      }}
+      onTouchMove={() => {
+        if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+      }}
+      className={`w-full max-w-[104px] mx-auto rounded-[14px] px-2 py-3 flex flex-col items-center justify-center gap-1.5 cursor-pointer transition-colors relative ${
+        isSelected
+          ? 'bg-[#1c1c1c14] dark:bg-white/10'
+          : 'hover:bg-[#1c1c1c0a] dark:hover:bg-white/6'
+      }`}
+    >
+      <div className="relative">
+        <RokBotLivingAvatar
+          id={agent.id}
+          name={agent.name}
+          avatarStyle={(agent as { avatarStyle?: string }).avatarStyle}
+          avatarShape={(agent as { avatarShape?: string }).avatarShape}
+          avatarColor={(agent as { avatarColor?: string }).avatarColor}
+          avatarUrl={agent.avatarUrl}
+          avatarDataUrl={agent.avatarDataUrl}
+          avatarVersion={(agent as { avatarVersion?: string | number | null }).avatarVersion}
+          isGroup={agent.isGroup}
+          memberAgents={memberAgents}
+          showRunningDot={false}
+          showPendingDot={groupKey === 'pending'}
+          livingState={groupKey === 'running' || agent.isRunning || agent.isComposingMessage ? 'working' : undefined}
+          idleAnimated={false}
+          dimmed={offline}
+          size={tileSize}
+          className="max-w-full h-auto"
+        />
+        {isMain && (
+          <span
+            data-testid={`sidebar-main-badge-${agent.id}`}
+            title={bi('主要 Bot', 'Main Bot', lang)}
+            className="absolute -top-0.5 -right-0.5 w-5 h-5 rounded-full bg-amber-400 text-[#0B0B0B] ring-2 ring-[var(--rok-surface-sidebar)] flex items-center justify-center shadow-sm"
+          >
+            <Star className="w-2.5 h-2.5 fill-current" />
+          </span>
+        )}
+        {isUnread && groupKey !== 'running' && groupKey !== 'pending' && (
+          <span
+            data-testid={`sidebar-unread-dot-${agent.id}`}
+            className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-[var(--rok-blue-accent)] ring-2 ring-[var(--rok-surface-sidebar)]"
+          />
+        )}
+      </div>
+      <span className="flex items-center justify-center gap-1 max-w-full px-1">
+        <span className="text-[12.5px] font-normal text-[#141416] dark:text-[#F3F4F6] truncate text-center">
+          {agent.name}
+        </span>
+      </span>
+    </div>
+  );
+});
+SidebarPinnedTile.displayName = 'SidebarPinnedTile';
+
+interface SidebarAgentRowProps {
+  agent: AgentSummary;
+  groupKey: RosterGroupKey;
+  isSelected: boolean;
+  isMain: boolean;
+  isCompact: boolean;
+  offline: boolean;
+  multiSelectMode: boolean;
+  isBatchSelected: boolean;
+  draftText: string | undefined;
+  authorName: string | undefined;
+  memberAgents: AgentSummary[];
+  lang: import('@/lib/i18n').Lang;
+  onSelect: (agentId: string) => void;
+  onHoverPrefetch: (agentId: string) => void;
+  onCancelHoverPrefetch: () => void;
+  onPressPrefetch: (agent: AgentSummary) => void;
+  onContextMenuOpen: (agent: AgentSummary, x: number, y: number) => void;
+}
+
+const SidebarAgentRow: React.FC<SidebarAgentRowProps> = React.memo(({
+  agent,
+  groupKey,
+  isSelected,
+  isMain,
+  isCompact,
+  offline,
+  multiSelectMode,
+  isBatchSelected,
+  draftText,
+  authorName,
+  memberAgents,
+  lang,
+  onSelect,
+  onHoverPrefetch,
+  onCancelHoverPrefetch,
+  onPressPrefetch,
+  onContextMenuOpen,
+}) => {
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressFiredRef = useRef(false);
+  const isUnread =
+    groupKey === 'unread' || agent.hasUnread || (agent.unreadCount ?? 0) > 0;
+  const preview = useMemo(
+    () => renderPreviewText(agent, groupKey, draftText, authorName, lang),
+    [agent, groupKey, draftText, authorName, lang],
+  );
+
+  return (
+    <div
+      data-testid={`sidebar-agent-${agent.id}`}
+      role="button"
+      tabIndex={0}
+      draggable={!isCompact}
+      onDragStart={(e) => {
+        e.stopPropagation();
+        e.dataTransfer?.setData('text/plain', agent.id);
+      }}
+      onPointerEnter={(e) => {
+        if (e.pointerType !== 'touch') onHoverPrefetch(agent.id);
+      }}
+      onPointerLeave={onCancelHoverPrefetch}
+      onPointerDown={(e) => {
+        if (e.pointerType !== 'touch') onPressPrefetch(agent);
+      }}
+      onClick={() => {
+        if (longPressTimerRef.current) {
+          clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
+        if (longPressFiredRef.current) {
+          longPressFiredRef.current = false;
+          return;
+        }
+        onSelect(agent.id);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onSelect(agent.id);
+        }
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        onContextMenuOpen(agent, e.clientX, e.clientY);
+      }}
+      onTouchStart={(e) => {
+        longPressFiredRef.current = false;
+        const touch = e.touches[0];
+        if (!touch) return;
+        const { clientX, clientY } = touch;
+        longPressTimerRef.current = setTimeout(() => {
+          longPressFiredRef.current = true;
+          onContextMenuOpen(agent, clientX, clientY);
+        }, 450);
+      }}
+      onTouchEnd={() => {
+        if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+      }}
+      onTouchCancel={() => {
+        if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+      }}
+      onTouchMove={() => {
+        if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+      }}
+      className={`rok-sidebar-row mx-1 px-2.5 py-2 rounded-[12px] flex items-center gap-2.5 cursor-pointer transition-colors ${
+        isSelected
+          ? 'bg-[#1c1c1c14] dark:bg-white/10'
+          : 'hover:bg-[#1c1c1c0a] dark:hover:bg-white/6'
+      }`}
+    >
+      {multiSelectMode && (
+        <span
+          data-testid={`sidebar-batch-checkbox-${agent.id}`}
+          className="shrink-0 text-[var(--rok-blue-accent)]"
+        >
+          {isBatchSelected ? (
+            <CheckSquare className="w-4 h-4" />
+          ) : (
+            <Square className="w-4 h-4 text-[var(--rok-text-muted)]" />
+          )}
+        </span>
+      )}
+      <div className="relative shrink-0">
+        <RokBotLivingAvatar
+          id={agent.id}
+          name={agent.name}
+          avatarStyle={(agent as { avatarStyle?: string }).avatarStyle}
+          avatarShape={(agent as { avatarShape?: string }).avatarShape}
+          avatarColor={(agent as { avatarColor?: string }).avatarColor}
+          avatarUrl={agent.avatarUrl}
+          avatarDataUrl={agent.avatarDataUrl}
+          avatarVersion={(agent as { avatarVersion?: string | number | null }).avatarVersion}
+          isGroup={agent.isGroup}
+          memberAgents={memberAgents}
+          showRunningDot={false}
+          showPendingDot={groupKey === 'pending'}
+          livingState={groupKey === 'running' || agent.isRunning || agent.isComposingMessage ? 'working' : undefined}
+          idleAnimated={false}
+          dimmed={offline}
+          size={36}
+        />
+        {isMain && (
+          <span
+            data-testid={`sidebar-main-badge-${agent.id}`}
+            title={bi('主要 Bot', 'Main Bot', lang)}
+            className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-amber-400 text-[#0B0B0B] ring-2 ring-[var(--rok-surface-sidebar)] flex items-center justify-center"
+          >
+            <Star className="w-2.5 h-2.5 fill-current" />
+          </span>
+        )}
+      </div>
+
+      <div className="flex-1 min-w-0">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className="text-[13.5px] font-normal truncate text-[#141416] dark:text-[#F3F4F6]">
+            {agent.name}
+          </span>
+        </div>
+        <p className="flex items-center gap-1 min-w-0 text-[12px] leading-[17px] text-[#5A5E66] dark:text-[#A4A8B2] mt-0.5">
+          {preview.draft && (
+            <span
+              data-testid="sidebar-preview-draft-badge"
+              className="inline-flex items-center px-[5px] h-[16px] rounded-[5px] bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] text-[10.5px] font-medium shrink-0"
+            >
+              {bi('草稿', 'Draft', lang)}
+            </span>
+          )}
+          {preview.authorPrefix && (
+            <span
+              className={`shrink-0 max-w-[38%] truncate ${
+                groupKey === 'pending' ? 'text-[var(--rok-warning)] font-medium' : ''
+              }`}
+            >
+              {preview.authorPrefix}
+            </span>
+          )}
+          {preview.mediaBadge && <PreviewMediaPill badge={preview.mediaBadge} lang={lang} />}
+          {preview.toneTags.map((tone, idx) => (
+            <span
+              key={`${tone}-${idx}`}
+              data-testid="sidebar-preview-tone-tag"
+              className="inline-flex items-center px-[4.5px] h-[15px] rounded-[4px] bg-[#1c1c1c08] dark:bg-white/[0.07] text-[10.5px] italic text-[var(--rok-text-secondary)] shrink-0"
+            >
+              {tone}
+            </span>
+          ))}
+          {preview.text && (
+            <span className="truncate min-w-0 flex-1">
+              <RichPreviewText text={preview.text} />
+            </span>
+          )}
+        </p>
+      </div>
+
+      {groupKey === 'pending' && (
+        <span className="w-2 h-2 rounded-full bg-[var(--rok-warning)] shrink-0" />
+      )}
+      {isUnread && groupKey !== 'pending' && groupKey !== 'running' && (
+        <span
+          data-testid={`sidebar-unread-dot-${agent.id}`}
+          className="w-2 h-2 rounded-full bg-[#1084FE] shrink-0"
+        />
+      )}
+    </div>
+  );
+});
+SidebarAgentRow.displayName = 'SidebarAgentRow';
+
+const SidebarInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) => {
   const lang = useSessionStore((s) => s.lang);
   const profile = useSessionStore((s) => s.profile);
   const accounts = useSessionStore((s) => s.accounts);
   const activeAccount = useSessionStore((s) => s.activeAccount);
-  const connectionState = useSessionStore((s) => s.connectionState);
   const switchAccount = useSessionStore((s) => s.switchAccount);
   const refreshHostContext = useSessionStore((s) => s.refreshHostContext);
   const hostSettings = useSessionStore((s) => s.hostSettings);
@@ -661,9 +1011,6 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
   const [multiSelectMode, setMultiSelectMode] = useState(false);
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
   const [batchBusy, setBatchBusy] = useState(false);
-  const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const longPressFiredRef = useRef(false);
-
   const pinnedIds = hostSettings.pinnedAgentIds ?? [];
   const sidebarSections: SidebarSection[] = hostSettings.sidebarSections ?? [];
   const mainAgentId = hostSettings.mainAgentId ?? null;
@@ -1029,6 +1376,32 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
     return m;
   }, [agents]);
 
+  const groupMembersByAgentId = useMemo(() => {
+    const m = new Map<string, AgentSummary[]>();
+    for (const a of agents) {
+      if (!a.isGroup) continue;
+      const members = (a.memberIds ?? [])
+        .map((id) => agentMap.get(id))
+        .filter((x): x is AgentSummary => Boolean(x));
+      m.set(a.id, members.length > 0 ? members : EMPTY_MEMBER_AGENTS);
+    }
+    return m;
+  }, [agents, agentMap]);
+
+  const selectedBatchIdSet = useMemo(() => new Set(selectedBatchIds), [selectedBatchIds]);
+
+  const handleRowSelect = useCallback(
+    (agentId: string) => {
+      if (multiSelectMode) {
+        toggleBatchId(agentId);
+        return;
+      }
+      selectAgent(agentId);
+      requestComposerFocus();
+    },
+    [multiSelectMode, selectAgent, toggleBatchId],
+  );
+
   const pinnedAgents = useMemo(
     () => selectPinnedAgentsForSidebar(agents, pinnedIds, sidebarFilter),
     [agents, pinnedIds, sidebarFilter],
@@ -1337,314 +1710,47 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
     }
   };
 
-  const renderPinnedTile = (agent: AgentSummary) => {
-    const isSelected = agent.id === selectedAgentId;
-    const groupKey = classifyAgentGroup(agent);
-    const isUnread = agent.hasUnread || (agent.unreadCount ?? 0) > 0;
-    const members = agent.isGroup
-      ? (agent.memberIds ?? [])
-          .map((id) => agentMap.get(id))
-          .filter((x): x is AgentSummary => Boolean(x))
-      : [];
+  const renderPinnedTile = (agent: AgentSummary) => (
+    <SidebarPinnedTile
+      key={agent.id}
+      agent={agent}
+      isSelected={agent.id === selectedAgentId}
+      isMain={isAgentMain(agent)}
+      isCompact={isCompact}
+      offline={offline}
+      memberAgents={groupMembersByAgentId.get(agent.id) ?? EMPTY_MEMBER_AGENTS}
+      tileSize={pinnedAgents.length >= 4 ? 56 : 80}
+      lang={lang}
+      onSelect={handleRowSelect}
+      onHoverPrefetch={scheduleHoverPrefetch}
+      onCancelHoverPrefetch={cancelHoverPrefetch}
+      onPressPrefetch={eagerPrefetchOnPress}
+      onContextMenuOpen={openContextMenu}
+    />
+  );
 
-    return (
-      <div
-        key={agent.id}
-        data-testid={`sidebar-agent-${agent.id}`}
-        role="button"
-        tabIndex={0}
-        draggable
-        onDragStart={(e) => {
-          e.stopPropagation();
-          e.dataTransfer?.setData('text/plain', agent.id);
-        }}
-        onPointerEnter={() => scheduleHoverPrefetch(agent.id)}
-        onPointerLeave={cancelHoverPrefetch}
-        onPointerDown={() => eagerPrefetchOnPress(agent)}
-        onClick={() => {
-          if (longPressTimer.current) {
-            clearTimeout(longPressTimer.current);
-            longPressTimer.current = null;
-          }
-          if (longPressFiredRef.current) {
-            longPressFiredRef.current = false;
-            return;
-          }
-          if (multiSelectMode) {
-            toggleBatchId(agent.id);
-            return;
-          }
-          selectAgent(agent.id);
-          requestComposerFocus();
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            if (multiSelectMode) {
-              toggleBatchId(agent.id);
-              return;
-            }
-            selectAgent(agent.id);
-            requestComposerFocus();
-          }
-        }}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          openContextMenu(agent, e.clientX, e.clientY);
-        }}
-        onTouchStart={(e) => {
-          longPressFiredRef.current = false;
-          const touch = e.touches[0];
-          if (!touch) return;
-          const { clientX, clientY } = touch;
-          longPressTimer.current = setTimeout(() => {
-            longPressFiredRef.current = true;
-            openContextMenu(agent, clientX, clientY);
-          }, 450);
-        }}
-        onTouchEnd={() => {
-          if (longPressTimer.current) clearTimeout(longPressTimer.current);
-        }}
-        onTouchCancel={() => {
-          if (longPressTimer.current) clearTimeout(longPressTimer.current);
-        }}
-        onTouchMove={() => {
-          if (longPressTimer.current) clearTimeout(longPressTimer.current);
-        }}
-        className={`w-full max-w-[104px] mx-auto rounded-[14px] px-2 py-3 flex flex-col items-center justify-center gap-1.5 cursor-pointer transition relative ${
-          isSelected
-            ? 'bg-[#1c1c1c14] dark:bg-white/10'
-            : 'hover:bg-[#1c1c1c0a] dark:hover:bg-white/6'
-        }`}
-      >
-        <div className="relative">
-          <RokBotLivingAvatar
-            id={agent.id}
-            name={agent.name}
-            avatarStyle={(agent as { avatarStyle?: string }).avatarStyle}
-            avatarShape={(agent as { avatarShape?: string }).avatarShape}
-            avatarColor={(agent as { avatarColor?: string }).avatarColor}
-            avatarUrl={agent.avatarUrl}
-            avatarDataUrl={agent.avatarDataUrl}
-            avatarVersion={(agent as { avatarVersion?: string | number | null }).avatarVersion}
-            isGroup={agent.isGroup}
-            memberAgents={members}
-            showRunningDot={false}
-            showPendingDot={groupKey === 'pending'}
-            livingState={groupKey === 'running' || agent.isRunning || agent.isComposingMessage ? 'working' : undefined}
-            idleAnimated={false}
-            dimmed={offline}
-            size={pinnedAgents.length >= 4 ? 56 : 80}
-            className="max-w-full h-auto"
-          />
-          {isAgentMain(agent) && (
-            <span
-              data-testid={`sidebar-main-badge-${agent.id}`}
-              title={bi('主要 Bot', 'Main Bot', lang)}
-              className="absolute -top-0.5 -right-0.5 w-5 h-5 rounded-full bg-amber-400 text-[#0B0B0B] ring-2 ring-[var(--rok-surface-sidebar)] flex items-center justify-center shadow-sm"
-            >
-              <Star className="w-2.5 h-2.5 fill-current" />
-            </span>
-          )}
-          {isUnread && groupKey !== 'running' && groupKey !== 'pending' && (
-            <span
-              data-testid={`sidebar-unread-dot-${agent.id}`}
-              className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-[var(--rok-blue-accent)] ring-2 ring-[var(--rok-surface-sidebar)]"
-            />
-          )}
-        </div>
-        <span className="flex items-center justify-center gap-1 max-w-full px-1">
-          <span className="text-[12.5px] font-normal text-[#141416] dark:text-[#F3F4F6] truncate text-center">
-            {agent.name}
-          </span>
-        </span>
-      </div>
-    );
-  };
-
-  const renderAgentRow = (agent: AgentSummary, groupKey: RosterGroupKey) => {
-    const isSelected = agent.id === selectedAgentId;
-    const isUnread =
-      groupKey === 'unread' || agent.hasUnread || (agent.unreadCount ?? 0) > 0;
-    const members = agent.isGroup
-      ? (agent.memberIds ?? [])
-          .map((id) => agentMap.get(id))
-          .filter((x): x is AgentSummary => Boolean(x))
-      : [];
-    const preview = renderPreviewText(
-      agent,
-      groupKey,
-      draftPreviews[agent.id],
-      agentMap,
-      lang,
-    );
-
-    return (
-      <div
-        key={agent.id}
-        data-testid={`sidebar-agent-${agent.id}`}
-        role="button"
-        tabIndex={0}
-        draggable
-        onDragStart={(e) => {
-          e.stopPropagation();
-          e.dataTransfer?.setData('text/plain', agent.id);
-        }}
-        onPointerEnter={() => scheduleHoverPrefetch(agent.id)}
-        onPointerLeave={cancelHoverPrefetch}
-        onPointerDown={() => eagerPrefetchOnPress(agent)}
-        onClick={() => {
-          if (longPressTimer.current) {
-            clearTimeout(longPressTimer.current);
-            longPressTimer.current = null;
-          }
-          if (longPressFiredRef.current) {
-            longPressFiredRef.current = false;
-            return;
-          }
-          if (multiSelectMode) {
-            toggleBatchId(agent.id);
-            return;
-          }
-          selectAgent(agent.id);
-          requestComposerFocus();
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            if (multiSelectMode) {
-              toggleBatchId(agent.id);
-              return;
-            }
-            selectAgent(agent.id);
-            requestComposerFocus();
-          }
-        }}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          openContextMenu(agent, e.clientX, e.clientY);
-        }}
-        onTouchStart={(e) => {
-          longPressFiredRef.current = false;
-          const touch = e.touches[0];
-          if (!touch) return;
-          const { clientX, clientY } = touch;
-          longPressTimer.current = setTimeout(() => {
-            longPressFiredRef.current = true;
-            openContextMenu(agent, clientX, clientY);
-          }, 450);
-        }}
-        onTouchEnd={() => {
-          if (longPressTimer.current) clearTimeout(longPressTimer.current);
-        }}
-        onTouchCancel={() => {
-          if (longPressTimer.current) clearTimeout(longPressTimer.current);
-        }}
-        onTouchMove={() => {
-          if (longPressTimer.current) clearTimeout(longPressTimer.current);
-        }}
-        className={`mx-1 px-2.5 py-2 rounded-[12px] flex items-center gap-2.5 cursor-pointer transition ${
-          isSelected
-            ? 'bg-[#1c1c1c14] dark:bg-white/10'
-            : 'hover:bg-[#1c1c1c0a] dark:hover:bg-white/6'
-        }`}
-      >
-        {multiSelectMode && (
-          <span
-            data-testid={`sidebar-batch-checkbox-${agent.id}`}
-            className="shrink-0 text-[var(--rok-blue-accent)]"
-          >
-            {selectedBatchIds.includes(agent.id) ? (
-              <CheckSquare className="w-4 h-4" />
-            ) : (
-              <Square className="w-4 h-4 text-[var(--rok-text-muted)]" />
-            )}
-          </span>
-        )}
-        <div className="relative shrink-0">
-          <RokBotLivingAvatar
-            id={agent.id}
-            name={agent.name}
-            avatarStyle={(agent as { avatarStyle?: string }).avatarStyle}
-            avatarShape={(agent as { avatarShape?: string }).avatarShape}
-            avatarColor={(agent as { avatarColor?: string }).avatarColor}
-            avatarUrl={agent.avatarUrl}
-            avatarDataUrl={agent.avatarDataUrl}
-            avatarVersion={(agent as { avatarVersion?: string | number | null }).avatarVersion}
-            isGroup={agent.isGroup}
-            memberAgents={members}
-            showRunningDot={false}
-            showPendingDot={groupKey === 'pending'}
-            livingState={groupKey === 'running' || agent.isRunning || agent.isComposingMessage ? 'working' : undefined}
-            idleAnimated={false}
-            dimmed={offline}
-            size={36}
-          />
-          {isAgentMain(agent) && (
-            <span
-              data-testid={`sidebar-main-badge-${agent.id}`}
-              title={bi('主要 Bot', 'Main Bot', lang)}
-              className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-amber-400 text-[#0B0B0B] ring-2 ring-[var(--rok-surface-sidebar)] flex items-center justify-center"
-            >
-              <Star className="w-2.5 h-2.5 fill-current" />
-            </span>
-          )}
-        </div>
-
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <span className="text-[13.5px] font-normal truncate text-[#141416] dark:text-[#F3F4F6]">
-              {agent.name}
-            </span>
-          </div>
-          <p className="flex items-center gap-1 min-w-0 text-[12px] leading-[17px] text-[#5A5E66] dark:text-[#A4A8B2] mt-0.5">
-            {preview.draft && (
-              <span
-                data-testid="sidebar-preview-draft-badge"
-                className="inline-flex items-center px-[5px] h-[16px] rounded-[5px] bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] text-[10.5px] font-medium shrink-0"
-              >
-                {bi('草稿', 'Draft', lang)}
-              </span>
-            )}
-            {preview.authorPrefix && (
-              <span
-                className={`shrink-0 max-w-[38%] truncate ${
-                  groupKey === 'pending' ? 'text-[var(--rok-warning)] font-medium' : ''
-                }`}
-              >
-                {preview.authorPrefix}
-              </span>
-            )}
-            {preview.mediaBadge && <PreviewMediaPill badge={preview.mediaBadge} lang={lang} />}
-            {preview.toneTags.map((tone, idx) => (
-              <span
-                key={`${tone}-${idx}`}
-                data-testid="sidebar-preview-tone-tag"
-                className="inline-flex items-center px-[4.5px] h-[15px] rounded-[4px] bg-[#1c1c1c08] dark:bg-white/[0.07] text-[10.5px] italic text-[var(--rok-text-secondary)] shrink-0"
-              >
-                {tone}
-              </span>
-            ))}
-            {preview.text && (
-              <span className="truncate min-w-0 flex-1">
-                <RichPreviewText text={preview.text} />
-              </span>
-            )}
-          </p>
-        </div>
-
-        {groupKey === 'pending' && (
-          <span className="w-2 h-2 rounded-full bg-[var(--rok-warning)] shrink-0" />
-        )}
-        {isUnread && groupKey !== 'pending' && groupKey !== 'running' && (
-          <span
-            data-testid={`sidebar-unread-dot-${agent.id}`}
-            className="w-2 h-2 rounded-full bg-[#1084FE] shrink-0"
-          />
-        )}
-      </div>
-    );
-  };
+  const renderAgentRow = (agent: AgentSummary, groupKey: RosterGroupKey) => (
+    <SidebarAgentRow
+      key={agent.id}
+      agent={agent}
+      groupKey={groupKey}
+      isSelected={agent.id === selectedAgentId}
+      isMain={isAgentMain(agent)}
+      isCompact={isCompact}
+      offline={offline}
+      multiSelectMode={multiSelectMode}
+      isBatchSelected={selectedBatchIdSet.has(agent.id)}
+      draftText={draftPreviews[agent.id]}
+      authorName={agent.isGroup && agent.lastMessageAuthorId ? agentMap.get(agent.lastMessageAuthorId)?.name : undefined}
+      memberAgents={groupMembersByAgentId.get(agent.id) ?? EMPTY_MEMBER_AGENTS}
+      lang={lang}
+      onSelect={handleRowSelect}
+      onHoverPrefetch={scheduleHoverPrefetch}
+      onCancelHoverPrefetch={cancelHoverPrefetch}
+      onPressPrefetch={eagerPrefetchOnPress}
+      onContextMenuOpen={openContextMenu}
+    />
+  );
 
   const userName = profile.displayName || activeAccount?.user?.displayName || 'RokBot';
   const userInitial = (userName.trim()[0] || 'R').toUpperCase();
@@ -1985,7 +2091,7 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
     </div>
   );
 
-  const newSectionModalNode = (
+  const newSectionModalNode = newSectionOpen ? (
     <Modal
       open={newSectionOpen}
       onClose={() => setNewSectionOpen(false)}
@@ -2108,7 +2214,7 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
         </div>
       </form>
     </Modal>
-  );
+  ) : null;
 
   if (sidebarCollapsed && !isCompact) {
     const activeRailHover =
@@ -2663,7 +2769,7 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
       )}
 
       {/* Sidebar list: standalone top PinnedTileGrid + 4-status grouping ('lastMessage') OR BOT 分组 ('official') */}
-      <div ref={sidebarListRef} className="flex-1 overflow-y-auto rok-no-scrollbar px-2 pb-20 sm:pb-2">
+      <div ref={sidebarListRef} className="rok-sidebar-scroller flex-1 overflow-y-auto rok-no-scrollbar px-2 pb-20 sm:pb-2">
         {totalVisible === 0 && (isGrouped || sidebarSections.length === 0 || Boolean(sidebarFilter)) ? (
           <div
             data-testid="sidebar-empty"
@@ -3217,7 +3323,15 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
         >
           <span className="w-8 h-8 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] flex items-center justify-center text-[12px] font-bold text-[var(--rok-text-primary)] shrink-0 overflow-hidden">
             {profile.avatarDataUrl ? (
-              <img src={profile.avatarDataUrl} alt={userName} className="w-full h-full object-cover" />
+              <img
+                src={profile.avatarDataUrl}
+                alt={userName}
+                width={32}
+                height={32}
+                decoding="async"
+                loading="lazy"
+                className="w-full h-full object-cover"
+              />
             ) : (
               userInitial
             )}
@@ -3577,6 +3691,7 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
       {newSectionModalNode}
 
       {/* Edit Bots in Custom Section Modal */}
+      {Boolean(editBotsSection) && (
       <Modal
         open={Boolean(editBotsSection)}
         onClose={() => setEditBotsSection(null)}
@@ -3685,7 +3800,9 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
           </div>
         </form>
       </Modal>
+      )}
 
+      {hiddenDrawerOpen && (
       <Modal
         open={hiddenDrawerOpen}
         onClose={() => setHiddenDrawerOpen(false)}
@@ -3735,6 +3852,10 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
           )}
         </div>
       </Modal>
+      )}
     </aside>
   );
 };
+
+export const Sidebar = React.memo(SidebarInner);
+Sidebar.displayName = 'Sidebar';

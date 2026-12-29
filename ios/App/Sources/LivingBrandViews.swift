@@ -30,6 +30,7 @@ struct RokBotLivingLogo: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         let p = RokBotPalette.forScheme(scheme)
@@ -387,6 +388,7 @@ struct RokBotLivingAvatar: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.displayScale) private var displayScale
 
     @State private var pokeStartedAt: Date? = nil
     @State private var activePokeStyle: BotPokeStyle = .spin
@@ -413,23 +415,44 @@ struct RokBotLivingAvatar: View {
         let shapeKind = BotAvatarShapeKind.from(shape)
         let state = resolvedState
         let base = resolvedBaseColor
-        let paletteColors = PrecomputedAvatarColors(base: base)
         let isIdleStatic = (state == .idle && pokeStartedAt == nil)
         let shouldAnimate = !reduceMotion && scenePhase == .active && size >= 18 && !isIdleStatic
         let interval = 1.0 / 30.0
+        let bakeOrbDot = isIdleStatic && style == .orb && size >= 16
+        let trimmedAccent = accentHex?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let accentKey = trimmedAccent.isEmpty ? "seed:\(seed)" : trimmedAccent
+        let paletteColors: PrecomputedAvatarColors? = {
+            if isIdleStatic && IdleAvatarRasterCache.peek(
+                style: style,
+                shapeKind: shapeKind,
+                accentKey: accentKey,
+                size: size,
+                isDark: p.isDark,
+                bakeOrbDot: bakeOrbDot,
+                seedPhase: seedPhase,
+                scale: max(2.0, displayScale)
+            ) != nil {
+                return nil
+            }
+            return PrecomputedAvatarColors(base: base)
+        }()
 
         Group {
             if isIdleStatic {
                 StaticLivingAvatarImage(
                     style: style,
                     shapeKind: shapeKind,
-                    accentKey: accentHex ?? seed,
+                    accentKey: accentKey,
                     size: size,
                     isDark: p.isDark,
                     colors: paletteColors,
-                    eyeCalibration: eyeCalibration(for: shapeKind)
+                    baseColor: base,
+                    eyeCalibration: eyeCalibration(for: shapeKind),
+                    bakeOrbDot: bakeOrbDot,
+                    seedPhase: seedPhase
                 )
             } else {
+                let resolvedPalette = paletteColors ?? PrecomputedAvatarColors(base: base)
                 TimelineView(.animation(minimumInterval: interval, paused: !shouldAnimate)) { timeline in
                     let now = timeline.date
                     let rawTime = shouldAnimate ? now.timeIntervalSinceReferenceDate : 0.0
@@ -452,7 +475,7 @@ struct RokBotLivingAvatar: View {
                             pokeProgress: pokeProgress,
                             pokeStyle: activePokeStyle,
                             palette: p,
-                            colors: paletteColors
+                            colors: resolvedPalette
                         )
                     }
                 }
@@ -460,10 +483,11 @@ struct RokBotLivingAvatar: View {
         }
         .frame(width: size, height: size)
         .overlay {
-            if style == .orb && size >= 16 {
+            if style == .orb && size >= 16 && !isIdleStatic {
+                let resolvedPalette = paletteColors ?? PrecomputedAvatarColors(base: base)
                 OrbFlowingParticlesOverlay(
                     size: size,
-                    highlight: paletteColors.highlight,
+                    highlight: resolvedPalette.highlight,
                     seedPhase: seedPhase,
                     isActive: state != .idle && state != .finished && state != .failed,
                     reduceMotion: reduceMotion
@@ -1000,6 +1024,45 @@ private enum IdleAvatarRasterCache {
         return c
     }()
 
+    private static func cacheKey(
+        style: BotAvatarStyle,
+        shapeKind: BotAvatarShapeKind,
+        accentKey: String,
+        size: CGFloat,
+        isDark: Bool,
+        bakeOrbDot: Bool,
+        seedPhase: Double,
+        scale: CGFloat
+    ) -> (key: NSString, px: Int) {
+        let px = Int((size * scale).rounded(.up))
+        let dotTag = bakeOrbDot ? "|d\(Int((seedPhase * 100).rounded()))" : ""
+        let key = "\(style.rawValue)|\(shapeKind.rawValue)|\(accentKey)|\(px)|\(isDark ? 1 : 0)\(dotTag)" as NSString
+        return (key, px)
+    }
+
+    static func peek(
+        style: BotAvatarStyle,
+        shapeKind: BotAvatarShapeKind,
+        accentKey: String,
+        size: CGFloat,
+        isDark: Bool,
+        bakeOrbDot: Bool = false,
+        seedPhase: Double = 0,
+        scale: CGFloat
+    ) -> UIImage? {
+        let (key, _) = cacheKey(
+            style: style,
+            shapeKind: shapeKind,
+            accentKey: accentKey,
+            size: size,
+            isDark: isDark,
+            bakeOrbDot: bakeOrbDot,
+            seedPhase: seedPhase,
+            scale: scale
+        )
+        return cache.object(forKey: key)
+    }
+
     static func image(
         style: BotAvatarStyle,
         shapeKind: BotAvatarShapeKind,
@@ -1008,10 +1071,20 @@ private enum IdleAvatarRasterCache {
         isDark: Bool,
         colors: PrecomputedAvatarColors,
         eyeCalibration cal: EyeCalibration,
+        bakeOrbDot: Bool = false,
+        seedPhase: Double = 0,
         scale: CGFloat
     ) -> UIImage {
-        let px = Int((size * scale).rounded(.up))
-        let key = "\(style.rawValue)|\(shapeKind.rawValue)|\(accentKey)|\(px)|\(isDark ? 1 : 0)" as NSString
+        let (key, px) = cacheKey(
+            style: style,
+            shapeKind: shapeKind,
+            accentKey: accentKey,
+            size: size,
+            isDark: isDark,
+            bakeOrbDot: bakeOrbDot,
+            seedPhase: seedPhase,
+            scale: scale
+        )
         if let hit = cache.object(forKey: key) {
             return hit
         }
@@ -1083,6 +1156,21 @@ private enum IdleAvatarRasterCache {
                 cg.strokePath()
                 cg.restoreGState()
                 drawPillEyes(cx: (50.0 + cal.cxOffset) * sc, cy: cal.cy * sc, spread: cal.spread * sc, eyeScale: cal.scale)
+                if bakeOrbDot {
+                    let satA = seedPhase - 0.8
+                    let satDist = 44.0 * sc
+                    let satR = max(1.6, 4.6 * sc)
+                    let dotX = s * 0.5 + CGFloat(cos(satA)) * satDist
+                    let dotY = s * 0.5 + CGFloat(sin(satA)) * satDist * 0.88
+                    let dotRect = CGRect(x: dotX - satR, y: dotY - satR, width: satR * 2, height: satR * 2)
+                    cg.saveGState()
+                    cg.setFillColor(colors.highlightUI.cgColor)
+                    cg.fillEllipse(in: dotRect)
+                    cg.setStrokeColor(UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.14).cgColor)
+                    cg.setLineWidth(max(0.5, 0.7 * sc))
+                    cg.strokeEllipse(in: dotRect)
+                    cg.restoreGState()
+                }
             case .chassis:
                 fillBody(in: CGRect(x: 0, y: 0, width: s, height: s), twoStopDiagonal: false)
                 let bx = 74.0 * sc, by = 22.0 * sc, br = 4.2 * sc
@@ -1215,21 +1303,36 @@ private struct StaticLivingAvatarImage: View {
     let accentKey: String
     let size: CGFloat
     let isDark: Bool
-    let colors: PrecomputedAvatarColors
+    let colors: PrecomputedAvatarColors?
+    let baseColor: Color
     let eyeCalibration: EyeCalibration
+    let bakeOrbDot: Bool
+    let seedPhase: Double
 
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
-        let img = IdleAvatarRasterCache.image(
+        let scale = max(2.0, displayScale)
+        let img = IdleAvatarRasterCache.peek(
             style: style,
             shapeKind: shapeKind,
             accentKey: accentKey,
             size: size,
             isDark: isDark,
-            colors: colors,
+            bakeOrbDot: bakeOrbDot,
+            seedPhase: seedPhase,
+            scale: scale
+        ) ?? IdleAvatarRasterCache.image(
+            style: style,
+            shapeKind: shapeKind,
+            accentKey: accentKey,
+            size: size,
+            isDark: isDark,
+            colors: colors ?? PrecomputedAvatarColors(base: baseColor),
             eyeCalibration: eyeCalibration,
-            scale: max(2.0, displayScale)
+            bakeOrbDot: bakeOrbDot,
+            seedPhase: seedPhase,
+            scale: scale
         )
         Image(uiImage: img)
             .resizable()
@@ -1291,7 +1394,7 @@ struct GroupLivingMosaicView: View {
                     shape: member.avatarShape ?? "blob",
                     accentHex: member.avatarColor,
                     size: size,
-                    isActive: member.isRunning
+                    isActive: false
                 )
             }
         }

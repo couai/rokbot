@@ -6,7 +6,7 @@ import { uuid } from '../util/ids.js';
 import type { ChatHistory } from './chat-history.js';
 import { autoCompactionThreshold, type AutoCompactionController } from './compaction.js';
 import type { ContextObservations } from './context-observations.js';
-import type { MemoryExtractionController } from './engine/index.js';
+import { formatUserFacingTurnError, type MemoryExtractionController } from './engine/index.js';
 import type { GroupTurns } from './group-turns.js';
 import type { Usage } from './providers/types.js';
 import type { ModelRouter } from './router.js';
@@ -138,7 +138,10 @@ export async function runTurn(
     } else {
       status = 'error';
       const rawErr = err instanceof Error ? err.message : String(err);
-      errorMsg = rawErr.replace(/^Error:\s*/i, '').trim() || 'Request failed';
+      errorMsg = formatUserFacingTurnError(err, promptText);
+      if (errorMsg !== rawErr.replace(/^Error:\s*/i, '').trim()) {
+        console.warn(`[rokbot-host] turn failed for ${agentId} (turn=${turnId}): ${rawErr}`);
+      }
       if (turnOpts?.isOnboarding) {
         console.warn(`[rokbot-host] onboarding kickstart failed for ${agentId}: ${errorMsg}`);
       } else {

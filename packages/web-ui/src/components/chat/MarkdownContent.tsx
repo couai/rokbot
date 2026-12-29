@@ -47,6 +47,7 @@ import {
   type ActivePluginDeepLinkRule,
 } from '@/lib/plugin-deeplink';
 import { usePluginRuntime } from '@/components/plugins/PluginSlotRenderer';
+import { useViewportMediaVisible } from '@/lib/viewport-lazy';
 import { useRosterStore } from '@/stores/roster-store';
 import { selectEffectiveTheme, useSessionStore } from '@/stores/session-store';
 import { useUiStore, type RightPanelTab, type SettingsAnchor } from '@/stores/ui-store';
@@ -694,9 +695,15 @@ function remarkSafeMath(this: unknown) {
   };
 }
 
-const REMARK_PLUGINS = [remarkGfm, remarkSafeMath, remarkHtmlBr];
-const REHYPE_PLUGINS = [[rehypeKatex, { strict: false, throwOnError: false }]] as const;
+const REMARK_PLUGINS_BASE = [remarkGfm, remarkHtmlBr];
+const REMARK_PLUGINS_MATH = [remarkGfm, remarkSafeMath, remarkHtmlBr];
+const REHYPE_PLUGINS_BASE = [] as const;
+const REHYPE_PLUGINS_MATH = [[rehypeKatex, { strict: false, throwOnError: false }]] as const;
 const EMPTY_AGENTS_MD: AgentSummary[] = [];
+
+function hasMathDelimiters(text: string): boolean {
+  return text.includes('$') || text.includes('\\(') || text.includes('\\[');
+}
 
 function mdUrlTransform(url: string): string {
   const trimmed = url.trim();
@@ -1007,11 +1014,13 @@ const CodeBlock: React.FC<{
   const [wrapped, setWrapped] = useState(false);
   const [showLineNumbers, setShowLineNumbers] = useState(false);
 
+  const blockRef = useRef<HTMLDivElement | null>(null);
+  const inViewport = useViewportMediaVisible(blockRef, false, { rootMargin: '250px' });
   const lines = useMemo(() => code.split('\n'), [code]);
 
   useEffect(() => {
     let cancelled = false;
-    if (normLang === 'text' || streaming) {
+    if (normLang === 'text' || streaming || !inViewport) {
       if (normLang === 'text') setHighlightedHtml(null);
       return;
     }
@@ -1026,7 +1035,7 @@ const CodeBlock: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [code, normLang, theme, streaming]);
+  }, [code, normLang, theme, streaming, inViewport]);
 
   const handleCopy = async () => {
     try {
@@ -1040,6 +1049,7 @@ const CodeBlock: React.FC<{
 
   return (
     <div
+      ref={blockRef}
       data-testid="markdown-code-block"
       data-wrap={wrapped ? 'true' : 'false'}
       data-line-numbers={showLineNumbers ? 'true' : 'false'}
@@ -1763,39 +1773,41 @@ const MarkdownTableCard: React.FC<{ children: React.ReactNode }> = ({ children }
         </div>
       </div>
 
-      <Modal
-        open={fullscreenOpen}
-        onClose={() => setFullscreenOpen(false)}
-        title={bi('表格详情', 'Table View', lang)}
-        maxWidthClass="w-full sm:w-fit sm:min-w-[min(94vw,680px)] sm:max-w-[min(94vw,1560px)]"
-        testId="table-fullscreen-modal"
-      >
-        <div className="p-4 space-y-3">
-          <div className="flex items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => void handleCopyFormat('csv')}
-              className="h-8 px-3 rounded-full bg-[var(--rok-bg-surface-2)] text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer"
-            >
-              <Copy className="w-3.5 h-3.5" />
-              <span>{bi('复制 CSV', 'Copy CSV', lang)}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleCopyFormat('md')}
-              className="h-8 px-3 rounded-full bg-[var(--rok-bg-surface-2)] text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer"
-            >
-              <Copy className="w-3.5 h-3.5" />
-              <span>{bi('复制 Markdown', 'Copy Markdown', lang)}</span>
-            </button>
-          </div>
-          <div className="rok-table-card rok-table-fullscreen !my-0 max-h-[calc(92vh-132px)] overflow-auto">
-            <div className="rok-table-wrap">
-              <table>{children}</table>
+      {fullscreenOpen && (
+        <Modal
+          open={fullscreenOpen}
+          onClose={() => setFullscreenOpen(false)}
+          title={bi('表格详情', 'Table View', lang)}
+          maxWidthClass="w-full sm:w-fit sm:min-w-[min(94vw,680px)] sm:max-w-[min(94vw,1560px)]"
+          testId="table-fullscreen-modal"
+        >
+          <div className="p-4 space-y-3">
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCopyFormat('csv')}
+                className="h-8 px-3 rounded-full bg-[var(--rok-bg-surface-2)] text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>{bi('复制 CSV', 'Copy CSV', lang)}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyFormat('md')}
+                className="h-8 px-3 rounded-full bg-[var(--rok-bg-surface-2)] text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>{bi('复制 Markdown', 'Copy Markdown', lang)}</span>
+              </button>
+            </div>
+            <div className="rok-table-card rok-table-fullscreen !my-0 max-h-[calc(92vh-132px)] overflow-auto">
+              <div className="rok-table-wrap">
+                <table>{children}</table>
+              </div>
             </div>
           </div>
-        </div>
-      </Modal>
+        </Modal>
+      )}
     </>
   );
 };
@@ -2477,49 +2489,41 @@ const MdImgInner: React.FC<{ src: string; alt: string }> = ({ src, alt }) => {
       0,
     );
 
-  if (box) {
-    return (
-      <span
-        className="my-2 block rounded-[12px] overflow-hidden border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-surface-2)]/40"
-        style={{ width: `min(100%, ${box.width}px)`, aspectRatio: `${box.width} / ${box.height}` }}
-      >
-        <img
-          ref={(el) => {
-            if (el && el.complete && el.naturalWidth > 0) {
-              if (!dims || dims.w !== el.naturalWidth || dims.h !== el.naturalHeight || !loaded) {
-                handleReady(el);
-              }
-            }
-          }}
-          src={displaySrc}
-          alt={alt || 'Image'}
-          width={dims?.w}
-          height={dims?.h}
-          decoding="async"
-          onLoad={(e) => handleReady(e.currentTarget)}
-          onClick={open}
-          className="w-full h-full object-contain block cursor-zoom-in"
-        />
-      </span>
-    );
-  }
-
   return (
-    <img
-      ref={(el) => {
-        if (el && el.complete && el.naturalWidth > 0) {
-          if (!dims || dims.w !== el.naturalWidth || dims.h !== el.naturalHeight || !loaded) {
-            handleReady(el);
+    <span
+      className={
+        box
+          ? 'my-2 block rounded-[12px] overflow-hidden border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-surface-2)]/40'
+          : 'my-2 block'
+      }
+      style={
+        box
+          ? { width: `min(100%, ${box.width}px)`, aspectRatio: `${box.width} / ${box.height}` }
+          : undefined
+      }
+    >
+      <img
+        ref={(el) => {
+          if (el && el.complete && el.naturalWidth > 0) {
+            if (!dims || dims.w !== el.naturalWidth || dims.h !== el.naturalHeight || !loaded) {
+              handleReady(el);
+            }
           }
+        }}
+        src={displaySrc}
+        alt={alt || 'Image'}
+        width={dims?.w}
+        height={dims?.h}
+        decoding="async"
+        onLoad={(e) => handleReady(e.currentTarget)}
+        onClick={open}
+        className={
+          box
+            ? 'w-full h-full object-contain block cursor-zoom-in'
+            : 'max-w-full max-h-[380px] rounded-[12px] border border-[var(--rok-border-subtle)] object-contain cursor-zoom-in block'
         }
-      }}
-      src={displaySrc}
-      alt={alt || 'Image'}
-      decoding="async"
-      onLoad={(e) => handleReady(e.currentTarget)}
-      onClick={open}
-      className="my-2 max-w-full max-h-[380px] rounded-[12px] border border-[var(--rok-border-subtle)] object-contain cursor-zoom-in"
-    />
+      />
+    </span>
   );
 };
 
@@ -2717,11 +2721,13 @@ const MarkdownBlockRenderer: React.FC<{
     [agents, activePluginRules, hq, streaming, onReplyCode, buildLinkMenuHandlers],
   );
 
+  const useMath = useMemo(() => hasMathDelimiters(markdown), [markdown]);
+
   return (
     <MarkdownRenderContext.Provider value={renderCtx}>
       <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={REHYPE_PLUGINS as unknown as Parameters<typeof ReactMarkdown>[0]['rehypePlugins']}
+        remarkPlugins={useMath ? REMARK_PLUGINS_MATH : REMARK_PLUGINS_BASE}
+        rehypePlugins={(useMath ? REHYPE_PLUGINS_MATH : REHYPE_PLUGINS_BASE) as unknown as Parameters<typeof ReactMarkdown>[0]['rehypePlugins']}
         urlTransform={mdUrlTransform}
         components={MARKDOWN_COMPONENTS}
       >
@@ -2829,7 +2835,19 @@ const MarkdownContentInner: React.FC<{
       content.includes('://plugins/'),
     [content],
   );
-  const agents = useRosterStore((s) => (needsAgents ? s.agents : EMPTY_AGENTS_MD));
+  const agentsIdentityKey = useRosterStore((s) => {
+    if (!needsAgents) return '';
+    return s.agents
+      .map((a) => {
+        const ext = a as { avatarStyle?: string; avatarVersion?: string | number | null };
+        return `${a.id}|${a.name}|${a.avatarColor ?? ''}|${a.avatarShape ?? ''}|${ext.avatarStyle ?? ''}|${a.avatarUrl ?? ''}|${ext.avatarVersion ?? ''}`;
+      })
+      .join(';');
+  });
+  const agents = useMemo(() => {
+    if (!needsAgents || !agentsIdentityKey) return EMPTY_AGENTS_MD;
+    return useRosterStore.getState().agents;
+  }, [needsAgents, agentsIdentityKey]);
   const { runtime: pluginRuntime } = usePluginRuntime(undefined, { enabled: hasPluginScopedLink });
   const activePluginRules = useMemo(
     () =>

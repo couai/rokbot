@@ -795,4 +795,20 @@ public enum ChatTranscriptLayoutRules {
     ) -> CGFloat {
         measuredDockHeight + (hasFloatingOverlay ? floatingBottomClearancePt : 12.0)
     }
+
+    public static let jumpToBottomMinOverflowPt: CGFloat = 60.0
+    public static let jumpToBottomThresholdPt: CGFloat = 220.0
+
+    public static func shouldShowJumpToBottom(
+        contentHeight: CGFloat,
+        viewportHeight: CGFloat,
+        contentOffsetY: CGFloat,
+        bottomInset: CGFloat = 0
+    ) -> Bool {
+        guard contentHeight > viewportHeight + jumpToBottomMinOverflowPt else {
+            return false
+        }
+        let distanceFromBottom = max(0, contentHeight + bottomInset - viewportHeight - contentOffsetY)
+        return distanceFromBottom > jumpToBottomThresholdPt
+    }
 }

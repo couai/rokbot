@@ -135,12 +135,13 @@ export function upsertDevice(self: UserStore, dev: DeviceRow): void {
     self.db
       .prepare(
         `UPDATE devices
-         SET device_name = ?, client_kind = ?, client_device_id = ?, bundle_id = ?, app_version = ?, token_hash = ?,
+         SET device_name = ?, platform = ?, client_kind = ?, client_device_id = ?, bundle_id = ?, app_version = ?, token_hash = ?,
              admin_trusted = ?, push_capable = ?, push_config_json = ?, revoked_at_ms = NULL, last_seen_at_ms = ?
          WHERE id = ?`,
       )
       .run(
         dev.deviceName,
+        dev.platform,
         dev.clientKind,
         dev.clientDeviceId,
         dev.bundleId,

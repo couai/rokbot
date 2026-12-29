@@ -436,8 +436,9 @@ struct AgentAvatarView: View {
     }
 
     private var cachedDataUrlImage: UIImage? {
-        guard let dataUrl = agent.avatarDataUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !dataUrl.isEmpty else { return nil }
+        guard let raw = agent.avatarDataUrl, !raw.isEmpty else { return nil }
+        let dataUrl = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !dataUrl.isEmpty else { return nil }
         return DataURLImageDecoder.cached(dataUrl)
     }
 
@@ -452,12 +453,12 @@ struct AgentAvatarView: View {
     }
 
     private var hasCustomAvatarSource: Bool {
-        let hasDataUrl = (agent.avatarDataUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        let hasDataUrl = (agent.avatarDataUrl?.isEmpty == false && agent.avatarDataUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
         return hasDataUrl || resolvedRemoteAvatarPath != nil
     }
 
     private var avatarTaskId: String {
-        "\(agent.id)-\(normalizedAvatarVersion ?? "")-\(agent.avatarUrl ?? "")-\(agent.avatarDataUrl?.count ?? 0)-\(Int(size))-\(dimmed ? 1 : 0)-\(reloadEpoch)"
+        "\(agent.id)-\(normalizedAvatarVersion ?? "")-\(agent.avatarUrl ?? "")-\(agent.avatarDataUrl?.utf8.count ?? 0)-\(Int(size))-\(dimmed ? 1 : 0)-\(reloadEpoch)"
     }
 
     var body: some View {
@@ -477,22 +478,28 @@ struct AgentAvatarView: View {
             }
         }
         .task(id: avatarTaskId) {
-            if let rawDataUrl = agent.avatarDataUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !rawDataUrl.isEmpty {
-                if let hit = DataURLImageDecoder.cached(rawDataUrl) {
-                    loadedImage = hit
+            if let raw = agent.avatarDataUrl, !raw.isEmpty {
+                let rawDataUrl = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rawDataUrl.isEmpty {
+                    if let hit = DataURLImageDecoder.cached(rawDataUrl) {
+                        loadedImage = hit
+                        loadedImageKey = nil
+                        return
+                    }
+                    await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 90_000_000)
+                    guard !Task.isCancelled else { return }
+                    let maxPx = max(64, size * 3)
+                    let decoded = await Task.detached(priority: .userInitiated) {
+                        DataURLImageDecoder.decodeDownsampled(rawDataUrl, maxPixelSize: maxPx)
+                    }.value
+                    guard !Task.isCancelled else { return }
+                    if let decoded {
+                        DataURLImageDecoder.store(decoded, for: rawDataUrl)
+                    }
+                    loadedImage = decoded
                     loadedImageKey = nil
                     return
                 }
-                let maxPx = max(64, size * 3)
-                let decoded = await Task.detached(priority: .userInitiated) {
-                    DataURLImageDecoder.decodeDownsampled(rawDataUrl, maxPixelSize: maxPx)
-                }.value
-                if let decoded {
-                    DataURLImageDecoder.store(decoded, for: rawDataUrl)
-                }
-                loadedImage = decoded
-                loadedImageKey = nil
-                return
             }
             guard let fetchPath = resolvedRemoteAvatarPath, let key = remoteCacheKey, let http else {
                 loadedImage = nil
@@ -504,6 +511,8 @@ struct AgentAvatarView: View {
                 loadedImageKey = key
                 return
             }
+            await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 90_000_000)
+            guard !Task.isCancelled else { return }
             let diskKey = "avatar:\(key)"
             let maxPx = max(64, size * 3)
             if let (diskImg, byteCount) = await Task.detached(priority: .userInitiated, operation: { () -> (UIImage, Int)? in
@@ -513,12 +522,14 @@ struct AgentAvatarView: View {
                 }
                 return (img, max(1, diskData.count))
             }).value {
+                guard !Task.isCancelled else { return }
                 AvatarImageCache.shared.store(diskImg, for: key, cost: byteCount)
                 loadedImage = diskImg
                 loadedImageKey = key
                 return
             }
             if let data = try? await http.fetchAuthenticatedBytes(pathOrUrl: fetchPath) {
+                guard !Task.isCancelled else { return }
                 let img = await Task.detached(priority: .userInitiated) { () -> UIImage? in
                     MediaDiskCache.shared.writeImageData(data, forKey: diskKey)
                     return DataURLImageDecoder.decodeImageDataDownsampled(data, maxPixelSize: maxPx)
@@ -643,7 +654,7 @@ enum DataURLImageDecoder {
     }()
 
     private static func cacheKey(for dataUrl: String) -> NSString {
-        NSString(string: "\(dataUrl.count):\(dataUrl.prefix(64)):\(dataUrl.suffix(32))")
+        NSString(string: "\(dataUrl.utf8.count):\(dataUrl.prefix(64)):\(dataUrl.suffix(32))")
     }
 
     static func cached(_ dataUrl: String) -> UIImage? {
@@ -4809,9 +4820,9 @@ extension View {
                         ? Color(rokHex: "#1F1F1F").opacity(0.94)
                         : Color.white.opacity(0.95)
                 )
+                .shadow(color: p.shadowAmbient, radius: 6, y: 2)
             )
             .overlay(shape.stroke(p.border.opacity(scheme == .dark ? 0.85 : 0.90), lineWidth: 1))
-            .shadow(color: p.shadowAmbient, radius: 6, y: 2)
     }
 }
 

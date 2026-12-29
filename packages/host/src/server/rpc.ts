@@ -635,7 +635,7 @@ export class RpcRouter {
           (typeof payload.hint === 'string' && payload.hint.trim()) ||
           (typeof payload.prompt === 'string' && payload.prompt.trim()) ||
           'Proactive check-in';
-        void this.deps.kernel.runHiddenTurn(agentId, auth.user.id, resolvedPrompt, { role: 'parent' });
+        void this.deps.kernel.runHiddenTurn(agentId, auth.user.id, resolvedPrompt, { role: 'parent', proactiveTurn: true });
         return { ok: true, triggered: true };
       }
       default:

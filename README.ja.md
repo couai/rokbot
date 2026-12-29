@@ -143,6 +143,36 @@
 
 ---
 
+## ベンチマーク（Benchmarks）
+
+`@rokbot/host` 組み込みの再現可能なベンチマーク（`pnpm bench:host` / `pnpm bench:competitor`）の実測結果：
+
+### Host エンジニアリング & KV キャッシュ（`bench:host`、61 決定論的ケース）
+
+| 指標 | 結果 | ハイライト |
+| :--- | :---: | :--- |
+| **総合スコア & 合格率** | **`89.41 / 100`** · **`61 / 61`** | `100.0%` 合格 · 全 5 軸で **`P0 = 0, P1 = 0`** |
+| **ターン間 KV 連続性** | **`97.3%` `warmAppendRatio`** | `214/220` warm append · **平均 KV ヒット `95.4%`**（100K 超継続 `100.0%`） |
+| **TTFT & Host オーバーヘッド** | **`54 ms` P50 TTFT** · **`7 ms` P50 負荷** | `P95 TTFT = 519 ms` · `P95 Host 負荷 = 21 ms` · 16 ターン傾き `0.00 ms/turn` |
+| **5 軸内訳** | 完了 `89.34` · 応答 `89.94` · KV `85.51` | 製品品質 `93.76`（`8/8`）· 堅牢性/安全 `89.54`（`19/19`） |
+
+### 5 者同条件コーディング比較（`bench:competitor`、`full11`、`PARITY=MATCH`）
+
+同一モデル・同一エンドポイント（`codex/gpt-6.3-astra`、`--rokbot-single-host`、`Repo=OK`、`Canary=OK`）での 11 シナリオ比較：
+
+| Runner | 形式 | 合格 | 合計 Wall 時間 | 初動 / TTFT | 入力 Tokens | KV ヒット | 非キャッシュ入力 | 出力 | 実測 USD | 重複 |
+| :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **RokBot** | `openai` | **11/11** | **207.7s** *(10/11 最速)* | 4.45s / 7.85s *(**4.65s** #592後)* | **369,039** | 89.61% *(**92.06%** #592後)* | 38,336 | **3,912** | — | **0** |
+| **Codex CLI** | `openai` | 11/11 | 290.9s | 1.69s / 6.83s | 753,980 | 79.16% | 157,094 | 4,559 | — | 0 |
+| **Claude Code** | `anthropic` | 11/11 | 313.2s | 4.09s / 4.10s | 421,894 | **94.92%** | **21,453** | 8,153 | $0.438 | 0 |
+| **OpenCode** | `openai` | 11/11 | 535.7s | 6.59s / 6.65s | 547,858 | 80.96% | 104,338 | 5,654 | — | 2 |
+| **Oh My Pi (`omp`)** | `openai` | 7/11 *(4 TO)* | 1,273.9s | 13.50s / 13.86s | 916,232 | 83.19% | 154,048 | 8,284 | $1.869 | 0 |
+
+- **#592 ツール前テキスト即時フラッシュ（`codex/gpt-6.3-astra`、`full11`）**：RokBot は **`11/11`** を維持しつつ TTFT を **40.7% 短縮**（`7,847 ms → 4,653 ms`）、KV ヒット率 **`92.06%`** を達成。
+- **統一参照コスト比較（`auto/deepseek-v4.1-flash`、`full11`、`PARITY=MATCH`）**：全 5 者が `11/11` 合格。RokBot は最速 TTFT（**`7,693 ms`** vs `8,227–40,938 ms`）・参照コスト **`$0.0437`（`$0.00398/pass`）** を記録（Codex `$0.0598`、OpenCode `$0.0478`、Claude `$0.0444`、`omp` `$0.0236`）。
+
+---
+
 ## クイックスタート
 
 **ダウンロード**：[公式サイト & ライブデモ](https://rokbot.cosfoc.com) · [GitHub Releases](https://github.com/hongfaqiu/rokbot/releases/latest) · [iOS TestFlight](https://testflight.apple.com/join/fkxkCeAz) · [Cloudflare R2 差分 OTA CDN](https://updates.rokbot.cosfoc.com/)

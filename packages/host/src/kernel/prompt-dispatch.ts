@@ -68,19 +68,19 @@ export function dispatchPrompt(deps: PromptDispatchDeps, input: SendPromptInput)
   // A failed subscriber or optional habit write cannot strand a committed
   // acknowledgement. Its retry would correctly deduplicate without dispatch.
   try {
-    if (updated) {
-      deps.bus.publish(
-        'agent-upserted',
-        { activeAgentId: input.agentId, agent: deps.db.toAgentSummary(updated, false) },
-        { ownerUserId: updated.ownerUserId, agentId: updated.id },
-      );
-    }
-
     for (const entry of appended) {
       deps.bus.publish(
         'transcript',
         { type: 'appended', agentId: input.agentId, entry },
         { ownerUserId: agent.ownerUserId, agentId: agent.id },
+      );
+    }
+
+    if (updated) {
+      deps.bus.publish(
+        'agent-upserted',
+        { activeAgentId: input.agentId, agent: deps.db.toAgentSummary(updated, false) },
+        { ownerUserId: updated.ownerUserId, agentId: updated.id },
       );
     }
 

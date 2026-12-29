@@ -44,7 +44,7 @@ export async function execBoxCuaTool(
       !sessionId && Number.isFinite(autoPromoteMs) && autoPromoteMs > 0 &&
       (typeof args.timeoutMs !== 'number' || args.timeoutMs > autoPromoteMs) &&
       hooks.getExecutionMode?.(convId, userId) === 'adaptive';
-    if (hooks.backgroundJobs && (args.background === true || canPromote)) {
+    if (!opts?.disableBackgroundShell && hooks.backgroundJobs && (args.background === true || canPromote)) {
       const hostClient = runner.boxManager.getClientForAgent(boxAgentId, userId);
       if (hostClient instanceof HostLocalBoxClient) {
         const sessionState = sessionId ? hooks.shellSessions?.get(convId, sessionId) : undefined;
@@ -177,8 +177,16 @@ export async function execBoxCuaTool(
     try {
       const agentStorageRoot = path.resolve(runner.db.agentsDir, convId);
       const realAgentStorageRoot = fs.existsSync(agentStorageRoot) ? fs.realpathSync(agentStorageRoot) : agentStorageRoot;
+      const agentsRoot = path.resolve(runner.db.agentsDir);
+      const realAgentsRoot = fs.existsSync(agentsRoot) ? fs.realpathSync(agentsRoot) : agentsRoot;
       const resolvedLocal = path.resolve(rawPath);
-      if (resolvedLocal.startsWith(agentStorageRoot + path.sep) && fs.existsSync(resolvedLocal)) {
+      const inCurrentAgentStorage =
+        resolvedLocal.startsWith(agentStorageRoot + path.sep) ||
+        resolvedLocal.startsWith(realAgentStorageRoot + path.sep);
+      const inAnyAgentStorage =
+        resolvedLocal.startsWith(agentsRoot + path.sep) ||
+        resolvedLocal.startsWith(realAgentsRoot + path.sep);
+      if (inCurrentAgentStorage && fs.existsSync(resolvedLocal)) {
         const lst = fs.lstatSync(resolvedLocal);
         if (lst.isSymbolicLink() || !lst.isFile()) {
           return { output: { error: 'symlinks and non-regular files are forbidden in send_file' }, isError: true };
@@ -203,7 +211,7 @@ export async function execBoxCuaTool(
           fs.closeSync(fd);
         }
         fileSha256 = hash.digest('hex');
-      } else if (resolvedLocal.startsWith(path.resolve(runner.db.agentsDir) + path.sep)) {
+      } else if (inAnyAgentStorage) {
         return { output: { error: 'access denied to other agent storage' }, isError: true };
       } else {
         const resolvedForSend = runner.boxManager.resolveBoxForAgent(boxAgentId, userId);
@@ -266,6 +274,7 @@ export async function execBoxCuaTool(
             sizeBytes: att.sizeBytes,
             sentToChat: true,
           },
+          skipImageVisionFeedback: true,
           imageAttachment: att,
         };
       }
@@ -729,11 +738,16 @@ export async function execBoxCuaTool(
             client instanceof HostLocalBoxClient ? client.resolvePath(rawSearchPath) : rawSearchPath;
           const glob = typeof args.glob === 'string' && args.glob.trim() ? args.glob.trim() : '';
           const caseInsensitive = args.caseInsensitive === true;
+          const contextLines =
+            typeof args.contextLines === 'number' && Number.isFinite(args.contextLines)
+              ? Math.max(0, Math.min(20, Math.floor(args.contextLines)))
+              : 0;
           const maxResults =
             typeof args.maxResults === 'number' ? Math.max(1, Math.min(300, Math.floor(args.maxResults))) : 100;
           if (!pattern) return { output: { error: 'pattern is required' }, isError: true };
           const cmd = ['grep', '-rnE'];
           if (caseInsensitive) cmd.push('-i');
+          if (contextLines > 0) cmd.push('-C', String(contextLines));
           if (glob) cmd.push(`--include=${glob}`);
           cmd.push('--', pattern, searchPath);
           const res = await client.exec({ cmd, timeoutMs: 15_000 });

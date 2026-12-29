@@ -231,7 +231,23 @@ public final class ChatViewModel {
             onComposerTextChanged(previousText: oldVal)
         }
     }
-    public var quote: DraftQuote?
+    public var quote: DraftQuote? {
+        didSet {
+            guard !isHydratingRemoteDraft else { return }
+            let changed = oldValue?.entryId != quote?.entryId || oldValue?.excerpt != quote?.excerpt
+            guard changed else { return }
+            isSuggestionsDismissed = false
+            dismissedSuggestionKey = nil
+            if !isRunning && composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                suggestionDebounceTask?.cancel()
+                suggestionDebounceTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    guard !Task.isCancelled else { return }
+                    await self?.prefetchSuggestions()
+                }
+            }
+        }
+    }
     public private(set) var attachments: [ComposerAttachment] = []
     public var suggestionSettings = SuggestionSettings()
     public var isEditingMessage: Bool = false {
@@ -246,6 +262,7 @@ public final class ChatViewModel {
     public private(set) var completionCandidates: [String] = []
     public private(set) var isSuggestionsLoading: Bool = false
     public private(set) var isSuggestionsDismissed: Bool = false
+    public private(set) var lastSuggestionSource: String = ""
     public var hasDisplayableAISuggestions: Bool {
         suggestions.contains { $0.kind != "phrase" && $0.kind != "quick_phrase" }
     }
@@ -349,6 +366,10 @@ public final class ChatViewModel {
     private var pendingReasoningDeltas: [String: String] = [:]
     private var pendingReasoningOrder: [String] = []
     private var pendingStreamingEntries: [String: TranscriptEntry] = [:]
+    private var transcriptRevision: Int = 0
+    private var entryRevisions: [String: Int] = [:]
+    private var removedRevisions: [String: Int] = [:]
+    private var inFlightSendNonces: Set<String> = []
     private var streamFlushTask: Task<Void, Never>?
     private var lastStreamFlushNs: UInt64 = 0
     private var uploadTasks: [String: Task<Void, Never>] = [:]
@@ -760,10 +781,23 @@ public final class ChatViewModel {
         }
 
         do {
+            let fetchStartRevision = transcriptRevision
             let page = try await http.openAgentWindowed(id: agentId, limit: 80)
-            nextBeforeSeq = page.nextBeforeSeq
-            windowReachesBoundary = page.windowReachesBoundary
-            applyTranscriptList(page.entries, replace: true)
+            flushPendingStreamBuffersNow()
+            let merged = Self.mergeRefreshedWindow(
+                existing: entries,
+                fresh: page.entries,
+                existingNextBeforeSeq: nextBeforeSeq,
+                freshNextBeforeSeq: page.nextBeforeSeq,
+                fetchStartRevision: fetchStartRevision,
+                entryRevisions: entryRevisions,
+                removedRevisions: removedRevisions,
+                inFlightNonces: inFlightSendNonces
+            )
+            let preservedOlderPrefix = merged.nextBeforeSeq != page.nextBeforeSeq
+            nextBeforeSeq = merged.nextBeforeSeq
+            windowReachesBoundary = preservedOlderPrefix ? windowReachesBoundary : page.windowReachesBoundary
+            applyTranscriptList(merged.entries, replace: true)
             computeFirstNewDivider()
             let prewarmTexts = page.entries.compactMap { e in
                 (!e.isStreaming && e.role != "user") ? e.content : nil
@@ -799,33 +833,117 @@ public final class ChatViewModel {
         }
     }
 
+    public static func mergeRefreshedWindow(
+        existing: [TranscriptEntry],
+        fresh: [TranscriptEntry],
+        existingNextBeforeSeq: Double?,
+        freshNextBeforeSeq: Double?,
+        fetchStartRevision: Int = Int.max,
+        entryRevisions: [String: Int] = [:],
+        removedRevisions: [String: Int] = [:],
+        inFlightNonces: Set<String> = []
+    ) -> (entries: [TranscriptEntry], nextBeforeSeq: Double?) {
+        let filteredFresh = fresh.filter { (removedRevisions[$0.id] ?? 0) <= fetchStartRevision }
+        let existingLocal = existing.filter { $0.id.hasPrefix("local-") || $0.localSendStatus != nil }
+        let existingServer = existing.filter { !$0.id.hasPrefix("local-") && $0.localSendStatus == nil }
+        let existingServerById = Dictionary(existingServer.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+
+        let reconciledFresh = filteredFresh.map { item -> TranscriptEntry in
+            if let current = existingServerById[item.id],
+               (entryRevisions[item.id] ?? 0) > fetchStartRevision {
+                if current.isStreaming && !item.isStreaming {
+                    return item
+                }
+                return current
+            }
+            return item
+        }
+
+        let freshIds = Set(filteredFresh.map(\.id))
+        let freshFirstSeq = filteredFresh.first?.seq
+        let existingLastSeq = existingServer.last?.seq
+        let overlaps = !filteredFresh.isEmpty && !existingServer.isEmpty && (
+            existingServer.contains { freshIds.contains($0.id) }
+                || (freshFirstSeq != nil && existingLastSeq != nil && existingLastSeq! >= freshFirstSeq!)
+        )
+        let olderPrefix: [TranscriptEntry] = overlaps
+            ? existingServer.filter { !freshIds.contains($0.id) && (freshFirstSeq == nil || ($0.seq ?? -.infinity) < freshFirstSeq!) }
+            : []
+        let newerFromSse = existingServer.filter {
+            !freshIds.contains($0.id) && (entryRevisions[$0.id] ?? 0) > fetchStartRevision
+        }
+
+        var mergedServerMap: [String: TranscriptEntry] = [:]
+        var serverOrder: [String] = []
+        for item in olderPrefix + reconciledFresh + newerFromSse {
+            if mergedServerMap[item.id] == nil {
+                serverOrder.append(item.id)
+            }
+            mergedServerMap[item.id] = item
+        }
+        let mergedServer = serverOrder.compactMap { mergedServerMap[$0] }.sorted { lhs, rhs in
+            let ls = lhs.seq ?? .infinity
+            let rs = rhs.seq ?? .infinity
+            if ls != rs { return ls < rs }
+            return lhs.timestampMs < rhs.timestampMs
+        }
+
+        let serverNonces = Set(mergedServer.compactMap { $0.clientNonce?.isEmpty == false ? $0.clientNonce : nil })
+        let serverCallIds = Set(mergedServer.compactMap { item -> String? in
+            let cid = item.voiceCallReceipt?.callId ?? item.call?.callId
+            return (cid?.isEmpty == false) ? cid : nil
+        })
+        let preservedLocal = existingLocal.filter { local in
+            let nonceUnreconciled = (local.clientNonce?.isEmpty != false) || !serverNonces.contains(local.clientNonce!)
+            let localCallId = local.voiceCallReceipt?.callId ?? local.call?.callId
+            let callUnreconciled = !local.id.hasPrefix("local-call-") || (localCallId?.isEmpty != false) || !serverCallIds.contains(localCallId!)
+            let isLive = local.localSendStatus != nil
+                || (entryRevisions[local.id] ?? 0) > fetchStartRevision
+                || ((local.clientNonce?.isEmpty == false) && inFlightNonces.contains(local.clientNonce!))
+            return nonceUnreconciled && callUnreconciled && isLive
+        }
+
+        var finalMap: [String: TranscriptEntry] = [:]
+        var finalOrder: [String] = []
+        for item in mergedServer + preservedLocal {
+            if finalMap[item.id] == nil {
+                finalOrder.append(item.id)
+            }
+            finalMap[item.id] = item
+        }
+        let finalEntries = finalOrder.compactMap { finalMap[$0] }.sorted { lhs, rhs in
+            let ls = lhs.seq ?? .infinity
+            let rs = rhs.seq ?? .infinity
+            if ls != rs { return ls < rs }
+            return lhs.timestampMs < rhs.timestampMs
+        }
+        let resolvedNextBefore = olderPrefix.isEmpty ? freshNextBeforeSeq : existingNextBeforeSeq
+        return (finalEntries, resolvedNextBefore)
+    }
+
     public func refreshTailOnResume(allowRetry: Bool = true, retryAttempt: Int = 0) async {
         guard !isLoadingInitial else { return }
         do {
+            let fetchStartRevision = transcriptRevision
             let page = try await http.openAgentWindowed(id: agentId, limit: 80)
             guard !page.entries.isEmpty else { return }
-            let existingServer = entries.filter { !$0.id.hasPrefix("local-") }
-            let freshIds = Set(page.entries.map(\.id))
-            let freshFirstSeq = page.entries.first?.seq
-            let existingLastSeq = existingServer.last?.seq
-            let overlaps = existingServer.contains { freshIds.contains($0.id) }
-                || (freshFirstSeq != nil && existingLastSeq != nil && existingLastSeq! >= freshFirstSeq!)
-            if overlaps {
-                let olderPrefix = existingServer.filter { item in
-                    !freshIds.contains(item.id) && (freshFirstSeq == nil || (item.seq ?? -.infinity) < freshFirstSeq!)
-                }
-                if !olderPrefix.isEmpty {
-                    applyTranscriptList(olderPrefix + page.entries, replace: true)
-                } else {
-                    nextBeforeSeq = page.nextBeforeSeq
-                    windowReachesBoundary = page.windowReachesBoundary
-                    applyTranscriptList(page.entries, replace: true)
-                }
-            } else {
+            flushPendingStreamBuffersNow()
+            let merged = Self.mergeRefreshedWindow(
+                existing: entries,
+                fresh: page.entries,
+                existingNextBeforeSeq: nextBeforeSeq,
+                freshNextBeforeSeq: page.nextBeforeSeq,
+                fetchStartRevision: fetchStartRevision,
+                entryRevisions: entryRevisions,
+                removedRevisions: removedRevisions,
+                inFlightNonces: inFlightSendNonces
+            )
+            let preservedOlderPrefix = merged.nextBeforeSeq != page.nextBeforeSeq
+            if !preservedOlderPrefix {
                 nextBeforeSeq = page.nextBeforeSeq
                 windowReachesBoundary = page.windowReachesBoundary
-                applyTranscriptList(page.entries, replace: true)
             }
+            applyTranscriptList(merged.entries, replace: true)
             let cleanTail = entries.filter { $0.localSendStatus == nil }
             session.updateTranscriptTailCache(agentId: agentId, entries: cleanTail)
             let readWatermarkMs = max(Date().timeIntervalSince1970 * 1000, cleanTail.last?.timestampMs ?? 0)
@@ -905,6 +1023,7 @@ public final class ChatViewModel {
             session.recordUserTaskHint(agentId: agentId, rawUserText: finalPrompt)
         }
         entries.append(optimistic)
+        recordEntryRevision(optimistic.id)
         explicitManualUnreadEntryId = nil
         lastViewedAtOnOpen = 0
         firstNewEntryId = nil
@@ -935,7 +1054,11 @@ public final class ChatViewModel {
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.sendTasks.removeValue(forKey: nonce) }
+            self.inFlightSendNonces.insert(nonce)
+            defer {
+                self.inFlightSendNonces.remove(nonce)
+                self.sendTasks.removeValue(forKey: nonce)
+            }
             do {
                 _ = try await self.http.sendPrompt(
                     agentId: self.agentId,
@@ -945,6 +1068,7 @@ public final class ChatViewModel {
                     attachmentNames: attNames,
                     replyTo: prevQuote?.entryId
                 )
+                self.recordEntryRevision(optimistic.id)
             } catch is CancellationError {
                 return
             } catch {
@@ -968,6 +1092,7 @@ public final class ChatViewModel {
                     self.entries[idx].localSendStatus = .failed
                     self.entries[idx].localSendError = error.localizedDescription
                 }
+                self.recordEntryRevision(optimistic.id)
             }
         }
         sendTasks[nonce] = task
@@ -1421,7 +1546,9 @@ public final class ChatViewModel {
         let remoteIds = idsToDelete.filter { !localOnlyIds.contains($0) }
 
         let backup = entries
-        entries.removeAll { selectedIds.contains($0.id) }
+        let deleteSet = Set(selectedIds)
+        entries.removeAll { deleteSet.contains($0.id) }
+        recordRemovedRevisions(deleteSet)
         exitMultiSelect()
 
         for id in localOnlyIds {
@@ -1438,6 +1565,9 @@ public final class ChatViewModel {
                 }
             } catch {
                 entries = backup
+                for id in remoteIds {
+                    recordEntryRevision(id)
+                }
                 session.showToast(error.localizedDescription)
             }
         }
@@ -1706,7 +1836,92 @@ public final class ChatViewModel {
         return direct
     }
 
-    private static func fetchLinkPreviewDirect(rawUrl: String) async -> LinkPreviewData? {
+    nonisolated private static let linkPreviewTitleRegex = try? NSRegularExpression(pattern: #"<title[^>]*>([\s\S]*?)</title>"#, options: [.caseInsensitive])
+    nonisolated private static let linkPreviewMetaTagRegex = try? NSRegularExpression(pattern: #"<meta\b[^>]*>"#, options: [.caseInsensitive])
+    nonisolated private static let linkPreviewAttrCacheLock = NSLock()
+    nonisolated(unsafe) private static var linkPreviewAttrRegexCache: [String: NSRegularExpression] = [:]
+
+    private nonisolated static func linkPreviewAttrRegex(for name: String) -> NSRegularExpression? {
+        let key = name.lowercased()
+        linkPreviewAttrCacheLock.lock()
+        if let hit = linkPreviewAttrRegexCache[key] {
+            linkPreviewAttrCacheLock.unlock()
+            return hit
+        }
+        linkPreviewAttrCacheLock.unlock()
+        let escaped = NSRegularExpression.escapedPattern(for: key)
+        guard let re = try? NSRegularExpression(
+            pattern: #"\b\#(escaped)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#,
+            options: [.caseInsensitive]
+        ) else { return nil }
+        linkPreviewAttrCacheLock.lock()
+        linkPreviewAttrRegexCache[key] = re
+        linkPreviewAttrCacheLock.unlock()
+        return re
+    }
+
+    nonisolated static func parseLinkPreviewHTML(html: String, rawUrl: String, finalUrl: URL, host: String) -> LinkPreviewData? {
+        var metaMap: [String: String] = [:]
+        let nsHtml = html as NSString
+        let fullRange = NSRange(location: 0, length: nsHtml.length)
+        if let metaRe = Self.linkPreviewMetaTagRegex,
+           let propRe = Self.linkPreviewAttrRegex(for: "property"),
+           let nameRe = Self.linkPreviewAttrRegex(for: "name"),
+           let contentRe = Self.linkPreviewAttrRegex(for: "content") {
+            let matches = metaRe.matches(in: html, range: fullRange)
+            for m in matches {
+                let tag = nsHtml.substring(with: m.range)
+                let nsTag = tag as NSString
+                let tagRange = NSRange(location: 0, length: nsTag.length)
+                func extract(_ re: NSRegularExpression) -> String? {
+                    guard let am = re.firstMatch(in: tag, range: tagRange) else { return nil }
+                    for g in 1...3 where am.range(at: g).location != NSNotFound {
+                        return nsTag.substring(with: am.range(at: g))
+                    }
+                    return nil
+                }
+                guard let key = (extract(propRe) ?? extract(nameRe))?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines),
+                      !key.isEmpty,
+                      let val = extract(contentRe)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !val.isEmpty else { continue }
+                if metaMap[key] == nil {
+                    metaMap[key] = val
+                }
+            }
+        }
+        let htmlTitle: String? = {
+            guard let re = Self.linkPreviewTitleRegex,
+                  let m = re.firstMatch(in: html, range: fullRange),
+                  let r = Range(m.range(at: 1), in: html) else { return nil }
+            return String(html[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }()
+        let rawTitle = metaMap["og:title"] ?? metaMap["twitter:title"] ?? htmlTitle ?? ""
+        let title = rawTitle
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let gateTitles: Set<String> = ["验证", "安全验证", "环境异常", "人机验证", "just a moment...", "attention required!"]
+        guard !title.isEmpty, !gateTitles.contains(title.lowercased()) else { return nil }
+        let desc = (metaMap["og:description"] ?? metaMap["description"] ?? metaMap["twitter:description"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let site = (metaMap["og:site_name"] ?? finalUrl.host ?? host).trimmingCharacters(in: .whitespacesAndNewlines)
+        let imgRaw = metaMap["og:image:secure_url"] ?? metaMap["og:image"] ?? metaMap["twitter:image"]
+        let imgResolved = imgRaw.flatMap { URL(string: $0, relativeTo: finalUrl)?.absoluteURL.absoluteString }
+        let favResolved = LinkFaviconExtractor.extractCandidates(html: html, baseUrl: finalUrl).first?.absoluteString
+        return LinkPreviewData(
+            url: rawUrl,
+            canonicalUrl: finalUrl.absoluteString,
+            title: title,
+            description: desc,
+            siteName: site,
+            hostname: finalUrl.host ?? host,
+            imageDataUrl: imgResolved,
+            faviconDataUrl: favResolved,
+            fetchedAt: Date().timeIntervalSince1970 * 1000
+        )
+    }
+
+    nonisolated static func fetchLinkPreviewDirect(rawUrl: String) async -> LinkPreviewData? {
         guard let targetUrl = URL(string: rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
               let scheme = targetUrl.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = targetUrl.host?.lowercased(), !host.isEmpty else { return nil }
@@ -1724,38 +1939,8 @@ public final class ChatViewModel {
         let ct = (httpResp.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
         if !ct.isEmpty && !ct.contains("html") && !ct.contains("xhtml") { return nil }
         let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
-        func firstMatch(_ pattern: String, in text: String) -> String? {
-            guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-                  let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-                  let r = Range(m.range(at: 1), in: text) else { return nil }
-            return String(text[r]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        func metaContent(_ key: String) -> String? {
-            let escaped = NSRegularExpression.escapedPattern(for: key)
-            return firstMatch(#"<meta[^>]+(?:property|name)\s*=\s*["']\#(escaped)["'][^>]+content\s*=\s*["']([^"']*)["']"#, in: html)
-                ?? firstMatch(#"<meta[^>]+content\s*=\s*["']([^"']*)["'][^>]+(?:property|name)\s*=\s*["']\#(escaped)["']"#, in: html)
-        }
-        let rawTitle = metaContent("og:title") ?? metaContent("twitter:title") ?? firstMatch(#"<title[^>]*>([\s\S]*?)</title>"#, in: html) ?? ""
-        let title = rawTitle.replacingOccurrences(of: "&amp;", with: "&").replacingOccurrences(of: "&quot;", with: "\"").replacingOccurrences(of: "&#39;", with: "'").trimmingCharacters(in: .whitespacesAndNewlines)
-        let gateTitles: Set<String> = ["验证", "安全验证", "环境异常", "人机验证", "just a moment...", "attention required!"]
         let finalUrl = httpResp.url ?? targetUrl
-        guard !title.isEmpty, !gateTitles.contains(title.lowercased()) else { return nil }
-        let desc = (metaContent("og:description") ?? metaContent("description") ?? metaContent("twitter:description") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let site = (metaContent("og:site_name") ?? finalUrl.host ?? host).trimmingCharacters(in: .whitespacesAndNewlines)
-        let imgRaw = metaContent("og:image:secure_url") ?? metaContent("og:image") ?? metaContent("twitter:image")
-        let imgResolved = imgRaw.flatMap { URL(string: $0, relativeTo: finalUrl)?.absoluteURL.absoluteString }
-        let favResolved = LinkFaviconExtractor.extractCandidates(html: html, baseUrl: finalUrl).first?.absoluteString
-        return LinkPreviewData(
-            url: rawUrl,
-            canonicalUrl: finalUrl.absoluteString,
-            title: title,
-            description: desc,
-            siteName: site,
-            hostname: finalUrl.host ?? host,
-            imageDataUrl: imgResolved,
-            faviconDataUrl: favResolved,
-            fetchedAt: Date().timeIntervalSince1970 * 1000
-        )
+        return Self.parseLinkPreviewHTML(html: html, rawUrl: rawUrl, finalUrl: finalUrl, host: host)
     }
 
     public func replayVoiceTurn(
@@ -1823,8 +2008,19 @@ public final class ChatViewModel {
         }
     }
 
+    public func dismissSingleSuggestion(_ text: String, shown: [String]) {
+        Task {
+            try? await http.postSuggestionFeedback(agentId: agentId, action: "dismiss", text: text, shown: shown)
+        }
+    }
+
     private func currentSuggestionStateKey() -> String {
-        "\(entries.last?.id ?? "")|\(quote?.entryId ?? "")"
+        let last = entries.last
+        let lastId = last?.id ?? ""
+        let streamingFlag = (last?.isStreaming == true) ? 1 : 0
+        let contentLen = last?.content?.count ?? 0
+        let edited = Int(last?.editedAtMs ?? 0)
+        return "\(lastId):\(streamingFlag):\(edited):\(contentLen)|\(quote?.entryId ?? "")|\(quote?.excerpt ?? "")"
     }
 
     private func currentSuggestionCacheKey() -> String {
@@ -1845,23 +2041,28 @@ public final class ChatViewModel {
         }
     }
 
-    public func loadSuggestionsIfNeeded(force: Bool = false, isPrefetch: Bool = false) async {
+    public func loadSuggestionsIfNeeded(
+        force: Bool = false,
+        isPrefetch: Bool = false,
+        refresh: Bool = false,
+        excludeSuggestions: [String] = []
+    ) async {
         let stateKey = currentSuggestionStateKey()
         let cacheKey = currentSuggestionCacheKey()
-        if force {
+        if force || refresh {
             isSuggestionsDismissed = false
             dismissedSuggestionKey = nil
         } else if isSuggestionsDismissed && dismissedSuggestionKey == stateKey {
             return
         }
-        guard force || composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        if !force, let hit = Self.readSuggestionCache(cacheKey) {
+        guard force || refresh || composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if !force && !refresh, let hit = Self.readSuggestionCache(cacheKey) {
             self.suggestions = hit.chips
             self.completionCandidates = hit.completionCandidates
             self.isSuggestionsLoading = false
             return
         }
-        if inFlightSuggestionKey == cacheKey {
+        if !refresh && inFlightSuggestionKey == cacheKey {
             if !isPrefetch {
                 self.isSuggestionsLoading = true
             }
@@ -1890,17 +2091,23 @@ public final class ChatViewModel {
             lastEntryId: lastId,
             locale: locale,
             prefetch: false,
-            quotes: quotes
+            quotes: quotes,
+            refresh: refresh,
+            excludeSuggestions: excludeSuggestions
         ) else { return }
         guard reqSeq == suggestionRequestSeq else { return }
         if let echoedAgent = json["agentId"]?.text, !echoedAgent.isEmpty, echoedAgent != agentId {
             return
         }
         let source = json["source"]?.text ?? ""
+        lastSuggestionSource = source
         if let en = json["enabled"]?.bool { suggestionSettings.enabled = en }
         if let aiEn = json["aiEnabled"]?.bool { suggestionSettings.aiEnabled = aiEn }
         if let learnEn = json["learningEnabled"]?.bool { suggestionSettings.learningEnabled = learnEn }
         if let localEn = json["localCompletionEnabled"]?.bool { suggestionSettings.localCompletionEnabled = localEn }
+        if let ds = json["displayStyle"]?.text, (ds == "popover" || ds == "strip") {
+            suggestionSettings.displayStyle = ds
+        }
         if let rawPhrases = json["quickPhrases"]?.array, !(rawPhrases.isEmpty && (source == "busy" || source == "model-error")) {
             let parsedPhrases = rawPhrases.enumerated().compactMap { idx, item -> QuickPhrase? in
                 if let p = QuickPhrase(json: item) { return p }
@@ -2131,6 +2338,7 @@ public final class ChatViewModel {
                 flushPendingStreamBuffersNow()
                 let ids = Set(event.payload["entryIds"]?.array?.compactMap(\.string) ?? [])
                 entries.removeAll { ids.contains($0.id) }
+                recordRemovedRevisions(ids)
             }
 
         case "reasoning":
@@ -2246,6 +2454,30 @@ public final class ChatViewModel {
         }
     }
 
+    private func recordEntryRevision(_ id: String) {
+        transcriptRevision += 1
+        entryRevisions[id] = transcriptRevision
+        removedRevisions.removeValue(forKey: id)
+        if entryRevisions.count > 512, let oldest = entryRevisions.min(by: { $0.value < $1.value })?.key {
+            entryRevisions.removeValue(forKey: oldest)
+        }
+    }
+
+    private func recordRemovedRevisions<S: Sequence>(_ ids: S) where S.Element == String {
+        transcriptRevision += 1
+        for id in ids where !id.isEmpty {
+            removedRevisions[id] = transcriptRevision
+            entryRevisions.removeValue(forKey: id)
+        }
+        if removedRevisions.count > 256 {
+            let overflow = removedRevisions.count - 256
+            let oldest = removedRevisions.sorted { $0.value < $1.value }.prefix(overflow).map(\.key)
+            for key in oldest {
+                removedRevisions.removeValue(forKey: key)
+            }
+        }
+    }
+
     public func appendOptimisticVoiceCallReceipt(_ receipt: VoiceCallReceipt) {
         let localId = "local-call-\(receipt.callId)"
         guard !entries.contains(where: {
@@ -2270,6 +2502,7 @@ public final class ChatViewModel {
             voiceCallReceipt: receipt
         )
         entries.append(entry)
+        recordEntryRevision(localId)
     }
 
     private func prependOlder(_ older: [TranscriptEntry]) {
@@ -2283,6 +2516,7 @@ public final class ChatViewModel {
         if entry.kind == "reasoning" || entry.kind == "thinking" {
             return
         }
+        recordEntryRevision(entry.id)
         // Fast path for consecutive streaming deltas of an existing assistant message:
         // avoid full outbox/call scans and recomputeBackgroundTasks on every token flush.
         if entry.isStreaming && entry.role != "user",
@@ -2340,12 +2574,27 @@ public final class ChatViewModel {
         }
 
         let isNewVisibleEntry: Bool
+        let settledInPlace: Bool
         if let idx = entries.firstIndex(where: { $0.id == entry.id }) {
+            let prev = entries[idx]
+            settledInPlace = prev.isStreaming && !entry.isStreaming
             entries[idx] = entry
             isNewVisibleEntry = false
         } else {
             entries.append(entry)
+            settledInPlace = false
             isNewVisibleEntry = TranscriptNormaliser.isVisibleInChat(entry) && entry.role != "user" && entry.kind != "user-attachment"
+        }
+
+        if settledInPlace && !isRunning {
+            isSuggestionsDismissed = false
+            dismissedSuggestionKey = nil
+            suggestionDebounceTask?.cancel()
+            suggestionDebounceTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                guard !Task.isCancelled else { return }
+                await self?.prefetchSuggestions()
+            }
         }
 
         if isNewVisibleEntry && explicitManualUnreadEntryId == nil {

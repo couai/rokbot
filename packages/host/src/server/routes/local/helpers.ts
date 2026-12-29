@@ -124,6 +124,7 @@ export const DEFAULT_SUGGESTIONS_SETTINGS = {
   completionEnabled: true,
   learningEnabled: true,
   localCompletionEnabled: true,
+  displayStyle: 'popover' as 'popover' | 'strip',
   quickPhrases: [
     { id: 'qp-1', text: 'Summarize our status' },
     { id: 'qp-2', text: 'Run checks and report' },
@@ -133,16 +134,208 @@ export const DEFAULT_SUGGESTIONS_SETTINGS = {
 export interface SuggestionsCacheEntry {
   expiresAtMs: number;
   aiSuggestions: string[];
+  source?: 'model' | 'fallback';
+}
+
+export interface NormalizedSuggestionQuote {
+  id: string;
+  text: string;
 }
 
 export const suggestionsMemoryCache = new Map<string, SuggestionsCacheEntry>();
+export const inFlightSuggestionPromises = new Map<
+  string,
+  Promise<{ aiSuggestions: string[]; source: 'model' | 'fallback' }>
+>();
 export const passwordFailureTracker = new Map<string, { count: number; resetAtMs: number }>();
 
 export function sanitizeUserVoiceText(raw: string): string {
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim();
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/^[-*•\d.)\s]+(?=\S)/, '')
+    .replace(/^["'「『]|["'」』]$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!cleaned) return '';
   if (!isUserVoiceHabitCandidate(cleaned)) return '';
   return cleaned;
+}
+
+export function normalizeSuggestionQuotes(rawQuotes: unknown): NormalizedSuggestionQuote[] {
+  if (!Array.isArray(rawQuotes)) return [];
+  const out: NormalizedSuggestionQuote[] = [];
+  const seen = new Set<string>();
+  for (const item of rawQuotes) {
+    if (out.length >= 8) break;
+    let id = '';
+    let text = '';
+    if (typeof item === 'string') {
+      text = item.replace(/\s+/g, ' ').trim();
+    } else if (item && typeof item === 'object') {
+      const rec = item as Record<string, unknown>;
+      id = typeof rec.id === 'string' ? rec.id.trim() : '';
+      const rawText = rec.text ?? rec.excerpt ?? rec.content ?? '';
+      text = typeof rawText === 'string' ? rawText.replace(/\s+/g, ' ').trim() : '';
+    }
+    if (!id && !text) continue;
+    const key = `${id}\0${text}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ id, text: text.slice(0, 400) });
+  }
+  return out;
+}
+
+function clipSuggestionContextMiddle(text: string, maxChars: number): string {
+  const chars = Array.from(text.replace(/\s+/g, ' ').trim());
+  if (chars.length <= maxChars) return chars.join('');
+  const head = Math.ceil(maxChars * 0.6);
+  const tail = Math.max(0, maxChars - head - 1);
+  return `${chars.slice(0, head).join('')}…${chars.slice(chars.length - tail).join('')}`;
+}
+
+export function extractSuggestionContext(
+  tail: TolerantTranscriptEntry[],
+  clientRecentMessages?: unknown,
+): {
+  formattedTranscript: string;
+  plainContextText: string;
+  lastDialogueId: string;
+  lastDialogueDigest: string;
+} {
+  const turns: Array<{ id: string; role: 'User' | 'Assistant'; sender?: string; text: string; editedAtMs: number }> = [];
+
+  for (const entry of tail) {
+    const rec = entry as Record<string, unknown>;
+    if (rec.branched === true) continue;
+    const id = typeof entry.id === 'string' ? entry.id : '';
+    const editedAtMs = typeof rec.editedAtMs === 'number' ? rec.editedAtMs : 0;
+    const senderName = typeof rec.senderName === 'string' && rec.senderName.trim() ? rec.senderName.trim() : undefined;
+
+    if (entry.kind === 'message') {
+      const roleRaw = (rec.role as string | undefined) ?? 'assistant';
+      if (roleRaw === 'system') continue;
+      const text = String(rec.content ?? '').trim();
+      if (!text) continue;
+      turns.push({
+        id,
+        role: roleRaw === 'user' ? 'User' : 'Assistant',
+        sender: senderName,
+        text,
+        editedAtMs,
+      });
+    } else if (entry.kind === 'send-message' || entry.kind === 'agent-message') {
+      const msg = (rec.message as Record<string, unknown> | undefined) ?? {};
+      const text = String(rec.content ?? msg.content ?? msg.text ?? msg.title ?? '').trim();
+      if (!text) continue;
+      const authorObj = rec.author as { name?: unknown } | undefined;
+      const authorName =
+        typeof authorObj?.name === 'string' && authorObj.name.trim() ? authorObj.name.trim() : senderName;
+      turns.push({
+        id,
+        role: 'Assistant',
+        sender: authorName,
+        text,
+        editedAtMs,
+      });
+    } else if (entry.kind === 'user-attachment') {
+      const fn = String(rec.file_name ?? rec.fileName ?? 'attachment').trim();
+      turns.push({
+        id,
+        role: 'User',
+        text: `[Attachment: ${fn}]`,
+        editedAtMs,
+      });
+    } else if (entry.kind === 'form' || entry.kind === 'widget') {
+      const prompt = String(rec.prompt ?? rec.title ?? '').trim();
+      if (prompt) {
+        turns.push({ id, role: 'Assistant', text: prompt, editedAtMs });
+      }
+    }
+  }
+
+  if (turns.length === 0 && Array.isArray(clientRecentMessages)) {
+    for (let i = 0; i < clientRecentMessages.length; i += 1) {
+      const item = clientRecentMessages[i];
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const rawText = rec.text ?? rec.content ?? '';
+      const text = typeof rawText === 'string' ? rawText.trim() : '';
+      if (!text) continue;
+      const roleRaw = String(rec.role ?? 'assistant').toLowerCase();
+      turns.push({
+        id: typeof rec.id === 'string' ? rec.id : `client-${i}`,
+        role: roleRaw === 'user' ? 'User' : 'Assistant',
+        text,
+        editedAtMs: 0,
+      });
+    }
+  }
+
+  const recent = turns.slice(-6);
+  const formattedLines = recent.map((t, idx) => {
+    const isLatest = idx === recent.length - 1;
+    const clipped = clipSuggestionContextMiddle(t.text, isLatest ? 650 : 180);
+    const label = t.role === 'Assistant' && t.sender ? `Assistant (${t.sender})` : t.role;
+    return `${label}: ${clipped}`;
+  });
+  const lastTurn = recent[recent.length - 1];
+  const lastTailSlice = lastTurn ? lastTurn.text.slice(-160) : '';
+  return {
+    formattedTranscript: formattedLines.join('\n'),
+    plainContextText: recent.map((t) => t.text).join(' '),
+    lastDialogueId: lastTurn?.id ?? '',
+    lastDialogueDigest: lastTurn
+      ? `${lastTurn.id}:${lastTurn.editedAtMs}:${lastTurn.text.length}:${lastTailSlice}`
+      : '',
+  };
+}
+
+export function buildSuggestionPromptMessages(opts: {
+  lang: string;
+  agent: AgentRecord | null;
+  transcript: string;
+  quotes: NormalizedSuggestionQuote[];
+  excludeSuggestions?: string[];
+}): Array<{ role: 'system' | 'user'; content: string }> {
+  const zh = isZhLocale(opts.lang);
+  const botMeta = opts.agent
+    ? [opts.agent.name, opts.agent.title, opts.agent.description]
+        .map((s) => (typeof s === 'string' ? s.trim() : ''))
+        .filter(Boolean)
+        .slice(0, 2)
+        .join(' — ')
+    : '';
+  const systemContent = zh
+    ? [
+        `Generate 3 concise next-turn reply suggestions written in the USER's voice (Language: ${opts.lang}).`,
+        '你是聊天输入建议助手。站在用户视角生成 3 条用户接下来最可能发送的简短回复、追问或指令（绝对不要用助手口吻，不要说“我可以帮你…”）。',
+        '要求：1) 紧扣最后一条对话或引用消息，直接承接上下文具体内容；2) 每条尽量简短好读（6 到 18 个字，不超过 28 个字）；3) 3 条从不同角度给出选择（如追问细节、确认推进、或提出调整）；4) 只输出一个 JSON 字符串数组，不要序号、解释、Markdown 或表情符号。',
+      ].join(' ')
+    : [
+        `Generate 3 concise next-turn reply suggestions written in the USER's voice (what the user might type next, NOT assistant offers). Language: ${opts.lang}.`,
+        'Rules: 1) Directly follow up on the latest assistant message or quoted message; 2) Keep each suggestion short and punchy (4-10 words, max 40 chars); 3) Make the 3 options distinct (e.g., follow-up question, next action, alternative angle); 4) Return ONLY a JSON array of 3 strings with no numbering, markdown, or emojis.',
+      ].join(' ');
+
+  const userParts: string[] = [];
+  if (botMeta) userParts.push(`Bot: ${botMeta}`);
+  userParts.push(`Recent conversation:\n${opts.transcript || '(new conversation)'}`);
+  if (opts.quotes.length > 0) {
+    const quoteLines = opts.quotes
+      .map((q) => (q.text ? `"${clipSuggestionContextMiddle(q.text, 240)}"` : q.id))
+      .filter(Boolean);
+    if (quoteLines.length > 0) {
+      userParts.push(`User is quoting:\n${quoteLines.join('\n')}`);
+    }
+  }
+  const excludes = (opts.excludeSuggestions ?? []).map((s) => s.trim()).filter(Boolean).slice(0, 8);
+  if (excludes.length > 0) {
+    userParts.push(`Generate DIFFERENT suggestions and do NOT repeat these:\n${excludes.map((s) => `- ${s}`).join('\n')}`);
+  }
+  return [
+    { role: 'system', content: systemContent },
+    { role: 'user', content: userParts.join('\n\n') },
+  ];
 }
 
 export function isZhLocale(locale: string): boolean {
@@ -155,6 +348,7 @@ export function getUserSuggestionsSettings(db: HostDatabase, userId: string): {
   completionEnabled: boolean;
   learningEnabled: boolean;
   localCompletionEnabled: boolean;
+  displayStyle: 'popover' | 'strip';
   quickPhrases: { id: string; text: string }[];
   updatedAt: string | null;
 } {
@@ -187,26 +381,68 @@ export function getUserSuggestionsSettings(db: HostDatabase, userId: string): {
     completionEnabled: cur.completionEnabled !== false,
     learningEnabled: cur.learningEnabled !== false,
     localCompletionEnabled: cur.localCompletionEnabled !== false,
+    displayStyle: cur.displayStyle === 'strip' ? 'strip' : 'popover',
     quickPhrases: phrases,
     updatedAt: typeof cur.updatedAt === 'string' ? cur.updatedAt : null,
   };
+}
+
+export function parseSuggestionArray(raw: string): string[] {
+  const cleanedRaw = raw.trim();
+  const match = /\[[\s\S]*\]/.exec(cleanedRaw);
+  const candidates: string[] = [];
+  if (match) {
+    try {
+      const arr = JSON.parse(match[0]) as unknown[];
+      if (Array.isArray(arr)) {
+        for (const x of arr) {
+          const s = sanitizeUserVoiceText(String(x ?? ''));
+          if (s) candidates.push(s);
+        }
+      }
+    } catch {
+      // fall through to line-by-line fallback
+    }
+  }
+  if (candidates.length === 0 && cleanedRaw) {
+    for (const line of cleanedRaw.split(/\r?\n/)) {
+      const s = sanitizeUserVoiceText(line);
+      if (s) candidates.push(s);
+    }
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of candidates) {
+    const k = item.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(item);
+    if (out.length >= 3) break;
+  }
+  return out;
 }
 
 export function buildSmartSuggestions(
   locale: string,
   agent: AgentRecord | null,
   lastContextText: string,
-  quotes: string[],
+  quotes: Array<string | NormalizedSuggestionQuote>,
 ): string[] {
   const zh = isZhLocale(locale);
-  const context = `${lastContextText} ${quotes.join(' ')}`.toLowerCase();
+  const quoteTexts = quotes
+    .map((q) => (typeof q === 'string' ? q : q.text))
+    .filter(Boolean);
+  const context = `${lastContextText} ${quoteTexts.join(' ')}`.toLowerCase();
+  const hasQuote = quoteTexts.length > 0;
   let candidates: string[];
   if (zh) {
-    if (/报错|错误|bug|失败|异常|error/.test(context)) {
+    if (hasQuote) {
+      candidates = ['解释一下这段的细节', '按这个思路继续推进', '有没有更稳妥的替代做法？'];
+    } else if (/报错|错误|bug|失败|异常|error|exception/.test(context)) {
       candidates = ['定位根因并给出修复方案', '检查相关日志和复现步骤', '补一个回归测试验证修复'];
     } else if (/计划|方案|设计|需求|架构/.test(context)) {
       candidates = ['拆解成可执行步骤和优先级', '列出主要风险与备选方案', '先从第一步开始实施'];
-    } else if (/代码|实现|重构|pr|提交/.test(context)) {
+    } else if (/代码|实现|重构|pr|提交|测试/.test(context)) {
       candidates = ['跑一下测试确认没有回归', '总结这次改动的核心要点', '检查边界条件和错误处理'];
     } else {
       const botRef = agent?.name ? `给 ${agent.name}：` : '';
@@ -217,7 +453,9 @@ export function buildSmartSuggestions(
       ];
     }
   } else {
-    if (/error|bug|fail|crash|exception/.test(context)) {
+    if (hasQuote) {
+      candidates = ['Explain this part in more detail', 'Go ahead with this approach', 'Are there any edge cases here?'];
+    } else if (/error|bug|fail|crash|exception/.test(context)) {
       candidates = ['Find the root cause and propose a fix', 'Check logs and reproduction steps', 'Add a regression test for this'];
     } else if (/plan|design|spec|architecture/.test(context)) {
       candidates = ['Break this into actionable next steps', 'List key risks and trade-offs', 'Start implementing step 1'];

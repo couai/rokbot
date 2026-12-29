@@ -248,4 +248,101 @@ describe('Round 29: 100% opaque context menus, bell right-click mark-all-read, u
     expect(bubble).toBeTruthy();
     expect(bubble.className).toContain('min-w-0');
   });
+
+  it('shows jump-to-bottom pill in AgentExchangeDrawer after scrolling up >= 340px and scrolls back down cleanly', async () => {
+    const baseMs = 1_700_000_000_000;
+    const entries: TolerantTranscriptEntry[] = Array.from({ length: 12 }, (_, i) => ({
+      id: `ex-scroll-${i}`,
+      kind: i % 2 === 0 ? 'send-message' : 'agent-message',
+      role: i % 2 === 0 ? 'assistant' : 'user',
+      content: `Exchange message ${i}`,
+      fromAgent:
+        i % 2 === 0
+          ? { id: 'bot-self', name: 'RokBot' }
+          : { id: 'bot-peer', name: 'Researcher' },
+      toAgent:
+        i % 2 === 0
+          ? { id: 'bot-peer', name: 'Researcher' }
+          : { id: 'bot-self', name: 'RokBot' },
+      timestampMs: baseMs + i * 1000,
+    })) as unknown as TolerantTranscriptEntry[];
+    vi.spyOn(api, 'getAgentExchange').mockResolvedValue({ entries });
+
+    const { rerender } = render(
+      <AgentExchangeDrawer
+        target={{ agentId: 'bot-self', peerAgentId: 'bot-peer-scroll', peerName: 'Researcher' }}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await screen.findByTestId('agent-exchange-item-ex-scroll-0');
+    const scroller = screen.getByRole('log');
+
+    let mockScrollTop = 1100;
+    Object.defineProperty(scroller, 'scrollHeight', { value: 1600, configurable: true });
+    Object.defineProperty(scroller, 'clientHeight', { value: 500, configurable: true });
+    Object.defineProperty(scroller, 'scrollTop', {
+      get: () => mockScrollTop,
+      set: (v: number) => {
+        mockScrollTop = v;
+      },
+      configurable: true,
+    });
+    const scrollToMock = vi.fn(({ top }: { top?: number }) => {
+      if (typeof top === 'number') mockScrollTop = top;
+    });
+    Object.defineProperty(scroller, 'scrollTo', {
+      value: scrollToMock,
+      configurable: true,
+    });
+
+    // Hidden initially at bottom
+    fireEvent.scroll(scroller);
+    expect(screen.queryByTestId('agent-exchange-jump-to-bottom')).not.toBeInTheDocument();
+
+    // Small upward scroll (< 340px) keeps it hidden
+    mockScrollTop = 900; // dist = 200 < 340
+    fireEvent.scroll(scroller);
+    expect(screen.queryByTestId('agent-exchange-jump-to-bottom')).not.toBeInTheDocument();
+
+    // Larger upward scroll (>= 340px) shows pill with zh label
+    mockScrollTop = 600; // dist = 500 >= 340
+    fireEvent.scroll(scroller);
+    const zhBtn = await screen.findByTestId('agent-exchange-jump-to-bottom');
+    expect(zhBtn).toHaveTextContent('回到底部');
+
+    // Clicking within 2400px uses smooth scrollTo and hides button
+    await userEvent.click(zhBtn);
+    expect(scrollToMock).toHaveBeenCalledWith({ top: 1600, behavior: 'smooth' });
+    expect(screen.queryByTestId('agent-exchange-jump-to-bottom')).not.toBeInTheDocument();
+
+    // Switch language to en and test distant jump (> 2400px) uses direct scrollTop
+    useSessionStore.setState({ lang: 'en' });
+    Object.defineProperty(scroller, 'scrollHeight', { value: 4000, configurable: true });
+    scrollToMock.mockClear();
+    mockScrollTop = 500; // dist = 3000 > 2400
+    fireEvent.scroll(scroller);
+    const enBtn = await screen.findByTestId('agent-exchange-jump-to-bottom');
+    expect(enBtn).toHaveTextContent('Jump to latest');
+
+    await userEvent.click(enBtn);
+    expect(scrollToMock).not.toHaveBeenCalled();
+    expect(mockScrollTop).toBe(4000);
+    expect(screen.queryByTestId('agent-exchange-jump-to-bottom')).not.toBeInTheDocument();
+
+    // Switching target resets visibility back to hidden
+    mockScrollTop = 500;
+    fireEvent.scroll(scroller);
+    expect(await screen.findByTestId('agent-exchange-jump-to-bottom')).toBeInTheDocument();
+
+    rerender(
+      <AgentExchangeDrawer
+        target={{ agentId: 'bot-self', peerAgentId: 'bot-peer-other', peerName: 'OtherBot' }}
+        onClose={vi.fn()}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId('agent-exchange-jump-to-bottom')).not.toBeInTheDocument(),
+    );
+  });
 });

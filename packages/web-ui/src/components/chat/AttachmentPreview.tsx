@@ -32,6 +32,7 @@ import {
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi, formatBytes } from '@/lib/i18n';
 import { loadAttachmentBlobUrlViaChunks } from '@/lib/legacy-media-fallback';
+import { useViewportMediaVisible } from '@/lib/viewport-lazy';
 import {
   appendThumbnailWidthParam,
   getMemoryMediaUrl,
@@ -249,7 +250,7 @@ export const VideoDurationPill: React.FC<{ durationSec?: number; className?: str
   return (
     <span
       data-testid="video-duration-pill"
-      className={`px-1.5 py-0.5 rounded-full bg-black/60 backdrop-blur-xs text-white text-[10.5px] font-mono tabular-nums font-semibold leading-none inline-flex items-center gap-1 ${className}`}
+      className={`px-1.5 py-0.5 rounded-full bg-black/65 text-white text-[10.5px] font-mono tabular-nums font-semibold leading-none inline-flex items-center gap-1 ${className}`}
     >
       <Play className="w-2.5 h-2.5 fill-current" />
       <span>{label}</span>
@@ -1127,6 +1128,14 @@ const ImageFanPileInner: React.FC<{
   const [gridOpen, setGridOpen] = useState(false);
   const swipeStartXRef = useRef<number | null>(null);
   const fallbackTriedRef = useRef<Set<string>>(new Set());
+  const pileRef = useRef<HTMLDivElement | null>(null);
+  const isTouchDevice =
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(hover: none) and (pointer: coarse)')?.matches);
+  const inViewport = useViewportMediaVisible(pileRef, gridOpen, {
+    rootMargin: '250px 0px',
+    settleMs: isTouchDevice ? 120 : 0,
+  });
 
   const count = images.length;
   const safeFront = count > 0 ? ((frontIndex % count) + count) % count : 0;
@@ -1157,6 +1166,7 @@ const ImageFanPileInner: React.FC<{
 
   // Desktop streams render thumbnails immediately without RPC; web/legacy lazily resolves visible fan slots first.
   useEffect(() => {
+    if (!inViewport && !gridOpen) return;
     let cancelled = false;
     const targetIndices = gridOpen
       ? images.map((_, i) => i)
@@ -1219,7 +1229,7 @@ const ImageFanPileInner: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [agentId, count, gridOpen, images, safeFront, streamInfos]);
+  }, [agentId, count, gridOpen, images, inViewport, safeFront, streamInfos]);
 
   const getDisplaySrc = useCallback(
     (idx: number): string | undefined => {
@@ -1300,6 +1310,7 @@ const ImageFanPileInner: React.FC<{
   return (
     <>
       <div
+        ref={pileRef}
         data-testid="image-fan-pile"
         onPointerDown={(e) => {
           swipeStartXRef.current = e.clientX;

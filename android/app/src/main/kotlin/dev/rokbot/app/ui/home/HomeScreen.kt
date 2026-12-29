@@ -46,7 +46,9 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -63,6 +65,9 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.layout.onPlaced
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -104,6 +109,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -292,12 +298,22 @@ internal fun computeUnreadJumpTargets(
     if (rowGroupKeys.isEmpty() || visibleIndices.isEmpty()) return null to null
     val firstVisible = visibleIndices.minOrNull() ?: return null to null
     val lastVisible = visibleIndices.maxOrNull() ?: return null to null
+    return computeUnreadJumpTargetsByRange(rowGroupKeys, firstVisible, lastVisible)
+}
 
+internal fun computeUnreadJumpTargetsByRange(
+    rowGroupKeys: List<HomeGroupKey?>,
+    firstVisible: Int,
+    lastVisible: Int
+): Pair<UnreadJumpTarget?, UnreadJumpTarget?> {
+    if (rowGroupKeys.isEmpty() || firstVisible > lastVisible || lastVisible < 0) return null to null
+    val firstVisibleSafe = firstVisible.coerceIn(0, rowGroupKeys.lastIndex)
+    val lastVisibleSafe = lastVisible.coerceIn(0, rowGroupKeys.lastIndex)
     var abovePendingCount = 0
     var abovePendingIdx = -1
     var aboveUnreadCount = 0
     var aboveUnreadIdx = -1
-    for (i in 0 until firstVisible) {
+    for (i in 0 until firstVisibleSafe) {
         when (rowGroupKeys[i]) {
             HomeGroupKey.PENDING -> {
                 abovePendingCount += 1
@@ -315,7 +331,7 @@ internal fun computeUnreadJumpTargets(
     var belowPendingIdx = -1
     var belowUnreadCount = 0
     var belowUnreadIdx = -1
-    for (i in (lastVisible + 1) until rowGroupKeys.size) {
+    for (i in (lastVisibleSafe + 1) until rowGroupKeys.size) {
         when (rowGroupKeys[i]) {
             HomeGroupKey.PENDING -> {
                 belowPendingCount += 1
@@ -376,16 +392,20 @@ fun HomeScreen(
     val isBackSwipePreview = LocalIsBackSwipePreview.current
     val haptics = LocalHapticFeedback.current
     val rbHaptics = rememberRokBotHaptics()
+    val listCacheWindow = remember { LazyLayoutCacheWindow(ahead = 280.dp, behind = 200.dp) }
     val listState = rememberLazyListState(
+        cacheWindow = listCacheWindow,
         initialFirstVisibleItemIndex = scrollPositionHolder?.index ?: 0,
         initialFirstVisibleItemScrollOffset = scrollPositionHolder?.offset ?: 0
     )
     LaunchedEffect(listState, scrollPositionHolder, isBackSwipePreview) {
         if (!isBackSwipePreview && scrollPositionHolder != null) {
-            snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
-                .collect { (idx, off) ->
-                    scrollPositionHolder.index = idx
-                    scrollPositionHolder.offset = off
+            snapshotFlow { listState.isScrollInProgress }
+                .distinctUntilChanged()
+                .filter { !it }
+                .collect {
+                    scrollPositionHolder.index = listState.firstVisibleItemIndex
+                    scrollPositionHolder.offset = listState.firstVisibleItemScrollOffset
                 }
         }
     }
@@ -469,9 +489,6 @@ fun HomeScreen(
     }
     val showUpdateBanner = hasAppUpdate && (updateInfo?.availableVersionCode ?: 0L) != dismissedUpdateCode
 
-    val allVisibleAgents = remember(state.agents) {
-        state.agents.filter { !it.isHiddenFromSidebar }
-    }
     val hiddenAgents = remember(state.agents) {
         state.agents.filter { it.isHiddenFromSidebar }
     }
@@ -491,10 +508,85 @@ fun HomeScreen(
     val filteredAgents = state.agents
     val isFiltered = false
     var openSwipeAgentId by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(listState.isScrollInProgress) {
-        if (listState.isScrollInProgress && openSwipeAgentId != null) {
-            openSwipeAgentId = null
+    val openSwipeAgentIdRef = rememberUpdatedState(openSwipeAgentId)
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }
+            .distinctUntilChanged()
+            .collect { scrolling ->
+                if (scrolling && openSwipeAgentIdRef.value != null) {
+                    openSwipeAgentId = null
+                }
+            }
+    }
+    val isListScrollingProvider = remember(listState) { { listState.isScrollInProgress } }
+    val hapticsEnabledRef = rememberUpdatedState(state.hapticsEnabled)
+    val isZhRef = rememberUpdatedState(isZh)
+    val onOpenChatRef = rememberUpdatedState(onOpenChat)
+    val pinnedIdsSet = remember(state.hostSettings.pinnedAgentIds) {
+        state.hostSettings.pinnedAgentIds.toSet()
+    }
+    val pinnedIdsSetRef = rememberUpdatedState(pinnedIdsSet)
+    val agentsAppearanceKey = remember(state.agents) {
+        state.agents.map {
+            "${it.id}|${it.name}|${it.avatarUrl.orEmpty()}|${it.avatarVersion.orEmpty()}|${it.avatarColor.orEmpty()}|${it.avatarShape.orEmpty()}|${it.avatarStyle.orEmpty()}|${it.avatarDataUrl?.length ?: 0}|${it.memberIds.joinToString(",")}"
         }
+    }
+    val groupMembersByAgentId = remember(agentsAppearanceKey) {
+        val byId = state.agents.associateBy { it.id }
+        val map = HashMap<String, List<AgentSummary>>()
+        for (ag in state.agents) {
+            if (ag.isGroup && ag.memberIds.isNotEmpty()) {
+                map[ag.id] = ag.memberIds.take(4).mapNotNull { byId[it] }
+            }
+        }
+        map
+    }
+    val agentNamesById = remember(agentsAppearanceKey) {
+        state.agents.associate { it.id to it.name }
+    }
+    val rowActions = remember(repository, scope, haptics) {
+        HomeRowActionController(
+            onClickAgent = { agentId -> onOpenChatRef.value(agentId) },
+            onLongPressAgent = { agent, bounds ->
+                if (hapticsEnabledRef.value) {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                }
+                contextMenuRequest = HomeContextMenuRequest(
+                    agent = agent,
+                    anchorBoundsInWindow = bounds,
+                    fromPinnedTile = false
+                )
+            },
+            onSwipeOpenChange = { agentId, open ->
+                openSwipeAgentId = if (open) agentId else if (openSwipeAgentId == agentId) null else openSwipeAgentId
+            },
+            onToggleRead = { agent, groupKey ->
+                scope.launch {
+                    val makeUnread = !(groupKey == HomeGroupKey.UNREAD || agent.hasUnread || agent.unreadCount > 0)
+                    runCatching { repository.setAgentUnread(agent.id, makeUnread) }
+                        .onFailure { snackbarMessage = failMsg(isZhRef.value, it) }
+                }
+            },
+            onTogglePin = { agent ->
+                val wasPinned = agent.id in pinnedIdsSetRef.value
+                scope.launch {
+                    runCatching { repository.togglePinAgent(agent.id) }
+                        .onSuccess {
+                            snackbarMessage = if (wasPinned) zhEn(isZhRef.value, "已取消置顶", "Unpinned") else zhEn(isZhRef.value, "已置顶", "Pinned")
+                        }
+                        .onFailure { snackbarMessage = failMsg(isZhRef.value, it) }
+                }
+            },
+            onHide = { agent ->
+                scope.launch {
+                    runCatching { repository.hideAgent(agent.id) }
+                        .onSuccess { snackbarMessage = zhEn(isZhRef.value, "已隐藏 ${agent.name}", "${agent.name} hidden") }
+                        .onFailure { snackbarMessage = failMsg(isZhRef.value, it) }
+                }
+            },
+            onDelete = { agent -> deleteConfirmAgent = agent },
+            onPrewarm = { agentId -> repository.prewarmChat(agentId) }
+        )
     }
     LaunchedEffect(repository, isBackSwipePreview) {
         if (isBackSwipePreview) return@LaunchedEffect
@@ -522,26 +614,32 @@ fun HomeScreen(
     val hasBanners = state.needsModel || (state.diskPressure?.isActiveWarning == true)
 
     val isStatusGroupedMode = state.listArrangement == "lastMessage"
+    val hasExplicitBotGroups = state.hostSettings.sidebarSections.isNotEmpty()
     val (pinnedAgents, unpinnedFilteredAgents) = remember(filteredAgents, state.hostSettings.pinnedAgentIds) {
         partitionPinnedAndListAgents(filteredAgents, state.hostSettings.pinnedAgentIds)
     }
-    val grouped = remember(unpinnedFilteredAgents) {
-        TranscriptNormalizer.groupAgents(unpinnedFilteredAgents, emptyList())
+    val grouped = remember(isStatusGroupedMode, unpinnedFilteredAgents) {
+        if (isStatusGroupedMode) TranscriptNormalizer.groupAgents(unpinnedFilteredAgents, emptyList())
+        else GroupedAgents(emptyList(), emptyList(), emptyList(), emptyList())
     }
-    val flatAgents = remember(unpinnedFilteredAgents) {
-        TranscriptNormalizer.flatSortAgents(unpinnedFilteredAgents, emptyList())
+    val flatAgents = remember(isStatusGroupedMode, hasExplicitBotGroups, unpinnedFilteredAgents) {
+        if (!isStatusGroupedMode && !hasExplicitBotGroups) TranscriptNormalizer.flatSortAgents(unpinnedFilteredAgents, emptyList())
+        else emptyList()
     }
-    val botSections = remember(unpinnedFilteredAgents, state.hostSettings.sidebarSections, isZh, isFiltered) {
-        val built = TranscriptNormalizer.buildBotSections(
-            agents = unpinnedFilteredAgents,
-            pinnedIds = emptyList(),
-            sidebarSections = state.hostSettings.sidebarSections,
-            pinnedTitle = if (isZh) "置顶" else "Pinned",
-            otherTitle = if (isZh) "其他 Bot" else "All Bots"
-        ).filter { !it.isPinned }
-        if (isFiltered) built.filter { it.agents.isNotEmpty() } else built
+    val botSections = remember(isStatusGroupedMode, hasExplicitBotGroups, unpinnedFilteredAgents, state.hostSettings.sidebarSections, isZh, isFiltered) {
+        if (!isStatusGroupedMode && hasExplicitBotGroups) {
+            val built = TranscriptNormalizer.buildBotSections(
+                agents = unpinnedFilteredAgents,
+                pinnedIds = emptyList(),
+                sidebarSections = state.hostSettings.sidebarSections,
+                pinnedTitle = if (isZh) "置顶" else "Pinned",
+                otherTitle = if (isZh) "其他 Bot" else "All Bots"
+            ).filter { !it.isPinned }
+            if (isFiltered) built.filter { it.agents.isNotEmpty() } else built
+        } else {
+            emptyList()
+        }
     }
-    val hasExplicitBotGroups = state.hostSettings.sidebarSections.isNotEmpty()
 
     // Mirror displayed LazyColumn row indices -> HomeGroupKey? for accurate UnreadJumpOverlay
     val rowGroupKeys = remember(
@@ -594,13 +692,6 @@ fun HomeScreen(
             if (hiddenAgents.isNotEmpty() && !isFiltered) {
                 add(null) // HiddenChatsSectionRow
             }
-        }
-    }
-
-    val jumpTargets by remember(rowGroupKeys) {
-        derivedStateOf {
-            val visible = listState.layoutInfo.visibleItemsInfo.map { it.index }.toSet()
-            computeUnreadJumpTargets(rowGroupKeys, visible)
         }
     }
 
@@ -683,15 +774,15 @@ fun HomeScreen(
                 var overscrollViewportHeightPx by remember { mutableIntStateOf(0) }
                 val headerTopContentPx = with(density) { (headerTopInset + 4.dp).toPx() }
                 val overscrollOffset = remember { Animatable(0f) }
-                var rawPullPx by remember { mutableFloatStateOf(0f) }
+                val rawPullPxHolder = remember { FloatArray(1) }
                 var reboundJob by remember { mutableStateOf<Job?>(null) }
                 var lastSilentRefreshAtMs by remember { mutableLongStateOf(0L) }
                 var silentRefreshDetentFired by remember { mutableStateOf(false) }
 
                 fun releaseElasticOverscroll() {
-                    if (rawPullPx == 0f && overscrollOffset.value == 0f) return
+                    if (rawPullPxHolder[0] == 0f && overscrollOffset.value == 0f) return
                     val pulledDownPx = overscrollOffset.value
-                    rawPullPx = 0f
+                    rawPullPxHolder[0] = 0f
                     silentRefreshDetentFired = false
                     if (pulledDownPx >= silentRefreshThresholdPx) {
                         val now = System.currentTimeMillis()
@@ -713,18 +804,18 @@ fun HomeScreen(
                 val elasticNestedScroll = remember(maxOverscrollPx, resistancePx, silentRefreshThresholdPx, reducedMotion) {
                     object : NestedScrollConnection {
                         override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                            if (source != NestedScrollSource.UserInput || rawPullPx == 0f || available.y == 0f) {
+                            if (source != NestedScrollSource.UserInput || rawPullPxHolder[0] == 0f || available.y == 0f) {
                                 return Offset.Zero
                             }
                             // Only unwind active stretch when dragging back toward 0
-                            if ((rawPullPx > 0f && available.y < 0f) || (rawPullPx < 0f && available.y > 0f)) {
+                            if ((rawPullPxHolder[0] > 0f && available.y < 0f) || (rawPullPxHolder[0] < 0f && available.y > 0f)) {
                                 reboundJob?.cancel()
-                                val prevRaw = rawPullPx
+                                val prevRaw = rawPullPxHolder[0]
                                 val nextRaw = prevRaw + available.y
                                 val crossedZero = (prevRaw > 0f && nextRaw <= 0f) || (prevRaw < 0f && nextRaw >= 0f)
                                 val consumedY = if (crossedZero) -prevRaw else available.y
-                                rawPullPx = if (crossedZero) 0f else nextRaw
-                                val rubber = computeHomeElasticOverscrollPx(rawPullPx, maxOverscrollPx, resistancePx)
+                                rawPullPxHolder[0] = if (crossedZero) 0f else nextRaw
+                                val rubber = computeHomeElasticOverscrollPx(rawPullPxHolder[0], maxOverscrollPx, resistancePx)
                                 scope.launch { overscrollOffset.snapTo(rubber) }
                                 return Offset(0f, consumedY)
                             }
@@ -740,8 +831,8 @@ fun HomeScreen(
                                 return Offset.Zero
                             }
                             reboundJob?.cancel()
-                            rawPullPx += available.y
-                            val rubber = computeHomeElasticOverscrollPx(rawPullPx, maxOverscrollPx, resistancePx)
+                            rawPullPxHolder[0] += available.y
+                            val rubber = computeHomeElasticOverscrollPx(rawPullPxHolder[0], maxOverscrollPx, resistancePx)
                             if (rubber >= silentRefreshThresholdPx && !silentRefreshDetentFired) {
                                 silentRefreshDetentFired = true
                                 rbHaptics.tick()
@@ -753,7 +844,7 @@ fun HomeScreen(
                         }
 
                         override suspend fun onPreFling(available: Velocity): Velocity {
-                            if (rawPullPx != 0f || overscrollOffset.value != 0f) {
+                            if (rawPullPxHolder[0] != 0f || overscrollOffset.value != 0f) {
                                 releaseElasticOverscroll()
                                 return available
                             }
@@ -920,16 +1011,19 @@ fun HomeScreen(
                                             if (!collapsed) {
                                                 items(
                                                     items = itemsList,
-                                                    key = { "${groupKey.name}:${it.id}" },
+                                                    key = { "agent:${it.id}" },
                                                     contentType = { "agent_row" }
                                                 ) { agent ->
-                                                    val isPinned = agent.id in state.hostSettings.pinnedAgentIds
+                                                    val isPinned = agent.id in pinnedIdsSet
                                                     val draft = draftsByAgent[agent.id]
                                                     val outboxCount = state.outboxCountByAgent[agent.id] ?: 0
+                                                    val rowMembers = groupMembersByAgentId[agent.id] ?: emptyList()
+                                                    val lastAuthorName = if (agent.isGroup) agent.lastMessageAuthorId?.let { agentNamesById[it] } else null
                                                     HomeAgentRow(
                                                         agent = agent,
                                                         groupKey = groupKey,
-                                                        allAgents = state.agents,
+                                                        allAgents = rowMembers,
+                                                        lastAuthorNameOverride = lastAuthorName,
                                                         gatewayUrl = effectiveGatewayUrl,
                                                         isPinned = isPinned,
                                                         isMain = isMainBot(agent, state.mainAgentId),
@@ -938,45 +1032,8 @@ fun HomeScreen(
                                                         isOffline = state.isOffline,
                                                         timeZone = state.hostSettings.userTimeZone.takeIf { state.hostSettings.userTimeZoneOverride },
                                                         isSwipeOpen = openSwipeAgentId == agent.id,
-                                                        onSwipeOpenChange = { open ->
-                                                            openSwipeAgentId = if (open) agent.id else if (openSwipeAgentId == agent.id) null else openSwipeAgentId
-                                                        },
-                                                        onClick = { onOpenChat(agent.id) },
-                                                        onLongPressWithBounds = { bounds ->
-                                                            if (state.hapticsEnabled) {
-                                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                            }
-                                                            contextMenuRequest = HomeContextMenuRequest(
-                                                                agent = agent,
-                                                                anchorBoundsInWindow = bounds,
-                                                                fromPinnedTile = false
-                                                            )
-                                                        },
-                                                        onToggleRead = {
-                                                            scope.launch {
-                                                                val makeUnread = !(groupKey == HomeGroupKey.UNREAD || agent.hasUnread || agent.unreadCount > 0)
-                                                                runCatching { repository.setAgentUnread(agent.id, makeUnread) }
-                                                                    .onFailure { snackbarMessage = failMsg(isZh, it) }
-                                                            }
-                                                        },
-                                                        onTogglePin = {
-                                                            scope.launch {
-                                                                runCatching { repository.togglePinAgent(agent.id) }
-                                                                    .onSuccess {
-                                                                        snackbarMessage = if (isPinned) zhEn(isZh, "已取消置顶", "Unpinned") else zhEn(isZh, "已置顶", "Pinned")
-                                                                    }
-                                                                    .onFailure { snackbarMessage = failMsg(isZh, it) }
-                                                            }
-                                                        },
-                                                        onHide = {
-                                                            scope.launch {
-                                                                runCatching { repository.hideAgent(agent.id) }
-                                                                    .onSuccess { snackbarMessage = zhEn(isZh, "已隐藏 ${agent.name}", "${agent.name} hidden") }
-                                                                    .onFailure { snackbarMessage = failMsg(isZh, it) }
-                                                            }
-                                                        },
-                                                        onDelete = { deleteConfirmAgent = agent },
-                                                        onPrewarm = { repository.prewarmChat(agent.id) },
+                                                        rowActions = rowActions,
+                                                        isListScrolling = isListScrollingProvider,
                                                         modifier = if (itemAnimationsEnabled && !reducedMotion) {
                                                             Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
                                                         } else Modifier
@@ -1055,13 +1112,16 @@ fun HomeScreen(
                                                         contentType = { "agent_row" }
                                                     ) { agent ->
                                                         val groupKey = TranscriptNormalizer.classifyGroup(agent)
-                                                        val isPinned = agent.id in state.hostSettings.pinnedAgentIds
+                                                        val isPinned = agent.id in pinnedIdsSet
                                                         val draft = draftsByAgent[agent.id]
                                                         val outboxCount = state.outboxCountByAgent[agent.id] ?: 0
+                                                        val rowMembers = groupMembersByAgentId[agent.id] ?: emptyList()
+                                                        val lastAuthorName = if (agent.isGroup) agent.lastMessageAuthorId?.let { agentNamesById[it] } else null
                                                         HomeAgentRow(
                                                             agent = agent,
                                                             groupKey = groupKey,
-                                                            allAgents = state.agents,
+                                                            allAgents = rowMembers,
+                                                            lastAuthorNameOverride = lastAuthorName,
                                                             gatewayUrl = effectiveGatewayUrl,
                                                             isPinned = isPinned,
                                                             isMain = isMainBot(agent, state.mainAgentId),
@@ -1070,45 +1130,8 @@ fun HomeScreen(
                                                             isOffline = state.isOffline,
                                                             timeZone = state.hostSettings.userTimeZone.takeIf { state.hostSettings.userTimeZoneOverride },
                                                             isSwipeOpen = openSwipeAgentId == agent.id,
-                                                            onSwipeOpenChange = { open ->
-                                                                openSwipeAgentId = if (open) agent.id else if (openSwipeAgentId == agent.id) null else openSwipeAgentId
-                                                            },
-                                                            onClick = { onOpenChat(agent.id) },
-                                                            onLongPressWithBounds = { bounds ->
-                                                                if (state.hapticsEnabled) {
-                                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                                }
-                                                                contextMenuRequest = HomeContextMenuRequest(
-                                                                    agent = agent,
-                                                                    anchorBoundsInWindow = bounds,
-                                                                    fromPinnedTile = false
-                                                                )
-                                                            },
-                                                            onToggleRead = {
-                                                                scope.launch {
-                                                                    val makeUnread = !(groupKey == HomeGroupKey.UNREAD || agent.hasUnread || agent.unreadCount > 0)
-                                                                    runCatching { repository.setAgentUnread(agent.id, makeUnread) }
-                                                                        .onFailure { snackbarMessage = failMsg(isZh, it) }
-                                                                }
-                                                            },
-                                                            onTogglePin = {
-                                                                scope.launch {
-                                                                    runCatching { repository.togglePinAgent(agent.id) }
-                                                                        .onSuccess {
-                                                                            snackbarMessage = if (isPinned) zhEn(isZh, "已取消置顶", "Unpinned") else zhEn(isZh, "已置顶", "Pinned")
-                                                                        }
-                                                                        .onFailure { snackbarMessage = failMsg(isZh, it) }
-                                                                }
-                                                            },
-                                                            onHide = {
-                                                                scope.launch {
-                                                                    runCatching { repository.hideAgent(agent.id) }
-                                                                        .onSuccess { snackbarMessage = zhEn(isZh, "已隐藏 ${agent.name}", "${agent.name} hidden") }
-                                                                        .onFailure { snackbarMessage = failMsg(isZh, it) }
-                                                                }
-                                                            },
-                                                            onDelete = { deleteConfirmAgent = agent },
-                                                            onPrewarm = { repository.prewarmChat(agent.id) },
+                                                            rowActions = rowActions,
+                                                            isListScrolling = isListScrollingProvider,
                                                             modifier = if (itemAnimationsEnabled && !reducedMotion) {
                                                                 Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
                                                             } else Modifier
@@ -1124,13 +1147,16 @@ fun HomeScreen(
                                             contentType = { "agent_row" }
                                         ) { agent ->
                                             val groupKey = TranscriptNormalizer.classifyGroup(agent)
-                                            val isPinned = agent.id in state.hostSettings.pinnedAgentIds
+                                            val isPinned = agent.id in pinnedIdsSet
                                             val draft = draftsByAgent[agent.id]
                                             val outboxCount = state.outboxCountByAgent[agent.id] ?: 0
+                                            val rowMembers = groupMembersByAgentId[agent.id] ?: emptyList()
+                                            val lastAuthorName = if (agent.isGroup) agent.lastMessageAuthorId?.let { agentNamesById[it] } else null
                                             HomeAgentRow(
                                                 agent = agent,
                                                 groupKey = groupKey,
-                                                allAgents = state.agents,
+                                                allAgents = rowMembers,
+                                                lastAuthorNameOverride = lastAuthorName,
                                                 gatewayUrl = effectiveGatewayUrl,
                                                 isPinned = isPinned,
                                                 isMain = isMainBot(agent, state.mainAgentId),
@@ -1139,45 +1165,8 @@ fun HomeScreen(
                                                 isOffline = state.isOffline,
                                                 timeZone = state.hostSettings.userTimeZone.takeIf { state.hostSettings.userTimeZoneOverride },
                                                 isSwipeOpen = openSwipeAgentId == agent.id,
-                                                onSwipeOpenChange = { open ->
-                                                    openSwipeAgentId = if (open) agent.id else if (openSwipeAgentId == agent.id) null else openSwipeAgentId
-                                                },
-                                                onClick = { onOpenChat(agent.id) },
-                                                onLongPressWithBounds = { bounds ->
-                                                    if (state.hapticsEnabled) {
-                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    }
-                                                    contextMenuRequest = HomeContextMenuRequest(
-                                                        agent = agent,
-                                                        anchorBoundsInWindow = bounds,
-                                                        fromPinnedTile = false
-                                                    )
-                                                },
-                                                onToggleRead = {
-                                                    scope.launch {
-                                                        val makeUnread = !(groupKey == HomeGroupKey.UNREAD || agent.hasUnread || agent.unreadCount > 0)
-                                                        runCatching { repository.setAgentUnread(agent.id, makeUnread) }
-                                                            .onFailure { snackbarMessage = failMsg(isZh, it) }
-                                                    }
-                                                },
-                                                onTogglePin = {
-                                                    scope.launch {
-                                                        runCatching { repository.togglePinAgent(agent.id) }
-                                                            .onSuccess {
-                                                                snackbarMessage = if (isPinned) zhEn(isZh, "已取消置顶", "Unpinned") else zhEn(isZh, "已置顶", "Pinned")
-                                                            }
-                                                            .onFailure { snackbarMessage = failMsg(isZh, it) }
-                                                    }
-                                                },
-                                                onHide = {
-                                                    scope.launch {
-                                                        runCatching { repository.hideAgent(agent.id) }
-                                                            .onSuccess { snackbarMessage = zhEn(isZh, "已隐藏 ${agent.name}", "${agent.name} hidden") }
-                                                            .onFailure { snackbarMessage = failMsg(isZh, it) }
-                                                    }
-                                                },
-                                                onDelete = { deleteConfirmAgent = agent },
-                                                onPrewarm = { repository.prewarmChat(agent.id) },
+                                                rowActions = rowActions,
+                                                isListScrolling = isListScrollingProvider,
                                                 modifier = if (itemAnimationsEnabled && !reducedMotion) {
                                                     Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
                                                 } else Modifier
@@ -1196,10 +1185,10 @@ fun HomeScreen(
                                 }
                                 }
 
-                                // Floating offscreen unread/attention jump pills
-                                UnreadJumpOverlay(
-                                    aboveTarget = jumpTargets.first,
-                                    belowTarget = jumpTargets.second,
+                                // Floating offscreen unread/attention jump pills (isolated scope so LazyColumn never recomposes on scroll)
+                                HomeUnreadJumpPillsOverlay(
+                                    listState = listState,
+                                    rowGroupKeys = rowGroupKeys,
                                     topPadding = headerTopInset + updateBannerTopSpace + 6.dp,
                                     bottomPadding = bottomInset + 6.dp,
                                     onJump = { idx ->
@@ -1216,20 +1205,21 @@ fun HomeScreen(
                 }
 
                 // Subtle top PaperFade gradient (transparent floating header — trimmed so cards stay crisp)
+                val topFadeBrush = remember(colors.bgPaper) {
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            colors.bgPaper.copy(alpha = 0.94f),
+                            colors.bgPaper.copy(alpha = 0.58f),
+                            Color.Transparent
+                        )
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
                         .height(headerTopInset + 10.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(
-                                    colors.bgPaper.copy(alpha = 0.94f),
-                                    colors.bgPaper.copy(alpha = 0.58f),
-                                    Color.Transparent
-                                )
-                            )
-                        )
+                        .background(topFadeBrush)
                 )
 
                 // Transparent Floating Top Bar (Avatar left; Failures/Bell/Plus right)
@@ -1296,21 +1286,22 @@ fun HomeScreen(
                 }
 
                 // Subtle bottom ScrollEdgeFade gradient behind floating bar
+                val bottomFadeBrush = remember(colors.bgPaper) {
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            colors.bgPaper.copy(alpha = 0.72f),
+                            colors.bgPaper.copy(alpha = 0.96f),
+                            colors.bgPaper
+                        )
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .height(bottomInset + 4.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(
-                                    Color.Transparent,
-                                    colors.bgPaper.copy(alpha = 0.72f),
-                                    colors.bgPaper.copy(alpha = 0.96f),
-                                    colors.bgPaper
-                                )
-                            )
-                        )
+                        .background(bottomFadeBrush)
                 )
 
                 // Opaque floating Update Ready/Available card cleanly below TopBar (never washed out by PaperFade)
@@ -1367,7 +1358,9 @@ fun HomeScreen(
                 }
 
                 // Bottom floating bar (Connectors 4-squares+ button + Search pill)
-                val isAdminRole = Storage.getAccountRole(context).equals("admin", ignoreCase = true)
+                val isAdminRole = remember(context) {
+                    Storage.getAccountRole(context).equals("admin", ignoreCase = true)
+                }
                 HomeFloatingBottomBar(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -2078,9 +2071,11 @@ private fun HomeTopBar(
                         .padding(2.dp)
                         .clip(CircleShape)
                 ) {
+                    val deviceId = remember(context) { Storage.getDeviceId(context) ?: "user" }
+                    val fallbackDisplayName = remember(context) { Storage.getAccountDisplayName(context) ?: "Me" }
                     SingleAvatarCore(
-                        id = Storage.getDeviceId(context) ?: "user",
-                        name = state.profile.displayName.ifBlank { Storage.getAccountDisplayName(context) ?: "Me" },
+                        id = deviceId,
+                        name = state.profile.displayName.ifBlank { fallbackDisplayName },
                         avatarUrl = profileUrl,
                         size = RokBotSize.circleButton - 4.dp
                     )
@@ -3057,7 +3052,7 @@ private fun PinnedStrip(
                             .offset { animatedOffset }
                             .width(slotWidthDp)
                             .height(tileHeightDp)
-                            .onGloballyPositioned { coordsRef[0] = it }
+                            .onPlaced { coordsRef[0] = it }
                             .rokBotPressScale(pressedScale = 0.96f, interactionSource = tileInteraction)
                             .clip(SquircleShape(18.dp))
                             .combinedClickable(
@@ -3238,10 +3233,57 @@ private fun ActivityLabel(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
+private fun BoxScope.HomeUnreadJumpPillsOverlay(
+    listState: LazyListState,
+    rowGroupKeys: List<HomeGroupKey?>,
+    topPadding: Dp,
+    bottomPadding: Dp,
+    onJump: (Int) -> Unit
+) {
+    val jumpTargets by remember(rowGroupKeys, listState) {
+        derivedStateOf {
+            val visibleItems = listState.layoutInfo.visibleItemsInfo
+            if (visibleItems.isEmpty() || rowGroupKeys.isEmpty()) {
+                null to null
+            } else {
+                var minIdx = Int.MAX_VALUE
+                var maxIdx = Int.MIN_VALUE
+                for (info in visibleItems) {
+                    val idx = info.index
+                    if (idx < minIdx) minIdx = idx
+                    if (idx > maxIdx) maxIdx = idx
+                }
+                computeUnreadJumpTargetsByRange(rowGroupKeys, minIdx, maxIdx)
+            }
+        }
+    }
+    UnreadJumpOverlay(
+        aboveTarget = jumpTargets.first,
+        belowTarget = jumpTargets.second,
+        topPadding = topPadding,
+        bottomPadding = bottomPadding,
+        onJump = onJump
+    )
+}
+
+@Stable
+private class HomeRowActionController(
+    val onClickAgent: (String) -> Unit,
+    val onLongPressAgent: (AgentSummary, Rect) -> Unit,
+    val onSwipeOpenChange: (String, Boolean) -> Unit,
+    val onToggleRead: (AgentSummary, HomeGroupKey) -> Unit,
+    val onTogglePin: (AgentSummary) -> Unit,
+    val onHide: (AgentSummary) -> Unit,
+    val onDelete: (AgentSummary) -> Unit,
+    val onPrewarm: (String) -> Unit
+)
+
+@Composable
 private fun HomeAgentRow(
     agent: AgentSummary,
     groupKey: HomeGroupKey,
     allAgents: List<AgentSummary>,
+    lastAuthorNameOverride: String? = null,
     gatewayUrl: String?,
     isPinned: Boolean,
     isMain: Boolean = false,
@@ -3250,16 +3292,18 @@ private fun HomeAgentRow(
     isOffline: Boolean,
     timeZone: String?,
     isSwipeOpen: Boolean,
-    onSwipeOpenChange: (Boolean) -> Unit,
-    onClick: () -> Unit,
-    onLongPressWithBounds: (Rect) -> Unit,
-    onToggleRead: () -> Unit,
-    onTogglePin: () -> Unit,
-    onHide: () -> Unit,
-    @Suppress("UNUSED_PARAMETER") onDelete: () -> Unit,
-    onPrewarm: () -> Unit = {},
+    rowActions: HomeRowActionController,
+    isListScrolling: () -> Boolean = { false },
     modifier: Modifier = Modifier
 ) {
+    val onSwipeOpenChange: (Boolean) -> Unit = remember(rowActions, agent.id) { { open -> rowActions.onSwipeOpenChange(agent.id, open) } }
+    val onClick: () -> Unit = remember(rowActions, agent.id) { { rowActions.onClickAgent(agent.id) } }
+    val onLongPressWithBounds: (Rect) -> Unit = remember(rowActions, agent) { { bounds -> rowActions.onLongPressAgent(agent, bounds) } }
+    val onToggleRead: () -> Unit = remember(rowActions, agent, groupKey) { { rowActions.onToggleRead(agent, groupKey) } }
+    val onTogglePin: () -> Unit = remember(rowActions, agent) { { rowActions.onTogglePin(agent) } }
+    val onHide: () -> Unit = remember(rowActions, agent) { { rowActions.onHide(agent) } }
+    @Suppress("UNUSED_VARIABLE") val onDelete: () -> Unit = remember(rowActions, agent) { { rowActions.onDelete(agent) } }
+    val onPrewarm: () -> Unit = remember(rowActions, agent.id) { { rowActions.onPrewarm(agent.id) } }
     val colors = RokBotPalette
     val isZh = LocalIsChinese.current
     val rowHeightDp = 80.dp
@@ -3542,7 +3586,10 @@ private fun HomeAgentRow(
         LaunchedEffect(rowInteraction, agent.id) {
             rowInteraction.interactions.collect { interaction ->
                 if (interaction is PressInteraction.Press) {
-                    onPrewarm()
+                    delay(150L)
+                    if (!isListScrolling()) {
+                        onPrewarm()
+                    }
                 }
             }
         }
@@ -3551,7 +3598,7 @@ private fun HomeAgentRow(
                 .fillMaxWidth()
                 .height(rowHeightDp)
                 .offset { IntOffset(offsetX.value.roundToInt(), 0) }
-                .onGloballyPositioned { coordsRef[0] = it }
+                .onPlaced { coordsRef[0] = it }
                 .rokBotPressScale(pressedScale = 0.985f, interactionSource = rowInteraction)
                 .background(colors.bgPaper)
                 .combinedClickable(
@@ -3671,9 +3718,10 @@ private fun HomeAgentRow(
                         )
                     } else {
                         val lastAuthorId = if (agent.isGroup) agent.lastMessageAuthorId else null
-                        val lastAuthorName = remember(lastAuthorId, allAgents) {
+                        val fallbackAuthorName = remember(lastAuthorId, allAgents) {
                             if (lastAuthorId != null) allAgents.find { it.id == lastAuthorId }?.name else null
                         }
+                        val lastAuthorName = lastAuthorNameOverride ?: fallbackAuthorName
                         val parsedPreview = remember(
                             agent.id, groupKey, agent.pendingAction, agent.lastMessagePreview,
                             agent.lastEntry, agent.title, agent.description, isZh
@@ -3793,6 +3841,8 @@ private fun HomeAgentRow(
     }
 }
 
+private val richPreviewAnnotatedCache = android.util.LruCache<String, AnnotatedString>(256)
+
 private fun buildRichPreviewAnnotatedString(
     raw: String,
     baseColor: Color,
@@ -3800,9 +3850,12 @@ private fun buildRichPreviewAnnotatedString(
     codeBg: Color,
     alreadyNormalized: Boolean = false
 ): AnnotatedString {
+    val cacheKey = "${if (alreadyNormalized) '1' else '0'}|${baseColor.value}|${strongColor.value}|${codeBg.value}|$raw"
+    synchronized(richPreviewAnnotatedCache) {
+        richPreviewAnnotatedCache.get(cacheKey)?.let { return it }
+    }
     val tokens = TranscriptNormalizer.parseInlineRichTokens(raw, alreadyNormalized = alreadyNormalized)
-    if (tokens.isEmpty()) return AnnotatedString(raw.replace('\n', ' '))
-    return buildAnnotatedString {
+    val built = if (tokens.isEmpty()) AnnotatedString(raw.replace('\n', ' ')) else buildAnnotatedString {
         tokens.forEach { tok ->
             when (tok.kind) {
                 TranscriptNormalizer.RichPreviewSpanKind.TEXT ->
@@ -3824,6 +3877,10 @@ private fun buildRichPreviewAnnotatedString(
             }
         }
     }
+    synchronized(richPreviewAnnotatedCache) {
+        richPreviewAnnotatedCache.put(cacheKey, built)
+    }
+    return built
 }
 
 private fun buildAgentPreview(

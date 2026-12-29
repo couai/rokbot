@@ -23,9 +23,9 @@ afterEach(async () => {
 });
 
 function startMockOpenAi(
-  handler: (body: { messages: Array<{ role: string; content: unknown }> }, callIndex: number) => {
-    text: string;
-  },
+  handler: (body: { messages: Array<{ role: string; content: unknown }> }, callIndex: number) =>
+    | { text: string }
+    | Promise<{ text: string }>,
 ) {
   let count = 0;
   return new Promise<{
@@ -42,7 +42,8 @@ function startMockOpenAi(
           messages: Array<{ role: string; content: unknown }>;
         };
         calls.push(body);
-        const reply = handler(body, ++count);
+        const reply = await handler(body, ++count);
+        if (res.destroyed || res.writableEnded) return;
         res.writeHead(200, {
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache',
@@ -244,35 +245,77 @@ describe('Restart turn continuity & dangling tool-call repair', () => {
       .toBe(kind === 'deferred' ? 'deferred' : 'intent');
   });
 
-  it('keeps admitted work durable across a second restart inside the recovery timer', async () => {
+  it('resumes first admitted recovery immediately and backs off repeated rapid restarts inside the recovery timer', async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-restart-timer-'));
     tmpDirs.push(dataDir);
-    const mock = await startMockOpenAi(() => ({ text: 'Delivered once' }));
+    let releaseFirst!: () => void;
+    const holdFirst = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const mock = await startMockOpenAi(async (_body, callIndex) => {
+      if (callIndex === 1) {
+        await holdFirst;
+        return { text: 'Interrupted attempt' };
+      }
+      return { text: 'Delivered once' };
+    });
     const boot = (recoveryResumeDelayMs: number) => {
       const host = createHostServer({ dataDir, port: 0, forceDemoLlm: false, recoveryResumeDelayMs });
       servers.push(host);
       return host;
     };
-    const first = boot(5000);
-    const admin = first.auth.setupFirstRun({ username: 'admin', password: 'password123' });
-    configureMockModel(first, mock.url);
-    await first.start(false);
-    const pending = first.kernel.pendingWorkLedger.stageAdmittedTurn('main', admin.id, 'Finish this', Date.now());
-    pending.commit();
-    await first.stop();
-    servers.pop();
-    const second = boot(5000);
-    await second.start(true);
-    expect(second.db.getJsonScope<{pending: unknown[]}>(PENDING_WORK_SCOPE, { pending: [] }).pending).toHaveLength(1);
-    await second.stop();
-    servers.pop();
-    const third = boot(10);
-    await third.start(true);
-    await waitFor(() => mock.calls.length >= 1);
-    await third.kernel.drainAgent('main');
-    expect(mock.calls).toHaveLength(1);
-    expect(JSON.stringify(mock.calls)).toContain('Finish this');
-    expect(third.db.getJsonScope<{pending: unknown[]}>(PENDING_WORK_SCOPE, { pending: [] }).pending).toHaveLength(0);
+    const readPending = (host: HostServer) =>
+      host.db.getJsonScope<{ pending: Array<{ resumeAttempts?: number; admitted?: boolean }> }>(
+        PENDING_WORK_SCOPE,
+        { pending: [] },
+      ).pending;
+
+    try {
+      const first = boot(5000);
+      const admin = first.auth.setupFirstRun({ username: 'admin', password: 'password123' });
+      configureMockModel(first, mock.url);
+      await first.start(false);
+      const pending = first.kernel.pendingWorkLedger.stageAdmittedTurn('main', admin.id, 'Finish this', Date.now());
+      pending.commit();
+      await first.stop();
+      servers.pop();
+
+      // First recovery after crash (resumeAttempts === 0) fires immediately despite the 5s timer.
+      const startedAt = Date.now();
+      const second = boot(5000);
+      await second.start(true);
+      await waitFor(() => mock.calls.length === 1, 2000);
+      expect(Date.now() - startedAt).toBeLessThan(2000);
+      const afterFirstRecovery = readPending(second);
+      expect(afterFirstRecovery).toHaveLength(1);
+      expect(afterFirstRecovery[0]?.resumeAttempts).toBe(1);
+      expect(afterFirstRecovery[0]?.admitted).toBe(true);
+      await second.stop();
+      servers.pop();
+
+      // Three rapid restarts inside the grace window must keep waiting and never burn retry budget.
+      for (let i = 0; i < 3; i++) {
+        const rapid = boot(5000);
+        await rapid.start(true);
+        await new Promise((r) => setTimeout(r, 80));
+        expect(mock.calls).toHaveLength(1);
+        const retained = readPending(rapid);
+        expect(retained).toHaveLength(1);
+        expect(retained[0]?.resumeAttempts).toBe(1);
+        expect(retained[0]?.admitted).toBe(true);
+        await rapid.stop();
+        servers.pop();
+      }
+
+      // Once a boot survives past the recovery delay, the pending obligation finishes cleanly.
+      const finalBoot = boot(10);
+      await finalBoot.start(true);
+      await waitFor(() => mock.calls.length >= 2);
+      await finalBoot.kernel.drainAgent('main');
+      expect(mock.calls).toHaveLength(2);
+      expect(JSON.stringify(mock.calls[1])).toContain('Finish this');
+      expect(readPending(finalBoot)).toHaveLength(0);
+    } finally {
+      releaseFirst();
+    }
   });
 
   it('skips auto-resume when resumeAttempts reached DEFAULT_MAX_RESUME_ATTEMPTS (crash-loop guard)', async () => {

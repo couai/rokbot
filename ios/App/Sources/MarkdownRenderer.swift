@@ -106,11 +106,78 @@ enum MarkdownInlineAttributedBuilder {
         }
     }
 
-    private static let cache: NSCache<NSString, AttributedBox> = {
+    nonisolated(unsafe) private static let cache: NSCache<NSString, AttributedBox> = {
         let c = NSCache<NSString, AttributedBox>()
         c.countLimit = 2000
         return c
     }()
+
+    nonisolated static func prewarm(texts: [String], isDark: Bool, fontSize: CGFloat, isChinese: Bool, maxItems: Int = 40) {
+        guard !texts.isEmpty else { return }
+        let p = RokBotPalette.forScheme(isDark ? .dark : .light)
+        for raw in texts.prefix(maxItems) {
+            guard !raw.isEmpty, raw.count <= 12_000 else { continue }
+            let segments = MarkdownBlockParser.segmentBlocks(from: raw, cacheable: true)
+            for seg in segments {
+                guard case .prose(_, let blocks) = seg else { continue }
+                for block in blocks {
+                    switch block {
+                    case .paragraph(_, let text), .quote(_, let text):
+                        guard !text.isEmpty, text.count <= 6_000, !text.contains("@") else { continue }
+                        let key = "\(isDark ? 1 : 0)|\(Int(fontSize * 10))|0||\(text.count):\(MarkdownBlockParser.fastHash64(text))" as NSString
+                        if cache.object(forKey: key) != nil { continue }
+                        let built = buildInlineCore(markdown: text, palette: p, fontSize: fontSize, isChinese: isChinese)
+                        cache.setObject(AttributedBox(source: text, value: built), forKey: key)
+                    case .code(_, let lang, let code, let isUnclosed):
+                        guard !isUnclosed, !code.isEmpty, code.count <= 12_000 else { continue }
+                        _ = highlightWithCleanroomTokenizer(code: code, lang: lang, palette: p)
+                    default:
+                        continue
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated private static func buildInlineCore(
+        markdown: String,
+        palette p: RokBotPalette,
+        fontSize: CGFloat,
+        isChinese: Bool
+    ) -> AttributedString {
+        let mathSegments = InlineMathParser.splitSegments(markdown)
+        var combined = AttributedString()
+        for seg in mathSegments {
+            if seg.isMath {
+                var mathAttr = AttributedString(LatexMathPrettyFormatter.format(seg.text))
+                mathAttr.font = .system(size: fontSize, weight: .medium, design: .serif).italic()
+                mathAttr.foregroundColor = p.textPrimary
+                combined.append(mathAttr)
+            } else {
+                let processed = linkifyPluginPaths(in: seg.text, isChinese: isChinese)
+                var attr: AttributedString
+                if let parsed = try? AttributedString(
+                    markdown: processed,
+                    options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+                ) {
+                    attr = parsed
+                } else {
+                    attr = AttributedString(processed)
+                }
+                for run in attr.runs {
+                    if run.inlinePresentationIntent?.contains(.code) == true {
+                        attr[run.range].font = .system(size: fontSize * 0.93, design: .monospaced)
+                        attr[run.range].foregroundColor = p.textPrimary
+                    }
+                }
+                if seg.text.contains("://") {
+                    attr = autolinkBareHttpUrls(in: attr)
+                }
+                combined.append(attr)
+            }
+        }
+        return combined
+    }
 
     private static var lastKnownBotsKey: String = ""
     private static var cachedSortedBots: [AgentSummary] = []
@@ -157,37 +224,13 @@ enum MarkdownInlineAttributedBuilder {
         }
 
         let mathSegments = InlineMathParser.splitSegments(markdown)
-        var combined = AttributedString()
-
-        for seg in mathSegments {
-            if seg.isMath {
-                var mathAttr = AttributedString(LatexMathPrettyFormatter.format(seg.text))
-                mathAttr.font = .system(size: fontSize, weight: .medium, design: .serif).italic()
-                mathAttr.foregroundColor = p.textPrimary
-                combined.append(mathAttr)
-            } else {
-                let processed = linkifyPluginPaths(in: seg.text, isChinese: L10n.isChinese)
-                var attr: AttributedString
-                if let parsed = try? AttributedString(
-                    markdown: processed,
-                    options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-                ) {
-                    attr = parsed
-                } else {
-                    attr = AttributedString(processed)
-                }
-                for run in attr.runs {
-                    if run.inlinePresentationIntent?.contains(.code) == true {
-                        attr[run.range].font = .system(size: fontSize * 0.93, design: .monospaced)
-                        attr[run.range].foregroundColor = p.textPrimary
-                    }
-                }
-                if seg.text.contains("://") {
-                    attr = autolinkBareHttpUrls(in: attr)
-                }
-                combined.append(attr)
-            }
-        }
+        var combined = buildInlineCore(
+            markdown: markdown,
+            palette: p,
+            fontSize: fontSize,
+            isChinese: L10n.isChinese
+        )
+        _ = mathSegments
 
         if !sortedBotsList.isEmpty {
             combined = InlineBotMentionHelper.applyBotMentions(
@@ -212,15 +255,15 @@ enum MarkdownInlineAttributedBuilder {
         return combined
     }
 
-    private static let pluginPathRegex: NSRegularExpression? = try? NSRegularExpression(
+    nonisolated private static let pluginPathRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"`(/(?:plugins|plugin-ui)/[A-Za-z0-9._-]+(?:/[^\s`]+)?|/local/plugins/[A-Za-z0-9._-]+/ui(?:/[^\s`]+)?)`|(?<![A-Za-z0-9_/\(\[`=])(/(?:plugins|plugin-ui)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*[A-Za-z0-9/_~%-])?|/local/plugins/[A-Za-z0-9._-]+/ui(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*[A-Za-z0-9/_~%-])?)"#
     )
 
-    private static let pluginConvRegex: NSRegularExpression? = try? NSRegularExpression(
+    nonisolated private static let pluginConvRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"/c/([A-Za-z0-9_-]{6,})"#
     )
 
-    static func formatFriendlyPluginLabel(for rawPath: String, isChinese: Bool) -> String {
+    nonisolated static func formatFriendlyPluginLabel(for rawPath: String, isChinese: Bool) -> String {
         let segs = rawPath.split(separator: "/").map(String.init)
         let pluginId: String = {
             if segs.count >= 2 && (segs[0] == "plugins" || segs[0] == "plugin-ui") { return segs[1] }
@@ -242,7 +285,7 @@ enum MarkdownInlineAttributedBuilder {
         return base
     }
 
-    static func linkifyPluginPaths(in text: String, isChinese: Bool) -> String {
+    nonisolated static func linkifyPluginPaths(in text: String, isChinese: Bool) -> String {
         guard text.contains("/plugins/") || text.contains("/plugin-ui/") || text.contains("/local/plugins/"),
               let regex = pluginPathRegex else {
             return text
@@ -280,11 +323,11 @@ enum MarkdownInlineAttributedBuilder {
         return out
     }
 
-    private static let bareUrlDetector: NSDataDetector? = try? NSDataDetector(
+    nonisolated(unsafe) private static let bareUrlDetector: NSDataDetector? = try? NSDataDetector(
         types: NSTextCheckingResult.CheckingType.link.rawValue
     )
 
-    private static func autolinkBareHttpUrls(in input: AttributedString) -> AttributedString {
+    nonisolated private static func autolinkBareHttpUrls(in input: AttributedString) -> AttributedString {
         guard let detector = bareUrlDetector else { return input }
         var result = input
         var updates: [(Range<String.Index>, URL)] = []
@@ -684,15 +727,24 @@ final class InlineLinkFaviconStore {
     }
 
     func seed(urlString: String, rawFavicon: String?) {
+        let scale = max(2.0, UIScreen.main.scale)
         guard let rawFavicon, !rawFavicon.isEmpty,
               let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
               let origin = Self.originKey(for: url),
-              cache.object(forKey: origin as NSString) == nil,
-              let decoded = DataURLImageDecoder.decode(rawFavicon),
-              decoded.size.width > 0, decoded.size.height > 0 else { return }
-        let icon = Self.renderRoundedIcon(decoded)
-        cache.setObject(icon, forKey: origin as NSString)
+              cache.object(forKey: origin as NSString) == nil else { return }
         failedOrigins.removeValue(forKey: origin)
+        Task.detached(priority: .utility) { [origin, rawFavicon, scale] in
+            guard let decoded = DataURLImageDecoder.decode(rawFavicon),
+                  decoded.size.width > 0, decoded.size.height > 0 else { return }
+            let icon = Self.renderRoundedIcon(decoded, scale: scale)
+            await MainActor.run {
+                let store = InlineLinkFaviconStore.shared
+                if store.cache.object(forKey: origin as NSString) == nil {
+                    store.cache.setObject(icon, forKey: origin as NSString)
+                    store.failedOrigins.removeValue(forKey: origin)
+                }
+            }
+        }
     }
 
     func prefetchAndNotify(urls: [URL]) async -> Bool {
@@ -719,8 +771,9 @@ final class InlineLinkFaviconStore {
             if allowHostFallback != nil {
                 activeHostFetches += 1
             }
-            let task = Task.detached(priority: .utility) { [origin, pageUrl = url, allowHostFallback] in
-                await Self.fetchFaviconImage(origin: origin, pageUrl: pageUrl, hostFetcher: allowHostFallback)
+            let scale = max(2.0, UIScreen.main.scale)
+            let task = Task.detached(priority: .utility) { [origin, pageUrl = url, allowHostFallback, scale] in
+                await Self.fetchFaviconImage(origin: origin, pageUrl: pageUrl, scale: scale, hostFetcher: allowHostFallback)
             }
             inflightTasks[origin] = task
             let icon = await task.value
@@ -749,10 +802,10 @@ final class InlineLinkFaviconStore {
         return "\(scheme)://\(host)\(port)"
     }
 
-    private static func renderRoundedIcon(_ raw: UIImage) -> UIImage {
+    nonisolated private static func renderRoundedIcon(_ raw: UIImage, scale: CGFloat) -> UIImage {
         let target = CGSize(width: 14, height: 14)
         let format = UIGraphicsImageRendererFormat()
-        format.scale = max(2.0, UIScreen.main.scale)
+        format.scale = max(2.0, scale)
         format.opaque = false
         let renderer = UIGraphicsImageRenderer(size: target, format: format)
         return renderer.image { _ in
@@ -764,43 +817,41 @@ final class InlineLinkFaviconStore {
     nonisolated private static func fetchFaviconImage(
         origin: String,
         pageUrl: URL,
+        scale: CGFloat,
         hostFetcher: (@Sendable (String) async -> String?)?
     ) async -> UIImage? {
         let defaultIco = "\(origin)/favicon.ico"
         if let icoUrl = URL(string: defaultIco),
-           let img = await downloadIcon(from: icoUrl) {
+           let img = await downloadIcon(from: icoUrl, scale: scale) {
             return img
         }
         let headCandidates = await extractIconUrlsFromHead(pageUrl: pageUrl)
         for candidate in headCandidates.prefix(4) {
             if candidate.absoluteString.caseInsensitiveCompare(defaultIco) == .orderedSame { continue }
-            if let img = await downloadIcon(from: candidate) {
+            if let img = await downloadIcon(from: candidate, scale: scale) {
                 return img
             }
         }
         if let touchUrl = URL(string: "\(origin)/apple-touch-icon.png"),
-           let img = await downloadIcon(from: touchUrl) {
+           let img = await downloadIcon(from: touchUrl, scale: scale) {
             return img
         }
         if let pngUrl = URL(string: "\(origin)/favicon.png"),
-           let img = await downloadIcon(from: pngUrl) {
+           let img = await downloadIcon(from: pngUrl, scale: scale) {
             return img
         }
         if let hostFetcher,
            let fallbackRaw = await hostFetcher(pageUrl.absoluteString)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !fallbackRaw.isEmpty {
             if fallbackRaw.lowercased().hasPrefix("data:") {
-                if let img = await MainActor.run(body: { () -> UIImage? in
-                    guard let decoded = DataURLImageDecoder.decode(fallbackRaw),
-                          decoded.size.width > 0, decoded.size.height > 0 else { return nil }
-                    return renderRoundedIcon(decoded)
-                }) {
-                    return img
+                if let decoded = DataURLImageDecoder.decode(fallbackRaw),
+                   decoded.size.width > 0, decoded.size.height > 0 {
+                    return renderRoundedIcon(decoded, scale: scale)
                 }
             } else if let remoteUrl = URL(string: fallbackRaw),
                       let scheme = remoteUrl.scheme?.lowercased(),
                       scheme == "http" || scheme == "https",
-                      let img = await downloadIcon(from: remoteUrl) {
+                      let img = await downloadIcon(from: remoteUrl, scale: scale) {
                 return img
             }
         }
@@ -820,7 +871,7 @@ final class InlineLinkFaviconStore {
         return prefix.hasPrefix("<svg") || prefix.hasPrefix("<?xml") || prefix.hasPrefix("<!doctype") || prefix.hasPrefix("<html")
     }
 
-    nonisolated private static func downloadIcon(from url: URL) async -> UIImage? {
+    nonisolated private static func downloadIcon(from url: URL, scale: CGFloat) async -> UIImage? {
         var req = URLRequest(url: url, timeoutInterval: 6.0)
         req.setValue(safariUserAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("image/png,image/webp,image/jpeg,image/gif,image/x-icon,image/vnd.microsoft.icon,*/*;q=0.5", forHTTPHeaderField: "Accept")
@@ -836,9 +887,7 @@ final class InlineLinkFaviconStore {
             return nil
         }
         guard let raw = UIImage(data: data), raw.size.width > 0, raw.size.height > 0 else { return nil }
-        return await MainActor.run {
-            renderRoundedIcon(raw)
-        }
+        return renderRoundedIcon(raw, scale: scale)
     }
 
     nonisolated private static func extractIconUrlsFromHead(pageUrl: URL) async -> [URL] {
@@ -914,7 +963,7 @@ private struct InlineLinkRichText: View {
         }()
 
         combined
-            .task(id: "\(urls.map(\.absoluteString).joined(separator: "|"))#\(cachedCountAtRender)") {
+            .task(id: urls.map(\.absoluteString).joined(separator: "|")) {
                 await ChatScrollActivityMonitor.shared.waitUntilScrollSettles(settleNs: 180_000_000)
                 guard !Task.isCancelled else { return }
                 let fetched = await store.prefetchAndNotify(urls: urls)

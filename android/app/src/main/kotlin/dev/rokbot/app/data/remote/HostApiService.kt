@@ -1664,7 +1664,9 @@ class HostApiService(
         lastEntryId: String? = null,
         locale: String? = null,
         prefetch: Boolean = false,
-        quotes: List<Pair<String, String>> = emptyList()
+        quotes: List<Pair<String, String>> = emptyList(),
+        refresh: Boolean = false,
+        excludeSuggestions: List<String> = emptyList()
     ): SuggestionsResponse {
         return postJson(
             "/local/suggestions",
@@ -1673,6 +1675,12 @@ class HostApiService(
                 if (!lastEntryId.isNullOrBlank()) put("lastEntryId", lastEntryId)
                 if (!locale.isNullOrBlank()) put("locale", locale)
                 if (prefetch) put("prefetch", true)
+                if (refresh) put("refresh", true)
+                if (excludeSuggestions.isNotEmpty()) {
+                    putJsonArray("excludeSuggestions") {
+                        excludeSuggestions.forEach { add(it) }
+                    }
+                }
                 if (quotes.isNotEmpty()) {
                     putJsonArray("quotes") {
                         quotes.forEach { (id, text) ->
@@ -1694,7 +1702,8 @@ class HostApiService(
         aiEnabled: Boolean? = null,
         completionEnabled: Boolean? = null,
         learningEnabled: Boolean? = null,
-        localCompletionEnabled: Boolean? = null
+        localCompletionEnabled: Boolean? = null,
+        displayStyle: String? = null
     ): SuggestionSettings {
         return putJson("/local/suggestions/settings", buildJsonObject {
             if (enabled != null) put("enabled", enabled)
@@ -1702,6 +1711,7 @@ class HostApiService(
             if (completionEnabled != null) put("completionEnabled", completionEnabled)
             if (learningEnabled != null) put("learningEnabled", learningEnabled)
             if (localCompletionEnabled != null) put("localCompletionEnabled", localCompletionEnabled)
+            if (displayStyle != null) put("displayStyle", displayStyle)
         })
     }
 

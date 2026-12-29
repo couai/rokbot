@@ -1411,6 +1411,19 @@ public final class VoiceCallEngine {
                         return
                     }
                     if ws.closeCode == .normalClosure {
+                        let audioStillPlaying = !mp3Queue.isEmpty || isDecodingMP3 || activeMP3DataForTesting != nil || pendingPCMBufferCount > 0 || state == .botSpeaking
+                        if audioStillPlaying {
+                            pendingRemoteEndEnding = "remote-closed"
+                            pendingRemoteEndReason = nil
+                            pendingRemoteEndTask?.cancel()
+                            let gen = callGeneration
+                            pendingRemoteEndTask = Task { @MainActor [weak self] in
+                                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                                guard let self, !Task.isCancelled, self.callGeneration == gen else { return }
+                                self.finalizePendingRemoteEnd(ending: "remote-closed", reason: nil)
+                            }
+                            return
+                        }
                         finalizePendingRemoteEnd(ending: "remote-closed", reason: nil)
                         return
                     }
@@ -1467,12 +1480,14 @@ public final class VoiceCallEngine {
             let ending = endedBy == "agent" ? "agent-ended" : "remote-closed"
             let reason = json["reason"]?.text
             let waitForPlayback = json["waitForPlayback"]?.bool ?? true
+            let estimatedAudioMs = json["estimatedAudioMs"]?.double ?? 0
             commitPendingBotTranscriptIfNeeded()
             pendingRemoteEndEnding = ending
             pendingRemoteEndReason = reason
             pendingRemoteEndTask?.cancel()
             let audioStillPlaying = !mp3Queue.isEmpty || isDecodingMP3 || activeMP3DataForTesting != nil || pendingPCMBufferCount > 0 || state == .botSpeaking
-            let delayNs: UInt64 = (waitForPlayback && audioStillPlaying) ? 15_000_000_000 : 200_000_000
+            let safetyWaitMs = max(15_000.0, min(60_000.0, estimatedAudioMs * 1.5 + 5_000.0))
+            let delayNs: UInt64 = (waitForPlayback && audioStillPlaying) ? UInt64(safetyWaitMs * 1_000_000) : 350_000_000
             let gen = callGeneration
             pendingRemoteEndTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: delayNs)
@@ -1629,7 +1644,7 @@ public final class VoiceCallEngine {
             pendingRemoteEndTask?.cancel()
             let gen = callGeneration
             pendingRemoteEndTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 200_000_000)
+                try? await Task.sleep(nanoseconds: 350_000_000)
                 guard let self, !Task.isCancelled, self.callGeneration == gen else { return }
                 self.finalizePendingRemoteEnd(ending: ending, reason: reason)
             }

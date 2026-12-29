@@ -1990,3 +1990,14 @@ html.rok-transparent-shell #root {
   background-color: rgba(255, 149, 0, 0.72);
   color: #0B0B0B;
 }
+
+/* Mobile & sidebar scroll containment */
+.rok-sidebar-scroller {
+  overscroll-behavior-y: contain;
+}
+
+.rok-sidebar-row {
+  contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 60px;
+}

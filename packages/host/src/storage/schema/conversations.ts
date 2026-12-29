@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS devices (
   last_seen_at_ms INTEGER NOT NULL,
   UNIQUE (platform, client_device_id, user_id)
 );
+CREATE INDEX IF NOT EXISTS idx_devices_active_harmony_owner ON devices(user_id)
+  WHERE revoked_at_ms IS NULL AND (platform = 'harmonyos' OR client_kind = 'harmonyos');
 
 CREATE TABLE IF NOT EXISTS pairing_keys (
   id TEXT PRIMARY KEY,

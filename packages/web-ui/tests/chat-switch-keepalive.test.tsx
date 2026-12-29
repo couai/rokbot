@@ -77,6 +77,39 @@ describe('chat switch keep-alive & Virtuoso safety', () => {
     expect(replaced.entries[0]?.id).toBe('new-1');
   });
 
+  it('mergeWindowWithLoadedHistory preserves newer SSE entries and updates during in-flight refresh', () => {
+    const prev = [
+      makeMsg(1, 'm-1'),
+      { ...makeMsg(2, 'm-2'), content: 'voice-ready', isStreaming: false } as TolerantTranscriptEntry,
+      makeMsg(3, 'm-3-sse'),
+      makeMsg(4, 'm-4-old-deleted'),
+    ];
+    const staleTail = [
+      makeMsg(1, 'm-1'),
+      { ...makeMsg(2, 'm-2'), content: 'voice-synthesizing', isStreaming: false } as TolerantTranscriptEntry,
+      makeMsg(5, 'm-5-removed-mid-fetch'),
+    ];
+    const merged = mergeWindowWithLoadedHistory(prev, staleTail, null, null, {
+      fetchStartRev: 10,
+      entryRevs: new Map([
+        ['m-1', 1],
+        ['m-2', 11],
+        ['m-3-sse', 12],
+        ['m-4-old-deleted', 2],
+      ]),
+      removedRevs: new Map([['m-5-removed-mid-fetch', 13]]),
+    });
+    expect(merged.entries.map((e) => e.id)).toEqual(['m-1', 'm-2', 'm-3-sse']);
+    expect((merged.entries[1] as { content?: string }).content).toBe('voice-ready');
+  });
+
+  it('applyTranscriptRemoved flushes buffered SSE appends before deleting', () => {
+    const chat = useChatStore.getState();
+    chat.queueStreamingEntry('bot-flush', 'appended', makeMsg(1, 'queued-1'));
+    chat.applyTranscriptRemoved('bot-flush', ['queued-1']);
+    expect(useChatStore.getState().entriesByAgent['bot-flush']).toEqual([]);
+  });
+
   it('remounts Virtuoso cleanly if firstItemIndex ever increases and shows skeleton while backfilling tool-only tail', async () => {
     const initialEntries = [makeMsg(1), makeMsg(2), makeMsg(3)];
     useChatStore.setState({

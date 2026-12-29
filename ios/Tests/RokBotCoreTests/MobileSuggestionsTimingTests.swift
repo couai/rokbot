@@ -196,6 +196,145 @@ struct MobileSuggestionsTimingTests {
             ) == dockHeight + ChatTranscriptLayoutRules.floatingBottomClearancePt
         )
     }
+
+    @Test("fallback response is never cached, refresh forwards excludeSuggestions, and tapSuggestion fills without sending")
+    @MainActor
+    func fallbackNotCachedRefreshAndTapFills() async throws {
+        ChatViewModel.clearSuggestionMemoryCache()
+        let callBox = LockedCounter()
+        let (session, transport) = try makeSession { req in
+            if req.url?.path == "/local/suggestions" {
+                let n = callBox.next()
+                if n == 1 {
+                    let fb = """
+                    {
+                      "enabled": true,
+                      "aiEnabled": true,
+                      "source": "fallback",
+                      "agentId": "bot-sug-fb",
+                      "quickPhrases": [],
+                      "aiSuggestions": ["Generic fallback"]
+                    }
+                    """
+                    return (200, [:], Data(fb.utf8))
+                }
+                if n == 2 {
+                    let model = """
+                    {
+                      "enabled": true,
+                      "aiEnabled": true,
+                      "source": "model",
+                      "agentId": "bot-sug-fb",
+                      "quickPhrases": [],
+                      "aiSuggestions": ["Context aware A", "Context aware B"]
+                    }
+                    """
+                    return (200, [:], Data(model.utf8))
+                }
+                let refreshed = """
+                {
+                  "enabled": true,
+                  "aiEnabled": true,
+                  "source": "model",
+                  "agentId": "bot-sug-fb",
+                  "quickPhrases": [],
+                  "aiSuggestions": ["Refreshed C"]
+                }
+                """
+                return (200, [:], Data(refreshed.utf8))
+            }
+            return (200, [:], Data("{}".utf8))
+        }
+
+        let vm = ChatViewModel(agentId: "bot-sug-fb", session: session)
+        await vm.loadSuggestionsIfNeeded(force: false, isPrefetch: false)
+        #expect(vm.lastSuggestionSource == "fallback")
+        #expect(vm.suggestions.map(\.text) == ["Generic fallback"])
+
+        // Second non-forced load must NOT hit cache for fallback
+        await vm.loadSuggestionsIfNeeded(force: false, isPrefetch: false)
+        #expect(vm.lastSuggestionSource == "model")
+        #expect(vm.suggestions.map(\.text) == ["Context aware A", "Context aware B"])
+
+        // Refresh sends refresh=true and excludeSuggestions
+        await vm.loadSuggestionsIfNeeded(
+            force: true,
+            isPrefetch: false,
+            refresh: true,
+            excludeSuggestions: ["Context aware A", "Context aware B"]
+        )
+        #expect(vm.suggestions.map(\.text) == ["Refreshed C"])
+        let reqs = transport.recordedRequests.filter { $0.url?.path == "/local/suggestions" }
+        #expect(reqs.count == 3)
+        if let bodyData = reqs.last?.httpBody,
+           let obj = try JSONSerialization.jsonObject(with: bodyData) as? [String: Any] {
+            #expect((obj["refresh"] as? Bool) == true)
+            #expect((obj["excludeSuggestions"] as? [String]) == ["Context aware A", "Context aware B"])
+        } else {
+            Issue.record("Missing refresh payload")
+        }
+
+        // tapSuggestion only fills composerText without sending a prompt
+        if let chip = vm.suggestions.first {
+            vm.tapSuggestion(chip)
+        }
+        #expect(vm.composerText == "Refreshed C")
+        let promptReqs = transport.recordedRequests.filter { $0.url?.path == "/local/prompt" }
+        #expect(promptReqs.isEmpty)
+    }
+
+    @Test("ChatTranscriptLayoutRules.shouldShowJumpToBottom enforces overflow, threshold, and bottomInset")
+    func shouldShowJumpToBottomRules() {
+        // Content fits within viewport (+ min overflow guard)
+        #expect(
+            !ChatTranscriptLayoutRules.shouldShowJumpToBottom(
+                contentHeight: 640,
+                viewportHeight: 600,
+                contentOffsetY: 0
+            )
+        )
+        // At bottom
+        #expect(
+            !ChatTranscriptLayoutRules.shouldShowJumpToBottom(
+                contentHeight: 1600,
+                viewportHeight: 600,
+                contentOffsetY: 1000
+            )
+        )
+        // Scrolled up exactly threshold (220pt) -> still hidden
+        #expect(
+            !ChatTranscriptLayoutRules.shouldShowJumpToBottom(
+                contentHeight: 1600,
+                viewportHeight: 600,
+                contentOffsetY: 780
+            )
+        )
+        // Scrolled up past threshold (> 220pt) -> shown
+        #expect(
+            ChatTranscriptLayoutRules.shouldShowJumpToBottom(
+                contentHeight: 1600,
+                viewportHeight: 600,
+                contentOffsetY: 779
+            )
+        )
+        // bottomInset increases effective bottom distance
+        #expect(
+            ChatTranscriptLayoutRules.shouldShowJumpToBottom(
+                contentHeight: 1600,
+                viewportHeight: 600,
+                contentOffsetY: 810,
+                bottomInset: 40 // dist = 1600 + 40 - 600 - 810 = 230 > 220
+            )
+        )
+        #expect(
+            !ChatTranscriptLayoutRules.shouldShowJumpToBottom(
+                contentHeight: 1600,
+                viewportHeight: 600,
+                contentOffsetY: 810,
+                bottomInset: 0 // dist = 190 <= 220
+            )
+        )
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {

@@ -26,7 +26,7 @@ export function appendToolFeedback(params: {
   let cuaVisual = false;
   if (visionFrames.length > 0) {
     const observation = buildVisionObservationMessage(visionFrames, sentMessages);
-    if (observation) messages.push(observation);
+    if (observation) addReminder(observation);
     cuaVisual = toolCalls.some(
       (tc) =>
         isAnyComputerControlToolName(tc.name) ||

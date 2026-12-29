@@ -148,7 +148,7 @@ export class ToolRunner implements ToolRunnerAccess {
     this.toolLookup.invalidate(agentId);
   }
 
-  getToolsForAgent(agentId: string, opts?: { conversationAgentId?: string; userId?: string; modelSupportsVision?: boolean }): ToolSpec[] {
+  getToolsForAgent(agentId: string, opts?: { conversationAgentId?: string; userId?: string; modelSupportsVision?: boolean; proactiveTurn?: boolean }): ToolSpec[] {
     return this.toolLookup.get(this, agentId, opts);
   }
 

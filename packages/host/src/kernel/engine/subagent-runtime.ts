@@ -19,6 +19,14 @@ const MAX_COMPLETED_PER_PARENT = 50;
 
 export type SubagentStatus = 'running' | 'done' | 'aborted' | 'error';
 
+export interface PeerDelegationMeta {
+  callerAgentId: string;
+  callerAgentName: string;
+  targetAgentId: string;
+  targetAgentName: string;
+  internal: true;
+}
+
 export interface SubagentRecord {
   id: string;
   parentAgentId: string;
@@ -35,6 +43,7 @@ export interface SubagentRecord {
   background: boolean;
   origin?: 'chat' | 'voice';
   voiceCallId?: string;
+  peerDelegation?: PeerDelegationMeta;
 }
 
 export interface SubagentOutcome {
@@ -63,6 +72,7 @@ export interface SubagentRegisterParams {
   background: boolean;
   origin?: 'chat' | 'voice';
   voiceCallId?: string;
+  peerDelegation?: PeerDelegationMeta;
 }
 
 export type SubagentExecutor = (ctx: SubagentExecutionContext) => Promise<{
@@ -105,6 +115,7 @@ export class SubagentRuntime {
       background: params.background,
       ...(params.origin ? { origin: params.origin } : {}),
       ...(params.voiceCallId ? { voiceCallId: params.voiceCallId } : {}),
+      ...(params.peerDelegation ? { peerDelegation: params.peerDelegation } : {}),
     };
 
     this.registry.set(id, record);
@@ -397,6 +408,22 @@ export class SubagentRuntime {
   hasRunningSubagents(parentAgentId: string): boolean {
     for (const rec of this.registry.values()) {
       if (rec.parentAgentId === parentAgentId && rec.status === 'running') return true;
+    }
+    return false;
+  }
+
+  hasRunningInConversation(
+    conversationAgentId: string,
+    opts?: { excludeOrigin?: SubagentRecord['origin'] },
+  ): boolean {
+    for (const rec of this.registry.values()) {
+      if (
+        rec.status === 'running' &&
+        rec.conversationAgentId === conversationAgentId &&
+        (!opts?.excludeOrigin || rec.origin !== opts.excludeOrigin)
+      ) {
+        return true;
+      }
     }
     return false;
   }

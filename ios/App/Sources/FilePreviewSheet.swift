@@ -851,6 +851,7 @@ private func looksLikeCompiledHTML(_ raw: String) -> Bool {
 
 extension Notification.Name {
     static let rokbotOpenCanvasLink = Notification.Name("rokbot.openCanvasLink")
+    static let rokbotSuggestionSettingsDidUpdate = Notification.Name("rokbot.suggestionSettingsDidUpdate")
 }
 
 struct CanvasPreviewCard: View {

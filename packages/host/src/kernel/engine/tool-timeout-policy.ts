@@ -27,6 +27,9 @@ export function resolveToolTimeoutMs(toolName: string, requestedTimeoutMs?: numb
       : DEFAULT_TOOL_TIMEOUT_MS;
 
   const lower = String(toolName || '').toLowerCase();
+  if (lower === 'message_agent') {
+    return Math.max(fallback, 310_000);
+  }
   if (lower === 'box_exec' || lower === 'await_shell' || lower === 'runralphloop') {
     return Math.max(fallback, DEFAULT_SHELL_TOOL_TIMEOUT_MS);
   }

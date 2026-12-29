@@ -1026,7 +1026,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
           reason: pending.reason,
           showToast: true,
         });
-      }, 180);
+      }, 350);
     }
   }, []);
 
@@ -1616,6 +1616,13 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
               if (remoteHangupRef.current && hasAudioInFlight) {
                 return;
               }
+              if (hasAudioInFlight) {
+                const timer = setTimeout(() => {
+                  finalizeRemoteHangupRef.current({ ending: 'remote-closed', showToast: false });
+                }, 15_000);
+                remoteHangupRef.current = { ending: 'remote-closed', timer };
+                return;
+              }
               finalizeRemoteHangupRef.current({
                 ending: remoteHangupRef.current?.ending ?? 'remote-closed',
                 reason: remoteHangupRef.current?.reason,
@@ -1702,6 +1709,7 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
                   endedBy?: string;
                   reason?: string;
                   waitForPlayback?: boolean;
+                  estimatedAudioMs?: number;
                 };
                 const ending =
                   endMsg.endedBy === 'agent'
@@ -1719,7 +1727,11 @@ export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenBy
                   pendingMp3DecodesRef.current > 0 ||
                   mp3QueueRef.current.length > 0 ||
                   fallbackTtsPendingRef.current;
-                const delayMs = endMsg.waitForPlayback !== false && hasAudioInFlight ? 15_000 : 180;
+                const safetyWaitMs = Math.max(
+                  15_000,
+                  Math.min(60_000, Math.round((endMsg.estimatedAudioMs ?? 0) * 1.5 + 5_000)),
+                );
+                const delayMs = endMsg.waitForPlayback !== false && hasAudioInFlight ? safetyWaitMs : 350;
                 const timer = setTimeout(() => {
                   finalizeRemoteHangupRef.current({ ending, reason, showToast: true });
                 }, delayMs);

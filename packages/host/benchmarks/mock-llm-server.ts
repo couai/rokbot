@@ -267,6 +267,14 @@ function canonicalToolsDigest(tools: RecordedChatRequestBody['tools']): {
   };
 }
 
+function extractLeadingVolatileReminderText(msgs: readonly RecordedChatMessage[]): string {
+  const firstUser = msgs.find((m) => m.role === 'user');
+  if (!firstUser) return '';
+  const text = extractTextContent(firstUser.content);
+  const match = /^\s*<system-reminder>\s*([\s\S]*?)<\/system-reminder>/.exec(text);
+  return match?.[1]?.trim() ?? '';
+}
+
 function extractBotIdentityFromSystemPrompt(systemText: string): string | null {
   if (!systemText) return null;
   const dmMatch = /Mode:\s*Direct Message with [^\n`]+?\(`([^`\n]+)`\)/.exec(systemText);
@@ -461,13 +469,26 @@ export class PrefixContinuityTracker {
     const hasExplicitCacheKey =
       typeof body.prompt_cache_key === 'string' && body.prompt_cache_key.trim().length > 0;
     const rawCacheKey = hasExplicitCacheKey ? body.prompt_cache_key!.trim() : 'default';
-    const systemMsg =
-      msgs[0]?.role === 'system' || msgs[0]?.role === 'developer' ? msgs[0] : undefined;
-    const fullSystemText = systemMsg ? extractTextContent(systemMsg.content) : '';
+    const leadingSystemMsgs: RecordedChatMessage[] = [];
+    for (const msg of msgs) {
+      if (msg.role !== 'system' && msg.role !== 'developer') break;
+      if (/^Prior conversation summary(?::| \(as of )/.test(extractTextContent(msg.content))) break;
+      leadingSystemMsgs.push(msg);
+    }
+    const fullSystemText = leadingSystemMsgs.map((m) => extractTextContent(m.content)).filter(Boolean).join('\n\n');
+    const leadingVolatileText = extractLeadingVolatileReminderText(msgs);
+    const botIdentity =
+      extractBotIdentityFromSystemPrompt(fullSystemText) ??
+      extractBotIdentityFromSystemPrompt(leadingVolatileText);
     const systemPromptChars = fullSystemText.length;
     const systemPromptTokens = fullSystemText ? approxTokens(fullSystemText) : 0;
     const rawSystemPrompt = fullSystemText.slice(0, RAW_SYSTEM_PROMPT_LIMIT);
-    const systemDigest = systemMsg ? canonicalMessageHash(systemMsg) : 'none';
+    const systemDigest =
+      leadingSystemMsgs.length === 0
+        ? 'none'
+        : leadingSystemMsgs.length === 1
+          ? canonicalMessageHash(leadingSystemMsgs[0]!)
+          : sha256Short(JSON.stringify(leadingSystemMsgs));
     const toolsMeta = canonicalToolsDigest(body.tools);
     const imageMeta = countImagesInMessages(msgs);
     const msgHashes = msgs.map(canonicalMessageHash);
@@ -480,27 +501,29 @@ export class PrefixContinuityTracker {
     const hasExistingMainAgentStream = [...this.byKey.values()].some(
       (s) => !s.isSidecar && !s.failed && s.toolsCount > 0 && s.systemPromptChars > 4000,
     );
-    const isSidecar = isEphemeralSidecarRequest({
-      fullSystemText,
-      toolsCount: toolsMeta.count,
-      toolNames: toolsMeta.names,
-      messageCount: msgs.length,
-      looksLikeFork,
-      hasExistingMainAgentStream,
-    });
+    const isSidecar =
+      botIdentity === null &&
+      isEphemeralSidecarRequest({
+        fullSystemText,
+        toolsCount: toolsMeta.count,
+        toolNames: toolsMeta.names,
+        messageCount: msgs.length,
+        looksLikeFork,
+        hasExistingMainAgentStream,
+      });
 
     const routePrefix = providerRoute === 'default' ? '' : `${providerRoute}:`;
-    let cacheKey = `${routePrefix}${rawCacheKey}`;
+    let cacheKey = hasExplicitCacheKey && botIdentity
+      ? `${routePrefix}${rawCacheKey}:${botIdentity}`
+      : `${routePrefix}${rawCacheKey}`;
     if (isSidecar) {
       cacheKey = `sidecar:${this.records.length}:${systemDigest}`;
     } else if (!hasExplicitCacheKey) {
       if (isVoiceCall) {
         // Persistent voice-call stream key (deliberately excludes systemDigest so voice
         // system prompt mutations / tool changes / history mutations between turns are strictly caught).
-        const botIdentity = extractBotIdentityFromSystemPrompt(fullSystemText);
         cacheKey = `${routePrefix}default:voice:${botIdentity ?? 'active'}`;
       } else {
-        const botIdentity = extractBotIdentityFromSystemPrompt(fullSystemText);
         if (botIdentity) {
           cacheKey = `${routePrefix}default:${botIdentity}`;
         } else {
@@ -521,6 +544,8 @@ export class PrefixContinuityTracker {
             } else if (
               msgs.length <= 2 &&
               defaultPrev.messageHashes.length >= 2 &&
+              msgs[1]?.role !== 'system' &&
+              msgs[1]?.role !== 'developer' &&
               msgHashes[1] !== defaultPrev.messageHashes[1]
             ) {
               cacheKey = `${routePrefix}peer:${systemDigest}`;
@@ -670,7 +695,9 @@ export class PrefixContinuityTracker {
     }
 
     const lastUser = [...msgs].reverse().find((m) => m.role === 'user');
-    const lastUserText = extractTextContent(lastUser?.content ?? '');
+    const rawLastUserText = extractTextContent(lastUser?.content ?? '');
+    const strippedLastUserText = rawLastUserText.replace(/^\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*/, '');
+    const lastUserText = strippedLastUserText || rawLastUserText;
     const hasToolResult = msgs.some((m) => m.role === 'tool');
     const cacheHitRatio =
       totalPromptTokens > 0

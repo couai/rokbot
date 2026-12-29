@@ -207,12 +207,12 @@ describe('OpenAI Chat Completions provider', () => {
       { type: 'reasoning', delta: 'Think...' },
       { type: 'text', delta: 'Hello ' },
       { type: 'text', delta: 'world' },
+      { type: 'tool-call', call: { id: 'call_1', name: 'read_file', arguments: { path: '/tmp/a' } } },
+      { type: 'tool-call', call: { id: 'call_bad', name: 'broken', arguments: { _raw: '{not-json' } } },
       {
         type: 'usage',
         usage: { input: 120, output: 45, cacheRead: 30, reasoning: 15 },
       },
-      { type: 'tool-call', call: { id: 'call_1', name: 'read_file', arguments: { path: '/tmp/a' } } },
-      { type: 'tool-call', call: { id: 'call_bad', name: 'broken', arguments: { _raw: '{not-json' } } },
       { type: 'done', stopReason: 'tool_calls' },
     ]);
   });

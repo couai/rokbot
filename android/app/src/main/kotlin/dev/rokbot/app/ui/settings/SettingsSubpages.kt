@@ -1914,8 +1914,8 @@ fun InputSuggestionsSubpage(
                 InsetToggleRow(
                     title = tr("输入建议", "Input Suggestions"),
                     subtitle = tr(
-                        "输入框聚焦时显示常用语与快捷建议，点击直接发送",
-                        "Show quick phrases and smart replies on focus; tap to send"
+                        "输入框聚焦时显示常用语与智能建议（自定义常用语点击直接发送，AI 建议点击填入编辑）",
+                        "Show quick phrases and smart replies on focus (quick phrases send on tap; AI suggestions fill input)"
                     ),
                     checked = settings.enabled,
                     enabled = writesEnabled,
@@ -1925,6 +1925,74 @@ fun InputSuggestionsSubpage(
                         }
                     }
                 )
+                InsetDivider()
+                val styleEnabled = writesEnabled && settings.enabled
+                val currentStyle = if (settings.displayStyle == "strip") "strip" else "popover"
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .alpha(if (styleEnabled) 1f else 0.5f)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = tr("展示样式", "Display style"),
+                            color = colors.textPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = tr(
+                                "选择向上轻量弹框（完整显示）或横滑胶囊浮条",
+                                "Choose upward popover list or horizontal pill strip"
+                            ),
+                            color = colors.textSecondary,
+                            fontSize = 12.5.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(RokBotRadius.pill))
+                            .background(colors.bgSurface2)
+                            .border(0.5.dp, colors.border, RoundedCornerShape(RokBotRadius.pill))
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        listOf(
+                            "popover" to tr("向上弹框", "Upward popover"),
+                            "strip" to tr("横滑浮条", "Horizontal strip")
+                        ).forEach { (styleId, label) ->
+                            val selected = currentStyle == styleId
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(32.dp)
+                                    .clip(RoundedCornerShape(RokBotRadius.pill))
+                                    .background(if (selected) colors.bgCard else Color.Transparent)
+                                    .clickable(enabled = styleEnabled) {
+                                        if (!selected) {
+                                            haptics.tick()
+                                            mutateSettings(settings.copy(displayStyle = styleId)) {
+                                                repository.api.updateSuggestionSettings(displayStyle = styleId)
+                                            }
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (selected) colors.textPrimary else colors.textSecondary,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
                 InsetDivider()
                 InsetToggleRow(
                     title = tr("AI 生成建议", "AI-Generated Suggestions"),

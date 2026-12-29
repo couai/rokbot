@@ -7,24 +7,34 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.test.core.app.ApplicationProvider
+import dev.rokbot.app.data.local.ChatReadStateStore
 import dev.rokbot.app.data.model.AgentSummary
+import dev.rokbot.app.data.repo.HomeGroupKey
+import dev.rokbot.app.data.repo.TranscriptNormalizer
 import dev.rokbot.app.ui.chat.ActivePluginDeepLinkRule
 import dev.rokbot.app.ui.chat.AgentMentionLookup
+import dev.rokbot.app.ui.chat.ChatScrollSignal
 import dev.rokbot.app.ui.chat.CodeHighlighter
 import dev.rokbot.app.ui.chat.ROK_LINK_TAP_TAG
 import dev.rokbot.app.ui.chat.RokBotMarkdownParser
 import dev.rokbot.app.ui.chat.applyLinkLift
+import dev.rokbot.app.ui.chat.awaitChatScrollSettled
 import dev.rokbot.app.ui.chat.buildLinkFaviconTarget
 import dev.rokbot.app.ui.chat.buildRichInlineCacheKey
 import dev.rokbot.app.ui.chat.buildUnreadRestoreSignature
 import dev.rokbot.app.ui.chat.computeMentionLookupDigest
 import dev.rokbot.app.ui.chat.computePluginRulesDigest
+import dev.rokbot.app.ui.chat.fastStringFingerprint
 import dev.rokbot.app.ui.chat.getOrBuildCachedRichInline
 import dev.rokbot.app.ui.chat.peekCachedImageAspectRatio
 import dev.rokbot.app.ui.chat.prewarmRichInlineParagraphs
 import dev.rokbot.app.ui.chat.putCachedImageAspectRatio
 import dev.rokbot.app.ui.chat.resolveLazyEntryIndex
 import dev.rokbot.app.ui.chat.richInlineAnnotatedCache
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import dev.rokbot.app.ui.components.SquircleShape
 import dev.rokbot.app.ui.theme.SandChatType
 import dev.rokbot.app.ui.theme.SandDarkColors
@@ -302,5 +312,118 @@ class ChatScrollPerfCachesTest {
         val sig1 = buildUnreadRestoreSignature("e1", 1234L, lazyDividerIdx = 4)
         val sig2 = buildUnreadRestoreSignature("e1", 1234L, lazyDividerIdx = 9)
         assertEquals(sig1, sig2)
+    }
+
+    @Test
+    fun fastStringFingerprintDistinguishesHeadMidTailAndLength() {
+        val base = "data:image/png;base64," + "A".repeat(4000)
+        assertEquals(fastStringFingerprint(base), fastStringFingerprint(base))
+        assertNotEquals(fastStringFingerprint(base), fastStringFingerprint(base + "A"))
+        assertNotEquals(
+            fastStringFingerprint(base),
+            fastStringFingerprint("B" + base.drop(1))
+        )
+        assertNotEquals(
+            fastStringFingerprint(base),
+            fastStringFingerprint(base.dropLast(1) + "B")
+        )
+        val midMutated = base.substring(0, 2000) + "B" + base.substring(2001)
+        assertNotEquals(fastStringFingerprint(base), fastStringFingerprint(midMutated))
+    }
+
+    @Test
+    fun awaitChatScrollSettledSuspendsAndRestartsWhenScrollingResumes() = runBlocking {
+        val signal = ChatScrollSignal(initialScrolling = false)
+        // Idle + settleMs == 0 returns immediately
+        awaitChatScrollSettled(signal, settleMs = 0L)
+
+        signal.setScrolling(true)
+        var finished = false
+        val waiter = async {
+            awaitChatScrollSettled(signal, settleMs = 60L)
+            finished = true
+        }
+        delay(30L)
+        assertTrue("Waiter must remain suspended while scrolling", !finished)
+        signal.setScrolling(false)
+        delay(25L)
+        // Resume scrolling before settle window elapses -> must restart wait
+        signal.setScrolling(true)
+        delay(50L)
+        assertTrue("Waiter must restart settle window if scrolling resumes", !finished)
+        signal.setScrolling(false)
+        waiter.await()
+        assertTrue(finished)
+    }
+
+    @Test
+    fun prewarmRichInlineParagraphsWarmsCodeBlocksAndHonorsUserTextColorOverride() {
+        synchronized(richInlineAnnotatedCache) { richInlineAnnotatedCache.evictAll() }
+        val snippet = "val answer = 42"
+        val md = "```kotlin\n$snippet\n```"
+        prewarmRichInlineParagraphs(rawMarkdown = md, isDark = false)
+        val warmed = CodeHighlighter.highlight(snippet, "kotlin", isDark = false)
+        val second = CodeHighlighter.highlight(snippet, "kotlin", isDark = false)
+        assertSame(warmed, second)
+
+        val userColor = Color(0xFF123456)
+        prewarmRichInlineParagraphs(
+            rawMarkdown = "hello **user**",
+            isDark = false,
+            isUserBubble = true,
+            userTextColorOverride = userColor
+        )
+        val key = buildRichInlineCacheKey(
+            raw = "hello **user**",
+            isDark = false,
+            isUserBubble = true,
+            textColorBits = userColor.value,
+            inlineCodeSizeBits = (SandChatType.body(userColor).fontSize.value * 0.93f).sp.value,
+            includeFavicons = true,
+            isZh = true,
+            mentionLookupDigest = 0,
+            pluginRulesDigest = 0
+        )
+        val cached = synchronized(richInlineAnnotatedCache) { richInlineAnnotatedCache.get(key) }
+        assertNotNull("Expected userTextColorOverride key to be prewarmed", cached)
+    }
+
+    @Test
+    fun chatReadStateStoreSkipsNoOpUpdateAndSupportsBatch() {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val hostId = "test-host-perf"
+        ChatReadStateStore.remove(ctx, hostId, "a1")
+        ChatReadStateStore.remove(ctx, hostId, "a2")
+
+        val initial = ChatReadStateStore.update(ctx, hostId, "a1") {
+            it.copy(lastReadEntryId = "m1", scrollItemIndex = 1)
+        }
+        val unchanged = ChatReadStateStore.update(ctx, hostId, "a1") { it }
+        assertEquals(initial.updatedAtMs, unchanged.updatedAtMs)
+        assertEquals("m1", unchanged.lastReadEntryId)
+
+        val changedCount = ChatReadStateStore.updateBatch(ctx, hostId, listOf("a1", "a2")) { id, prev ->
+            if (id == "a1") prev else prev.copy(lastReadEntryId = "m2", scrollItemIndex = 2)
+        }
+        assertEquals(1, changedCount)
+        assertEquals("m2", ChatReadStateStore.get(ctx, hostId, "a2")?.lastReadEntryId)
+    }
+
+    @Test
+    fun transcriptNormalizerParseRichPreviewAndSquircleOutlineAreCached() {
+        val agent = AgentSummary(
+            id = "bot-preview-cache",
+            name = "PreviewBot",
+            lastMessagePreview = "**Bold** `code` and [link](https://example.com)"
+        )
+        val first = TranscriptNormalizer.parseRichPreview(agent, HomeGroupKey.READ, listOf(agent), isZh = true)
+        val second = TranscriptNormalizer.parseRichPreview(agent, HomeGroupKey.READ, listOf(agent), isZh = true)
+        assertSame(first, second)
+
+        val shape = SquircleShape(16.dp)
+        val density = Density(2f)
+        val o1 = shape.createOutline(Size(120f, 120f), LayoutDirection.Ltr, density)
+        val o2 = shape.createOutline(Size(120f, 120f), LayoutDirection.Ltr, density)
+        assertSame(o1, o2)
     }
 }

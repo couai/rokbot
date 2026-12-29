@@ -17,13 +17,38 @@ function inputBreakdown({ inputTokens, cachedTokens, cacheWriteTokens }: Metrics
 // requests with 30-minute writes. CLI usage aggregates multiple requests.
 const astraStandard = { model: 'gpt-6.3-astra', input: 8, cached: 0.4, write: 10, output: 40 };
 
-export function estimatedCost(model: string, usage: Metrics): number | null {
-  if (usage.costUsd != null) return usage.costUsd;
-  if (model !== astraStandard.model || usage.outputTokens == null) return null;
+// Illustrative shared reference rates (USD per million tokens) applied uniformly
+// across ALL runners for apples-to-apples comparisons, avoiding per-CLI pricing
+// catalog drift. Cache writes are priced at the uncached input rate when present
+// and assumed zero when omitted.
+const deepseekFlashRef = { model: 'auto/deepseek-v4.1-flash', input: 0.30, cached: 0.006, write: 0.30, output: 1.20 };
+
+function priceWithTable(
+  rates: { input: number; cached: number; write: number; output: number },
+  usage: Metrics,
+  runner?: string,
+): number | null {
+  if (usage.outputTokens == null) return null;
   const input = inputBreakdown(usage);
   if (!input) return null;
-  return (input.uncached * astraStandard.input + input.cached * astraStandard.cached +
-    input.writes * astraStandard.write + usage.outputTokens * astraStandard.output) / 1e6;
+  // OpenCode reports reasoningTokens separately from outputTokens, whereas
+  // omp/RokBot/Claude/Codex include reasoning inside outputTokens.
+  const billableOutput =
+    usage.outputTokens + (runner === 'opencode' ? (usage.reasoningTokens ?? 0) : 0);
+  return (input.uncached * rates.input + input.cached * rates.cached +
+    input.writes * rates.write + billableOutput * rates.output) / 1e6;
+}
+
+export function estimatedCost(model: string, usage: Metrics): number | null {
+  if (usage.costUsd != null) return usage.costUsd;
+  if (model !== astraStandard.model) return null;
+  return priceWithTable(astraStandard, usage);
+}
+
+/** Shared reference-rate cost (ignores per-CLI reported cost tables for apples-to-apples comparisons). */
+export function referenceCost(model: string, usage: Metrics, runner?: string): number | null {
+  if (model !== deepseekFlashRef.model) return null;
+  return priceWithTable(deepseekFlashRef, usage, runner);
 }
 
 function mean(values: (number | null | undefined)[]) {
@@ -81,6 +106,7 @@ export function aggregate(rows: TaskResult[]) {
     const passed = group.filter(r => r.status === 'PASS').length;
     const { runner, backend, model } = group[0]!;
     const usage = totals(group.flatMap(r => r.turns));
+    const refCostUsd = sumKnown(group.flatMap(r => r.turns.map(t => referenceCost(t.model ?? r.model, t, r.runner))));
     return {
       runner, backend, model,
       name: label(group[0]!), apiFormat: apiFormat(group[0]!), endpointOrigin: group[0]!.endpointOrigin,
@@ -92,6 +118,8 @@ export function aggregate(rows: TaskResult[]) {
       meanTtftMs: mean(group.map(r => r.turns[0]?.ttftMs)),
       ...usage,
       costPerPassUsd: passed > 0 && usage.costUsd != null ? usage.costUsd / passed : null,
+      refCostUsd,
+      refCostPerPassUsd: passed > 0 && refCostUsd != null ? refCostUsd / passed : null,
     };
   });
 }
@@ -109,6 +137,7 @@ function modelParity(rows: TaskResult[]) {
 export function buildReport(rows: TaskResult[], generatedAt = new Date().toISOString()) {
   const results = rows.map(row => ({
     ...row, apiFormat: apiFormat(row), ...totals(row.turns),
+    refCostUsd: sumKnown(row.turns.map(t => referenceCost(t.model ?? row.model, t, row.runner))),
     firstProgressMs: row.turns[0]?.firstProgressMs ?? null,
     ttftMs: row.turns[0]?.ttftMs ?? null,
     followupCacheHitPct: row.turns[1]?.cacheHitPct ?? null,
@@ -166,10 +195,11 @@ export function markdown(report: Report) {
       winners.map(w => [w.task, winner(w.fastest), winner(w.lowestInput), winner(w.highestKvHit, true)])),
     '## Scorecard',
     table(['Runner / backend / model / effort', 'API format', 'Pass', 'Rate', 'Fail', 'Timeout', 'Unavailable', ...columns,
-      'Total Tokens', 'Uncached In', 'Cost/Pass USD'],
+      'Total Tokens', 'Uncached In', 'Cost/Pass USD', 'Ref. USD', 'Ref. Cost/Pass'],
       summary.map(s => [s.name, s.apiFormat ?? '—', s.passed + '/' + s.tasks, pct(s.passRatePct), String(s.failed), String(s.timeouts),
         String(s.unavailable), ...metrics(s, s.meanFirstProgressMs, s.meanTtftMs),
-        num(s.totalTokens), num(s.uncachedInputTokens), num(s.costPerPassUsd, 6)])),
+        num(s.totalTokens), num(s.uncachedInputTokens), num(s.costPerPassUsd, 6),
+        num(s.refCostUsd, 6), num(s.refCostPerPassUsd, 6)])),
     '## Task results',
     table(['Task', 'Runner / backend / model / effort', 'API format', 'Status', 'Reason', 'Limit ms', ...columns],
       results.map(r => [r.task, label(r), r.apiFormat ?? '—', r.status, r.reason ?? '—', String(r.timeoutMs), ...metrics(r, r.firstProgressMs, r.ttftMs)])),
@@ -197,7 +227,7 @@ export function markdown(report: Report) {
       d.worker ? `Worker ${d.worker}` : 'Parent',
     ])));
     if (deltas.length) {
-      lines.push('## Host follow-up tool changes',
+      lines.push('## Host tool changes',
         'Each request is compared with the preceding request from the same agent, including across turns. Baseline marks the first request from that agent. A schema change can affect definitions or ordering without changing tool names.',
         table(['Task', 'Backend', 'Turn', 'Request', 'Tools', 'Schema bytes', 'Schema changed', 'Added tools', 'Removed tools', 'Agent'], deltas));
     }
@@ -216,7 +246,9 @@ export function markdown(report: Report) {
     '- Reported costs take precedence. omp and OpenCode sum positive reported costs only. ' +
     `For ${astraStandard.model} only, RokBot, Claude and Codex fall back to an illustrative [Standard API price](https://developers.openai.com/api/docs/pricing/) scenario for short requests and 30-minute writes ` +
     `($${astraStandard.input} input, $${num(astraStandard.cached, 2)} cached, $${astraStandard.write} write, $${astraStandard.output} output per million tokens). ` +
-    'Actual relay or subscription charges may differ. Other models, including auto/deepseek-v4.1-flash, require reported costs.');
+    'Actual relay or subscription charges may differ. Other models, including auto/deepseek-v4.1-flash, require reported costs for Est. USD / Cost/Pass USD.\n' +
+    `- Ref. USD and Ref. Cost/Pass apply one shared illustrative rate card uniformly across all runners (ignoring per-CLI cost tables) for apples-to-apples comparison on ${deepseekFlashRef.model}: ` +
+    `$${num(deepseekFlashRef.input, 2)} uncached input, $${num(deepseekFlashRef.cached, 3)} cached read, $${num(deepseekFlashRef.write, 2)} cache write (assumed zero when omitted), $${num(deepseekFlashRef.output, 2)} billable output per million tokens (adding \`reasoningTokens\` to \`outputTokens\` for OpenCode, which reports reasoning separately).`);
   return lines.join('\n\n') + '\n';
 }
 

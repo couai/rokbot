@@ -1,7 +1,9 @@
 import { canonicalJsonStringify } from '../providers/canonical-json.js';
 
-const CODE_OR_CONFIG_EXT_RE =
-  /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|kts|swift|c|cc|cpp|h|hpp|rb|php|sh|bash|zsh|sql|ya?ml|json|toml|xml|css|scss|html|svelte|vue|gradle|plist)$/i;
+const EXECUTABLE_CODE_EXT_RE =
+  /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|kts|swift|c|cc|cpp|h|hpp|rb|php|sh|bash|zsh|sql|css|scss|html|svelte|vue|gradle)$/i;
+const BUILD_MANIFEST_BASENAME_RE =
+  /^(?:config\.json|.*\.config\.(?:json|ya?ml)|package\.json|package-lock\.json|pnpm-lock\.yaml|tsconfig(?:\.[^.]+)?\.json|Cargo\.toml|pyproject\.toml|go\.mod|pom\.xml|Makefile|Dockerfile|Info\.plist|AndroidManifest\.xml)$/i;
 
 const VERIFICATION_CMD_RE =
   /(?:^|[\s;&|])(?:pnpm|npm|yarn|bun|npx|vitest|jest|mocha|pytest|python3?\s+-m\s+(?:pytest|unittest)|go\s+(?:test|vet|build)|cargo\s+(?:test|check|build)|swift\s+(?:test|build)|\.\/gradlew|gradle|mvn|tsc|eslint|ruff|mypy|flake8|node\s+--test|make\s+(?:test|check|build))\b/i;
@@ -9,7 +11,9 @@ const VERIFICATION_CMD_RE =
 export function isCodeOrConfigFile(filePath: string): boolean {
   const p = String(filePath ?? '').trim();
   if (!p) return false;
-  return CODE_OR_CONFIG_EXT_RE.test(p);
+  if (EXECUTABLE_CODE_EXT_RE.test(p)) return true;
+  const base = p.split(/[\\/]/).pop() ?? '';
+  return BUILD_MANIFEST_BASENAME_RE.test(base);
 }
 
 export function isVerificationCommand(cmd: string): boolean {

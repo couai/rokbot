@@ -1,7 +1,7 @@
 import type { AgentMemoryPolicy } from '@rokbot/protocol';
 import type { AgentRecord, HostDatabase } from '../../storage/db.js';
 import { DURABLE_MEMORY_GUARD_NOTE, HybridMemoryEngine } from '../engine/memory-engine.js';
-import type { AssemblePromptParams, PromptSection } from './types.js';
+import { permitsBuiltin, type AssemblePromptParams, type PromptSection } from './types.js';
 
 const UTC_WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'] as const;
 
@@ -193,10 +193,16 @@ export function buildRuntimeSections(
     });
   }
 
-  const userAgents = db
-    .listAgentRecordsForUser(speaker.ownerUserId, 'member')
-    .filter((a) => !a.isGroup && a.id !== speaker.id)
-    .sort((a, b) => b.createdAtMs - a.createdAtMs || a.id.localeCompare(b.id));
+  const canCoordinateTeammates =
+    Boolean(params.isGroup) ||
+    permitsBuiltin(params, 'message_agent') ||
+    permitsBuiltin(params, 'ListAgents');
+  const userAgents = canCoordinateTeammates
+    ? db
+        .listAgentRecordsForUser(speaker.ownerUserId, 'member')
+        .filter((a) => !a.isGroup && a.id !== speaker.id)
+        .sort((a, b) => b.createdAtMs - a.createdAtMs || a.id.localeCompare(b.id))
+    : [];
   const dirLines: string[] = [];
   if (userAgents.length > 0) {
     dirLines.push(

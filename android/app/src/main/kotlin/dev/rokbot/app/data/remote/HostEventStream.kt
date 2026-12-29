@@ -433,6 +433,13 @@ class HostEventStream(
                 awaitBackoffOrWakeSeq(2500L, notifWakeSeq, loopNotifSeq)
                 continue
             }
+            if (!isForeground) {
+                attempt = 0
+                foregroundFlow.first { it || !started }
+                attempt = 0
+                notifForceRefresh = true
+                continue
+            }
             val token = Storage.getToken(context)
             val shouldForce = notifForceRefresh
             notifForceRefresh = false
@@ -453,6 +460,11 @@ class HostEventStream(
 
             val call = sseClient.newCall(reqBuilder.build())
             activeNotifCall = call
+            if (!isForeground || !started) {
+                call.cancel()
+                if (activeNotifCall === call) activeNotifCall = null
+                continue
+            }
             val connectedAtMs = System.currentTimeMillis()
             var notifWatchdog: Job? = null
             var notifHeaderTimeoutJob: Job? = null
@@ -479,7 +491,7 @@ class HostEventStream(
                         }
                         val reader = BufferedReader(InputStreamReader(body.byteStream(), StandardCharsets.UTF_8))
                         val parser = SseLineParser()
-                        while (scope.isActive && started) {
+                        while (scope.isActive && isForeground && started) {
                             val line = reader.readLine() ?: break
                             lastNotifPing = System.currentTimeMillis()
                             when (val out = parser.feedLine(line)) {
@@ -524,6 +536,10 @@ class HostEventStream(
             }
 
             if (!started) break
+            if (!isForeground) {
+                attempt = 0
+                continue
+            }
             if (isIntentionalWake(loopNotifSeq, notifWakeSeq.value)) {
                 attempt = 0
                 notifForceRefresh = true

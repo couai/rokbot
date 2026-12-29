@@ -9,6 +9,7 @@ interface StepToolContext extends Pick<ToolInteraction, 'speaker' | 'userId' | '
   dualBrainEnabled: boolean;
   offeredTools: ToolSpec[];
   modelSupportsVision: boolean;
+  proactiveTurn?: boolean;
   offeredToolNames: ReadonlySet<string>;
   stepSignal: AbortSignal;
 }
@@ -30,6 +31,7 @@ export function createStepTools(tools: ToolRunner, context: StepToolContext) {
       frontdeskOnly: dualBrainEnabled,
       sessionTools: offeredTools,
       modelSupportsVision: context.modelSupportsVision,
+      proactiveTurn: context.proactiveTurn,
       signal,
     });
   }

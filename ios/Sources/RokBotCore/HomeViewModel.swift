@@ -17,11 +17,31 @@ public final class HomeViewModel {
     private var arrangementRevision: Int = 0
     @ObservationIgnored private var cachedGroups: [HomeSectionGroup] = []
     @ObservationIgnored private var cachedOfficialSections: [HomeOfficialSection] = []
+    @ObservationIgnored private var cachedFlatAgents: [AgentSummary] = []
+    @ObservationIgnored private var cachedPinnedAgents: [AgentSummary] = []
+    @ObservationIgnored private var cachedHiddenAgents: [AgentSummary] = []
+    @ObservationIgnored private var cachedSidebarSections: [SidebarSection] = []
+    @ObservationIgnored private var cachedSectionByAgentId: [String: SidebarSection] = [:]
+    @ObservationIgnored private var cachedPinnedAgentIds: [String] = []
+    @ObservationIgnored private var lastLiveActivitySig: Int = 0
+    public private(set) var liveActivitySyncRevision: Int = 0
+    public var pinnedAgents: [AgentSummary] {
+        _ = arrangementRevision
+        return cachedPinnedAgents
+    }
+    public var hiddenAgents: [AgentSummary] {
+        _ = arrangementRevision
+        return cachedHiddenAgents
+    }
+    public var customSidebarSections: [SidebarSection] {
+        _ = arrangementRevision
+        return cachedSidebarSections
+    }
     public var groups: [HomeSectionGroup] {
         _ = arrangementRevision
         if groupsDirty {
             let filtered = currentFilteredAgents()
-            let pinnedSet = Set(settings.pinnedAgentIds)
+            let pinnedSet = Set(cachedPinnedAgentIds)
             let unpinnedForGroups = filtered.filter { !pinnedSet.contains($0.id) }
             cachedGroups = HomeArrangement.arrange(agents: unpinnedForGroups, pinnedIds: [])
             groupsDirty = false
@@ -34,16 +54,25 @@ public final class HomeViewModel {
             let filtered = currentFilteredAgents()
             cachedOfficialSections = HomeArrangement.arrangeOfficial(
                 agents: filtered,
-                pinnedIds: settings.pinnedAgentIds,
-                sidebarSections: settings.sidebarSections
+                pinnedIds: cachedPinnedAgentIds,
+                sidebarSections: cachedSidebarSections
             )
             officialSectionsDirty = false
         }
         return cachedOfficialSections
     }
-    public private(set) var flatAgents: [AgentSummary] = []
+    public var flatAgents: [AgentSummary] {
+        _ = arrangementRevision
+        if flatAgentsDirty {
+            let filtered = currentFilteredAgents()
+            cachedFlatAgents = HomeArrangement.arrangeFlat(agents: filtered, pinnedIds: cachedPinnedAgentIds)
+            flatAgentsDirty = false
+        }
+        return cachedFlatAgents
+    }
     @ObservationIgnored private var groupsDirty: Bool = false
     @ObservationIgnored private var officialSectionsDirty: Bool = false
+    @ObservationIgnored private var flatAgentsDirty: Bool = false
     /// Persisted session list arrangement: `"official"` (Default BOT grouping: 置顶 + custom sections + 其他 Bot) or `"lastMessage"` (4-status grouping).
     public private(set) var listArrangement: String = HomeListArrangement.official.rawValue
     public private(set) var draftsByAgentId: [String: AgentDraft] = [:]
@@ -123,7 +152,7 @@ public final class HomeViewModel {
         settings = HostSettings()
         cachedGroups = []
         cachedOfficialSections = []
-        flatAgents = []
+        cachedFlatAgents = []
         _cachedVisibleBots = []
         _lastVisibleBotsAppearanceSig = 0
         visibleBotsAppearanceVersion &+= 1
@@ -214,7 +243,6 @@ public final class HomeViewModel {
         } else {
             resolvedMain = agents.first(where: { $0.isMain })?.id
         }
-        self.mainAgentId = resolvedMain
         let normalizedAgents: [AgentSummary]
         if serverMain != nil || localRaw != nil {
             normalizedAgents = agents.map { ag in
@@ -225,19 +253,38 @@ public final class HomeViewModel {
         } else {
             normalizedAgents = agents
         }
-        self.agents = normalizedAgents.map { sanitizeReadState($0) }
-        rebuildAgentsIndex()
-        self.settings = settings
-        self.collapsedSectionIds = Set(settings.collapsedSectionIds.map(Self.canonicalSectionKey))
-        syncCustomCollapseState()
-        if !hostId.isEmpty {
-            draftsByAgentId = await store.loadAllDrafts(hostId: hostId)
+        let nextAgents = normalizedAgents.map { sanitizeReadState($0) }
+        let nextCollapsed = Set(settings.collapsedSectionIds.map(Self.canonicalSectionKey))
+        let unchanged = !self.agents.isEmpty
+            && self.agents == nextAgents
+            && self.settings == settings
+            && self.mainAgentId == resolvedMain
+            && self.collapsedSectionIds == nextCollapsed
+        self.mainAgentId = resolvedMain
+        if !unchanged {
+            self.agents = nextAgents
+            rebuildAgentsIndex()
+            self.settings = settings
+            self.collapsedSectionIds = nextCollapsed
+            syncCustomCollapseState()
         }
-        rebuildGroups()
+        if !hostId.isEmpty {
+            let nextDrafts = await store.loadAllDrafts(hostId: hostId)
+            if nextDrafts != draftsByAgentId {
+                draftsByAgentId = nextDrafts
+            }
+        }
+        if !unchanged {
+            rebuildGroups()
+        }
     }
 
     public func replaceRoster(_ newAgents: [AgentSummary]) {
-        agents = newAgents.map { sanitizeReadState($0) }
+        let nextAgents = newAgents.map { sanitizeReadState($0) }
+        if !agents.isEmpty && nextAgents == agents {
+            return
+        }
+        agents = nextAgents
         rebuildAgentsIndex()
         rebuildGroups()
     }
@@ -376,7 +423,8 @@ public final class HomeViewModel {
     }
 
     public func sectionForAgent(_ agentId: String) -> SidebarSection? {
-        settings.sidebarSections.first(where: { $0.agentIds.contains(agentId) })
+        _ = arrangementRevision
+        return cachedSectionByAgentId[agentId]
     }
 
     public func canMoveSectionUp(id: String) -> Bool {
@@ -568,6 +616,7 @@ public final class HomeViewModel {
         let wm = max(localReadWatermarks[agentId] ?? 0, nowMs, agentsById[agentId]?.lastMessageAt ?? 0)
         localReadWatermarks[agentId] = wm
         guard let idx = agents.firstIndex(where: { $0.id == agentId }) else { return }
+        guard agents[idx].hasUnread || agents[idx].unreadCount > 0 else { return }
         agents[idx].hasUnread = false
         agents[idx].unreadCount = 0
         agents[idx].lastViewedAt = max(agents[idx].lastViewedAt, wm)
@@ -843,7 +892,7 @@ public final class HomeViewModel {
             hasher.combine(b.avatarVersion ?? "")
             hasher.combine(b.avatarColor ?? "")
             hasher.combine(b.avatarShape ?? "")
-            hasher.combine(b.avatarDataUrl?.count ?? 0)
+            hasher.combine(b.avatarDataUrl?.utf8.count ?? 0)
             hasher.combine(b.explicitAvatarStyle?.rawValue ?? "")
         }
         let sig = hasher.finalize()
@@ -854,11 +903,54 @@ public final class HomeViewModel {
         }
     }
 
+    private func updateLiveActivityRevision() {
+        var hasher = Hasher()
+        for a in agents where a.isRunning || a.isComposingMessage || a.pendingAction != nil || a.awaitingUserResponse || a.activeProgress != nil {
+            hasher.combine(a.id)
+            hasher.combine(a.isRunning)
+            hasher.combine(a.isComposingMessage)
+            hasher.combine(a.awaitingUserResponse)
+            hasher.combine(a.pendingAction?.kind.rawValue ?? "")
+            hasher.combine(a.pendingAction?.entryId ?? "")
+            hasher.combine(a.activeProgress?.currentStep ?? "")
+            hasher.combine(a.activeProgress?.title ?? "")
+            hasher.combine(a.activeProgress?.summary ?? "")
+            hasher.combine(a.activeProgress?.open ?? 0)
+            hasher.combine(a.activeProgress?.blocked ?? 0)
+            hasher.combine(a.activeProgress?.pendingApprovals ?? 0)
+        }
+        let sig = hasher.finalize()
+        if sig != lastLiveActivitySig {
+            lastLiveActivitySig = sig
+            liveActivitySyncRevision &+= 1
+        }
+    }
+
+    private func rebuildSettingsDerivedCaches() {
+        cachedPinnedAgentIds = settings.pinnedAgentIds
+        cachedSidebarSections = settings.sidebarSections
+        var sectionMap: [String: SidebarSection] = [:]
+        for sec in cachedSidebarSections {
+            for aid in sec.agentIds where sectionMap[aid] == nil {
+                sectionMap[aid] = sec
+            }
+        }
+        cachedSectionByAgentId = sectionMap
+        cachedHiddenAgents = agents.filter { $0.isHiddenFromSidebar }
+        let visibleById = Dictionary(
+            agents.filter { !$0.isHiddenFromSidebar }.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        cachedPinnedAgents = cachedPinnedAgentIds.compactMap { visibleById[$0] }
+    }
+
     private func rebuildGroups() {
+        rebuildSettingsDerivedCaches()
         updateVisibleBotsAppearanceSnapshot()
+        updateLiveActivityRevision()
         let filteredAgents = currentFilteredAgents()
         if isGroupedArrangement {
-            let pinnedSet = Set(settings.pinnedAgentIds)
+            let pinnedSet = Set(cachedPinnedAgentIds)
             let unpinnedForGroups = filteredAgents.filter { !pinnedSet.contains($0.id) }
             cachedGroups = HomeArrangement.arrange(agents: unpinnedForGroups, pinnedIds: [])
             groupsDirty = false
@@ -866,13 +958,13 @@ public final class HomeViewModel {
         } else {
             cachedOfficialSections = HomeArrangement.arrangeOfficial(
                 agents: filteredAgents,
-                pinnedIds: settings.pinnedAgentIds,
-                sidebarSections: settings.sidebarSections
+                pinnedIds: cachedPinnedAgentIds,
+                sidebarSections: cachedSidebarSections
             )
             officialSectionsDirty = false
             groupsDirty = true
         }
-        flatAgents = HomeArrangement.arrangeFlat(agents: filteredAgents, pinnedIds: settings.pinnedAgentIds)
+        flatAgentsDirty = true
         arrangementRevision &+= 1
     }
 }

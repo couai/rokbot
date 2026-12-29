@@ -44,6 +44,7 @@ interface WorkerCompletionDeps {
 /** Settle a worker once, routing voice results to the call and coalescing sibling wakeups for chat. */
 export class WorkerCompletion {
   private readonly pendingWorkerWakeups = new Map<string, {
+    convId: string;
     ownerId: string;
     groupSpeakerIds?: string[];
     items: WorkerReport[];
@@ -53,10 +54,19 @@ export class WorkerCompletion {
   constructor(private readonly deps: WorkerCompletionDeps) {}
 
   cancelWakeup(agentId: string): void {
-    const pending = this.pendingWorkerWakeups.get(agentId);
-    if (!pending) return;
-    clearTimeout(pending.timer);
-    this.pendingWorkerWakeups.delete(agentId);
+    for (const [key, pending] of this.pendingWorkerWakeups) {
+      if (key === agentId || key.startsWith(`${agentId}:`)) {
+        clearTimeout(pending.timer);
+        this.pendingWorkerWakeups.delete(key);
+      }
+    }
+  }
+
+  hasPendingWakeup(agentId: string): boolean {
+    for (const key of this.pendingWorkerWakeups.keys()) {
+      if (key === agentId || key.startsWith(`${agentId}:`)) return true;
+    }
+    return false;
   }
 
   stop(): void {
@@ -71,7 +81,7 @@ export class WorkerCompletion {
     if (wObs) {
       this.deps.observations.lastObservedWorkerContext.set(record.id, { ...wObs, inFlight: false });
     }
-    if (outcome.status === 'done' && this.deps.db.db.open) {
+    if (outcome.status === 'done' && this.deps.db.db.open && !record.peerDelegation) {
       const sess = this.deps.db.getSubagentSession(record.id);
       const stickyEntry = {
         subagentId: record.id,
@@ -108,8 +118,13 @@ export class WorkerCompletion {
     if (!ownerId) return;
     if (record.origin !== 'voice') {
       const kind = outcome.status === 'done' ? 'subagent-completed' : 'subagent-failed';
-      const title =
-        outcome.status === 'done'
+      const title = record.peerDelegation
+        ? outcome.status === 'done'
+          ? `Internal peer task completed (${record.peerDelegation.targetAgentName})`
+          : outcome.status === 'aborted'
+            ? `Internal peer task stopped (${record.peerDelegation.targetAgentName})`
+            : `Internal peer task failed (${record.peerDelegation.targetAgentName})`
+        : outcome.status === 'done'
           ? `Subagent completed (${record.subagentType})`
           : outcome.status === 'aborted'
             ? `Subagent stopped (${record.subagentType})`
@@ -128,9 +143,10 @@ export class WorkerCompletion {
           status: outcome.status,
           stepsCompleted: outcome.stepsCompleted,
           ...(record.origin ? { origin: record.origin } : {}),
+          ...(record.peerDelegation ? { peerDelegation: record.peerDelegation } : {}),
         },
       });
-      if (skipWake) {
+      if (skipWake || record.peerDelegation) {
         this.deps.db.markActivityRead(ownerId, subAct.id);
       } else {
         this.deps.bus.publish(
@@ -195,26 +211,37 @@ export class WorkerCompletion {
         subagentId: record.id,
         maxInlineChars: 2_400,
       });
+      const detail = record.peerDelegation
+        ? `[Internal result from ${record.peerDelegation.targetAgentName}] ${compactReport.detail}`
+        : compactReport.detail;
       const item = {
         subagentId: record.id,
         subagentType: record.subagentType,
         prompt: record.prompt.slice(0, 120),
         verb,
-        detail: compactReport.detail,
+        detail,
         stepsCompleted: outcome.stepsCompleted ?? record.stepsCompleted ?? 0,
         ...(changedFiles && changedFiles.length > 0
           ? { changedFiles: changedFiles.slice(0, 12) }
           : {}),
       };
       const convId = record.conversationAgentId;
-      const groupSpeakerIds =
-        conv.isGroup && record.parentAgentId !== conv.id ? [record.parentAgentId] : undefined;
-      const otherRunning = this.deps.subagents
-        .listRunningSubagents(record.parentAgentId)
-        .some((w) => w.id !== record.id && w.conversationAgentId === convId && w.background);
-      const existingBuf = this.pendingWorkerWakeups.get(convId);
+      const groupSpeakerIds = conv.isGroup
+        ? record.peerDelegation
+          ? [record.peerDelegation.callerAgentId]
+          : record.parentAgentId !== conv.id
+            ? [record.parentAgentId]
+            : undefined
+        : undefined;
+      const wakeKey = groupSpeakerIds?.length ? `${convId}:${groupSpeakerIds.join(',')}` : convId;
+      const otherRunning = record.peerDelegation
+        ? false
+        : this.deps.subagents
+            .listRunningSubagents(record.parentAgentId)
+            .some((w) => w.id !== record.id && w.conversationAgentId === convId && w.background && !w.peerDelegation);
+      const existingBuf = record.peerDelegation ? undefined : this.pendingWorkerWakeups.get(wakeKey);
       const coalesceMs = Math.max(0, Number(process.env.ROKBOT_WORKER_WAKEUP_COALESCE_MS ?? 600));
-      if (!existingBuf && (!otherRunning || coalesceMs === 0)) {
+      if (record.peerDelegation || (!existingBuf && (!otherRunning || coalesceMs === 0))) {
         const wakePrompt = this.formatCoalescedWorkerWakePrompt([item]);
         void this.deps.runHiddenTurn(convId, ownerId, wakePrompt, {
           role: 'parent', contextNotice: true,
@@ -223,16 +250,17 @@ export class WorkerCompletion {
       } else if (existingBuf) {
         existingBuf.items.push(item);
         if (!otherRunning) {
-          this.flushPendingWorkerWakeups(convId);
+          this.flushPendingWorkerWakeups(wakeKey);
         } else {
           clearTimeout(existingBuf.timer);
-          existingBuf.timer = setTimeout(() => this.flushPendingWorkerWakeups(convId), coalesceMs);
+          existingBuf.timer = setTimeout(() => this.flushPendingWorkerWakeups(wakeKey), coalesceMs);
           existingBuf.timer.unref?.();
         }
       } else {
-        const timer = setTimeout(() => this.flushPendingWorkerWakeups(convId), coalesceMs);
+        const timer = setTimeout(() => this.flushPendingWorkerWakeups(wakeKey), coalesceMs);
         timer.unref?.();
-        this.pendingWorkerWakeups.set(convId, {
+        this.pendingWorkerWakeups.set(wakeKey, {
+          convId,
           ownerId,
           ...(groupSpeakerIds ? { groupSpeakerIds } : {}),
           items: [item],
@@ -279,13 +307,14 @@ export class WorkerCompletion {
     ].join('\n');
   }
 
-  private flushPendingWorkerWakeups(convId: string): void {
-    const pending = this.pendingWorkerWakeups.get(convId);
+  private flushPendingWorkerWakeups(wakeKey: string): void {
+    const pending = this.pendingWorkerWakeups.get(wakeKey);
     if (!pending) return;
-    this.cancelWakeup(convId);
+    clearTimeout(pending.timer);
+    this.pendingWorkerWakeups.delete(wakeKey);
     if (this.deps.pendingWorkLedger.shuttingDown || !this.deps.db.db.open || pending.items.length === 0) return;
     const wakePrompt = this.formatCoalescedWorkerWakePrompt(pending.items);
-    void this.deps.runHiddenTurn(convId, pending.ownerId, wakePrompt, {
+    void this.deps.runHiddenTurn(pending.convId, pending.ownerId, wakePrompt, {
       role: 'parent', contextNotice: true,
       ...(pending.groupSpeakerIds ? { groupSpeakerIds: pending.groupSpeakerIds } : {}),
     });

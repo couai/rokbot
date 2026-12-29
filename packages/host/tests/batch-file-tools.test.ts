@@ -353,4 +353,24 @@ describe('batch workspace tools', () => {
     server.kernel.planMode.enter('main');
     expect(runner.checkAutoReview('main', userId, 'box_apply_edits', args).reason).toMatch(/plan mode/i);
   });
+
+  it('supports replaceAll in box_apply_edits and contextLines in box_grep', async () => {
+    const { runner, userId, file, read, apply } = setup();
+    fs.writeFileSync(file('multi.txt'), ['line1', 'target alpha', 'mid', 'target beta', 'tail'].join('\n'));
+    await read(['multi.txt']);
+    const grepRes = await runner.execute('main', userId, 'box_grep', {
+      pattern: 'target', path: 'multi.txt', contextLines: 1,
+    });
+    expect(grepRes.isError).toBeFalsy();
+    const matches = (grepRes.output as { matches: string[] }).matches;
+    expect(matches.some((m) => m.includes('line1'))).toBe(true);
+    expect(matches.some((m) => m.includes('tail'))).toBe(true);
+
+    const noAll = await apply([{ path: 'multi.txt', oldString: 'target', newString: 'item' }]);
+    expect(noAll.isError).toBe(true);
+
+    const withAll = await apply([{ path: 'multi.txt', oldString: 'target', newString: 'item', replaceAll: true }]);
+    expect(withAll.isError).toBeFalsy();
+    expect(fs.readFileSync(file('multi.txt'), 'utf8')).toBe(['line1', 'item alpha', 'mid', 'item beta', 'tail'].join('\n'));
+  });
 });

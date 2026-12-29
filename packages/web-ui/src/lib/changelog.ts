@@ -19,6 +19,47 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.3.7',
+    date: '2026-12-30',
+    highlightsZh: [
+      '60fps 聊天与侧边栏滚动优化及可折叠窄轨（#578、#591、#597）：WeakMap 行复用、视口按需加载重卡片、记忆化侧边栏行/置顶瓷贴，并新增可折叠窄轨模式、未读呼吸圆点与悬浮预览。',
+      '建议浮层重构、快捷短语直发与 Bot 间协作跳底（#589、#590）：转换为轻量上弹选择浮层、支持多端同步展示样式、点击快捷短语直接发送，并为 Bot 间协作抽屉新增快速跳底按钮。',
+      '流中断线恢复、防陈旧刷新丢消息与语音挂断等待（#586、#596、#598、#582、#563）：错误条新增 Continue/Retry 操作，防止陈旧 transcript 刷新覆盖实时消息，等待主动来电播报完成后再挂断，并修复单美元符号/词内下划线与代理网关地址保留（#583）。',
+    ],
+    highlightsEn: [
+      '60fps Chat & Sidebar Scroll Optimization + Collapsible Rail (#578, #591, #597): WeakMap row reuse, viewport-gated heavy cards, memoized sidebar rows/tiles, and a collapsible sidebar rail with unread dots and hover preview.',
+      'Suggestions Popover, Quick-Phrase Tap-to-Send & Exchange Jump-to-Bottom (#589, #590): Upward select popover with synced display style, context-aware refresh, tap-to-send quick phrases, and quick jump-to-bottom in `AgentExchangeDrawer`.',
+      'Stream Recovery, Stale Refresh Guard & Voice Hangup Wait (#586, #596, #598, #582, #563): Continue/Retry actions on turn error chips, protection against stale refreshes dropping live messages, speech playback wait before call hangup, single-dollar/underscore Markdown guards, and FRP/proxy `gatewayUrl` preservation (#583).',
+    ],
+    items: [
+      {
+        zh: '60fps 聊天与 Bot 列表滚动优化，新增可折叠侧边栏窄轨与悬浮预览（#578、#591、#597）。',
+        en: '60fps chat and bot-list scrolling with collapsible sidebar rail and hover preview (#578, #591, #597).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '建议浮层重构、多端同步展示样式、快捷短语点击直发与 Bot 间协作快速跳底（#589、#590）。',
+        en: 'Suggestions select popover, synced display style, tap-to-send quick phrases, and inter-bot exchange jump-to-bottom (#589, #590).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '错误条 Continue/Retry 恢复、防陈旧刷新丢消息、语音播报挂断等待与 Markdown 符号防护（#586、#596、#598、#582、#563）。',
+        en: 'Turn error Continue/Retry actions, stale transcript refresh guard, voice playback wait before hangup, and Markdown dollar/underscore guards (#586, #596, #598, #582, #563).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '桌面端 Host 桥接在 FRP / 反向代理下保留可达 `gatewayUrl`（#583）。',
+        en: 'Preserves reachable `gatewayUrl` behind FRP and reverse proxies in the desktop host bridge (#583).',
+        platforms: ['desktop'],
+      },
+      {
+        zh: '修复便携版 ZIP 更新回退与编码工作台 `.cmd` 启动 `EINVAL` 报错（#564）。',
+        en: 'Fixes portable ZIP update fallback and `.cmd` shim `EINVAL` spawn errors in coding workbench bridges (#564).',
+        platforms: ['win'],
+      },
+    ],
+  },
+  {
     version: '0.3.6',
     date: '2026-12-29',
     highlightsZh: [

@@ -9,6 +9,19 @@ export interface VoiceHangupOptions {
   afterItemId?: string;
   waitForPlayback: boolean;
   estimatedAudioMs?: number;
+  spokenText?: string;
+}
+
+export interface PregeneratedOpeningAudio {
+  text: string;
+  voiceId: string;
+  speed: number;
+  abortController: AbortController;
+  audioPromise: Promise<{
+    buffer: Buffer;
+    contentType: string;
+    isFallback: boolean;
+  } | null>;
 }
 
 export interface VoiceCallTurnRecord extends VoiceCallTurnInput {
@@ -27,6 +40,7 @@ export interface PendingVoiceSession {
   expiresAtMs: number;
   openingLine?: string;
   callReason?: string;
+  pregenOpening?: PregeneratedOpeningAudio;
 }
 
 export interface ActiveAgentCall {

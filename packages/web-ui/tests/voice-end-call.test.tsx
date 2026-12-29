@@ -298,4 +298,45 @@ describe('VoiceCallOverlay EndVoiceCall / voice.ended handling', () => {
     );
     expect(createSessionSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('keeps overlay live on normal WS close (code 1000) until in-flight audio drains', async () => {
+    render(<VoiceCallOverlay />);
+    await waitFor(() => expect(wsInstances.length).toBe(1));
+    const ws = wsInstances[0]!;
+
+    const pcmBytes = new Uint8Array(16);
+    pcmBytes[0] = 0x10;
+    pcmBytes[1] = 0x20;
+    const pcmB64 = btoa(String.fromCharCode(...pcmBytes));
+
+    act(() => {
+      ws.onmessage?.({ data: JSON.stringify({ type: 'response.created', response: { id: 'resp-close' } }) });
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: 'response.audio.delta',
+          response_id: 'resp-close',
+          item_id: 'item-close',
+          delta: pcmB64,
+        }),
+      });
+      ws.onmessage?.({ data: JSON.stringify({ type: 'response.done', response: { id: 'resp-close' } }) });
+      ws.onclose?.({ code: 1000, reason: 'Normal close' });
+    });
+
+    expect(startedSources.length).toBe(1);
+    expect(setVoiceCallAgentIdSpy).not.toHaveBeenCalledWith(null);
+
+    act(() => {
+      startedSources[0]!.onended?.();
+    });
+
+    await waitFor(() => expect(setVoiceCallAgentIdSpy).toHaveBeenCalledWith(null), { timeout: 1000 });
+    expect(upsertReceiptSpy).toHaveBeenCalledWith(
+      'bot-1',
+      expect.objectContaining({
+        callId: 'call-end-web',
+        ending: 'remote-closed',
+      }),
+    );
+  });
 });

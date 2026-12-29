@@ -58,6 +58,11 @@ export class VoiceResponse {
     return !this.drained && this.firstSentAt !== undefined && Date.now() - this.firstSentAt < this.sentMs;
   }
 
+  get remainingPlaybackMs(): number {
+    if (this.drained || this.cancelled || this.firstSentAt === undefined) return 0;
+    return Math.max(0, Math.round(this.sentMs - (Date.now() - this.firstSentAt)));
+  }
+
   interrupt(audioEndMs?: number): void {
     // response.cancel usually arrives first. An explicit client playhead replaces
     // the provisional wall-clock estimate, but repeated cutoffs can only shorten it.

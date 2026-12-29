@@ -6,7 +6,7 @@ import { uuid } from '../util/ids.js';
 import { overflowSummaryMessage } from './compaction.js';
 import { planContextImages } from './engine/image-context.js';
 import type { VoiceSidecarState } from './voice-tools.js';
-import type { SentPrefixState } from './context-planner.js';
+import { turnReminder, type SentPrefixState } from './context-planner.js';
 import {
   appendDegradedToolSummary,
   CORE_ALWAYS_ON_TOOLS,
@@ -19,16 +19,20 @@ import {
   pairToolResults,
   partitionDeferredTools,
   sessionToolOrder,
+  WORKSPACE_ON_DEMAND,
   type DeferredPartitionOptions,
   type HistoricalToolResult,
   type PlanModeManager,
   type WorkingStateProjector,
 } from './engine/index.js';
-import { inferBotProactivePersona, resolveEffectiveProactiveCallEnabled } from './proactive.js';
+import { inferBotProactivePersona, resolveEffectiveProactiveCallEnabled, resolveEffectiveSessionCallEnabled } from './proactive.js';
 import {
+  buildAutomationTailReminder,
   formatLocalDate,
   formatLocalTimestamp,
   formatRuntimeContextDeltaReminder,
+  hasEmbeddedVolatileSection,
+  splitCrossTaskPrompt,
   type PromptAssembler,
   type PromptRole,
   type RuntimeContextSection,
@@ -118,6 +122,7 @@ export class ChatHistory {
   // until that mode ends, unless an explicit lookup pins it for the session.
   private readonly activatedDeferredTools = new Map<string, Map<string, 'explicit' | 'automatic'>>();
   private readonly hydratedActivatedTools = new Set<string>();
+  private readonly pinnedRuntimeTails = new Map<string, string | null>();
 
   constructor(private readonly deps: ChatHistoryDeps) {}
 
@@ -132,6 +137,9 @@ export class ChatHistory {
     }
     for (const key of this.hydratedActivatedTools.keys()) {
       if (key === agentId || key.startsWith(prefix)) this.hydratedActivatedTools.delete(key);
+    }
+    for (const key of this.pinnedRuntimeTails.keys()) {
+      if (key === agentId || key.startsWith(prefix)) this.pinnedRuntimeTails.delete(key);
     }
   }
 
@@ -151,7 +159,7 @@ export class ChatHistory {
       const seen = new Map<string, { firstIdx: number; lastIdx: number }>();
       const record = (rawName: string, idx: number) => {
         const name = rawName.trim();
-        if (!name || CORE_ALWAYS_ON_TOOLS.has(name)) return;
+        if (!name || (CORE_ALWAYS_ON_TOOLS.has(name) && !WORKSPACE_ON_DEMAND.has(name))) return;
         const prev = seen.get(name);
         if (prev) {
           prev.lastIdx = idx;
@@ -373,6 +381,42 @@ export class ChatHistory {
     };
   }
 
+  canAutomationShareParentPrefix(
+    conversationAgentId: string,
+    speaker: AgentRecord,
+    opts?: { userId?: string; voiceCallMode?: boolean; isOnboarding?: boolean },
+  ): boolean {
+    if (opts?.voiceCallMode) return false;
+    if (this.deps.prompts.settingsStore.getActiveBasePrompt('automation').modified) {
+      return false;
+    }
+    if (
+      this.deps.router.isDemoForAgent(speaker.id) ||
+      this.deps.router.isDemoForAgent(speaker.id, 'automation')
+    ) {
+      return false;
+    }
+    const conversation = this.deps.db.getAgentRecord(conversationAgentId) ?? speaker;
+    const effectiveUserId = opts?.userId ?? speaker.ownerUserId;
+    const parentDualBrainFrontdesk =
+      this.deps.isDualBrainFrontdeskEnabled(effectiveUserId, conversationAgentId) &&
+      !conversation.isGroup &&
+      !opts?.isOnboarding;
+    if (parentDualBrainFrontdesk) return false;
+    const modelCfg = this.deps.db.getModelConfigRow().config;
+    const validProfiles = new Map(modelCfg.profiles.map((p) => [p.id, p]));
+    const baseProfileId = modelCfg.botRoutes?.[speaker.id]?.profileId ?? modelCfg.defaultRoute?.profileId;
+    const autoScenarioProfileId = modelCfg.scenarioRoutes?.automation?.profileId;
+    if (autoScenarioProfileId && validProfiles.has(autoScenarioProfileId) && autoScenarioProfileId !== baseProfileId) {
+      const baseProf = baseProfileId ? validProfiles.get(baseProfileId) : undefined;
+      const autoProf = validProfiles.get(autoScenarioProfileId)!;
+      if (!baseProf || baseProf.providerId !== autoProf.providerId || baseProf.model !== autoProf.model) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   buildChatHistory(
     conversationAgentId: string,
     speaker: AgentRecord,
@@ -389,22 +433,50 @@ export class ChatHistory {
       pinSystemBaseline?: boolean;
       deferImageReads?: boolean;
       isOnboarding?: boolean;
+      proactiveTurn?: boolean;
       externalMemorySection?: string | null;
     },
   ): ChatMessage[] {
     const conversation = this.deps.db.getAgentRecord(conversationAgentId) ?? speaker;
     const effectiveUserId = opts?.userId ?? speaker.ownerUserId;
+    const shareParentPrefixForAutomation =
+      opts?.role === 'automation' &&
+      Boolean(opts?.pinSystemBaseline) &&
+      this.canAutomationShareParentPrefix(conversationAgentId, speaker, {
+        userId: effectiveUserId,
+        voiceCallMode: opts?.voiceCallMode,
+        isOnboarding: opts?.isOnboarding,
+      });
+    const isProactiveTurn = Boolean(
+      opts?.proactiveTurn || opts?.role === 'automation' || opts?.isOnboarding,
+    );
+    const toolListingProactiveTurn = isProactiveTurn && !shareParentPrefixForAutomation;
+    const effectiveProactiveCallEnabled =
+      !conversation.isGroup &&
+      resolveEffectiveProactiveCallEnabled(this.deps.db, speaker.id, effectiveUserId);
+    const effectiveSessionCallEnabled =
+      !conversation.isGroup &&
+      !toolListingProactiveTurn &&
+      resolveEffectiveSessionCallEnabled(this.deps.db, speaker.id, effectiveUserId);
+    const effectiveRole: PromptRole = shareParentPrefixForAutomation ? 'parent' : (opts?.role ?? 'parent');
+    const effectiveScenario: ScenarioKey | undefined = shareParentPrefixForAutomation ? undefined : opts?.scenario;
+    const automationTailReminder = shareParentPrefixForAutomation
+      ? buildAutomationTailReminder(this.deps.prompts.settingsStore.getActiveBasePrompt('automation'), {
+          disableCallUser: !effectiveProactiveCallEnabled,
+        })
+      : null;
     const dualBrainFrontdesk =
       this.deps.isDualBrainFrontdeskEnabled(effectiveUserId, conversationAgentId) &&
       !conversation.isGroup &&
       !opts?.voiceCallMode &&
       !opts?.isOnboarding &&
       opts?.role !== 'automation';
-    const activeVisionCandidate = this.deps.router.resolveCandidates(speaker.id, opts?.scenario)[0];
+    const activeVisionCandidate = this.deps.router.resolveCandidates(speaker.id, effectiveScenario)[0];
     const allPermittedForPrompt = this.deps.tools.getToolsForAgent(speaker.id, {
       conversationAgentId,
       userId: effectiveUserId,
       modelSupportsVision: activeVisionCandidate?.supportsVision === true,
+      proactiveTurn: toolListingProactiveTurn,
     });
     // Describe the permitted on-demand catalog, not the shrinking set of
     // unloaded tools. ToolSearch already sends the selected schemas. Loading
@@ -435,24 +507,24 @@ export class ChatHistory {
             ...DEMO_ONLY_TOOL_NAMES,
           ],
     );
+    const promptBoxEnv = this.deps.resolvePromptBoxEnv(
+      conversation.isGroup && speaker.id !== conversationAgentId ? speaker.id : conversationAgentId,
+      effectiveUserId,
+      allPermittedForPrompt,
+    );
     const assembled = this.deps.prompts.assemble({
-      role: opts?.role ?? 'parent',
+      role: effectiveRole,
       speaker,
       conversation,
       userId: effectiveUserId,
       isGroup: conversation.isGroup,
       voiceCallMode: opts?.voiceCallMode,
       dualBrainFrontdesk,
-      proactiveCallEnabled:
-        !conversation.isGroup &&
-        resolveEffectiveProactiveCallEnabled(this.deps.db, speaker.id, effectiveUserId),
-      scenario: opts?.scenario,
+      proactiveCallEnabled: effectiveProactiveCallEnabled,
+      sessionCallEnabled: effectiveSessionCallEnabled,
+      scenario: effectiveScenario,
       modelSupportsVision: activeVisionCandidate?.supportsVision === true,
-      ...this.deps.resolvePromptBoxEnv(
-        conversation.isGroup && speaker.id !== conversationAgentId ? speaker.id : conversationAgentId,
-        effectiveUserId,
-        allPermittedForPrompt,
-      ),
+      ...promptBoxEnv,
       syncedAttachments: opts?.syncedAttachments,
       extraRuntimeSections: this.buildExtraRuntimeSections(
         conversationAgentId,
@@ -467,7 +539,7 @@ export class ChatHistory {
     const transcriptWin = computeActiveTranscriptWindow(activeVisionCandidate?.contextWindowTokens, {
       voiceCallMode: opts?.voiceCallMode,
     });
-    const baselineKey = `${conversationAgentId}:${speaker.id}:${opts?.role ?? 'parent'}:${opts?.voiceCallMode ? 'voice' : 'chat'}`;
+    const baselineKey = `${conversationAgentId}:${speaker.id}:${effectiveRole}:${opts?.voiceCallMode ? 'voice' : 'chat'}`;
     let windowStepped = false;
     const entries = this.deps.db.getActiveTranscriptAfterSeq(conversationAgentId, afterSeq, transcriptWin.limit, {
       windowStride: transcriptWin.windowStride,
@@ -481,7 +553,16 @@ export class ChatHistory {
       if (e.kind === 'tool-call' || e.kind === 'tool-result') return e.groupSpeakerId === speaker.id;
       return true;
     }) : entries;
-    let effectiveSystemPrompt = assembled.prompt;
+    const splitVolatileTail = Boolean(opts?.pinSystemBaseline && !opts.voiceCallMode);
+    const promptSplit = splitVolatileTail
+      ? splitCrossTaskPrompt(assembled, {
+          boxMode: promptBoxEnv.boxMode,
+          isGroup: conversation.isGroup,
+          voiceCallMode: opts?.voiceCallMode,
+        })
+      : null;
+    let effectiveSystemPrompt = promptSplit ? promptSplit.staticPrompt : assembled.prompt;
+    let pinnedVolatileReminder: string | null = promptSplit?.volatileReminder ?? null;
     let pendingAnchoredRuntimeDelta: { anchorEntryId?: string; content: string } | null = null;
     let activeBaseline: ReturnType<HostDatabase['getPromptBaseline']> = null;
     if (opts?.pinSystemBaseline) {
@@ -501,14 +582,34 @@ export class ChatHistory {
           cacheKey: baselineKey,
           agentId: conversationAgentId,
           staticDigest: assembled.staticDigest,
-          pinnedSystemPrompt: assembled.prompt,
+          pinnedSystemPrompt: promptSplit ? promptSplit.staticPrompt : assembled.prompt,
           initialRuntimeDigest: assembled.runtimeContext.digest,
           lastRuntimeSectionsJson: serializedRuntime,
           lastRuntimeDigest: assembled.runtimeContext.digest,
         });
+        if (splitVolatileTail) {
+          this.pinnedRuntimeTails.set(baselineKey, promptSplit!.volatileReminder);
+        }
         activeBaseline = this.deps.db.getPromptBaseline(baselineKey);
       } else {
         effectiveSystemPrompt = activeBaseline.pinnedSystemPrompt;
+        if (splitVolatileTail && promptSplit) {
+          if (this.pinnedRuntimeTails.has(baselineKey)) {
+            pinnedVolatileReminder = this.pinnedRuntimeTails.get(baselineKey) ?? null;
+          } else if (
+            // Legacy baseline created before volatile sections moved to the tail reminder.
+            hasEmbeddedVolatileSection(activeBaseline.pinnedSystemPrompt, {
+              boxMode: promptBoxEnv.boxMode,
+              isGroup: conversation.isGroup,
+              voiceCallMode: opts?.voiceCallMode,
+            })
+          ) {
+            pinnedVolatileReminder = null;
+            this.pinnedRuntimeTails.set(baselineKey, null);
+          } else {
+            this.pinnedRuntimeTails.set(baselineKey, promptSplit.volatileReminder);
+          }
+        }
         if (session && coldVoice) session.initialSections = assembled.runtimeContext.sections;
         const restoreVoice = session && session.lastRuntimeDigest !== activeBaseline.lastRuntimeDigest;
         if (restoreVoice) {
@@ -600,6 +701,13 @@ export class ChatHistory {
     }
 
     const msgs: ChatMessage[] = [systemPromptMessage(assembled, effectiveSystemPrompt)];
+    if (pinnedVolatileReminder) {
+      // Mark the volatile tail so providers can emit it as a leading `<system-reminder>`
+      // inside the first user message (avoiding DeepSeek tools-cache invalidation from a
+      // second system message) while overflow compaction and worker truncation still
+      // preserve it with all leading system messages.
+      msgs.push({ role: 'system', content: pinnedVolatileReminder, volatileTail: true });
+    }
 
     const userTz = opts?.includeUserTimestamps
       ? this.deps.db.getHostSettings(effectiveUserId).userTimeZone || 'Asia/Shanghai'
@@ -1293,10 +1401,24 @@ export class ChatHistory {
       }
     }
     if (opts?.injectedUserPrompt && opts.injectedUserPrompt.trim()) {
-      const injectedContent = opts.includeUserTimestamps
-        ? `${opts.injectedUserPrompt}\n\n[Current local time: ${formatLocalTimestamp(Date.now(), userTz)} (${userTz})]`
+      const bodyWithContract = automationTailReminder
+        ? `${opts.injectedUserPrompt}\n\n<system-reminder>\n${automationTailReminder}\n</system-reminder>`
         : opts.injectedUserPrompt;
+      const injectedContent = opts.includeUserTimestamps
+        ? `${bodyWithContract}\n\n[Current local time: ${formatLocalTimestamp(Date.now(), userTz)} (${userTz})]`
+        : bodyWithContract;
       msgs.push({ role: 'user', content: injectedContent });
+    } else if (automationTailReminder) {
+      const reminderMsg = turnReminder({
+        role: 'user',
+        content: `<system-reminder>\n${automationTailReminder}\n</system-reminder>`,
+      });
+      const lastMsg = msgs[msgs.length - 1];
+      if (lastMsg?.role === 'user' && msgs.length > historyStartIdx) {
+        msgs.splice(msgs.length - 1, 0, reminderMsg);
+      } else {
+        msgs.push(reminderMsg);
+      }
     }
     const firstUserIdx = msgs.findIndex(
       (m, idx) => idx >= historyStartIdx && m.role === 'user' && !isSyntheticTimeAnchorMessage(m),

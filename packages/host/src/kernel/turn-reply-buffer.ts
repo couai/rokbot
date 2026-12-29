@@ -1,7 +1,9 @@
 import type { EventBus } from '../events/bus.js';
 import type { HostDatabase } from '../storage/db.js';
 import { uuid } from '../util/ids.js';
-import { hasVisibleText, shouldBufferSilentPrefix, stripLeadingBlankOrInvisible } from '../util/silent-reply.js';
+import {
+  hasVisibleText, isSilentSentinelText, shouldBufferSilentPrefix, stripLeadingBlankOrInvisible,
+} from '../util/silent-reply.js';
 import type { TurnDelivery } from './turn-delivery.js';
 import type { ToolInteraction } from './turn-tool-pause.js';
 
@@ -14,6 +16,7 @@ export interface ReplyDraft {
   entryId: string | null;
   seq: number | null;
   timestampMs: number | null;
+  finalizedText?: string;
 }
 
 export interface ReplyBufferDeps {
@@ -139,6 +142,7 @@ export function createReplyBuffer(
     cancelTimer();
     const removedId = draft.entryId;
     draft.text = '';
+    draft.finalizedText = undefined;
     if (!removedId) return;
     draft.entryId = null;
     draft.seq = null;
@@ -150,20 +154,41 @@ export function createReplyBuffer(
   function finalize() {
     if (!draft.entryId && !hasVisibleText(draft.text)) return;
     draft.text = stripLeadingBlankOrInvisible(draft.text);
+    if (draft.entryId && draft.finalizedText === draft.text) return;
+    const isInitialVisible = draft.finalizedText === undefined;
     if (draft.entryId) {
       const done = db.updateTranscriptEntry(agentId, entry(draft.entryId, 'update', false, draft.timestampMs ?? Date.now()));
       bus.publish('transcript', { type: 'updated', agentId, entry: done }, audience);
-      if (hasVisibleText(draft.text)) delivery.recordVisibleReply();
+      if (isInitialVisible && hasVisibleText(draft.text)) delivery.recordVisibleReply();
     } else {
       draft.entryId = `reply-${uuid().slice(0, 12)}`;
       const done = db.appendTranscriptEntry(agentId, entry(draft.entryId, 'append', false, draft.timestampMs ?? Date.now()));
       bus.publish('transcript', { type: 'appended', agentId, entry: done }, audience);
       delivery.recordVisibleReply();
     }
+    draft.finalizedText = draft.text;
+  }
+
+  function flushPreTool() {
+    const afterSend = delivery.toolDeliveries > 0;
+    const quietOnboarding = options.isOnboarding && afterSend;
+    if (options.streamingRepliesEnabled || quietOnboarding || suppressLive || draft.entryId) return;
+    if (
+      !hasVisibleText(draft.text) ||
+      isSilentSentinelText(draft.text, { afterSend, silenceAllowed: options.isSilenceAllowedTurn }) ||
+      delivery.alreadyDelivered(draft.text)
+    ) {
+      return;
+    }
+    markVisible();
+    noteToken();
+    draft.timestampMs ??= Date.now();
+    finalize();
+    if (markedComposing) setComposing(false);
   }
 
   return {
-    draft, noteToken, append, remove, finalize, cancelTimer,
+    draft, noteToken, append, remove, finalize, flushPreTool, cancelTimer,
     get firstTokenMs() { return firstTokenMs; },
     clearComposing() {
       if (markedComposing || draft.entryId) setComposing(false);

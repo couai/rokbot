@@ -86,7 +86,8 @@ export const XPostCard: React.FC<{
               src={src}
               alt=""
               loading="lazy"
-              className="w-full max-h-40 object-cover rounded-[12px] border border-[var(--rok-hairline-ring)]"
+              decoding="async"
+              className="w-full aspect-[16/10] max-h-40 object-cover rounded-[12px] border border-[var(--rok-hairline-ring)] bg-[var(--rok-bg-surface-2)]"
             />
           ))}
         </div>

@@ -393,7 +393,7 @@ export class HostServer {
       bus: this.bus,
       wakeBot: async (agentId, ownerUserId, prompt) => {
         try {
-          await this.kernel.runHiddenTurn(agentId, ownerUserId, prompt, { role: 'parent' });
+          await this.kernel.runHiddenTurn(agentId, ownerUserId, prompt, { role: 'parent', proactiveTurn: true });
           return { ok: true };
         } catch (err) {
           return { ok: false, reason: err instanceof Error ? err.message : String(err) };

@@ -66,6 +66,8 @@ describe('Round 27 Desktop & Web UX Parity', () => {
       rightPanelTab: 'detail',
       toasts: [],
       taskProgressRevision: 0,
+      composerSuggestionsVisible: false,
+      suggestionsDisplayStyle: 'popover',
     });
     useChatStore.setState({
       entriesByAgent: { 'bot-r27': [] },
@@ -249,7 +251,7 @@ describe('Round 27 Desktop & Web UX Parity', () => {
     expect(await screen.findByTestId('canvas-copy-link-btn')).toBeInTheDocument();
   });
 
-  it('Composer suggestions bar converts vertical wheel deltaY into horizontal scrollLeft', async () => {
+  it('Composer suggestions popover renders scrollable select list and supports keyboard navigation and selection', async () => {
     vi.spyOn(api, 'getSuggestions').mockResolvedValue({
       enabled: true,
       quickPhrases: [{ id: '1', text: 'Summarize our status update quickly' }],
@@ -262,15 +264,46 @@ describe('Round 27 Desktop & Web UX Parity', () => {
     vi.spyOn(api, 'listPlugins').mockResolvedValue({ machines: [] } as never);
 
     render(<Composer agent={makeAgent()} />);
-    const input = screen.getByTestId('composer-input');
+    const input = screen.getByTestId('composer-input') as HTMLTextAreaElement;
     fireEvent.focus(input);
 
-    const track = await screen.findByTestId('suggestions-scroll-track');
-    Object.defineProperty(track, 'scrollWidth', { value: 900, configurable: true });
-    Object.defineProperty(track, 'clientWidth', { value: 300, configurable: true });
-    track.scrollLeft = 0;
+    const bar = await screen.findByTestId('suggestions-bar');
+    expect(bar).toHaveAttribute('data-suggestions-style', 'popover');
+    expect(bar).toHaveAttribute('role', 'listbox');
 
-    fireEvent.wheel(track, { deltaY: 120, deltaX: 0 });
-    expect(track.scrollLeft).toBe(120);
+    const list = await screen.findByTestId('suggestions-select-list');
+    expect(list.className).toContain('overflow-y-auto');
+    expect(list.querySelectorAll('[role="option"]')).toHaveLength(4);
+
+    // AI suggestions appear ahead of quick phrases or quick phrases appear alongside; navigate by ArrowDown/ArrowUp
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    const firstOption = screen.getByTestId('suggestion-chip-0');
+    expect(firstOption).toHaveAttribute('data-suggestion-highlighted', 'true');
+    expect(firstOption).toHaveAttribute('aria-selected', 'true');
+
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    const secondOption = screen.getByTestId('suggestion-chip-1');
+    expect(secondOption).toHaveAttribute('data-suggestion-highlighted', 'true');
+    expect(firstOption).not.toHaveAttribute('data-suggestion-highlighted', 'true');
+
+    fireEvent.keyDown(input, { key: 'ArrowUp' });
+    expect(firstOption).toHaveAttribute('data-suggestion-highlighted', 'true');
+
+    // Navigate to an AI suggestion option and press Enter to fill draft
+    const aiOption = list.querySelector('[data-suggestion-type="ai"]') as HTMLElement;
+    const aiIdx = Number(aiOption.getAttribute('data-testid')?.replace('suggestion-chip-', ''));
+    for (let i = 0; i < aiIdx; i += 1) {
+      fireEvent.keyDown(input, { key: 'ArrowDown' });
+    }
+    expect(aiOption).toHaveAttribute('data-suggestion-highlighted', 'true');
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(input.value).toBe('Check latest logs and report errors');
+    });
+    expect(screen.getByTestId('suggestions-undo-btn')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('suggestions-dismiss-btn'));
+    expect(screen.queryByTestId('suggestions-bar')).not.toBeInTheDocument();
   });
 });

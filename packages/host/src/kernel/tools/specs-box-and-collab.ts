@@ -822,6 +822,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
         path: { type: 'string' },
         glob: { type: 'string' },
         caseInsensitive: { type: 'boolean' },
+        contextLines: { type: 'number' },
         maxResults: { type: 'number' },
       },
       required: ['pattern'],

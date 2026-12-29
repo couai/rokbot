@@ -35,16 +35,22 @@ public final class AppContextHolder {
         void onTransportChanged(boolean recovered);
     }
 
+    public interface ForegroundListener {
+        void onForegroundChanged(boolean foreground);
+    }
+
     private static volatile Application sApplication;
     private static volatile boolean sInitialized = false;
     private static volatile boolean sAppCreated = false;
     private static volatile int sStartedCount = 0;
+    private static volatile boolean sChangingConfig = false;
     private static volatile String sViewingAgentId = null;
     private static volatile String sLastAgentId = null;
     private static volatile WeakReference<Activity> sCurrentActivity = new WeakReference<>(null);
     private static volatile WeakReference<Activity> sLastMainActivity = new WeakReference<>(null);
     private static volatile Navigator sNavigator = null;
     private static volatile TransportRecoveryListener sTransportRecoveryListener = null;
+    private static volatile ForegroundListener sForegroundListener = null;
 
     private static final Set<Activity> sStartedActivities =
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
@@ -57,6 +63,19 @@ public final class AppContextHolder {
 
     public static void setTransportRecoveryListener(TransportRecoveryListener listener) {
         sTransportRecoveryListener = listener;
+    }
+
+    public static void setForegroundListener(ForegroundListener listener) {
+        sForegroundListener = listener;
+    }
+
+    private static void notifyForegroundChanged(boolean foreground) {
+        ForegroundListener l = sForegroundListener;
+        if (l != null) {
+            try {
+                l.onForegroundChanged(foreground);
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static void notifyTransportChanged(boolean recovered) {
@@ -123,16 +142,20 @@ public final class AppContextHolder {
                 }
                 int prevCount;
                 int nowCount;
+                boolean wasChangingConfig;
                 synchronized (sStartedActivities) {
                     prevCount = sStartedActivities.size();
                     sStartedActivities.add(activity);
                     nowCount = sStartedActivities.size();
                     sStartedCount = nowCount;
+                    wasChangingConfig = sChangingConfig;
+                    sChangingConfig = false;
                 }
-                if (prevCount == 0 && nowCount > 0) {
+                if (prevCount == 0 && nowCount > 0 && !wasChangingConfig) {
                     Application a = activity.getApplication();
                     Context ctx = a != null ? a : activity.getApplicationContext();
                     PushManager.getInstance(ctx).onForegroundChanged(true);
+                    notifyForegroundChanged(true);
                     HostProfile.refresh(ctx, true);
                     AppUpdater.onAppForeground(activity);
                     if (Storage.isPaired(ctx)) {
@@ -162,16 +185,22 @@ public final class AppContextHolder {
                 if (activity == null) return;
                 int prevCount;
                 int nowCount;
+                boolean isChanging = activity.isChangingConfigurations();
                 synchronized (sStartedActivities) {
                     prevCount = sStartedActivities.size();
                     sStartedActivities.remove(activity);
                     nowCount = sStartedActivities.size();
                     sStartedCount = nowCount;
+                    if (prevCount > 0 && nowCount == 0 && isChanging) {
+                        sChangingConfig = true;
+                        return;
+                    }
                 }
                 if (prevCount > 0 && nowCount == 0) {
                     Application a = activity.getApplication();
                     Context ctx = a != null ? a : activity.getApplicationContext();
                     PushManager.getInstance(ctx).onForegroundChanged(false);
+                    notifyForegroundChanged(false);
                     TailcatManager.get().onAppBackground();
                 }
             }

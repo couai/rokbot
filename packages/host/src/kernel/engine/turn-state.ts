@@ -19,6 +19,8 @@ export const MAX_EMPTY_RESPONSE_RETRIES_PER_TURN = 2;
 export const MAX_LOOP_NUDGES_PER_TURN = 2;
 export const MAX_UNOFFERED_TOOL_RETRIES_PER_TURN = 2;
 export const MAX_STEP_DECODE_RETRIES_PER_STEP = 1;
+export const MAX_MID_STREAM_RETRIES_PER_STEP = 2;
+export const MAX_MID_STREAM_RETRIES_PER_TURN = 4;
 
 export class UnofferedToolCallsError extends Error {
   readonly toolNames: string[];
@@ -50,7 +52,58 @@ export class StepRetriesExhaustedError extends Error {
 const TRANSIENT_PROVIDER_DECODE_RE =
   /\b(?:output[_ ]?decode|provider[_ ]?decode|failed to decode|decode error|decoder error|malformed (?:json|tool|function)|invalid (?:json|tool[_ ]?call|function[_ ]?call)|json[_ ]?parse|unexpected end of json|unterminated string|model produced invalid|invalid arguments json|tool call arguments|constrained decoding|sampling failed|corrupt(?:ed)? stream|truncated sse|invalid sse)\b/i;
 
+const TRANSIENT_STREAM_DISCONNECT_RE =
+  /(?:^Stream error:|^Network error:|Stream idle timeout|\b(?:terminated|ECONNRESET|ECONNABORTED|EPIPE|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|premature close|network socket disconnected)\b)/i;
+
 const NON_RETRYABLE_STATUS_CODES = new Set([401, 403, 404, 413, 429]);
+
+/**
+ * Detect transient mid-stream network/socket interruptions (e.g. `Stream error: terminated (read ECONNRESET)`
+ * or stream idle timeout) that are safe to resume/retry within the bounded per-step/turn budget.
+ */
+export function isTransientStreamDisconnectError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof Error && err.name === 'AbortError') return false;
+  const rec = typeof err === 'object'
+    ? (err as { status?: unknown; code?: unknown; retryable?: unknown; message?: unknown })
+    : null;
+  const status = typeof rec?.status === 'number' ? rec.status : null;
+  const retryable = rec?.retryable === true;
+  const code = typeof rec?.code === 'string' ? rec.code : '';
+  const message = err instanceof Error ? err.message : String(rec?.message ?? err);
+
+  if (code === 'quota_exhausted' || code === 'context_length_exceeded' || code === 'invalid_api_key') {
+    return false;
+  }
+  if (status === 504 && retryable && /Stream idle timeout/i.test(message)) {
+    return true;
+  }
+  if (status !== null) {
+    if (NON_RETRYABLE_STATUS_CODES.has(status)) return false;
+    return false;
+  }
+  return TRANSIENT_STREAM_DISCONNECT_RE.test(message) || TRANSIENT_STREAM_DISCONNECT_RE.test(code);
+}
+
+/**
+ * Format raw internal errors (especially mid-stream network resets / timeouts) into clear
+ * user-facing text while preserving unrelated domain/validation error messages.
+ */
+export function formatUserFacingTurnError(err: unknown, promptText = ''): string {
+  const raw = (err instanceof Error ? err.message : String(err)).replace(/^Error:\s*/i, '').trim() || 'Request failed';
+  const isZh = /[\u4e00-\u9fff]/.test(promptText);
+  if (/Stream idle timeout/i.test(raw)) {
+    return isZh
+      ? '网络连接超时，已自动重试仍未恢复，请点击重试或发送「继续」。'
+      : 'Stream idle timeout: connection timed out before completion. Please retry or send "Continue".';
+  }
+  if (isTransientStreamDisconnectError(err) || /^(?:Stream error|Network error):/i.test(raw)) {
+    return isZh
+      ? '网络连接中断，已自动重试仍未恢复，请点击重试或发送「继续」。'
+      : 'Stream error: network connection reset before completion. Please retry or send "Continue".';
+  }
+  return raw;
+}
 
 /**
  * Detect transient provider output-decode / malformed-JSON stream failures that are safe
@@ -107,6 +160,10 @@ export const LENGTH_REASONING_TRUNCATION_PROMPT =
   '<system_reminder>Your previous step hit the output token limit during internal reasoning before producing any user-visible reply. ' +
   'Do NOT continue mid-thought and do NOT output internal thinking or fragments. ' +
   'Immediately deliver a concise, direct final answer to the user.</system_reminder>';
+
+export const STREAM_INTERRUPTION_CONTINUATION_PROMPT =
+  '<system_reminder>Your previous response was interrupted mid-stream by a temporary network disconnect right after the partial assistant message above. ' +
+  'Continue seamlessly from the exact point where it stopped. Do NOT repeat any text already written and do NOT restart from the beginning.</system_reminder>';
 
 export const EMPTY_RESPONSE_NUDGE_PROMPT =
   '<system_reminder>Please continue. Respond to the user or make tool calls.</system_reminder>';
@@ -197,6 +254,8 @@ export class TurnStateHandle {
   readonly maxSteps: number;
   outputTokenRetriesThisStep = 0;
   providerDecodeRetriesThisStep = 0;
+  midStreamRetriesThisStep = 0;
+  midStreamRetriesThisTurn = 0;
   emptyResponseRetries = 0;
   unofferedToolRetriesThisTurn = 0;
   loopNudgesInjected = 0;
@@ -250,6 +309,19 @@ export class TurnStateHandle {
     this.transientRetryKinds.push('provider_decode');
   }
 
+  canRetryMidStreamDisconnect(err: unknown): boolean {
+    if (this.midStreamRetriesThisStep >= MAX_MID_STREAM_RETRIES_PER_STEP) return false;
+    if (this.midStreamRetriesThisTurn >= MAX_MID_STREAM_RETRIES_PER_TURN) return false;
+    return isTransientStreamDisconnectError(err);
+  }
+
+  recordMidStreamDisconnectRetry(): void {
+    this.midStreamRetriesThisStep += 1;
+    this.midStreamRetriesThisTurn += 1;
+    this.isContinued = true;
+    this.transientRetryKinds.push('mid_stream_disconnect');
+  }
+
   canRetryUnofferedTools(): boolean {
     return this.unofferedToolRetriesThisTurn < MAX_UNOFFERED_TOOL_RETRIES_PER_TURN;
   }
@@ -276,6 +348,7 @@ export class TurnStateHandle {
   resetPerStepCounters(): void {
     this.outputTokenRetriesThisStep = 0;
     this.providerDecodeRetriesThisStep = 0;
+    this.midStreamRetriesThisStep = 0;
   }
 
   settle(status: TurnSettleStatus): TurnSettleOutcome {

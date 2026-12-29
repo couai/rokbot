@@ -441,6 +441,115 @@ describe('EndVoiceCall tool & graceful hangup', () => {
 
     expect(closeCode).toBe(1000);
     expect(seenEvents.some((e) => e.type === 'response.audio_transcript.done' && e.transcript === '先挂啦！')).toBe(true);
-    expect(seenEvents.some((e) => e.type === 'voice.ended' && e.endedBy === 'agent')).toBe(true);
+    const endedEv = seenEvents.find((e) => e.type === 'voice.ended' && e.endedBy === 'agent');
+    expect(endedEv).toBeTruthy();
+    expect(typeof endedEv?.estimatedAudioMs).toBe('number');
+    expect(Number(endedEv?.estimatedAudioMs ?? 0)).toBeGreaterThan(0);
+  });
+
+  it('tools.execute EndVoiceCall without farewell waits for still-playing assistant response before closing WS', async () => {
+    const mock = await startMockOpenAi((_body, _idx, res) => {
+      writeSseReply(res, '这是一段稍微长一点的语音回复，确认一下你会等我全部说完再挂断电话。');
+    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-voice-end-drain-'));
+    tmpDirs.push(dir);
+    const fakeMp3 = Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 0x03]), Buffer.alloc(12_000, 0x33)]);
+    fs.writeFileSync(
+      path.join(dir, 'voice.json'),
+      JSON.stringify({
+        enabled: true,
+        tts: {
+          enabled: true,
+          provider: 'openai',
+          endpoint: 'https://tts.example.test/v1/audio/speech',
+          apiKey: 'sk-test',
+        },
+      }),
+    );
+    const server = createHostServer({
+      dataDir: dir,
+      port: 0,
+      host: '127.0.0.1',
+      forceDemoLlm: false,
+      fetchImpl: async (url, init) => {
+        if (String(url).includes('tts.example.test')) {
+          return new Response(fakeMp3, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } });
+        }
+        return fetch(url as Parameters<typeof fetch>[0], init as Parameters<typeof fetch>[1]);
+      },
+    });
+    servers.push(server);
+    const admin = server.auth.setupFirstRun({ username: 'admin', displayName: 'Admin', password: 'password123' });
+    const { token } = server.auth.login({ username: 'admin', password: 'password123', deviceName: 'EndDrainTest' });
+    server.db.saveModelConfig(
+      {
+        version: 1,
+        providers: [{ id: 'p-mock', name: 'Mock', apiFormat: 'openai', baseUrl: mock.url, apiKey: 'sk-test' }],
+        profiles: [{ id: 'prof-voice', name: 'VoiceFast', providerId: 'p-mock', model: 'voice-fast-chat' }],
+        defaultRoute: { profileId: 'prof-voice', effort: 'default', fallbacks: [] },
+        botRoutes: {},
+        botVoiceRoutes: {},
+        scenarioRoutes: { voiceCall: { profileId: 'prof-voice', effort: 'default' } },
+      },
+      'ok',
+      null,
+    );
+    await server.start(false);
+
+    const sessRes = await fetch(`${server.url}/local/voice/session`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentId: 'main' }),
+    });
+    const sess = (await sessRes.json()) as { websocketUrl: string; clientSecret: string };
+
+    let voiceEndedMsg: Record<string, unknown> | undefined;
+    const closeCode = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(sess.websocketUrl, [`xai-client-secret.${sess.clientSecret}`]);
+      const timeout = setTimeout(() => {
+        ws.terminate();
+        reject(new Error('Timed out waiting for deferred hangup'));
+      }, 6000);
+      ws.on('error', (err) => {
+        clearTimeout(timeout);
+        reject(err);
+      });
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.type === 'session.created') {
+          ws.send(
+            JSON.stringify({
+              type: 'conversation.item.create',
+              item: { role: 'user', content: [{ type: 'input_text', text: '说说看' }] },
+            }),
+          );
+        } else if (msg.type === 'response.done') {
+          // Request hangup WITHOUT farewell while audio from response.done is still playbackPending
+          void server.kernel.tools
+            .execute('main', admin.id, 'EndVoiceCall', { reason: 'after_speech' })
+            .then((out) => {
+              expect(out.isError).toBeFalsy();
+            })
+            .catch(reject);
+        } else if (msg.type === 'voice.ended') {
+          voiceEndedMsg = msg;
+          ws.send(
+            JSON.stringify({
+              type: 'response.playback.done',
+              ...(typeof msg.item_id === 'string' ? { item_id: msg.item_id } : {}),
+            }),
+          );
+        }
+      });
+      ws.on('close', (code) => {
+        clearTimeout(timeout);
+        resolve(code);
+      });
+    });
+
+    expect(closeCode).toBe(1000);
+    expect(voiceEndedMsg?.waitForPlayback).toBe(true);
+    expect(typeof voiceEndedMsg?.item_id).toBe('string');
+    expect(Number(voiceEndedMsg?.estimatedAudioMs ?? 0)).toBeGreaterThan(0);
   });
 });

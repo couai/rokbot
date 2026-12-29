@@ -9,6 +9,7 @@ import { resolvePromptCacheRetentionMs } from './prompt-retention.js';
 import type { ChatMessage } from './providers/types.js';
 import type { ModelRouter, ResolvedCandidate, TurnRouteSnapshot } from './router.js';
 import type { ToolRunner } from './tools.js';
+import type { TurnOptions } from './turn-options.js';
 import { createStepTools } from './turn-step-tools.js';
 import type { ToolInteraction } from './turn-tool-pause.js';
 
@@ -35,6 +36,8 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
   routeSnapshot: TurnRouteSnapshot;
   lastStepWasCuaVisual: boolean;
   dualBrainEnabled: boolean;
+  turnOpts?: TurnOptions;
+  shareParentPrefixForAutomation?: boolean;
   stepSignal: AbortSignal;
 }) {
   const { speaker, userId, requestId, author, dualBrainEnabled, messages, stepSignal,
@@ -99,10 +102,15 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
   // Two-phase KV-cache-preserving batch pruning + historical image eviction/optional compression.
   const windowLimit = activeCandidate?.contextWindowTokens ?? 128_000;
   const visionKey = activeCandidate?.supportsVision === true;
+  const isProactiveTurn = Boolean(
+    params.turnOpts?.proactiveTurn || params.turnOpts?.role === 'automation' || params.turnOpts?.isOnboarding,
+  );
+  const toolListingProactiveTurn = isProactiveTurn && !params.shareParentPrefixForAutomation;
   const allPermittedTools = deps.tools.getToolsForAgent(speaker.id, {
     conversationAgentId: convId,
     userId,
     modelSupportsVision: visionKey,
+    proactiveTurn: toolListingProactiveTurn,
   });
   const activatedSet = deps.history.getEffectiveActivatedTools(convId);
   const partitionedTools = partitionDeferredTools(
@@ -129,6 +137,7 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
   const stepTools = createStepTools(deps.tools, {
     speaker, userId, convId, requestId, author, dualBrainEnabled, offeredTools, offeredToolNames, stepSignal,
     modelSupportsVision: visionKey,
+    proactiveTurn: isProactiveTurn,
   });
   const activeApiFormat = activeCandidate?.provider?.apiFormat ?? activeCandidate?.providerConfig?.apiFormat ?? '';
   const activeScope = `${activeCandidate?.providerId ?? initialCandidate.providerId}\n${activeCandidate?.model ?? initialCandidate.model}`;

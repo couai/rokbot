@@ -105,7 +105,18 @@ export class VoiceGateway {
       db, this.activeCallsByAgent, (...args) => this.cacheTurnWav(...args), bus,
     );
     this.incomingCalls = new IncomingVoiceCalls(
-      db, this.activeCallsByAgent, (params) => this.recordVoiceCall(params), bus, push,
+      db,
+      this.activeCallsByAgent,
+      (params) => this.recordVoiceCall(params),
+      bus,
+      push,
+      fetchImpl,
+      (agentId) => {
+        const maybe = kernel as { isDemoVoiceRoute?: (id: string) => boolean } | undefined;
+        return typeof maybe?.isDemoVoiceRoute === 'function'
+          ? maybe.isDemoVoiceRoute(agentId)
+          : Boolean(kernel?.isDemoLlmMode());
+      },
     );
     const processor = createVoiceTurnProcessor({
       db, kernel, bus, fetchImpl,

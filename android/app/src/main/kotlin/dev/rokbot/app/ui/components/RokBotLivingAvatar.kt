@@ -222,6 +222,17 @@ fun RokBotLivingAvatar(
                 val cachedBodyPath = if (s > 0f) {
                     buildShapePath(normalizedShape, s)
                 } else null
+                val bodyBrush = if (s > 0f) {
+                    Brush.linearGradient(
+                        colors = listOf(palette.top, palette.mid),
+                        start = Offset(0f, 0f),
+                        end = Offset(s, s)
+                    )
+                } else null
+                val scratchStemPath = if (style == BotAvatarStyle.antenna) Path() else null
+                val cachedStroke = if (s > 0f) {
+                    Stroke(width = (1.2f * s / 100f))
+                } else null
                 onDrawBehind {
                     if (s <= 0f) return@onDrawBehind
                     val cycleNorm = progressState?.value ?: 0.15f
@@ -260,7 +271,8 @@ fun RokBotLivingAvatar(
                                 livingState = effectiveState,
                                 pal = palette,
                                 eyeColor = eyeColor,
-                                cachedPath = cachedBodyPath
+                                cachedPath = cachedBodyPath,
+                                cachedStroke = cachedStroke
                             )
                             BotAvatarStyle.chassis -> drawChassisStyle(
                                 s = s,
@@ -272,9 +284,10 @@ fun RokBotLivingAvatar(
                                 pal = palette,
                                 isDark = isDark,
                                 eyeColor = eyeColor,
-                                cachedPath = cachedBodyPath
+                                cachedPath = cachedBodyPath,
+                                cachedBrush = bodyBrush
                             )
-                            BotAvatarStyle.antenna -> drawAntennaStyle(s, normalizedShape, t, blink, activeFlag, palette, isDark, cachedBodyPath)
+                            BotAvatarStyle.antenna -> drawAntennaStyle(s, normalizedShape, t, blink, activeFlag, palette, isDark, cachedBodyPath, bodyBrush, scratchStemPath)
                             BotAvatarStyle.visor -> drawVisorStyle(s, normalizedShape, t, blink, activeFlag, palette, isDark, cachedBodyPath)
                             BotAvatarStyle.pixel -> drawPixelStyle(s, normalizedShape, t, blink, activeFlag, palette, isDark, cachedBodyPath)
                         }
@@ -406,24 +419,42 @@ fun normalizeShapeKey(raw: String?): String = when (raw?.trim()?.lowercase()) {
     else -> "blob"
 }
 
+private val canonicalShapePathCache = android.util.LruCache<String, Path>(64)
+
 /**
  * Scales the canonical 0..100 single-outline organic silhouette from [RokBotAvatarShapes] to
  * [sizePx] so every avatar, shape chip, and detail hero shares identical geometry with Web & iOS.
  */
 internal fun buildCanonicalShapePath(shapeKey: String, sizePx: Float): Path {
-    val canonical = RokBotAvatarShapes.path(normalizeShapeKey(shapeKey))
+    val normKey = normalizeShapeKey(shapeKey)
+    val sizeKey = kotlin.math.round(sizePx).toInt().coerceAtLeast(1)
+    val cacheKey = "$normKey|$sizeKey"
+    synchronized(canonicalShapePathCache) {
+        canonicalShapePathCache.get(cacheKey)?.let { return it }
+    }
+    val canonical = RokBotAvatarShapes.path(normKey)
     val scaled = android.graphics.Path(canonical)
     val scale = sizePx / 100f
     val matrix = Matrix().apply { setScale(scale, scale) }
     scaled.transform(matrix)
-    return scaled.asComposePath()
+    val composePath = scaled.asComposePath()
+    synchronized(canonicalShapePathCache) {
+        canonicalShapePathCache.put(cacheKey, composePath)
+    }
+    return composePath
 }
 
 private fun buildShapePath(shapeKey: String, sizePx: Float): Path =
     buildCanonicalShapePath(shapeKey, sizePx)
 
-private fun DrawScope.drawShapeBody(path: Path, s: Float, pal: AvatarShaderPalette, isDark: Boolean) {
-    val brush = Brush.linearGradient(
+private fun DrawScope.drawShapeBody(
+    path: Path,
+    s: Float,
+    pal: AvatarShaderPalette,
+    @Suppress("UNUSED_PARAMETER") isDark: Boolean,
+    cachedBrush: Brush? = null
+) {
+    val brush = cachedBrush ?: Brush.linearGradient(
         colors = listOf(pal.top, pal.mid),
         start = Offset(0f, 0f),
         end = Offset(s, s)
@@ -596,7 +627,8 @@ private fun DrawScope.drawOfficialStyle(
     livingState: BotLivingState,
     pal: AvatarShaderPalette,
     eyeColor: Color,
-    cachedPath: Path? = null
+    cachedPath: Path? = null,
+    cachedStroke: Stroke? = null
 ) {
     val u = s / 100f
     val path = cachedPath ?: buildShapePath(shapeKey, s)
@@ -623,7 +655,7 @@ private fun DrawScope.drawOfficialStyle(
     }) {
         // Pure flat official color (zero glare, zero gradient, zero orbiting dot)
         drawPath(path = path, color = pal.mid)
-        drawPath(path = path, color = Color.Black.copy(alpha = 0.06f), style = Stroke(width = 1.2f * u))
+        drawPath(path = path, color = Color.Black.copy(alpha = 0.06f), style = cachedStroke ?: Stroke(width = 1.2f * u))
         drawLivingFace(
             u = u,
             shapeKey = shapeKey,
@@ -643,7 +675,8 @@ private fun DrawScope.drawOrbStyle(
     livingState: BotLivingState,
     pal: AvatarShaderPalette,
     eyeColor: Color,
-    cachedPath: Path? = null
+    cachedPath: Path? = null,
+    cachedStroke: Stroke? = null
 ) {
     val u = s / 100f
     val path = cachedPath ?: buildShapePath(shapeKey, s)
@@ -678,7 +711,7 @@ private fun DrawScope.drawOrbStyle(
     }) {
         // Pure flat official color matching Grok Bot style (no glare/core glow/specular sheen)
         drawPath(path = path, color = pal.mid)
-        drawPath(path = path, color = Color.Black.copy(alpha = 0.06f), style = Stroke(width = 1.2f * u))
+        drawPath(path = path, color = Color.Black.copy(alpha = 0.06f), style = cachedStroke ?: Stroke(width = 1.2f * u))
 
         drawLivingFace(
             u = u,
@@ -724,7 +757,8 @@ private fun DrawScope.drawChassisStyle(
     pal: AvatarShaderPalette,
     isDark: Boolean,
     eyeColor: Color,
-    cachedPath: Path? = null
+    cachedPath: Path? = null,
+    cachedBrush: Brush? = null
 ) {
     val u = s / 100f
     val path = cachedPath ?: buildShapePath(shapeKey, s)
@@ -737,7 +771,7 @@ private fun DrawScope.drawChassisStyle(
         if (tilt != 0f) rotate(degrees = tilt, pivot = Offset(s / 2f, s / 2f))
         if (breath != 1f) scale(scaleX = breath, scaleY = breath, pivot = Offset(s / 2f, s / 2f))
     }) {
-        drawShapeBody(path, s, pal, isDark)
+        drawShapeBody(path, s, pal, isDark, cachedBrush)
         val bx = 74f * u
         val by = 22f * u
         val beaconScale = if (isActive) (0.85 + abs(sin(t * 5.0)) * 0.35).toFloat() else 1f
@@ -771,7 +805,9 @@ private fun DrawScope.drawAntennaStyle(
     isActive: Boolean,
     pal: AvatarShaderPalette,
     isDark: Boolean,
-    cachedPath: Path? = null
+    cachedPath: Path? = null,
+    cachedBrush: Brush? = null,
+    scratchStemPath: Path? = null
 ) {
     val u = s / 100f
     val path = cachedPath ?: buildShapePath(shapeKey, s)
@@ -781,7 +817,7 @@ private fun DrawScope.drawAntennaStyle(
     withTransform({
         translate(left = 0f, top = bob)
     }) {
-        val stemPath = Path()
+        val stemPath = scratchStemPath ?: Path()
         for (side in intArrayOf(-1, 1)) {
             val rootX = (50f + side * 14f) * u
             val rootY = 27f * u

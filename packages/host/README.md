@@ -12,6 +12,13 @@ pnpm --filter @rokbot/host build
 pnpm --filter @rokbot/host test
 ```
 
+## HarmonyOS NEXT
+
+Sign in to the HarmonyOS client with a Host username and password. Clients sending
+`platform: "harmonyos"` or `clientKind: "harmonyos"` are stored with native
+`harmonyos` device identity, treated as mobile clients, blocked from `/local/exec/*`,
+and require `adminTrusted` (password sign-in) for admin accounts.
+
 ## License
 
 [GNU AGPL-3.0-or-later + No Claude Exclusion Rider](../../LICENSE) (`LicenseRef-AGPL-3.0-or-later-NoClaude`). Free to self-host and modify under network-copyleft terms (including the No Claude Exclusion Rider). Separate commercial licenses are available.

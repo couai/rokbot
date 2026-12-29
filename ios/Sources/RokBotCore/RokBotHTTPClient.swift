@@ -2161,10 +2161,16 @@ public actor RokBotHTTPClient {
         lastEntryId: String? = nil,
         locale: String? = nil,
         prefetch: Bool = false,
-        quotes: [(String, String)] = []
+        quotes: [(String, String)] = [],
+        refresh: Bool = false,
+        excludeSuggestions: [String] = []
     ) async throws -> JSONValue {
         var body: [String: JSONValue] = ["agentId": .string(agentId)]
         if prefetch { body["prefetch"] = .bool(true) }
+        if refresh { body["refresh"] = .bool(true) }
+        if !excludeSuggestions.isEmpty {
+            body["excludeSuggestions"] = .array(excludeSuggestions.map(JSONValue.string))
+        }
         if let lastEntryId, !lastEntryId.isEmpty { body["lastEntryId"] = .string(lastEntryId) }
         if let locale, !locale.isEmpty { body["locale"] = .string(locale) }
         if !quotes.isEmpty {
@@ -2202,7 +2208,8 @@ public actor RokBotHTTPClient {
         aiEnabled: Bool? = nil,
         completionEnabled: Bool? = nil,
         learningEnabled: Bool? = nil,
-        localCompletionEnabled: Bool? = nil
+        localCompletionEnabled: Bool? = nil,
+        displayStyle: String? = nil
     ) async throws -> SuggestionSettings {
         var obj: [String: JSONValue] = [:]
         if let enabled { obj["enabled"] = .bool(enabled) }
@@ -2210,6 +2217,7 @@ public actor RokBotHTTPClient {
         if let completionEnabled { obj["completionEnabled"] = .bool(completionEnabled) }
         if let learningEnabled { obj["learningEnabled"] = .bool(learningEnabled) }
         if let localCompletionEnabled { obj["localCompletionEnabled"] = .bool(localCompletionEnabled) }
+        if let displayStyle { obj["displayStyle"] = .string(displayStyle) }
         let json = try await putSuggestionSettings(.object(obj))
         return SuggestionSettings(json: json)
     }

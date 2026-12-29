@@ -1,6 +1,6 @@
 import type { AgentRecord } from '../storage/db.js';
 import type { ChatHistory } from './chat-history.js';
-import { contextReminder } from './context-planner.js';
+import { contextReminder, isContextReminder, stablePrefixMessageDigest } from './context-planner.js';
 import { classifyTurnDispatchLane } from './engine/index.js';
 import type { Usage } from './providers/types.js';
 import { formatReplyToContext } from './reply-context.js';
@@ -38,6 +38,15 @@ export async function runBotLoop(
   const syncedAttachments = await deps.syncTurnAttachmentsToBox(convId, rawTail);
   turn.assertLive();
   const scenario = turnOpts?.role === 'automation' ? ('automation' as const) : undefined;
+  const shareParentPrefixForAutomation =
+    turnOpts?.role === 'automation' &&
+    deps.history.canAutomationShareParentPrefix(convId, speaker, {
+      userId,
+      isOnboarding: turnOpts?.isOnboarding,
+    });
+  const proactiveTurn = Boolean(
+    turnOpts?.proactiveTurn || turnOpts?.role === 'automation' || turnOpts?.isOnboarding,
+  );
   let externalMemorySection: string | null = null;
   if (!turnOpts?.hiddenPrompt && turnOpts?.role !== 'automation') {
     const latestUser = [...rawTail].reverse().find((e) => e.kind === 'message' && (e as { role?: string }).role === 'user') as
@@ -72,12 +81,20 @@ export async function runBotLoop(
     includeUserTimestamps: true,
     pinSystemBaseline: true,
     isOnboarding: turnOpts?.isOnboarding,
+    proactiveTurn,
     externalMemorySection,
   });
   const lastMsg = messages[messages.length - 1];
   if (turnOpts?.contextNotice && turnOpts.hiddenPrompt?.trim() && lastMsg?.role === 'user') {
     contextReminder(lastMsg);
   }
+  const ephemeralTailHash =
+    shareParentPrefixForAutomation &&
+    Boolean(turnOpts?.hiddenPrompt?.trim()) &&
+    !turnOpts?.contextNotice &&
+    lastMsg?.role === 'user'
+      ? stablePrefixMessageDigest(lastMsg)
+      : undefined;
   const hasNonSystem = messages.some((m) => m.role !== 'system');
   if (lastMsg && (lastMsg.role === 'assistant' || lastMsg.role === 'tool' || !hasNonSystem)) {
     messages.push(contextReminder({
@@ -94,7 +111,13 @@ export async function runBotLoop(
   let lastUserPromptText = turnOpts?.hiddenPrompt ?? '';
   for (let mi = messages.length - 1; mi >= 0; mi--) {
     const msg = messages[mi];
-    if (msg && msg.role === 'user' && typeof msg.content === 'string' && msg.content.trim()) {
+    if (
+      msg &&
+      msg.role === 'user' &&
+      typeof msg.content === 'string' &&
+      msg.content.trim() &&
+      !isContextReminder(msg)
+    ) {
       lastUserPromptText = msg.content;
       break;
     }
@@ -125,7 +148,10 @@ export async function runBotLoop(
 
   const { loopBrokeEarly, sentState, agg } = await runTurnSteps(deps, {
     conversation, speaker, userId, requestId, isGroup, author, regeneratedFromEntryId, turn, turnOpts,
-    messages, scenario, routeSnapshot, dualBrainEnabled, lastUserPromptText, isHiddenTurn, isSilenceAllowedTurn,
+    messages, scenario, prefixCacheScenario: shareParentPrefixForAutomation ? undefined : scenario,
+    shareParentPrefixForAutomation,
+    ephemeralTailHash,
+    routeSnapshot, dualBrainEnabled, lastUserPromptText, isHiddenTurn, isSilenceAllowedTurn,
   });
 
   finishBotTurn(deps, {

@@ -38,13 +38,17 @@ struct HomeView: View {
     }
 
     private var hiddenAgents: [AgentSummary] {
-        session.home.agents.filter { $0.isHiddenFromSidebar }
+        session.home.hiddenAgents
     }
 
     var body: some View {
         let _ = session.language
         let p = RokBotPalette.forScheme(scheme)
         let home = session.home
+        let currentTimeZone = resolvedTimeZone
+        let currentGlobalAvatarStyle = session.globalAvatarStyle
+        let currentCustomSections = home.customSidebarSections
+        let hiddenAgentsList = home.hiddenAgents
 
         ZStack(alignment: .bottom) {
             // MARK: Main Home Content (scroll-safe floating top bar via safeAreaInset)
@@ -69,12 +73,10 @@ struct HomeView: View {
                             // Status Banners (UX_SPEC §3.5)
                             bannersView(palette: p)
                             if home.isGroupedArrangement {
-                                if let pinnedSection = home.officialSections.first(where: {
-                                    if case .pinned = $0.kind { return true }
-                                    return false
-                                }) {
+                                let pinnedList = home.pinnedAgents
+                                if !pinnedList.isEmpty {
                                     PinnedStrip(
-                                        agents: pinnedSection.agents,
+                                        agents: pinnedList,
                                         pinnedIds: home.settings.pinnedAgentIds,
                                         containerWidth: listWidth,
                                         home: home,
@@ -82,7 +84,13 @@ struct HomeView: View {
                                         isOffline: session.shouldShowOfflineUI,
                                         onOpenAgent: { onOpenAgent($0) },
                                         menuContent: { agent in
-                                            rowMenu(agent: agent, isPinned: true)
+                                            rowMenu(
+                                                agent: agent,
+                                                isPinned: true,
+                                                currentSection: home.sectionForAgent(agent.id),
+                                                customSections: currentCustomSections,
+                                                isMain: home.isMainBot(agent)
+                                            )
                                         }
                                     )
                                 }
@@ -150,7 +158,16 @@ struct HomeView: View {
                                                 }
                                             } else {
                                                 ForEach(section.agents) { agent in
-                                                    agentRow(agent: agent, groupKey: HomeArrangement.groupFor(agent), listWidth: listWidth, home: home, palette: p)
+                                                    agentRow(
+                                                        agent: agent,
+                                                        groupKey: HomeArrangement.groupFor(agent),
+                                                        listWidth: listWidth,
+                                                        home: home,
+                                                        palette: p,
+                                                        timeZone: currentTimeZone,
+                                                        globalStyle: currentGlobalAvatarStyle,
+                                                        customSections: currentCustomSections
+                                                    )
                                                 }
                                             }
                                         }
@@ -159,8 +176,8 @@ struct HomeView: View {
                             }
 
                             // Hidden Bots Section at bottom of list
-                            if !hiddenAgents.isEmpty {
-                                HiddenBotsSection(count: hiddenAgents.count) {
+                            if !hiddenAgentsList.isEmpty {
+                                HiddenBotsSection(count: hiddenAgentsList.count) {
                                     RokBotHaptics.tick()
                                     showHiddenBotsSheet = true
                                 }
@@ -816,9 +833,22 @@ struct HomeView: View {
         }
     }
 
-    private func agentRow(agent: AgentSummary, groupKey: HomeGroupKey, listWidth: CGFloat, home: HomeViewModel, palette p: RokBotPalette) -> some View {
+    private func agentRow(
+        agent: AgentSummary,
+        groupKey: HomeGroupKey,
+        listWidth: CGFloat,
+        home: HomeViewModel,
+        palette p: RokBotPalette,
+        timeZone: TimeZone? = nil,
+        globalStyle: BotAvatarStyle? = nil,
+        customSections: [SidebarSection]? = nil
+    ) -> some View {
         let pinned = home.isPinned(agent.id)
         let isMain = home.isMainBot(agent)
+        let curSection = home.sectionForAgent(agent.id)
+        let resolvedCustomSections = customSections ?? home.customSidebarSections
+        let resolvedTz = timeZone ?? resolvedTimeZone
+        let resolvedStyle = globalStyle ?? session.globalAvatarStyle
         return AgentSwipeRow(
             agent: agent,
             isPinned: pinned,
@@ -868,13 +898,19 @@ struct HomeView: View {
                 isPinned: pinned,
                 isMain: isMain,
                 isOffline: session.shouldShowOfflineUI,
-                globalStyle: session.globalAvatarStyle,
-                timeZone: resolvedTimeZone,
+                globalStyle: resolvedStyle,
+                timeZone: resolvedTz,
                 http: session.http
             )
             .equatable()
         } contextMenuContent: {
-            rowMenu(agent: agent, isPinned: pinned)
+            rowMenu(
+                agent: agent,
+                isPinned: pinned,
+                currentSection: curSection,
+                customSections: resolvedCustomSections,
+                isMain: isMain
+            )
         } previewContent: {
             AgentChatPreview(agent: agent, session: session)
         }
@@ -1108,9 +1144,16 @@ struct HomeView: View {
     }
 
     @ViewBuilder
-    private func rowMenu(agent: AgentSummary, isPinned: Bool) -> some View {
-        let currentSection = session.home.sectionForAgent(agent.id)
-        let customSections = session.home.settings.sidebarSections
+    private func rowMenu(
+        agent: AgentSummary,
+        isPinned: Bool,
+        currentSection: SidebarSection? = nil,
+        customSections: [SidebarSection]? = nil,
+        isMain isMainOverride: Bool? = nil
+    ) -> some View {
+        let currentSection = currentSection ?? session.home.sectionForAgent(agent.id)
+        let customSections = customSections ?? session.home.customSidebarSections
+        let resolvedIsMain = isMainOverride ?? session.home.isMainBot(agent)
         let isUnread = HomeArrangement.groupFor(agent) == .unread || agent.hasUnread || agent.unreadCount > 0
 
         Button {
@@ -1147,7 +1190,7 @@ struct HomeView: View {
             }
 
             if !agent.isGroup {
-                let isMain = session.home.isMainBot(agent)
+                let isMain = resolvedIsMain
                 Button {
                     RokBotHaptics.menuSelect()
                     Task {
@@ -1186,7 +1229,7 @@ struct HomeView: View {
             }
 
             if !agent.isGroup {
-                let isMain = session.home.isMainBot(agent)
+                let isMain = resolvedIsMain
                 Button {
                     RokBotHaptics.menuSelect()
                     Task {
@@ -1314,7 +1357,7 @@ struct HomeView: View {
                 )
             }
 
-            if !session.home.isMainBot(agent) {
+            if !resolvedIsMain {
                 Divider()
                 Button(role: .destructive) {
                     deleteCandidate = agent
@@ -1435,6 +1478,7 @@ private struct PinnedStrip<MenuContent: View>: View {
 
     var body: some View {
         let cellWidth = max(100, (containerWidth - 24) / 3.0)
+        let globalStyle = session.globalAvatarStyle
         PinnedCenteredGridLayout(columns: 3, cellWidth: cellWidth, rowSpacing: 8) {
             ForEach(agents) { agent in
                 PinnedTile(
@@ -1442,6 +1486,8 @@ private struct PinnedStrip<MenuContent: View>: View {
                     members: home.memberAvatars(for: agent),
                     isOffline: isOffline,
                     cellWidth: cellWidth,
+                    globalAvatarStyle: globalStyle,
+                    isMain: home.isMainBot(agent),
                     session: session,
                     onTap: { onOpenAgent(agent.id) },
                     menuContent: { menuContent(agent) }
@@ -1459,6 +1505,8 @@ private struct PinnedTile<MenuContent: View>: View {
     let members: [AgentSummary]
     let isOffline: Bool
     let cellWidth: CGFloat
+    let globalAvatarStyle: BotAvatarStyle
+    let isMain: Bool
     let session: AppSessionViewModel
     let onTap: () -> Void
     @ViewBuilder let menuContent: () -> MenuContent
@@ -1487,11 +1535,11 @@ private struct PinnedTile<MenuContent: View>: View {
                         size: 100,
                         showRunningDot: false,
                         dimmed: isOffline,
-                        globalStyle: session.globalAvatarStyle,
+                        globalStyle: globalAvatarStyle,
                         http: session.http
                     )
 
-                    if session.home.isMainBot(agent) {
+                    if isMain {
                         NotchedMainStarBadge(bgColor: p.bgPaper)
                             .offset(x: -3, y: -3)
                     }
@@ -2081,7 +2129,7 @@ private enum HomeRowPreviewCache {
 
     private static let cache: NSCache<NSString, Box> = {
         let c = NSCache<NSString, Box>()
-        c.countLimit = 256
+        c.countLimit = 512
         return c
     }()
 
@@ -2102,17 +2150,18 @@ private enum HomeRowPreviewCache {
         groupKey: HomeGroupKey,
         isDark: Bool,
         palette p: RokBotPalette,
-        weight: Font.Weight
+        weight: Font.Weight,
+        alreadyNormalized: Bool = false
     ) -> AttributedString {
         let isRunning = groupKey == .running
         let isPending = groupKey == .pending
-        let key = "pv|\(agentId)|\(isRunning ? 1 : 0)|\(isPending ? 1 : 0)|\(isDark ? 1 : 0)|\(rawPreview)" as NSString
+        let key = "pv|\(agentId)|\(isRunning ? 1 : 0)|\(isPending ? 1 : 0)|\(isDark ? 1 : 0)|\(alreadyNormalized ? 1 : 0)|\(rawPreview)" as NSString
         if let hit = cache.object(forKey: key) {
             return hit.value.attributed
         }
         let baseFont = Font.system(size: RokBotType.listPreviewSize, weight: weight)
         let baseColor = isPending ? p.warning : p.textSecondary
-        let clean = rawPreview.normalizedRichPreviewMarkdown
+        let clean = alreadyNormalized ? rawPreview : rawPreview.normalizedRichPreviewMarkdown
         let out: AttributedString
         if clean.isEmpty {
             var plain = AttributedString(rawPreview)
@@ -2179,7 +2228,6 @@ private struct AgentListRow: View, Equatable {
 
     var body: some View {
         let p = RokBotPalette.forScheme(scheme)
-        let previewText = rowPreview
         HStack(spacing: 14) {
             ZStack(alignment: .bottomTrailing) {
                 RunningAvatarPulseWrapper(isRunning: groupKey == .running) {
@@ -2233,7 +2281,7 @@ private struct AgentListRow: View, Equatable {
                         .font(.system(size: 15.5))
                         .lineLimit(1)
                     } else if groupKey == .running {
-                        ActivityLabel(text: previewText)
+                        ActivityLabel(text: rowPreview)
                     } else {
                         let parsed = rowParsedPreview
                         HStack(spacing: 4) {
@@ -2280,7 +2328,8 @@ private struct AgentListRow: View, Equatable {
                                     groupKey: groupKey,
                                     isDark: p.isDark,
                                     palette: p,
-                                    weight: groupKey == .pending ? .medium : .regular
+                                    weight: groupKey == .pending ? .medium : .regular,
+                                    alreadyNormalized: true
                                 ))
                                 .font(.system(size: 15.5))
                                 .lineLimit(1)

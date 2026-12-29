@@ -451,6 +451,8 @@ export const SuggestionsSettingsPanel: React.FC = () => {
   const updateHostSettings = useSessionStore((s) => s.updateHostSettings);
   const uiStreamingReplies = useUiStore((s) => s.streamingReplies);
   const setUiStreamingReplies = useUiStore((s) => s.setStreamingReplies);
+  const suggestionsDisplayStyle = useUiStore((s) => s.suggestionsDisplayStyle);
+  const setSuggestionsDisplayStyle = useUiStore((s) => s.setSuggestionsDisplayStyle);
   const pushToast = useUiStore((s) => s.pushToast);
   const [settings, setSettings] = useState<SuggestionsSettings | null>(null);
   const streamingEnabled = Boolean(
@@ -458,6 +460,10 @@ export const SuggestionsSettingsPanel: React.FC = () => {
       ? hostSettings.streamingReplies
       : uiStreamingReplies,
   );
+  const activeDisplayStyle: 'popover' | 'strip' =
+    settings?.displayStyle === 'strip' || settings?.displayStyle === 'popover'
+      ? settings.displayStyle
+      : suggestionsDisplayStyle;
   const [newPhrase, setNewPhrase] = useState('');
   const [editingPhraseId, setEditingPhraseId] = useState<string | null>(null);
   const [editingPhraseText, setEditingPhraseText] = useState('');
@@ -465,7 +471,15 @@ export const SuggestionsSettingsPanel: React.FC = () => {
   const [clearHabitsConfirmOpen, setClearHabitsConfirmOpen] = useState(false);
 
   const load = () => {
-    void api.getSuggestionsSettings().then(setSettings).catch(() => setSettings(null));
+    void api
+      .getSuggestionsSettings()
+      .then((res) => {
+        setSettings(res);
+        if (res.displayStyle === 'strip' || res.displayStyle === 'popover') {
+          setSuggestionsDisplayStyle(res.displayStyle);
+        }
+      })
+      .catch(() => setSettings(null));
   };
   useEffect(load, []);
 
@@ -590,8 +604,8 @@ export const SuggestionsSettingsPanel: React.FC = () => {
                   key: 'enabled' as const,
                   zh: '输入建议',
                   en: 'Input suggestions',
-                  descZh: '输入框聚焦时显示常用语与快捷建议，点击直接发送',
-                  descEn: 'Show quick phrases and smart replies on focus; click to send',
+                  descZh: '输入框聚焦时显示常用语与智能建议（自定义常用语点击直接发送，AI 建议点击填入编辑）',
+                  descEn: 'Show quick phrases and smart replies on focus (quick phrases send on tap; AI suggestions fill input)',
                 },
                 {
                   key: 'aiEnabled' as const,
@@ -623,27 +637,87 @@ export const SuggestionsSettingsPanel: React.FC = () => {
                 },
               ] as const
             ).map((row) => (
-              <div
-                key={row.key}
-                data-setting-item-id={row.key === 'completionEnabled' ? 'suggestions.completion' : undefined}
-                className="flex items-center justify-between gap-3 py-1 first:pt-0 last:pb-0"
-              >
-                <div className="min-w-0">
-                  <div className="text-sm font-medium">{bi(row.zh, row.en, lang)}</div>
-                  <div className="text-xs text-[var(--rok-text-muted)]">
-                    {bi(row.descZh, row.descEn, lang)}
+              <React.Fragment key={row.key}>
+                <div
+                  data-setting-item-id={row.key === 'completionEnabled' ? 'suggestions.completion' : undefined}
+                  className="flex items-center justify-between gap-3 py-1 first:pt-0 last:pb-0"
+                >
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium">{bi(row.zh, row.en, lang)}</div>
+                    <div className="text-xs text-[var(--rok-text-muted)]">
+                      {bi(row.descZh, row.descEn, lang)}
+                    </div>
                   </div>
+                  <RokBotSwitch
+                    testId={`suggestions-switch-${row.key}`}
+                    checked={Boolean(settings[row.key])}
+                    onChange={(checked) =>
+                      void api
+                        .updateSuggestionsSettings({ [row.key]: checked })
+                        .then(setSettings)
+                    }
+                  />
                 </div>
-                <RokBotSwitch
-                  testId={`suggestions-switch-${row.key}`}
-                  checked={Boolean(settings[row.key])}
-                  onChange={(checked) =>
-                    void api
-                      .updateSuggestionsSettings({ [row.key]: checked })
-                      .then(setSettings)
-                  }
-                />
-              </div>
+                {row.key === 'enabled' && (
+                  <div
+                    data-testid="suggestions-display-style-control"
+                    data-setting-item-id="suggestions.displayStyle"
+                    className={`flex flex-wrap items-center justify-between gap-3 py-1 ${
+                      settings.enabled ? '' : 'opacity-50 pointer-events-none'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium">{bi('展示样式', 'Display style', lang)}</div>
+                      <div className="text-xs text-[var(--rok-text-muted)]">
+                        {bi(
+                          '切换为向上轻量弹框（完整显示）或横滑胶囊浮条',
+                          'Switch between an upward popover list or a horizontal pill strip',
+                          lang,
+                        )}
+                      </div>
+                    </div>
+                    <div className="inline-flex items-center rounded-full bg-[var(--rok-bg-surface-2)] p-0.5 border border-[var(--rok-border-subtle)] shrink-0">
+                      {(
+                        [
+                          { id: 'popover' as const, zh: '向上弹框', en: 'Upward popover' },
+                          { id: 'strip' as const, zh: '横滑浮条', en: 'Horizontal strip' },
+                        ] as const
+                      ).map((opt) => {
+                        const active = activeDisplayStyle === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            data-testid={`suggestions-style-${opt.id}`}
+                            aria-pressed={active}
+                            disabled={!settings.enabled}
+                            onClick={() => {
+                              setSuggestionsDisplayStyle(opt.id);
+                              setSettings((prev) => (prev ? { ...prev, displayStyle: opt.id } : prev));
+                              void api
+                                .updateSuggestionsSettings({ displayStyle: opt.id })
+                                .then((updated) => {
+                                  setSettings(updated);
+                                  if (updated.displayStyle === 'strip' || updated.displayStyle === 'popover') {
+                                    setSuggestionsDisplayStyle(updated.displayStyle);
+                                  }
+                                })
+                                .catch(() => load());
+                            }}
+                            className={`h-7 px-3 rounded-full text-xs font-medium cursor-pointer transition-colors ${
+                              active
+                                ? 'bg-[var(--rok-bg-card)] text-[var(--rok-text-primary)] shadow-xs'
+                                : 'text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)]'
+                            }`}
+                          >
+                            {bi(opt.zh, opt.en, lang)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </React.Fragment>
             ))}
 
             <div className="pt-2 border-t border-[var(--rok-border-subtle)] flex items-center justify-between gap-3" data-setting-item-id="suggestions.learning">

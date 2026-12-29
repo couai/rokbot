@@ -358,14 +358,13 @@ val LocalAgentMentionLookup = staticCompositionLocalOf<AgentMentionLookup?> { nu
  */
 @Composable
 fun rememberScrollSettledWebViewReady(key: Any, settleMs: Long = 140L): Boolean {
-    val scrollingState = LocalChatListScrollingState.current
+    val scrollSignal = LocalChatScrollSignal.current
     var ready by remember(key) {
-        mutableStateOf(!Snapshot.withoutReadObservation { scrollingState.value })
+        mutableStateOf(!scrollSignal.isScrolling)
     }
     LaunchedEffect(key) {
         if (!ready) {
-            snapshotFlow { scrollingState.value }.first { !it }
-            delay(settleMs)
+            awaitChatScrollSettled(scrollSignal, settleMs = settleMs)
             ready = true
         }
     }
@@ -1815,7 +1814,8 @@ internal fun prewarmRichInlineParagraphs(
     isZh: Boolean = true,
     isUserBubble: Boolean = false,
     mentionLookup: AgentMentionLookup = AgentMentionLookup.EMPTY,
-    activePluginDeepLinks: List<ActivePluginDeepLinkRule> = emptyList()
+    activePluginDeepLinks: List<ActivePluginDeepLinkRule> = emptyList(),
+    userTextColorOverride: Color? = null
 ) {
     if (rawMarkdown.isBlank() || rawMarkdown.length > MAX_RICH_INLINE_CACHE_LEN) return
 
@@ -1845,7 +1845,8 @@ internal fun prewarmRichInlineParagraphs(
     }
 
     if (isUserBubble) {
-        val userTextColor = if (isDark) SandDarkColors.userBubbleText else SandLightColors.userBubbleText
+        val userTextColor = userTextColorOverride
+            ?: if (isDark) SandDarkColors.userBubbleText else SandLightColors.userBubbleText
         val rendered = if (shouldCollapseUserMessage(rawMarkdown)) {
             collapseUserMessagePreview(rawMarkdown)
         } else {
@@ -1881,6 +1882,11 @@ internal fun prewarmRichInlineParagraphs(
                                 warmSpan(el.text, ink, (hSize * 0.93f).sp, userBubble = false)
                             }
                         }
+                    }
+                }
+                is MarkdownBlock.CodeBlock -> {
+                    if (block.code.isNotBlank()) {
+                        CodeHighlighter.highlight(block.code, block.lang, isDark = isDark)
                     }
                 }
                 is MarkdownBlock.Table -> {
@@ -2404,18 +2410,18 @@ private fun InlineMiniBotAvatar(
     }
     if (!avatarUrl.isNullOrBlank()) {
         val ctx = LocalContext.current
-        val scrollingState = LocalChatListScrollingState.current
-        val memKey = remember(agent.id, avatarUrl) { "mini_bot_av:${agent.id}:${avatarUrl.length}:${avatarUrl.hashCode()}" }
+        val scrollSignal = LocalChatScrollSignal.current
+        val memKey = remember(agent.id, avatarUrl) { "mini_bot_av:${agent.id}:${avatarUrl.length}:${fastStringFingerprint(avatarUrl)}" }
         val hasCoilHit = remember(memKey, ctx) {
             coil3.SingletonImageLoader.get(ctx).memoryCache
                 ?.get(coil3.memory.MemoryCache.Key(memKey)) != null
         }
         var decodeGateOpen by remember(memKey, hasCoilHit) {
-            mutableStateOf(hasCoilHit || !Snapshot.withoutReadObservation { scrollingState.value })
+            mutableStateOf(hasCoilHit || !scrollSignal.isScrolling)
         }
         LaunchedEffect(memKey, hasCoilHit) {
             if (!decodeGateOpen) {
-                awaitChatScrollSettled(scrollingState, settleMs = 100L)
+                awaitChatScrollSettled(scrollSignal, settleMs = 100L)
                 decodeGateOpen = true
             }
         }
@@ -2791,7 +2797,7 @@ private fun InlineLinkFaviconView(
             target.host.isNotBlank() -> {
                 val origin = target.origin
                 val hostFallback = LocalLinkFaviconFallbackFetcher.current
-                val scrollingState = LocalChatListScrollingState.current
+                val scrollSignal = LocalChatScrollSignal.current
                 var faviconBitmap by remember(origin) { mutableStateOf(InlineFaviconCache.peek(origin)) }
                 if (origin.isNotBlank() && faviconBitmap == null) {
                     LaunchedEffect(origin, target.cleanUrl, hostFallback) {
@@ -2801,7 +2807,7 @@ private fun InlineLinkFaviconView(
                             return@LaunchedEffect
                         }
                         if (!InlineFaviconCache.hasFreshEntry(origin)) {
-                            awaitChatScrollSettled(scrollingState, settleMs = 120L)
+                            awaitChatScrollSettled(scrollSignal, settleMs = 120L)
                             faviconBitmap = InlineFaviconCache.peek(origin)
                                 ?: InlineFaviconCache.fetch(origin, target.cleanUrl, hostFallback)
                         }
@@ -4293,8 +4299,8 @@ internal class MarkdownTableGridGeometry {
     var rowHeights: IntArray = IntArray(0)
     var contentWidth: Int = 0
     var contentHeight: Int = 0
-    private var rawVersion: Int = 0
-    var version: Int by mutableIntStateOf(0)
+    var hasGeometry: Boolean = false
+    var version: Int = 0
         private set
 
     fun update(
@@ -4305,23 +4311,23 @@ internal class MarkdownTableGridGeometry {
         newContentWidth: Int,
         newContentHeight: Int
     ) {
-        val changed = rawVersion == 0 ||
-            contentWidth != newContentWidth ||
-            contentHeight != newContentHeight ||
-            !colOffsets.contentEquals(newColOffsets) ||
-            !colWidths.contentEquals(newColWidths) ||
-            !rowOffsets.contentEquals(newRowOffsets) ||
-            !rowHeights.contentEquals(newRowHeights)
+        val changed =
+            version == 0 ||
+                contentWidth != newContentWidth ||
+                contentHeight != newContentHeight ||
+                !colOffsets.contentEquals(newColOffsets) ||
+                !colWidths.contentEquals(newColWidths) ||
+                !rowOffsets.contentEquals(newRowOffsets) ||
+                !rowHeights.contentEquals(newRowHeights)
+        if (!changed) return
         colOffsets = newColOffsets
         colWidths = newColWidths
         rowOffsets = newRowOffsets
         rowHeights = newRowHeights
         contentWidth = newContentWidth
         contentHeight = newContentHeight
-        if (changed) {
-            rawVersion++
-            version = rawVersion
-        }
+        hasGeometry = newContentWidth > 0 && newContentHeight > 0 && newColOffsets.isNotEmpty() && newRowOffsets.isNotEmpty()
+        version += 1
     }
 }
 
@@ -4567,7 +4573,7 @@ private fun MarkdownTableGrid(
         measurePolicy = measurePolicy,
         modifier = modifier.drawWithContent {
             drawContent()
-            if (geometry.version == 0) return@drawWithContent
+            if (!geometry.hasGeometry) return@drawWithContent
             val contentWidth = geometry.contentWidth.toFloat()
             val contentHeight = geometry.contentHeight.toFloat()
             if (contentWidth <= 0f || contentHeight <= 0f) return@drawWithContent

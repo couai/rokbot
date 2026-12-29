@@ -371,6 +371,15 @@ class PhaseCParityUnitTest {
         assertEquals(0L, calculateAudioTrackDrainWaitMs(writtenFrames = 2400, playbackHeadFrames = 3000, sampleRate = 24_000))
         assertEquals(100L, calculateAudioTrackDrainWaitMs(writtenFrames = 4800, playbackHeadFrames = 2400, sampleRate = 24_000))
         assertEquals(1_500L, calculateAudioTrackDrainWaitMs(writtenFrames = 200_000, playbackHeadFrames = 0, sampleRate = 24_000))
+        assertEquals(
+            8_334L,
+            calculateAudioTrackDrainWaitMs(
+                writtenFrames = 200_000,
+                playbackHeadFrames = 0,
+                sampleRate = 24_000,
+                maxWaitMs = 30_000L
+            )
+        )
     }
 
     @Test

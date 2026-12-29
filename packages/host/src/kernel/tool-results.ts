@@ -37,7 +37,7 @@ export function capToolResultContent(
         // Command logs often repeat for thousands of lines. Keep the exit/session
         // metadata and final diagnostics inline, with the full log searchable by ID.
         const command = rec.toolName === 'box_exec' || rec.toolName === 'await_shell';
-        return spillStore.formatPreview(text, rec, command ? { headChars: 1_024, tailChars: 1_024 } : {});
+        return spillStore.formatPreview(text, rec, command ? { headChars: 256, tailChars: 256 } : {});
       }
     } catch {
       // fall through to inline truncation

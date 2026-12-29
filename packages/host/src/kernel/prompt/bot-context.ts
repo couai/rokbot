@@ -3,6 +3,7 @@ import path from 'node:path';
 import { getPluginEngine } from '../../plugins/engine.js';
 import { getConfiguredMediaCapabilities } from '../../server/external-services.js';
 import type { HostDatabase } from '../../storage/db.js';
+import { hasFileOnlyWorkspace } from '../engine/deferred-tools.js';
 import { GROUP_CHAT_RULES_SECTION, GROUP_CHAT_RULES_SECTION_ZH, HOST_ENV_PRECEDENCE } from './directives.js';
 import { permitsBuiltin, type AssemblePromptParams, type PromptRole, type PromptSection } from './types.js';
 
@@ -74,14 +75,29 @@ export function buildBotSections(db: HostDatabase, params: AssemblePromptParams,
 
   if (role === 'parent' || role === 'automation') {
     const mediaCaps = getConfiguredMediaCapabilities(db.dataDir);
+    const fileOnlyRestricted =
+      !params.isGroup &&
+      Array.isArray(params.permittedTools) &&
+      params.permittedTools.length > 0 &&
+      hasFileOnlyWorkspace(params.permittedTools.map((t) => ({ name: t.name, description: '', parameters: {}, source: t.source })));
     const capLines: string[] = [];
-    if (mediaCaps.tts) capLines.push('- **TTS Voice Notes (`SendVoiceNote`)**: configured and ready — call directly when asked for a voice note / 语音条 / 语音消息.');
-    if (params.proactiveCallEnabled) {
-      capLines.push('- **Proactive Voice Calls (`CallUser`)**: enabled for this Bot — call `CallUser({ reason, openingLine?, urgent? })` when a brief live phone call is genuinely better than text (urgent blocker, time-sensitive reminder, or important confirmation). Avoid spamming; if declined or missed, follow up briefly in text.');
+    if (mediaCaps.tts && permitsBuiltin(params, 'SendVoiceNote') && !fileOnlyRestricted) {
+      capLines.push('- **TTS Voice Notes (`SendVoiceNote`)**: configured and ready — call directly when asked for a voice note / 语音条 / 语音消息.');
     }
-    if (mediaCaps.stt) capLines.push('- **STT Transcription (`TranscribeAudio`)**: configured and ready — call directly to transcribe audio file attachments.');
-    if (mediaCaps.image) capLines.push('- **Image Generation (`GenerateImage`)**: configured and ready.');
-    if (mediaCaps.video) capLines.push('- **Video Generation (`GenerateVideo`)**: configured and ready.');
+    if (params.proactiveCallEnabled && permitsBuiltin(params, 'CallUser')) {
+      capLines.push('- **Voice Calls (`CallUser`)**: enabled for this Bot — call `CallUser({ reason?, openingLine?, urgent? })` when the user asks you to call them in chat or when a brief live phone call is genuinely better than text (urgent blocker, time-sensitive reminder, or important confirmation). Avoid spamming; if declined or missed, follow up briefly in text.');
+    } else if (params.sessionCallEnabled && permitsBuiltin(params, 'CallUser') && !fileOnlyRestricted) {
+      capLines.push('- **Voice Calls (`CallUser`)**: ready in this chat — call `CallUser({ reason?, openingLine?, urgent? })` when the user asks you to call them or a live call fits best.');
+    }
+    if (mediaCaps.stt && permitsBuiltin(params, 'TranscribeAudio') && !fileOnlyRestricted) {
+      capLines.push('- **STT Transcription (`TranscribeAudio`)**: configured and ready — call directly to transcribe audio file attachments.');
+    }
+    if (mediaCaps.image && permitsBuiltin(params, 'GenerateImage') && !fileOnlyRestricted) {
+      capLines.push('- **Image Generation (`GenerateImage`)**: configured and ready.');
+    }
+    if (mediaCaps.video && permitsBuiltin(params, 'GenerateVideo') && !fileOnlyRestricted) {
+      capLines.push('- **Video Generation (`GenerateVideo`)**: configured and ready.');
+    }
     if (capLines.length > 0) {
       sections.push({
         tier: 'bot',

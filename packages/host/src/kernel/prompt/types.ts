@@ -60,6 +60,7 @@ export interface AssemblePromptParams extends ExecutionPromptEnv {
   voiceCallMode?: boolean;
   dualBrainFrontdesk?: boolean;
   proactiveCallEnabled?: boolean;
+  sessionCallEnabled?: boolean;
   publicUrl?: string;
   scenario?: ScenarioKey;
   modelSupportsVision?: boolean;

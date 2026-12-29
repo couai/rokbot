@@ -295,6 +295,13 @@ export class AgentKernel {
       db, bus, turns: this.turns,
       runHiddenTurn: (...args) => this.runHiddenTurn(...args),
       runFollowUpTurn: (...args) => this.runFollowUpTurn(...args),
+      executeSubagentLoop: (...args) => this.executeSubagentLoop(...args),
+      subagents: this.subagents,
+      workerActivity: this.workerActivity,
+      backgroundJobs: this.backgroundJobs,
+      drainAgent: (id) => this.drainAgent(id),
+      hasPendingWakeup: (id) => this.workerCompletion.hasPendingWakeup(id),
+      isAgentBusy: (id) => this.isAgentBusy(id),
     });
     this.groupTurns = new GroupTurns({
       db, router, groupOrchestrator: this.groupOrchestrator, turns: this.turns,
@@ -346,6 +353,7 @@ export class AgentKernel {
         runWorkflowFn: (params) => this.runWorkflow(params),
         activateDeferredToolsFn: (convId, names) => this.history.activateDeferredTools(convId, names),
         getActivatedDeferredToolsFn: (convId) => this.history.getEffectiveActivatedTools(convId),
+        dispatchAgentMessageAsyncFn: (params) => this.agentMessages.dispatchAsync(params),
         ...createAgentToolHooks({
           db, bus, boxManager,
           resetAgentRuntime: (...args) => this.resetAgentRuntime(...args),
@@ -492,6 +500,7 @@ export class AgentKernel {
     }
     this.goalContinuationTimers.clear();
     this.workerCompletion.stop();
+    this.agentMessages.stop();
     this.backgroundJobs.shutdownAll();
     this.subagents.abortAll('Host shutting down');
     const stopping = this.turns.shutdown();
@@ -630,7 +639,7 @@ export class AgentKernel {
     userId: string,
     promptText: string,
     opts: {
-      role?: PromptRole; isOnboarding?: boolean; resumeAttempts?: number; groupSpeakerIds?: string[];
+      role?: PromptRole; isOnboarding?: boolean; proactiveTurn?: boolean; resumeAttempts?: number; groupSpeakerIds?: string[];
       recoveredEntries?: PendingWorkEntry[]; contextNotice?: boolean; backgroundJobId?: string;
     } = {},
   ): Promise<void> {
@@ -781,6 +790,7 @@ export class AgentKernel {
     this.invalidateSentPrefixState(agentId);
     this.compactTimestamps.delete(agentId);
     this.workerCompletion.cancelWakeup(agentId);
+    this.agentMessages.invalidateAgent(agentId);
     this.idleCompaction.forgetAgent(agentId);
     this.lastObservedContext.delete(agentId);
     this.observations.lastMicroCompactionByAgent.delete(agentId);

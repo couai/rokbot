@@ -1,4 +1,5 @@
 import type { HostDatabase } from '../../storage/db.js';
+import { hasFileOnlyWorkspace } from '../engine/deferred-tools.js';
 import { modelSupportsNativeVision } from '../model-catalog.js';
 import { buildRokBotAppUiDirective } from './app-ui.js';
 import {
@@ -10,7 +11,7 @@ import {
 import { adaptBasePromptForExecutionEnv, replaceMarkdownSection } from './execution-env.js';
 import { buildDualBrainFrontdeskBasePrompt, PARENT_TOOL_REFERENCE, parentToolReferences } from './role-templates.js';
 import { bundledPrompt, type PromptSettingsStore } from './settings-store.js';
-import type { AssemblePromptParams, PromptLocale, PromptSection } from './types.js';
+import { permitsBuiltin, type AssemblePromptParams, type PromptLocale, type PromptSection } from './types.js';
 
 function modelIdentityContent(db: HostDatabase, params: AssemblePromptParams, isZh: boolean): string {
   const { speaker } = params;
@@ -118,7 +119,8 @@ export function buildCohortSections(
     }
     baseContent = parentToolReferences(baseContent, env);
   }
-  // Learning can be disabled per bot. Keep manual profiles, explicit mounts,
+  // Learning can be disabled globally or per-agent (`memPolicy.learnEnabled` inherits global
+  // unless explicitly overridden on the bot). Keep manual profiles, explicit mounts,
   // custom instructions and note/history lookup independent of that setting.
   if (role === 'parent' && !basePrompt.modified && !memPolicy.learnEnabled) {
     baseContent = replaceMarkdownSection(baseContent, /^## (?:8|10)\. Memory & context hygiene$/m, '');
@@ -126,6 +128,38 @@ export function buildCohortSections(
       .replace('## 10. 记忆、技能与例行任务', '## 10. 技能与例行任务')
       .replace(/^- 记忆区分单 Bot[^\n]*\n/m, '')
       .replace('**记忆、笔记、任务与例行任务**：`UpdateMemory`/`RecallMemory`；', '**笔记、任务与例行任务**：');
+  }
+  const fileOnlyRestricted =
+    !params.isGroup &&
+    Array.isArray(params.permittedTools) &&
+    params.permittedTools.length > 0 &&
+    hasFileOnlyWorkspace(params.permittedTools.map((t) => ({ name: t.name, description: '', parameters: {}, source: t.source })));
+  if (role === 'parent' && !basePrompt.modified && Array.isArray(params.permittedTools)) {
+    const permitsAny = (...names: string[]) => names.some((n) => permitsBuiltin(params, n));
+    const hasConnectorTools = params.permittedTools.some(
+      (t) =>
+        t.name === 'request_connector_auth' ||
+        (t.source === 'connector' && !t.name.startsWith('box_') && t.name !== 'box_exec'),
+    );
+    const conditionalSections: Array<[RegExp, boolean]> = [
+      [/^## 3\. (?:Full RokBot platform capabilities|平台核心能力)$/m, !fileOnlyRestricted || (!permitsAny('ToolSearch') && baseContent.includes('ListNotes'))],
+      [/^## (?:Browser|浏览器)$/m, params.cuaAvailable === true || permitsAny('box_browser_navigate', 'box_browser_snapshot', 'box_browser_act', 'oasis_browse', 'computer_act', 'computer_observe', 'computer_driver')],
+      [/^## 6\. (?:Debugging your computer|故障排查)$/m, !fileOnlyRestricted || permitsAny('HostSystemInfo', 'ReadBackgroundJob')],
+      [/^## 8\. (?:Files & media|文件、文档与多模态)$/m, permitsAny('GenerateImage', 'GenerateVideo', 'SendVoiceNote', 'CallUser', 'render_pdf', 'send_file', 'box_send_file', 'doc_extract_text', 'TranscribeAudio')],
+      [/^## 9\. (?:Cards & apps|画布与结构化卡片)$/m, permitsAny('render_card', 'canvas_create')],
+      [/^## 11\. Skills$/m, permitsAny('load_skill', 'UpdateSkill', 'ProposeSkillUpdate')],
+      [/^## 12\. Tasks & proactive routines$/m, permitsAny('CreateRoutine', 'ListRoutines')],
+      [/^## 13\. Vault$/m, permitsAny('vault_list_secrets', 'vault_get_secret_meta')],
+      [/^## 14\. Decisions$/m, permitsAny('emit_widget', 'emit_user_form')],
+      [/^## 16\. Delegation$/m, permitsAny('DispatchWorkerTask', 'spawn_subagent', 'Task')],
+      [/^## 17\. Teams$/m, permitsAny('message_agent', 'CreateGroupChat', 'PostToGroupChat')],
+      [/^## 19\. Never send email or messages unasked$/m, !fileOnlyRestricted || hasConnectorTools],
+      [/^## RokBot app UI & settings links$/m, !fileOnlyRestricted && permitsAny('load_skill', 'request_connector_auth')],
+    ];
+    for (const [heading, keep] of conditionalSections) {
+      if (!keep) baseContent = replaceMarkdownSection(baseContent, heading, '');
+    }
+    baseContent = baseContent.replace(/\n{3,}/g, '\n\n').trim();
   }
   const nativeUnavailable = params.permittedTools && params.cuaAvailable === false &&
     (params.boxMode === 'host' || !params.boxGuiAvailable);
@@ -152,8 +186,11 @@ export function buildCohortSections(
   }
   sections.push({ tier: 'cohort', key: 'base_prompt', content: baseContent });
   sections.push({ tier: 'cohort', key: 'model_identity', content: modelIdentityContent(db, params, isZh) });
-
-  if (role === 'parent' && process.env.ROKBOT_TASK_PROGRESS_PROMPT !== '0') {
+  if (
+    role === 'parent' &&
+    process.env.ROKBOT_TASK_PROGRESS_PROMPT !== '0' &&
+    (params.dualBrainFrontdesk || (permitsBuiltin(params, 'CreateTrackedTasks') && !fileOnlyRestricted))
+  ) {
     sections.push({
       tier: 'cohort',
       key: 'task_progress',
@@ -176,7 +213,7 @@ export function buildCohortSections(
       tier: 'cohort',
       key: 'response_pacing',
       content: isZh
-        ? '简短直接回复，省掉“好的，我先看看…”之类的寒暄；保持角色语气，勿在闲聊里塞工程术语或进度清单。'
+        ? '保持角色语气，闲聊简短直答、勿塞工程术语或清单；需调工具时仍先用一句话说明正在处理。'
         : 'Stay in character. Skip jargon and checklists in casual chat.',
     });
   }

@@ -187,8 +187,11 @@ export const WorkspacePage: React.FC = () => {
 
   const [swipeDragPx, setSwipeDragPx] = useState(0);
   const [isSwipingHorizontal, setIsSwipingHorizontal] = useState(false);
-  const [ptrPullPx, setPtrPullPx] = useState(0);
-  const [ptrRefreshing, setPtrRefreshing] = useState(false);
+  const [ptrPhase, setPtrPhase] = useState<'idle' | 'pulling' | 'ready' | 'refreshing'>('idle');
+  const ptrPhaseRef = useRef<'idle' | 'pulling' | 'ready' | 'refreshing'>('idle');
+  const listPaneRef = useRef<HTMLDivElement>(null);
+  const ptrListWrapRef = useRef<HTMLDivElement>(null);
+  const listScrollerRef = useRef<HTMLElement | null>(null);
   const mobileGestureRef = useRef<{
     mode: 'none' | 'edge-back' | 'edge-detail' | 'ptr';
     startX: number;
@@ -197,6 +200,11 @@ export const WorkspacePage: React.FC = () => {
     lastDx: number;
     lastPtrPull: number;
   }>({ mode: 'none', startX: 0, startY: 0, containerWidth: 375, lastDx: 0, lastPtrPull: 0 });
+  const updatePtrPhase = (next: 'idle' | 'pulling' | 'ready' | 'refreshing') => {
+    if (ptrPhaseRef.current === next) return;
+    ptrPhaseRef.current = next;
+    setPtrPhase(next);
+  };
 
   useEffect(() => {
     setSwipeDragPx(0);
@@ -798,7 +806,9 @@ export const WorkspacePage: React.FC = () => {
 
           const listTransform =
             mobileView === 'list'
-              ? 'translate3d(0, 0, 0)'
+              ? isSwipingHorizontal
+                ? 'translate3d(0, 0, 0)'
+                : undefined
               : mobileView === 'chat' && backRatio > 0
                 ? `translate3d(${(-30 * (1 - backRatio)).toFixed(2)}%, 0, 0)`
                 : 'translate3d(-30%, 0, 0)';
@@ -811,7 +821,7 @@ export const WorkspacePage: React.FC = () => {
                   ? `translate3d(${swipeDragPx}px, 0, 0)`
                   : isSwipingHorizontal && swipeDragPx < 0
                     ? `translate3d(${(swipeDragPx * 0.3).toFixed(1)}px, 0, 0)`
-                    : 'translate3d(0, 0, 0)'
+                    : undefined
                 : backRatio > 0
                   ? `translate3d(${(-30 * (1 - backRatio)).toFixed(2)}%, 0, 0)`
                   : 'translate3d(-30%, 0, 0)';
@@ -847,10 +857,15 @@ export const WorkspacePage: React.FC = () => {
                 lastDx: 0,
                 lastPtrPull: 0,
               };
-            } else if (mobileView === 'list' && !ptrRefreshing) {
-              const scroller = e.currentTarget.querySelector(
-                '[data-testid="mobile-pane-list"] .overflow-y-auto',
-              );
+            } else if (mobileView === 'list' && ptrPhaseRef.current !== 'refreshing') {
+              let scroller = listScrollerRef.current;
+              if (!scroller || !scroller.isConnected) {
+                scroller =
+                  listPaneRef.current?.querySelector<HTMLElement>('.rok-sidebar-scroller') ??
+                  listPaneRef.current?.querySelector<HTMLElement>('.overflow-y-auto') ??
+                  null;
+                listScrollerRef.current = scroller;
+              }
               if (!scroller || scroller.scrollTop <= 0) {
                 mobileGestureRef.current = {
                   mode: 'ptr',
@@ -886,10 +901,22 @@ export const WorkspacePage: React.FC = () => {
                 setSwipeDragPx(clamped);
               }
             } else if (g.mode === 'ptr') {
+              if (dy < -4) {
+                g.mode = 'none';
+                g.lastPtrPull = 0;
+                if (ptrListWrapRef.current) {
+                  ptrListWrapRef.current.style.transform = '';
+                }
+                updatePtrPhase('idle');
+                return;
+              }
               if (dy > 8 && dy > Math.abs(dx) * 1.2) {
                 const pull = Math.min(84, Math.round(dy * 0.5));
                 g.lastPtrPull = pull;
-                setPtrPullPx(pull);
+                if (ptrListWrapRef.current) {
+                  ptrListWrapRef.current.style.transform = `translate3d(0, ${Math.min(44, pull * 0.55).toFixed(1)}px, 0)`;
+                }
+                updatePtrPhase(pull >= 48 ? 'ready' : 'pulling');
               }
             }
           };
@@ -910,15 +937,22 @@ export const WorkspacePage: React.FC = () => {
               setIsSwipingHorizontal(false);
               setSwipeDragPx(0);
             } else if (mode === 'ptr') {
-              if (lastPtrPull >= 48 && !ptrRefreshing) {
-                setPtrRefreshing(true);
-                setPtrPullPx(44);
+              if (lastPtrPull >= 48 && ptrPhaseRef.current !== 'refreshing') {
+                updatePtrPhase('refreshing');
+                if (ptrListWrapRef.current) {
+                  ptrListWrapRef.current.style.transform = 'translate3d(0, 44px, 0)';
+                }
                 void Promise.all([refreshHostContext(), loadAgents()]).finally(() => {
-                  setPtrRefreshing(false);
-                  setPtrPullPx(0);
+                  if (ptrListWrapRef.current) {
+                    ptrListWrapRef.current.style.transform = '';
+                  }
+                  updatePtrPhase('idle');
                 });
               } else {
-                setPtrPullPx(0);
+                if (ptrListWrapRef.current) {
+                  ptrListWrapRef.current.style.transform = '';
+                }
+                updatePtrPhase('idle');
               }
             }
           };
@@ -935,6 +969,7 @@ export const WorkspacePage: React.FC = () => {
             >
               {/* List pane */}
               <div
+                ref={listPaneRef}
                 data-testid="mobile-pane-list"
                 data-active={mobileView === 'list' ? 'true' : 'false'}
                 aria-hidden={mobileView !== 'list' || undefined}
@@ -946,13 +981,12 @@ export const WorkspacePage: React.FC = () => {
                   mobileView !== 'list' ? 'pointer-events-none' : ''
                 }`}
               >
-                {(ptrPullPx > 0 || ptrRefreshing) && (
+                {ptrPhase !== 'idle' && (
                   <div
                     data-testid="mobile-ptr-indicator"
-                    style={{ height: Math.max(32, ptrPullPx) }}
-                    className="flex items-center justify-center gap-1.5 text-[12px] font-medium text-[var(--rok-text-muted)] bg-[var(--rok-bg-surface-2)]/70 border-b border-[var(--rok-border-subtle)] transition-[height] duration-150"
+                    className="absolute top-0 left-0 right-0 h-11 z-20 pointer-events-none flex items-center justify-center gap-1.5 text-[12px] font-medium text-[var(--rok-text-muted)] bg-[var(--rok-bg-surface-2)]/90 border-b border-[var(--rok-border-subtle)]"
                   >
-                    {ptrRefreshing ? (
+                    {ptrPhase === 'refreshing' ? (
                       <>
                         <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--rok-blue-accent)]" />
                         <span>{bi('正在刷新…', 'Refreshing…', lang)}</span>
@@ -961,11 +995,11 @@ export const WorkspacePage: React.FC = () => {
                       <>
                         <RefreshCw
                           className={`w-3.5 h-3.5 transition-transform ${
-                            ptrPullPx >= 48 ? 'rotate-180 text-[var(--rok-blue-accent)]' : ''
+                            ptrPhase === 'ready' ? 'rotate-180 text-[var(--rok-blue-accent)]' : ''
                           }`}
                         />
                         <span>
-                          {ptrPullPx >= 48
+                          {ptrPhase === 'ready'
                             ? bi('释放刷新', 'Release to refresh', lang)
                             : bi('下拉刷新', 'Pull to refresh', lang)}
                         </span>
@@ -973,14 +1007,7 @@ export const WorkspacePage: React.FC = () => {
                     )}
                   </div>
                 )}
-                <div
-                  className="w-full h-full"
-                  style={
-                    ptrPullPx > 0 && !ptrRefreshing
-                      ? { transform: `translate3d(0, ${Math.min(24, ptrPullPx * 0.25)}px, 0)` }
-                      : undefined
-                  }
-                >
+                <div ref={ptrListWrapRef} className="w-full h-full">
                   <Sidebar isCompact />
                 </div>
               </div>
@@ -995,7 +1022,11 @@ export const WorkspacePage: React.FC = () => {
                     transform: chatTransform,
                     contentVisibility: !isSwipingHorizontal && mobileView !== 'chat' ? 'hidden' : undefined,
                   }}
-                  className={`absolute inset-0 z-20 w-full h-full flex flex-col bg-[var(--rok-bg-paper)] shadow-[-8px_0_24px_rgba(0,0,0,0.08)] ${paneMotionCls} ${
+                  className={`absolute inset-0 z-20 w-full h-full flex flex-col bg-[var(--rok-bg-paper)] ${
+                    isSwipingHorizontal || mobileView !== 'chat'
+                      ? 'shadow-[-8px_0_24px_rgba(0,0,0,0.08)]'
+                      : ''
+                  } ${paneMotionCls} ${
                     mobileView !== 'chat' ? 'pointer-events-none' : ''
                   }`}
                 >
@@ -1017,7 +1048,7 @@ export const WorkspacePage: React.FC = () => {
                     mobileView !== 'detail' ? 'pointer-events-none' : ''
                   }`}
                 >
-                  <BotDetailPanel isCompact />
+                  <BotDetailPanel isCompact isVisible={mobileView === 'detail'} />
                 </div>
               )}
 

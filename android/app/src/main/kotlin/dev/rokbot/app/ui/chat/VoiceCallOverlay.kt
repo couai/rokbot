@@ -1239,6 +1239,10 @@ private fun VoiceCallSessionContent(
     val responseDoneForCurrentIdRef = remember { mutableStateOf(false) }
     val currentResponseIdRef = remember { mutableStateOf<String?>(null) }
     val currentResponseItemIdRef = remember { mutableStateOf<String?>(null) }
+    val playbackDoneItemIdRef = remember { mutableStateOf<String?>(null) }
+    val pcmConsumingRef = remember { mutableStateOf(false) }
+    val audioTrackDrainingRef = remember { mutableStateOf(false) }
+    val fallbackTtsPendingRef = remember { mutableStateOf(false) }
     val receivedMp3RespIdRef = remember { mutableStateOf<String?>(null) }
     val receivedAudioRespIdRef = remember { mutableStateOf<String?>(null) }
     val playedAudioBytesRef = remember { mutableLongStateOf(0L) }
@@ -1547,8 +1551,22 @@ private fun VoiceCallSessionContent(
         latestOnDismiss()
     }
 
+    fun hasPendingAudioPlayback(): Boolean {
+        return activity == VoiceCallActivity.AGENT_SPEAKING ||
+            mediaPlayerRef.value != null ||
+            mp3PlaybackJobRef.value?.isActive == true ||
+            pcmConsumingRef.value ||
+            audioTrackDrainingRef.value ||
+            fallbackTtsPendingRef.value ||
+            !audioChunkQueue.isEmpty ||
+            !pcmChunkQueue.isEmpty
+    }
+
     fun sendPlaybackDoneIfNeeded(webSocket: WebSocket?) {
         val itemId = currentResponseItemIdRef.value
+        if (!itemId.isNullOrBlank()) {
+            playbackDoneItemIdRef.value = itemId
+        }
         if (!itemId.isNullOrBlank() && webSocket != null) {
             runCatching {
                 webSocket.send(
@@ -1563,7 +1581,7 @@ private fun VoiceCallSessionContent(
         if (pendingEnding != null) {
             remoteHangupJobRef.value?.cancel()
             remoteHangupJobRef.value = scope.launch(Dispatchers.Main) {
-                delay(200L)
+                delay(350L)
                 finalizeRemoteHangup(
                     ending = pendingEnding,
                     showToast = pendingEnding == "agent-ended"
@@ -1875,44 +1893,54 @@ private fun VoiceCallSessionContent(
                 if (phase == VoiceCallPhase.ENDING || userEndedCall) break
                 if (!audioQueueGate.shouldPlay(chunkGen) || pcm.isEmpty()) continue
                 val activeTrack = audioTrackRef.value ?: continue
-                if (activeTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                    runCatching { activeTrack.play() }
-                }
-                val written = runCatching { activeTrack.write(pcm, 0, pcm.size) }.getOrDefault(0)
-                if (written > 0) {
-                    audioTrackWrittenFramesRef.longValue += (written / 2).toLong()
-                    playedAudioBytesRef.longValue += written.toLong()
-                    val frameRms = computePcm16Rms(pcm, written)
-                    scope.launch(Dispatchers.Main) {
-                        activity = VoiceCallActivity.AGENT_SPEAKING
-                        speakerRmsLevel = frameRms
-                        pushWaveformSample(frameRms)
+                pcmConsumingRef.value = true
+                try {
+                    if (activeTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                        runCatching { activeTrack.play() }
                     }
-                }
-                if (pcmChunkQueue.isEmpty && audioChunkQueue.isEmpty && responseDoneForCurrentIdRef.value) {
-                    val targetFrames = audioTrackWrittenFramesRef.longValue
-                    awaitAudioTrackDrain(
-                        track = activeTrack,
-                        targetFrames = targetFrames,
-                        sampleRate = sampleRate,
-                        shouldContinue = {
-                            isActive &&
-                                audioQueueGate.shouldPlay(chunkGen) &&
-                                phase != VoiceCallPhase.ENDING &&
-                                !userEndedCall &&
-                                pcmChunkQueue.isEmpty &&
-                                audioChunkQueue.isEmpty
-                        }
-                    )
-                    if (pcmChunkQueue.isEmpty && audioChunkQueue.isEmpty && audioQueueGate.shouldPlay(chunkGen)) {
+                    val written = runCatching { activeTrack.write(pcm, 0, pcm.size) }.getOrDefault(0)
+                    if (written > 0) {
+                        audioTrackWrittenFramesRef.longValue += (written / 2).toLong()
+                        playedAudioBytesRef.longValue += written.toLong()
+                        val frameRms = computePcm16Rms(pcm, written)
                         scope.launch(Dispatchers.Main) {
-                            sendPlaybackDoneIfNeeded(wsRef.value)
-                            speakerRmsLevel = 0f
-                            if (activity == VoiceCallActivity.AGENT_SPEAKING) {
-                                activity = VoiceCallActivity.QUIET
+                            activity = VoiceCallActivity.AGENT_SPEAKING
+                            speakerRmsLevel = frameRms
+                            pushWaveformSample(frameRms)
+                        }
+                    }
+                    if (pcmChunkQueue.isEmpty && audioChunkQueue.isEmpty && responseDoneForCurrentIdRef.value) {
+                        val targetFrames = audioTrackWrittenFramesRef.longValue
+                        audioTrackDrainingRef.value = true
+                        try {
+                            awaitAudioTrackDrain(
+                                track = activeTrack,
+                                targetFrames = targetFrames,
+                                sampleRate = sampleRate,
+                                shouldContinue = {
+                                    isActive &&
+                                        audioQueueGate.shouldPlay(chunkGen) &&
+                                        phase != VoiceCallPhase.ENDING &&
+                                        !userEndedCall &&
+                                        pcmChunkQueue.isEmpty &&
+                                        audioChunkQueue.isEmpty
+                                }
+                            )
+                        } finally {
+                            audioTrackDrainingRef.value = false
+                        }
+                        if (pcmChunkQueue.isEmpty && audioChunkQueue.isEmpty && audioQueueGate.shouldPlay(chunkGen)) {
+                            scope.launch(Dispatchers.Main) {
+                                sendPlaybackDoneIfNeeded(wsRef.value)
+                                speakerRmsLevel = 0f
+                                if (activity == VoiceCallActivity.AGENT_SPEAKING) {
+                                    activity = VoiceCallActivity.QUIET
+                                }
                             }
                         }
                     }
+                } finally {
+                    pcmConsumingRef.value = false
                 }
             }
         }
@@ -2019,20 +2047,25 @@ private fun VoiceCallSessionContent(
                 if (audioChunkQueue.isEmpty && pcmChunkQueue.isEmpty && (responseDoneForCurrentIdRef.value || !audioQueueGate.shouldPlay(chunkGen))) {
                     if (responseDoneForCurrentIdRef.value && audioQueueGate.shouldPlay(chunkGen)) {
                         val targetFrames = audioTrackWrittenFramesRef.longValue
-                        withContext(Dispatchers.IO) {
-                            awaitAudioTrackDrain(
-                                track = audioTrackRef.value,
-                                targetFrames = targetFrames,
-                                sampleRate = sampleRate,
-                                shouldContinue = {
-                                    isActive &&
-                                        audioQueueGate.shouldPlay(chunkGen) &&
-                                        phase != VoiceCallPhase.ENDING &&
-                                        !userEndedCall &&
-                                        audioChunkQueue.isEmpty &&
-                                        pcmChunkQueue.isEmpty
-                                }
-                            )
+                        audioTrackDrainingRef.value = true
+                        try {
+                            withContext(Dispatchers.IO) {
+                                awaitAudioTrackDrain(
+                                    track = audioTrackRef.value,
+                                    targetFrames = targetFrames,
+                                    sampleRate = sampleRate,
+                                    shouldContinue = {
+                                        isActive &&
+                                            audioQueueGate.shouldPlay(chunkGen) &&
+                                            phase != VoiceCallPhase.ENDING &&
+                                            !userEndedCall &&
+                                            audioChunkQueue.isEmpty &&
+                                            pcmChunkQueue.isEmpty
+                                    }
+                                )
+                            }
+                        } finally {
+                            audioTrackDrainingRef.value = false
                         }
                         if (audioChunkQueue.isEmpty && pcmChunkQueue.isEmpty && audioQueueGate.shouldPlay(chunkGen)) {
                             sendPlaybackDoneIfNeeded(wsRef.value)
@@ -2165,6 +2198,7 @@ private fun VoiceCallSessionContent(
                                         responseDoneForCurrentIdRef.value = false
                                         playedAudioBytesRef.longValue = 0L
                                         currentResponseItemIdRef.value = null
+                                        playbackDoneItemIdRef.value = null
                                         activity = VoiceCallActivity.AGENT_THINKING
                                     }
                                     "response.output_item.added" -> {
@@ -2246,19 +2280,30 @@ private fun VoiceCallSessionContent(
                                             mediaPlayerRef.value != null ||
                                             mp3PlaybackJobRef.value?.isActive == true
                                         if (replyText.isNotBlank() && !alreadyHadAudio) {
+                                            fallbackTtsPendingRef.value = true
                                             scope.launch {
-                                                runCatching {
-                                                    val (bytes, ct) = repository.api.synthesizeSpeech(
-                                                        text = replyText,
-                                                        voiceId = selectedVoiceId,
-                                                        agentId = agent.id
-                                                    )
-                                                    val ext = if (ct.contains("wav", ignoreCase = true)) "wav" else "mp3"
-                                                    playSynthesizedAudio(bytes, ext, respId.orEmpty())
+                                                try {
+                                                    runCatching {
+                                                        val (bytes, ct) = repository.api.synthesizeSpeech(
+                                                            text = replyText,
+                                                            voiceId = selectedVoiceId,
+                                                            agentId = agent.id
+                                                        )
+                                                        val ext = if (ct.contains("wav", ignoreCase = true)) "wav" else "mp3"
+                                                        playSynthesizedAudio(bytes, ext, respId.orEmpty())
+                                                    }
+                                                } finally {
+                                                    fallbackTtsPendingRef.value = false
+                                                    if (!hasPendingAudioPlayback()) {
+                                                        sendPlaybackDoneIfNeeded(webSocket)
+                                                    }
                                                 }
                                             }
                                         } else if (audioChunkQueue.isEmpty &&
                                             pcmChunkQueue.isEmpty &&
+                                            !pcmConsumingRef.value &&
+                                            !audioTrackDrainingRef.value &&
+                                            !fallbackTtsPendingRef.value &&
                                             mediaPlayerRef.value == null &&
                                             mp3PlaybackJobRef.value?.isActive != true
                                         ) {
@@ -2266,20 +2311,25 @@ private fun VoiceCallSessionContent(
                                             val targetFrames = audioTrackWrittenFramesRef.longValue
                                             val hadPlayed = playedAudioBytesRef.longValue > 0L
                                             if (hadPlayed && audioTrackRef.value != null) {
+                                                audioTrackDrainingRef.value = true
                                                 scope.launch(Dispatchers.IO) {
-                                                    awaitAudioTrackDrain(
-                                                        track = audioTrackRef.value,
-                                                        targetFrames = targetFrames,
-                                                        sampleRate = sampleRate,
-                                                        shouldContinue = {
-                                                            isActive &&
-                                                                audioQueueGate.shouldPlay(doneGen) &&
-                                                                phase != VoiceCallPhase.ENDING &&
-                                                                !userEndedCall &&
-                                                                audioChunkQueue.isEmpty &&
-                                                                pcmChunkQueue.isEmpty
-                                                        }
-                                                    )
+                                                    try {
+                                                        awaitAudioTrackDrain(
+                                                            track = audioTrackRef.value,
+                                                            targetFrames = targetFrames,
+                                                            sampleRate = sampleRate,
+                                                            shouldContinue = {
+                                                                isActive &&
+                                                                    audioQueueGate.shouldPlay(doneGen) &&
+                                                                    phase != VoiceCallPhase.ENDING &&
+                                                                    !userEndedCall &&
+                                                                    audioChunkQueue.isEmpty &&
+                                                                    pcmChunkQueue.isEmpty
+                                                            }
+                                                        )
+                                                    } finally {
+                                                        audioTrackDrainingRef.value = false
+                                                    }
                                                     if (audioQueueGate.shouldPlay(doneGen) && audioChunkQueue.isEmpty && pcmChunkQueue.isEmpty) {
                                                         launch(Dispatchers.Main) {
                                                             sendPlaybackDoneIfNeeded(webSocket)
@@ -2360,15 +2410,21 @@ private fun VoiceCallSessionContent(
                                         val endedBy = obj["endedBy"]?.jsonPrimitive?.contentOrNull ?: "agent"
                                         val ending = if (endedBy == "agent") "agent-ended" else "remote-closed"
                                         val waitForPlayback = obj["waitForPlayback"]?.jsonPrimitive?.booleanOrNull ?: true
+                                        val afterItemId = obj["item_id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                                        val estimatedAudioMs = obj["estimatedAudioMs"]?.jsonPrimitive?.longOrNull ?: 0L
                                         commitPendingAssistantTranscriptIfNeeded()
                                         remoteHangupEndingRef.value = ending
                                         remoteHangupJobRef.value?.cancel()
-                                        val audioStillPlaying = activity == VoiceCallActivity.AGENT_SPEAKING ||
-                                            mediaPlayerRef.value != null ||
-                                            mp3PlaybackJobRef.value?.isActive == true ||
-                                            !audioChunkQueue.isEmpty ||
-                                            !pcmChunkQueue.isEmpty
-                                        val delayMs = if (waitForPlayback && audioStillPlaying) 15_000L else 200L
+                                        val alreadyDrainedAfterItem = afterItemId != null && playbackDoneItemIdRef.value == afterItemId
+                                        val shouldWait = waitForPlayback && !alreadyDrainedAfterItem && (
+                                            hasPendingAudioPlayback() ||
+                                                (afterItemId != null && currentResponseItemIdRef.value == afterItemId && receivedAudioRespIdRef.value != null)
+                                            )
+                                        val delayMs = if (shouldWait) {
+                                            maxOf(15_000L, minOf(60_000L, (estimatedAudioMs * 3L) / 2L + 5_000L))
+                                        } else {
+                                            350L
+                                        }
                                         remoteHangupJobRef.value = scope.launch(Dispatchers.Main) {
                                             delay(delayMs)
                                             finalizeRemoteHangup(
@@ -2403,16 +2459,20 @@ private fun VoiceCallSessionContent(
                             if (userEndedCall) return@launch
                             val pendingEnding = remoteHangupEndingRef.value
                             if (pendingEnding != null) {
-                                val audioStillPlaying = activity == VoiceCallActivity.AGENT_SPEAKING ||
-                                    mediaPlayerRef.value != null ||
-                                    mp3PlaybackJobRef.value?.isActive == true ||
-                                    !audioChunkQueue.isEmpty ||
-                                    !pcmChunkQueue.isEmpty
-                                if (!audioStillPlaying) {
+                                if (!hasPendingAudioPlayback()) {
                                     finalizeRemoteHangup(
                                         ending = pendingEnding,
                                         showToast = pendingEnding == "agent-ended"
                                     )
+                                }
+                                return@launch
+                            }
+                            if (code == 1000 && hasPendingAudioPlayback()) {
+                                remoteHangupEndingRef.value = "remote-closed"
+                                remoteHangupJobRef.value?.cancel()
+                                remoteHangupJobRef.value = scope.launch(Dispatchers.Main) {
+                                    delay(15_000L)
+                                    finalizeRemoteHangup(ending = "remote-closed", showToast = false)
                                 }
                                 return@launch
                             }
@@ -4254,12 +4314,13 @@ internal fun resamplePcm16ToMono24k(
 internal fun calculateAudioTrackDrainWaitMs(
     writtenFrames: Long,
     playbackHeadFrames: Long,
-    sampleRate: Int
+    sampleRate: Int,
+    maxWaitMs: Long = 1_500L
 ): Long {
     val safeRate = sampleRate.coerceAtLeast(8_000).toLong()
     val remaining = (writtenFrames - playbackHeadFrames).coerceAtLeast(0L)
     if (remaining == 0L) return 0L
-    return ((remaining * 1000L + safeRate - 1L) / safeRate).coerceIn(0L, 1_500L)
+    return ((remaining * 1000L + safeRate - 1L) / safeRate).coerceIn(0L, maxWaitMs.coerceAtLeast(0L))
 }
 
 private fun awaitAudioTrackDrain(
@@ -4269,19 +4330,21 @@ private fun awaitAudioTrackDrain(
     shouldContinue: () -> Boolean
 ) {
     if (track == null || targetFrames <= 0L) return
-    val deadlineMs = System.currentTimeMillis() + 1_500L
+    val initialHead = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(targetFrames)
+    val initialWaitMs = calculateAudioTrackDrainWaitMs(targetFrames, initialHead, sampleRate, maxWaitMs = 30_000L)
+    val deadlineMs = System.currentTimeMillis() + maxOf(1_500L, initialWaitMs + 1_500L)
     var lastHead = -1L
     var lastProgressMs = System.currentTimeMillis()
     while (shouldContinue() && System.currentTimeMillis() < deadlineMs) {
         val head = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(targetFrames)
         if (head >= targetFrames) break
-        val waitMs = calculateAudioTrackDrainWaitMs(targetFrames, head, sampleRate)
+        val waitMs = calculateAudioTrackDrainWaitMs(targetFrames, head, sampleRate, maxWaitMs = 30_000L)
         if (waitMs <= 0L) break
         val now = System.currentTimeMillis()
         if (head != lastHead) {
             lastHead = head
             lastProgressMs = now
-        } else if (now - lastProgressMs > 250L) {
+        } else if (now - lastProgressMs > 600L) {
             break
         }
         try {

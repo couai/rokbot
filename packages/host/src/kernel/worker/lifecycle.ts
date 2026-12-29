@@ -32,8 +32,9 @@ function rejectedWorker(params: WorkerParams, reason: 'missing' | 'limit', error
 }
 
 export function admitWorker(deps: WorkerLoopDeps, params: WorkerParams) {
-  const speaker = deps.db.getAgentRecord(params.parentAgentId) ?? deps.db.getAgentRecord(params.conversationAgentId);
-  if (!speaker) return rejectedWorker(params, 'missing', `unknown agent: ${params.parentAgentId}`);
+  const speakerId = params.peerDelegation?.targetAgentId ?? params.parentAgentId;
+  const speaker = deps.db.getAgentRecord(speakerId) ?? deps.db.getAgentRecord(params.conversationAgentId);
+  if (!speaker) return rejectedWorker(params, 'missing', `unknown agent: ${speakerId}`);
   if (
     !params.resumeSessionId &&
     deps.subagents.listRunningSubagents(params.parentAgentId).length >= MAX_CONCURRENT_SUBAGENTS_PER_PARENT
@@ -46,6 +47,24 @@ export function admitWorker(deps: WorkerLoopDeps, params: WorkerParams) {
 }
 
 /** State shared by registration, per-step checkpoints and the final worker receipt. */
+export const MAX_PERSISTED_WORKER_MESSAGES = 160;
+
+/** Truncate worker transcripts for persistence while keeping all leading system messages. */
+export function truncateWorkerMessagesForPersistence(
+  msgs: ChatMessage[],
+  maxMessages = MAX_PERSISTED_WORKER_MESSAGES,
+): ChatMessage[] {
+  if (msgs.length <= maxMessages) return msgs;
+  let leadingSystemCount = 0;
+  while (leadingSystemCount < msgs.length && msgs[leadingSystemCount]?.role === 'system') {
+    leadingSystemCount++;
+  }
+  const tailBudget = Math.max(0, maxMessages - leadingSystemCount);
+  return tailBudget > 0
+    ? [...msgs.slice(0, leadingSystemCount), ...msgs.slice(-tailBudget)]
+    : msgs.slice(0, leadingSystemCount);
+}
+
 export class WorkerSession {
   private readonly startedAtMs = Date.now();
   private record?: SubagentRecord;
@@ -76,12 +95,13 @@ export class WorkerSession {
         ...(params.resumeSessionId ? { id: params.resumeSessionId } : {}),
         parentAgentId: params.parentAgentId,
         conversationAgentId: conv.id,
-        subagentType: params.subagentType,
+        subagentType: params.peerDelegation ? 'peer-internal' : params.subagentType,
         prompt: params.prompt,
         model: this.model,
         background: params.background,
         ...(params.origin ? { origin: params.origin } : {}),
         ...(params.voiceCallId ? { voiceCallId: params.voiceCallId } : {}),
+        ...(params.peerDelegation ? { peerDelegation: params.peerDelegation } : {}),
       },
       execute,
     );
@@ -90,11 +110,18 @@ export class WorkerSession {
       if (params.wakeParent === false) {
         this.deps.workerActivity.backgroundWakeSkip.add(record.id);
       }
+      const groupSpeakerIds = conv.isGroup
+        ? params.peerDelegation
+          ? [params.peerDelegation.callerAgentId]
+          : params.parentAgentId !== conv.id
+            ? [params.parentAgentId]
+            : undefined
+        : undefined;
       this.deps.pendingWorkLedger.armSubagent(conv.id, record.id, {
         title: params.prompt.slice(0, 120),
         prompt: params.prompt,
         subagentType: params.subagentType,
-        ...(conv.isGroup && params.parentAgentId !== conv.id ? { speakerIds: [params.parentAgentId] } : {}),
+        ...(groupSpeakerIds ? { speakerIds: groupSpeakerIds } : {}),
       });
       this.deps.syncActiveProgress(conv.id, { publish: true });
     }
@@ -151,12 +178,12 @@ export class WorkerSession {
     const { params, conv, activeWorktree, model, stepsCompleted, startedAtMs, tokensUsed } = this;
     if (!this.deps.db.db.open) return;
     try {
-      const persistedMsgs = msgs.length > 160 ? [msgs[0]!, ...msgs.slice(-159)] : msgs;
+      const persistedMsgs = truncateWorkerMessagesForPersistence(msgs);
       this.deps.db.upsertSubagentSession({
         id: ctx.subagentId,
         parentAgentId: params.parentAgentId,
         conversationAgentId: conv.id,
-        subagentType: params.subagentType,
+        subagentType: params.peerDelegation ? 'peer-internal' : params.subagentType,
         prompt: params.prompt,
         status,
         ...(model ? { model } : {}),

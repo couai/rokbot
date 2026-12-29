@@ -80,7 +80,7 @@ export function queueGroupRoutine(
 }
 
 export type HiddenTurnOptions = Pick<TurnOptions,
-  'role' | 'isOnboarding' | 'resumeAttempts' | 'groupSpeakerIds' | 'contextNotice' | 'backgroundJobId'
+  'role' | 'isOnboarding' | 'proactiveTurn' | 'resumeAttempts' | 'groupSpeakerIds' | 'contextNotice' | 'backgroundJobId'
 > & { recoveredEntries?: PendingWorkEntry[] };
 
 export type RunHiddenTurn = (
@@ -129,6 +129,7 @@ export function queueHiddenTurn(
     backgroundJobId: opts.backgroundJobId,
     role: opts.role,
     isOnboarding: opts.isOnboarding,
+    proactiveTurn: opts.proactiveTurn,
     pendingWorkKey: queuedWorkKey,
     resumeAttempts: opts.resumeAttempts,
     groupSpeakerIds: opts.groupSpeakerIds,

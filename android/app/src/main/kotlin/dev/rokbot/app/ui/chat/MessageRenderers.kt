@@ -151,6 +151,9 @@ import dev.rokbot.nativeapp.ZoomImageView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -1001,7 +1004,7 @@ fun CanvasPreviewCard(
     val sand = RokBotSandTokens
     val context = LocalContext.current
     val haptics = rememberRokBotHaptics()
-    val scrollingState = LocalChatListScrollingState.current
+    val scrollSignal = LocalChatScrollSignal.current
     val canvasCacheKey = "${ref.canvasId}:${colors.isDark}"
     val cachedCanvas = remember(canvasCacheKey) {
         synchronized(canvasPreviewCache) { canvasPreviewCache.get(canvasCacheKey) }
@@ -1013,7 +1016,7 @@ fun CanvasPreviewCard(
     LaunchedEffect(canvasCacheKey) {
         if (cachedCanvas != null) return@LaunchedEffect
         loading = true
-        awaitChatScrollSettled(scrollingState, settleMs = 120L)
+        awaitChatScrollSettled(scrollSignal, settleMs = 120L)
         val res = withContext(Dispatchers.IO) {
             val metaTitle = runCatching {
                 HostApiClient.getCanvas(context, ref.canvasId).optString("title").takeIf { it.isNotBlank() }
@@ -1589,26 +1592,26 @@ private fun AttachmentListSection(
         val otherRefs = attachments.filterNot { isImageAttachment(it) }
 
         if (imageRefs.isNotEmpty()) {
-            val resolvedMap = remember(imageRefs) { mutableStateMapOf<Int, Pair<String, Map<String, String>>>() }
+            val resolvedMap = remember(imageRefs) { HashMap<Int, Pair<String, Map<String, String>>>() }
             when (imageRefs.size) {
                 1 -> {
                     val img = imageRefs.first()
                     val hostStorageKey = remember(repository) { repository.api.currentHostStorageKey() }
                     val aspectKey = remember(hostStorageKey, agentId, img.resolvedPath, img.dataUrl) {
                         img.resolvedPath?.takeIf { it.isNotBlank() }?.let { "$hostStorageKey|$agentId|$it" }
-                            ?: img.dataUrl?.let { "data:${it.length}:${it.hashCode()}" }
+                            ?: img.dataUrl?.let { "data:${it.length}:${fastStringFingerprint(it)}" }
                     }
                     val explicitRatio = if (img.width != null && img.height != null && img.width > 0 && img.height > 0) {
                         img.width.toFloat() / img.height.toFloat()
                     } else null
-                    val scrollingState = LocalChatListScrollingState.current
+                    val scrollSignal = LocalChatScrollSignal.current
                     var naturalRatio by remember(aspectKey) {
                         mutableStateOf(if (explicitRatio == null && aspectKey != null) peekCachedImageAspectRatio(aspectKey) else null)
                     }
                     var pendingRatio by remember(aspectKey) { mutableStateOf<Float?>(null) }
                     LaunchedEffect(pendingRatio, aspectKey) {
                         val next = pendingRatio ?: return@LaunchedEffect
-                        awaitChatScrollSettled(scrollingState, settleMs = 100L)
+                        awaitChatScrollSettled(scrollSignal, settleMs = 100L)
                         naturalRatio = next
                         pendingRatio = null
                     }
@@ -1625,7 +1628,7 @@ private fun AttachmentListSection(
                             if (explicitRatio == null && r.isFinite() && r > 0f) {
                                 if (aspectKey != null) putCachedImageAspectRatio(aspectKey, r)
                                 if (naturalRatio == null || kotlin.math.abs(naturalRatio!! - r) > 0.02f) {
-                                    if (!Snapshot.withoutReadObservation { scrollingState.value }) {
+                                    if (!scrollSignal.isScrolling) {
                                         naturalRatio = r
                                     } else {
                                         pendingRatio = r
@@ -2538,8 +2541,64 @@ internal suspend fun resolveAttachmentImageSource(
 
 internal const val FAST_SCROLL_NETWORK_SETTLE_MS = 120L
 
+/**
+ * O(1) 64-bit FNV-1a fingerprint sampling length + head/middle/tail windows so large
+ * Base64 `data:` strings never trigger O(N) `hashCode()` scans on the main thread.
+ */
+internal fun fastStringFingerprint(raw: String): Long {
+    val len = raw.length
+    var h = -3750763034362895579L // 0xcbf29ce484222325UL
+    val prime = 1099511628211L // 0x100000001b3UL
+    fun mix(ch: Int) {
+        h = (h xor ch.toLong()) * prime
+    }
+    mix(len)
+    if (len <= 192) {
+        for (i in 0 until len) mix(raw[i].code)
+    } else {
+        for (i in 0 until 64) mix(raw[i].code)
+        val midStart = (len - 64) ushr 1
+        for (i in midStart until midStart + 64) mix(raw[i].code)
+        for (i in (len - 64) until len) mix(raw[i].code)
+    }
+    return h
+}
+
 internal fun shouldDeferMediaNetworkFetch(hasLocalHit: Boolean, isScrolling: Boolean): Boolean =
     !hasLocalHit && isScrolling
+
+/**
+ * Shared non-Snapshot scroll-activity bus backed by a single [MutableStateFlow] so dozens of
+ * visible rows, inline favicons, images, and cards can wait for scroll settle without registering
+ * dozens of per-item `snapshotFlow` global apply observers.
+ */
+@Stable
+class ChatScrollSignal(initialScrolling: Boolean = false) {
+    private val _isScrolling = MutableStateFlow(initialScrolling)
+    val isScrollingFlow: StateFlow<Boolean> = _isScrolling.asStateFlow()
+    val isScrolling: Boolean get() = _isScrolling.value
+
+    fun setScrolling(value: Boolean) {
+        if (_isScrolling.value != value) {
+            _isScrolling.value = value
+        }
+    }
+}
+
+val LocalChatScrollSignal = staticCompositionLocalOf { ChatScrollSignal() }
+
+internal suspend fun awaitChatScrollSettled(
+    scrollSignal: ChatScrollSignal,
+    settleMs: Long = FAST_SCROLL_NETWORK_SETTLE_MS
+) {
+    while (true) {
+        if (scrollSignal.isScrolling) {
+            scrollSignal.isScrollingFlow.first { !it }
+        }
+        delay(settleMs)
+        if (!scrollSignal.isScrolling) return
+    }
+}
 
 internal suspend fun awaitChatScrollSettled(
     scrollingState: State<Boolean>,
@@ -2598,13 +2657,13 @@ internal suspend fun prewarmAttachmentImages(
                 if (warmed >= maxImages) break
                 if (!isImageAttachment(ref)) continue
                 val hit = peekResolvedAttachmentImageSource(ref, agentId, context, hostKey, "w720") ?: continue
-                val rawPathKey = ref.dataUrl?.let { "data:${it.length}:${it.hashCode()}" }
+                val rawPathKey = ref.dataUrl?.let { "data:${it.length}:${fastStringFingerprint(it)}" }
                     ?: "$hostKey|$agentId|${ref.resolvedPath.orEmpty()}"
                 val stableThumbKey = ref.resolvedPath?.takeIf { it.isNotBlank() }?.let {
                     MediaDiskCache.stableMediaCacheKey(hostKey, agentId, it, "w720")
                 } ?: rawPathKey
                 val aspectKey = ref.resolvedPath?.takeIf { it.isNotBlank() }?.let { "$hostKey|$agentId|$it" }
-                    ?: ref.dataUrl?.let { "data:${it.length}:${it.hashCode()}" }
+                    ?: ref.dataUrl?.let { "data:${it.length}:${fastStringFingerprint(it)}" }
                 if (aspectKey != null && peekCachedImageAspectRatio(aspectKey) == null) {
                     val src = hit.first
                     if (src.startsWith("file:", ignoreCase = true) || src.startsWith("/")) {
@@ -2654,14 +2713,14 @@ private fun AttachmentImageCard(
 ) {
     val context = LocalContext.current
     val haptics = rememberRokBotHaptics()
-    val scrollingState = LocalChatListScrollingState.current
+    val scrollSignal = LocalChatScrollSignal.current
     val hostStorageKey = remember(repository) { repository.api.currentHostStorageKey() }
     val rawPathKey = remember(hostStorageKey, agentId, ref.resolvedPath, ref.dataUrl) {
-        ref.dataUrl?.let { "data:${it.length}:${it.hashCode()}" } ?: "$hostStorageKey|$agentId|${ref.resolvedPath.orEmpty()}"
+        ref.dataUrl?.let { "data:${it.length}:${fastStringFingerprint(it)}" } ?: "$hostStorageKey|$agentId|${ref.resolvedPath.orEmpty()}"
     }
     val stableThumbKey = remember(hostStorageKey, agentId, ref.resolvedPath, ref.dataUrl) {
         ref.resolvedPath?.takeIf { it.isNotBlank() }?.let {
-            MediaDiskCache.stableMediaCacheKey(hostStorageKey, agentId, it, "w720")
+            MediaDiskCache.stableMediaCacheKey(hostId = hostStorageKey, agentId = agentId, path = it, variant = "w720")
         } ?: rawPathKey
     }
     val preResolved = remember(rawPathKey, hostStorageKey) {
@@ -2677,6 +2736,9 @@ private fun AttachmentImageCard(
     LaunchedEffect(rawPathKey, triedRpcFallback, retryNonce) {
         imageDecodeError = false
         if (resolvedSource == null || retryNonce > 0) {
+            if (retryNonce == 0 && scrollSignal.isScrolling) {
+                awaitChatScrollSettled(scrollSignal, settleMs = FAST_SCROLL_NETWORK_SETTLE_MS)
+            }
             if (retryNonce == 0 && !triedRpcFallback) {
                 val diskHit = withContext(Dispatchers.IO) {
                     peekResolvedAttachmentImageSource(ref, agentId, context, hostStorageKey, "w720")
@@ -2688,9 +2750,6 @@ private fun AttachmentImageCard(
                     onResolved(diskHit.first, diskHit.second)
                     return@LaunchedEffect
                 }
-            }
-            if (retryNonce == 0 && Snapshot.withoutReadObservation { scrollingState.value }) {
-                awaitChatScrollSettled(scrollingState, settleMs = FAST_SCROLL_NETWORK_SETTLE_MS)
             }
             if (retryNonce > 0) {
                 ref.resolvedPath?.let { resolvedImageSourceCache.remove("$hostStorageKey|$agentId|$it") }
@@ -2719,12 +2778,11 @@ private fun AttachmentImageCard(
             ?.get(coil3.memory.MemoryCache.Key(coilMemKey)) != null
     }
     var decodeGateOpen by remember(rawPathKey, resolvedSource, hasCoilMemoryHit) {
-        val scrollingNow = Snapshot.withoutReadObservation { scrollingState.value }
-        mutableStateOf(hasCoilMemoryHit || !scrollingNow)
+        mutableStateOf(hasCoilMemoryHit || !scrollSignal.isScrolling)
     }
     LaunchedEffect(rawPathKey, resolvedSource, hasCoilMemoryHit) {
         if (!decodeGateOpen) {
-            awaitChatScrollSettled(scrollingState, settleMs = FAST_SCROLL_NETWORK_SETTLE_MS)
+            awaitChatScrollSettled(scrollSignal, settleMs = FAST_SCROLL_NETWORK_SETTLE_MS)
             decodeGateOpen = true
         }
     }
@@ -3212,7 +3270,7 @@ private fun StreamingVideoAttachmentCard(
     val isZh = LocalIsChinese.current
     val haptics = rememberRokBotHaptics()
     val scope = rememberCoroutineScope()
-    val scrollingState = LocalChatListScrollingState.current
+    val scrollSignal = LocalChatScrollSignal.current
     val hostStorageKey = remember(repository) { repository.api.currentHostStorageKey() }
     val stablePosterKey = remember(hostStorageKey, agentId, ref.resolvedPath) {
         ref.resolvedPath?.takeIf { it.isNotBlank() }?.let {
@@ -3273,8 +3331,8 @@ private fun StreamingVideoAttachmentCard(
     }
 
     LaunchedEffect(ref.resolvedPath, agentId) {
-        if (posterBitmap == null && Snapshot.withoutReadObservation { scrollingState.value }) {
-            awaitChatScrollSettled(scrollingState, settleMs = FAST_SCROLL_NETWORK_SETTLE_MS)
+        if (posterBitmap == null && scrollSignal.isScrolling) {
+            awaitChatScrollSettled(scrollSignal, settleMs = FAST_SCROLL_NETWORK_SETTLE_MS)
         }
         if (posterBitmap == null) {
             posterBitmap = loadVideoPosterThumbnail(context, ref, agentId, repository)
@@ -3319,8 +3377,8 @@ private fun StreamingVideoAttachmentCard(
                 val r = (poster.width.toFloat() / poster.height.toFloat()).coerceIn(0.55f, 2.4f)
                 if (videoAspectKey != null) synchronized(videoAspectRatioCache) { videoAspectRatioCache.put(videoAspectKey, r) }
                 if (cachedVideoRatio == null || kotlin.math.abs(cachedVideoRatio!! - r) > 0.02f) {
-                    if (Snapshot.withoutReadObservation { scrollingState.value }) {
-                        awaitChatScrollSettled(scrollingState, settleMs = 100L)
+                    if (scrollSignal.isScrolling) {
+                        awaitChatScrollSettled(scrollSignal, settleMs = 100L)
                     }
                     cachedVideoRatio = r
                 }
@@ -3753,7 +3811,7 @@ fun HandoffBannerView(
         }
     }
 
-    val scrollingState = LocalChatListScrollingState.current
+    val scrollSignal = LocalChatScrollSignal.current
     val initialResolved = remember(item.entryId) { item.resolved }
     val animateHandoff = item.resolved != initialResolved
     var decodedSnapshotBitmap by remember(snapshotDataUrl) { mutableStateOf<ImageBitmap?>(null) }
@@ -3768,7 +3826,7 @@ fun HandoffBannerView(
             decodedSnapshotBitmap = null
             return@LaunchedEffect
         }
-        awaitChatScrollSettled(scrollingState, settleMs = 100L)
+        awaitChatScrollSettled(scrollSignal, settleMs = 100L)
         decodedSnapshotBitmap = withContext(Dispatchers.IO) {
             runCatching {
                 val bytes = Base64.decode(raw.substring(commaIdx + 1), Base64.DEFAULT)
@@ -3814,17 +3872,17 @@ fun HandoffBannerView(
                         !snapshotDataUrl.isNullOrBlank() -> {
                             val rawSnapUrl = snapshotDataUrl!!
                             val ctx = LocalContext.current
-                            val memKey = remember(rawSnapUrl) { "handoff:${rawSnapUrl.length}:${rawSnapUrl.hashCode()}" }
+                            val memKey = remember(rawSnapUrl) { "handoff:${rawSnapUrl.length}:${fastStringFingerprint(rawSnapUrl)}" }
                             val hasHit = remember(memKey, ctx) {
                                 coil3.SingletonImageLoader.get(ctx).memoryCache
                                     ?.get(coil3.memory.MemoryCache.Key(memKey)) != null
                             }
                             var gateOpen by remember(memKey, hasHit) {
-                                mutableStateOf(hasHit || !Snapshot.withoutReadObservation { scrollingState.value })
+                                mutableStateOf(hasHit || !scrollSignal.isScrolling)
                             }
                             LaunchedEffect(memKey, hasHit) {
                                 if (!gateOpen) {
-                                    awaitChatScrollSettled(scrollingState, settleMs = 100L)
+                                    awaitChatScrollSettled(scrollSignal, settleMs = 100L)
                                     gateOpen = true
                                 }
                             }

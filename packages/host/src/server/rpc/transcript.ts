@@ -6,7 +6,9 @@ import type { RpcCall } from './context.js';
 
 function isMobileClient(req: IncomingMessage, auth: AuthContext): boolean {
   const plat = auth.device?.platform ?? '';
-  if (plat === 'ios' || plat === 'android') return true;
+  if (plat === 'ios' || plat === 'android' || plat === 'harmonyos' || auth.device?.clientKind === 'harmonyos') {
+    return true;
+  }
   const hdr = String(req.headers['x-rokbot-client'] ?? '').toLowerCase();
   return hdr.includes('ios') || hdr.includes('android');
 }

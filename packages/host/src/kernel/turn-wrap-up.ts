@@ -1,15 +1,20 @@
 import type { EventBus } from '../events/bus.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
+import { sleepAbortable } from '../util/fetch-retry.js';
 import { uuid } from '../util/ids.js';
 import {
   shouldBufferSilentPrefix, hasVisibleText, isExplicitSilentReply, isSilentSentinelText, stripLeadingBlankOrInvisible,
 } from '../util/silent-reply.js';
 import { turnReminder, type ContextPlan, type SentPrefixState } from './context-planner.js';
-import { createMaxStepsWrapUpPrompt, type ContextCacheTracker } from './engine/index.js';
+import {
+  createMaxStepsWrapUpPrompt, isTransientStreamDisconnectError, MAX_MID_STREAM_RETRIES_PER_STEP,
+  STREAM_INTERRUPTION_CONTINUATION_PROMPT, type ContextCacheTracker,
+} from './engine/index.js';
 import { resolvePromptCacheRetentionMs } from './prompt-retention.js';
 import { ThinkTagSplitter } from './providers/think-tag-filter.js';
 import type { ChatMessage, Usage } from './providers/types.js';
 import type { ModelRouter } from './router.js';
+import { createContinuationOverlapFilter } from './turn-stream.js';
 
 interface WrapUpDeps {
   db: HostDatabase;
@@ -46,14 +51,15 @@ export async function runMaxStepsWrapUp(deps: WrapUpDeps, params: {
   const activeCandidate = deps.router.resolveCandidates(speaker.id, params.scenario, params.routeSnapshot)[0];
   const windowLimit = activeCandidate?.contextWindowTokens ?? 128_000;
   messages.push(turnReminder({ role: 'user', content: createMaxStepsWrapUpPrompt(params.maxSteps) }));
-  const plan = await deps.planRequestContext(
+  const planWrapUp = () => deps.planRequestContext(
     convId, messages, deps.getSentPrefixState(params.prefixCacheKey), windowLimit, signal,
     `${activeCandidate?.providerId}\n${activeCandidate?.model}`,
     resolvePromptCacheRetentionMs(activeCandidate?.provider?.apiFormat ?? '', activeCandidate?.model ?? ''),
     deps.db.getLatestActiveCompaction(convId)?.seq ?? 0,
   );
+  let plan = await planWrapUp();
   let finalCandidate = activeCandidate;
-  const thinkSplitter = new ThinkTagSplitter();
+  let thinkSplitter = new ThinkTagSplitter();
   const startedMs = Date.now();
   let firstTokenMs: number | null = null;
   let textAccum = '';
@@ -181,122 +187,145 @@ export async function runMaxStepsWrapUp(deps: WrapUpDeps, params: {
   };
 
   try {
-    for await (const { event, candidate } of deps.router.streamWithFallback(
-      speaker.id,
-      {
-        messages: plan.messages,
-        tools: [],
-        signal,
-        metadata: {
-          agentId: convId,
-          botId: speaker.id,
-          botName: speaker.name,
-          isGroup: conversation.isGroup,
-        },
-      },
-      params.scenario,
-      params.routeSnapshot,
-      plan.selectMessagesForProvider,
-    )) {
-      signal.throwIfAborted();
-      finalCandidate = candidate;
-      if (event.type === 'done') {
+    let wrapUpRetries = 0;
+    let activeWrapUpPair: [ChatMessage, ChatMessage] | null = null;
+    const clearWrapUpPair = () => {
+      if (!activeWrapUpPair) return;
+      const [aMsg, uMsg] = activeWrapUpPair;
+      activeWrapUpPair = null;
+      const idx = messages.indexOf(aMsg);
+      if (idx >= 0 && messages[idx + 1] === uMsg) messages.splice(idx, 2);
+    };
+    while (true) {
+      thinkSplitter = new ThinkTagSplitter();
+      const continuationFilter = createContinuationOverlapFilter(textAccum, appendDelta);
+      try {
+        for await (const { event, candidate } of deps.router.streamWithFallback(
+          speaker.id,
+          {
+            messages: plan.messages,
+            tools: [],
+            signal,
+            metadata: {
+              agentId: convId,
+              botId: speaker.id,
+              botName: speaker.name,
+              isGroup: conversation.isGroup,
+              ...(params.userId ? { tenantKey: params.userId } : {}),
+            },
+          },
+          params.scenario,
+          params.routeSnapshot,
+          plan.selectMessagesForProvider,
+        )) {
+          signal.throwIfAborted();
+          finalCandidate = candidate;
+          if (event.type === 'done') {
+            for (const part of thinkSplitter.finish()) {
+              if (part.type === 'discard-prefix-as-reasoning') {
+                continuationFilter.reset();
+                textAccum = '';
+                if (textEntryId) {
+                  const removedId = textEntryId;
+                  textEntryId = null;
+                  textSeq = null;
+                  textTs = null;
+                  deps.db.deleteTranscriptEntries(convId, [removedId]);
+                  deps.bus.publish(
+                    'transcript',
+                    { type: 'removed', agentId: convId, entryIds: [removedId] },
+                    { ownerUserId: conversation.ownerUserId, agentId: convId },
+                  );
+                }
+              } else if (part.type === 'text') {
+                continuationFilter.push(part.delta);
+              }
+            }
+            continue;
+          }
+          if (event.type === 'discard-prefix-as-reasoning') {
+            continuationFilter.reset();
+            textAccum = '';
+            if (textEntryId) {
+              const removedId = textEntryId;
+              textEntryId = null;
+              textSeq = null;
+              textTs = null;
+              deps.db.deleteTranscriptEntries(convId, [removedId]);
+              deps.bus.publish(
+                'transcript',
+                { type: 'removed', agentId: convId, entryIds: [removedId] },
+                { ownerUserId: conversation.ownerUserId, agentId: convId },
+              );
+            }
+            continue;
+          }
+          if (event.type === 'reasoning' || event.type === 'reasoning-signature' || event.type === 'tool-call') {
+            if (event.type === 'reasoning' && firstTokenMs === null) firstTokenMs = Date.now();
+            continue;
+          }
+          if (event.type === 'text') {
+            for (const part of thinkSplitter.push(event.delta)) {
+              if (part.type === 'discard-prefix-as-reasoning') {
+                continuationFilter.reset();
+                textAccum = '';
+                if (textEntryId) {
+                  const removedId = textEntryId;
+                  textEntryId = null;
+                  textSeq = null;
+                  textTs = null;
+                  deps.db.deleteTranscriptEntries(convId, [removedId]);
+                  deps.bus.publish(
+                    'transcript',
+                    { type: 'removed', agentId: convId, entryIds: [removedId] },
+                    { ownerUserId: conversation.ownerUserId, agentId: convId },
+                  );
+                }
+              } else if (part.type === 'text') {
+                continuationFilter.push(part.delta);
+              }
+            }
+            continue;
+          }
+          if (event.type === 'usage') {
+            usage.input += event.usage.input;
+            usage.output += event.usage.output;
+            usage.cacheRead = (usage.cacheRead ?? 0) + (event.usage.cacheRead ?? 0);
+            usage.cacheWrite = (usage.cacheWrite ?? 0) + (event.usage.cacheWrite ?? 0);
+            usage.reasoning = (usage.reasoning ?? 0) + (event.usage.reasoning ?? 0);
+            deps.db.recordUsage({
+              userId,
+              agentId: convId,
+              providerId: candidate.providerId,
+              profileId: candidate.profileId,
+              model: candidate.model,
+              input: event.usage.input,
+              output: event.usage.output,
+              cacheRead: event.usage.cacheRead,
+              cacheWrite: event.usage.cacheWrite,
+              reasoning: event.usage.reasoning,
+              latencyMs: Math.max(1, Date.now() - startedMs),
+              ttftMs: firstTokenMs !== null ? Math.max(0, firstTokenMs - startedMs) : undefined,
+              generationMs: firstTokenMs !== null ? Math.max(1, Date.now() - firstTokenMs) : undefined,
+            });
+          }
+        }
+        signal.throwIfAborted();
         for (const part of thinkSplitter.finish()) {
-          if (part.type === 'discard-prefix-as-reasoning') {
-            textAccum = '';
-            if (textEntryId) {
-              const removedId = textEntryId;
-              textEntryId = null;
-              textSeq = null;
-              textTs = null;
-              deps.db.deleteTranscriptEntries(convId, [removedId]);
-              deps.bus.publish(
-                'transcript',
-                { type: 'removed', agentId: convId, entryIds: [removedId] },
-                { ownerUserId: conversation.ownerUserId, agentId: convId },
-              );
-            }
-          } else if (part.type === 'text') {
-            appendDelta(part.delta);
-          }
+          if (part.type === 'text') continuationFilter.push(part.delta);
         }
-        continue;
-      }
-      if (event.type === 'discard-prefix-as-reasoning') {
-        textAccum = '';
-        if (textEntryId) {
-          const removedId = textEntryId;
-          textEntryId = null;
-          textSeq = null;
-          textTs = null;
-          deps.db.deleteTranscriptEntries(convId, [removedId]);
-          deps.bus.publish(
-            'transcript',
-            { type: 'removed', agentId: convId, entryIds: [removedId] },
-            { ownerUserId: conversation.ownerUserId, agentId: convId },
-          );
-        }
-        continue;
-      }
-      if (event.type === 'reasoning' || event.type === 'reasoning-signature' || event.type === 'tool-call') {
-        if (event.type === 'reasoning' && firstTokenMs === null) firstTokenMs = Date.now();
-        continue;
-      }
-      if (event.type === 'text') {
-        for (const part of thinkSplitter.push(event.delta)) {
-          if (part.type === 'discard-prefix-as-reasoning') {
-            textAccum = '';
-            if (textEntryId) {
-              const removedId = textEntryId;
-              textEntryId = null;
-              textSeq = null;
-              textTs = null;
-              deps.db.deleteTranscriptEntries(convId, [removedId]);
-              deps.bus.publish(
-                'transcript',
-                { type: 'removed', agentId: convId, entryIds: [removedId] },
-                { ownerUserId: conversation.ownerUserId, agentId: convId },
-              );
-            }
-          } else if (part.type === 'text') {
-            appendDelta(part.delta);
-          }
-        }
-        continue;
-      }
-      if (event.type === 'usage') {
-        usage.input += event.usage.input;
-        usage.output += event.usage.output;
-        usage.cacheRead = (usage.cacheRead ?? 0) + (event.usage.cacheRead ?? 0);
-        usage.cacheWrite = (usage.cacheWrite ?? 0) + (event.usage.cacheWrite ?? 0);
-        usage.reasoning = (usage.reasoning ?? 0) + (event.usage.reasoning ?? 0);
-        deps.db.recordUsage({
-          userId,
-          agentId: convId,
-          providerId: candidate.providerId,
-          profileId: candidate.profileId,
-          model: candidate.model,
-          input: event.usage.input,
-          output: event.usage.output,
-          cacheRead: event.usage.cacheRead,
-          cacheWrite: event.usage.cacheWrite,
-          reasoning: event.usage.reasoning,
-          latencyMs: Math.max(1, Date.now() - startedMs),
-          ttftMs: firstTokenMs !== null ? Math.max(0, firstTokenMs - startedMs) : undefined,
-          generationMs: firstTokenMs !== null ? Math.max(1, Date.now() - firstTokenMs) : undefined,
-        });
+        continuationFilter.flush();
+        break;
+      } catch (wrapErr) {
+        throw wrapErr;
       }
     }
-    signal.throwIfAborted();
     deps.setSentPrefixState(params.prefixCacheKey, {
       ...plan.nextSentState, tools: [], providerId: finalCandidate?.providerId, model: finalCandidate?.model,
     });
     deps.contextCacheTracker.record({
       scope: `${finalCandidate?.providerId}\n${finalCandidate?.model}`, prefixMessages: plan.messages,
     }, usage.cacheRead);
-    for (const part of thinkSplitter.finish()) {
-      if (part.type === 'text') appendDelta(part.delta);
-    }
 
     const silentOpts = { silenceAllowed: params.isSilenceAllowedTurn };
     const shouldSuppressWrapUp = !hasVisibleText(textAccum) || isSilentSentinelText(textAccum, silentOpts);

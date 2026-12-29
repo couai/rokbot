@@ -526,7 +526,7 @@ private struct RootContentView: View {
             LiveActivityController.shared.syncVoiceCall(session: session)
             #endif
         }
-        .onChange(of: session.home.agents) { _, _ in
+        .onChange(of: session.home.liveActivitySyncRevision) { _, _ in
             #if canImport(ActivityKit)
             LiveActivityController.shared.syncAgents(session: session)
             #endif

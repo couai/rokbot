@@ -7,6 +7,7 @@ import { transcribeAudio, type VoiceTtsStreamChunk } from './external-services.j
 import type {
   ActiveAgentCall,
   PendingVoiceSession,
+  PregeneratedOpeningAudio,
   SendVoiceEvent,
   VoiceCallTurnRecord,
   VoiceHangupOptions,
@@ -17,6 +18,7 @@ import type { createVoiceSessionVision } from './voice-session-vision.js';
 import { PcmStreamCoalescer, VoiceSentenceChunker, createVoiceSynthesisPipeline } from './voice-stream-audio.js';
 import {
   SAMPLE_RATE,
+  hasAnyVoiceTtsConfigured,
   stripMarkdownForSpeech,
   stripId3v2Header,
   parseMp3DurationMs,
@@ -94,6 +96,7 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
     callTurns: VoiceCallTurnRecord[],
     setActiveResponse?: (resp: VoiceResponse | null) => void,
     onAssistantSpoken?: (text: string) => void,
+    pregen?: PregeneratedOpeningAudio,
   ): Promise<{ outItemId: string; emittedAudio: boolean; estimatedAudioMs: number } | null> {
     const text = spokenText.trim();
     if (!text) return null;
@@ -109,19 +112,45 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
     const speakable = stripMarkdownForSpeech(text);
     let emittedAudio = false;
     let estimatedAudioMs = 0;
+    let hasCachedAudio = false;
     if (speakable && !respState.cancelled && !respState.abortController.signal.aborted) {
-      const synth = await synthesizeSpeechAudio({
-        text: speakable,
-        voice: activeCall.voice.voiceId,
-        speed: activeCall.voice.speed,
-        signal: respState.abortController.signal,
-        dataDir: db.dataDir,
-        fetchImpl,
-      });
-      if (!respState.cancelled && !respState.abortController.signal.aborted && synth.buffer.length > 0) {
+      const demoMode = isDemoVoiceMode(session.agentId);
+      const usePregen = Boolean(
+        pregen &&
+          pregen.text === speakable &&
+          pregen.voiceId === activeCall.voice.voiceId &&
+          Math.abs(pregen.speed - activeCall.voice.speed) <= 0.01,
+      );
+      let synth: { buffer: Buffer; contentType: string; isFallback: boolean } | null = null;
+      if (usePregen && pregen) {
+        const onAbort = () => pregen.abortController.abort();
+        if (respState.abortController.signal.aborted) {
+          onAbort();
+        } else {
+          respState.abortController.signal.addEventListener('abort', onAbort, { once: true });
+        }
+        try {
+          synth = await pregen.audioPromise;
+        } finally {
+          respState.abortController.signal.removeEventListener('abort', onAbort);
+        }
+      } else if (hasAnyVoiceTtsConfigured(db.dataDir) || demoMode) {
+        synth = await synthesizeSpeechAudio({
+          text: speakable,
+          voice: activeCall.voice.voiceId,
+          speed: activeCall.voice.speed,
+          signal: respState.abortController.signal,
+          dataDir: db.dataDir,
+          fetchImpl,
+        });
+      }
+      if (synth && !respState.cancelled && !respState.abortController.signal.aborted && synth.buffer.length > 0) {
         if (!synth.isFallback && !isValidWavBuffer(synth.buffer)) {
           emittedAudio = true;
           estimatedAudioMs = estimateMp3DurationMs(synth.buffer, speakable, activeCall.voice.speed);
+          if (synth.contentType.includes('mpeg')) {
+            hasCachedAudio = context.cacheTurnAudio(session.agentId, 'assistant', text, synth.buffer, 'audio/mpeg');
+          }
           sendEvent('response.audio.mp3', {
             response_id: respId,
             item_id: outItemId,
@@ -130,7 +159,7 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
             audio: synth.buffer.toString('base64'),
             mimeType: synth.contentType,
           });
-        } else if (!synth.isFallback || isDemoVoiceMode(session.agentId)) {
+        } else if (!synth.isFallback || demoMode) {
           const extractWavData = (buf: Buffer): Buffer => {
             if (!isValidWavBuffer(buf)) return buf;
             let offset = 12;
@@ -151,6 +180,10 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
           if (botPcm.length > 0) {
             emittedAudio = true;
             estimatedAudioMs = Math.max(250, Math.round((botPcm.length / (SAMPLE_RATE * 2)) * 1000));
+            const wavToCache = isValidWavBuffer(synth.buffer)
+              ? synth.buffer
+              : encodePcm16ToWav(botPcm, SAMPLE_RATE, 1);
+            hasCachedAudio = context.cacheTurnWav(session.agentId, 'assistant', text, wavToCache);
           }
           const chunkBytes = 4800;
           for (let off = 0; off < botPcm.length; off += chunkBytes) {
@@ -181,7 +214,7 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
       respState.endSegment();
       respState.sent(estimatedAudioMs);
     }
-    const noticeTurn: VoiceCallTurnRecord = { speaker: 'assistant', text, timestampMs: Date.now(), hasCachedAudio: false };
+    const noticeTurn: VoiceCallTurnRecord = { speaker: 'assistant', text, timestampMs: Date.now(), hasCachedAudio };
     respState.attachReceipt(noticeTurn);
     callTurns.push(noticeTurn);
     onAssistantSpoken?.(text);
@@ -576,6 +609,7 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
         afterItemId: outItemId,
         waitForPlayback: emittedAnyAudioChunk || Boolean(replyText.trim()),
         estimatedAudioMs,
+        spokenText: replyText,
       });
     }
   }

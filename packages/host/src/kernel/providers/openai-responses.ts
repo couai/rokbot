@@ -12,7 +12,10 @@ import { buildCodexOAuthHeaders, extractChatGptAccountIdFromToken } from '../mod
 import {
   canonicalJsonStringify,
   computeCodexSessionId,
+  computeCohortPromptCacheKey,
   computeSessionPromptCacheKey,
+  extractStaticSystemPrompt,
+  isCompactionSummarySystemContent,
   isLoopbackBaseUrl,
   sortToolsDeterministically,
 } from './canonical-json.js';
@@ -108,29 +111,51 @@ function replayableReasoningItem(
 
 function buildInputAndInstructions(
   messages: ChatMessage[],
-  opts: { model: string; providerId: string; replayReasoning: boolean },
+  opts: { model: string; providerId: string; replayReasoning: boolean; emitVolatileTailInUser?: boolean },
 ): {
   instructions?: string;
   input: Record<string, unknown>[];
   replayedReasoning: number;
 } {
   const systemParts: string[] = [];
+  const pendingVolatile: string[] = [];
   const input: Record<string, unknown>[] = [];
   const skippedToolCalls = new Set<string>();
   let replayedReasoning = 0;
+  const takeVolatileWrapper = (): string | null => {
+    if (pendingVolatile.length === 0) return null;
+    const wrapped = `<system-reminder>\n${pendingVolatile.join('\n\n')}\n</system-reminder>`;
+    pendingVolatile.length = 0;
+    return wrapped;
+  };
 
   for (const m of messages) {
     switch (m.role) {
       case 'system':
+        if (
+          opts.emitVolatileTailInUser &&
+          (m.volatileTail === true || isCompactionSummarySystemContent(m.content))
+        ) {
+          if (m.content) pendingVolatile.push(m.content);
+          break;
+        }
         if (m.content) systemParts.push(m.content);
         break;
       case 'user': {
+        const wrapped = takeVolatileWrapper();
         if (!m.images || m.images.length === 0) {
-          input.push({ type: 'message', role: 'user', content: m.content });
+          input.push({
+            type: 'message',
+            role: 'user',
+            content: wrapped ? (m.content ? `${wrapped}\n\n${m.content}` : wrapped) : m.content,
+          });
         } else {
+          const textParts: string[] = [];
+          if (wrapped) textParts.push(wrapped);
+          if (m.content !== '') textParts.push(m.content);
           const parts: Record<string, unknown>[] = [];
-          if (m.content !== '') {
-            parts.push({ type: 'input_text', text: m.content });
+          if (textParts.length > 0) {
+            parts.push({ type: 'input_text', text: textParts.join('\n\n') });
           }
           for (const img of m.images) {
             parts.push({
@@ -143,6 +168,10 @@ function buildInputAndInstructions(
         break;
       }
       case 'assistant': {
+        const wrapped = takeVolatileWrapper();
+        if (wrapped) {
+          input.push({ type: 'message', role: 'user', content: wrapped });
+        }
         const items: Record<string, unknown>[] = [];
         if (opts.replayReasoning && m.thinkingBlocks && m.thinkingBlocks.length > 0) {
           for (const tb of m.thinkingBlocks) {
@@ -177,7 +206,11 @@ function buildInputAndInstructions(
         input.push(...items);
         break;
       }
-      case 'tool':
+      case 'tool': {
+        const wrapped = takeVolatileWrapper();
+        if (wrapped) {
+          input.push({ type: 'message', role: 'user', content: wrapped });
+        }
         if (skippedToolCalls.has(m.toolCallId)) break;
         input.push({
           type: 'function_call_output',
@@ -185,7 +218,12 @@ function buildInputAndInstructions(
           output: m.content,
         });
         break;
+      }
     }
+  }
+  const trailingWrapped = takeVolatileWrapper();
+  if (trailingWrapped) {
+    input.push({ type: 'message', role: 'user', content: trailingWrapped });
   }
 
   const instructions = systemParts.length > 0 ? systemParts.join('\n\n') : undefined;
@@ -222,12 +260,20 @@ class OpenAiResponsesDecoder implements StreamDecoder {
   private emittedToolCalls = 0;
   private stopReason: DoneReason | undefined;
   private responseModel: string;
+  private toolCallStartEmitted = false;
+  private pendingToolCallStartName?: string;
 
   constructor(
     private readonly providerId: string,
     initialModel: string,
   ) {
     this.responseModel = initialModel;
+  }
+
+  consumeStartedToolCallName(): string | undefined {
+    const name = this.pendingToolCallStartName;
+    this.pendingToolCallStartName = undefined;
+    return name;
   }
 
   private getOrCreateReasoning(outputIndex: number, itemId?: string): PendingReasoningItem {
@@ -382,6 +428,11 @@ class OpenAiResponsesDecoder implements StreamDecoder {
         };
         this.callsByItemId.set(itemId, entry);
         this.callsByIndex.set(outputIndex, entry);
+        if (!this.toolCallStartEmitted) {
+          this.toolCallStartEmitted = true;
+          this.pendingToolCallStartName = name;
+          return this.thinkSplitter.finish();
+        }
         return [];
       }
 
@@ -635,6 +686,7 @@ export function createOpenAiResponsesProvider(
           model: req.model,
           providerId: cfg.id,
           replayReasoning: !adaptation.stripReasoning,
+          emitVolatileTailInUser: Boolean(req.promptCache),
         });
         lastReplayedCount = replayedReasoning;
 
@@ -645,18 +697,27 @@ export function createOpenAiResponsesProvider(
         };
         if (isCodexOAuth) {
           payload.store = false;
-          payload.instructions =
+          // Codex OAuth backends (e.g. gpt-6.3-astra, gpt-6.2-sol) do not cache top-level
+          // `instructions` across turns; sending `instructions: ""` with the system prompt as
+          // the leading `developer` message achieves full prompt-cache hits (#498).
+          payload.instructions = '';
+          const effectiveInstructions =
             instructions && instructions.trim() ? instructions : 'You are a helpful AI assistant.';
+          input.unshift({ type: 'message', role: 'developer', content: effectiveInstructions });
         } else if (instructions !== undefined) {
           payload.instructions = instructions;
         }
-        if (req.tools && req.tools.length > 0) {
-          payload.tools = sortToolsDeterministically(req.tools, req.toolOrder).map((t) => ({
-            type: 'function',
-            name: t.name,
-            description: t.description,
-            parameters: t.parameters,
-          }));
+        const sortedPayloadTools =
+          req.tools && req.tools.length > 0
+            ? sortToolsDeterministically(req.tools, req.toolOrder).map((t) => ({
+                type: 'function',
+                name: t.name,
+                description: t.description,
+                parameters: t.parameters,
+              }))
+            : undefined;
+        if (sortedPayloadTools) {
+          payload.tools = sortedPayloadTools;
         }
 
         if (req.statelessReasoning) {
@@ -679,16 +740,46 @@ export function createOpenAiResponsesProvider(
           payload.reasoning = { effort: level };
         }
 
+        const hasStrippableSystem = req.messages.some(
+          (m) => m.role === 'system' && (m.volatileTail === true || isCompactionSummarySystemContent(m.content)),
+        );
+        const staticSys = extractStaticSystemPrompt(req.messages);
+        const keyInstructions = hasStrippableSystem ? (staticSys || instructions) : instructions;
         const firstUser = input.find((item) => item.type === 'message' && item.role === 'user');
+        const tenantKey =
+          typeof req.metadata?.tenantKey === 'string' && req.metadata.tenantKey.trim()
+            ? req.metadata.tenantKey.trim()
+            : typeof req.metadata?.userId === 'string' && req.metadata.userId.trim()
+              ? req.metadata.userId.trim()
+              : '';
+        const hasAgentId =
+          typeof req.metadata?.agentId === 'string' && req.metadata.agentId.trim().length > 0;
+        const reqScenario = typeof req.metadata?.scenario === 'string' ? req.metadata.scenario : '';
+        const isCohortEligibleScenario = !reqScenario || reqScenario === 'chat' || reqScenario === 'voiceCall';
+        const isIsolatedWorker =
+          typeof req.metadata?.subagentId === 'string' &&
+          req.metadata.subagentId.trim().length > 0 &&
+          req.metadata?.forkShareParentCache !== true;
+        const toolsDigest = sortedPayloadTools
+          ? createHash('sha256').update(JSON.stringify(sortedPayloadTools)).digest('hex').slice(0, 24)
+          : undefined;
         if (req.promptCache) {
           const cacheKey = isCodexBackend
-            ? computeCodexSessionId(req.model, instructions, firstUser?.content ?? null, req.metadata)
-            : computeSessionPromptCacheKey(
-                req.model,
-                instructions,
-                firstUser?.content ?? null,
-                req.metadata,
-              );
+            ? computeCodexSessionId(req.model, keyInstructions, firstUser?.content ?? null, req.metadata)
+            : process.env.ROKBOT_COHORT_CACHE_KEY !== '0' &&
+                tenantKey.length > 0 &&
+                req.metadata?.sidecar !== true &&
+                !isIsolatedWorker &&
+                isCohortEligibleScenario &&
+                hasAgentId &&
+                staticSys.length >= 512
+              ? computeCohortPromptCacheKey(req.model, staticSys, req.metadata, toolsDigest)
+              : computeSessionPromptCacheKey(
+                  req.model,
+                  keyInstructions,
+                  firstUser?.content ?? null,
+                  req.metadata,
+                );
           payload.prompt_cache_key = cacheKey;
           lastSessionId = cacheKey;
           if (!isCodexOAuth && !adaptation.dropped.has('prompt_cache_retention')) {
@@ -703,7 +794,7 @@ export function createOpenAiResponsesProvider(
           }
         } else {
           lastSessionId = isCodexBackend
-            ? computeCodexSessionId(req.model, instructions, firstUser?.content ?? null, req.metadata)
+            ? computeCodexSessionId(req.model, keyInstructions, firstUser?.content ?? null, req.metadata)
             : undefined;
         }
 
@@ -814,6 +905,7 @@ export function createOpenAiResponsesProvider(
           fallbacks,
           signal: req.signal,
           idleTimeoutMs: req.idleTimeoutMs,
+          onToolCallStart: req.onToolCallStart,
           onResponseHeaders: (resHeaders, status) => {
             if (!isCodexBackend || !lastSessionId) return;
             const turnStateKey = `${authFingerprint}:${lastSessionId}`;

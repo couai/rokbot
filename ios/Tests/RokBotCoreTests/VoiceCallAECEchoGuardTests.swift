@@ -201,11 +201,11 @@ struct VoiceCallAECEchoGuardTests {
         let uploadedDuringDrain = engine.handleCapturedMicAudio(rms: 0.45, pcmData: makeDummyPCM16Data(), nowMs: 2_000)
         #expect(uploadedDuringDrain == false)
 
-        // Finish MP3 playback -> triggers response.playback.done and schedules finalization (~200ms)
+        // Finish MP3 playback -> triggers response.playback.done and schedules finalization (~350ms)
         engine.finishCurrentMP3ChunkForTesting()
         #expect(events.contains { ($0["type"] as? String) == "response.playback.done" })
 
-        try await Task.sleep(nanoseconds: 450_000_000)
+        try await Task.sleep(nanoseconds: 550_000_000)
         #expect(engine.state == .ended)
         #expect(engine.remoteEndEnding == "agent-ended")
         #expect(engine.remoteEndReason == "caller_said_bye")

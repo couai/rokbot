@@ -115,6 +115,56 @@ function buildSessionScopeTuple(
   return [model, instructions ?? '', inputFirstUser ?? null];
 }
 
+const COMPACTION_SUMMARY_SYSTEM_RE = /^Prior conversation summary(?::| \(as of )/;
+
+export function isCompactionSummarySystemContent(content: string): boolean {
+  return COMPACTION_SUMMARY_SYSTEM_RE.test(content);
+}
+
+/**
+ * Extract only the reusable leading static system prompt text, excluding
+ * cross-task volatile tails and compaction summary system messages.
+ */
+export function extractStaticSystemPrompt(
+  messages: readonly { role: string; content: string; volatileTail?: true }[],
+): string {
+  const parts: string[] = [];
+  for (const m of messages) {
+    if (m.role !== 'system') break;
+    if (m.volatileTail === true) continue;
+    if (isCompactionSummarySystemContent(m.content)) break;
+    if (m.content) parts.push(m.content);
+  }
+  return parts.join('\n\n');
+}
+
+/**
+ * Tenant-isolated cohort routing key for cross-task KV-cache sharing.
+ * Hashes only `[cohort-v1, model, mode, tenantKey, staticSystemPrompt]` so
+ * unrelated bots/tasks sharing the exact static prefix hit the same backend cache.
+ */
+export function computeCohortPromptCacheKey(
+  model: string,
+  staticSystemPrompt: string,
+  metadata?: Record<string, unknown>,
+  toolsDigest?: string,
+): string {
+  const mode = metadata?.voiceCall ? 'voice' : 'chat';
+  const tenantKey =
+    typeof metadata?.tenantKey === 'string' && metadata.tenantKey.trim()
+      ? metadata.tenantKey.trim()
+      : typeof metadata?.userId === 'string' && metadata.userId.trim()
+        ? metadata.userId.trim()
+        : '';
+  const tuple = toolsDigest
+    ? ['cohort-v1', model, mode, tenantKey, staticSystemPrompt, toolsDigest]
+    : ['cohort-v1', model, mode, tenantKey, staticSystemPrompt];
+  return createHash('sha256')
+    .update(JSON.stringify(tuple))
+    .digest('hex')
+    .slice(0, 48);
+}
+
 export function computeSessionPromptCacheKey(
   model: string,
   instructions: string | undefined,

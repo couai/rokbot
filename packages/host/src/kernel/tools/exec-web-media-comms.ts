@@ -9,7 +9,7 @@ import { fetchWithTransientRetry } from '../../util/fetch-retry.js';
 import { generateArtisticAvatarPng } from '../../util/png.js';
 import { validateBrowserUrl } from '../box-browser.js';
 import { raceWithAbort } from '../engine/tool-timeout-policy.js';
-import { resolveEffectiveProactiveCallEnabled } from '../proactive.js';
+import { isCallUserPermitted } from '../proactive.js';
 import type { PromptRole } from '../prompt-assembler.js';
 import { stripThinkTagBlocks } from '../providers/think-tag-filter.js';
 import {
@@ -429,21 +429,25 @@ export async function execWebMediaCommsTool(
     if (!convRec || convRec.isGroup) {
       return { output: { ok: false, error: 'CallUser is only supported for individual bots' }, isError: true };
     }
-    if (!resolveEffectiveProactiveCallEnabled(runner.db, agentId, userId)) {
+    if (!isCallUserPermitted(runner.db, agentId, userId, { proactiveTurn: opts?.proactiveTurn })) {
       return {
-        output: { ok: false, error: 'Proactive Bot calls are disabled in settings' },
+        output: {
+          ok: false,
+          error: opts?.proactiveTurn
+            ? 'Proactive Bot calls are disabled in settings'
+            : 'Voice calls are disabled for this bot in settings',
+        },
         isError: true,
       };
     }
     if (!hooks.initiateIncomingCallFn) {
       return { output: { ok: false, error: 'Incoming call service is unavailable' }, isError: true };
     }
-    const reason = typeof args.reason === 'string' ? args.reason.trim().slice(0, 240) : '';
-    if (!reason) {
-      return { output: { ok: false, error: 'reason is required' }, isError: true };
-    }
     const openingLine =
       typeof args.openingLine === 'string' ? stripMarkdownForSpeech(args.openingLine).slice(0, 600) : undefined;
+    const rawReason = typeof args.reason === 'string' ? args.reason.trim().slice(0, 240) : '';
+    const botName = runner.db.getAgentRecord(agentId)?.name ?? agentId;
+    const reason = rawReason || (openingLine ? openingLine.slice(0, 120) : `${botName} 正在向你发起语音通话`);
     const urgent = args.urgent === true;
     const result = hooks.initiateIncomingCallFn({
       agentId,
@@ -455,22 +459,24 @@ export async function execWebMediaCommsTool(
     if (!result.ok) {
       return { output: { ok: false, error: result.error }, isError: true };
     }
-    try {
-      const ownerId = convRec.ownerUserId ?? userId;
-      const histKey = `proactive_history:${ownerId}`;
-      const curHist = runner.db.getJsonScope<Record<string, unknown>[]>(histKey, []);
-      curHist.unshift({
-        agentId,
-        botName: runner.db.getAgentRecord(agentId)?.name ?? agentId,
-        trigger: 'call',
-        archetype: 'executive',
-        decision: 'sent',
-        preview: reason,
-        atMs: Date.now(),
-      });
-      runner.db.setJsonScope(histKey, curHist.slice(0, 100));
-    } catch {
-      // non-fatal history log
+    if (opts?.proactiveTurn) {
+      try {
+        const ownerId = convRec.ownerUserId ?? userId;
+        const histKey = `proactive_history:${ownerId}`;
+        const curHist = runner.db.getJsonScope<Record<string, unknown>[]>(histKey, []);
+        curHist.unshift({
+          agentId,
+          botName,
+          trigger: 'call',
+          archetype: 'executive',
+          decision: 'sent',
+          preview: reason,
+          atMs: Date.now(),
+        });
+        runner.db.setJsonScope(histKey, curHist.slice(0, 100));
+      } catch {
+        // non-fatal history log
+      }
     }
     return {
       output: {
@@ -479,6 +485,7 @@ export async function execWebMediaCommsTool(
         status: result.call.status,
         reason: result.call.reason ?? reason,
         expiresAtMs: result.call.expiresAtMs,
+        note: 'The user’s device is now ringing with the incoming call popup. Keep any chat text to one short line (or stay silent if you already said you are calling) and do not send a voice note while ringing.',
       },
     };
   }

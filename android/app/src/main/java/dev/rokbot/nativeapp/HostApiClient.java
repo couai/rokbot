@@ -6,19 +6,15 @@ import android.provider.Settings;
 import android.util.Base64;
 import org.json.JSONArray;
 import org.json.JSONObject;
-import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
-import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.ConnectException;
 import java.net.HttpURLConnection;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLEncoder;
@@ -34,10 +30,6 @@ import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import javax.net.ssl.HostnameVerifier;
-import javax.net.ssl.HttpsURLConnection;
-import javax.net.ssl.SSLSocket;
-import javax.net.ssl.SSLSocketFactory;
 
 import okhttp3.Call;
 import okhttp3.MediaType;
@@ -1612,6 +1604,7 @@ public class HostApiClient {
         } catch (IOException e) {
             if (Storage.isTailcatEnabled(context)) {
                 TailcatManager.get().onRequestFailure(context);
+                GatewayEndpointRouter.recoverAfterTransportFailure(context, server);
             }
             throw e;
         }
@@ -1623,9 +1616,10 @@ public class HostApiClient {
         if (server == null || server.isEmpty()) {
             throw new IOException("Invalid SSE server URL");
         }
-        String base = server.endsWith("/") ? server.substring(0, server.length() - 1) : server;
+        String base = trimTrailingSlashes(server);
         String suffix = (path != null && !path.isEmpty()) ? path : "/";
-        URI uri = URI.create(base + suffix);
+        String fullUrl = base + suffix;
+        URI uri = URI.create(fullUrl);
         String scheme = uri.getScheme();
         if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
             throw new IOException("Unsupported SSE scheme: " + scheme);
@@ -1634,123 +1628,83 @@ public class HostApiClient {
         if (uriHost == null || uriHost.isEmpty()) {
             throw new IOException("Missing SSE host in " + server);
         }
-        String connectHost = (uriHost.startsWith("[") && uriHost.endsWith("]") && uriHost.length() > 2)
-                ? uriHost.substring(1, uriHost.length() - 1)
-                : uriHost;
-        int port = uri.getPort() > 0 ? uri.getPort() : ("https".equalsIgnoreCase(scheme) ? 443 : 80);
-        String hostHeader = uri.getPort() > 0 ? (uriHost + ":" + uri.getPort()) : uriHost;
-        String rawPath = (uri.getRawPath() == null || uri.getRawPath().isEmpty()) ? "/" : uri.getRawPath();
-        String targetPath = rawPath + (uri.getRawQuery() != null && !uri.getRawQuery().isEmpty() ? "?" + uri.getRawQuery() : "");
 
-        final AtomicReference<Socket> sockRef = new AtomicReference<>();
-        Socket rawSocket = new Socket();
-        sockRef.set(rawSocket);
+        OkHttpClient shared = sSharedOkHttpClient;
+        OkHttpClient.Builder clientBuilder = shared != null ? shared.newBuilder() : new OkHttpClient.Builder();
+        OkHttpClient sseClient = clientBuilder
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(45, TimeUnit.SECONDS)
+                .writeTimeout(15, TimeUnit.SECONDS)
+                .callTimeout(0, TimeUnit.MILLISECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .retryOnConnectionFailure(true)
+                .build();
+
+        Request.Builder reqBuilder;
+        try {
+            reqBuilder = new Request.Builder().url(fullUrl);
+        } catch (IllegalArgumentException iae) {
+            throw new IOException("Invalid SSE URL: " + fullUrl, iae);
+        }
+        reqBuilder.header("Authorization", "Bearer " + sanitizeHeaderValue(token));
+        reqBuilder.header("Accept", "text/event-stream");
+        reqBuilder.header("Cache-Control", "no-cache");
+        reqBuilder.header("x-rokbot-client", "android-native/1.26.0");
+        if (foregroundHeader) {
+            reqBuilder.header("X-RokBot-Foreground", "1");
+        }
+        if (lastEventId != null && !lastEventId.isEmpty()) {
+            reqBuilder.header("Last-Event-ID", sanitizeHeaderValue(lastEventId));
+        }
+
+        final AtomicReference<Call> callRef = new AtomicReference<>();
+        final AtomicReference<Response> respRef = new AtomicReference<>();
         final Closeable closeHandle = () -> {
-            Socket s = sockRef.getAndSet(null);
-            if (s != null) {
-                try { s.close(); } catch (Throwable ignored) {}
+            Call c = callRef.getAndSet(null);
+            if (c != null) {
+                try { c.cancel(); } catch (Throwable ignored) {}
+            }
+            Response r = respRef.getAndSet(null);
+            if (r != null) {
+                try { r.close(); } catch (Throwable ignored) {}
             }
         };
+
+        Call call = sseClient.newCall(reqBuilder.build());
+        callRef.set(call);
         if (listener != null) listener.onOpening(closeHandle);
-        if ((active != null && !active.isActive()) || sockRef.get() == null) {
+        if ((active != null && !active.isActive()) || callRef.get() == null || call.isCanceled()) {
             closeHandle.close();
             return closeHandle;
         }
 
         try {
-            rawSocket.connect(new InetSocketAddress(connectHost, port), 15000);
-            rawSocket.setSoTimeout(45000);
-            Socket ioSocket = rawSocket;
-            if ("https".equalsIgnoreCase(scheme)) {
-                SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
-                SSLSocket ssl = (SSLSocket) sf.createSocket(rawSocket, connectHost, port, true);
-                ssl.setSoTimeout(45000);
-                if (!sockRef.compareAndSet(rawSocket, ssl)) {
-                    try { ssl.close(); } catch (Throwable ignored) {}
-                    try { rawSocket.close(); } catch (Throwable ignored) {}
-                    throw new IOException("SSE stream cancelled");
-                }
-                ssl.startHandshake();
-                HostnameVerifier hv = HttpsURLConnection.getDefaultHostnameVerifier();
-                if (!hv.verify(connectHost, ssl.getSession())) {
-                    throw new IOException("SSL hostname verification failed for " + connectHost);
-                }
-                ioSocket = ssl;
-            }
-            if ((active != null && !active.isActive()) || sockRef.get() == null) {
+            Response resp = call.execute();
+            respRef.set(resp);
+            if ((active != null && !active.isActive()) || callRef.get() == null || call.isCanceled()) {
+                closeHandle.close();
                 throw new IOException("SSE stream cancelled");
             }
-
-            StringBuilder req = new StringBuilder();
-            req.append("GET ").append(targetPath).append(" HTTP/1.1\r\n");
-            req.append("Host: ").append(hostHeader).append("\r\n");
-            req.append("Authorization: Bearer ").append(sanitizeHeaderValue(token)).append("\r\n");
-            req.append("Accept: text/event-stream\r\n");
-            req.append("Cache-Control: no-cache\r\n");
-            req.append("Connection: close\r\n");
-            req.append("x-rokbot-client: android-native/1.26.0\r\n");
-            if (foregroundHeader) req.append("X-RokBot-Foreground: 1\r\n");
-            if (lastEventId != null && !lastEventId.isEmpty()) {
-                req.append("Last-Event-ID: ").append(sanitizeHeaderValue(lastEventId)).append("\r\n");
+            ResponseBody body = resp.body();
+            if (!resp.isSuccessful()) {
+                byte[] errBytes = body != null ? readBoundedBytesQuietly(body.byteStream(), 16384) : new byte[0];
+                throw new ApiException(resp.code(), extractErrorMessage(resp.code(), errBytes));
             }
-            req.append("\r\n");
-
-            OutputStream os = ioSocket.getOutputStream();
-            os.write(req.toString().getBytes(StandardCharsets.US_ASCII));
-            os.flush();
-
-            BufferedInputStream bis = new BufferedInputStream(ioSocket.getInputStream(), 8192);
-            String statusLine = readAsciiLine(bis, 8192);
-            if (statusLine == null) {
-                throw new EOFException("Empty HTTP status line from " + targetPath);
-            }
-            int status = parseHttpStatusCode(statusLine);
-            Map<String, String> headers = new HashMap<>();
-            while (true) {
-                String hdrLine = readAsciiLine(bis, 16384);
-                if (hdrLine == null || hdrLine.isEmpty()) break;
-                int colon = hdrLine.indexOf(':');
-                if (colon > 0) {
-                    String name = hdrLine.substring(0, colon).trim().toLowerCase(Locale.US);
-                    String val = hdrLine.substring(colon + 1).trim();
-                    if (!name.isEmpty()) headers.put(name, val);
-                }
-            }
-
-            String transferEnc = headers.get("transfer-encoding");
-            boolean isChunked = transferEnc != null && transferEnc.toLowerCase(Locale.US).contains("chunked");
-            long contentLength = -1L;
-            String contentLenHdr = headers.get("content-length");
-            if (contentLenHdr != null && !contentLenHdr.isEmpty()) {
-                try {
-                    contentLength = Long.parseLong(contentLenHdr.trim());
-                } catch (NumberFormatException ignored) {}
-            }
-
-            InputStream bodyStream;
-            if (isChunked) {
-                bodyStream = new ChunkedInputStream(bis);
-            } else if (contentLength >= 0) {
-                bodyStream = new BoundedInputStream(bis, contentLength);
-            } else {
-                bodyStream = bis;
-            }
-
-            if (status != 200) {
-                if (!isChunked && contentLength < 0) {
-                    try { ioSocket.setSoTimeout(2000); } catch (Throwable ignored) {}
-                }
-                byte[] errBytes = readBoundedBytesQuietly(bodyStream, 16384);
-                throw new ApiException(status, extractErrorMessage(status, errBytes));
+            if (body == null) {
+                throw new IOException("Empty SSE response body from " + fullUrl);
             }
             if (listener != null) listener.onConnected();
 
-            BufferedReader reader = new BufferedReader(new InputStreamReader(bodyStream, StandardCharsets.UTF_8));
+            BufferedReader reader = new BufferedReader(new InputStreamReader(body.byteStream(), StandardCharsets.UTF_8));
             String eventId = null;
             String eventType = null;
             StringBuilder data = new StringBuilder();
             String line;
-            while ((active == null || active.isActive()) && sockRef.get() != null && (line = reader.readLine()) != null) {
+            while ((active == null || active.isActive())
+                    && callRef.get() != null
+                    && !call.isCanceled()
+                    && (line = reader.readLine()) != null) {
                 if (line.isEmpty()) {
                     if (data.length() > 0 && listener != null) {
                         listener.onEvent(eventId, eventType, data.toString());
@@ -1783,39 +1737,6 @@ public class HostApiClient {
         return raw.replace("\r", "").replace("\n", "");
     }
 
-    private static int parseHttpStatusCode(String statusLine) throws IOException {
-        if (statusLine == null || !statusLine.startsWith("HTTP/")) {
-            throw new IOException("Malformed HTTP status line: " + statusLine);
-        }
-        int sp1 = statusLine.indexOf(' ');
-        if (sp1 < 0) throw new IOException("Malformed HTTP status line: " + statusLine);
-        while (sp1 < statusLine.length() && statusLine.charAt(sp1) == ' ') sp1++;
-        int sp2 = statusLine.indexOf(' ', sp1);
-        String codeStr = sp2 > sp1 ? statusLine.substring(sp1, sp2) : statusLine.substring(sp1);
-        try {
-            return Integer.parseInt(codeStr.trim());
-        } catch (NumberFormatException nfe) {
-            throw new IOException("Invalid HTTP status code: " + statusLine, nfe);
-        }
-    }
-
-    private static String readAsciiLine(InputStream in, int maxBytes) throws IOException {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
-        int b;
-        int count = 0;
-        while ((b = in.read()) != -1) {
-            if (b == '\n') break;
-            if (b != '\r') {
-                if (++count > maxBytes) {
-                    throw new IOException("HTTP line exceeded " + maxBytes + " bytes");
-                }
-                baos.write(b);
-            }
-        }
-        if (b == -1 && baos.size() == 0) return null;
-        return new String(baos.toByteArray(), StandardCharsets.US_ASCII);
-    }
-
     private static byte[] readBoundedBytesQuietly(InputStream in, int maxBytes) {
         if (in == null) return new byte[0];
         try {
@@ -1831,109 +1752,6 @@ public class HostApiClient {
             return baos.toByteArray();
         } catch (Throwable ignored) {
             return new byte[0];
-        }
-    }
-
-    private static final class BoundedInputStream extends InputStream {
-        private final InputStream mIn;
-        private long mRemaining;
-
-        BoundedInputStream(InputStream in, long length) {
-            mIn = in;
-            mRemaining = length;
-        }
-
-        @Override
-        public int read() throws IOException {
-            if (mRemaining <= 0) return -1;
-            int b = mIn.read();
-            if (b != -1) mRemaining--;
-            return b;
-        }
-
-        @Override
-        public int read(byte[] b, int off, int len) throws IOException {
-            if (mRemaining <= 0) return -1;
-            int toRead = (int) Math.min(len, mRemaining);
-            int n = mIn.read(b, off, toRead);
-            if (n > 0) mRemaining -= n;
-            return n;
-        }
-    }
-
-    private static final class ChunkedInputStream extends InputStream {
-        private final InputStream mIn;
-        private int mRemaining = 0;
-        private boolean mNeedTrailingCrlf = false;
-        private boolean mEof = false;
-
-        ChunkedInputStream(InputStream in) {
-            mIn = in;
-        }
-
-        private boolean ensureChunk() throws IOException {
-            if (mEof) return false;
-            while (mRemaining <= 0) {
-                if (mNeedTrailingCrlf) {
-                    String empty = readAsciiLine(mIn, 64);
-                    if (empty == null) {
-                        mEof = true;
-                        return false;
-                    }
-                    mNeedTrailingCrlf = false;
-                }
-                String sizeLine = readAsciiLine(mIn, 256);
-                if (sizeLine == null) {
-                    mEof = true;
-                    return false;
-                }
-                int semi = sizeLine.indexOf(';');
-                if (semi >= 0) sizeLine = sizeLine.substring(0, semi);
-                String trimmed = sizeLine.trim();
-                if (trimmed.isEmpty()) continue;
-                int size;
-                try {
-                    size = Integer.parseInt(trimmed, 16);
-                } catch (NumberFormatException nfe) {
-                    throw new IOException("Malformed chunk size: " + sizeLine, nfe);
-                }
-                if (size <= 0) {
-                    while (true) {
-                        String trailer = readAsciiLine(mIn, 4096);
-                        if (trailer == null || trailer.isEmpty()) break;
-                    }
-                    mEof = true;
-                    return false;
-                }
-                mRemaining = size;
-                mNeedTrailingCrlf = true;
-            }
-            return true;
-        }
-
-        @Override
-        public int read() throws IOException {
-            if (!ensureChunk()) return -1;
-            int b = mIn.read();
-            if (b == -1) {
-                mEof = true;
-                return -1;
-            }
-            mRemaining--;
-            return b;
-        }
-
-        @Override
-        public int read(byte[] b, int off, int len) throws IOException {
-            if (len == 0) return 0;
-            if (!ensureChunk()) return -1;
-            int n = mIn.read(b, off, Math.min(len, mRemaining));
-            if (n == -1) {
-                mEof = true;
-                return -1;
-            }
-            mRemaining -= n;
-            return n;
         }
     }
 

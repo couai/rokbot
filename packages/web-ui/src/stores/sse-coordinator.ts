@@ -685,11 +685,32 @@ export function startRealtimeSync(opts?: { isReconnect?: boolean }): Unsub {
             const snap = p.snapshot && typeof p.snapshot === 'object' ? (p.snapshot as Record<string, unknown>) : null;
             const nextProgress = snap && 'activeProgress' in snap ? snap.activeProgress : p.activeProgress;
             if (agentId && (nextProgress !== undefined)) {
-              useRosterStore.setState((s) => ({
-                agents: s.agents.map((a) =>
-                  a.id === agentId ? { ...a, activeProgress: (nextProgress ?? null) as typeof a.activeProgress } : a,
-                ),
-              }));
+              const normalizedProgress = (nextProgress ?? null) as ReturnType<typeof useRosterStore.getState>['agents'][number]['activeProgress'];
+              const curAgent = useRosterStore.getState().agents.find((a) => a.id === agentId);
+              if (curAgent) {
+                const prevProgress = curAgent.activeProgress ?? null;
+                let progressEqual = Object.is(prevProgress, normalizedProgress);
+                if (
+                  !progressEqual &&
+                  prevProgress !== null &&
+                  normalizedProgress !== null &&
+                  typeof prevProgress === 'object' &&
+                  typeof normalizedProgress === 'object'
+                ) {
+                  try {
+                    progressEqual = JSON.stringify(prevProgress) === JSON.stringify(normalizedProgress);
+                  } catch {
+                    progressEqual = false;
+                  }
+                }
+                if (!progressEqual) {
+                  useRosterStore.setState((s) => ({
+                    agents: s.agents.map((a) =>
+                      a.id === agentId ? { ...a, activeProgress: normalizedProgress } : a,
+                    ),
+                  }));
+                }
+              }
             }
             useUiStore.getState().bumpTaskProgressRevision();
           } else if (rawChannel === 'notifications-read') {

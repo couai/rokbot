@@ -41,6 +41,17 @@
       <div class="cl-list">
         <article class="cl-card">
           <div class="cl-head">
+            <span class="cl-ver">Desktop / Web / Host / Android v0.3.7 · iOS v0.3.0 (Build 67)</span>
+            <span class="cl-date">2026-12-30</span>
+          </div>
+          <ul>
+            <li><strong>Cross-Task KV Cohort Keys &amp; Pre-Tool Kickoff Flush (#587, #592, #594)</strong>: Relocates volatile prompt tails and compaction summaries into a leading <code>&lt;system-reminder&gt;</code> on the first user message so system instructions and tool schemas stay contiguous, adds user-scoped cohort keys and shared automation prefixes, and flushes pre-tool kickoff text immediately to reduce first-visible-text latency.</li>
+            <li><strong>60fps Scroll Performance &amp; UI Polish (#578, #589, #590, #591, #597)</strong>: Eliminates chat and bot-list scroll jank across Android, iOS, and Web Mobile; adds collapsible sidebar rail, unread dots, and hover previews; upgrades suggestions to an upward select popover with tap-to-send quick phrases; adds quick jump-to-bottom to inter-bot exchange views.</li>
+            <li><strong>Proactive Call Audio, Stream Recovery &amp; Reliability (#580, #582, #583, #584, #586, #588, #595, #596, #598)</strong>: Pre-generates proactive call opening audio while ringing and waits for playback before hangup; auto-recovers mid-stream <code>ECONNRESET</code> disconnects with Continue/Retry actions; prevents stale transcript refreshes from dropping live messages; hardens Android background notifications, FRP/proxy <code>gatewayUrl</code> preservation, interactive path-access approvals, and group speaker isolation.</li>
+          </ul>
+        </article>
+        <article class="cl-card">
+          <div class="cl-head">
             <span class="cl-ver">Desktop / Web / Host / Android v0.3.0 · iOS v0.2.0 (Build 58)</span>
             <span class="cl-date">2026-12-28</span>
           </div>

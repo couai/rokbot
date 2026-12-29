@@ -32,6 +32,9 @@ export async function prepareWorkerContext(
 ) {
   const { deps, params, conv, speaker } = session;
   const isFork = params.fork === true;
+  const peerDelegation = params.peerDelegation;
+  const scopeAgentId = peerDelegation ? speaker.id : conv.id;
+  const scopeConv = peerDelegation ? speaker : conv;
   const excludedTools = new Set([
     'Task',
     'spawn_subagent',
@@ -44,14 +47,42 @@ export async function prepareWorkerContext(
     'emit_widget',
     'emit_user_form',
     'RunRalphLoop',
+    ...(peerDelegation
+      ? [
+          'SendToUser',
+          'PostToGroupChat',
+          'CreateGroupChat',
+          'message_agent',
+          'wake_parent',
+          'SendVoiceNote',
+          'send_voice_note',
+          'ReactToMessage',
+          'react_to_message',
+          'add_reaction',
+          'CallUser',
+          'call_user',
+          'TransferVoiceCall',
+          'transfer_voice_call',
+          'transfer_the_call',
+          'EndVoiceCall',
+          'end_voice_call',
+          'hang_up_voice_call',
+          'hangup_voice_call',
+          'hang_up',
+          'render_card',
+          'RunWorkflow',
+          'message_subagent',
+          'ProposeSkillUpdate',
+        ]
+      : []),
   ]);
   const readPermitted = () => deps.tools.getToolsForAgent(speaker.id, {
-    conversationAgentId: conv.id,
+    conversationAgentId: scopeAgentId,
     userId: params.userId,
     modelSupportsVision: subVisionSupported,
   });
   let allPermitted = readPermitted();
-  const boxEnv = deps.resolvePromptBoxEnv(conv.id, params.userId, allPermitted);
+  const boxEnv = deps.resolvePromptBoxEnv(scopeAgentId, params.userId, allPermitted);
   await session.prepareWorkspace(ctx, boxEnv.boxWorkspaceRoot);
   const { activeWorktree } = session;
   const worktreeNotice = activeWorktree
@@ -67,7 +98,7 @@ export async function prepareWorkerContext(
   let tools: ToolSpec[];
   let initialForkSentState: SentPrefixState | null = null;
   let shareParentCacheKey = false;
-  const partitionOptions = deps.history.getDeferredPartitionOptions(conv.id, speaker, false, params.userId);
+  const partitionOptions = deps.history.getDeferredPartitionOptions(scopeAgentId, speaker, false, params.userId);
   const buildWorkerCandidateTools = (): ToolSpec[] => {
     const base = allPermitted.filter((t) => !excludedTools.has(t.name));
     const filtered = filterToolsForWorkerDomain(base, preclassifiedDomain);
@@ -80,7 +111,7 @@ export async function prepareWorkerContext(
   const getWorkerActivatedTools = (): Set<string> => {
     // Non-forks have their own prompt and discovery history. Only
     // conversation-wide plan and goal state carry over from the parent.
-    const activated = new Set<string>([...deps.history.getEffectiveActivatedTools(conv.id)]
+    const activated = new Set<string>([...deps.history.getEffectiveActivatedTools(scopeAgentId)]
       .filter(name => name === 'ManagePlan' || name === 'ManageGoal'));
     if (params.subagentType === 'computerUse') {
       for (const name of COMPUTER_USE_SPECIALIST_TOOLS) activated.add(name);
@@ -219,21 +250,24 @@ export async function prepareWorkerContext(
     const assembled = deps.prompts.assemble({
       role: params.subagentType,
       speaker,
-      conversation: conv,
+      conversation: scopeConv,
       userId: params.userId,
       isGroup: false,
       scenario: subScenario,
       modelSupportsVision: subVisionSupported,
       ...boxEnv,
-      extraRuntimeSections: deps.history.buildExtraRuntimeSections(conv.id, workerPartitioned.deferredCatalog, {
+      extraRuntimeSections: deps.history.buildExtraRuntimeSections(scopeAgentId, workerPartitioned.deferredCatalog, {
         speaker,
       }),
     });
+    const promptPrefix = peerDelegation
+      ? `[Internal task delegated by teammate "${peerDelegation.callerAgentName}" — execute all needed tools directly and return ONLY the final result. Do not emit placeholder progress replies or call message_agent.]\n\n`
+      : '';
     messages = [
       systemPromptMessage(assembled),
       {
         role: 'user',
-        content: `${params.prompt}${worktreeNotice}`,
+        content: `${promptPrefix}${params.prompt}${worktreeNotice}`,
         ...(initialImgs ? { images: initialImgs } : {}),
       },
     ];

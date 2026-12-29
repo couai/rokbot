@@ -2671,6 +2671,9 @@ export class RokBotApi {
     locale?: string;
     requestId?: string;
     prefetch?: boolean;
+    refresh?: boolean;
+    excludeSuggestions?: string[];
+    quotes?: Array<string | { id?: string; text?: string; excerpt?: string }>;
     recentMessages?: Array<{ role: string; text: string }>;
   }): Promise<SuggestionsResponse & { updatedAt?: string | null }> {
     const r = await this.transport.request<

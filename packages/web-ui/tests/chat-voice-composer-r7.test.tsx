@@ -440,7 +440,7 @@ describe('Composer inline ghost completion, suggestions strip & LRU cache', () =
     sugSpy.mockRestore();
   });
 
-  it('sends directly when clicking a suggestion chip, suppresses until refocus, and supports Shift+click fill', async () => {
+  it('fills draft on single click with Undo + active highlight, and sends on double-click', async () => {
     const bot = makeAgent('bot-direct-chip', 'DirectChipBot');
     useRosterStore.setState({ agents: [bot] });
 
@@ -471,9 +471,27 @@ describe('Composer inline ghost completion, suggestions strip & LRU cache', () =
       await waitFor(() => expect(screen.getByTestId('suggestion-chip-0')).toBeInTheDocument());
       expect(screen.getByTestId('suggestion-chip-1')).toBeInTheDocument();
 
-      // Normal click sends immediately, reports tap feedback, clears draft, and hides suggestions bar until refocus
-      fireEvent.click(screen.getByTestId('suggestion-chip-0'));
+      // AI suggestion: single click fills draft without auto-sending, highlights chip, and reveals Undo
+      fireEvent.click(screen.getByTestId('suggestion-chip-1'));
+      expect(sendPromptSpy).not.toHaveBeenCalled();
+      expect(input.value).toBe('List top priorities');
+      expect(screen.getByTestId('suggestion-chip-1')).toHaveAttribute('data-suggestion-filled', 'true');
+      expect(screen.getByTestId('suggestions-undo-btn')).toBeInTheDocument();
+      expect(feedbackSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentId: 'bot-direct-chip',
+          action: 'tap',
+          text: 'List top priorities',
+        }),
+      );
 
+      // Clicking Undo restores previous draft
+      fireEvent.click(screen.getByTestId('suggestions-undo-btn'));
+      expect(input.value).toBe('');
+      expect(screen.queryByTestId('suggestions-undo-btn')).not.toBeInTheDocument();
+
+      // Quick phrase: single click sends directly immediately
+      fireEvent.click(screen.getByTestId('suggestion-chip-0'));
       await waitFor(() =>
         expect(sendPromptSpy).toHaveBeenCalledWith(
           expect.objectContaining({
@@ -482,26 +500,21 @@ describe('Composer inline ghost completion, suggestions strip & LRU cache', () =
           }),
         ),
       );
-      expect(feedbackSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          agentId: 'bot-direct-chip',
-          action: 'tap',
-          text: 'Summarize our status',
-        }),
+      expect(input.value).toBe('');
+
+      // Re-focus and verify AI suggestion double-click sends directly
+      fireEvent.focus(input);
+      await waitFor(() => expect(screen.getByTestId('suggestion-chip-1')).toBeInTheDocument());
+      fireEvent.doubleClick(screen.getByTestId('suggestion-chip-1'));
+      await waitFor(() =>
+        expect(sendPromptSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            agentId: 'bot-direct-chip',
+            prompt: 'List top priorities',
+          }),
+        ),
       );
       expect(input.value).toBe('');
-      expect(screen.queryByTestId('suggestions-bar')).not.toBeInTheDocument();
-
-      // Leaving composer and refocusing restores remaining suggestion chip; Shift+click fills draft without sending
-      fireEvent.blur(input);
-      fireEvent.focus(input);
-      await waitFor(() => expect(screen.getByTestId('suggestion-chip-0')).toBeInTheDocument());
-      expect(screen.getByTestId('suggestion-chip-0')).toHaveTextContent('List top priorities');
-
-      sendPromptSpy.mockClear();
-      fireEvent.click(screen.getByTestId('suggestion-chip-0'), { shiftKey: true });
-      expect(sendPromptSpy).not.toHaveBeenCalled();
-      expect(input.value).toBe('List top priorities');
     } finally {
       sugSpy.mockRestore();
       listPluginsSpy.mockRestore();

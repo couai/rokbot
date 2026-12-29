@@ -378,4 +378,169 @@ describe('R77: streamingReplies default OFF, seamless Host self-update, and remo
     expect(replayedAssistant).toBeDefined();
     expect(replayedAssistant?.content ?? '').toBe('');
   });
+
+  it('flushes complete pre-tool kickoff text immediately on tool-call-start even when streamingReplies is false', async () => {
+    let step = 0;
+    let toolCallStartSentAt = 0;
+    let toolCallDoneAt = 0;
+    const mockServer = http.createServer(async (req, res) => {
+      for await (const _ of req) { /* drain */ }
+      step += 1;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (step === 1) {
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Checking workspace files.' }, finish_reason: null }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_pre_1', type: 'function', function: { name: 'box_list_files', arguments: '' } }] }, finish_reason: null }] })}\n\n`);
+        toolCallStartSentAt = Date.now();
+        await new Promise((r) => setTimeout(r, 350));
+        toolCallDoneAt = Date.now();
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"path":"."}' } }] }, finish_reason: 'tool_calls' }] })}\n\n`);
+      } else {
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Done.' }, finish_reason: 'stop' }] })}\n\n`);
+      }
+      res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 50, completion_tokens: 10 } })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const addr = mockServer.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}/v1`;
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-r77-pretool-'));
+    const server = new HostServer({ dataDir: dir, port: 0, forceDemoLlm: false, boxMode: 'host', hostBoxWorkspaceDir: dir });
+    const admin = server.auth.setupFirstRun({ username: 'admin', displayName: 'Admin', password: 'password123' });
+    server.db.setHostSettings(admin.id, 'admin', { streamingReplies: false });
+    server.db.saveModelConfig(
+      {
+        version: 1,
+        providers: [{ id: 'p-mock', name: 'MockProvider', apiFormat: 'openai', baseUrl, apiKey: 'sk-mock-key-1234' }],
+        profiles: [{ id: 'prof-mock', name: 'MockM', providerId: 'p-mock', model: 'mock-gpt', contextWindowTokens: 128_000 }],
+        defaultRoute: { profileId: 'prof-mock', effort: 'default', fallbacks: [] },
+        botRoutes: {},
+        scenarioRoutes: {},
+      },
+      'ok',
+      null,
+    );
+    await server.start(false);
+    cleanups.push(async () => {
+      await server.stop();
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    const published: Array<{ at: number; content: string; streaming: boolean }> = [];
+    const origPublish = server.bus.publish.bind(server.bus);
+    const spy = vi.spyOn(server.bus, 'publish').mockImplementation((channel, payload, scope) => {
+      if (channel === 'transcript') {
+        const p = payload as { entry?: { kind?: string; streaming?: boolean; message?: { content?: string } } };
+        if (p.entry?.kind === 'send-message') {
+          published.push({
+            at: Date.now(),
+            content: String(p.entry.message?.content ?? ''),
+            streaming: Boolean(p.entry.streaming),
+          });
+        }
+      }
+      return origPublish(channel, payload, scope);
+    });
+
+    try {
+      server.kernel.sendPrompt({
+        agentId: 'main',
+        userId: admin.id,
+        clientNonce: `pretool-${Date.now()}`,
+        prompt: 'list files',
+      });
+      await server.kernel.drainAgent('main');
+      expect(published.every((p) => p.streaming === false)).toBe(true);
+      const kickoff = published.find((p) => p.content === 'Checking workspace files.');
+      expect(kickoff).toBeDefined();
+      expect(kickoff!.at).toBeLessThan(toolCallDoneAt);
+      expect(kickoff!.at - toolCallStartSentAt).toBeLessThan(120);
+      expect(published.filter((p) => p.content === 'Checking workspace files.')).toHaveLength(1);
+      expect(published.map((p) => p.content)).toEqual(['Checking workspace files.', 'Done.']);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('ignores empty delta.tool_calls arrays, skips pre-tool flush for SendToUser, and keeps paused text-only replies single-entry', async () => {
+    let step = 0;
+    const mockServer = http.createServer(async (req, res) => {
+      for await (const _ of req) { /* drain */ }
+      step += 1;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (step === 1) {
+        // Relay sends empty tool_calls: [] on content/think chunks — must not finish ThinkTagSplitter prematurely.
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '<think>secret', tool_calls: [] }, finish_reason: null }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: ' thought</think>Checking now.', tool_calls: [] }, finish_reason: null }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_send_1', type: 'function', function: { name: 'SendToUser', arguments: '' } }] }, finish_reason: null }] })}\n\n`);
+        await new Promise((r) => setTimeout(r, 80));
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"content":"Direct via SendToUser.","end_turn":true}' } }] }, finish_reason: 'tool_calls' }] })}\n\n`);
+      } else {
+        // Paused multi-sentence text-only reply must still publish once at completion when streamingReplies is false.
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'First sentence.' }, finish_reason: null }] })}\n\n`);
+        await new Promise((r) => setTimeout(r, 160));
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: ' Second sentence.' }, finish_reason: 'stop' }] })}\n\n`);
+      }
+      res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 40, completion_tokens: 10 } })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const addr = mockServer.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}/v1`;
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-r77-guard-'));
+    const server = new HostServer({ dataDir: dir, port: 0, forceDemoLlm: false, boxMode: 'host', hostBoxWorkspaceDir: dir });
+    const admin = server.auth.setupFirstRun({ username: 'admin', displayName: 'Admin', password: 'password123' });
+    server.db.setHostSettings(admin.id, 'admin', { streamingReplies: false });
+    server.db.saveModelConfig(
+      {
+        version: 1,
+        providers: [{ id: 'p-mock', name: 'MockProvider', apiFormat: 'openai', baseUrl, apiKey: 'sk-mock-key-1234' }],
+        profiles: [{ id: 'prof-mock', name: 'MockM', providerId: 'p-mock', model: 'mock-gpt', contextWindowTokens: 128_000 }],
+        defaultRoute: { profileId: 'prof-mock', effort: 'default', fallbacks: [] },
+        botRoutes: {},
+        scenarioRoutes: {},
+      },
+      'ok',
+      null,
+    );
+    await server.start(false);
+    cleanups.push(async () => {
+      await server.stop();
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    const published: Array<{ type: string; content: string; streaming: boolean }> = [];
+    const origPublish = server.bus.publish.bind(server.bus);
+    const spy = vi.spyOn(server.bus, 'publish').mockImplementation((channel, payload, scope) => {
+      if (channel === 'transcript') {
+        const p = payload as { type?: string; entry?: { kind?: string; streaming?: boolean; message?: { content?: string } } };
+        if (p.entry?.kind === 'send-message') {
+          published.push({
+            type: String(p.type ?? ''),
+            content: String(p.entry.message?.content ?? ''),
+            streaming: Boolean(p.entry.streaming),
+          });
+        }
+      }
+      return origPublish(channel, payload, scope);
+    });
+
+    try {
+      server.kernel.sendPrompt({ agentId: 'main', userId: admin.id, clientNonce: `g1-${Date.now()}`, prompt: 'turn 1' });
+      await server.kernel.drainAgent('main');
+      expect(published).toEqual([{ type: 'appended', content: 'Direct via SendToUser.', streaming: false }]);
+
+      published.length = 0;
+      server.kernel.sendPrompt({ agentId: 'main', userId: admin.id, clientNonce: `g2-${Date.now()}`, prompt: 'turn 2' });
+      await server.kernel.drainAgent('main');
+      expect(published).toEqual([{ type: 'appended', content: 'First sentence. Second sentence.', streaming: false }]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

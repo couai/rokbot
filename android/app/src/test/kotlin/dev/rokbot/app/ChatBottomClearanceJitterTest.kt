@@ -3,7 +3,9 @@ package dev.rokbot.app
 import dev.rokbot.app.ui.chat.ChatTranscriptLayoutRules
 import dev.rokbot.app.ui.chat.FloatingSuggestionSwipeAction
 import dev.rokbot.app.ui.chat.evaluateFloatingSuggestionSwipeDismiss
+import dev.rokbot.app.ui.chat.evaluateSuggestionRowSwipeRemove
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -132,5 +134,135 @@ class ChatBottomClearanceJitterTest {
         )
         assertEquals(FloatingSuggestionSwipeAction.DISMISS, dismissRelease.action)
         assertEquals(0f, dismissRelease.alpha)
+    }
+
+    @Test
+    fun `suggestion row left swipe removes individual option while yielding to vertical scroll and right swipe`() {
+        val slop = 12f
+        val threshold = 48f
+
+        val vertical = evaluateSuggestionRowSwipeRemove(
+            totalDxPx = -20f,
+            totalDyPx = 40f,
+            touchSlopPx = slop,
+            removeThresholdPx = threshold,
+            released = true
+        )
+        assertEquals(FloatingSuggestionSwipeAction.NONE, vertical.action)
+
+        val right = evaluateSuggestionRowSwipeRemove(
+            totalDxPx = 60f,
+            totalDyPx = 2f,
+            touchSlopPx = slop,
+            removeThresholdPx = threshold,
+            released = true
+        )
+        assertEquals(FloatingSuggestionSwipeAction.NONE, right.action)
+
+        val dragging = evaluateSuggestionRowSwipeRemove(
+            totalDxPx = -40f,
+            totalDyPx = 4f,
+            touchSlopPx = slop,
+            removeThresholdPx = threshold,
+            released = false
+        )
+        assertEquals(FloatingSuggestionSwipeAction.DRAGGING, dragging.action)
+        assertTrue(dragging.translationXPx < 0f)
+        assertTrue(dragging.alpha in 0.35f..0.99f)
+
+        val remove = evaluateSuggestionRowSwipeRemove(
+            totalDxPx = -75f,
+            totalDyPx = 4f,
+            touchSlopPx = slop,
+            removeThresholdPx = threshold,
+            released = true
+        )
+        assertEquals(FloatingSuggestionSwipeAction.DISMISS, remove.action)
+        assertEquals(0f, remove.alpha)
+    }
+
+    @Test
+    fun `forward list jump-to-bottom threshold handles tail anchor, tall final item, and item count`() {
+        // Cannot scroll forward -> always hidden
+        assertFalse(
+            ChatTranscriptLayoutRules.isForwardListScrolledPastBottomThreshold(
+                canScrollForward = false,
+                totalItemsCount = 12,
+                lastVisibleIndex = 11,
+                lastVisibleBottomOffset = 900,
+                viewportEndContentOffset = 900,
+                averageVisibleItemSizePx = 120f,
+                thresholdPx = 320f,
+                hasTailAnchor = true
+            )
+        )
+
+        // Only 1dp tail anchor below viewport with small hidden tail -> must stay hidden
+        assertFalse(
+            ChatTranscriptLayoutRules.isForwardListScrolledPastBottomThreshold(
+                canScrollForward = true,
+                totalItemsCount = 12, // 0..10 content, 11 tail anchor
+                lastVisibleIndex = 10,
+                lastVisibleBottomOffset = 910,
+                viewportEndContentOffset = 900,
+                averageVisibleItemSizePx = 120f,
+                thresholdPx = 320f,
+                hasTailAnchor = true
+            )
+        )
+
+        // Tall last content item protruding past threshold -> shown
+        assertTrue(
+            ChatTranscriptLayoutRules.isForwardListScrolledPastBottomThreshold(
+                canScrollForward = true,
+                totalItemsCount = 12,
+                lastVisibleIndex = 10,
+                lastVisibleBottomOffset = 1250,
+                viewportEndContentOffset = 900,
+                averageVisibleItemSizePx = 120f,
+                thresholdPx = 320f,
+                hasTailAnchor = true
+            )
+        )
+
+        // 3 or more content items below viewport -> always shown
+        assertTrue(
+            ChatTranscriptLayoutRules.isForwardListScrolledPastBottomThreshold(
+                canScrollForward = true,
+                totalItemsCount = 12, // lastContentIndex = 10; 10 - 7 = 3
+                lastVisibleIndex = 7,
+                lastVisibleBottomOffset = 900,
+                viewportEndContentOffset = 900,
+                averageVisibleItemSizePx = 50f,
+                thresholdPx = 320f,
+                hasTailAnchor = true
+            )
+        )
+
+        // 1 content item below viewport: below vs above threshold
+        assertFalse(
+            ChatTranscriptLayoutRules.isForwardListScrolledPastBottomThreshold(
+                canScrollForward = true,
+                totalItemsCount = 12, // lastContentIndex = 10; 10 - 9 = 1
+                lastVisibleIndex = 9,
+                lastVisibleBottomOffset = 950,
+                viewportEndContentOffset = 900,
+                averageVisibleItemSizePx = 120f, // 120 + 50 = 170 < 320
+                thresholdPx = 320f,
+                hasTailAnchor = true
+            )
+        )
+        assertTrue(
+            ChatTranscriptLayoutRules.isForwardListScrolledPastBottomThreshold(
+                canScrollForward = true,
+                totalItemsCount = 12,
+                lastVisibleIndex = 9,
+                lastVisibleBottomOffset = 1060,
+                viewportEndContentOffset = 900,
+                averageVisibleItemSizePx = 180f, // 180 + 160 = 340 >= 320
+                thresholdPx = 320f,
+                hasTailAnchor = true
+            )
+        )
     }
 }

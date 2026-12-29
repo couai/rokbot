@@ -1,3 +1,4 @@
+import { turnReminder } from '../context-planner.js';
 import {
   executeToolBatch, formatSemanticToolStep, StreamingToolPrefetcher, summarizeToolDetail,
   type ExecutedToolOutcome, type SubagentExecutionContext, type ToolBatchStepResult,
@@ -21,8 +22,11 @@ export function createWorkerToolStep(
   const { excludedTools, messages } = context;
   const tools = context.refreshTools();
   const journalTurnId = `${ctx.subagentId}:step-${stepIndex}`;
+  const scopeAgentId = params.peerDelegation ? speaker.id : conv.id;
   const toolOptions = {
-    conversationAgentId: conv.id, sessionTools: tools, excludedTools, hostApproved: true, signal: ctx.signal,
+    conversationAgentId: scopeAgentId,
+    ...(params.peerDelegation ? { disableBackgroundShell: true } : {}),
+    sessionTools: tools, excludedTools, hostApproved: true, signal: ctx.signal,
     modelSupportsVision: context.modelSupportsVision,
   };
   const subVisionFrames: VisionFrame[] = [];
@@ -120,6 +124,7 @@ export function createWorkerToolStep(
     if (
       !execRes.isError &&
       params.origin !== 'voice' &&
+      !params.peerDelegation &&
       (execRes.imageAttachment ||
         execRes.fileAttachment ||
         execRes.voiceAttachment ||
@@ -143,7 +148,7 @@ export function createWorkerToolStep(
       name: tc.name,
       content: capToolResultContent(execRes.output, {
         spillStore: deps.toolSpills,
-        agentId: conv.id,
+        agentId: scopeAgentId,
         toolName: tc.name,
       }),
       isError: execRes.isError,
@@ -158,7 +163,7 @@ export function createWorkerToolStep(
     }
     if (subVisionFrames.length > 0) {
       const observation = deps.turnAttachments.buildVisionObservationMessage(subVisionFrames, plannedMessages);
-      if (observation) messages.push(observation);
+      if (observation) messages.push(turnReminder(observation));
     }
   }
 

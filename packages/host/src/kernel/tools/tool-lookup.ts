@@ -8,7 +8,7 @@ import { observeToolPolicyRevision, prepareToolCallerLookup } from '../../storag
 import { COMPUTER_DRIVER_TOOL_NAME, COMPUTER_DRIVER_TOOL_SPEC, NATIVE_COMPUTER_TOOLS } from '../computer-tools.js';
 import { hasFileOnlyWorkspace } from '../engine/deferred-tools.js';
 import { isOasisAvailable } from '../oasis-browser.js';
-import { resolveEffectiveProactiveCallEnabled } from '../proactive.js';
+import { isCallUserPermitted } from '../proactive.js';
 import { snapshotToolCatalog } from '../providers/canonical-json.js';
 import type { ToolSpec } from '../providers/types.js';
 import {
@@ -18,7 +18,7 @@ import {
 import { KERNEL_TOOL_SPECS } from './specs.js';
 import { DEMO_ONLY_TOOL_NAMES, type ToolRunnerAccess } from './types.js';
 
-type LookupOptions = { conversationAgentId?: string; userId?: string; modelSupportsVision?: boolean };
+type LookupOptions = { conversationAgentId?: string; userId?: string; modelSupportsVision?: boolean; proactiveTurn?: boolean };
 
 const OASIS_TOOL_NAMES = new Set(['oasis_browse', 'oasis_act', 'oasis_print_pdf', 'oasis_render_png']);
 
@@ -115,7 +115,7 @@ function resolveToolListing(
   };
   const allowCallUser =
     Boolean(convForCallCheck && !convForCallCheck.isGroup) &&
-    resolveEffectiveProactiveCallEnabled(runner.db, agentId, targetUserId);
+    isCallUserPermitted(runner.db, agentId, targetUserId, { proactiveTurn: opts?.proactiveTurn });
   const specs: ToolSpec[] = (
     excludeDemo
       ? KERNEL_TOOL_SPECS.filter((s) => !DEMO_ONLY_TOOL_NAMES.has(s.name))
@@ -282,7 +282,7 @@ export class ToolLookupCache {
     if (db.inTransaction) return getToolsForAgent(runner, agentId, opts);
     this.readRevision ??= observeToolPolicyRevision(db);
     const conversationId = opts?.conversationAgentId ?? agentId;
-    const scope = JSON.stringify([agentId, conversationId, opts?.userId, opts?.modelSupportsVision === true]);
+    const scope = JSON.stringify([agentId, conversationId, opts?.userId, opts?.modelSupportsVision === true, opts?.proactiveTurn === true]);
     this.readCaller ??= prepareToolCallerLookup(db);
     const live = listingCapabilities(runner, agentId, opts, this.readCaller);
     const activated = runner.getHooks().getActivatedDeferredToolsFn?.(conversationId);

@@ -520,6 +520,17 @@ export class BoxManager {
     return this.vnc.validateVncTicket(ticket);
   }
 
+  isHarmonyVncDevice(deviceId?: string, userId?: string): boolean {
+    if (!deviceId || !userId) return false;
+    const device = this.db.getDeviceById(deviceId);
+    return Boolean(
+      device &&
+        device.userId === userId &&
+        device.revokedAtMs === null &&
+        (device.platform === 'harmonyos' || device.clientKind === 'harmonyos'),
+    );
+  }
+
   revokeTicketsForDevice(deviceId: string): number {
     return this.vnc.revokeTicketsForDevice(deviceId);
   }

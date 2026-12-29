@@ -52,12 +52,22 @@ export function imageSourceIdentity(message: ChatMessage): string | undefined {
   return createHash('sha256').update(JSON.stringify([message.role, message.content, pending.refs])).digest('hex');
 }
 
-function withImageOmissions(content: string, images: ImagePart[], omitted: number): ChatMessage {
+function withImageOmissions(
+  content: string,
+  images: ImagePart[],
+  omitted: number,
+  turnContinuation?: boolean,
+): ChatMessage {
   if (omitted) {
     const notes = new Array<string>(omitted).fill(OMITTED_IMAGE_NOTE).join('\n');
     content = content ? `${content}\n${notes}` : notes;
   }
-  return images.length ? { role: 'user', content, images } : { role: 'user', content };
+  return {
+    role: 'user',
+    content,
+    ...(images.length ? { images } : {}),
+    ...(turnContinuation ? { turnContinuation: true } : {}),
+  };
 }
 
 /**
@@ -103,7 +113,7 @@ export function planContextImages(
     const images = pending
       ? pending.refs.slice(skip).map(pending.read).filter((img): img is ImagePart => img !== null)
       : message.images!.slice(skip);
-    return withImageOmissions(message.content, images, count - images.length);
+    return withImageOmissions(message.content, images, count - images.length, message.turnContinuation);
   });
 }
 
@@ -386,7 +396,7 @@ export function pruneHistoricalImages(
     const removeSet = byMsg.get(idx);
     if (!removeSet || m.role !== 'user' || !m.images) return m;
     const keptImages = m.images.filter((_, imgIdx) => !removeSet.has(imgIdx));
-    return withImageOmissions(m.content, keptImages, removeSet.size);
+    return withImageOmissions(m.content, keptImages, removeSet.size, m.turnContinuation);
   });
 }
 

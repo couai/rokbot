@@ -311,6 +311,13 @@ class ChatRepository(
     // Adaptive stream coalescing pacer (50ms..500ms, maxDutyCycle=0.5, relaxWeight=0.25)
     private val pendingEntriesLock = Any()
     private val pendingTranscriptMap = LinkedHashMap<String, TranscriptEntry>()
+    private val transcriptRevision = AtomicLong(0L)
+    private var latestAppliedChatStateRevision = 0L
+    private var pendingTranscriptDirty = false
+    private val entryRevisionsByAgent = HashMap<String, HashMap<String, Long>>()
+    private val removedRevisionsByAgent = HashMap<String, LinkedHashMap<String, Long>>()
+    private val inFlightSendNonces = ConcurrentHashMap.newKeySet<String>()
+    private var agentUpsertedStaleRefreshJob: Job? = null
     private var coalesceFlushJob: Job? = null
     private var tailPersistJob: Job? = null
     private val streamFlushPacer = StreamFlushPacer()
@@ -368,6 +375,8 @@ class ChatRepository(
     private var lastForegroundResumeAtMs: Long = 0L
     @Volatile
     private var backgroundedAtMs: Long = 0L
+    @Volatile
+    private var isAppInForeground: Boolean = false
     @Volatile
     private var lastResumeWasLongBackground: Boolean = false
     @Volatile
@@ -617,7 +626,11 @@ class ChatRepository(
             deferredOpenHomeReadSyncJob?.cancel()
             localReadWatermarks.clear()
             explicitlyUnreadAgents.clear()
-            synchronized(pendingEntriesLock) { pendingTranscriptMap.clear() }
+            synchronized(pendingEntriesLock) {
+                pendingTranscriptMap.clear()
+                clearAllRevisionsLocked()
+            }
+            agentUpsertedStaleRefreshJob?.cancel()
             _chatState.value = ChatSessionState()
             _draftsByAgent.value = emptyMap()
             eventStream.resetSession()
@@ -694,7 +707,11 @@ class ChatRepository(
             deferredOpenHomeReadSyncJob?.cancel()
             localReadWatermarks.clear()
             explicitlyUnreadAgents.clear()
-            synchronized(pendingEntriesLock) { pendingTranscriptMap.clear() }
+            synchronized(pendingEntriesLock) {
+                pendingTranscriptMap.clear()
+                clearAllRevisionsLocked()
+            }
+            agentUpsertedStaleRefreshJob?.cancel()
             activeAgentId = null
             _chatState.value = ChatSessionState()
             _draftsByAgent.value = emptyMap()
@@ -1165,6 +1182,7 @@ class ChatRepository(
                     !localMainRaw.isNullOrBlank() -> localMainRaw
                     else -> agents.firstOrNull { it.isMain }?.id ?: _homeState.value.mainAgentId
                 }
+                val readAgentsToClear = ArrayList<String>()
                 val cleanedAgents = agents.map {
                     val base = if (settingsMainId == null && !localMainRaw.isNullOrBlank()) {
                         it.copy(isMain = phase1MainId != null && it.id == phase1MainId)
@@ -1180,11 +1198,14 @@ class ChatRepository(
                         watermarks = localReadWatermarks
                     )
                     if (!s.hasUnread && s.unreadCount == 0 && s.id !in explicitlyUnreadAgents) {
-                        ChatReadStateStore.update(context, currentHostId, s.id) { pos ->
-                            if (pos.unreadCount != 0) pos.copy(unreadCount = 0) else pos
-                        }
+                        readAgentsToClear.add(s.id)
                     }
                     s
+                }
+                if (readAgentsToClear.isNotEmpty()) {
+                    ChatReadStateStore.updateBatch(context, currentHostId, readAgentsToClear) { _, pos ->
+                        if (pos.unreadCount != 0) pos.copy(unreadCount = 0) else pos
+                    }
                 }
 
                 if (status != null) {
@@ -1212,7 +1233,7 @@ class ChatRepository(
                 val curActiveId = activeAgentId
                 if (!curActiveId.isNullOrBlank()) {
                     val activeAg = cleanedAgents.find { it.id == curActiveId }
-                    if (activeAg != null && isActiveChatTranscriptStale(activeAg, _chatState.value.entries)) {
+                    if (activeAg != null && isActiveChatTranscriptStale(activeAg, snapshotActiveEntries(curActiveId))) {
                         scope.launch { refreshActiveChat(curActiveId) }
                     }
                 } else {
@@ -1473,6 +1494,8 @@ class ChatRepository(
     }
 
     fun onAppForeground() {
+        if (isAppInForeground) return
+        isAppInForeground = true
         val now = System.currentTimeMillis()
         lastResumeWasLongBackground = isLongBackgroundResume(backgroundedAtMs, now)
         lastResumeWasStaleSocket = isStaleSocketResume(backgroundedAtMs, now)
@@ -1495,6 +1518,11 @@ class ChatRepository(
     }
 
     fun onAppBackground() {
+        if (!isAppInForeground && backgroundedAtMs > 0L) {
+            eventStream.setForeground(false)
+            return
+        }
+        isAppInForeground = false
         backgroundedAtMs = System.currentTimeMillis()
         offlineGraceCheckJob?.cancel()
         foregroundRetryRefreshJob?.cancel()
@@ -2339,6 +2367,7 @@ class ChatRepository(
                 pendingTranscriptMap[entryId] = existing.copy(
                     reactions = TranscriptNormalizer.toggleReaction(existing.reactions, emoji, uid)
                 )
+                recordEntryRevisionLocked(agentId, entryId)
             }
         }
         if (activeAgentId == agentId) flushTranscriptState(agentId)
@@ -2346,14 +2375,20 @@ class ChatRepository(
             val res = api.reactToMessage(agentId, entryId, emoji, "toggle")
             synchronized(pendingEntriesLock) {
                 val existing = pendingTranscriptMap[entryId]
-                if (existing != null) pendingTranscriptMap[entryId] = existing.copy(reactions = res.reactions)
+                if (existing != null) {
+                    pendingTranscriptMap[entryId] = existing.copy(reactions = res.reactions)
+                    recordEntryRevisionLocked(agentId, entryId)
+                }
             }
             if (activeAgentId == agentId) flushTranscriptState(agentId)
             Result.success(res.reactions)
         } catch (e: Throwable) {
             synchronized(pendingEntriesLock) {
                 val existing = pendingTranscriptMap[entryId]
-                if (existing != null) pendingTranscriptMap[entryId] = existing.copy(reactions = previous)
+                if (existing != null) {
+                    pendingTranscriptMap[entryId] = existing.copy(reactions = previous)
+                    recordEntryRevisionLocked(agentId, entryId)
+                }
             }
             if (activeAgentId == agentId) flushTranscriptState(agentId)
             Result.failure(e)
@@ -2368,13 +2403,17 @@ class ChatRepository(
             if (existing != null) {
                 val next = if (existing.feedback == vote) null else vote
                 pendingTranscriptMap[entryId] = existing.copy(feedback = next)
+                recordEntryRevisionLocked(agentId, entryId)
             }
         }
         if (activeAgentId == agentId) flushTranscriptState(agentId)
         return runCatching { api.voteFeedback(agentId, entryId, vote) }.onFailure {
             synchronized(pendingEntriesLock) {
                 val existing = pendingTranscriptMap[entryId]
-                if (existing != null) pendingTranscriptMap[entryId] = existing.copy(feedback = previous)
+                if (existing != null) {
+                    pendingTranscriptMap[entryId] = existing.copy(feedback = previous)
+                    recordEntryRevisionLocked(agentId, entryId)
+                }
             }
             if (activeAgentId == agentId) flushTranscriptState(agentId)
         }
@@ -2411,8 +2450,9 @@ class ChatRepository(
                 val existing = pendingTranscriptMap[entryId]
                 if (existing != null) {
                     pendingTranscriptMap[entryId] = transform(existing)
+                    recordEntryRevisionLocked(agentId, entryId)
                 }
-                updatedEntries = pendingTranscriptMap.values.sortedBy { it.seq }
+                updatedEntries = sortTranscriptEntries(pendingTranscriptMap.values)
             } else {
                 val cached = agentTranscriptCache[agentId].orEmpty()
                 updatedEntries = cached.map { if (it.id == entryId) transform(it) else it }
@@ -2495,8 +2535,9 @@ class ChatRepository(
                 val existing = pendingTranscriptMap[entryId]
                 if (existing != null) {
                     pendingTranscriptMap[entryId] = transform(existing)
+                    recordEntryRevisionLocked(agentId, entryId)
                 }
-                updatedEntries = pendingTranscriptMap.values.sortedBy { it.seq }
+                updatedEntries = sortTranscriptEntries(pendingTranscriptMap.values)
             } else {
                 val cached = agentTranscriptCache[agentId].orEmpty()
                 updatedEntries = cached.map { if (it.id == entryId) transform(it) else it }
@@ -2926,6 +2967,8 @@ class ChatRepository(
             synchronized(pendingEntriesLock) {
                 pendingTranscriptMap.clear()
                 withOutbox.forEach { pendingTranscriptMap[it.id] = it }
+                latestAppliedChatStateRevision = 0L
+                pendingTranscriptDirty = false
             }
 
             val cachedLatestUserTs = withOutbox.lastOrNull { it.role == "user" || it.kind == "user-attachment" }?.effectiveTimestampMs ?: 0L
@@ -2998,6 +3041,7 @@ class ChatRepository(
             }
         }
 
+        val fetchStartRevision = transcriptRevision.get()
         try {
             val expectsHistory = agent != null && (
                 !agent.lastMessagePreview.isNullOrBlank() ||
@@ -3093,12 +3137,41 @@ class ChatRepository(
             }
 
             if (activeAgentId != agentId) return@withContext
-            val merged = mergeOutboxEntries(agentId, windowEntries)
+            val outboxRows = runCatching { db.outboxDao().getOutboxForAgent(currentHostId, agentId) }.getOrDefault(emptyList())
+            val initialLocalStatus = computeOptimisticLocalStatus(_homeState.value.isOffline, eventStream.connectionState.value)
+            val applyRev: Long
+            val merged: List<TranscriptEntry>
+            val mergedNextBeforeSeq: Long?
+            val matchedOutboxToDelete: List<String>
             synchronized(pendingEntriesLock) {
+                val existingSnapshot = pendingTranscriptMap.values.toList()
+                val entryRevs = entryRevisionsByAgent[agentId]?.toMap().orEmpty()
+                val removedRevs = removedRevisionsByAgent[agentId]?.toMap().orEmpty()
+                val (mergedWindow, resolvedNextBefore) = mergeRefreshedTranscriptWindow(
+                    existingEntries = existingSnapshot,
+                    freshWindowEntries = windowEntries,
+                    existingNextBeforeSeq = if (_chatState.value.agentId == agentId) _chatState.value.nextBeforeSeq else null,
+                    freshNextBeforeSeq = nextBeforeSeq,
+                    fetchStartRevision = fetchStartRevision,
+                    entryRevisions = entryRevs,
+                    removedRevisions = removedRevs,
+                    inFlightNonces = inFlightSendNonces.toSet()
+                )
+                val (withOutbox, resolvedIdsToDelete) = mergeOutboxItemsInMemory(mergedWindow, outboxRows, initialLocalStatus)
+                matchedOutboxToDelete = resolvedIdsToDelete
+                merged = withOutbox
+                mergedNextBeforeSeq = resolvedNextBefore
                 pendingTranscriptMap.clear()
                 merged.forEach { pendingTranscriptMap[it.id] = it }
+                applyRev = transcriptRevision.incrementAndGet()
+                pendingTranscriptDirty = false
             }
-            val tail = windowEntries.takeLast(80)
+            if (matchedOutboxToDelete.isNotEmpty()) {
+                scope.launch(Dispatchers.IO) {
+                    matchedOutboxToDelete.forEach { runCatching { db.outboxDao().deleteItem(it) } }
+                }
+            }
+            val tail = merged.filterNot { it.id.startsWith("local-") }.takeLast(80)
             val normalizedMerged = TranscriptNormalizer.normalizeTranscript(merged, threadCounts = threadCounts)
             agentThreadCountsCache[agentId] = threadCounts
             val normalizedTail = if (merged == tail) normalizedMerged else null
@@ -3108,7 +3181,7 @@ class ChatRepository(
             val resolvedInitialLastViewedAt = if (agentActuallyUnread) {
                 if (isExplicitUnreadNow) effectiveLastViewedAt else maxOf(effectiveLastViewedAt, mergedLatestUserTs)
             } else 0L
-            val reachesBoundary = TranscriptNormalizer.windowReachesBoundary(merged, nextBeforeSeq, resolvedInitialLastViewedAt)
+            val reachesBoundary = TranscriptNormalizer.windowReachesBoundary(merged, mergedNextBeforeSeq, resolvedInitialLastViewedAt)
             val resolvedAnchor = if (agentActuallyUnread) {
                 val existingExplicitAnchor = if (isExplicitUnreadNow) {
                     _chatState.value.unreadAnchorEntryId?.takeIf { id -> merged.any { it.id == id } }
@@ -3122,32 +3195,46 @@ class ChatRepository(
             } else {
                 null
             }
-            _chatState.update { cur ->
-                val unchanged = cur.agentId == agentId &&
-                    cur.entries == merged &&
-                    cur.threadCounts == threadCounts &&
-                    cur.unreadAnchorEntryId == resolvedAnchor &&
-                    cur.initialLastViewedAt == resolvedInitialLastViewedAt
-                if (unchanged) {
-                    cur.copy(
-                        nextBeforeSeq = nextBeforeSeq,
-                        windowReachesBoundary = reachesBoundary,
-                        isLoadingInitial = false,
-                        hasLoadedServerWindow = true
-                    )
+            val shouldApplyState = synchronized(pendingEntriesLock) {
+                if (activeAgentId != agentId || applyRev < latestAppliedChatStateRevision) {
+                    false
                 } else {
-                    cur.copy(
-                        entries = merged,
-                        normalizedItems = normalizedMerged,
-                        nextBeforeSeq = nextBeforeSeq,
-                        threadCounts = threadCounts,
-                        initialLastViewedAt = resolvedInitialLastViewedAt,
-                        windowReachesBoundary = reachesBoundary,
-                        unreadAnchorEntryId = resolvedAnchor,
-                        isLoadingInitial = false,
-                        hasLoadedServerWindow = true
-                    )
+                    latestAppliedChatStateRevision = applyRev
+                    true
                 }
+            }
+            if (shouldApplyState) {
+                _chatState.update { cur ->
+                    val unchanged = cur.agentId == agentId &&
+                        cur.entries == merged &&
+                        cur.threadCounts == threadCounts &&
+                        cur.unreadAnchorEntryId == resolvedAnchor &&
+                        cur.initialLastViewedAt == resolvedInitialLastViewedAt
+                    if (unchanged) {
+                        cur.copy(
+                            nextBeforeSeq = mergedNextBeforeSeq,
+                            windowReachesBoundary = reachesBoundary,
+                            isLoadingInitial = false,
+                            hasLoadedServerWindow = true
+                        )
+                    } else {
+                        cur.copy(
+                            entries = merged,
+                            normalizedItems = normalizedMerged,
+                            nextBeforeSeq = mergedNextBeforeSeq,
+                            threadCounts = threadCounts,
+                            initialLastViewedAt = resolvedInitialLastViewedAt,
+                            windowReachesBoundary = reachesBoundary,
+                            unreadAnchorEntryId = resolvedAnchor,
+                            isLoadingInitial = false,
+                            hasLoadedServerWindow = true
+                        )
+                    }
+                }
+            }
+            val shouldReflush = synchronized(pendingEntriesLock) { pendingTranscriptDirty && activeAgentId == agentId }
+            if (shouldReflush) {
+                scheduleCoalesceFlush(agentId)
             }
             // Secondary metadata runs AFTER the chat window is already rendered so openAgentWindowed has zero contention.
             if (normalizedMerged.isNotEmpty()) {
@@ -3231,7 +3318,13 @@ class ChatRepository(
             prewarmRenderJob?.cancel()
             prewarmRenderJob = null
             deferredOpenHomeReadSyncJob?.cancel()
+            agentUpsertedStaleRefreshJob?.cancel()
+            agentUpsertedStaleRefreshJob = null
             coalesceFlushJob?.cancel()
+            synchronized(pendingEntriesLock) {
+                latestAppliedChatStateRevision = 0L
+                pendingTranscriptDirty = false
+            }
             streamFlushPacer.reset()
             api.cancelInlineCompletion()
         }
@@ -3295,18 +3388,26 @@ class ChatRepository(
 
     private fun prewarmActiveChatRenderCaches(
         agentId: String,
-        items: List<NormalizedChatItem>
+        items: List<NormalizedChatItem>,
+        targetSlice: List<NormalizedChatItem>? = null
     ) {
         prewarmRenderJob?.cancel()
         val isDarkTheme = resolveEffectiveIsDark()
         val isZh = resolveEffectiveIsZh()
         val agentsSnapshot = _homeState.value.agents
+        val botColorInChat = _homeState.value.botColorInChat
         val pluginRuntimeSnapshot = _homeState.value.pluginRuntime
         val hostKey = api.currentHostStorageKey()
+        val activeAgent = agentsSnapshot.find { it.id == agentId }
+        val userTintTextColor = if (botColorInChat && activeAgent != null && !activeAgent.isGroup) {
+            dev.rokbot.app.ui.components.BotHues.forAgent(activeAgent, isDarkTheme).onSolid
+        } else {
+            null
+        }
         prewarmRenderJob = scope.launch(Dispatchers.Default) {
             val mentionLookup = dev.rokbot.app.ui.chat.AgentMentionLookup.fromAgents(agentsSnapshot)
             val pluginRules = dev.rokbot.app.ui.chat.buildActivePluginDeepLinkRules(pluginRuntimeSnapshot)
-            val slice = items.asReversed().take(60)
+            val slice = targetSlice ?: items.asReversed().take(60)
             for (item in slice) {
                 ensureActive()
                 if (activeAgentId != agentId) return@launch
@@ -3328,7 +3429,8 @@ class ChatRepository(
                             isZh = isZh,
                             isUserBubble = item.isUser,
                             mentionLookup = mentionLookup,
-                            activePluginDeepLinks = pluginRules
+                            activePluginDeepLinks = pluginRules,
+                            userTextColorOverride = if (item.isUser) userTintTextColor else null
                         )
                     }
                 }
@@ -3339,7 +3441,7 @@ class ChatRepository(
                 context = context,
                 agentId = agentId,
                 hostKey = hostKey,
-                items = items,
+                items = if (targetSlice != null) slice.asReversed() else items,
                 maxImages = 24,
                 targetPx = 540
             )
@@ -3357,12 +3459,13 @@ class ChatRepository(
                 val res = runCatching { api.getAgentTranscriptWindow(current.agentId, beforeSeq = beforeSeq, limit = 80) }
                     .getOrElse { api.getAgentTranscriptTail(current.agentId, beforeSeq = beforeSeq, limit = 80) }
                 if (activeAgentId != current.agentId) return@withContext
+                val prevKeys = current.normalizedItems.mapTo(HashSet(current.normalizedItems.size)) { it.key }
                 val updatedItems = synchronized(pendingEntriesLock) {
-                    val combined = (res.entries + pendingTranscriptMap.values)
-                        .distinctBy { it.id }
-                        .sortedBy { it.seq }
+                    val combined = sortTranscriptEntries((res.entries + pendingTranscriptMap.values).distinctBy { it.id })
                     pendingTranscriptMap.clear()
                     combined.forEach { pendingTranscriptMap[it.id] = it }
+                    val applyRev = transcriptRevision.incrementAndGet()
+                    latestAppliedChatStateRevision = maxOf(latestAppliedChatStateRevision, applyRev)
                     val list = pendingTranscriptMap.values.toList()
                     val nextCounts = _chatState.value.threadCounts + res.threadCounts
                     val lastViewed = _chatState.value.initialLastViewedAt
@@ -3382,7 +3485,12 @@ class ChatRepository(
                     normalized
                 }
                 if (activeAgentId == current.agentId && updatedItems.isNotEmpty()) {
-                    prewarmActiveChatRenderCaches(current.agentId, updatedItems)
+                    val newlyPrepended = updatedItems.filter { it.key !in prevKeys }.asReversed()
+                    prewarmActiveChatRenderCaches(
+                        agentId = current.agentId,
+                        items = updatedItems,
+                        targetSlice = newlyPrepended.ifEmpty { null }
+                    )
                 }
             }
         } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -3425,23 +3533,32 @@ class ChatRepository(
         return out
     }
 
-    private suspend fun mergeOutboxEntries(agentId: String, hostEntries: List<TranscriptEntry>): List<TranscriptEntry> {
-        val outbox = db.outboxDao().getOutboxForAgent(currentHostId, agentId)
-        if (outbox.isEmpty()) return hostEntries
-        val initialLocalStatus = computeOptimisticLocalStatus(_homeState.value.isOffline, eventStream.connectionState.value)
-        val hostNonces = hostEntries.mapNotNull { it.clientNonce }.toSet()
+    private fun mergeOutboxItemsInMemory(
+        hostEntries: List<TranscriptEntry>,
+        outbox: List<OutboxItemEntity>,
+        initialLocalStatus: String
+    ): Pair<List<TranscriptEntry>, List<String>> {
+        if (outbox.isEmpty()) return hostEntries to emptyList()
+        val hostNonces = hostEntries.mapNotNull { it.clientNonce?.takeIf(String::isNotBlank) }.toHashSet()
+        val hostIds = hostEntries.map { it.id }.toHashSet()
+        val maxSeq = hostEntries.filterNot { it.id.startsWith("local-") }.maxOfOrNull { it.seq } ?: 0L
         val extra = mutableListOf<TranscriptEntry>()
+        val toDelete = mutableListOf<String>()
         for (item in outbox) {
-            if (item.clientNonce in hostNonces) {
-                db.outboxDao().deleteItem(item.id)
+            val localId = "local-${item.id}"
+            if (hostEntries.any { !it.id.startsWith("local-") && it.clientNonce == item.clientNonce }) {
+                toDelete.add(item.id)
+                continue
+            }
+            if (localId in hostIds || item.clientNonce in hostNonces) {
                 continue
             }
             val atts = buildOutboxAttachments(item).takeIf { it.isNotEmpty() }
             extra.add(
                 TranscriptEntry(
                     kind = "message",
-                    id = "local-${item.id}",
-                    seq = Long.MAX_VALUE - 1000L + extra.size,
+                    id = localId,
+                    seq = if (maxSeq > 0L) maxSeq + 1L + extra.size else Long.MAX_VALUE - 1000L + extra.size,
                     timestampMs = item.createdAt,
                     clientNonce = item.clientNonce,
                     role = "user",
@@ -3456,7 +3573,18 @@ class ChatRepository(
                 )
             )
         }
-        return hostEntries + extra
+        return (hostEntries + extra) to toDelete
+    }
+
+    private suspend fun mergeOutboxEntries(agentId: String, hostEntries: List<TranscriptEntry>): List<TranscriptEntry> {
+        val outbox = db.outboxDao().getOutboxForAgent(currentHostId, agentId)
+        if (outbox.isEmpty()) return hostEntries
+        val initialLocalStatus = computeOptimisticLocalStatus(_homeState.value.isOffline, eventStream.connectionState.value)
+        val (merged, toDelete) = mergeOutboxItemsInMemory(hostEntries, outbox, initialLocalStatus)
+        for (id in toDelete) {
+            db.outboxDao().deleteItem(id)
+        }
+        return merged
     }
 
     // ---- Drafts ----
@@ -3606,10 +3734,13 @@ class ChatRepository(
         }.takeIf { it.isNotEmpty() }
         val initialLocalStatus = computeOptimisticLocalStatus(_homeState.value.isOffline, eventStream.connectionState.value)
 
+        val nextSeq = synchronized(pendingEntriesLock) {
+            (pendingTranscriptMap.values.maxOfOrNull { it.seq } ?: 0L) + 1L
+        }
         val optimistic = TranscriptEntry(
             kind = "message",
             id = "local-$outboxId",
-            seq = (pendingTranscriptMap.values.maxOfOrNull { it.seq } ?: 0L) + 1L,
+            seq = nextSeq,
             timestampMs = now,
             clientNonce = nonce,
             role = "user",
@@ -3674,6 +3805,7 @@ class ChatRepository(
 
         if (pendingItems.isNotEmpty()) {
             // Route attachment uploads onto the dedicated UPLOAD lane so large uploads never block fast text replies.
+            inFlightSendNonces.add(nonce)
             try {
                 val uploadedPaths = mutableListOf<String>()
                 val remainingPending = pendingItems.toMutableList()
@@ -3703,6 +3835,10 @@ class ChatRepository(
                     attachmentNames = names,
                     replyTo = replyTo
                 )
+                // Keep the optimistic bubble alive across any concurrent refresh that started before HTTP 200.
+                synchronized(pendingEntriesLock) {
+                    recordEntryRevisionLocked(agentId, optimistic.id)
+                }
                 db.outboxDao().deleteItem(outboxId)
                 clearDraft(agentId)
                 onPromptAcceptedWhileMaybeDisconnected(agentId, outboxId, optimistic)
@@ -3724,9 +3860,12 @@ class ChatRepository(
                 if (!isPerm) {
                     scheduleUploadLaneSweep(2000L)
                 }
+            } finally {
+                inFlightSendNonces.remove(nonce)
             }
         } else {
             // Fast TEXT lane directly
+            inFlightSendNonces.add(nonce)
             try {
                 api.sendPrompt(
                     agentId = agentId,
@@ -3736,6 +3875,10 @@ class ChatRepository(
                     attachmentNames = names,
                     replyTo = replyTo
                 )
+                // Keep the optimistic bubble alive across any concurrent refresh that started before HTTP 200.
+                synchronized(pendingEntriesLock) {
+                    recordEntryRevisionLocked(agentId, optimistic.id)
+                }
                 db.outboxDao().deleteItem(outboxId)
                 clearDraft(agentId)
                 onPromptAcceptedWhileMaybeDisconnected(agentId, outboxId, optimistic)
@@ -3757,6 +3900,8 @@ class ChatRepository(
                 if (!isPerm) {
                     scheduleTextLaneSweep(2000L)
                 }
+            } finally {
+                inFlightSendNonces.remove(nonce)
             }
         }
     }
@@ -3766,11 +3911,12 @@ class ChatRepository(
         val items = db.outboxDao().getOutbox(currentHostId)
         val item = items.find { it.id == outboxId } ?: return
         db.outboxDao().upsertItem(item.copy(permanentFailure = false, nextAttemptAt = System.currentTimeMillis()))
+        val existingSeq = synchronized(pendingEntriesLock) { pendingTranscriptMap[entryId]?.seq ?: 0L }
         upsertLocalEntry(
             TranscriptEntry(
                 kind = "message",
                 id = entryId,
-                seq = (pendingTranscriptMap[entryId]?.seq ?: 0L),
+                seq = existingSeq,
                 timestampMs = item.createdAt,
                 clientNonce = item.clientNonce,
                 role = "user",
@@ -3876,9 +4022,13 @@ class ChatRepository(
     private suspend fun processOutboxItem(item: OutboxItemEntity) {
         var current = item
         val lane = classifyOutboxLane(current)
+        inFlightSendNonces.add(current.clientNonce)
         try {
             val accepted = api.promptAcceptanceStatus(current.agentId, current.clientNonce)
             if (accepted != null && accepted.accepted) {
+                synchronized(pendingEntriesLock) {
+                    recordEntryRevisionLocked(current.agentId, "local-${current.id}")
+                }
                 db.outboxDao().deleteItem(current.id)
                 clearDraft(current.agentId)
                 return
@@ -3925,6 +4075,9 @@ class ChatRepository(
                 attachmentNames = names,
                 replyTo = current.replyTo
             )
+            synchronized(pendingEntriesLock) {
+                recordEntryRevisionLocked(current.agentId, "local-${current.id}")
+            }
             db.outboxDao().deleteItem(current.id)
             clearDraft(current.agentId)
         } catch (e: Throwable) {
@@ -3939,11 +4092,12 @@ class ChatRepository(
             )
             db.outboxDao().upsertItem(updated)
             if (activeAgentId == current.agentId) {
+                val existingSeq = synchronized(pendingEntriesLock) { pendingTranscriptMap["local-${current.id}"]?.seq ?: 0L }
                 upsertLocalEntry(
                     TranscriptEntry(
                         kind = "message",
                         id = "local-${current.id}",
-                        seq = pendingTranscriptMap["local-${current.id}"]?.seq ?: 0L,
+                        seq = existingSeq,
                         timestampMs = current.createdAt,
                         clientNonce = current.clientNonce,
                         role = "user",
@@ -3959,6 +4113,8 @@ class ChatRepository(
                 if (lane == OutboxLane.UPLOAD) scheduleUploadLaneSweep(backoff)
                 else scheduleTextLaneSweep(backoff)
             }
+        } finally {
+            inFlightSendNonces.remove(current.clientNonce)
         }
     }
 
@@ -3975,14 +4131,21 @@ class ChatRepository(
             Result.success(res)
         } catch (e: Throwable) {
             // Rollback on failure
+            val restored = sortTranscriptEntries(snapshotBefore)
+            val rollbackRev: Long
             synchronized(pendingEntriesLock) {
                 pendingTranscriptMap.clear()
-                snapshotBefore.forEach { pendingTranscriptMap[it.id] = it }
+                restored.forEach {
+                    pendingTranscriptMap[it.id] = it
+                    recordEntryRevisionLocked(agentId, it.id)
+                }
+                rollbackRev = transcriptRevision.incrementAndGet()
+                latestAppliedChatStateRevision = maxOf(latestAppliedChatStateRevision, rollbackRev)
             }
             _chatState.update {
                 it.copy(
-                    entries = snapshotBefore,
-                    normalizedItems = TranscriptNormalizer.normalizeTranscript(snapshotBefore)
+                    entries = restored,
+                    normalizedItems = TranscriptNormalizer.normalizeTranscript(restored)
                 )
             }
             Result.failure(e)
@@ -4274,6 +4437,7 @@ class ChatRepository(
                             val local = pendingTranscriptMap.remove(optimistic.id)
                             if (local != null && !pendingTranscriptMap.containsKey(serverEntryId)) {
                                 pendingTranscriptMap[serverEntryId] = local.copy(id = serverEntryId)
+                                recordEntryRevisionLocked(agentId, serverEntryId)
                             }
                         }
                         flushTranscriptState(agentId)
@@ -4336,19 +4500,30 @@ class ChatRepository(
         agentId: String,
         quotes: List<Pair<String, String>> = emptyList(),
         force: Boolean = false,
-        isPrefetch: Boolean = false
+        isPrefetch: Boolean = false,
+        refresh: Boolean = false,
+        excludeSuggestions: List<String> = emptyList()
     ) {
         if (agentId.isBlank() || !Storage.isPaired(context)) return
-        val lastId = if (_chatState.value.agentId == agentId) {
-            _chatState.value.entries.lastOrNull()?.id.orEmpty()
+        val lastEntry = if (_chatState.value.agentId == agentId) {
+            _chatState.value.entries.lastOrNull()
         } else {
-            agentTranscriptCache[agentId]?.lastOrNull()?.id.orEmpty()
+            agentTranscriptCache[agentId]?.lastOrNull()
+        }
+        val lastId = lastEntry?.id.orEmpty()
+        val lastFingerprint = if (lastEntry != null) {
+            val contentLen = lastEntry.content?.length ?: 0
+            val edited = lastEntry.editedAtMs ?: 0L
+            val streamingFlag = if (lastEntry.isStreaming == true) 1 else 0
+            "$lastId:$streamingFlag:$edited:$contentLen"
+        } else {
+            ""
         }
         val quoteSig = quotes.joinToString(",") { "${it.first}:${it.second}" }
-        val stateKey = "$lastId|$quoteSig"
-        if (force) {
+        val stateKey = "$lastFingerprint|$quoteSig"
+        if (force || refresh) {
             clearSuggestionsDismissed(agentId)
-        } else if (isSuggestionsDismissed(agentId, stateKey)) {
+        } else if (isSuggestionsDismissed(agentId, "$lastId|$quoteSig")) {
             return
         }
         val locale = Localize.getEffectiveLocaleCode(context)
@@ -4357,7 +4532,7 @@ class ChatRepository(
         val cachedHit = synchronized(suggestionsLock) {
             suggestionsCache[cacheKey]?.takeIf { now - it.atMs < 24 * 60 * 60_000L }
         }
-        if (cachedHit != null && !force && isCacheableSuggestionsResponse(cachedHit.response)) {
+        if (cachedHit != null && !force && !refresh && isCacheableSuggestionsResponse(cachedHit.response)) {
             if (activeAgentId == agentId) {
                 _chatState.update {
                     if (it.agentId == agentId) it.copy(suggestions = cachedHit.response, isSuggestionsLoading = false) else it
@@ -4367,15 +4542,15 @@ class ChatRepository(
         }
         val currentSug = if (_chatState.value.agentId == agentId) _chatState.value.suggestions else null
         val shouldAllowRetry = currentSug == null ||
-            currentSug.source in setOf("busy", "model-error", "model-unavailable")
+            currentSug.source in setOf("busy", "fallback", "model-error", "model-unavailable")
         synchronized(suggestionsLock) {
-            if (inFlightSuggestionsKey == cacheKey) {
+            if (!refresh && inFlightSuggestionsKey == cacheKey) {
                 if (!isPrefetch && activeAgentId == agentId) {
                     _chatState.update { if (it.agentId == agentId) it.copy(isSuggestionsLoading = true) else it }
                 }
                 return
             }
-            if (!force && !shouldAllowRetry && lastSuggestionsKey == cacheKey && now - lastSuggestionsAtMs < 2000L && currentSug != null) {
+            if (!force && !refresh && !shouldAllowRetry && lastSuggestionsKey == cacheKey && now - lastSuggestionsAtMs < 2000L && currentSug != null) {
                 return
             }
             inFlightSuggestionsKey = cacheKey
@@ -4391,7 +4566,9 @@ class ChatRepository(
                 lastEntryId = lastId.ifBlank { null },
                 locale = locale,
                 prefetch = false,
-                quotes = quotes
+                quotes = quotes,
+                refresh = refresh,
+                excludeSuggestions = excludeSuggestions
             )
             // Drop foreign answers echoed for another Bot.
             if (!res.agentId.isNullOrBlank() && res.agentId != agentId) return
@@ -4549,25 +4726,26 @@ class ChatRepository(
                         !agent.newestEntryId.isNullOrBlank() ||
                         agent.lastEntry != null
                     )
+                val fetchStartRevision = transcriptRevision.get()
                 var lastPrimaryErr: Throwable? = null
-                var primaryUnsupported = isTranscriptMethodKnownUnsupported(currentHostId, "openAgentWindowed")
+                var primaryUnsupported = isTranscriptMethodKnownUnsupported(currentHostId, "getAgentTranscriptWindow")
                 var window = if (primaryUnsupported) {
                     null
                 } else {
-                    runCatching { api.openAgentWindowed(agentId, limit = 80) }
+                    runCatching { api.getAgentTranscriptWindow(agentId, limit = 80) }
                         .onFailure { err ->
                             lastPrimaryErr = err
                             if (isUnsupportedTranscriptRpc(err)) {
                                 primaryUnsupported = true
-                                markTranscriptMethodUnsupported(currentHostId, "openAgentWindowed")
+                                markTranscriptMethodUnsupported(currentHostId, "getAgentTranscriptWindow")
                             }
-                            android.util.Log.w("ChatRepository", "refreshActiveChat openAgentWindowed failed for $agentId: ${err.message}")
+                            android.util.Log.w("ChatRepository", "refreshActiveChat getAgentTranscriptWindow failed for $agentId: ${err.message}")
                         }
                         .getOrNull()
                 }
                 if (shouldFallbackTranscriptRpc(lastPrimaryErr, window, expectsHistory, primaryUnsupported)) {
                     val fallbackCalls = listOf<Pair<String, suspend () -> TranscriptWindowResponse>>(
-                        "getAgentTranscriptWindow" to { api.getAgentTranscriptWindow(agentId, limit = 80) },
+                        "openAgentWindowed" to { api.openAgentWindowed(agentId, limit = 80) },
                         "getAgentTranscriptTail" to { api.getAgentTranscriptTail(agentId, limit = 80) },
                         "getAgentTranscript" to { api.getAgentTranscript(agentId) }
                     )
@@ -4628,47 +4806,91 @@ class ChatRepository(
 
                 if (activeAgentId != agentId) return@withLock
                 val currentState = _chatState.value
-                val (mergedServer, mergedNextBeforeSeq) = mergeRefreshedTranscriptWindow(
-                    existingEntries = if (currentState.agentId == agentId) currentState.entries else emptyList(),
-                    freshWindowEntries = windowEntries,
-                    existingNextBeforeSeq = if (currentState.agentId == agentId) currentState.nextBeforeSeq else null,
-                    freshNextBeforeSeq = nextBeforeSeq
-                )
+                val outboxRows = runCatching { db.outboxDao().getOutboxForAgent(currentHostId, agentId) }.getOrDefault(emptyList())
+                val initialLocalStatus = computeOptimisticLocalStatus(_homeState.value.isOffline, eventStream.connectionState.value)
+                val existingIds: Set<String>
+                val merged: List<TranscriptEntry>
+                val mergedNextBeforeSeq: Long?
+                val applyRev: Long
+                val matchedOutboxToDelete: List<String>
+                synchronized(pendingEntriesLock) {
+                    val existingSnapshot = if (pendingTranscriptMap.isNotEmpty()) {
+                        pendingTranscriptMap.values.toList()
+                    } else if (currentState.agentId == agentId) {
+                        currentState.entries
+                    } else {
+                        emptyList()
+                    }
+                    existingIds = existingSnapshot.map { it.id }.toHashSet()
+                    val entryRevs = entryRevisionsByAgent[agentId]?.toMap().orEmpty()
+                    val removedRevs = removedRevisionsByAgent[agentId]?.toMap().orEmpty()
+                    val (mergedWindow, resolvedNextBefore) = mergeRefreshedTranscriptWindow(
+                        existingEntries = existingSnapshot,
+                        freshWindowEntries = windowEntries,
+                        existingNextBeforeSeq = if (currentState.agentId == agentId) currentState.nextBeforeSeq else null,
+                        freshNextBeforeSeq = nextBeforeSeq,
+                        fetchStartRevision = fetchStartRevision,
+                        entryRevisions = entryRevs,
+                        removedRevisions = removedRevs,
+                        inFlightNonces = inFlightSendNonces.toSet()
+                    )
+                    val (withOutbox, resolvedIdsToDelete) = mergeOutboxItemsInMemory(mergedWindow, outboxRows, initialLocalStatus)
+                    matchedOutboxToDelete = resolvedIdsToDelete
+                    merged = withOutbox
+                    mergedNextBeforeSeq = resolvedNextBefore
+                    pendingTranscriptMap.clear()
+                    merged.forEach { pendingTranscriptMap[it.id] = it }
+                    applyRev = transcriptRevision.incrementAndGet()
+                    pendingTranscriptDirty = false
+                }
+                if (matchedOutboxToDelete.isNotEmpty()) {
+                    scope.launch(Dispatchers.IO) {
+                        matchedOutboxToDelete.forEach { runCatching { db.outboxDao().deleteItem(it) } }
+                    }
+                }
                 val mergedThreadCounts = if (currentState.agentId == agentId && currentState.threadCounts.isNotEmpty()) {
                     currentState.threadCounts + threadCounts
                 } else {
                     threadCounts
                 }
-                val merged = mergeOutboxEntries(agentId, mergedServer)
-                synchronized(pendingEntriesLock) {
-                    pendingTranscriptMap.clear()
-                    merged.forEach { pendingTranscriptMap[it.id] = it }
-                }
-                val tail = windowEntries.takeLast(80)
-                val existingIds = if (currentState.agentId == agentId) currentState.entries.map { it.id }.toHashSet() else emptySet()
+                val tail = merged.filterNot { it.id.startsWith("local-") }.takeLast(80)
                 val hadNewEntries = merged.any { it.id !in existingIds }
                 val normalizedMerged = TranscriptNormalizer.normalizeTranscript(merged, threadCounts = mergedThreadCounts)
                 agentThreadCountsCache[agentId] = mergedThreadCounts
                 cacheTranscriptTail(agentId, tail, mergedThreadCounts, if (merged == tail) normalizedMerged else null)
 
-                _chatState.update { cur ->
-                    if (cur.agentId != agentId) return@update cur
-                    val unchanged = cur.entries == merged &&
-                        cur.threadCounts == mergedThreadCounts &&
-                        cur.nextBeforeSeq == mergedNextBeforeSeq &&
-                        cur.hasLoadedServerWindow
-                    if (unchanged) {
-                        cur
+                val shouldApplyState = synchronized(pendingEntriesLock) {
+                    if (activeAgentId != agentId || applyRev < latestAppliedChatStateRevision) {
+                        false
                     } else {
-                        cur.copy(
-                            entries = merged,
-                            normalizedItems = normalizedMerged,
-                            nextBeforeSeq = mergedNextBeforeSeq,
-                            threadCounts = mergedThreadCounts,
-                            isLoadingInitial = false,
-                            hasLoadedServerWindow = true
-                        )
+                        latestAppliedChatStateRevision = applyRev
+                        true
                     }
+                }
+                if (shouldApplyState) {
+                    _chatState.update { cur ->
+                        if (cur.agentId != agentId) return@update cur
+                        val unchanged = cur.entries == merged &&
+                            cur.threadCounts == mergedThreadCounts &&
+                            cur.nextBeforeSeq == mergedNextBeforeSeq &&
+                            cur.hasLoadedServerWindow
+                        if (unchanged) {
+                            cur
+                        } else {
+                            cur.copy(
+                                entries = merged,
+                                normalizedItems = normalizedMerged,
+                                nextBeforeSeq = mergedNextBeforeSeq,
+                                threadCounts = mergedThreadCounts,
+                                isLoadingInitial = false,
+                                hasLoadedServerWindow = true
+                            )
+                        }
+                    }
+                }
+                val shouldReflush = synchronized(pendingEntriesLock) { pendingTranscriptDirty && activeAgentId == agentId }
+                if (shouldReflush) {
+                    scheduleCoalesceFlush(agentId)
                 }
                 persistTranscriptTail(agentId, tail)
 
@@ -4905,6 +5127,7 @@ class ChatRepository(
                         }
                     }
                     is HostEvent.AgentsReplaced -> {
+                        val readAgentsToClear = ArrayList<String>()
                         val cleaned = ev.agents.map {
                             val sanitized = sanitizeAgentReadState(
                                 ag = it,
@@ -4913,20 +5136,26 @@ class ChatRepository(
                                 watermarks = localReadWatermarks
                             )
                             if (!sanitized.hasUnread && sanitized.unreadCount == 0 && sanitized.id !in explicitlyUnreadAgents) {
-                                ChatReadStateStore.update(context, currentHostId, sanitized.id) { pos ->
-                                    if (pos.unreadCount != 0) pos.copy(unreadCount = 0) else pos
-                                }
+                                readAgentsToClear.add(sanitized.id)
                             }
                             sanitized
                         }
-                        _homeState.update { it.copy(agents = cleaned, isOffline = false, isStaleSnapshot = false) }
+                        if (readAgentsToClear.isNotEmpty()) {
+                            ChatReadStateStore.updateBatch(context, currentHostId, readAgentsToClear) { _, pos ->
+                                if (pos.unreadCount != 0) pos.copy(unreadCount = 0) else pos
+                            }
+                        }
+                        _homeState.update { st ->
+                            if (st.agents == cleaned && !st.isOffline && !st.isStaleSnapshot) st
+                            else st.copy(agents = cleaned, isOffline = false, isStaleSnapshot = false)
+                        }
                         scheduleHomeSnapshotSave()
                         runCatching { dev.rokbot.app.live.LiveActivityManager.onAgentsSnapshot(context, cleaned) }
                         val curActiveId = activeAgentId
                         if (!curActiveId.isNullOrBlank()) {
                             val activeAg = cleaned.find { it.id == curActiveId }
-                            if (activeAg != null && isActiveChatTranscriptStale(activeAg, _chatState.value.entries)) {
-                                scope.launch { refreshActiveChat(curActiveId) }
+                            if (activeAg != null && isActiveChatTranscriptStale(activeAg, snapshotActiveEntries(curActiveId))) {
+                                scheduleAgentUpsertedStaleRefresh(curActiveId)
                             }
                         }
                     }
@@ -4953,6 +5182,9 @@ class ChatRepository(
                         }
                         _homeState.update { st ->
                             val idx = st.agents.indexOfFirst { it.id == sanitized.id }
+                            if (idx >= 0 && st.agents[idx] == sanitized && !st.isOffline) {
+                                return@update st
+                            }
                             val updated = if (idx >= 0) {
                                 st.agents.toMutableList().apply { set(idx, sanitized) }
                             } else {
@@ -4963,8 +5195,8 @@ class ChatRepository(
                         if (wasRunning && !sanitized.isRunning && currentActiveId == sanitized.id) {
                             clearSuggestionsDismissed(sanitized.id)
                         }
-                        if (currentActiveId == sanitized.id && isActiveChatTranscriptStale(sanitized, _chatState.value.entries)) {
-                            scope.launch { refreshActiveChat(sanitized.id) }
+                        if (currentActiveId == sanitized.id && isActiveChatTranscriptStale(sanitized, snapshotActiveEntries(sanitized.id))) {
+                            scheduleAgentUpsertedStaleRefresh(sanitized.id)
                         } else if (
                             currentActiveId != sanitized.id &&
                             (sanitized.hasUnread || sanitized.unreadCount > 0 || (sanitized.lastMessageAt ?: 0L) > 0L) &&
@@ -5058,7 +5290,8 @@ class ChatRepository(
                     }
                     is HostEvent.TranscriptUpdated -> {
                         if (activeAgentId == ev.agentId) {
-                            applyEntryToActiveTranscript(ev.entry, coalesce = true)
+                            val stillStreaming = ev.entry.isStreaming == true || ev.entry.streaming == true
+                            applyEntryToActiveTranscript(ev.entry, coalesce = stillStreaming)
                         } else if (!ev.entry.id.startsWith("local-")) {
                             val updatedTail = upsertCachedTranscriptEntry(
                                 existing = agentTranscriptCache[ev.agentId].orEmpty(),
@@ -5074,19 +5307,57 @@ class ChatRepository(
                         // Reasoning deltas are kept hidden from chat UI.
                     }
                     is HostEvent.TranscriptSnapshot -> {
-                        agentTranscriptCache[ev.agentId] = ev.entries.takeLast(80)
-                        scope.launch { persistTranscriptTail(ev.agentId, ev.entries.takeLast(80)) }
+                        val snapshotTail = ev.entries.takeLast(80)
+                        agentTranscriptCache[ev.agentId] = snapshotTail
+                        agentNormalizedCache.remove(ev.agentId)
+                        scope.launch { persistTranscriptTail(ev.agentId, snapshotTail) }
                         if (activeAgentId == ev.agentId) {
-                            val merged = mergeOutboxEntries(ev.agentId, ev.entries)
+                            val outboxRows = runCatching { db.outboxDao().getOutboxForAgent(currentHostId, ev.agentId) }.getOrDefault(emptyList())
+                            val initialLocalStatus = computeOptimisticLocalStatus(_homeState.value.isOffline, eventStream.connectionState.value)
+                            val merged: List<TranscriptEntry>
+                            val applyRev: Long
+                            val matchedOutboxToDelete: List<String>
                             synchronized(pendingEntriesLock) {
+                                val existingSnapshot = pendingTranscriptMap.values.toList()
+                                val entryRevs = entryRevisionsByAgent[ev.agentId]?.toMap().orEmpty()
+                                val removedRevs = removedRevisionsByAgent[ev.agentId]?.toMap().orEmpty()
+                                val (mergedWindow, _) = mergeRefreshedTranscriptWindow(
+                                    existingEntries = existingSnapshot,
+                                    freshWindowEntries = ev.entries,
+                                    existingNextBeforeSeq = null,
+                                    freshNextBeforeSeq = null,
+                                    fetchStartRevision = transcriptRevision.get(),
+                                    entryRevisions = entryRevs,
+                                    removedRevisions = removedRevs,
+                                    inFlightNonces = inFlightSendNonces.toSet()
+                                )
+                                val (withOutbox, resolvedIdsToDelete) = mergeOutboxItemsInMemory(mergedWindow, outboxRows, initialLocalStatus)
+                                matchedOutboxToDelete = resolvedIdsToDelete
+                                merged = withOutbox
                                 pendingTranscriptMap.clear()
                                 merged.forEach { pendingTranscriptMap[it.id] = it }
+                                applyRev = transcriptRevision.incrementAndGet()
+                                pendingTranscriptDirty = false
                             }
-                            _chatState.update {
-                                it.copy(
-                                    entries = merged,
-                                    normalizedItems = TranscriptNormalizer.normalizeTranscript(merged)
-                                )
+                            if (matchedOutboxToDelete.isNotEmpty()) {
+                                scope.launch(Dispatchers.IO) {
+                                    matchedOutboxToDelete.forEach { runCatching { db.outboxDao().deleteItem(it) } }
+                                }
+                            }
+                            val normalizedSnapshot = TranscriptNormalizer.normalizeTranscript(merged, threadCounts = _chatState.value.threadCounts)
+                            val shouldApply = synchronized(pendingEntriesLock) {
+                                if (activeAgentId != ev.agentId || applyRev < latestAppliedChatStateRevision) {
+                                    false
+                                } else {
+                                    latestAppliedChatStateRevision = applyRev
+                                    true
+                                }
+                            }
+                            if (shouldApply) {
+                                _chatState.update {
+                                    if (it.agentId != ev.agentId) it
+                                    else it.copy(entries = merged, normalizedItems = normalizedSnapshot)
+                                }
                             }
                         }
                     }
@@ -5122,11 +5393,14 @@ class ChatRepository(
                     }
                     is HostEvent.TaskProgressUpdated -> {
                         _homeState.update { st ->
-                            st.copy(
-                                agents = st.agents.map {
-                                    if (it.id == ev.agentId) it.copy(activeProgress = ev.progress) else it
-                                }
-                            )
+                            val idx = st.agents.indexOfFirst { it.id == ev.agentId }
+                            if (idx < 0 || st.agents[idx].activeProgress == ev.progress) {
+                                return@update st
+                            }
+                            val updated = st.agents.toMutableList().apply {
+                                set(idx, st.agents[idx].copy(activeProgress = ev.progress))
+                            }
+                            st.copy(agents = updated)
                         }
                         runCatching { dev.rokbot.app.live.LiveActivityManager.onTaskProgress(context, ev.agentId, ev.progress) }
                         scheduleHomeSnapshotSave()
@@ -5190,7 +5464,74 @@ class ChatRepository(
         }
     }
 
+    private fun recordEntryRevisionLocked(agentId: String, entryId: String): Long {
+        val rev = transcriptRevision.incrementAndGet()
+        if (agentId.isNotBlank() && entryId.isNotBlank()) {
+            val map = entryRevisionsByAgent.getOrPut(agentId) { HashMap() }
+            map[entryId] = rev
+            if (map.size > 512) {
+                val oldestKey = map.entries.minByOrNull { it.value }?.key
+                if (oldestKey != null) map.remove(oldestKey)
+            }
+            removedRevisionsByAgent[agentId]?.remove(entryId)
+        }
+        return rev
+    }
+
+    private fun recordRemovedRevisionsLocked(agentId: String, entryIds: Collection<String>): Long {
+        val rev = transcriptRevision.incrementAndGet()
+        if (agentId.isNotBlank() && entryIds.isNotEmpty()) {
+            val map = removedRevisionsByAgent.getOrPut(agentId) { LinkedHashMap() }
+            for (id in entryIds) {
+                if (id.isBlank()) continue
+                map.remove(id)
+                map[id] = rev
+                while (map.size > 256) {
+                    val oldest = map.entries.firstOrNull()?.key ?: break
+                    map.remove(oldest)
+                }
+                entryRevisionsByAgent[agentId]?.remove(id)
+            }
+        }
+        return rev
+    }
+
+    private fun clearAgentRevisionsLocked(agentId: String) {
+        entryRevisionsByAgent.remove(agentId)
+        removedRevisionsByAgent.remove(agentId)
+    }
+
+    private fun clearAllRevisionsLocked() {
+        entryRevisionsByAgent.clear()
+        removedRevisionsByAgent.clear()
+        latestAppliedChatStateRevision = 0L
+        pendingTranscriptDirty = false
+    }
+
+    private fun snapshotActiveEntries(agentId: String): List<TranscriptEntry> {
+        synchronized(pendingEntriesLock) {
+            if (activeAgentId == agentId && pendingTranscriptMap.isNotEmpty()) {
+                return pendingTranscriptMap.values.toList()
+            }
+        }
+        return _chatState.value.let { if (it.agentId == agentId) it.entries else emptyList() }
+    }
+
+    private fun scheduleAgentUpsertedStaleRefresh(agentId: String) {
+        agentUpsertedStaleRefreshJob?.cancel()
+        val expectedEpoch = sessionEpoch.get()
+        agentUpsertedStaleRefreshJob = scope.launch(Dispatchers.IO) {
+            delay(250L)
+            if (expectedEpoch != sessionEpoch.get() || activeAgentId != agentId || !Storage.isPaired(context)) return@launch
+            val latestAgent = _homeState.value.agents.find { it.id == agentId } ?: return@launch
+            if (isActiveChatTranscriptStale(latestAgent, snapshotActiveEntries(agentId))) {
+                refreshActiveChat(agentId)
+            }
+        }
+    }
+
     private fun applyEntryToActiveTranscript(entry: TranscriptEntry, coalesce: Boolean) {
+        val agentId = activeAgentId ?: return
         synchronized(pendingEntriesLock) {
             // Reconcile optimistic voice-call receipt by callId
             val incomingCallId = entry.call?.callId?.takeIf { it.isNotBlank() }
@@ -5208,13 +5549,16 @@ class ChatRepository(
                     .map { it.key }
                 localKeys.forEach { pendingTranscriptMap.remove(it) }
                 scope.launch {
-                    val outbox = db.outboxDao().getOutboxForAgent(currentHostId, activeAgentId.orEmpty())
+                    val outbox = db.outboxDao().getOutboxForAgent(currentHostId, agentId)
                     outbox.filter { it.clientNonce == nonce }.forEach { db.outboxDao().deleteItem(it.id) }
                 }
             }
             pendingTranscriptMap[entry.id] = entry
+            recordEntryRevisionLocked(agentId, entry.id)
+            if (coalesce) {
+                pendingTranscriptDirty = true
+            }
         }
-        val agentId = activeAgentId ?: return
         if (coalesce) {
             scheduleCoalesceFlush(agentId)
         } else {
@@ -5234,9 +5578,12 @@ class ChatRepository(
     private fun flushTranscriptState(agentId: String) {
         if (activeAgentId != agentId) return
         val startNs = System.nanoTime()
+        val snapshotRev: Long
         val list: List<TranscriptEntry>
         synchronized(pendingEntriesLock) {
-            list = pendingTranscriptMap.values.sortedBy { it.seq }
+            snapshotRev = transcriptRevision.get()
+            list = sortTranscriptEntries(pendingTranscriptMap.values)
+            pendingTranscriptDirty = false
         }
         val currentSession = _chatState.value
         val counts = currentSession.threadCounts
@@ -5246,39 +5593,62 @@ class ChatRepository(
         val tail = list.filterNot { it.id.startsWith("local-") }.takeLast(80)
         val hasStreamingTail = tail.any { it.isStreaming == true || it.streaming == true }
         val reusableNormalized = if (tail.size == list.size) normalized else null
-        cacheTranscriptTail(
-            agentId = agentId,
-            tail = tail,
-            threadCounts = counts,
-            normalized = reusableNormalized,
-            skipNormalize = hasStreamingTail && reusableNormalized == null
-        )
-        if (hasStreamingTail) {
-            scheduleTailPersist(agentId, tail)
+        val shouldApply = synchronized(pendingEntriesLock) {
+            if (activeAgentId != agentId || snapshotRev < latestAppliedChatStateRevision) {
+                false
+            } else {
+                latestAppliedChatStateRevision = snapshotRev
+                true
+            }
         }
-        _chatState.update {
-            it.copy(
-                entries = list,
-                normalizedItems = normalized
+        if (shouldApply) {
+            cacheTranscriptTail(
+                agentId = agentId,
+                tail = tail,
+                threadCounts = counts,
+                normalized = reusableNormalized,
+                skipNormalize = hasStreamingTail && reusableNormalized == null
             )
+            if (hasStreamingTail) {
+                scheduleTailPersist(agentId, tail)
+            }
+            _chatState.update {
+                if (it.agentId != agentId) it
+                else it.copy(
+                    entries = list,
+                    normalizedItems = normalized
+                )
+            }
         }
         val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
         streamFlushPacer.recordFlushDuration(elapsedMs)
+        val needsReflush = synchronized(pendingEntriesLock) { pendingTranscriptDirty && activeAgentId == agentId }
+        if (needsReflush) {
+            scheduleCoalesceFlush(agentId)
+        }
     }
 
     private fun upsertLocalEntry(entry: TranscriptEntry) {
+        val agentId = activeAgentId
         synchronized(pendingEntriesLock) {
             pendingTranscriptMap[entry.id] = entry
+            if (!agentId.isNullOrBlank()) {
+                recordEntryRevisionLocked(agentId, entry.id)
+            }
         }
-        activeAgentId?.let { flushTranscriptState(it) }
+        agentId?.let { flushTranscriptState(it) }
     }
 
     private fun removeEntriesLocally(ids: List<String>) {
         val set = ids.toSet()
+        val agentId = activeAgentId
         synchronized(pendingEntriesLock) {
             set.forEach { pendingTranscriptMap.remove(it) }
+            if (!agentId.isNullOrBlank()) {
+                recordRemovedRevisionsLocked(agentId, set)
+            }
         }
-        activeAgentId?.let { flushTranscriptState(it) }
+        agentId?.let { flushTranscriptState(it) }
     }
 
     private suspend fun persistTranscriptTail(agentId: String, tail: List<TranscriptEntry>) {
@@ -5301,6 +5671,7 @@ class ChatRepository(
         }
         agentTranscriptCache.remove(agentId)
         agentNormalizedCache.remove(agentId)
+        synchronized(pendingEntriesLock) { clearAgentRevisionsLocked(agentId) }
         ChatReadStateStore.remove(context, currentHostId, agentId)
         val key = HostKeyHelper.scopedKey(currentHostId, agentId)
         db.draftDao().deleteDraft(key)
@@ -5379,32 +5750,75 @@ internal fun reconcileHostSettingsNotifications(
     settings
 }
 
+internal fun sortTranscriptEntries(entries: Collection<TranscriptEntry>): List<TranscriptEntry> =
+    entries.sortedWith(
+        compareBy<TranscriptEntry> { if (it.seq > 0L) it.seq else Long.MAX_VALUE }
+            .thenBy { it.effectiveTimestampMs }
+    )
+
 internal fun mergeRefreshedTranscriptWindow(
     existingEntries: List<TranscriptEntry>,
     freshWindowEntries: List<TranscriptEntry>,
     existingNextBeforeSeq: Long?,
-    freshNextBeforeSeq: Long?
+    freshNextBeforeSeq: Long?,
+    fetchStartRevision: Long = Long.MAX_VALUE,
+    entryRevisions: Map<String, Long> = emptyMap(),
+    removedRevisions: Map<String, Long> = emptyMap(),
+    inFlightNonces: Set<String> = emptySet()
 ): Pair<List<TranscriptEntry>, Long?> {
-    val existingServer = existingEntries.filterNot { it.id.startsWith("local-") }
-    if (freshWindowEntries.isEmpty() || existingServer.isEmpty()) {
-        return freshWindowEntries to freshNextBeforeSeq
+    val filteredFresh = freshWindowEntries.filter { (removedRevisions[it.id] ?: 0L) <= fetchStartRevision }
+    val (existingLocal, existingServer) = existingEntries.partition { it.id.startsWith("local-") }
+    val existingServerById = existingServer.associateBy { it.id }
+    val reconciledFresh = filteredFresh.map { fresh ->
+        val existing = existingServerById[fresh.id]
+        if (existing != null && (entryRevisions[fresh.id] ?: 0L) > fetchStartRevision) {
+            val existingStreaming = existing.isStreaming == true || existing.streaming == true
+            val freshFinalized = fresh.isStreaming != true && fresh.streaming != true
+            if (existingStreaming && freshFinalized) fresh else existing
+        } else {
+            fresh
+        }
     }
-    val freshIds = freshWindowEntries.map { it.id }.toHashSet()
-    val freshFirstSeq = freshWindowEntries.first().seq
-    val existingLastSeq = existingServer.last().seq
-    val overlaps = existingServer.any { it.id in freshIds } ||
-        (freshFirstSeq > 0L && existingLastSeq >= freshFirstSeq)
-    if (!overlaps) {
-        return freshWindowEntries to freshNextBeforeSeq
-    }
-    val olderPrefix = existingServer.filter {
-        it.id !in freshIds && (freshFirstSeq <= 0L || it.seq < freshFirstSeq)
-    }
-    return if (olderPrefix.isNotEmpty()) {
-        (olderPrefix + freshWindowEntries) to existingNextBeforeSeq
+    val freshIds = filteredFresh.map { it.id }.toHashSet()
+    val freshFirstSeq = filteredFresh.firstOrNull()?.seq ?: 0L
+    val existingLastSeq = existingServer.lastOrNull()?.seq ?: 0L
+    val overlaps = filteredFresh.isNotEmpty() && existingServer.isNotEmpty() && (
+        existingServer.any { it.id in freshIds } ||
+            (freshFirstSeq > 0L && existingLastSeq >= freshFirstSeq)
+        )
+    val olderPrefix = if (overlaps) {
+        existingServer.filter {
+            it.id !in freshIds && (freshFirstSeq <= 0L || it.seq < freshFirstSeq)
+        }
     } else {
-        freshWindowEntries to freshNextBeforeSeq
+        emptyList()
     }
+    val newerFromSse = existingServer.filter {
+        it.id !in freshIds && (entryRevisions[it.id] ?: 0L) > fetchStartRevision
+    }
+    val mergedServerMap = LinkedHashMap<String, TranscriptEntry>()
+    for (entry in olderPrefix) mergedServerMap[entry.id] = entry
+    for (entry in reconciledFresh) mergedServerMap[entry.id] = entry
+    for (entry in newerFromSse) mergedServerMap[entry.id] = entry
+    val mergedServer = sortTranscriptEntries(mergedServerMap.values)
+
+    val serverNonces = mergedServer.mapNotNull { it.clientNonce?.takeIf(String::isNotBlank) }.toHashSet()
+    val serverCallIds = mergedServer.mapNotNull { it.call?.callId?.takeIf(String::isNotBlank) }.toHashSet()
+    val preservedLocal = existingLocal.filter { local ->
+        val nonceUnreconciled = local.clientNonce.isNullOrBlank() || local.clientNonce !in serverNonces
+        val callUnreconciled = !local.id.startsWith("local-vcall-") ||
+            local.call?.callId.isNullOrBlank() ||
+            local.call?.callId !in serverCallIds
+        val liveLocal = (entryRevisions[local.id] ?: 0L) > fetchStartRevision ||
+            (!local.clientNonce.isNullOrBlank() && local.clientNonce in inFlightNonces)
+        nonceUnreconciled && callUnreconciled && liveLocal
+    }
+    val finalMap = LinkedHashMap<String, TranscriptEntry>()
+    for (entry in mergedServer) finalMap[entry.id] = entry
+    for (entry in preservedLocal) finalMap[entry.id] = entry
+    val finalList = sortTranscriptEntries(finalMap.values)
+    val nextBefore = if (olderPrefix.isNotEmpty()) existingNextBeforeSeq else freshNextBeforeSeq
+    return finalList to nextBefore
 }
 
 internal fun upsertCachedTranscriptEntry(

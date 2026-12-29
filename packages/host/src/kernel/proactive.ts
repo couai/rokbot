@@ -41,6 +41,41 @@ export function resolveEffectiveProactiveCallEnabled(
   return Boolean(defaults.proactiveCallEnabled);
 }
 
+/**
+ * Resolves whether an individual Bot is allowed to call the user during an interactive 1:1 chat session.
+ * Allowed by default (`'inherit'` or `'on'`) unless explicitly opted out per-bot (`'off'`).
+ * Group chats never initiate voice calls.
+ */
+export function resolveEffectiveSessionCallEnabled(
+  db: HostDatabase,
+  agentId: string,
+  _ownerUserId?: string,
+): boolean {
+  const ag = db.getAgentRecord(agentId);
+  if (!ag || ag.isGroup) return false;
+  const row = db.db
+    .prepare('SELECT proactive_call_mode FROM proactive_configs WHERE agent_id = ?')
+    .get(agentId) as { proactive_call_mode?: string | null } | undefined;
+  const mode = String(row?.proactive_call_mode ?? 'inherit').trim().toLowerCase();
+  return mode !== 'off';
+}
+
+/**
+ * Resolves whether `CallUser` is permitted for the given turn kind.
+ * Unsolicited background/proactive turns require explicit opt-in via `resolveEffectiveProactiveCallEnabled`;
+ * interactive 1:1 chat turns allow calling by default unless the bot is set to `'off'`.
+ */
+export function isCallUserPermitted(
+  db: HostDatabase,
+  agentId: string,
+  ownerUserId?: string,
+  opts?: { proactiveTurn?: boolean },
+): boolean {
+  return opts?.proactiveTurn
+    ? resolveEffectiveProactiveCallEnabled(db, agentId, ownerUserId)
+    : resolveEffectiveSessionCallEnabled(db, agentId, ownerUserId);
+}
+
 export interface ProactiveDegradationState {
   tier: 'active' | 'backed_off' | 'dormant';
   unansweredCount: number;

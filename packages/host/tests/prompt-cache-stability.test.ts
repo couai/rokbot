@@ -1,13 +1,20 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { REBUILD_MAX_STALE_IMAGES } from '../src/kernel/engine/context-cache-tracker.js';
+import { PrefixContinuityTracker } from '../benchmarks/mock-llm-server.js';
+import { createAnthropicProvider } from '../src/kernel/providers/anthropic.js';
+import { computeCodexSessionId, computeCohortPromptCacheKey } from '../src/kernel/providers/canonical-json.js';
 import { createOpenAiChatProvider } from '../src/kernel/providers/openai-chat.js';
 import { createOpenAiResponsesProvider } from '../src/kernel/providers/openai-responses.js';
 import type { StreamEvent } from '../src/kernel/providers/types.js';
+import { planContext, turnReminder } from '../src/kernel/context-planner.js';
+import { TOOL_SCREENSHOT_OBSERVATION_PREFIX } from '../src/kernel/engine/image-context.js';
 import { normalizeVoiceSidecarMessages } from '../src/kernel/voice-tools.js';
+import { truncateWorkerMessagesForPersistence } from '../src/kernel/worker/lifecycle.js';
 import { createHostServer, type HostServer } from '../src/server/app.js';
 
 interface RecordedChatBody {
@@ -25,6 +32,7 @@ interface RecordedChatBody {
 function startMockOpenAiChatServer(
   handler: (body: RecordedChatBody, callIndex: number) => {
     text?: string;
+    reasoning?: string;
     toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
   },
 ) {
@@ -43,6 +51,11 @@ function startMockOpenAiChatServer(
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
       });
+      if (out.reasoning) {
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: out.reasoning }, finish_reason: null }] })}\n\n`,
+        );
+      }
       if (out.text) {
         res.write(
           `data: ${JSON.stringify({ choices: [{ delta: { content: out.text }, finish_reason: null }] })}\n\n`,
@@ -437,8 +450,15 @@ describe('prompt cache stability', () => {
     for (let i = 0; i < turn1Step2.messages.length; i++) {
       expect(JSON.stringify(turn2.messages[i])).toBe(JSON.stringify(turn1Step2.messages[i]));
     }
-    expect(String(turn2.messages[3]!.content)).toContain(bigPayload);
-    expect(String(turn2.messages[1]!.content)).toContain('[Local time:');
+    const firstUserIdx = turn2.messages.findIndex((m) => m.role === 'user');
+    expect(firstUserIdx).toBeGreaterThanOrEqual(1);
+    expect(String(turn2.messages[firstUserIdx]!.content)).toContain('[Local time:');
+    expect(String(turn2.messages[firstUserIdx + 2]!.content)).toContain(bigPayload);
+    // Volatile per-task sections move into the leading <system-reminder> inside messages[1] (role: 'user'), keeping messages[0] pure and tools cache intact.
+    expect(turn2.messages[1]!.role).toBe('user');
+    expect(String(turn2.messages[1]!.content)).toContain('<system-reminder>');
+    expect(String(turn2.messages[0]!.content)).not.toContain('Local date:');
+    expect(String(turn2.messages[0]!.content)).not.toContain('Mode: Direct Message');
 
     // Hidden automation turns separated by > 1s keep identical system prompt & automation prompt prefix.
     const autoPrompt = 'Check monitored feed and report changes only.';
@@ -450,11 +470,16 @@ describe('prompt cache stability', () => {
 
     const auto1 = mockLlm.bodies[3]!;
     const auto2 = mockLlm.bodies[4]!;
+    expect(auto1.messages[0]).toEqual(turn2.messages[0]);
+    expect(auto1.messages.slice(0, turn2.messages.length)).toEqual(turn2.messages);
+    expect(auto1.tools).toEqual(turn2.tools);
     expect(auto2.messages[0]).toEqual(auto1.messages[0]);
     const auto1Last = String(auto1.messages.at(-1)?.content ?? '');
     const auto2Last = String(auto2.messages.at(-1)?.content ?? '');
     expect(auto1Last.startsWith(autoPrompt)).toBe(true);
     expect(auto2Last.startsWith(autoPrompt)).toBe(true);
+    expect(auto1Last).toContain('<system-reminder>');
+    expect(auto1Last).toContain('Automation execution contract');
     expect(auto1Last).toContain('[Current local time:');
     expect(auto2Last).toContain('[Current local time:');
     expect(auto1Last).not.toBe(auto2Last);
@@ -473,6 +498,21 @@ describe('prompt cache stability', () => {
     }
     expect(String(voice1.messages.at(-1)?.content ?? '')).toContain('Current local time:');
     expect(String(voice2.messages.at(-1)?.content ?? '')).toContain('Current local time:');
+
+    // Interactive turn after hidden cron turns reuses turn2's exact prefix with zero rebuild and zero cron prompt leak.
+    server.db.appendTranscriptEntry('main', {
+      kind: 'message',
+      id: 'user-turn-after-cron',
+      role: 'user',
+      content: 'Back to interactive chat',
+      timestampMs: Date.now(),
+    });
+    server.kernel.runFollowUpTurn('main', admin.id, 'Back to interactive chat');
+    await server.kernel.drainAgent('main');
+    const afterCron = mockLlm.bodies[7]!;
+    expect(server.kernel.inspectContext('main').promptCache?.rebuildReason).toBe('none');
+    expect(afterCron.messages.slice(0, turn2.messages.length)).toEqual(turn2.messages);
+    expect(JSON.stringify(afterCron.messages)).not.toContain(autoPrompt);
 
     // Compaction / invalidation clears the cached prefix cleanly without throwing.
     const cacheMap = (server.kernel as unknown as { sentPrefixStates: Map<string, unknown> }).sentPrefixStates;
@@ -731,9 +771,9 @@ describe('prompt cache stability', () => {
     const turn2 = mockLlm.bodies[1]!;
 
     expect(String(turn2.messages[0]!.content)).toBe(pinnedSys);
-    const deltaMsg = turn2.messages.find(
-      (m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('<system-reminder>'),
-    );
+    const deltaMsg = turn2.messages
+      .slice(2)
+      .find((m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('<system-reminder>'));
     expect(deltaMsg).toBeDefined();
     expect(String(deltaMsg!.content)).toContain('PhoenixCache');
     expect(String(deltaMsg!.content)).toContain('Prefer concise review summaries.');
@@ -864,6 +904,11 @@ describe('prompt cache stability', () => {
     expect(captured[0]!.headers['x-client-request-id']).toBeTruthy();
     expect(captured[0]!.headers['accept']).toBe('text/event-stream');
     expect(captured[0]!.headers['x-codex-turn-state']).toBeUndefined();
+    expect(captured[0]!.body.instructions).toBe('');
+    expect(captured[0]!.body.input).toEqual([
+      { type: 'message', role: 'developer', content: 'Codex system prompt' },
+      { type: 'message', role: 'user', content: 'Turn 1' },
+    ]);
 
     // Call 1: fresh provider instance with SAME credentials -> must replay sticky x-codex-turn-state.
     const provA2 = createOpenAiResponsesProvider(
@@ -950,5 +995,1077 @@ describe('prompt cache stability', () => {
     await collectEvents(relayProv.stream(reqBase));
     expect(relayCaptured[0]!['session-id']).toBeTruthy();
     expect(relayCaptured[0]!['session_id']).toBeUndefined();
+  });
+
+  it('uses default developer message for Codex OAuth without system prompt and leaves API-key routes on top-level instructions', async () => {
+    const captured: Array<Record<string, unknown>> = [];
+    const fakeFetch = (async (_url: string | URL, init?: RequestInit) => {
+      captured.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      return new Response(
+        'event: response.completed\ndata: {"type":"response.completed","response":{"output":[],"usage":{"input_tokens":10,"output_tokens":2}}}\n\n',
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+    }) as typeof fetch;
+
+    const codexProv = createOpenAiResponsesProvider(
+      {
+        id: 'prov-codex-empty-sys',
+        name: 'ChatGPT OAuth',
+        apiFormat: 'openai-responses',
+        baseUrl: 'https://chatgpt.com/backend-api/codex',
+        apiKey: 'tok-acct-empty',
+        authMode: 'oauth',
+        headers: { 'chatgpt-account-id': 'acct-empty' },
+      },
+      fakeFetch,
+    );
+    await collectEvents(
+      codexProv.stream({
+        model: 'gpt-6.3-astra',
+        promptCache: true,
+        metadata: { agentId: 'conv-codex-empty', botId: 'bot-1' },
+        messages: [{ role: 'user', content: 'Hello without system prompt' }],
+      }),
+    );
+    expect(captured[0]!.instructions).toBe('');
+    expect(captured[0]!.input).toEqual([
+      { type: 'message', role: 'developer', content: 'You are a helpful AI assistant.' },
+      { type: 'message', role: 'user', content: 'Hello without system prompt' },
+    ]);
+
+    const apiKeyProv = createOpenAiResponsesProvider(
+      {
+        id: 'prov-openai-apikey',
+        name: 'OpenAI API Key',
+        apiFormat: 'openai-responses',
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: 'sk-standard',
+      },
+      fakeFetch,
+    );
+    await collectEvents(
+      apiKeyProv.stream({
+        model: 'gpt-4.1',
+        promptCache: true,
+        metadata: { agentId: 'conv-std-1', botId: 'bot-1' },
+        messages: [
+          { role: 'system', content: 'Standard system prompt' },
+          { role: 'user', content: 'Hello standard' },
+        ],
+      }),
+    );
+    expect(captured[1]!.instructions).toBe('Standard system prompt');
+    expect(captured[1]!.input).toEqual([
+      { type: 'message', role: 'user', content: 'Hello standard' },
+    ]);
+  });
+
+  it('handles Codex OAuth developer-message edge cases (whitespace, multi-system, retries, cache key, fork, mock-llm-server parity)', async () => {
+    const captured: Array<{ headers: Record<string, string>; body: Record<string, unknown> }> = [];
+    let failFirstWithBadParam = false;
+
+    const fakeFetch = (async (_url: string | URL, init?: RequestInit) => {
+      const hdrs: Record<string, string> = {};
+      for (const [k, v] of Object.entries((init?.headers ?? {}) as Record<string, string>)) {
+        hdrs[k.toLowerCase()] = v;
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      captured.push({ headers: hdrs, body });
+      if (failFirstWithBadParam) {
+        failFirstWithBadParam = false;
+        return new Response(
+          JSON.stringify({ error: { message: 'Unknown parameter: prompt_cache_key', param: 'prompt_cache_key' } }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(
+        'event: response.completed\ndata: {"type":"response.completed","response":{"output":[],"usage":{"input_tokens":100,"output_tokens":5,"input_tokens_details":{"cached_tokens":95}}}}\n\n',
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+    }) as typeof fetch;
+
+    const codexProv = createOpenAiResponsesProvider(
+      {
+        id: 'prov-codex-edge',
+        name: 'ChatGPT OAuth',
+        apiFormat: 'openai-responses',
+        baseUrl: 'https://chatgpt.com/backend-api/codex',
+        apiKey: 'tok-edge',
+        authMode: 'oauth',
+        headers: { 'chatgpt-account-id': 'acct-edge' },
+      },
+      fakeFetch,
+    );
+
+    // 1. Whitespace-only system prompt falls back to default developer message.
+    await collectEvents(
+      codexProv.stream({
+        model: 'gpt-6.3-astra',
+        promptCache: true,
+        metadata: { agentId: 'conv-ws', botId: 'bot-1' },
+        messages: [
+          { role: 'system', content: '   \n\t  ' },
+          { role: 'user', content: 'Hi' },
+        ],
+      }),
+    );
+    expect(captured[0]!.body.instructions).toBe('');
+    expect(captured[0]!.body.input).toEqual([
+      { type: 'message', role: 'developer', content: 'You are a helpful AI assistant.' },
+      { type: 'message', role: 'user', content: 'Hi' },
+    ]);
+
+    // 2. Empty system prompt also falls back cleanly.
+    await collectEvents(
+      codexProv.stream({
+        model: 'gpt-6.3-astra',
+        promptCache: true,
+        metadata: { agentId: 'conv-empty-str', botId: 'bot-1' },
+        messages: [
+          { role: 'system', content: '' },
+          { role: 'user', content: 'Hi' },
+        ],
+      }),
+    );
+    expect(captured[1]!.body.instructions).toBe('');
+    expect(captured[1]!.body.input).toEqual([
+      { type: 'message', role: 'developer', content: 'You are a helpful AI assistant.' },
+      { type: 'message', role: 'user', content: 'Hi' },
+    ]);
+
+    // 3. Multiple system messages (including mid-conversation) merge into one leading developer message.
+    const multiSysIdx = captured.length;
+    await collectEvents(
+      codexProv.stream({
+        model: 'gpt-6.3-astra',
+        promptCache: true,
+        messages: [
+          { role: 'system', content: 'Sys A' },
+          { role: 'user', content: 'First user' },
+          { role: 'assistant', content: 'Ack' },
+          { role: 'system', content: 'Sys B' },
+          { role: 'user', content: 'Second user' },
+        ],
+      }),
+    );
+    const multiBody = captured[multiSysIdx]!.body;
+    expect(multiBody.instructions).toBe('');
+    expect(multiBody.input).toEqual([
+      { type: 'message', role: 'developer', content: 'Sys A\n\nSys B' },
+      { type: 'message', role: 'user', content: 'First user' },
+      { type: 'message', role: 'assistant', content: 'Ack' },
+      { type: 'message', role: 'user', content: 'Second user' },
+    ]);
+    // Without metadata.agentId, firstUser must skip the leading developer message and hash raw merged instructions.
+    expect(multiBody.prompt_cache_key).toBe(
+      computeCodexSessionId('gpt-6.3-astra', 'Sys A\n\nSys B', 'First user'),
+    );
+
+    // 4. Pre-stream retry inside buildPayload() must NOT duplicate the leading developer message.
+    const retryStart = captured.length;
+    failFirstWithBadParam = true;
+    await collectEvents(
+      codexProv.stream({
+        model: 'gpt-6.3-astra',
+        promptCache: true,
+        metadata: { agentId: 'conv-retry', botId: 'bot-1' },
+        messages: [
+          { role: 'system', content: 'Retry sys' },
+          { role: 'user', content: 'Retry user' },
+        ],
+      }),
+    );
+    expect(captured.length).toBe(retryStart + 2);
+    for (const attempt of [captured[retryStart]!, captured[retryStart + 1]!]) {
+      expect(attempt.body.instructions).toBe('');
+      const inp = attempt.body.input as Array<Record<string, unknown>>;
+      expect(inp.filter((item) => item.role === 'developer')).toHaveLength(1);
+      expect(inp[0]).toEqual({ type: 'message', role: 'developer', content: 'Retry sys' });
+    }
+    expect(captured[retryStart + 1]!.body.prompt_cache_key).toBeUndefined();
+
+    // 5. Forked subagent with forkShareParentCache shares parent cache key & leading developer message.
+    const parentStart = captured.length;
+    const dmSystem = 'Mode: Direct Message with Tester (`bot-1`)\nYou are a helpful assistant.';
+    await collectEvents(
+      codexProv.stream({
+        model: 'gpt-6.3-astra',
+        promptCache: true,
+        metadata: { agentId: 'conv-fork', botId: 'bot-1' },
+        messages: [
+          { role: 'system', content: dmSystem },
+          { role: 'user', content: 'Parent turn 1' },
+        ],
+      }),
+    );
+    await collectEvents(
+      codexProv.stream({
+        model: 'gpt-6.3-astra',
+        promptCache: true,
+        metadata: {
+          agentId: 'conv-fork',
+          botId: 'bot-1',
+          subagentId: 'sub-fork-1',
+          subagentType: 'generalPurpose',
+          forkShareParentCache: true,
+        },
+        messages: [
+          { role: 'system', content: dmSystem },
+          { role: 'user', content: 'Parent turn 1' },
+          { role: 'assistant', content: 'Working' },
+          { role: 'user', content: 'Forked task' },
+        ],
+      }),
+    );
+    const parentReq = captured[parentStart]!;
+    const forkReq = captured[parentStart + 1]!;
+    expect(forkReq.body.prompt_cache_key).toBe(parentReq.body.prompt_cache_key);
+    expect(forkReq.headers['session-id']).toBe(parentReq.headers['session-id']);
+    expect(forkReq.headers['x-openai-subagent']).toBeUndefined();
+    expect((forkReq.body.input as Array<Record<string, unknown>>)[0]).toEqual(
+      (parentReq.body.input as Array<Record<string, unknown>>)[0],
+    );
+
+    // 6. mock-llm-server PrefixContinuityTracker handles instructions: "" + leading developer message.
+    const tracker = new PrefixContinuityTracker();
+    const t1 = tracker.record(
+      '/backend-api/codex/responses',
+      {
+        model: 'gpt-6.3-astra',
+        instructions: '',
+        input: parentReq.body.input as unknown[],
+      },
+      { statusCode: 200, latencyMs: 5 },
+    );
+    const t2 = tracker.record(
+      '/backend-api/codex/responses',
+      {
+        model: 'gpt-6.3-astra',
+        instructions: '',
+        input: forkReq.body.input as unknown[],
+      },
+      { statusCode: 200, latencyMs: 5 },
+    );
+    expect(t1.cacheKey).toBe('default:bot:bot-1');
+    expect(t1.systemDigest).not.toBe('none');
+    expect(t1.systemPromptChars).toBe(dmSystem.length);
+    expect(t1.rawSystemPrompt).toBe(dmSystem);
+    expect(t2.cacheKey).toBe('default:bot:bot-1');
+    expect(t2.breakReason).toBe('warm_append');
+    expect(t2.matchedPrefixMessages).toBe(2);
+    expect(t2.cacheHitRatio).toBeGreaterThan(0);
+
+    // 7. Non-OAuth provider pointing at /backend-api/codex stays on top-level instructions.
+    const nonOAuthIdx = captured.length;
+    const codexApiKeyProv = createOpenAiResponsesProvider(
+      {
+        id: 'prov-codex-apikey',
+        name: 'Codex Relay',
+        apiFormat: 'openai-responses',
+        baseUrl: 'https://relay.example.com/backend-api/codex',
+        apiKey: 'sk-relay-codex',
+      },
+      fakeFetch,
+    );
+    await collectEvents(
+      codexApiKeyProv.stream({
+        model: 'gpt-6.3-astra',
+        promptCache: true,
+        metadata: { agentId: 'conv-non-oauth', botId: 'bot-1' },
+        messages: [
+          { role: 'system', content: 'Relay sys' },
+          { role: 'user', content: 'Hi relay' },
+        ],
+      }),
+    );
+    expect(captured[nonOAuthIdx]!.body.instructions).toBe('Relay sys');
+    expect(captured[nonOAuthIdx]!.body.input).toEqual([
+      { type: 'message', role: 'user', content: 'Hi relay' },
+    ]);
+  });
+
+  it('keeps messages[0] byte-identical across tasks with distinct agentId, wsRoot, hostname, and roster while retaining volatile context in messages[1]', async () => {
+    const tmpA = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-xtask-a-'));
+    const tmpB = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-xtask-b-'));
+    const wsA = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-ws-a-'));
+    const wsB = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-ws-b-'));
+    const serverA = createHostServer({
+      dataDir: tmpA, port: 0, forceDemoLlm: true, boxMode: 'host', hostBoxGuiEnabled: false,
+      hostBoxWorkspaceDir: wsA, hostBoxWorkspaceIsolation: 'per-bot', hostBoxFullFs: false,
+    });
+    const serverB = createHostServer({
+      dataDir: tmpB, port: 0, forceDemoLlm: true, boxMode: 'host', hostBoxGuiEnabled: false,
+      hostBoxWorkspaceDir: wsB, hostBoxWorkspaceIsolation: 'per-bot', hostBoxFullFs: false,
+    });
+    cleanups.push(async () => {
+      await serverA.stop();
+      await serverB.stop();
+      fs.rmSync(tmpA, { recursive: true, force: true });
+      fs.rmSync(tmpB, { recursive: true, force: true });
+      fs.rmSync(wsA, { recursive: true, force: true });
+      fs.rmSync(wsB, { recursive: true, force: true });
+    });
+    const adminA = serverA.auth.setupFirstRun({ username: 'admin', password: 'password123' });
+    const adminB = serverB.auth.setupFirstRun({ username: 'admin', password: 'password123' });
+    serverA.db.saveMemoryConfig({ enabled: false });
+    serverB.db.saveMemoryConfig({ enabled: false });
+    const mainA = serverA.db.getAgentRecord('main')!;
+    const mainB = serverB.db.getAgentRecord('main')!;
+    serverA.db.insertAgent({ ...mainA, id: 'bot-task-aaa', name: 'Benchmark', isActive: false });
+    serverB.db.insertAgent({ ...mainB, id: 'bot-task-bbb', name: 'Benchmark', isActive: false });
+    serverB.db.insertAgent({ ...mainB, id: 'extra-peer-bbb', name: 'ExtraPeer', isActive: false });
+    for (const [srv, id] of [[serverA, 'bot-task-aaa'], [serverB, 'bot-task-bbb']] as const) {
+      srv.db.updateAgentFields(id, { executionMode: 'single' });
+      srv.connectors.setBotToolPermissions(id, {
+        defaultLevel: 'deny',
+        tools: {
+          box_grep: 'allow', box_glob: 'allow', box_list_files: 'allow',
+          box_read_files: 'allow', box_apply_edits: 'allow',
+          box_read_file: 'allow', box_write_file: 'allow', box_apply_patch: 'allow',
+          box_edit_file: 'allow', box_mkdir: 'allow', box_exec: 'deny', await_shell: 'deny',
+        },
+      });
+    }
+    const msgsA = serverA.kernel.history.buildChatHistory('bot-task-aaa', serverA.db.getAgentRecord('bot-task-aaa')!, {
+      role: 'parent', userId: adminA.id, includeUserTimestamps: true, pinSystemBaseline: true,
+    });
+    const msgsB = serverB.kernel.history.buildChatHistory('bot-task-bbb', serverB.db.getAgentRecord('bot-task-bbb')!, {
+      role: 'parent', userId: adminB.id, includeUserTimestamps: true, pinSystemBaseline: true,
+    });
+    expect(msgsA[0]!.role).toBe('system');
+    expect(msgsB[0]!.role).toBe('system');
+    expect(msgsA[0]!.content).toBe(msgsB[0]!.content);
+    expect(msgsA[0]!.content).not.toContain(wsA);
+    expect(msgsA[0]!.content).not.toContain('bot-task-aaa');
+    expect(msgsA[0]!.content).not.toContain('Local date:');
+    expect(msgsA[1]!.role).toBe('system');
+    expect(msgsB[1]!.role).toBe('system');
+    expect(msgsA[1]!.content).toContain(path.resolve(wsA));
+    expect(msgsA[1]!.content).toContain('bot-task-aaa');
+    expect(msgsA[1]!.content).toContain('Local date:');
+    expect(msgsB[1]!.content).toContain(path.resolve(wsB));
+    expect(msgsB[1]!.content).toContain('bot-task-bbb');
+    expect(msgsB[1]!.content).toContain('ExtraPeer');
+
+    // Group chats keep Mode: Group Chat in messages[0] for speaker/eval routing.
+    serverA.db.insertAgent(
+      { ...mainA, id: 'grp-1', name: 'BenchRoom', isActive: false, isGroup: true },
+      ['main', 'bot-task-aaa'],
+    );
+    const grpMsgs = serverA.kernel.history.buildChatHistory('grp-1', serverA.db.getAgentRecord('bot-task-aaa')!, {
+      role: 'parent', userId: adminA.id, includeUserTimestamps: true, pinSystemBaseline: true,
+    });
+    expect(grpMsgs[0]!.content).toContain('Mode: Group Chat ("BenchRoom", id: `grp-1`)');
+    expect(grpMsgs[0]!.content).not.toContain(wsA);
+    expect(grpMsgs[0]!.content).not.toContain('Local date:');
+    expect(grpMsgs[1]!.content).toContain(path.resolve(wsA));
+    expect(grpMsgs[1]!.content).toContain('Local date:');
+    expect(grpMsgs[1]!.content).toContain('Current group chat "BenchRoom" members:');
+
+    // Simulate process restart (empty in-memory pinnedRuntimeTails) with unchanged runtime digest.
+    serverA.kernel.history.clearActivatedTools('grp-1');
+    const grpAfterRestart = serverA.kernel.history.buildChatHistory('grp-1', serverA.db.getAgentRecord('bot-task-aaa')!, {
+      role: 'parent', userId: adminA.id, includeUserTimestamps: true, pinSystemBaseline: true,
+    });
+    expect(grpAfterRestart[0]).toEqual(grpMsgs[0]);
+    expect(grpAfterRestart[1]).toEqual(grpMsgs[1]);
+    expect(grpAfterRestart[1]!.content).toContain(path.resolve(wsA));
+    expect(grpAfterRestart[1]!.content).toContain('Local date:');
+    expect(grpAfterRestart[1]!.content).toContain('Current group chat "BenchRoom" members:');
+
+    // Truly legacy combined group baselines (already containing volatile sections) must not duplicate messages[1].
+    const legacyKey = 'grp-1:bot-task-aaa:parent:chat';
+    const existingBaseline = serverA.db.getPromptBaseline(legacyKey)!;
+    serverA.db.upsertPromptBaseline({
+      ...existingBaseline,
+      pinnedSystemPrompt: `${existingBaseline.pinnedSystemPrompt}\n\n## Current date & time zone\n- Time zone: UTC\n- Local date: 2026-01-01`,
+    });
+    serverA.kernel.history.clearActivatedTools('grp-1');
+    const legacyGrpMsgs = serverA.kernel.history.buildChatHistory('grp-1', serverA.db.getAgentRecord('bot-task-aaa')!, {
+      role: 'parent', userId: adminA.id, includeUserTimestamps: true, pinSystemBaseline: true,
+    });
+    expect(legacyGrpMsgs.filter((m) => m.role === 'system')).toHaveLength(1);
+    expect(legacyGrpMsgs[0]!.content).toContain('## Current date & time zone');
+  });
+
+  it('preserves all leading system messages when truncating long worker transcripts', () => {
+    const dualSys = [
+      { role: 'system' as const, content: 'static-sys' },
+      { role: 'system' as const, content: 'volatile-sys' },
+      ...Array.from({ length: 159 }, (_, i) => ({ role: 'user' as const, content: `turn-${i}` })),
+    ];
+    expect(dualSys).toHaveLength(161);
+    const truncatedDual = truncateWorkerMessagesForPersistence(dualSys);
+    expect(truncatedDual).toHaveLength(160);
+    expect(truncatedDual[0]).toEqual(dualSys[0]);
+    expect(truncatedDual[1]).toEqual(dualSys[1]);
+    expect(truncatedDual[2]!.content).toBe('turn-1');
+    expect(truncatedDual.at(-1)!.content).toBe('turn-158');
+
+    const singleSys = [
+      { role: 'system' as const, content: 'only-sys' },
+      ...Array.from({ length: 160 }, (_, i) => ({ role: 'user' as const, content: `turn-${i}` })),
+    ];
+    const truncatedSingle = truncateWorkerMessagesForPersistence(singleSys);
+    expect(truncatedSingle).toHaveLength(160);
+    expect(truncatedSingle[0]).toEqual(singleSys[0]);
+    expect(truncatedSingle[1]!.content).toBe('turn-1');
+
+    const exactLimit = dualSys.slice(0, 160);
+    expect(truncateWorkerMessagesForPersistence(exactLimit)).toBe(exactLimit);
+  });
+
+  it('hashes all leading system messages in PrefixContinuityTracker and flags tail mutations as system_changed', () => {
+    const tracker = new PrefixContinuityTracker();
+    const sysStatic = { role: 'system', content: 'static base' };
+    const expectedSingleDigest = createHash('sha256').update(JSON.stringify(sysStatic)).digest('hex').slice(0, 16);
+
+    const single = tracker.record('/v1/chat/completions', {
+      prompt_cache_key: 'single-key',
+      messages: [sysStatic, { role: 'user', content: 'hi' }],
+    }, { statusCode: 200, latencyMs: 5 });
+    expect(single.systemDigest).toBe(expectedSingleDigest);
+
+    const dualBase = tracker.record('/v1/chat/completions', {
+      prompt_cache_key: 'dual-key',
+      messages: [
+        sysStatic,
+        { role: 'system', content: 'workspace: /a' },
+        { role: 'user', content: 'hi' },
+      ],
+    }, { statusCode: 200, latencyMs: 5 });
+    expect(dualBase.breakReason).toBe('cold_start');
+    expect(dualBase.systemDigest).not.toBe(expectedSingleDigest);
+
+    const dualWarm = tracker.record('/v1/chat/completions', {
+      prompt_cache_key: 'dual-key',
+      messages: [
+        sysStatic,
+        { role: 'system', content: 'workspace: /a' },
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'ok' },
+        { role: 'user', content: 'next' },
+      ],
+    }, { statusCode: 200, latencyMs: 5 });
+    expect(dualWarm.breakReason).toBe('warm_append');
+    expect(dualWarm.systemDigest).toBe(dualBase.systemDigest);
+
+    const dualTailMutated = tracker.record('/v1/chat/completions', {
+      prompt_cache_key: 'dual-key',
+      messages: [
+        sysStatic,
+        { role: 'system', content: 'workspace: /b' },
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'ok' },
+        { role: 'user', content: 'next' },
+      ],
+    }, { statusCode: 200, latencyMs: 5 });
+    expect(dualTailMutated.breakReason).toBe('system_changed');
+    expect(dualTailMutated.systemDigest).not.toBe(dualBase.systemDigest);
+    expect(dualTailMutated.firstMismatchIndex).toBe(1);
+    expect(dualTailMutated.estimatedCachedTokens).toBe(0);
+  });
+
+  it('emits volatileTail in first user <system-reminder> and shares tenant-scoped cohort cache keys across tasks', async () => {
+    const captured: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+    const fakeFetch = async (url: string | URL, init?: RequestInit) => {
+      const headers: Record<string, string> = {};
+      if (init?.headers) {
+        new Headers(init.headers).forEach((v, k) => {
+          headers[k.toLowerCase()] = v;
+        });
+      }
+      captured.push({ url: String(url), headers, body: JSON.parse(String(init?.body ?? '{}')) });
+      const sse = String(url).endsWith('/messages')
+        ? [
+            'event: message_start',
+            `data: ${JSON.stringify({ type: 'message_start', message: { model: 'deepseek-chat', usage: { input_tokens: 100, output_tokens: 0 } } })}`,
+            'event: message_delta',
+            `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } })}`,
+            'event: message_stop',
+            'data: {"type":"message_stop"}',
+          ].join('\n') + '\n\n'
+        : String(url).endsWith('/responses')
+          ? `data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 100, output_tokens: 1 } } })}\n\n`
+          : `data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`;
+      return new Response(sse, { headers: { 'Content-Type': 'text/event-stream' } });
+    };
+
+    const longStatic = `Static policy block.\n${'Keep prefix byte-identical across tasks. '.repeat(25)}`;
+    expect(longStatic.length).toBeGreaterThanOrEqual(512);
+    const expectedAliceKey = computeCohortPromptCacheKey('auto/deepseek-v4.1-flash', longStatic, { tenantKey: 'alice' });
+
+    const chatProv = createOpenAiChatProvider(
+      { id: 'relay-chat', name: 'Relay', apiFormat: 'openai', baseUrl: 'https://relay.example.com/v1', apiKey: 'sk-test' },
+      fakeFetch as typeof fetch,
+    );
+
+    // 1. Two distinct agents for same tenant share 1 static system msg, cohort prompt_cache_key, and session-id.
+    await collectEvents(
+      chatProv.stream({
+        model: 'auto/deepseek-v4.1-flash',
+        promptCache: true,
+        metadata: { agentId: 'bot-task-aaa', botId: 'bot-task-aaa', tenantKey: 'alice' },
+        messages: [
+          { role: 'system', content: longStatic },
+          { role: 'system', content: 'Workspace: /tmp/ws-a\nSession: bot-task-aaa', volatileTail: true },
+          { role: 'user', content: 'Task A prompt' },
+        ],
+      }),
+    );
+    await collectEvents(
+      chatProv.stream({
+        model: 'auto/deepseek-v4.1-flash',
+        promptCache: true,
+        metadata: { agentId: 'bot-task-bbb', botId: 'bot-task-bbb', tenantKey: 'alice' },
+        messages: [
+          { role: 'system', content: longStatic },
+          { role: 'system', content: 'Workspace: /tmp/ws-b\nSession: bot-task-bbb', volatileTail: true },
+          { role: 'user', content: 'Task B prompt' },
+        ],
+      }),
+    );
+    const reqA = captured[0]!;
+    const reqB = captured[1]!;
+    const msgsA = reqA.body.messages as Array<{ role: string; content: unknown }>;
+    const msgsB = reqB.body.messages as Array<{ role: string; content: unknown }>;
+    expect(msgsA.filter((m) => m.role === 'system')).toHaveLength(1);
+    expect(msgsB.filter((m) => m.role === 'system')).toHaveLength(1);
+    expect(msgsA[0]).toEqual(msgsB[0]);
+    expect(msgsA[1]).toEqual({
+      role: 'user',
+      content: '<system-reminder>\nWorkspace: /tmp/ws-a\nSession: bot-task-aaa\n</system-reminder>\n\nTask A prompt',
+    });
+    expect(msgsB[1]).toEqual({
+      role: 'user',
+      content: '<system-reminder>\nWorkspace: /tmp/ws-b\nSession: bot-task-bbb\n</system-reminder>\n\nTask B prompt',
+    });
+    expect(reqA.body.prompt_cache_key).toBe(expectedAliceKey);
+    expect(reqB.body.prompt_cache_key).toBe(expectedAliceKey);
+    expect(reqA.headers['session-id']).toBe(expectedAliceKey);
+    expect(reqB.headers['session-id']).toBe(expectedAliceKey);
+
+    // 2. Different tenant gets an isolated cohort key and session-id.
+    await collectEvents(
+      chatProv.stream({
+        model: 'auto/deepseek-v4.1-flash',
+        promptCache: true,
+        metadata: { agentId: 'bot-task-ccc', botId: 'bot-task-ccc', tenantKey: 'bob' },
+        messages: [
+          { role: 'system', content: longStatic },
+          { role: 'system', content: 'Workspace: /tmp/ws-c', volatileTail: true },
+          { role: 'user', content: 'Task C prompt' },
+        ],
+      }),
+    );
+    expect(captured[2]!.body.prompt_cache_key).not.toBe(expectedAliceKey);
+    expect(captured[2]!.headers['session-id']).not.toBe(expectedAliceKey);
+
+    // 3. Compaction summary system message does NOT rotate prompt_cache_key/session-id OR break single static system prefix.
+    await collectEvents(
+      chatProv.stream({
+        model: 'auto/deepseek-v4.1-flash',
+        promptCache: true,
+        metadata: { agentId: 'bot-task-aaa', botId: 'bot-task-aaa', tenantKey: 'alice' },
+        messages: [
+          { role: 'system', content: longStatic },
+          { role: 'system', content: 'Workspace: /tmp/ws-a\nSession: bot-task-aaa', volatileTail: true },
+          { role: 'system', content: 'Prior conversation summary:\n- earlier turn' },
+          { role: 'user', content: 'Follow-up after compaction' },
+        ],
+      }),
+    );
+    expect(captured[3]!.body.prompt_cache_key).toBe(expectedAliceKey);
+    expect(captured[3]!.headers['session-id']).toBe(expectedAliceKey);
+    const cmpMsgs = captured[3]!.body.messages as Array<{ role: string; content: string }>;
+    expect(cmpMsgs.filter((m) => m.role === 'system')).toHaveLength(1);
+    expect(cmpMsgs[0]!.content).toBe(longStatic);
+    expect(cmpMsgs[1]!.role).toBe('user');
+    expect(cmpMsgs[1]!.content).toContain('Prior conversation summary:');
+
+    // 4. Multimodal user message preserves single combined text part + image_url part.
+    await collectEvents(
+      chatProv.stream({
+        model: 'auto/deepseek-v4.1-flash',
+        promptCache: true,
+        metadata: { agentId: 'bot-mm', tenantKey: 'alice' },
+        messages: [
+          { role: 'system', content: longStatic },
+          { role: 'system', content: 'Workspace: /tmp/ws-mm', volatileTail: true },
+          { role: 'user', content: 'Describe this', images: [{ mimeType: 'image/png', base64: 'AAAA' }] },
+        ],
+      }),
+    );
+    const mmMsgs = captured[4]!.body.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+    expect(mmMsgs[1]!.role).toBe('user');
+    expect(mmMsgs[1]!.content).toEqual([
+      { type: 'text', text: '<system-reminder>\nWorkspace: /tmp/ws-mm\n</system-reminder>\n\nDescribe this' },
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+    ]);
+
+    // 5. ROKBOT_COHORT_CACHE_KEY=0 opts out back to per-agent keys.
+    const prevEnv = process.env.ROKBOT_COHORT_CACHE_KEY;
+    process.env.ROKBOT_COHORT_CACHE_KEY = '0';
+    try {
+      await collectEvents(
+        chatProv.stream({
+          model: 'auto/deepseek-v4.1-flash',
+          promptCache: true,
+          metadata: { agentId: 'bot-optout-a', tenantKey: 'alice' },
+          messages: [
+            { role: 'system', content: longStatic },
+            { role: 'system', content: 'Workspace: /tmp/a', volatileTail: true },
+            { role: 'user', content: 'Hi' },
+          ],
+        }),
+      );
+      await collectEvents(
+        chatProv.stream({
+          model: 'auto/deepseek-v4.1-flash',
+          promptCache: true,
+          metadata: { agentId: 'bot-optout-b', tenantKey: 'alice' },
+          messages: [
+            { role: 'system', content: longStatic },
+            { role: 'system', content: 'Workspace: /tmp/b', volatileTail: true },
+            { role: 'user', content: 'Hi' },
+          ],
+        }),
+      );
+    } finally {
+      if (prevEnv === undefined) delete process.env.ROKBOT_COHORT_CACHE_KEY;
+      else process.env.ROKBOT_COHORT_CACHE_KEY = prevEnv;
+    }
+    expect(captured[5]!.body.prompt_cache_key).not.toBe(captured[6]!.body.prompt_cache_key);
+    expect(captured[5]!.body.prompt_cache_key).not.toBe(expectedAliceKey);
+
+    // 6. OpenAI Responses: non-Codex shares cohort key and keeps instructions pure; Codex OAuth stays per-session UUID.
+    const respRelay = createOpenAiResponsesProvider(
+      { id: 'relay-resp', name: 'Relay Resp', apiFormat: 'openai-responses', baseUrl: 'https://relay.example.com/v1', apiKey: 'sk-test' },
+      fakeFetch as typeof fetch,
+    );
+    await collectEvents(
+      respRelay.stream({
+        model: 'gpt-6.3-astra',
+        promptCache: true,
+        metadata: { agentId: 'resp-a', tenantKey: 'alice' },
+        messages: [
+          { role: 'system', content: longStatic },
+          { role: 'system', content: 'Workspace: /tmp/ra', volatileTail: true },
+          { role: 'user', content: 'Resp A' },
+        ],
+      }),
+    );
+    await collectEvents(
+      respRelay.stream({
+        model: 'gpt-6.3-astra',
+        promptCache: true,
+        metadata: { agentId: 'resp-b', tenantKey: 'alice' },
+        messages: [
+          { role: 'system', content: longStatic },
+          { role: 'system', content: 'Workspace: /tmp/rb', volatileTail: true },
+          { role: 'user', content: 'Resp B' },
+        ],
+      }),
+    );
+    expect(captured[7]!.body.instructions).toBe(longStatic);
+    expect(captured[8]!.body.instructions).toBe(longStatic);
+    expect((captured[7]!.body.input as Array<{ role: string; content: string }>)[0]!.content).toBe(
+      '<system-reminder>\nWorkspace: /tmp/ra\n</system-reminder>\n\nResp A',
+    );
+    expect(captured[7]!.body.prompt_cache_key).toBe(captured[8]!.body.prompt_cache_key);
+
+    const codexOAuth = createOpenAiResponsesProvider(
+      {
+        id: 'codex-oauth',
+        name: 'Codex OAuth',
+        apiFormat: 'openai-responses',
+        baseUrl: 'https://chatgpt.com/backend-api/codex',
+        apiKey: 'sk-oauth-test',
+        authMode: 'oauth',
+      },
+      fakeFetch as typeof fetch,
+    );
+    await collectEvents(
+      codexOAuth.stream({
+        model: 'gpt-6.3-astra',
+        promptCache: true,
+        metadata: { agentId: 'codex-a', tenantKey: 'alice' },
+        messages: [
+          { role: 'system', content: longStatic },
+          { role: 'system', content: 'Workspace: /tmp/ca', volatileTail: true },
+          { role: 'user', content: 'Codex A' },
+        ],
+      }),
+    );
+    await collectEvents(
+      codexOAuth.stream({
+        model: 'gpt-6.3-astra',
+        promptCache: true,
+        metadata: { agentId: 'codex-b', tenantKey: 'alice' },
+        messages: [
+          { role: 'system', content: longStatic },
+          { role: 'system', content: 'Workspace: /tmp/cb', volatileTail: true },
+          { role: 'user', content: 'Codex B' },
+        ],
+      }),
+    );
+    expect(captured[9]!.body.prompt_cache_key).not.toBe(captured[10]!.body.prompt_cache_key);
+    expect(String(captured[9]!.body.prompt_cache_key)).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+
+    // 7. DeepSeek over Anthropic Messages API moves volatileTail into leading user <system-reminder> block.
+    const anthropicProv = createAnthropicProvider(
+      { id: 'ds-anth', name: 'DS Anth', apiFormat: 'anthropic', baseUrl: 'https://relay.example.com', apiKey: 'sk-test' },
+      fakeFetch as typeof fetch,
+    );
+    await collectEvents(
+      anthropicProv.stream({
+        model: 'deepseek-v4.1-flash',
+        promptCache: true,
+        messages: [
+          { role: 'system', content: longStatic },
+          { role: 'system', content: 'Workspace: /tmp/ds-a', volatileTail: true },
+          { role: 'user', content: 'DS prompt' },
+        ],
+      }),
+    );
+    const anthBody = captured[11]!.body;
+    expect(anthBody.system).toEqual([
+      { type: 'text', text: longStatic, cache_control: { type: 'ephemeral' } },
+    ]);
+    const anthMsgs = anthBody.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+    expect(anthMsgs[0]!.role).toBe('user');
+    expect(anthMsgs[0]!.content[0]).toEqual({
+      type: 'text',
+      text: '<system-reminder>\nWorkspace: /tmp/ds-a\n</system-reminder>',
+    });
+    expect(anthMsgs[0]!.content[1]).toEqual({
+      type: 'text',
+      text: 'DS prompt',
+      cache_control: { type: 'ephemeral' },
+    });
+
+    // 8. Missing tenantKey and isolated non-fork workers stay on per-agent keys (never global cohort).
+    await collectEvents(
+      chatProv.stream({
+        model: 'auto/deepseek-v4.1-flash',
+        promptCache: true,
+        metadata: { agentId: 'no-tenant-a' },
+        messages: [{ role: 'system', content: longStatic }, { role: 'user', content: 'Hi A' }],
+      }),
+    );
+    await collectEvents(
+      chatProv.stream({
+        model: 'auto/deepseek-v4.1-flash',
+        promptCache: true,
+        metadata: { agentId: 'no-tenant-b' },
+        messages: [{ role: 'system', content: longStatic }, { role: 'user', content: 'Hi B' }],
+      }),
+    );
+    expect(captured[12]!.body.prompt_cache_key).not.toBe(captured[13]!.body.prompt_cache_key);
+
+    await collectEvents(
+      chatProv.stream({
+        model: 'auto/deepseek-v4.1-flash',
+        promptCache: true,
+        metadata: { agentId: 'parent-1', tenantKey: 'alice', subagentId: 'worker-1', forkShareParentCache: false },
+        messages: [{ role: 'system', content: longStatic }, { role: 'user', content: 'Work' }],
+      }),
+    );
+    expect(captured[14]!.body.prompt_cache_key).not.toBe(expectedAliceKey);
+  });
+
+  it('shares parent prompt prefix, tools, and cache key across persisted webhook automation turns and isolates customized automation prompts', async () => {
+    const mockLlm = await startMockOpenAiChatServer((_body, callIndex) => ({
+      text: `Reply ${callIndex}`,
+    }));
+    cleanups.push(mockLlm.close);
+    const { server, admin } = await makeHostWithMockLlm(mockLlm.url);
+
+    // Interactive Turn 1
+    server.kernel.sendPrompt({ agentId: 'main', userId: admin.id, prompt: 'Hello interactive', clientNonce: 'wh-t1' });
+    await server.kernel.drainAgent('main');
+    // Persisted webhook Turn 2 (default automation contract)
+    const webhookPrompt = '[Inbound Webhook Payload]\n{"event":"ping"}';
+    server.kernel.sendPrompt({ agentId: 'main', userId: admin.id, prompt: webhookPrompt, clientNonce: 'wh-t2', role: 'automation' });
+    await server.kernel.drainAgent('main');
+    // Interactive Turn 3
+    server.kernel.sendPrompt({ agentId: 'main', userId: admin.id, prompt: 'Follow up interactive', clientNonce: 'wh-t3' });
+    await server.kernel.drainAgent('main');
+
+    expect(mockLlm.bodies).toHaveLength(3);
+    const [t1, t2, t3] = mockLlm.bodies;
+    expect(t2!.messages[0]).toEqual(t1!.messages[0]);
+    expect(t3!.messages[0]).toEqual(t1!.messages[0]);
+    expect(t2!.tools).toEqual(t1!.tools);
+    expect(t3!.tools).toEqual(t1!.tools);
+    // Shared prefixCacheKey map has only the parent chat slot (no split automation key).
+    const cacheMap = (server.kernel as unknown as { sentPrefixStates: Map<string, unknown> }).sentPrefixStates;
+    expect([...cacheMap.keys()]).toEqual(['main:main:chat']);
+    // Warm append from T1 into T2
+    expect(t2!.messages.slice(0, t1!.messages.length)).toEqual(t1!.messages);
+    // Reminder is placed BEFORE the persisted webhook payload so overflow compaction keeps the webhook final.
+    const t2Last = String(t2!.messages.at(-1)?.content ?? '');
+    const t2Prev = String(t2!.messages.at(-2)?.content ?? '');
+    expect(t2Last).toContain(webhookPrompt);
+    expect(t2Last).not.toContain('<system-reminder>');
+    expect(t2Prev).toContain('<system-reminder>');
+    expect(t2Prev).toContain('Automation execution contract');
+    // Turn 3 keeps warm prefix with zero rebuild
+    expect(server.kernel.inspectContext('main').promptCache?.rebuildReason).toBe('none');
+    expect(t3!.messages.slice(0, t2!.messages.length)).toEqual(t2!.messages);
+
+    // Non-loopback provider sends an identical non-empty prompt_cache_key for both turns.
+    const sentKeys: Array<string | undefined> = [];
+    const nonLoopProv = createOpenAiChatProvider(
+      { id: 'p-nonloop', name: 'Relay', apiFormat: 'openai', baseUrl: 'https://relay.example.com/v1', apiKey: 'sk-test' },
+      async (_url, init) => {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { prompt_cache_key?: string };
+        sentKeys.push(parsed.prompt_cache_key);
+        return new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      },
+    );
+    await collectEvents(nonLoopProv.stream({ model: 'gpt-5', promptCache: true, metadata: { agentId: 'main', tenantKey: admin.id }, messages: t1!.messages as never }));
+    await collectEvents(nonLoopProv.stream({ model: 'gpt-5', promptCache: true, metadata: { agentId: 'main', tenantKey: admin.id }, messages: t2!.messages as never }));
+    expect(sentKeys[0]).toBeTruthy();
+    expect(sentKeys[1]).toBe(sentKeys[0]);
+
+    // Customized Admin UI automation prompt stays isolated in :automation:chat and never leaks into interactive chat.
+    const customContract = 'CUSTOM_AUTOMATION_RULE_XYZ: always answer with one line.';
+    server.kernel['prompts'].settingsStore.save('automation', { content: customContract });
+    const mainAgent = server.db.getAgentRecord('main')!;
+    expect(server.kernel['history'].canAutomationShareParentPrefix('main', mainAgent, { userId: admin.id })).toBe(false);
+    server.kernel.sendPrompt({ agentId: 'main', userId: admin.id, prompt: '[Inbound Webhook Payload]\n{"event":"custom"}', clientNonce: 'wh-t4', role: 'automation' });
+    await server.kernel.drainAgent('main');
+    const t4 = mockLlm.bodies[3]!;
+    expect(String(t4.messages[0]!.content)).toContain(customContract);
+    expect(t4.messages[0]).not.toEqual(t1!.messages[0]);
+
+    server.kernel.sendPrompt({ agentId: 'main', userId: admin.id, prompt: 'Normal chat after custom auto', clientNonce: 'wh-t5' });
+    await server.kernel.drainAgent('main');
+    const t5 = mockLlm.bodies[4]!;
+    expect(t5.messages[0]).toEqual(t1!.messages[0]);
+    expect(JSON.stringify(t5.messages)).not.toContain(customContract);
+  });
+
+  it('falls back to isolated automation prompt for distinct routes (even in cooldown), demo mode, or dual-brain frontdesk', async () => {
+    const mockLlm = await startMockOpenAiChatServer((_body, callIndex) => ({
+      text: `Reply ${callIndex}`,
+    }));
+    cleanups.push(mockLlm.close);
+    const { server, admin } = await makeHostWithMockLlm(mockLlm.url);
+
+    // Case A: distinct automation route model/profile (with fallback matching automation + primary in cooldown)
+    server.db.saveModelConfig({
+      providers: [
+        { id: 'mock-prov', name: 'Mock Provider', apiFormat: 'openai', baseUrl: mockLlm.url, apiKey: 'sk-test-123456' },
+      ],
+      profiles: [
+        { id: 'mock-main', name: 'Main', providerId: 'mock-prov', model: 'mock-main-model' },
+        { id: 'mock-auto', name: 'Auto', providerId: 'mock-prov', model: 'mock-auto-model' },
+      ],
+      defaultRoute: { profileId: 'mock-main', fallbacks: [{ profileId: 'mock-auto' }] },
+      scenarioRoutes: { automation: { profileId: 'mock-auto' } },
+    });
+    server.router.reloadFromDb();
+    (server.router as unknown as { routeCooldownUntil: Map<string, number> }).routeCooldownUntil.set(
+      'mock-main',
+      Date.now() + 60_000,
+    );
+
+    const mainAgent = server.db.getAgentRecord('main')!;
+    expect(server.kernel['history'].canAutomationShareParentPrefix('main', mainAgent, { userId: admin.id })).toBe(false);
+
+    server.kernel.sendPrompt({ agentId: 'main', userId: admin.id, prompt: 'Hi main', clientNonce: 'iso-1' });
+    await server.kernel.drainAgent('main');
+    await server.kernel.runHiddenTurn('main', admin.id, 'Run isolated cron', { role: 'automation' });
+    await server.kernel.drainAgent('main');
+
+    expect(mockLlm.bodies).toHaveLength(2);
+    expect(String(mockLlm.bodies[1]!.messages[0]!.content)).toContain('automated routine');
+    expect(mockLlm.bodies[1]!.messages[0]).not.toEqual(mockLlm.bodies[0]!.messages[0]);
+
+    // Case B: dual-brain frontdesk enabled (same route for parent & automation)
+    server.db.saveModelConfig({
+      providers: [
+        { id: 'mock-prov', name: 'Mock Provider', apiFormat: 'openai', baseUrl: mockLlm.url, apiKey: 'sk-test-123456' },
+      ],
+      profiles: [
+        { id: 'mock-main', name: 'Main', providerId: 'mock-prov', model: 'mock-main-model' },
+      ],
+      defaultRoute: { profileId: 'mock-main' },
+    });
+    server.router.reloadFromDb();
+    const dualSpy = vi.spyOn(server.kernel, 'isDualBrainFrontdeskEnabled').mockReturnValue(true);
+    expect(server.kernel['history'].canAutomationShareParentPrefix('main', mainAgent, { userId: admin.id })).toBe(false);
+    dualSpy.mockRestore();
+
+    // Case C: demo mode keeps automation isolated from parent contract keywords
+    const demoHost = await makeHostWithMockLlm();
+    const demoMain = demoHost.server.db.getAgentRecord('main')!;
+    expect(demoHost.server.kernel['history'].canAutomationShareParentPrefix('main', demoMain, { userId: demoHost.admin.id })).toBe(false);
+  });
+
+  it('preserves turnContinuation and mid-turn reasoning across screenshot evictions past 8 images', async () => {
+    const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const raw: Array<Parameters<typeof planContext>[0][number]> = [
+      { role: 'system', content: 'System' },
+      { role: 'user', content: 'Inspect all screenshots' },
+    ];
+    for (let i = 1; i <= 9; i++) {
+      raw.push({
+        role: 'assistant',
+        content: '',
+        reasoning: `r${i}`,
+        reasoningOrigin: { providerId: 'p', model: 'm', apiFormat: 'openai' },
+        toolCalls: [{ id: `tc_${i}`, name: 'box_screenshot', arguments: {} }],
+      });
+      raw.push({ role: 'tool', toolCallId: `tc_${i}`, name: 'box_screenshot', content: '{"ok":true}' });
+      raw.push(
+        turnReminder({
+          role: 'user',
+          content: TOOL_SCREENSHOT_OBSERVATION_PREFIX,
+          images: [{ mimeType: 'image/png', base64: pngBase64 }],
+        }),
+      );
+    }
+    const plan = await planContext(raw, { maxContextTokens: 128_000 });
+    expect(plan.rebuildReason).toBe('image_batch_evicted');
+    const evictedObs = plan.messages.find(
+      (m) => m.role === 'user' && m.content.includes(TOOL_SCREENSHOT_OBSERVATION_PREFIX),
+    );
+    expect(evictedObs && evictedObs.role === 'user' ? evictedObs.turnContinuation : false).toBe(true);
+    const keptReasonings = plan.messages
+      .filter((m) => m.role === 'assistant' && m.reasoning)
+      .map((m) => (m as { reasoning?: string }).reasoning);
+    expect(keptReasonings).toEqual(['r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9']);
+  });
+
+  it('does not skip genuine user prompts that start with <system-reminder>', async () => {
+    const mockLlm = await startMockOpenAiChatServer(() => ({ text: 'Answered user prompt.' }));
+    cleanups.push(mockLlm.close);
+    const { server, admin } = await makeHostWithMockLlm(mockLlm.url);
+    const userText = '<system-reminder>user pasted note</system-reminder>\nWhat is the actual question?';
+    server.kernel.sendPrompt({ agentId: 'main', userId: admin.id, prompt: userText, clientNonce: 'sr-user-1' });
+    await server.kernel.drainAgent('main');
+    expect(mockLlm.bodies).toHaveLength(1);
+    expect(String(mockLlm.bodies[0]!.messages.at(-1)?.content ?? '')).toContain(userText);
+  });
+
+  it('does not feed send_file images back into LLM vision context or bust KV cache past 8 images', async () => {
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64',
+    );
+    let filePaths: string[] = [];
+    const mockLlm = await startMockOpenAiChatServer((_body, callIndex) => {
+      if (callIndex < 10) {
+        return {
+          toolCalls: [
+            {
+              id: `send_img_${callIndex}`,
+              name: 'send_file',
+              arguments: { path: filePaths[callIndex]!, caption: `shot ${callIndex}` },
+            },
+          ],
+        };
+      }
+      return { text: 'All 10 images sent.' };
+    });
+    cleanups.push(mockLlm.close);
+
+    const { server, admin } = await makeHostWithMockLlm(mockLlm.url);
+    server.db.setHostSettings(admin.id, 'admin', { localToolPermission: 'always', autoReviewMode: 'off' });
+    server.connectors.setBotToolPermissions('main', { tools: { send_file: 'allow' } });
+    const attDir = path.join(server.db.agentsDir, 'main', 'attachments');
+    fs.mkdirSync(attDir, { recursive: true });
+    filePaths = Array.from({ length: 10 }, (_, i) => {
+      const p = path.join(attDir, `out-${i}.png`);
+      fs.writeFileSync(p, png);
+      return p;
+    });
+
+    server.kernel.sendPrompt({ agentId: 'main', userId: admin.id, prompt: 'Send all 10 PNGs', clientNonce: 'sf-10' });
+    await server.kernel.drainAgent('main');
+
+    expect(mockLlm.bodies).toHaveLength(11);
+    for (let i = 0; i < mockLlm.bodies.length; i++) {
+      const serialized = JSON.stringify(mockLlm.bodies[i]!.messages);
+      expect(serialized).not.toContain(TOOL_SCREENSHOT_OBSERVATION_PREFIX);
+      expect(serialized).not.toContain('data:image/png');
+      if (i > 0) {
+        const prev = mockLlm.bodies[i - 1]!;
+        expect(mockLlm.bodies[i]!.messages.slice(0, prev.messages.length)).toEqual(prev.messages);
+      }
+    }
+    expect(server.kernel.inspectContext('main').promptCache?.rebuildReason).toBe('none');
+    const tail = server.db.getTranscriptTail('main', undefined, 100).entries;
+    const imageBubbles = tail.filter(
+      (e) => e.kind === 'send-message' && (e as { message?: { type?: string } }).message?.type === 'image',
+    );
+    expect(imageBubbles).toHaveLength(10);
+  });
+
+  it('keeps real vision observations KV-warm across turn boundaries and preserves mid-turn reasoning', async () => {
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64',
+    );
+    const mockLlm = await startMockOpenAiChatServer((_body, callIndex) => {
+      if (callIndex === 0) {
+        return {
+          reasoning: 'Checking desktop screenshot first.',
+          toolCalls: [{ id: 'tc_shot_1', name: 'box_screenshot', arguments: {} }],
+        };
+      }
+      if (callIndex === 1) return { text: 'I see the screen.' };
+      return { text: 'Follow-up answered.' };
+    });
+    cleanups.push(mockLlm.close);
+
+    const { server, admin } = await makeHostWithMockLlm(mockLlm.url);
+    const attDir = path.join(server.db.agentsDir, 'main', 'attachments');
+    fs.mkdirSync(attDir, { recursive: true });
+    const shotPath = path.join(attDir, 'desktop-shot.png');
+    fs.writeFileSync(shotPath, png);
+
+    vi.spyOn(server.kernel.tools, 'execute').mockImplementationOnce(async () => ({
+      output: { ok: true, width: 1, height: 1, attachedToVision: true },
+      isError: false,
+      visionAttachments: [
+        { path: shotPath, mimeType: 'image/png', width: 1, height: 1, sizeBytes: png.length },
+      ],
+    }));
+
+    server.kernel.sendPrompt({ agentId: 'main', userId: admin.id, prompt: 'Inspect screen', clientNonce: 'vis-1' });
+    await server.kernel.drainAgent('main');
+    server.kernel.sendPrompt({ agentId: 'main', userId: admin.id, prompt: 'Now summarize', clientNonce: 'vis-2' });
+    await server.kernel.drainAgent('main');
+
+    expect(mockLlm.bodies).toHaveLength(3);
+    const step2 = mockLlm.bodies[1]!;
+    const turn2 = mockLlm.bodies[2]!;
+    // Step 2 includes the vision observation AND preserves step 1's reasoning (turnContinuation: true)
+    expect(JSON.stringify(step2.messages)).toContain(TOOL_SCREENSHOT_OBSERVATION_PREFIX);
+    const step1Assistant = step2.messages.find((m) => m.role === 'assistant' && m.tool_calls?.length);
+    expect((step1Assistant as { reasoning_content?: string } | undefined)?.reasoning_content).toBe(
+      'Checking desktop screenshot first.',
+    );
+    // Turn 2 reuses Turn 1 step 2's wire prefix without window_stepped rebuild
+    // (unsigned reasoning from the previous completed turn is intentionally omitted for Chat Completions).
+    expect(server.kernel.inspectContext('main').promptCache?.rebuildReason).toBe('none');
+    const stripPriorUnsignedReasoning = (msgs: RecordedChatBody['messages']) =>
+      msgs.map((m) => {
+        const copy = { ...m } as Record<string, unknown>;
+        delete copy.reasoning_content;
+        return copy;
+      });
+    expect(stripPriorUnsignedReasoning(turn2.messages.slice(0, step2.messages.length))).toEqual(
+      stripPriorUnsignedReasoning(step2.messages),
+    );
   });
 });

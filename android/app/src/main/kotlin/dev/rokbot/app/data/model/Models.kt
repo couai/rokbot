@@ -730,6 +730,7 @@ data class SuggestionSettings(
     val completionEnabled: Boolean = true,
     val learningEnabled: Boolean = true,
     val localCompletionEnabled: Boolean = true,
+    val displayStyle: String = "popover",
     val quickPhrases: List<QuickPhrase> = emptyList(),
     val updatedAt: JsonPrimitive? = null
 )
@@ -751,6 +752,7 @@ data class SuggestionsResponse(
     val completionCandidates: List<String> = emptyList(),
     val learningEnabled: Boolean = true,
     val localCompletionEnabled: Boolean = true,
+    val displayStyle: String = "popover",
     val suggestions: List<String> = emptyList(),
     val items: List<SuggestionItem> = emptyList(),
     val source: String = "empty",

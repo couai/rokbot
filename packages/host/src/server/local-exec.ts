@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AuthContext, AuthService } from '../auth/service.js';
-import { badRequest, notFound, readJson, sendJson } from '../util/http.js';
+import { badRequest, forbidden, notFound, readJson, sendJson } from '../util/http.js';
 import { uuid } from '../util/ids.js';
 
 /**
@@ -211,6 +211,12 @@ export async function handleLocalExecRoutes(
   void authService;
   const pathname = url.pathname;
   const method = (req.method ?? 'GET').toUpperCase();
+  if (
+    pathname.startsWith('/local/exec/') &&
+    (auth.device?.platform === 'harmonyos' || auth.device?.clientKind === 'harmonyos')
+  ) {
+    throw forbidden('desktop capability required');
+  }
 
   if (pathname === '/local/exec/nodes' && method === 'GET') {
     sendJson(res, 200, { ok: true, nodes: bridge.listNodes(auth.user.id) });

@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import type { FetchLike } from '../kernel/providers/types.js';
 import { fetchWithTransientRetry } from '../util/fetch-retry.js';
 import {
@@ -48,7 +49,11 @@ export function resolveTtsEndpointUrl(): string | null {
   if (process.env.VITEST === 'true' || process.env.NODE_ENV === 'test') {
     return null;
   }
-  return 'http://host.docker.internal:5050/v1/audio/speech';
+  const inContainer =
+    process.env.ROKBOT_IN_DOCKER === '1' ||
+    Boolean(process.env.KUBERNETES_SERVICE_HOST) ||
+    fs.existsSync('/.dockerenv');
+  return inContainer ? 'http://host.docker.internal:5050/v1/audio/speech' : null;
 }
 
 function resolveTtsVoiceId(voice: string | undefined, text: string): string {
@@ -393,6 +398,11 @@ function hasConfiguredVoiceTts(dataDir: string | undefined): boolean {
   if (!cfg || cfg.tts?.enabled === false) return false;
   if (cfg.tts?.endpoint?.trim()) return true;
   return Array.isArray(cfg.ttsFallbacks) && cfg.ttsFallbacks.some((fb) => fb && fb.enabled !== false && fb.endpoint?.trim());
+}
+
+/** True when either Admin voice TTS config or env/default TTS endpoint is configured. */
+export function hasAnyVoiceTtsConfigured(dataDir?: string): boolean {
+  return hasConfiguredVoiceTts(dataDir) || Boolean(resolveTtsEndpointUrl());
 }
 
 /**

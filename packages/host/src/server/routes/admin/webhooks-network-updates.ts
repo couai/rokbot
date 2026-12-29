@@ -206,6 +206,7 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
           completionEnabled: sugRaw.completionEnabled !== false,
           learningEnabled: sugRaw.learningEnabled !== false,
           localCompletionEnabled: sugRaw.localCompletionEnabled !== false,
+          displayStyle: sugRaw.displayStyle === 'strip' ? 'strip' : 'popover',
         },
       };
     };

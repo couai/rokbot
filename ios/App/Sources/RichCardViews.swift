@@ -27,6 +27,21 @@ private enum RichCardLookupCache {
     }()
 
     static func resolve(text: String, raw: JSONValue) -> ResolvedCard {
+        let hasRawCardMeta = raw["cardType"] != nil
+            || raw["renderedCard"] != nil
+            || raw["weather"] != nil
+            || raw["event"] != nil
+            || raw["draft"] != nil
+            || raw["quote"] != nil
+            || raw["portfolio"] != nil
+            || raw["receipt"] != nil
+            || raw["place"] != nil
+            || raw["post"] != nil
+            || raw["mcpApp"] != nil
+            || raw["type"]?.text?.isEmpty == false
+        if !hasRawCardMeta && !text.contains("{") && !text.contains("cardType") && !text.contains("\"type\"") {
+            return .none
+        }
         var hasher = Hasher()
         hasher.combine(text)
         hasher.combine(raw.object?.count ?? 0)

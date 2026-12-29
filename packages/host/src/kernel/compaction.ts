@@ -302,6 +302,7 @@ export async function compactMessagesInPlaceForOverflow(params: {
   attempt: number;
   summarizer: SummarizationOrchestrator;
   useLlm: boolean;
+  warmPrefix?: WarmCompactionPrefix;
   streamSummaryFn?: (p: {
     agentId: string;
     systemPrompt: string;
@@ -399,6 +400,7 @@ export async function compactMessagesInPlaceForOverflow(params: {
         entries,
         tokensBefore: approxTokens,
         useLlm: true,
+        ...(params.warmPrefix && params.warmPrefix.messages.length > 0 ? { warmPrefix: params.warmPrefix } : {}),
         streamSummaryFn: params.streamSummaryFn,
         fallbackSummary,
       });

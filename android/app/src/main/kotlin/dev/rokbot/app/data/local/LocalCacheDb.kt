@@ -635,11 +635,43 @@ object ChatReadStateStore {
         synchronized(lock) {
             val map = readMapLocked(context, hostId)
             val prev = map[agentId] ?: PersistedChatPosition()
-            val next = transform(prev).copy(updatedAtMs = System.currentTimeMillis())
+            val transformed = transform(prev)
+            if (transformed == prev) {
+                return prev
+            }
+            val next = transformed.copy(updatedAtMs = System.currentTimeMillis())
             map.remove(agentId)
             map[agentId] = next
             writeMapLocked(context, hostId, map)
             return next
+        }
+    }
+
+    fun updateBatch(
+        context: Context,
+        hostId: String,
+        agentIds: Collection<String>,
+        transform: (String, PersistedChatPosition) -> PersistedChatPosition
+    ): Int {
+        if (agentIds.isEmpty()) return 0
+        synchronized(lock) {
+            val map = readMapLocked(context, hostId)
+            val now = System.currentTimeMillis()
+            var changed = 0
+            for (agentId in agentIds) {
+                if (agentId.isBlank()) continue
+                val prev = map[agentId] ?: PersistedChatPosition()
+                val transformed = transform(agentId, prev)
+                if (transformed != prev) {
+                    map.remove(agentId)
+                    map[agentId] = transformed.copy(updatedAtMs = now)
+                    changed++
+                }
+            }
+            if (changed > 0) {
+                writeMapLocked(context, hostId, map)
+            }
+            return changed
         }
     }
 

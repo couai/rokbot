@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeftRight, FileText, Loader2 } from 'lucide-react';
+import { ArrowDown, ArrowLeftRight, FileText, Loader2 } from 'lucide-react';
 import type { AgentSummary, TolerantTranscriptEntry } from '@rokbot/protocol';
 import { bi, formatChatDividerTime, formatExactClock } from '@/lib/i18n';
 import { useRosterStore } from '@/stores/roster-store';
@@ -35,6 +35,7 @@ interface RawExchangeEntry {
 
 const FIVE_MIN_MS = 5 * 60 * 1000;
 const LIMIT_STEPS = [50, 150, 300] as const;
+const JUMP_TO_BOTTOM_THRESHOLD_PX = 340;
 
 interface CachedExchangePayload {
   entries: TolerantTranscriptEntry[];
@@ -96,6 +97,7 @@ export const AgentExchangeDrawer: React.FC<{
   const [entries, setEntries] = useState<TolerantTranscriptEntry[]>(() => initialCached?.entries ?? []);
   const [peerFromServer, setPeerFromServer] = useState<AgentSummary | null>(() => initialCached?.peer ?? null);
   const [exiting, setExiting] = useState(false);
+  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const didInitialScrollRef = useRef(false);
@@ -103,8 +105,51 @@ export const AgentExchangeDrawer: React.FC<{
   const closedRef = useRef(false);
   const prevTargetKeyRef = useRef<string | null>(null);
   const prevScrollHeightRef = useRef<number | null>(null);
+  const jumpingToBottomUntilRef = useRef(0);
+  const lastScrollTopRef = useRef(0);
 
   const targetKey = target ? `${target.agentId}::${target.peerAgentId}` : null;
+
+  const syncJumpToBottomVisibility = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) {
+      setShowJumpToBottom(false);
+      return;
+    }
+    const distFromBottom = Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
+    const scrolledUp = el.scrollTop < lastScrollTopRef.current - 2;
+    lastScrollTopRef.current = el.scrollTop;
+    if (scrolledUp || distFromBottom <= 16) {
+      jumpingToBottomUntilRef.current = 0;
+    }
+    if (Date.now() < jumpingToBottomUntilRef.current) {
+      setShowJumpToBottom((prev) => (prev ? false : prev));
+      return;
+    }
+    const next = distFromBottom >= JUMP_TO_BOTTOM_THRESHOLD_PX;
+    setShowJumpToBottom((prev) => (prev === next ? prev : next));
+  }, []);
+
+  const handleJumpToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distFromBottom = Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      Boolean(window.matchMedia('(prefers-reduced-motion: reduce)')?.matches);
+    const useSmooth =
+      !prefersReducedMotion && distFromBottom <= 2400 && typeof el.scrollTo === 'function';
+    setShowJumpToBottom(false);
+    if (useSmooth) {
+      jumpingToBottomUntilRef.current = Date.now() + 900;
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    } else {
+      jumpingToBottomUntilRef.current = 0;
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+    }
+  }, []);
 
   // Reset state cleanly when target changes (seeding synchronously from cache to avoid flicker)
   useEffect(() => {
@@ -112,12 +157,15 @@ export const AgentExchangeDrawer: React.FC<{
       prevTargetKeyRef.current = targetKey;
       didInitialScrollRef.current = false;
       prevScrollHeightRef.current = null;
+      jumpingToBottomUntilRef.current = 0;
+      lastScrollTopRef.current = 0;
       const cached = cacheKey ? exchangeMemoryCache.get(cacheKey) : undefined;
       setLimitStep(0);
       setEntries(cached?.entries ?? []);
       setPeerFromServer(cached?.peer ?? null);
       setError(null);
       setExiting(false);
+      setShowJumpToBottom(false);
       closedRef.current = false;
       if (exitTimerRef.current) {
         clearTimeout(exitTimerRef.current);
@@ -249,13 +297,23 @@ export const AgentExchangeDrawer: React.FC<{
       const delta = el.scrollHeight - prevScrollHeightRef.current;
       el.scrollTop = Math.max(0, el.scrollTop + delta);
       prevScrollHeightRef.current = null;
-      return;
-    }
-    if (!didInitialScrollRef.current && entries.length > 0) {
+    } else if (!didInitialScrollRef.current && entries.length > 0) {
       el.scrollTop = el.scrollHeight;
       didInitialScrollRef.current = true;
     }
-  }, [entries, loading]);
+    lastScrollTopRef.current = el.scrollTop;
+    syncJumpToBottomVisibility();
+  }, [entries, loading, syncJumpToBottomVisibility]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      syncJumpToBottomVisibility();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [targetKey, syncJumpToBottomVisibility]);
 
   if (!target) return null;
 
@@ -372,6 +430,13 @@ export const AgentExchangeDrawer: React.FC<{
           aria-busy={loading}
           aria-label={bi('Bot 间对话记录', 'Bot exchange transcript', lang)}
           tabIndex={0}
+          onScroll={syncJumpToBottomVisibility}
+          onWheel={(e) => {
+            if (e.deltaY < 0) jumpingToBottomUntilRef.current = 0;
+          }}
+          onTouchStart={() => {
+            jumpingToBottomUntilRef.current = 0;
+          }}
           className="absolute inset-x-0 top-0 bottom-[64px] z-[1] overflow-y-auto overflow-x-hidden select-text cursor-text focus:outline-none [scrollbar-gutter:stable]"
         >
           <div className="min-h-full px-[max(16px,calc(50%-384px))] pt-[76px] pb-[44px] flex flex-col">
@@ -592,6 +657,21 @@ export const AgentExchangeDrawer: React.FC<{
             backgroundImage: 'linear-gradient(to top, var(--rok-bg-paper), transparent)',
           }}
         />
+
+        {!exiting && !loading && !error && entries.length > 0 && showJumpToBottom && (
+          <button
+            type="button"
+            data-testid="agent-exchange-jump-to-bottom"
+            aria-label={bi('回到底部', 'Jump to latest', lang)}
+            onClick={handleJumpToBottom}
+            className="rok-jump-btn-in rok-pop-glass absolute bottom-[72px] left-1/2 -translate-x-1/2 z-[4] h-8 px-3 gap-1.5 rounded-full shadow-[0_6px_20px_rgba(0,0,0,0.08)] flex items-center justify-center text-[12px] font-semibold cursor-pointer hover:bg-[var(--rok-bg-surface-2)] transition-[bottom,opacity,transform,background-color] duration-200"
+          >
+            <ArrowDown className="w-3.5 h-3.5 text-[var(--rok-text-primary)] shrink-0" />
+            <span className="text-[var(--rok-text-primary)] whitespace-nowrap">
+              {bi('回到底部', 'Jump to latest', lang)}
+            </span>
+          </button>
+        )}
       </div>
 
       {/* Floating bottom close pill (matches upstream sand-exchange-sheet__footer + eln) */}

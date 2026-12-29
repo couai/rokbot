@@ -1,21 +1,42 @@
 import type { ScenarioKey } from '@rokbot/protocol';
+import { sleepAbortable } from '../util/fetch-retry.js';
 import { autoCompactionThreshold, compactMessagesInPlaceForOverflow } from './compaction.js';
-import type { SentPrefixState } from './context-planner.js';
+import { turnReminder, type SentPrefixState } from './context-planner.js';
 import {
   checkForAgentMessageLooping, classifyWorkerToolDomain, createLoopReminderMessage,
-  createMaxStepsWrapUpPrompt, createSubagentMaxStepsFallbackText, estimateChatMessagesSize, TurnStateHandle,
+  createMaxStepsWrapUpPrompt, createSubagentMaxStepsFallbackText, estimateChatMessagesSize,
+  formatUserFacingTurnError, STREAM_INTERRUPTION_CONTINUATION_PROMPT, TurnStateHandle,
 } from './engine/index.js';
 import { computeUsageCostUsd } from './model-pricing.js';
 import { resolvePromptCacheRetentionMs } from './prompt-retention.js';
 import { isInputTokenLimitError } from './providers/index.js';
 import { ThinkTagSplitter } from './providers/think-tag-filter.js';
-import type { ToolCall } from './providers/types.js';
+import type { ChatMessage, ToolCall, Usage } from './providers/types.js';
+import { createContinuationOverlapFilter } from './turn-stream.js';
 import { prepareWorkerContext } from './worker/context.js';
 import { createWorkerToolStep } from './worker/execution.js';
 import { admitWorker, WorkerSession } from './worker/lifecycle.js';
 import type { WorkerHandle, WorkerLoopDeps, WorkerParams } from './worker/types.js';
 
 export { rebaseWorktreePath, rebaseWorktreeToolArgs, WorktreePathEscapeError } from './engine/worktree-isolation.js';
+
+function resolveStepCostUsd(
+  usage: Usage,
+  pricing: ReturnType<WorkerLoopDeps['router']['getPricingForModel']>,
+): number | null {
+  if (typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd) && usage.costUsd >= 0) {
+    return usage.costUsd;
+  }
+  return computeUsageCostUsd(
+    {
+      inputTokens: usage.input,
+      outputTokens: usage.output,
+      cachedTokens: usage.cacheRead,
+      cacheWriteTokens: usage.cacheWrite,
+    },
+    pricing,
+  );
+}
 
 /** Run one isolated or forked worker, including the model loop, tool journal and session checkpoints. */
 export class WorkerLoop {
@@ -145,15 +166,29 @@ export class WorkerLoop {
 
       let workerOverflowRetries = 0;
       const MAX_WORKER_OVERFLOW_RETRIES = 2;
+      let skipWorkerStepReset = false;
+      let pendingWorkerText = '';
+      let activeWorkerContinuationPair: [ChatMessage, ChatMessage] | null = null;
+      const clearWorkerContinuation = () => {
+        if (!activeWorkerContinuationPair) return;
+        const [aMsg, uMsg] = activeWorkerContinuationPair;
+        activeWorkerContinuationPair = null;
+        const idx = messages.indexOf(aMsg);
+        if (idx >= 0 && messages[idx + 1] === uMsg) {
+          messages.splice(idx, 2);
+        }
+      };
       let workerSentState: SentPrefixState | null = initialForkSentState;
       let workerCompactionSeq = 0;
       const subApiFormat = subCandidate?.provider?.apiFormat ?? subCandidate?.providerConfig?.apiFormat ?? '';
       const planWorker = () => this.deps.planRequestContext(
-        conv.id, messages, workerSentState, subWindowLimit, ctx.signal,
+        params.peerDelegation ? speaker.id : conv.id, messages, workerSentState, subWindowLimit, ctx.signal,
         `${lastCandidateInfo.providerId}\n${lastCandidateInfo.model}`,
         resolvePromptCacheRetentionMs(subApiFormat, lastCandidateInfo.model), workerCompactionSeq,
       );
       for (turnState.stepIndex = 0; turnState.stepIndex < turnState.maxSteps; turnState.stepIndex++) {
+        if (!skipWorkerStepReset) turnState.resetPerStepCounters();
+        skipWorkerStepReset = false;
         lastStepExecutedToolCalls = false;
         if (ctx.signal.aborted) {
           return session.abort(ctx, messages);
@@ -174,12 +209,16 @@ export class WorkerLoop {
           });
         }
 
-        let textAccum = '';
+        let textAccum = pendingWorkerText;
+        pendingWorkerText = '';
         let sawUsage = false;
         const stepStartMs = Date.now();
         let stepFirstTokenMs: number | null = null;
         const toolCalls: ToolCall[] = [];
         const subThinkSplitter = new ThinkTagSplitter();
+        const continuationFilter = createContinuationOverlapFilter(textAccum, (delta) => {
+          textAccum += delta;
+        });
         let workerPlan = await planWorker();
         if (autoCompactWorker && estimateChatMessagesSize(workerPlan.messages).tokens >= Math.floor(subWindowLimit * 0.78)) {
           const compacted = await compactMessagesInPlaceForOverflow({
@@ -191,6 +230,7 @@ export class WorkerLoop {
             streamSummaryFn: this.deps.isDemoLlmMode() ? undefined : (p) => this.deps.summaries.streamSummaryText(p),
           });
           if (compacted) {
+            clearWorkerContinuation();
             messages.splice(0, messages.length, ...compacted.messages);
             workerCompactionSeq++;
             workerPlan = await planWorker();
@@ -229,6 +269,7 @@ export class WorkerLoop {
                 botName: speaker.name,
                 subagentType: params.subagentType,
                 subagentId: ctx.subagentId,
+                ...(params.userId ? { tenantKey: params.userId } : {}),
                 ...(context.shareParentCacheKey ? { forkShareParentCache: true } : {}),
               },
             },
@@ -242,19 +283,29 @@ export class WorkerLoop {
               model: candidate.model,
             };
             if (event.type === 'discard-prefix-as-reasoning') {
+              continuationFilter.reset();
               textAccum = '';
             } else if (event.type === 'text') {
               if (stepFirstTokenMs === null && event.delta.length > 0) stepFirstTokenMs = Date.now();
               for (const part of subThinkSplitter.push(event.delta)) {
-                if (part.type === 'discard-prefix-as-reasoning') textAccum = '';
-                else if (part.type === 'text') textAccum += part.delta;
+                if (part.type === 'discard-prefix-as-reasoning') {
+                  continuationFilter.reset();
+                  textAccum = '';
+                } else if (part.type === 'text') {
+                  continuationFilter.push(part.delta);
+                }
               }
             } else if (event.type === 'tool-call') {
               if (stepFirstTokenMs === null) stepFirstTokenMs = Date.now();
               for (const part of subThinkSplitter.finish()) {
-                if (part.type === 'discard-prefix-as-reasoning') textAccum = '';
-                else if (part.type === 'text') textAccum += part.delta;
+                if (part.type === 'discard-prefix-as-reasoning') {
+                  continuationFilter.reset();
+                  textAccum = '';
+                } else if (part.type === 'text') {
+                  continuationFilter.push(part.delta);
+                }
               }
+              continuationFilter.flush();
               toolCalls.push(event.call);
               stepTools.prefetch(event.call);
             } else if (event.type === 'usage') {
@@ -273,13 +324,8 @@ export class WorkerLoop {
                 observedAtMs: Date.now(),
                 inFlight: true,
               });
-              const costUsd = computeUsageCostUsd(
-                {
-                  inputTokens: u.input,
-                  outputTokens: u.output,
-                  cachedTokens: u.cacheRead,
-                  cacheWriteTokens: u.cacheWrite,
-                },
+              const costUsd = resolveStepCostUsd(
+                u,
                 this.deps.router.getPricingForModel(lastCandidateInfo.model, {
                   providerId: lastCandidateInfo.providerId,
                   profileId: lastCandidateInfo.profileId,
@@ -336,6 +382,7 @@ export class WorkerLoop {
               streamSummaryFn: this.deps.isDemoLlmMode() ? undefined : (p) => this.deps.summaries.streamSummaryText(p),
             });
             if (compacted) {
+              clearWorkerContinuation();
               messages.splice(0, messages.length, ...compacted.messages);
               workerSentState = null;
               workerCompactionSeq++;
@@ -345,12 +392,21 @@ export class WorkerLoop {
               continue;
             }
           }
-          return session.fail(ctx, messages, finalText, errMsg);
+          const userErr = formatUserFacingTurnError(streamErr, params.prompt);
+          if (userErr !== errMsg) {
+            console.warn(`[rokbot-host] worker failed for ${conv.id} (subagent=${ctx.subagentId}): ${errMsg}`);
+          }
+          return session.fail(ctx, messages, finalText, userErr);
         }
         for (const part of subThinkSplitter.finish()) {
-          if (part.type === 'discard-prefix-as-reasoning') textAccum = '';
-          else if (part.type === 'text') textAccum += part.delta;
+          if (part.type === 'discard-prefix-as-reasoning') {
+            continuationFilter.reset();
+            textAccum = '';
+          } else if (part.type === 'text') {
+            continuationFilter.push(part.delta);
+          }
         }
+        continuationFilter.flush();
         if (!sawUsage && (textAccum.length > 0 || toolCalls.length > 0)) {
           const estIn = Math.max(16, Math.ceil(estimateChatMessagesSize(workerPlan.messages).tokens));
           const estOut = Math.max(8, Math.ceil(textAccum.length / 4));
@@ -385,6 +441,7 @@ export class WorkerLoop {
           break;
         }
 
+        clearWorkerContinuation();
         messages.push({ role: 'assistant', content: textAccum, toolCalls });
         try {
           await stepTools.execute(toolCalls, workerPlan.messages);
@@ -424,9 +481,11 @@ export class WorkerLoop {
         messages.push({ role: 'user', content: createMaxStepsWrapUpPrompt(maxSteps) });
         let wrapUpText = '';
         const wrapThinkSplitter = new ThinkTagSplitter();
+        const wrapStepStartMs = Date.now();
+        let wrapFirstTokenMs: number | null = null;
         try {
           const wrapPlan = await planWorker();
-          for await (const { event } of this.deps.router.streamWithFallback(
+          for await (const { event, candidate } of this.deps.router.streamWithFallback(
             speaker.id,
             {
               messages: wrapPlan.messages,
@@ -437,15 +496,24 @@ export class WorkerLoop {
                 botId: speaker.id,
                 botName: speaker.name,
                 subagentType: params.subagentType,
+                subagentId: ctx.subagentId,
+                ...(params.userId ? { tenantKey: params.userId } : {}),
+                ...(context.shareParentCacheKey ? { forkShareParentCache: true } : {}),
               },
             },
             'subagent',
             routeSnapshot,
             wrapPlan.selectMessagesForProvider,
           )) {
+            lastCandidateInfo = {
+              providerId: candidate.providerId,
+              profileId: candidate.profileId,
+              model: candidate.model,
+            };
             if (event.type === 'discard-prefix-as-reasoning') {
               wrapUpText = '';
             } else if (event.type === 'text') {
+              if (wrapFirstTokenMs === null && event.delta.length > 0) wrapFirstTokenMs = Date.now();
               for (const part of wrapThinkSplitter.push(event.delta)) {
                 if (part.type === 'discard-prefix-as-reasoning') wrapUpText = '';
                 else if (part.type === 'text') wrapUpText += part.delta;
@@ -454,6 +522,13 @@ export class WorkerLoop {
               const u = event.usage;
               session.tokensUsed +=
                 u.input + u.output + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0) + (u.reasoning ?? 0);
+              const costUsd = resolveStepCostUsd(
+                u,
+                this.deps.router.getPricingForModel(lastCandidateInfo.model, {
+                  providerId: lastCandidateInfo.providerId,
+                  profileId: lastCandidateInfo.profileId,
+                }),
+              );
               this.deps.db.recordUsage({
                 userId: params.userId,
                 agentId: conv.id,
@@ -467,6 +542,10 @@ export class WorkerLoop {
                 cacheRead: u.cacheRead,
                 cacheWrite: u.cacheWrite,
                 reasoning: u.reasoning,
+                latencyMs: Math.max(1, Date.now() - wrapStepStartMs),
+                ttftMs: wrapFirstTokenMs !== null ? Math.max(0, wrapFirstTokenMs - wrapStepStartMs) : undefined,
+                generationMs: wrapFirstTokenMs !== null ? Math.max(1, Date.now() - wrapFirstTokenMs) : undefined,
+                ...(costUsd !== null ? { costUsd } : {}),
               });
             }
           }

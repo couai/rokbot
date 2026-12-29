@@ -15,6 +15,8 @@ export interface TurnOptions {
   backgroundJobId?: string;
   role?: PromptRole;
   isOnboarding?: boolean;
+  /** Marks unsolicited background/proactive wakes that must enforce opt-in CallUser settings. */
+  proactiveTurn?: boolean;
   pendingWorkKey?: string;
   resumeAttempts?: number;
   /** In a group: the members this turn is for, instead of those its prompt mentions. */

@@ -40,4 +40,5 @@ Default ports:
 - GitHub Releases (full installers + SHA256SUMS.txt): https://github.com/hongfaqiu/rokbot/releases/latest
 - iOS TestFlight Public Beta (Open): https://testflight.apple.com/join/fkxkCeAz
 - Cloudflare R2 CDN (latest builds + RBDELTA1 incremental patches): https://updates.rokbot.cosfoc.com/
-- Current live versions: Desktop/Web `v0.3.0`, Host `v0.3.0`, Android `v0.3.0`, iOS `v0.2.0` (Build 58).
+- Current live versions: Desktop/Web `v0.3.7`, Host `v0.3.7`, Android `v0.3.7` (versionCode 77), iOS `v0.3.0` (Build 67).
+- Verified Benchmarks: `bench:host` 61/61 deterministic pass (`89.41/100`, `P0=0`, `P1=0`, `97.3%` `warmAppendRatio`, `95.4%` avg KV hit, `54 ms` P50 TTFT); `bench:competitor` 5-way `full11` parity (`codex/gpt-6.3-astra`, `--rokbot-single-host`, `PARITY=MATCH`): RokBot `11/11` in `207.7s` (fastest on 10/11 scenarios, `369,039` lowest total prompt input, `0` duplicates; post-#592 `4,653 ms` TTFT and `92.06%` KV hit).

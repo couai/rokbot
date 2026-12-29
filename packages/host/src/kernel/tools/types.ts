@@ -79,7 +79,7 @@ export interface ApprovalCheck {
   reason?: string;
 }
 
-export type AgentMessageDispatchFn = (params: {
+export interface AgentMessageDispatchParams {
   fromAgentId: string;
   userId: string;
   toAgentId?: string;
@@ -87,8 +87,19 @@ export type AgentMessageDispatchFn = (params: {
   message: string;
   fallbackContent?: string;
   dispatchTurn?: boolean;
+  /** Where the sender is working; a group when it takes its turn there. */
   conversationAgentId?: string;
-}) => {
+  /** Run the target bot silently via an internal audit-only channel (no target transcript/unread/push). */
+  internal?: boolean;
+  /** Wait for completion (including background workers spawned by the target) and return the final result. */
+  awaitResult?: boolean;
+  /** Optional wait timeout in milliseconds (clamped 50..300_000, default 60_000). */
+  timeoutMs?: number;
+  /** Cooperative abort signal from the outer tool execution context. */
+  signal?: AbortSignal;
+}
+
+export interface AgentMessageDispatchResult {
   ok: boolean;
   error?: string;
   fromAgentId?: string;
@@ -96,7 +107,17 @@ export type AgentMessageDispatchFn = (params: {
   senderEntryId?: string;
   recipientEntryId?: string;
   dispatched?: boolean;
-};
+  groupRelay?: boolean;
+  internal?: boolean;
+  status?: 'completed' | 'pending' | 'error';
+  subagentId?: string;
+  result?: string;
+  note?: string;
+}
+
+export type AgentMessageDispatchFn = (params: AgentMessageDispatchParams) => AgentMessageDispatchResult;
+
+export type AgentMessageAsyncDispatchFn = (params: AgentMessageDispatchParams) => Promise<AgentMessageDispatchResult>;
 
 export type SendToUserFn = (params: {
   agentId: string;
@@ -258,6 +279,7 @@ export interface ToolRunnerHooks {
   }) => Promise<WorkflowResult>;
   activateDeferredToolsFn?: (convId: string, toolNames: string[]) => void;
   getActivatedDeferredToolsFn?: (conversationAgentId: string) => ReadonlySet<string>;
+  dispatchAgentMessageAsyncFn?: AgentMessageAsyncDispatchFn;
   onGoalUpdated?: (agentId: string) => void;
   onProgressStateChanged?: (agentId: string) => void;
   onTasksChanged?: (agentId: string) => void;
@@ -394,10 +416,14 @@ export function buildActionSignature(toolName: string, args: Record<string, unkn
 
 export interface ToolExecOpts {
   conversationAgentId?: string;
+  /** Keep shell execution foreground (used by silent internal peer delegations). */
+  disableBackgroundShell?: boolean;
   /** Streamed ToolSearch is speculative. The owning loop activates results in replay order. */
   sessionTools?: readonly ToolSpec[];
   /** Discovery follows the same external vision filter as the live catalog. */
   modelSupportsVision?: boolean;
+  /** Marks unsolicited background/proactive turns that enforce opt-in CallUser settings. */
+  proactiveTurn?: boolean;
   /** Tools disabled by the calling worker are also unavailable for discovery. */
   excludedTools?: ReadonlySet<string>;
   requestId?: string;
@@ -416,7 +442,7 @@ export interface ToolRunnerAccess {
   readonly agentMessageFn?: AgentMessageDispatchFn;
   getHooks(): ToolRunnerHooks;
   readonly pendingVoiceSyntheses: Map<string, { promise: Promise<void>; abort: AbortController }>;
-  getToolsForAgent(agentId: string, opts?: { conversationAgentId?: string; userId?: string; modelSupportsVision?: boolean }): ToolSpec[];
+  getToolsForAgent(agentId: string, opts?: { conversationAgentId?: string; userId?: string; modelSupportsVision?: boolean; proactiveTurn?: boolean }): ToolSpec[];
   isCuaToolName(toolName: string): boolean;
   normalizeCuaAction(toolName: string): string;
   hasConfiguredTtsEndpoint(): boolean;

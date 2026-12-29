@@ -196,7 +196,7 @@ describe('r52 realtime roster sync, living bot activity, and scroll behavior', (
     expect(screen.getByTestId('chat-progress-indicator')).toBeTruthy();
   });
 
-  it('disables Virtuoso followOutput conflict and renders bottom activity row for inferred running tool-call', () => {
+  it('disables Virtuoso followOutput conflict and renders bottom activity row for inferred running tool-call', async () => {
     const now = Date.now();
     useChatStore.setState({
       entriesByAgent: {
@@ -227,7 +227,7 @@ describe('r52 realtime roster sync, living bot activity, and scroll behavior', (
     Object.defineProperty(mockVirtuoso, 'scrollTop', { value: 100, writable: true, configurable: true });
     fireEvent.wheel(mockVirtuoso, { deltaY: -120 });
     fireEvent.scroll(mockVirtuoso);
-    const jumpBtn = screen.getByTestId('chat-jump-to-bottom');
+    const jumpBtn = await screen.findByTestId('chat-jump-to-bottom');
     fireEvent.click(jumpBtn);
     expect(mockVirtuoso.scrollTo).not.toHaveBeenCalled();
   });

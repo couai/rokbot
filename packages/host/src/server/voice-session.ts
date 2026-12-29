@@ -1,9 +1,15 @@
 import { raceWithAbort } from '../kernel/engine/index.js';
 import { uuid } from '../util/ids.js';
-import type { ActiveAgentCall, PendingVoiceSession, VoiceCallTurnRecord, VoiceHangupOptions } from './voice-call-types.js';
+import type {
+  ActiveAgentCall,
+  PendingVoiceSession,
+  PregeneratedOpeningAudio,
+  VoiceCallTurnRecord,
+  VoiceHangupOptions,
+} from './voice-call-types.js';
 import { VoiceResponse } from './voice-playback.js';
 import { createVoiceSessionVision } from './voice-session-vision.js';
-import { SAMPLE_RATE, normalizeVoicePreference, stripMarkdownForSpeech } from './voice-synthesis.js';
+import { SAMPLE_RATE, estimateSpokenVoiceDurationMs, normalizeVoicePreference, stripMarkdownForSpeech } from './voice-synthesis.js';
 import type { VoiceTurnProcessor, VoiceTurnServices } from './voice-turn.js';
 import {
   DEFAULT_VAD_ONSET_MS,
@@ -214,8 +220,14 @@ export function startVoiceSession(
       if (reason) pendingHangup.reason = reason;
       return;
     }
+    const spokenFloorMs = opts.spokenText
+      ? estimateSpokenVoiceDurationMs(opts.spokenText, activeCall.voice.speed)
+      : 0;
+    const effectiveAudioMs = opts.waitForPlayback
+      ? Math.max(opts.estimatedAudioMs ?? 0, spokenFloorMs)
+      : 0;
     const fallbackMs = opts.waitForPlayback
-      ? Math.min(20_000, Math.max(800, Math.round((opts.estimatedAudioMs ?? 0) + 1_200)))
+      ? Math.min(60_000, Math.max(1_800, Math.round(effectiveAudioMs * 1.5 + 2_500)))
       : 150;
     const timer = setTimeout(() => {
       closeCallCleanly(reason ? `Ended by assistant: ${reason}` : 'Ended by assistant');
@@ -233,6 +245,7 @@ export function startVoiceSession(
       endedBy: 'agent',
       ...(reason ? { reason } : {}),
       waitForPlayback: opts.waitForPlayback,
+      ...(effectiveAudioMs > 0 ? { estimatedAudioMs: effectiveAudioMs } : {}),
       ...(opts.afterItemId ? { item_id: opts.afterItemId } : {}),
     });
   };
@@ -251,8 +264,8 @@ export function startVoiceSession(
       : null;
   }
 
-  const speakSystemNotice = (text: string) =>
-    services.speakSystemNotice(session, activeCall, sendEvent, text, callTurns, setActiveResponseState, onAssistantSpoken);
+  const speakSystemNotice = (text: string, pregen?: PregeneratedOpeningAudio) =>
+    services.speakSystemNotice(session, activeCall, sendEvent, text, callTurns, setActiveResponseState, onAssistantSpoken, pregen);
 
   let turnQueue: Promise<void> = Promise.resolve();
   let openingLineTimer: ReturnType<typeof setTimeout> | null = null;
@@ -260,6 +273,7 @@ export function startVoiceSession(
     if (openingLineTimer) {
       clearTimeout(openingLineTimer);
       openingLineTimer = null;
+      session.pregenOpening?.abortController.abort();
     }
   };
   activeCall.onEndRequested = ({ reason, farewell }) => {
@@ -270,12 +284,17 @@ export function startVoiceSession(
       turnQueue = turnQueue
         .then(async () => {
           if (closedHandled || pendingHangup) return;
+          const priorRemainingMs =
+            latestOutput && !latestOutput.cancelled && !latestOutput.drained
+              ? latestOutput.remainingPlaybackMs
+              : 0;
           const spoken = await speakSystemNotice(spokenFarewell);
           scheduleGracefulHangup({
             reason,
             afterItemId: spoken?.outItemId,
-            waitForPlayback: Boolean(spoken?.emittedAudio),
-            estimatedAudioMs: spoken?.estimatedAudioMs,
+            waitForPlayback: Boolean(spoken?.emittedAudio || spokenFarewell),
+            estimatedAudioMs: priorRemainingMs + (spoken?.estimatedAudioMs ?? 0),
+            spokenText: spokenFarewell,
           });
         })
         .catch(() => {
@@ -285,7 +304,21 @@ export function startVoiceSession(
     }
     turnQueue = turnQueue
       .then(() => {
-        scheduleGracefulHangup({ reason, waitForPlayback: false });
+        if (closedHandled || pendingHangup) return;
+        const stillPlaying =
+          latestOutput && !latestOutput.cancelled && !latestOutput.drained
+            ? latestOutput.remainingPlaybackMs
+            : 0;
+        if (stillPlaying > 0 && latestOutput) {
+          scheduleGracefulHangup({
+            reason,
+            afterItemId: latestOutput.outItemId,
+            waitForPlayback: true,
+            estimatedAudioMs: stillPlaying,
+          });
+        } else {
+          scheduleGracefulHangup({ reason, waitForPlayback: false });
+        }
       })
       .catch(() => {
         scheduleGracefulHangup({ reason, waitForPlayback: false });
@@ -293,15 +326,19 @@ export function startVoiceSession(
   };
   if (session.openingLine && session.openingLine.trim()) {
     const openingText = session.openingLine.trim();
+    const openingDelayMs = session.pregenOpening ? 80 : 150;
     openingLineTimer = setTimeout(() => {
       openingLineTimer = null;
-      if (closedHandled || pendingHangup || ws.readyState !== ws.OPEN || inSpeech || callTurns.length > 0) return;
+      if (closedHandled || pendingHangup || ws.readyState !== ws.OPEN || inSpeech || callTurns.length > 0) {
+        session.pregenOpening?.abortController.abort();
+        return;
+      }
       turnQueue = turnQueue
         .then(async () => {
-          await speakSystemNotice(openingText);
+          await speakSystemNotice(openingText, session.pregenOpening);
         })
         .catch(() => undefined);
-    }, 450);
+    }, openingDelayMs);
     openingLineTimer.unref?.();
   }
 
@@ -672,7 +709,7 @@ export function startVoiceSession(
           : 'Ended by assistant';
         pendingHangup.timer = setTimeout(() => {
           closeCallCleanly(closeReason);
-        }, 250);
+        }, 350);
         pendingHangup.timer.unref?.();
         return;
       }

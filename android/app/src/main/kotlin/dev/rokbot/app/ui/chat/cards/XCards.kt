@@ -74,7 +74,7 @@ fun XCards(
         }.distinct().take(4)
         if (mediaUrls.isNotEmpty()) {
             val ctx = androidx.compose.ui.platform.LocalContext.current
-            val scrollingState = dev.rokbot.app.ui.chat.LocalChatListScrollingState.current
+            val scrollSignal = dev.rokbot.app.ui.chat.LocalChatScrollSignal.current
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 mediaUrls.forEach { imgUrl ->
                     val memKey = "x_media:$imgUrl"
@@ -84,12 +84,12 @@ fun XCards(
                     }
                     val decodeGateOpenState = androidx.compose.runtime.remember(memKey, hasCoilHit) {
                         androidx.compose.runtime.mutableStateOf(
-                            hasCoilHit || !androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation { scrollingState.value }
+                            hasCoilHit || !scrollSignal.isScrolling
                         )
                     }
                     androidx.compose.runtime.LaunchedEffect(memKey, hasCoilHit) {
                         if (!decodeGateOpenState.value) {
-                            dev.rokbot.app.ui.chat.awaitChatScrollSettled(scrollingState, settleMs = 120L)
+                            dev.rokbot.app.ui.chat.awaitChatScrollSettled(scrollSignal, settleMs = 120L)
                             decodeGateOpenState.value = true
                         }
                     }

@@ -12,6 +12,8 @@ export interface ToolExecutionResult {
   isError?: boolean;
   /** Images attached strictly to the model's multimodal visual context (never auto-posted to user chat). */
   visionAttachments?: VisionImageRef[];
+  /** When true, `imageAttachment` is delivered to chat UI only and NOT fed back into LLM vision context. */
+  skipImageVisionFeedback?: boolean;
   imageAttachment?: {
     path: string;
     fileName: string;

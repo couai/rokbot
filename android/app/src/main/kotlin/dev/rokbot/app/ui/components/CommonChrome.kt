@@ -66,6 +66,22 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
+import androidx.compose.ui.node.LayoutModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.currentValueOf
+import androidx.compose.ui.platform.InspectorInfo
+import androidx.compose.ui.unit.Constraints
+import coil3.SingletonImageLoader
+import coil3.memory.MemoryCache
+import dev.rokbot.app.ui.chat.fastStringFingerprint
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -231,21 +247,32 @@ fun AgentAvatar(
         ) {
             if (agent.isGroup && !customAvatarUrl.isNullOrBlank()) {
                 val coilModel = rememberAvatarCoilModel(customAvatarUrl)
-                if (members.size >= 2) {
-                    GroupAvatarMosaic(
-                        members = members,
-                        gatewayUrl = gatewayUrl,
-                        fallbackStyle = effectiveStyle,
-                        size = size,
-                        dimmed = dimmed
+                val context = LocalContext.current
+                val memKey = remember(customAvatarUrl, stableCacheKey) {
+                    stableCacheKey ?: avatarDataMemKey(customAvatarUrl)
+                }
+                var customLoaded by remember(customAvatarUrl, memKey) {
+                    mutableStateOf(
+                        SingletonImageLoader.get(context).memoryCache?.get(MemoryCache.Key(memKey)) != null
                     )
-                } else {
-                    SingleAvatarCore(
-                        id = agent.id,
-                        name = agent.name,
-                        avatarUrl = null,
-                        size = size
-                    )
+                }
+                if (!customLoaded) {
+                    if (members.size >= 2) {
+                        GroupAvatarMosaic(
+                            members = members,
+                            gatewayUrl = gatewayUrl,
+                            fallbackStyle = effectiveStyle,
+                            size = size,
+                            dimmed = dimmed
+                        )
+                    } else {
+                        SingleAvatarCore(
+                            id = agent.id,
+                            name = agent.name,
+                            avatarUrl = null,
+                            size = size
+                        )
+                    }
                 }
                 if (coilModel != null) {
                     RetryableAvatarAsyncImage(
@@ -254,6 +281,7 @@ fun AgentAvatar(
                         stableCacheKey = stableCacheKey,
                         size = size,
                         dimmed = dimmed,
+                        onLoadedChange = { customLoaded = it },
                         modifier = Modifier
                             .fillMaxSize()
                             .clip(CircleShape)
@@ -306,29 +334,32 @@ private val avatarDataUriByteCache = object : android.util.LruCache<String, Byte
     override fun sizeOf(key: String, value: ByteArray): Int = value.size
 }
 
+internal fun avatarDataMemKey(source: String): String {
+    return "avatar_mem:${source.length}:${fastStringFingerprint(source)}"
+}
+
 @Composable
 internal fun rememberAvatarCoilModel(source: String?): Any? {
-    return remember(source) {
-        if (source.isNullOrBlank()) {
-            null
-        } else if (source.startsWith("data:") && source.contains(";base64,")) {
-            val cached = avatarDataUriByteCache.get(source)
-            if (cached != null) {
-                cached
-            } else {
-                val b64 = source.substringAfter(";base64,")
-                val decoded = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
-                if (decoded != null) {
-                    avatarDataUriByteCache.put(source, decoded)
-                    decoded
-                } else {
-                    source
-                }
+    if (source.isNullOrBlank()) return null
+    val isBase64Data = remember(source) { source.startsWith("data:") && source.contains(";base64,") }
+    if (!isBase64Data) return source
+    val cacheKey = remember(source) { avatarDataMemKey(source) }
+    val cached = remember(cacheKey) { synchronized(avatarDataUriByteCache) { avatarDataUriByteCache.get(cacheKey) } }
+    var decodedBytes by remember(cacheKey) { mutableStateOf(cached) }
+    LaunchedEffect(cacheKey, source) {
+        if (decodedBytes != null) return@LaunchedEffect
+        val decoded = withContext(Dispatchers.Default) {
+            val b64 = source.substringAfter(";base64,")
+            runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+        }
+        if (decoded != null) {
+            synchronized(avatarDataUriByteCache) {
+                avatarDataUriByteCache.put(cacheKey, decoded)
             }
-        } else {
-            source
+            decodedBytes = decoded
         }
     }
+    return decodedBytes
 }
 
 @Composable
@@ -414,7 +445,7 @@ private fun RetryableAvatarAsyncImage(
             retryEpoch++
         }
     }
-    val memKey = stableCacheKey ?: "avatar_mem:${avatarUrl.hashCode()}"
+    val memKey = remember(avatarUrl, stableCacheKey) { stableCacheKey ?: avatarDataMemKey(avatarUrl) }
     val requestModel = remember(coilModel, memKey, sizePx, retryEpoch, context) {
         val b = ImageRequest.Builder(context)
             .data(coilModel)
@@ -486,7 +517,15 @@ private fun BotAvatarLeaf(
         buildStableAvatarCacheKey(agent.id, agent.avatarVersion, avatarUrl)
     }
     val hasRemoteAvatar = !avatarUrl.isNullOrBlank() && coilModel != null
-    var remoteLoaded by remember(avatarUrl) { mutableStateOf(false) }
+    val context = LocalContext.current
+    val memKey = remember(avatarUrl, stableCacheKey) {
+        avatarUrl?.let { stableCacheKey ?: avatarDataMemKey(it) }
+    }
+    var remoteLoaded by remember(avatarUrl, memKey) {
+        mutableStateOf(
+            memKey != null && SingletonImageLoader.get(context).memoryCache?.get(MemoryCache.Key(memKey)) != null
+        )
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -613,10 +652,13 @@ private fun GroupAvatarMosaic(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 shown.forEach { m ->
+                    val memberAvatarUrl = remember(m.id, m.avatarUrl, m.avatarDataUrl, m.avatarVersion, gatewayUrl) {
+                        resolveAvatarUrl(m, gatewayUrl)
+                    }
                     Box(modifier = Modifier.size(cellSize), contentAlignment = Alignment.Center) {
                         BotAvatarLeaf(
                             agent = m,
-                            avatarUrl = resolveAvatarUrl(m, gatewayUrl),
+                            avatarUrl = memberAvatarUrl,
                             style = BotAvatarStyle.fromId(m.avatarStyle ?: fallbackStyle.id),
                             size = cellSize,
                             isActive = false,
@@ -633,10 +675,13 @@ private fun GroupAvatarMosaic(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 shown.take(2).forEach { m ->
+                    val memberAvatarUrl = remember(m.id, m.avatarUrl, m.avatarDataUrl, m.avatarVersion, gatewayUrl) {
+                        resolveAvatarUrl(m, gatewayUrl)
+                    }
                     Box(modifier = Modifier.size(cellSize), contentAlignment = Alignment.Center) {
                         BotAvatarLeaf(
                             agent = m,
-                            avatarUrl = resolveAvatarUrl(m, gatewayUrl),
+                            avatarUrl = memberAvatarUrl,
                             style = BotAvatarStyle.fromId(m.avatarStyle ?: fallbackStyle.id),
                             size = cellSize,
                             isActive = false,
@@ -651,10 +696,13 @@ private fun GroupAvatarMosaic(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 shown.drop(2).forEach { m ->
+                    val memberAvatarUrl = remember(m.id, m.avatarUrl, m.avatarDataUrl, m.avatarVersion, gatewayUrl) {
+                        resolveAvatarUrl(m, gatewayUrl)
+                    }
                     Box(modifier = Modifier.size(cellSize), contentAlignment = Alignment.Center) {
                         BotAvatarLeaf(
                             agent = m,
-                            avatarUrl = resolveAvatarUrl(m, gatewayUrl),
+                            avatarUrl = memberAvatarUrl,
                             style = BotAvatarStyle.fromId(m.avatarStyle ?: fallbackStyle.id),
                             size = cellSize,
                             isActive = false,
@@ -1192,59 +1240,132 @@ fun Modifier.rokBotPressScale(
     enabled: Boolean = true,
     pressedScale: Float = 0.97f,
     interactionSource: MutableInteractionSource? = null
-): Modifier = composed {
-    val reducedMotion = LocalReducedMotion.current
-    val density = LocalDensity.current
-    val resolvedInteraction = interactionSource ?: remember { MutableInteractionSource() }
-    val isPressed by resolvedInteraction.collectIsPressedAsState()
-    val scaleState = animateFloatAsState(
-        targetValue = if (enabled && !reducedMotion && isPressed) pressedScale else 1f,
-        animationSpec = when {
-            reducedMotion -> snap()
-            isPressed -> tween(durationMillis = 90, easing = FastOutSlowInEasing)
-            else -> RokBotMotion.PressableBounceSpring
-        },
-        label = "rokbot_press_scale"
-    )
-    val cancelSlopPx = with(density) { 8.dp.toPx() }
-    val trackingModifier = if (interactionSource == null && enabled) {
-        Modifier.pointerInput(resolvedInteraction, cancelSlopPx) {
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                val press = PressInteraction.Press(down.position)
-                resolvedInteraction.tryEmit(press)
-                var ended = false
-                while (true) {
-                    val event = awaitPointerEvent(PointerEventPass.Initial)
-                    val change = event.changes.firstOrNull { it.id == down.id }
-                    if (change == null || !change.pressed) {
-                        resolvedInteraction.tryEmit(PressInteraction.Release(press))
-                        ended = true
-                        break
-                    }
-                    val dx = change.position.x - down.position.x
-                    val dy = change.position.y - down.position.y
-                    if (kotlin.math.hypot(dx, dy) > cancelSlopPx) {
-                        resolvedInteraction.tryEmit(PressInteraction.Cancel(press))
-                        ended = true
-                        break
+): Modifier {
+    if (!enabled) return this
+    return if (interactionSource != null) {
+        this.then(RokBotPressScaleElement(pressedScale = pressedScale, interactionSource = interactionSource))
+    } else {
+        composed {
+            val resolvedInteraction = remember { MutableInteractionSource() }
+            val density = LocalDensity.current
+            val cancelSlopPx = with(density) { 8.dp.toPx() }
+            Modifier
+                .pointerInput(resolvedInteraction, cancelSlopPx) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        val press = PressInteraction.Press(down.position)
+                        resolvedInteraction.tryEmit(press)
+                        var ended = false
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val change = event.changes.firstOrNull { it.id == down.id }
+                            if (change == null || !change.pressed) {
+                                resolvedInteraction.tryEmit(PressInteraction.Release(press))
+                                ended = true
+                                break
+                            }
+                            val dx = change.position.x - down.position.x
+                            val dy = change.position.y - down.position.y
+                            if (kotlin.math.hypot(dx, dy) > cancelSlopPx) {
+                                resolvedInteraction.tryEmit(PressInteraction.Cancel(press))
+                                ended = true
+                                break
+                            }
+                        }
+                        if (!ended) {
+                            resolvedInteraction.tryEmit(PressInteraction.Cancel(press))
+                        }
                     }
                 }
-                if (!ended) {
-                    resolvedInteraction.tryEmit(PressInteraction.Cancel(press))
+                .then(RokBotPressScaleElement(pressedScale = pressedScale, interactionSource = resolvedInteraction))
+        }
+    }
+}
+
+private data class RokBotPressScaleElement(
+    val pressedScale: Float,
+    val interactionSource: MutableInteractionSource
+) : ModifierNodeElement<RokBotPressScaleNode>() {
+    override fun create(): RokBotPressScaleNode = RokBotPressScaleNode(pressedScale, interactionSource)
+
+    override fun update(node: RokBotPressScaleNode) {
+        node.updateParams(pressedScale, interactionSource)
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "rokBotPressScale"
+        properties["pressedScale"] = pressedScale
+    }
+}
+
+private class RokBotPressScaleNode(
+    var pressedScale: Float,
+    private var interactionSource: MutableInteractionSource
+) : Modifier.Node(), LayoutModifierNode, CompositionLocalConsumerModifierNode {
+    private val scaleAnim = Animatable(1f)
+    private var collectJob: Job? = null
+    private var animJob: Job? = null
+
+    override fun onAttach() {
+        startCollecting()
+    }
+
+    override fun onDetach() {
+        collectJob?.cancel()
+        collectJob = null
+        animJob?.cancel()
+        animJob = null
+    }
+
+    fun updateParams(nextScale: Float, nextSource: MutableInteractionSource) {
+        pressedScale = nextScale
+        if (interactionSource !== nextSource) {
+            interactionSource = nextSource
+            if (isAttached) {
+                startCollecting()
+            }
+        }
+    }
+
+    private fun startCollecting() {
+        collectJob?.cancel()
+        collectJob = coroutineScope.launch {
+            var activeCount = 0
+            interactionSource.interactions.collect { interaction ->
+                val wasPressed = activeCount > 0
+                when (interaction) {
+                    is PressInteraction.Press -> activeCount++
+                    is PressInteraction.Release, is PressInteraction.Cancel -> activeCount = (activeCount - 1).coerceAtLeast(0)
+                }
+                val isPressed = activeCount > 0
+                if (isPressed != wasPressed) {
+                    val reduced = currentValueOf(LocalReducedMotion)
+                    animJob?.cancel()
+                    animJob = launch {
+                        val target = if (isPressed && !reduced) pressedScale else 1f
+                        if (reduced) {
+                            scaleAnim.snapTo(target)
+                        } else if (isPressed) {
+                            scaleAnim.animateTo(target, tween(durationMillis = 90, easing = FastOutSlowInEasing))
+                        } else {
+                            scaleAnim.animateTo(target, RokBotMotion.PressableBounceSpring)
+                        }
+                    }
                 }
             }
         }
-    } else {
-        Modifier
     }
-    this
-        .then(trackingModifier)
-        .graphicsLayer {
-            val s = scaleState.value
-            scaleX = s
-            scaleY = s
+
+    override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
+        val placeable = measurable.measure(constraints)
+        return layout(placeable.width, placeable.height) {
+            placeable.placeWithLayer(0, 0) {
+                val s = scaleAnim.value
+                scaleX = s
+                scaleY = s
+            }
         }
+    }
 }
 
 /**

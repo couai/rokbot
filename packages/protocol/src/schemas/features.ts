@@ -783,12 +783,16 @@ export const QuickPhraseSchema = z.object({
 });
 export type QuickPhrase = z.infer<typeof QuickPhraseSchema>;
 
+export const SuggestionsDisplayStyleSchema = z.enum(['popover', 'strip']);
+export type SuggestionsDisplayStyle = z.infer<typeof SuggestionsDisplayStyleSchema>;
+
 export const SuggestionsSettingsSchema = z.object({
   enabled: z.boolean(),
   aiEnabled: z.boolean(),
   completionEnabled: z.boolean(),
   learningEnabled: z.boolean(),
   localCompletionEnabled: z.boolean(),
+  displayStyle: SuggestionsDisplayStyleSchema.optional(),
   quickPhrases: z.array(QuickPhraseSchema),
   updatedAt: z.string().nullable(),
 });
@@ -809,6 +813,7 @@ export const SuggestionsResponseSchema = z.object({
   completionCandidates: z.array(z.string()).optional(),
   learningEnabled: z.boolean().optional(),
   localCompletionEnabled: z.boolean().optional(),
+  displayStyle: SuggestionsDisplayStyleSchema.optional(),
   suggestions: z.array(z.string()),
   items: z.array(SuggestionItemSchema),
   source: z.string(),
@@ -817,8 +822,20 @@ export const SuggestionsResponseSchema = z.object({
   agentId: z.string(),
   requestId: z.string(),
   historyId: z.string(),
+  contextDigest: z.string().optional(),
 });
 export type SuggestionsResponse = z.infer<typeof SuggestionsResponseSchema>;
+
+export const SuggestionQuoteInputSchema = z.union([
+  z.string(),
+  z
+    .object({
+      id: z.string().optional(),
+      text: z.string().optional(),
+      excerpt: z.string().optional(),
+    })
+    .passthrough(),
+]);
 
 export const SuggestionsRequestSchema = z.object({
   agentId: z.string().min(1),
@@ -826,7 +843,10 @@ export const SuggestionsRequestSchema = z.object({
   locale: z.string().optional(),
   requestId: z.string().optional(),
   prefetch: z.boolean().optional(),
-  quotes: z.array(z.string()).optional(),
+  refresh: z.boolean().optional(),
+  force: z.boolean().optional(),
+  excludeSuggestions: z.array(z.string()).optional(),
+  quotes: z.array(SuggestionQuoteInputSchema).optional(),
   recentMessages: z.array(z.record(z.string(), z.unknown())).optional(),
 }).passthrough();
 export type SuggestionsRequest = z.infer<typeof SuggestionsRequestSchema>;

@@ -310,6 +310,18 @@ interface RosterState {
 }
 
 let snapshotTimer: ReturnType<typeof setTimeout> | null = null;
+let snapshotIdleId: number | null = null;
+
+function cancelScheduledSnapshot(): void {
+  if (snapshotTimer) {
+    clearTimeout(snapshotTimer);
+    snapshotTimer = null;
+  }
+  if (snapshotIdleId !== null && typeof window !== 'undefined' && 'cancelIdleCallback' in window) {
+    (window as Window & { cancelIdleCallback: (id: number) => void }).cancelIdleCallback(snapshotIdleId);
+    snapshotIdleId = null;
+  }
+}
 let lastPendingAgents: AgentSummary[] | null = null;
 let unloadFlushRegistered = false;
 
@@ -329,18 +341,12 @@ function writeHomeSnapshotImmediate(agents: AgentSummary[]): void {
 }
 
 export function resetRosterRuntime(): void {
-  if (snapshotTimer) {
-    clearTimeout(snapshotTimer);
-    snapshotTimer = null;
-  }
+  cancelScheduledSnapshot();
   lastPendingAgents = null;
 }
 
 export function flushHomeSnapshotNow(): void {
-  if (snapshotTimer) {
-    clearTimeout(snapshotTimer);
-    snapshotTimer = null;
-  }
+  cancelScheduledSnapshot();
   const agents = lastPendingAgents ?? useRosterStore.getState().agents;
   lastPendingAgents = null;
   if (agents.length > 0) {
@@ -356,13 +362,23 @@ function scheduleSnapshotWrite(agents: AgentSummary[]): void {
     window.addEventListener('beforeunload', onExit);
     window.addEventListener('pagehide', onExit);
   }
-  if (snapshotTimer) clearTimeout(snapshotTimer);
-  snapshotTimer = setTimeout(() => {
+  cancelScheduledSnapshot();
+  const runWrite = () => {
     snapshotTimer = null;
+    snapshotIdleId = null;
     const toWrite = lastPendingAgents ?? agents;
     lastPendingAgents = null;
     writeHomeSnapshotImmediate(toWrite);
-  }, 500);
+  };
+  if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+    snapshotIdleId = (
+      window as Window & {
+        requestIdleCallback: (cb: () => void, opts?: { timeout?: number }) => number;
+      }
+    ).requestIdleCallback(runWrite, { timeout: 2000 });
+  } else {
+    snapshotTimer = setTimeout(runWrite, 600);
+  }
 }
 
 export function isAgentActivelyViewed(
@@ -396,6 +412,41 @@ export function sanitizeViewedAgent(agent: AgentSummary, isViewed: boolean): Age
     unreadCount: 0,
     lastViewedAt: Math.max(Date.now(), agent.lastViewedAt ?? 0, agent.lastMessageAt ?? 0),
   };
+}
+
+const DEEP_EQUAL_AGENT_KEYS = new Set<string>([
+  'activeProgress',
+  'pendingAction',
+  'awaitingUserResponse',
+  'lastEntry',
+  'memberIds',
+]);
+
+export function agentSummaryEqual(a: AgentSummary, b: AgentSummary): boolean {
+  if (a === b) return true;
+  const aKeys = Object.keys(a) as (keyof AgentSummary)[];
+  const bKeys = Object.keys(b) as (keyof AgentSummary)[];
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of bKeys) {
+    const va = a[k];
+    const vb = b[k];
+    if (Object.is(va, vb)) continue;
+    if (
+      DEEP_EQUAL_AGENT_KEYS.has(k as string) &&
+      va !== null &&
+      vb !== null &&
+      typeof va === 'object' &&
+      typeof vb === 'object'
+    ) {
+      try {
+        if (JSON.stringify(va) === JSON.stringify(vb)) continue;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+  return true;
 }
 
 export const useRosterStore = create<RosterState>((set, get) => ({
@@ -524,9 +575,25 @@ export const useRosterStore = create<RosterState>((set, get) => ({
       if (nextSelected && nextSelected !== s.selectedAgentId && cache) {
         cache.writeLastSelectedAgentId(nextSelected);
       }
-      const sanitized = agents.map((a) =>
-        sanitizeViewedAgent(a, isAgentActivelyViewed(a.id, { selectedAgentId: nextSelected, manualUnreadAgentIds: s.manualUnreadAgentIds })),
-      );
+      const prevById = new Map<string, AgentSummary>();
+      for (const prev of s.agents) prevById.set(prev.id, prev);
+      let allSame = agents.length === s.agents.length;
+      const sanitized = agents.map((a, idx) => {
+        const cleaned = sanitizeViewedAgent(
+          a,
+          isAgentActivelyViewed(a.id, {
+            selectedAgentId: nextSelected,
+            manualUnreadAgentIds: s.manualUnreadAgentIds,
+          }),
+        );
+        const prev = prevById.get(cleaned.id);
+        const kept = prev && agentSummaryEqual(prev, cleaned) ? prev : cleaned;
+        if (kept !== s.agents[idx]) allSame = false;
+        return kept;
+      });
+      if (allSame && nextSelected === s.selectedAgentId) {
+        return s.offline ? { offline: false } : s;
+      }
       scheduleSnapshotWrite(sanitized);
       return {
         agents: sanitized,
@@ -546,22 +613,8 @@ export const useRosterStore = create<RosterState>((set, get) => ({
         }),
       );
       const idx = s.agents.findIndex((a) => a.id === cleanAgent.id);
-      if (idx !== -1) {
-        const prev = s.agents[idx]!;
-        const prevKeys = Object.keys(prev) as (keyof AgentSummary)[];
-        const nextKeys = Object.keys(cleanAgent) as (keyof AgentSummary)[];
-        if (prevKeys.length === nextKeys.length) {
-          let same = true;
-          for (const k of nextKeys) {
-            if (!Object.is(prev[k], cleanAgent[k])) {
-              same = false;
-              break;
-            }
-          }
-          if (same) {
-            return s.offline ? { offline: false } : s;
-          }
-        }
+      if (idx !== -1 && agentSummaryEqual(s.agents[idx]!, cleanAgent)) {
+        return s.offline ? { offline: false } : s;
       }
       const next = idx === -1 ? [cleanAgent, ...s.agents] : s.agents.map((a) => (a.id === cleanAgent.id ? cleanAgent : a));
       scheduleSnapshotWrite(next);

@@ -6,7 +6,7 @@ import type { ChatHistory, ResolvePromptBoxEnv } from '../chat-history.js';
 import type { ContextObservations } from '../context-observations.js';
 import type { SentPrefixState, ContextPlan } from '../context-planner.js';
 import type {
-  ContextCacheTracker, SubagentRecord, SubagentRuntime, SummarizationOrchestrator,
+  ContextCacheTracker, PeerDelegationMeta, SubagentRecord, SubagentRuntime, SummarizationOrchestrator,
   ToolExecutionJournal, ToolSpillStore, WorkingStateProjector, WorktreeInfo,
 } from '../engine/index.js';
 import type { PromptAssembler, PromptRole } from '../prompt-assembler.js';
@@ -71,6 +71,7 @@ export interface WorkerParams {
   timeoutMs?: number;
   origin?: 'chat' | 'voice';
   voiceCallId?: string;
+  peerDelegation?: PeerDelegationMeta;
   initialImages?: Array<{ mimeType: string; base64: string }>;
 }
 

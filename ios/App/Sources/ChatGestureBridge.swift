@@ -14,20 +14,51 @@ final class ChatScrollActivityMonitor {
     static let shared = ChatScrollActivityMonitor()
 
     private(set) var isScrolling: Bool = false
+    private var idleWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     func setScrolling(_ scrolling: Bool) {
-        if isScrolling != scrolling {
-            isScrolling = scrolling
+        guard isScrolling != scrolling else { return }
+        isScrolling = scrolling
+        if !scrolling && !idleWaiters.isEmpty {
+            let waiters = idleWaiters.values
+            idleWaiters.removeAll()
+            for cont in waiters {
+                cont.resume()
+            }
+        }
+    }
+
+    private func waitForIdleEdge() async {
+        guard isScrolling && !Task.isCancelled else { return }
+        let token = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                if !self.isScrolling || Task.isCancelled {
+                    cont.resume()
+                    return
+                }
+                self.idleWaiters[token] = cont
+            }
+        } onCancel: {
+            Task { @MainActor in
+                if let cont = self.idleWaiters.removeValue(forKey: token) {
+                    cont.resume()
+                }
+            }
         }
     }
 
     func waitUntilScrollSettles(settleNs: UInt64 = 140_000_000) async {
-        guard isScrolling else { return }
-        while isScrolling && !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 50_000_000)
-        }
-        if !Task.isCancelled && settleNs > 0 {
-            try? await Task.sleep(nanoseconds: settleNs)
+        while !Task.isCancelled {
+            if isScrolling {
+                await waitForIdleEdge()
+                if Task.isCancelled { return }
+            }
+            if settleNs > 0 {
+                try? await Task.sleep(nanoseconds: settleNs)
+                if Task.isCancelled { return }
+            }
+            if !isScrolling { return }
         }
     }
 }
@@ -278,6 +309,7 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
         private var lastScrolledPast: Bool?
         private var lastSettledAtBottom: Bool?
         private var metricsDispatchPending = false
+        private var scrollEndWatchdog: DispatchWorkItem?
         private var isScrollDragging = false
         private var hasNotifiedUpwardDrag = false
 
@@ -376,10 +408,33 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
             }
         }
 
+        private func scheduleScrollEndWatchdog(for sv: UIScrollView) {
+            scrollEndWatchdog?.cancel()
+            let item = DispatchWorkItem { [weak self, weak sv] in
+                guard let self else { return }
+                self.scrollEndWatchdog = nil
+                guard let sv, self.attachedScrollView === sv else { return }
+                let interacting = sv.isDragging || sv.isTracking || sv.isDecelerating
+                if interacting {
+                    self.scheduleScrollEndWatchdog(for: sv)
+                } else {
+                    self.emitScrollMetricsIfNeeded(for: sv, asyncCallback: false)
+                }
+            }
+            scrollEndWatchdog = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: item)
+        }
+
         private func emitScrollMetricsIfNeeded(for sv: UIScrollView, asyncCallback: Bool) {
             let interacting = sv.isDragging || sv.isTracking || sv.isDecelerating
             gestureCoordinator?.isScrolling = interacting
             ChatScrollActivityMonitor.shared.setScrolling(interacting)
+            if interacting {
+                scheduleScrollEndWatchdog(for: sv)
+            } else {
+                scrollEndWatchdog?.cancel()
+                scrollEndWatchdog = nil
+            }
             guard onScrollPositionChanged != nil else { return }
             let distanceFromBottom = max(0, sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.height - sv.contentOffset.y)
             let isScrolledPast = sv.contentSize.height > sv.bounds.height + 60 && distanceFromBottom > 220
@@ -399,6 +454,8 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
         }
 
         func detach() {
+            scrollEndWatchdog?.cancel()
+            scrollEndWatchdog = nil
             kvoTokens.forEach { $0.invalidate() }
             kvoTokens.removeAll()
             lastScrolledPast = nil

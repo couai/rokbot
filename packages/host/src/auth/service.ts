@@ -368,11 +368,11 @@ export class AuthService {
 
     const rawPlatform = typeof req.platform === 'string' ? req.platform.toLowerCase() : 'desktop';
     const clientKind = typeof req.clientKind === 'string' ? req.clientKind.toLowerCase() : rawPlatform;
-    // Per API_CONTRACT §1.2: Android client sends platform="desktop" with clientKind="android"
+    // Per API_CONTRACT §1.2: Android/HarmonyOS clients may send platform="desktop" with clientKind="android"/"harmonyos"
     const resolvedPlatform =
-      clientKind === 'android'
-        ? 'android'
-        : ['desktop', 'android', 'ios', 'web'].includes(rawPlatform)
+      clientKind === 'android' || clientKind === 'harmonyos'
+        ? clientKind
+        : ['desktop', 'android', 'ios', 'web', 'harmonyos'].includes(rawPlatform)
           ? rawPlatform
           : 'desktop';
 
@@ -382,6 +382,10 @@ export class AuthService {
         : uuid();
 
     let existingDevice = this.db.findDeviceByInstall(resolvedPlatform, clientDeviceId, user.id);
+    if (!existingDevice && resolvedPlatform === 'harmonyos') {
+      const legacy = this.db.findDeviceByInstall('desktop', clientDeviceId, user.id);
+      if (legacy?.clientKind === 'harmonyos') existingDevice = legacy;
+    }
     if (!existingDevice && typeof req.reuseDeviceId === 'string' && req.reuseDeviceId.trim()) {
       const candidate = this.db.getDeviceById(req.reuseDeviceId.trim());
       if (candidate && candidate.userId === user.id && candidate.platform === resolvedPlatform) {
@@ -496,6 +500,13 @@ export class AuthService {
       if (!user) {
         throw new HttpError(401, 'user not found');
       }
+      if (
+        user.role === 'admin' &&
+        !device.adminTrusted &&
+        (device.platform === 'harmonyos' || device.clientKind === 'harmonyos')
+      ) {
+        throw new HttpError(401, 'HarmonyOS device must sign in with username and password');
+      }
       this.db.touchDevice(device.id);
       const hasAdminStepUp = user.role === 'admin' || this.hasValidAdminStepUp(req, `user:${user.id}`);
       return { user, device, via: 'bearer', hasAdminStepUp };
@@ -519,6 +530,13 @@ export class AuthService {
       const user = this.db.getUserById(device.userId);
       if (!user) {
         throw new HttpError(401, 'user not found');
+      }
+      if (
+        user.role === 'admin' &&
+        !device.adminTrusted &&
+        (device.platform === 'harmonyos' || device.clientKind === 'harmonyos')
+      ) {
+        throw new HttpError(401, 'HarmonyOS device must sign in with username and password');
       }
       this.db.touchDevice(device.id);
       const hasAdminStepUp = user.role === 'admin' || this.hasValidAdminStepUp(req, `user:${user.id}`);

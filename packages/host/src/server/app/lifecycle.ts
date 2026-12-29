@@ -158,7 +158,10 @@ export class HostLifecycle {
               ...(groupSpeakerIds.length > 0 ? { groupSpeakerIds } : {}),
             }).catch((err) => console.warn(`[rokbot-host] Failed to resume ${agentId}:`, err));
           };
-          if (this.recoveryResumeDelayMs <= 0) {
+          const maxAttempts = Math.max(0, ...interruptedEntries.map((e) => e.resumeAttempts ?? 0));
+          const isFirstAdmittedRecovery =
+            interruptedEntries.some((e) => e.admitted) && maxAttempts === 0;
+          if (this.recoveryResumeDelayMs <= 0 || isFirstAdmittedRecovery) {
             trigger();
             return;
           }

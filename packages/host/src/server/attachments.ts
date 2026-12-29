@@ -587,11 +587,8 @@ export class AttachmentService {
     const complete =
       params.totalSize === 0 ||
       (merged.length === 1 && merged[0]![0] === 0 && merged[0]![1] >= params.totalSize);
-    if (params.offset + chunk.length === params.totalSize && !complete) {
-      throw badRequest('incomplete or out-of-order chunk sequence');
-    }
 
-    if (complete && params.offset + chunk.length === params.totalSize) {
+    if (complete) {
       fs.rmSync(metaPath, { force: true });
       const { path: committedPath } = this.commitStagedFile(
         params.agentId,

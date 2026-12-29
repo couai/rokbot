@@ -192,7 +192,7 @@ class MobileSuggestionsTimingTest {
                 currentSuggestions = null
             )
         )
-        listOf("busy", "model-error", "model-unavailable").forEach { src ->
+        listOf("busy", "fallback", "model-error", "model-unavailable").forEach { src ->
             assertTrue(
                 "Expected refetch for source=$src",
                 shouldFetchSuggestionsOnFocus(

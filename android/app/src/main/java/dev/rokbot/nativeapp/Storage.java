@@ -569,13 +569,61 @@ public class Storage {
 
     public static synchronized void seedNotifications(Context context, String deviceId, JSONArray items) {
         if (deviceId == null || !deviceId.equals(getDeviceId(context)) || items == null) return;
-        LinkedHashSet<String> seen = loadSeenIds(context);
-        String lastId = prefs(context).getString("notificationCursor", "");
+        java.util.ArrayList<String> ids = new java.util.ArrayList<>(items.length());
+        java.util.ArrayList<Long> timestamps = new java.util.ArrayList<>(items.length());
+        java.util.ArrayList<String> isoStrings = new java.util.ArrayList<>(items.length());
+        int validWithMs = 0;
+        int validWithIso = 0;
         for (int i = 0; i < items.length(); i++) {
             JSONObject obj = items.optJSONObject(i);
             if (obj == null) continue;
             String id = obj.optString("id", obj.optString("notificationId", ""));
-            if (!id.isEmpty()) {
+            if (id == null || id.isEmpty()) continue;
+            long ms = obj.optLong("createdAtMs", 0L);
+            if (ms <= 0L) ms = obj.optLong("created_at_ms", 0L);
+            String iso = obj.optString("createdAt", "");
+            if (iso == null) iso = "";
+            iso = iso.trim();
+            if (ms <= 0L && !iso.isEmpty()) {
+                try {
+                    ms = java.time.Instant.parse(iso).toEpochMilli();
+                } catch (Throwable ignored) {}
+            }
+            if (ms > 0L) validWithMs++;
+            if (!iso.isEmpty()) validWithIso++;
+            ids.add(id);
+            timestamps.add(ms);
+            isoStrings.add(iso);
+        }
+
+        int n = ids.size();
+        LinkedHashSet<String> seen = loadSeenIds(context);
+        String lastId = prefs(context).getString("notificationCursor", "");
+        if (n > 0) {
+            java.util.ArrayList<Integer> order = new java.util.ArrayList<>(n);
+            for (int i = 0; i < n; i++) order.add(i);
+
+            if (validWithMs == n) {
+                final boolean inputDesc = timestamps.get(0) >= timestamps.get(n - 1);
+                order.sort((a, b) -> {
+                    int cmp = Long.compare(timestamps.get(a), timestamps.get(b));
+                    if (cmp != 0) return cmp;
+                    return inputDesc ? Integer.compare(b, a) : Integer.compare(a, b);
+                });
+            } else if (validWithIso == n) {
+                final boolean inputDesc = isoStrings.get(0).compareTo(isoStrings.get(n - 1)) >= 0;
+                order.sort((a, b) -> {
+                    int cmp = isoStrings.get(a).compareTo(isoStrings.get(b));
+                    if (cmp != 0) return cmp;
+                    return inputDesc ? Integer.compare(b, a) : Integer.compare(a, b);
+                });
+            } else {
+                // Host GET /notifications returns rows ORDER BY created_at_ms DESC (newest first).
+                java.util.Collections.reverse(order);
+            }
+
+            for (int idx : order) {
+                String id = ids.get(idx);
                 seen.remove(id);
                 seen.add(id);
                 lastId = id;

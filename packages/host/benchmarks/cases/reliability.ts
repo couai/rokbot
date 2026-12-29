@@ -40,7 +40,11 @@ function findLastRealUserText(messages: readonly RecordedChatMessage[] | undefin
     const m = messages[i];
     if (m?.role !== 'user') continue;
     const text = extractMsgText(m.content);
-    if (!isSyntheticReminderText(text)) return text;
+    const stripped = text.trimStart().startsWith('<system-reminder>')
+      ? text.replace(/^\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*/, '')
+      : text;
+    if (!stripped.trim()) continue;
+    if (!isSyntheticReminderText(stripped)) return stripped;
   }
   return '';
 }

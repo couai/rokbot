@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
@@ -333,6 +334,7 @@ export class TurnAttachments {
 
     const synced: Array<{ name: string; hostPath: string; boxPath: string }> = [];
     const seen = new Set<string>();
+    const usedBoxPaths = new Set<string>();
     for (const ref of refs) {
       const rawPath = ref.path.trim();
       if (!rawPath || seen.has(rawPath)) continue;
@@ -342,10 +344,23 @@ export class TurnAttachments {
           ? this.deps.attachments.resolveAttachmentFile(conversationAgentId, rawPath)
           : { absPath: rawPath, size: fs.statSync(rawPath).size, name: ref.name || path.basename(rawPath) };
         const displayName = ref.name || meta.name || path.basename(meta.absPath);
-        const safeBase = path.basename(displayName).replace(/[^A-Za-z0-9._-]/g, '_') || 'attachment.bin';
+        const rawBase = path.basename(displayName);
+        const sanitized = rawBase.replace(/[^A-Za-z0-9._-]/g, '_') || 'attachment.bin';
         const ownerSeg = (this.deps.db.getAgentRecord(conversationAgentId)?.ownerUserId ?? 'shared').replace(/[^A-Za-z0-9._-]/g, '_');
         const agentSeg = conversationAgentId.replace(/[^A-Za-z0-9._-]/g, '_');
-        const boxPath = `/workspace/u_${ownerSeg}/a_${agentSeg}/attachments/${safeBase}`;
+        const attDir = `/workspace/u_${ownerSeg}/a_${agentSeg}/attachments`;
+        const plainBoxPath = `${attDir}/${sanitized}`;
+        const safeBase =
+          sanitized !== rawBase || usedBoxPaths.has(plainBoxPath)
+            ? (() => {
+                const ext = path.extname(sanitized);
+                const stem = ext ? sanitized.slice(0, -ext.length) : sanitized;
+                const tag = createHash('sha256').update(meta.absPath).digest('hex').slice(0, 6);
+                return `${stem || 'attachment'}_${tag}${ext}`;
+              })()
+            : sanitized;
+        const boxPath = `${attDir}/${safeBase}`;
+        usedBoxPaths.add(boxPath);
         const totalSize = meta.size;
         let mtimeMs = 0;
         try {
@@ -445,7 +460,7 @@ export class TurnAttachments {
         candidates.push(ref);
       }
     }
-    if (execRes.imageAttachment) {
+    if (execRes.imageAttachment && execRes.skipImageVisionFeedback !== true) {
       candidates.push(execRes.imageAttachment);
     }
     for (const ref of candidates) {

@@ -95,7 +95,7 @@ class SpillPage {
   }
 }
 
-const GREP_CONTEXT = 1000;
+const GREP_CONTEXT = 250;
 
 function grepContext(match: string): number {
   // A code unit costs at most six bytes escaped. For large regex matches,

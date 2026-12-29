@@ -89,6 +89,12 @@ export class WorkerDelegation {
   }): Promise<Record<string, unknown>> {
     const forceAsyncFrontdesk = !params.origin && this.deps.isDualBrainFrontdeskEnabled(params.userId, params.conversationAgentId);
     const live = this.deps.subagents.getSubagent(params.subagentId);
+    if (live?.peerDelegation) {
+      return {
+        ok: false,
+        error: 'Cannot resume an internal peer delegation session via MessageWorker; use message_agent(internal: true) instead.',
+      };
+    }
     if (live && live.status === 'running') {
       if (live.conversationAgentId !== params.conversationAgentId && live.parentAgentId !== params.parentAgentId) {
         return { ok: false, error: 'forbidden' };
@@ -118,6 +124,12 @@ export class WorkerDelegation {
     }
     if (session.conversationAgentId !== params.conversationAgentId && session.parentAgentId !== params.parentAgentId) {
       return { ok: false, error: 'forbidden' };
+    }
+    if (session.subagentType === 'peer-internal') {
+      return {
+        ok: false,
+        error: 'Cannot resume an internal peer delegation session via MessageWorker; use message_agent(internal: true) instead.',
+      };
     }
     let priorMsgs: ChatMessage[] = [];
     try {

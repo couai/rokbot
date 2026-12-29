@@ -50,6 +50,17 @@ data class SquircleShape(
         val br = with(density) { (if (layoutDirection == LayoutDirection.Ltr) bottomEnd else bottomStart).toPx() }
         val bl = with(density) { (if (layoutDirection == LayoutDirection.Ltr) bottomStart else bottomEnd).toPx() }
 
+        val wKey = kotlin.math.round(size.width).toInt()
+        val hKey = kotlin.math.round(size.height).toInt()
+        val tlKey = kotlin.math.round(tl).toInt()
+        val trKey = kotlin.math.round(tr).toInt()
+        val brKey = kotlin.math.round(br).toInt()
+        val blKey = kotlin.math.round(bl).toInt()
+        val curvKey = kotlin.math.round(curvature * 100f).toInt()
+        val cacheKey = "$wKey|$hKey|$tlKey|$trKey|$brKey|$blKey|$curvKey"
+        synchronized(outlineCache) {
+            outlineCache.get(cacheKey)?.let { return it }
+        }
         val path = buildSquirclePath(
             width = size.width,
             height = size.height,
@@ -59,10 +70,15 @@ data class SquircleShape(
             bottomLeft = bl,
             curvature = curvature
         )
-        return Outline.Generic(path)
+        val outline = Outline.Generic(path)
+        synchronized(outlineCache) {
+            outlineCache.put(cacheKey, outline)
+        }
+        return outline
     }
 
     companion object {
+        private val outlineCache = android.util.LruCache<String, Outline.Generic>(64)
         const val DEFAULT_CURVATURE: Float = 3.2f
         val Card: SquircleShape = SquircleShape(RokBotRadius.card)
         val Input: SquircleShape = SquircleShape(RokBotRadius.input)

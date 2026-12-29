@@ -41,6 +41,17 @@
       <div class="cl-list">
         <article class="cl-card">
           <div class="cl-head">
+            <span class="cl-ver">Desktop / Web / Host / Android v0.3.7 · iOS v0.3.0 (Build 67)</span>
+            <span class="cl-date">2026-12-30</span>
+          </div>
+          <ul>
+            <li><strong>跨任务 KV 缓存队列键与首字延迟大幅降低（#587、#592、#594）</strong>：将易变系统尾段与压缩摘要迁入首条用户消息前导 <code>&lt;system-reminder&gt;</code>，保持系统提示与工具 Schema 连续，新增用户级静态前缀队列键与自动化父前缀共享；工具调用启动时即时刷新前导文本，大幅缩短首字可见延迟。</li>
+            <li><strong>全端 60fps 滚动优化与交互细节升级（#578、#589、#590、#591、#597）</strong>：Android、iOS 与 Web 移动端全面消除聊天页与 Bot 列表滚动掉帧；Web 侧边栏新增可折叠窄轨模式、未读圆点与悬浮预览；快捷建议升级为轻量上弹选择浮层（支持点击短语直发）；Bot 间协作视图新增快速跳到底部按钮。</li>
+            <li><strong>主动来电预生成、流中断线恢复与可靠性加固（#580、#582、#583、#584、#586、#588、#595、#596、#598）</strong>：响铃期间预生成开场语音并等待播报完成再挂断，支持交互式 1:1 会话调用 <code>CallUser</code>；流中 <code>ECONNRESET</code> 自动恢复并支持错误条 Continue/Retry；防止陈旧刷新丢失实时消息；加固 Android 后台通知、FRP/反代可达网关保留、路径访问交互审批与群聊发言人隔离。</li>
+          </ul>
+        </article>
+        <article class="cl-card">
+          <div class="cl-head">
             <span class="cl-ver">Desktop / Web / Host / Android v0.3.0 · iOS v0.2.0 (Build 58)</span>
             <span class="cl-date">2026-12-28</span>
           </div>

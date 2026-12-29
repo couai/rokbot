@@ -58,6 +58,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -66,6 +67,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Reply
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -935,7 +937,7 @@ internal fun shouldFetchSuggestionsOnFocus(
     if (isBackSwipePreview || draftText.isNotEmpty() || !settingsEnabled || suggestionsDismissed) return false
     if (currentSuggestions == null) return true
     if (isRunning) return false
-    if (currentSuggestions.source in setOf("busy", "model-error", "model-unavailable")) return true
+    if (currentSuggestions.source in setOf("busy", "fallback", "model-error", "model-unavailable")) return true
     if (aiEnabled && hasHistory) {
         val hasAiOrFreq = currentSuggestions.aiSuggestions.isNotEmpty() ||
             currentSuggestions.items.any { it.type != "phrase" && it.type != "quick_phrase" } ||
@@ -1007,6 +1009,59 @@ internal fun evaluateFloatingSuggestionSwipeDismiss(
         action = FloatingSuggestionSwipeAction.DRAGGING,
         translationYPx = dampedTranslation,
         alpha = (1f - progress * 0.55f).coerceIn(0.45f, 1f)
+    )
+}
+
+internal data class SuggestionRowSwipeDecision(
+    val action: FloatingSuggestionSwipeAction,
+    val translationXPx: Float,
+    val alpha: Float
+)
+
+/**
+ * Pure left-swipe-to-remove arbitration for an individual suggestion option row:
+ * - Yields to vertical list scrolling (`|dy| >= |dx|`) and rightward drags (`dx >= 0`).
+ * - Activates on clear leftward drag (`-dx > touchSlopPx && -dx > |dy| * 1.4f`) and removes on release past threshold.
+ */
+internal fun evaluateSuggestionRowSwipeRemove(
+    totalDxPx: Float,
+    totalDyPx: Float,
+    touchSlopPx: Float,
+    removeThresholdPx: Float,
+    released: Boolean
+): SuggestionRowSwipeDecision {
+    val effectiveSlop = touchSlopPx.coerceAtLeast(1f)
+    val effectiveThreshold = removeThresholdPx.coerceAtLeast(effectiveSlop)
+    val leftDx = -totalDxPx
+    if (leftDx <= effectiveSlop || leftDx <= abs(totalDyPx) * 1.4f) {
+        return SuggestionRowSwipeDecision(
+            action = FloatingSuggestionSwipeAction.NONE,
+            translationXPx = 0f,
+            alpha = 1f
+        )
+    }
+    val dragPx = (leftDx - effectiveSlop).coerceAtLeast(0f)
+    if (released) {
+        return if (dragPx >= effectiveThreshold) {
+            SuggestionRowSwipeDecision(
+                action = FloatingSuggestionSwipeAction.DISMISS,
+                translationXPx = -effectiveThreshold,
+                alpha = 0f
+            )
+        } else {
+            SuggestionRowSwipeDecision(
+                action = FloatingSuggestionSwipeAction.NONE,
+                translationXPx = 0f,
+                alpha = 1f
+            )
+        }
+    }
+    val dampedTranslation = -dragPx.coerceAtMost(effectiveThreshold * 1.4f)
+    val progress = (dragPx / effectiveThreshold).coerceIn(0f, 1f)
+    return SuggestionRowSwipeDecision(
+        action = FloatingSuggestionSwipeAction.DRAGGING,
+        translationXPx = dampedTranslation,
+        alpha = (1f - progress * 0.65f).coerceIn(0.35f, 1f)
     )
 }
 
@@ -1226,6 +1281,9 @@ fun ComposerBar(
     suggestionsDismissed: Boolean,
     onDismissSuggestions: () -> Unit,
     onTapSuggestionSend: (String, Boolean, List<String>) -> Unit,
+    onTapSuggestionFill: (String, Boolean, List<String>) -> Unit = { _, _, _ -> },
+    onRefreshSuggestions: (List<String>) -> Unit = {},
+    onDismissSingleSuggestion: (String, List<String>) -> Unit = { _, _ -> },
     onLongPressSuggestionInsert: (String) -> Unit = {},
     onTapLocalMatchFill: (String) -> Unit = {},
     inlineCompletion: String,
@@ -1267,6 +1325,8 @@ fun ComposerBar(
     var isComposerFocused by remember(agent.id) { mutableStateOf(false) }
     var suppressSuggestionsUntilRefocus by remember(agent.id) { mutableStateOf(false) }
     var dismissedMatchDraft by remember(agent.id) { mutableStateOf<String?>(null) }
+    var undoSuggestionSnapshot by remember(agent.id) { mutableStateOf<Pair<String, String>?>(null) }
+    var removedSuggestionTexts by remember(agent.id, conversationTurnKey) { mutableStateOf<Set<String>>(emptySet()) }
     var wasImeVisible by remember(agent.id) { mutableStateOf(isImeVisible) }
     var lastFocusDispatchMs by remember(agent.id) { mutableLongStateOf(0L) }
     var prevRunning by remember(agent.id) { mutableStateOf(isRunning) }
@@ -1299,6 +1359,16 @@ fun ComposerBar(
 
     LaunchedEffect(agent.id, conversationTurnKey) {
         suppressSuggestionsUntilRefocus = false
+    }
+
+    LaunchedEffect(suggestions) {
+        removedSuggestionTexts = emptySet()
+    }
+
+    LaunchedEffect(textValue.text) {
+        if (textValue.text.isEmpty() && undoSuggestionSnapshot != null) {
+            undoSuggestionSnapshot = null
+        }
     }
 
     LaunchedEffect(isRunning) {
@@ -1644,7 +1714,17 @@ fun ComposerBar(
         out
     }
 
-    val localMatchChips = remember(textValue.text, suggestionSettings, effectiveQuickPhrases, suggestions, inlineCompletion) {
+    val activeEmptyModeChips = remember(emptyModeChips, removedSuggestionTexts) {
+        if (removedSuggestionTexts.isEmpty()) emptyModeChips
+        else emptyModeChips.filterNot { it.text in removedSuggestionTexts }
+    }
+
+    val isShowingFilledSuggestion = undoSuggestionSnapshot != null &&
+        undoSuggestionSnapshot?.second == textValue.text &&
+        textValue.text.isNotEmpty()
+
+    val localMatchChips = remember(textValue.text, suggestionSettings, effectiveQuickPhrases, suggestions, inlineCompletion, removedSuggestionTexts, isShowingFilledSuggestion) {
+        if (isShowingFilledSuggestion) return@remember emptyList()
         if (!suggestionSettings.enabled || !suggestionSettings.localCompletionEnabled) return@remember emptyList()
         if (textValue.text.isBlank() || inlineCompletion.isNotBlank()) return@remember emptyList()
         buildLocalMatchCandidates(
@@ -1652,14 +1732,15 @@ fun ComposerBar(
             quickPhrases = effectiveQuickPhrases,
             completionCandidates = suggestions?.completionCandidates.orEmpty(),
             maxCount = 3
-        ).map { SuggestionChipItem(it, SuggestionChipKind.LOCAL_MATCH) }
+        ).filterNot { it in removedSuggestionTexts }
+            .map { SuggestionChipItem(it, SuggestionChipKind.LOCAL_MATCH) }
     }
 
-    val (showEmptySuggestionsStrip, showAiLoadingShimmer) = evaluateEmptySuggestionsStripVisibility(
+    val (rawShowEmptySuggestionsStrip, showAiLoadingShimmer) = evaluateEmptySuggestionsStripVisibility(
         isComposerFocused = isComposerFocused,
         suppressUntilRefocus = suppressSuggestionsUntilRefocus,
         isEditing = editingState != null,
-        draftText = textValue.text,
+        draftText = if (isShowingFilledSuggestion) "" else textValue.text,
         suggestionsDismissed = suggestionsDismissed,
         settingsEnabled = suggestionSettings.enabled,
         responseEnabled = suggestions?.enabled,
@@ -1667,12 +1748,14 @@ fun ComposerBar(
         aiEnabled = suggestionSettings.aiEnabled,
         hasHistory = hasHistory,
         isSuggestionsLoading = isSuggestionsLoading,
-        hasEmptyModeChips = emptyModeChips.isNotEmpty()
+        hasEmptyModeChips = activeEmptyModeChips.isNotEmpty()
     )
+    val showEmptySuggestionsStrip = rawShowEmptySuggestionsStrip && activeTrigger == null
 
     val showLocalMatchStrip = isComposerFocused &&
         editingState == null &&
         activeTrigger == null &&
+        !isShowingFilledSuggestion &&
         textValue.text != dismissedMatchDraft &&
         localMatchChips.isNotEmpty()
 
@@ -1835,37 +1918,99 @@ fun ComposerBar(
                 }
 
                 if (showEmptySuggestionsStrip || showLocalMatchStrip) {
-                    val activeChips = if (showLocalMatchStrip) localMatchChips else emptyModeChips
+                    val activeChips = if (showLocalMatchStrip) localMatchChips else activeEmptyModeChips
                     val allShownTexts = remember(activeChips) { activeChips.map { it.text } }
-                    SuggestionsBarRow(
-                        chips = activeChips,
-                        isLocalMatchMode = showLocalMatchStrip,
-                        isLoading = showEmptySuggestionsStrip && showAiLoadingShimmer,
-                        interactive = overlayVisible,
-                        onTap = { chip ->
-                            haptics.tick()
-                            if (chip.kind == SuggestionChipKind.LOCAL_MATCH) {
-                                onTapLocalMatchFill(chip.text)
-                            } else {
-                                suppressSuggestionsUntilRefocus = true
-                                onTapSuggestionSend(chip.text, chip.kind == SuggestionChipKind.PHRASE, allShownTexts)
-                            }
-                        },
-                        onLongPress = { chip ->
-                            haptics.lightClick()
-                            suppressSuggestionsUntilRefocus = true
-                            onLongPressSuggestionInsert(chip.text)
-                        },
-                        onDismiss = {
-                            haptics.tick()
-                            if (showLocalMatchStrip) {
-                                dismissedMatchDraft = textValue.text
-                            } else {
-                                suppressSuggestionsUntilRefocus = true
-                                onDismissSuggestions()
-                            }
+                    val fillChipIntoInput: (SuggestionChipItem) -> Unit = { chip ->
+                        val cur = textValue.text
+                        val undoBase = if (undoSuggestionSnapshot?.second == cur) {
+                            undoSuggestionSnapshot!!.first
+                        } else {
+                            cur
                         }
-                    )
+                        undoSuggestionSnapshot = undoBase to chip.text
+                        if (chip.kind == SuggestionChipKind.LOCAL_MATCH) {
+                            onTapLocalMatchFill(chip.text)
+                        } else {
+                            onTapSuggestionFill(chip.text, chip.kind == SuggestionChipKind.PHRASE, allShownTexts)
+                        }
+                    }
+                    val suggestionOnDirectSend: (SuggestionChipItem) -> Unit = { chip ->
+                        haptics.confirm()
+                        undoSuggestionSnapshot = null
+                        suppressSuggestionsUntilRefocus = true
+                        onTapSuggestionSend(
+                            chip.text,
+                            chip.kind == SuggestionChipKind.PHRASE,
+                            allShownTexts
+                        )
+                    }
+                    val suggestionOnTap: (SuggestionChipItem) -> Unit = { chip ->
+                        if (chip.kind == SuggestionChipKind.PHRASE) {
+                            suggestionOnDirectSend(chip)
+                        } else {
+                            haptics.tick()
+                            fillChipIntoInput(chip)
+                        }
+                    }
+                    val suggestionOnRemove: (SuggestionChipItem) -> Unit = { chip ->
+                        haptics.tick()
+                        removedSuggestionTexts = removedSuggestionTexts + chip.text
+                        if (undoSuggestionSnapshot?.second == chip.text) {
+                            undoSuggestionSnapshot = null
+                        }
+                        onDismissSingleSuggestion(chip.text, allShownTexts)
+                    }
+                    val suggestionOnUndo: () -> Unit = {
+                        haptics.tick()
+                        val prev = undoSuggestionSnapshot?.first ?: ""
+                        undoSuggestionSnapshot = null
+                        onTextChange(TextFieldValue(prev, TextRange(prev.length)))
+                    }
+                    val suggestionOnRefresh: () -> Unit = {
+                        haptics.tick()
+                        val exclude = emptyModeChips
+                            .filter { it.kind != SuggestionChipKind.PHRASE }
+                            .map { it.text }
+                        onRefreshSuggestions(exclude)
+                    }
+                    val suggestionOnDismiss: () -> Unit = {
+                        haptics.tick()
+                        if (showLocalMatchStrip) {
+                            dismissedMatchDraft = textValue.text
+                        } else {
+                            suppressSuggestionsUntilRefocus = true
+                            onDismissSuggestions()
+                        }
+                    }
+                    if (suggestionSettings.displayStyle == "strip") {
+                        SuggestionsStripBar(
+                            chips = activeChips,
+                            isLocalMatchMode = showLocalMatchStrip,
+                            isLoading = (showEmptySuggestionsStrip && showAiLoadingShimmer) || isSuggestionsLoading,
+                            filledChipText = if (isShowingFilledSuggestion) undoSuggestionSnapshot?.second else null,
+                            canUndo = undoSuggestionSnapshot != null,
+                            interactive = overlayVisible,
+                            onTap = suggestionOnTap,
+                            onUndoFill = suggestionOnUndo,
+                            onRefresh = suggestionOnRefresh,
+                            onDismiss = suggestionOnDismiss
+                        )
+                    } else {
+                        SuggestionsSelectPopup(
+                            chips = activeChips,
+                            isLocalMatchMode = showLocalMatchStrip,
+                            isLoading = (showEmptySuggestionsStrip && showAiLoadingShimmer) || isSuggestionsLoading,
+                            filledChipText = if (isShowingFilledSuggestion) undoSuggestionSnapshot?.second else null,
+                            canUndo = undoSuggestionSnapshot != null,
+                            interactive = overlayVisible,
+                            onTap = suggestionOnTap,
+                            onDirectSend = suggestionOnDirectSend,
+                            onRemove = suggestionOnRemove,
+                            onUndoFill = suggestionOnUndo,
+                            onRefresh = suggestionOnRefresh,
+                            onDismiss = suggestionOnDismiss
+                        )
+                    }
                 }
             }
         }
@@ -3691,18 +3836,20 @@ private fun FloatingDismissPillButton(
 }
 
 /**
- * Floating frosted Suggestions Strip (`36.dp` total height with `28.dp` frosted glass chips,
- * subtle floating shadow, horizontal scroll edge fade, empty-space touch passthrough to the
- * transcript underneath, back-swipe lock during horizontal scroll, and downward swipe-to-dismiss).
+ * Compact horizontal pill strip mode (`displayStyle == "strip"`).
+ * Keeps tap-to-fill with Undo, refresh, dismiss, and downward swipe-to-dismiss.
  */
 @Composable
-private fun SuggestionsBarRow(
+private fun SuggestionsStripBar(
     chips: List<SuggestionChipItem>,
     isLocalMatchMode: Boolean,
     isLoading: Boolean,
+    filledChipText: String? = null,
+    canUndo: Boolean = false,
     interactive: Boolean = true,
     onTap: (SuggestionChipItem) -> Unit,
-    onLongPress: (SuggestionChipItem) -> Unit,
+    onUndoFill: () -> Unit = {},
+    onRefresh: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val colors = RokBotPalette
@@ -3714,20 +3861,12 @@ private fun SuggestionsBarRow(
     var dragAlpha by remember { mutableFloatStateOf(1f) }
     val dismissThresholdPx = with(density) { 22.dp.toPx() }
     var showSkeletonsAfterGrace by remember(isLoading) { mutableStateOf(false) }
-    var hadSkeletons by remember { mutableStateOf(false) }
     LaunchedEffect(isLoading) {
         if (isLoading) {
             delay(140L)
             showSkeletonsAfterGrace = true
-            hadSkeletons = true
         } else {
             showSkeletonsAfterGrace = false
-        }
-    }
-    LaunchedEffect(chips, isLoading) {
-        if (!isLoading && chips.isNotEmpty() && hadSkeletons) {
-            delay((chips.size * RokBotMotion.chipStaggerMs + RokBotMotion.chipFadeInMs).toLong())
-            hadSkeletons = false
         }
     }
     LaunchedEffect(interactive) {
@@ -3737,8 +3876,70 @@ private fun SuggestionsBarRow(
         }
     }
 
-    // Outer Row intentionally carries NO pointerInput so empty space between short chips
-    // and the right-pinned dismiss pill passes clicks and scrolls directly to LazyColumn.
+    val swipeDismissModifier = if (interactive) {
+        Modifier.pointerInput(dismissThresholdPx) {
+            val touchSlop = viewConfiguration.touchSlop
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                var totalDx = 0f
+                var totalDy = 0f
+                var lockedDown = false
+                while (true) {
+                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed) {
+                        if (lockedDown) {
+                            change.consume()
+                            val rel = evaluateFloatingSuggestionSwipeDismiss(
+                                totalDxPx = totalDx,
+                                totalDyPx = totalDy,
+                                touchSlopPx = touchSlop,
+                                dismissThresholdPx = dismissThresholdPx,
+                                released = true
+                            )
+                            if (rel.action == FloatingSuggestionSwipeAction.DISMISS) {
+                                latestOnDismiss()
+                            } else {
+                                dragAlpha = 1f
+                                scope.launch { dragOffsetY.animateTo(0f, spring(dampingRatio = 0.82f, stiffness = 520f)) }
+                            }
+                        }
+                        break
+                    }
+                    totalDx += change.position.x - change.previousPosition.x
+                    totalDy += change.position.y - change.previousPosition.y
+                    if (!lockedDown) {
+                        if (abs(totalDx) > touchSlop && abs(totalDx) >= abs(totalDy)) break
+                        val probe = evaluateFloatingSuggestionSwipeDismiss(
+                            totalDxPx = totalDx,
+                            totalDyPx = totalDy,
+                            touchSlopPx = touchSlop,
+                            dismissThresholdPx = dismissThresholdPx,
+                            released = false
+                        )
+                        if (probe.action == FloatingSuggestionSwipeAction.DRAGGING) {
+                            lockedDown = true
+                            change.consume()
+                            dragAlpha = probe.alpha
+                            scope.launch { dragOffsetY.snapTo(probe.translationYPx) }
+                        }
+                    } else {
+                        change.consume()
+                        val dec = evaluateFloatingSuggestionSwipeDismiss(
+                            totalDxPx = totalDx,
+                            totalDyPx = totalDy,
+                            touchSlopPx = touchSlop,
+                            dismissThresholdPx = dismissThresholdPx,
+                            released = false
+                        )
+                        dragAlpha = dec.alpha
+                        scope.launch { dragOffsetY.snapTo(dec.translationYPx) }
+                    }
+                }
+            }
+        }
+    } else Modifier
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3747,214 +3948,67 @@ private fun SuggestionsBarRow(
                 translationY = dragOffsetY.value
                 alpha = dragAlpha
             },
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        val fadeWidthPx = with(density) { 18.dp.toPx() }
-        val swipeDismissModifier = if (interactive) {
-            Modifier.pointerInput(dismissThresholdPx) {
-                val touchSlop = viewConfiguration.touchSlop
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                    var totalDx = 0f
-                    var totalDy = 0f
-                    var lockedAxis = 0 // 0 = undecided, 1 = horizontal/up (yield), 2 = down (dismiss)
-                    var lastDecision = FloatingSuggestionSwipeDecision(
-                        action = FloatingSuggestionSwipeAction.NONE,
-                        translationYPx = 0f,
-                        alpha = 1f
-                    )
-                    while (true) {
-                        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!change.pressed) {
-                            if (lockedAxis == 2) {
-                                change.consume()
-                                val releaseDecision = evaluateFloatingSuggestionSwipeDismiss(
-                                    totalDxPx = totalDx,
-                                    totalDyPx = totalDy,
-                                    touchSlopPx = touchSlop,
-                                    dismissThresholdPx = dismissThresholdPx,
-                                    released = true
-                                )
-                                if (releaseDecision.action == FloatingSuggestionSwipeAction.DISMISS) {
-                                    latestOnDismiss()
-                                } else {
-                                    dragAlpha = 1f
-                                    scope.launch {
-                                        dragOffsetY.animateTo(0f, spring(dampingRatio = 0.82f, stiffness = 520f))
-                                    }
-                                }
-                            }
-                            break
-                        }
-                        val dx = change.position.x - change.previousPosition.x
-                        val dy = change.position.y - change.previousPosition.y
-                        totalDx += dx
-                        totalDy += dy
-                        if (lockedAxis == 0) {
-                            if (abs(totalDx) > touchSlop && abs(totalDx) >= abs(totalDy)) {
-                                lockedAxis = 1
-                            } else if (totalDy < -touchSlop && abs(totalDy) > abs(totalDx)) {
-                                lockedAxis = 1
-                            } else {
-                                val probe = evaluateFloatingSuggestionSwipeDismiss(
-                                    totalDxPx = totalDx,
-                                    totalDyPx = totalDy,
-                                    touchSlopPx = touchSlop,
-                                    dismissThresholdPx = dismissThresholdPx,
-                                    released = false
-                                )
-                                if (probe.action == FloatingSuggestionSwipeAction.DRAGGING) {
-                                    lockedAxis = 2
-                                    lastDecision = probe
-                                    change.consume()
-                                    dragAlpha = probe.alpha
-                                    scope.launch { dragOffsetY.snapTo(probe.translationYPx) }
-                                }
-                            }
-                        } else if (lockedAxis == 2) {
-                            change.consume()
-                            val decision = evaluateFloatingSuggestionSwipeDismiss(
-                                totalDxPx = totalDx,
-                                totalDyPx = totalDy,
-                                touchSlopPx = touchSlop,
-                                dismissThresholdPx = dismissThresholdPx,
-                                released = false
-                            )
-                            lastDecision = decision
-                            dragAlpha = decision.alpha
-                            scope.launch { dragOffsetY.snapTo(decision.translationYPx) }
-                        }
-                    }
-                    if (lockedAxis == 2 && lastDecision.action != FloatingSuggestionSwipeAction.DISMISS && dragOffsetY.value != 0f) {
-                        dragAlpha = 1f
-                        scope.launch {
-                            dragOffsetY.animateTo(0f, spring(dampingRatio = 0.82f, stiffness = 520f))
-                        }
-                    }
-                }
-            }
-        } else {
-            Modifier
-        }
-
-        // weight(1f, fill = false) wraps tightly around short chip lists so empty trailing space
-        // stays non-intercepting, while overflowing chip lists scroll smoothly with edge fade.
-        Box(
+        Row(
             modifier = Modifier
                 .weight(1f, fill = false)
-                .padding(end = 6.dp)
+                .padding(end = 4.dp)
                 .then(swipeDismissModifier)
-                .then(
-                    if (scrollState.canScrollBackward || scrollState.canScrollForward) {
-                        Modifier
-                            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                            .drawWithContent {
-                                drawContent()
-                                val w = size.width
-                                if (w > fadeWidthPx * 2f) {
-                                    if (scrollState.canScrollBackward) {
-                                        drawRect(
-                                            brush = Brush.horizontalGradient(
-                                                colors = listOf(Color.Transparent, Color.Black),
-                                                startX = 0f,
-                                                endX = fadeWidthPx
-                                            ),
-                                            blendMode = BlendMode.DstIn
-                                        )
-                                    }
-                                    if (scrollState.canScrollForward) {
-                                        drawRect(
-                                            brush = Brush.horizontalGradient(
-                                                colors = listOf(Color.Black, Color.Transparent),
-                                                startX = w - fadeWidthPx,
-                                                endX = w
-                                            ),
-                                            blendMode = BlendMode.DstIn
-                                        )
-                                    }
-                                }
-                            }
-                    } else {
-                        Modifier
-                    }
-                )
+                .then(if (interactive) Modifier.holdBackSwipeWhileDragging() else Modifier)
+                .horizontalScroll(scrollState, enabled = interactive)
+                .padding(vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier
-                    .then(if (interactive) Modifier.holdBackSwipeWhileDragging() else Modifier)
-                    .horizontalScroll(scrollState, enabled = interactive)
-                    .padding(vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                chips.forEachIndexed { idx, chip ->
-                    val shouldStaggerReveal = hadSkeletons &&
-                        !isLocalMatchMode &&
-                        chip.kind != SuggestionChipKind.LOCAL_MATCH &&
-                        chip.kind != SuggestionChipKind.PHRASE
-                    val chipAlpha = if (!shouldStaggerReveal) {
-                        1f
-                    } else {
-                        var visible by remember(chip.text) { mutableStateOf(false) }
-                        LaunchedEffect(chip.text) {
-                            delay(idx * RokBotMotion.chipStaggerMs.toLong())
-                            visible = true
-                        }
-                        val anim by animateFloatAsState(
-                            targetValue = if (visible) 1f else 0f,
-                            animationSpec = tween(RokBotMotion.chipFadeInMs),
-                            label = "chip_fade"
-                        )
-                        anim
-                    }
+            if (isLoading && chips.isEmpty() && showSkeletonsAfterGrace) {
+                listOf(84.dp, 114.dp, 72.dp).forEach { w ->
+                    ShimmerBox(modifier = Modifier.width(w).height(28.dp))
+                }
+            } else {
+                chips.forEach { chip ->
+                    val isFilled = filledChipText == chip.text
                     val chipInteraction = remember(chip.text) { MutableInteractionSource() }
                     Surface(
                         shape = RoundedCornerShape(RokBotRadius.pill),
-                        color = colors.glassSurface,
-                        border = BorderStroke(1.dp, colors.glassStroke),
-                        shadowElevation = 0.dp,
-                        tonalElevation = 0.dp,
+                        color = if (isFilled) colors.blueAccent.copy(alpha = 0.14f) else colors.glassSurface,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isFilled) colors.blueAccent.copy(alpha = 0.6f) else colors.glassStroke
+                        ),
                         modifier = Modifier
-                            .alpha(chipAlpha)
                             .height(28.dp)
-                            .widthIn(max = 208.dp)
+                            .widthIn(max = 240.dp)
                             .rokBotSoftShadow(shapeRadiusDp = 14.dp, blurRadius = 8.dp, alpha = 0.08f)
-                            .rokBotPressScale(
-                                enabled = interactive,
-                                pressedScale = 0.95f,
-                                interactionSource = chipInteraction
-                            )
                             .clip(RoundedCornerShape(RokBotRadius.pill))
-                            .combinedClickable(
+                            .clickable(
                                 enabled = interactive,
                                 interactionSource = chipInteraction,
-                                indication = null,
-                                onClick = { onTap(chip) },
-                                onLongClick = { onLongPress(chip) }
-                            )
+                                indication = null
+                            ) { onTap(chip) }
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 11.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            val leadingIcon = when (chip.kind) {
-                                SuggestionChipKind.PHRASE -> Icons.Rounded.Bolt
-                                SuggestionChipKind.AI -> Icons.Rounded.AutoAwesome
-                                SuggestionChipKind.FREQUENT -> Icons.Rounded.History
-                                SuggestionChipKind.LOCAL_MATCH -> Icons.Rounded.SubdirectoryArrowRight
+                            val leadingIcon = when {
+                                isFilled -> Icons.Rounded.Check
+                                chip.kind == SuggestionChipKind.PHRASE -> Icons.Rounded.Bolt
+                                chip.kind == SuggestionChipKind.AI -> Icons.Rounded.AutoAwesome
+                                chip.kind == SuggestionChipKind.FREQUENT -> Icons.Rounded.History
+                                else -> Icons.Rounded.SubdirectoryArrowRight
                             }
                             Icon(
                                 imageVector = leadingIcon,
                                 contentDescription = null,
-                                tint = colors.textMuted,
+                                tint = if (isFilled || chip.kind == SuggestionChipKind.PHRASE) colors.blueAccent else colors.textMuted,
                                 modifier = Modifier.size(13.dp)
                             )
                             Spacer(Modifier.width(4.dp))
                             Text(
                                 text = chip.text,
-                                color = colors.textPrimary.copy(alpha = 0.88f),
+                                color = colors.textPrimary,
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1,
@@ -3963,28 +4017,480 @@ private fun SuggestionsBarRow(
                         }
                     }
                 }
+            }
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (canUndo) {
+                Surface(
+                    onClick = { if (interactive) onUndoFill() },
+                    enabled = interactive,
+                    shape = RoundedCornerShape(RokBotRadius.pill),
+                    color = colors.glassSurface,
+                    border = BorderStroke(1.dp, colors.glassStroke),
+                    modifier = Modifier.height(28.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Undo,
+                            contentDescription = tr("撤销填入", "Undo fill"),
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = tr("撤销", "Undo"),
+                            color = colors.textSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+            if (!isLocalMatchMode && chips.isNotEmpty()) {
+                val refreshCd = tr("换一批建议", "Refresh suggestions")
+                Surface(
+                    onClick = { if (interactive && !isLoading) onRefresh() },
+                    enabled = interactive && !isLoading,
+                    shape = CircleShape,
+                    color = colors.glassSurface,
+                    border = BorderStroke(1.dp, colors.glassStroke),
+                    modifier = Modifier
+                        .size(28.dp)
+                        .semantics { contentDescription = refreshCd }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+            }
+            FloatingDismissPillButton(
+                contentDescription = tr("关闭建议", "Dismiss suggestions"),
+                enabled = interactive,
+                onClick = onDismiss
+            )
+        }
+    }
+}
 
-                if (isLoading && showSkeletonsAfterGrace) {
-                    val shimmerWidths = remember { listOf(86.dp, 118.dp, 72.dp) }
-                    shimmerWidths.forEachIndexed { idx, w ->
-                        var showShimmer by remember { mutableStateOf(false) }
-                        LaunchedEffect(idx) {
-                            delay(idx * 120L)
-                            showShimmer = true
+/**
+ * Lightweight upward `<select>`-style Suggestions Popover anchored above the composer.
+ * Displays full wrapped text with no ellipsis truncation, supports tap-to-fill with Undo,
+ * inline direct-send & remove icon buttons, swipe-left per-row removal, and swipe-down
+ * header dismissal.
+ */
+@Composable
+private fun SuggestionsSelectPopup(
+    chips: List<SuggestionChipItem>,
+    isLocalMatchMode: Boolean,
+    isLoading: Boolean,
+    filledChipText: String? = null,
+    canUndo: Boolean = false,
+    interactive: Boolean = true,
+    onTap: (SuggestionChipItem) -> Unit,
+    onDirectSend: (SuggestionChipItem) -> Unit = {},
+    onRemove: (SuggestionChipItem) -> Unit = {},
+    onUndoFill: () -> Unit = {},
+    onRefresh: () -> Unit = {},
+    onDismiss: () -> Unit
+) {
+    val colors = RokBotPalette
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+    val latestOnRemove by rememberUpdatedState(onRemove)
+    val dragOffsetY = remember { Animatable(0f) }
+    var dragAlpha by remember { mutableFloatStateOf(1f) }
+    val dismissThresholdPx = with(density) { 22.dp.toPx() }
+    val removeThresholdPx = with(density) { 42.dp.toPx() }
+    var showSkeletonsAfterGrace by remember(isLoading) { mutableStateOf(false) }
+    LaunchedEffect(isLoading) {
+        if (isLoading) {
+            delay(140L)
+            showSkeletonsAfterGrace = true
+        } else {
+            showSkeletonsAfterGrace = false
+        }
+    }
+    LaunchedEffect(interactive) {
+        if (interactive) {
+            dragOffsetY.snapTo(0f)
+            dragAlpha = 1f
+        }
+    }
+
+    val headerSwipeDismissModifier = if (interactive) {
+        Modifier.pointerInput(dismissThresholdPx) {
+            val touchSlop = viewConfiguration.touchSlop
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                var totalDx = 0f
+                var totalDy = 0f
+                var lockedAxis = 0
+                var lastDecision = FloatingSuggestionSwipeDecision(
+                    action = FloatingSuggestionSwipeAction.NONE,
+                    translationYPx = 0f,
+                    alpha = 1f
+                )
+                while (true) {
+                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed) {
+                        if (lockedAxis == 2) {
+                            change.consume()
+                            val releaseDecision = evaluateFloatingSuggestionSwipeDismiss(
+                                totalDxPx = totalDx,
+                                totalDyPx = totalDy,
+                                touchSlopPx = touchSlop,
+                                dismissThresholdPx = dismissThresholdPx,
+                                released = true
+                            )
+                            if (releaseDecision.action == FloatingSuggestionSwipeAction.DISMISS) {
+                                latestOnDismiss()
+                            } else {
+                                dragAlpha = 1f
+                                scope.launch {
+                                    dragOffsetY.animateTo(0f, spring(dampingRatio = 0.82f, stiffness = 520f))
+                                }
+                            }
                         }
-                        if (showShimmer) {
-                            ShimmerBox(modifier = Modifier.width(w).height(28.dp))
+                        break
+                    }
+                    totalDx += change.position.x - change.previousPosition.x
+                    totalDy += change.position.y - change.previousPosition.y
+                    if (lockedAxis == 0) {
+                        if (abs(totalDx) > touchSlop && abs(totalDx) >= abs(totalDy)) {
+                            lockedAxis = 1
+                        } else if (totalDy < -touchSlop && abs(totalDy) > abs(totalDx)) {
+                            lockedAxis = 1
+                        } else {
+                            val probe = evaluateFloatingSuggestionSwipeDismiss(
+                                totalDxPx = totalDx,
+                                totalDyPx = totalDy,
+                                touchSlopPx = touchSlop,
+                                dismissThresholdPx = dismissThresholdPx,
+                                released = false
+                            )
+                            if (probe.action == FloatingSuggestionSwipeAction.DRAGGING) {
+                                lockedAxis = 2
+                                lastDecision = probe
+                                change.consume()
+                                dragAlpha = probe.alpha
+                                scope.launch { dragOffsetY.snapTo(probe.translationYPx) }
+                            }
+                        }
+                    } else if (lockedAxis == 2) {
+                        change.consume()
+                        val decision = evaluateFloatingSuggestionSwipeDismiss(
+                            totalDxPx = totalDx,
+                            totalDyPx = totalDy,
+                            touchSlopPx = touchSlop,
+                            dismissThresholdPx = dismissThresholdPx,
+                            released = false
+                        )
+                        lastDecision = decision
+                        dragAlpha = decision.alpha
+                        scope.launch { dragOffsetY.snapTo(decision.translationYPx) }
+                    }
+                }
+                if (lockedAxis == 2 && lastDecision.action != FloatingSuggestionSwipeAction.DISMISS && dragOffsetY.value != 0f) {
+                    dragAlpha = 1f
+                    scope.launch {
+                        dragOffsetY.animateTo(0f, spring(dampingRatio = 0.82f, stiffness = 520f))
+                    }
+                }
+            }
+        }
+    } else Modifier
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = colors.glassSurface,
+        border = BorderStroke(1.dp, colors.glassStroke),
+        shadowElevation = 0.dp,
+        tonalElevation = 0.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 4.dp)
+            .graphicsLayer {
+                translationY = dragOffsetY.value
+                alpha = dragAlpha
+            }
+            .rokBotSoftShadow(shapeRadiusDp = 16.dp, blurRadius = 12.dp, alpha = 0.08f)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Slim micro-header (swipe down to dismiss)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(headerSwipeDismissModifier)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = if (isLocalMatchMode) tr("匹配建议", "Matches") else tr("智能建议", "Suggestions"),
+                    color = colors.textMuted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    if (canUndo) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(enabled = interactive) { onUndoFill() }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Undo,
+                                contentDescription = tr("撤销填入", "Undo fill"),
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = tr("撤销", "Undo"),
+                                color = colors.textSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                    if (!isLocalMatchMode && chips.isNotEmpty()) {
+                        val refreshCd = tr("换一批建议", "Refresh suggestions")
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(enabled = interactive && !isLoading) { onRefresh() }
+                                .semantics { contentDescription = refreshCd },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                tint = colors.textMuted.copy(alpha = if (isLoading) 0.45f else 1f),
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                    val dismissCd = tr("关闭建议", "Dismiss suggestions")
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(enabled = interactive) { onDismiss() }
+                            .semantics { contentDescription = dismissCd },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = null,
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(thickness = 0.5.dp, color = colors.border.copy(alpha = 0.45f))
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 220.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                if (isLoading && chips.isEmpty() && showSkeletonsAfterGrace) {
+                    listOf(0.76f, 0.58f, 0.84f).forEach { frac ->
+                        ShimmerBox(
+                            modifier = Modifier
+                                .fillMaxWidth(frac)
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .height(24.dp)
+                        )
+                    }
+                } else {
+                    chips.forEach { chip ->
+                        val isFilled = filledChipText == chip.text
+                        val rowOffsetX = remember(chip.text) { Animatable(0f) }
+                        var rowSwipeAlpha by remember(chip.text) { mutableFloatStateOf(1f) }
+                        val rowSwipeModifier = if (interactive) {
+                            Modifier.pointerInput(chip.text, removeThresholdPx) {
+                                val touchSlop = viewConfiguration.touchSlop
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                    var totalDx = 0f
+                                    var totalDy = 0f
+                                    var lockedLeft = false
+                                    var yielded = false
+                                    while (true) {
+                                        val ev = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!ch.pressed) {
+                                            if (lockedLeft) {
+                                                ch.consume()
+                                                val rel = evaluateSuggestionRowSwipeRemove(
+                                                    totalDxPx = totalDx,
+                                                    totalDyPx = totalDy,
+                                                    touchSlopPx = touchSlop,
+                                                    removeThresholdPx = removeThresholdPx,
+                                                    released = true
+                                                )
+                                                if (rel.action == FloatingSuggestionSwipeAction.DISMISS) {
+                                                    latestOnRemove(chip)
+                                                } else {
+                                                    rowSwipeAlpha = 1f
+                                                    scope.launch {
+                                                        rowOffsetX.animateTo(0f, spring(dampingRatio = 0.82f, stiffness = 520f))
+                                                    }
+                                                }
+                                            }
+                                            break
+                                        }
+                                        totalDx += ch.position.x - ch.previousPosition.x
+                                        totalDy += ch.position.y - ch.previousPosition.y
+                                        if (!lockedLeft && !yielded) {
+                                            if (abs(totalDy) > touchSlop && abs(totalDy) >= abs(totalDx)) {
+                                                yielded = true
+                                            } else if (totalDx > touchSlop && totalDx > abs(totalDy)) {
+                                                yielded = true
+                                            } else {
+                                                val probe = evaluateSuggestionRowSwipeRemove(
+                                                    totalDxPx = totalDx,
+                                                    totalDyPx = totalDy,
+                                                    touchSlopPx = touchSlop,
+                                                    removeThresholdPx = removeThresholdPx,
+                                                    released = false
+                                                )
+                                                if (probe.action == FloatingSuggestionSwipeAction.DRAGGING) {
+                                                    lockedLeft = true
+                                                    ch.consume()
+                                                    rowSwipeAlpha = probe.alpha
+                                                    scope.launch { rowOffsetX.snapTo(probe.translationXPx) }
+                                                }
+                                            }
+                                        } else if (lockedLeft) {
+                                            ch.consume()
+                                            val dec = evaluateSuggestionRowSwipeRemove(
+                                                totalDxPx = totalDx,
+                                                totalDyPx = totalDy,
+                                                touchSlopPx = touchSlop,
+                                                removeThresholdPx = removeThresholdPx,
+                                                released = false
+                                            )
+                                            rowSwipeAlpha = dec.alpha
+                                            scope.launch { rowOffsetX.snapTo(dec.translationXPx) }
+                                        }
+                                    }
+                                }
+                            }
+                        } else Modifier
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .alpha(rowSwipeAlpha)
+                                .graphicsLayer { translationX = rowOffsetX.value }
+                                .then(rowSwipeModifier)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (isFilled) colors.blueAccent.copy(alpha = 0.12f)
+                                    else Color.Transparent
+                                )
+                                .clickable(enabled = interactive) { onTap(chip) }
+                                .padding(start = 8.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            val leadingIcon = when {
+                                isFilled -> Icons.Rounded.Check
+                                chip.kind == SuggestionChipKind.PHRASE -> Icons.Rounded.Bolt
+                                chip.kind == SuggestionChipKind.AI -> Icons.Rounded.AutoAwesome
+                                chip.kind == SuggestionChipKind.FREQUENT -> Icons.Rounded.History
+                                else -> Icons.Rounded.SubdirectoryArrowRight
+                            }
+                            Icon(
+                                imageVector = leadingIcon,
+                                contentDescription = null,
+                                tint = when {
+                                    isFilled || chip.kind == SuggestionChipKind.PHRASE -> colors.blueAccent
+                                    else -> colors.textMuted
+                                },
+                                modifier = Modifier
+                                    .padding(top = 2.dp)
+                                    .size(14.dp)
+                            )
+                            Text(
+                                text = chip.text,
+                                color = colors.textPrimary,
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
+                                fontWeight = if (isFilled) FontWeight.Medium else FontWeight.Normal,
+                                maxLines = Int.MAX_VALUE,
+                                modifier = Modifier.weight(1f)
+                            )
+                            val sendCd = tr("直接发送", "Send directly")
+                            val removeCd = tr("移除此建议", "Remove suggestion")
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(1.dp)
+                            ) {
+                                if (chip.kind != SuggestionChipKind.PHRASE) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(26.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable(enabled = interactive) { onDirectSend(chip) }
+                                            .semantics { contentDescription = sendCd },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ArrowUpward,
+                                            contentDescription = null,
+                                            tint = colors.textMuted.copy(alpha = 0.72f),
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable(enabled = interactive) { onRemove(chip) }
+                                        .semantics { contentDescription = removeCd },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = null,
+                                        tint = colors.textMuted.copy(alpha = 0.65f),
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-
-        FloatingDismissPillButton(
-            contentDescription = tr("关闭建议", "Dismiss suggestions"),
-            enabled = interactive,
-            onClick = onDismiss
-        )
     }
 }
 

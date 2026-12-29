@@ -778,6 +778,111 @@ class BotActivityPacingStateMachine {
     }
 }
 
+@Stable
+internal class PendingArrivalAnimTracker {
+    private val pending = HashSet<String>()
+    private val done = HashSet<String>()
+
+    fun markPending(entryId: String) {
+        if (entryId.isNotBlank() && entryId !in done) {
+            pending.add(entryId)
+        }
+    }
+
+    fun consumeIfPending(entryId: String): Boolean {
+        if (entryId.isBlank() || entryId in done) return false
+        return pending.remove(entryId)
+    }
+
+    fun markDone(entryId: String) {
+        pending.remove(entryId)
+        done.add(entryId)
+    }
+}
+
+@Stable
+internal class ChatRowActionController {
+    var agentId: String = ""
+    var isZh: Boolean = false
+    var latestAgent: AgentSummary = AgentSummary()
+    var latestAgents: List<AgentSummary> = emptyList()
+    var onOpenBotChat: (String) -> Unit = {}
+    var onOpenAgentExchange: ((String, String, String) -> Unit)? = null
+    var onOpenExchangeSheet: (String, AgentSummary?, String) -> Unit = { _, _, _ -> }
+    var onClickGroupMember: (AgentSummary?, String) -> Unit = { _, _ -> }
+    var onOpenVoiceReceipt: (NormalizedChatItem.VoiceCallReceipt) -> Unit = {}
+    var onJumpToEntry: (String) -> Unit = {}
+    var onToggleReaction: (String, String) -> Unit = { _, _ -> }
+    var onDoubleTapLike: (NormalizedChatItem) -> Unit = {}
+    var onRetryTurn: (NormalizedChatItem) -> Unit = {}
+    var onToggleSelect: (NormalizedChatItem) -> Unit = {}
+    var onLongPress: (ChatRowModel.EntryRow, Rect) -> Unit = { _, _ -> }
+    var onSwipeQuote: (NormalizedChatItem) -> Unit = {}
+    var onRetryFailed: (String) -> Unit = {}
+    var onOpenImage: (String) -> Unit = {}
+    var onOpenImageGallery: (List<MediaLightboxItem>, Int) -> Unit = { _, _ -> }
+    var onOpenComputer: (String?) -> Unit = {}
+    var onClickBotChip: (AgentSummary) -> Unit = {}
+    var onClickAgentAttribution: (String, AgentSummary?, String) -> Unit = { _, _, _ -> }
+    var onPointerActiveChange: (Boolean) -> Unit = {}
+    var isListScrolling: () -> Boolean = { false }
+    var listScrollAnchor: () -> Pair<Int, Int> = { 0 to 0 }
+}
+
+@Stable
+internal class RowBoundCallbacks(
+    val onClickQuote: () -> Unit,
+    val onToggleReaction: (String) -> Unit,
+    val onDoubleTapLike: () -> Unit,
+    val onRetryTurn: () -> Unit,
+    val onToggleSelect: () -> Unit,
+    val onLongPress: (Rect) -> Unit,
+    val onSwipeQuote: () -> Unit,
+    val onRetryFailed: () -> Unit
+)
+
+@Stable
+internal class StableRowCallbacks(private val controller: ChatRowActionController) {
+    val onClickGroupMember: (AgentSummary?, String) -> Unit = { bot, name ->
+        controller.onClickGroupMember(bot, name)
+    }
+    val onClickBotChip: (AgentSummary) -> Unit = { bot ->
+        controller.onClickBotChip(bot)
+    }
+    val onClickAgentAttribution: (String, AgentSummary?, String) -> Unit = { peerId, peerBot, peerName ->
+        controller.onClickAgentAttribution(peerId, peerBot, peerName)
+    }
+    val onOpenVoiceReceipt: (NormalizedChatItem.VoiceCallReceipt) -> Unit = { receipt ->
+        controller.onOpenVoiceReceipt(receipt)
+    }
+    val onPointerActiveChange: (Boolean) -> Unit = { active ->
+        controller.onPointerActiveChange(active)
+    }
+    val isListScrolling: () -> Boolean = { controller.isListScrolling() }
+    val listScrollAnchor: () -> Pair<Int, Int> = { controller.listScrollAnchor() }
+    val onOpenImage: (String) -> Unit = { src -> controller.onOpenImage(src) }
+    val onOpenImageGallery: (List<MediaLightboxItem>, Int) -> Unit = { items, idx ->
+        controller.onOpenImageGallery(items, idx)
+    }
+    val onOpenComputer: (String?) -> Unit = { reqId -> controller.onOpenComputer(reqId) }
+
+    fun forRow(row: ChatRowModel.EntryRow): RowBoundCallbacks = RowBoundCallbacks(
+        onClickQuote = {
+            val targetId = (row.item as? NormalizedChatItem.MessageBubble)?.replyTo
+            if (!targetId.isNullOrBlank()) {
+                controller.onJumpToEntry(targetId)
+            }
+        },
+        onToggleReaction = { emoji -> controller.onToggleReaction(row.item.entryId, emoji) },
+        onDoubleTapLike = { controller.onDoubleTapLike(row.item) },
+        onRetryTurn = { controller.onRetryTurn(row.item) },
+        onToggleSelect = { controller.onToggleSelect(row.item) },
+        onLongPress = { bounds -> controller.onLongPress(row, bounds) },
+        onSwipeQuote = { controller.onSwipeQuote(row.item) },
+        onRetryFailed = { controller.onRetryFailed(row.item.entryId) }
+    )
+}
+
 internal object ChatTranscriptLayoutRules {
     fun shouldInsertNewDividerBeforeItem(
         item: NormalizedChatItem,
@@ -861,6 +966,25 @@ internal object ChatTranscriptLayoutRules {
         measuredDockHeightDp: Float,
         hasFloatingOverlay: Boolean
     ): Float = measuredDockHeightDp + if (hasFloatingOverlay) 44f else 12f
+
+    fun isForwardListScrolledPastBottomThreshold(
+        canScrollForward: Boolean,
+        totalItemsCount: Int,
+        lastVisibleIndex: Int,
+        lastVisibleBottomOffset: Int,
+        viewportEndContentOffset: Int,
+        averageVisibleItemSizePx: Float,
+        thresholdPx: Float,
+        hasTailAnchor: Boolean = true
+    ): Boolean {
+        if (!canScrollForward || totalItemsCount <= 0 || lastVisibleIndex < 0) return false
+        val lastContentIndex = (totalItemsCount - 1 - if (hasTailAnchor) 1 else 0).coerceAtLeast(0)
+        val contentItemsBelow = (lastContentIndex - lastVisibleIndex).coerceAtLeast(0)
+        if (contentItemsBelow >= 3) return true
+        val hiddenTailPx = (lastVisibleBottomOffset - viewportEndContentOffset).coerceAtLeast(0)
+        val estimatedDistPx = (contentItemsBelow * averageVisibleItemSizePx.coerceAtLeast(0f)) + hiddenTailPx
+        return estimatedDistPx >= thresholdPx
+    }
 }
 
 @Immutable
@@ -1610,8 +1734,7 @@ fun ChatScreen(
     val recentSentMap = remember(agentId) { mutableStateMapOf<String, Long>() }
     val recentSentTexts = remember(recentSentMap.size, chatState.entries.size) {
         val now = System.currentTimeMillis()
-        recentSentMap.entries.removeAll { now - it.value > RECENT_SENT_TTL_MS }
-        recentSentMap.keys.toSet()
+        recentSentMap.keys.filter { (recentSentMap[it] ?: 0L) >= now - RECENT_SENT_TTL_MS }.toSet()
     }
 
     // UI overlays & dialogs
@@ -1779,8 +1902,14 @@ fun ChatScreen(
             initialJumpEntryId = initialJumpEntryId
         )
     }
-    val chatCacheWindow = remember { LazyLayoutCacheWindow(ahead = 650.dp, behind = 400.dp) }
+    val chatCacheWindow = remember { LazyLayoutCacheWindow(ahead = 280.dp, behind = 200.dp) }
     val listState = rememberLazyListState(cacheWindow = chatCacheWindow)
+    val scrollSignal = remember(agentId) { ChatScrollSignal() }
+    LaunchedEffect(listState, scrollSignal) {
+        snapshotFlow { listState.isScrollInProgress }
+            .distinctUntilChanged()
+            .collect { scrolling -> scrollSignal.setScrolling(scrolling) }
+    }
     val scrollModeState = remember(agentId) {
         mutableStateOf(if (expectsUnreadAnchorOnEntry) ChatScrollMode.FREE else ChatScrollMode.PINNED_BOTTOM)
     }
@@ -1918,8 +2047,9 @@ fun ChatScreen(
         }
     }
 
-    // Smart Replies: immediate prefetch on idle chat open, 1200ms post-turn settle after Bot finishes, quote-aware + busy retry
-    val lastEntryId = chatState.entries.lastOrNull()?.id.orEmpty()
+    // Smart Replies: immediate prefetch on idle chat open, post-turn settle after Bot finishes, streaming/edit/quote-aware + busy retry
+    val lastEntry = chatState.entries.lastOrNull()
+    val lastEntryId = lastEntry?.id.orEmpty()
     val hasStreamingEntryEarly = remember(chatState.normalizedItems) {
         chatState.normalizedItems.any { item ->
             (item as? NormalizedChatItem.MessageBubble)?.isStreaming == true ||
@@ -1927,15 +2057,20 @@ fun ChatScreen(
         }
     }
     val suggestionsBusy = effectiveIsRunning || hasStreamingEntryEarly
+    val settledSuggestionKey = if (suggestionsBusy) {
+        "$lastEntryId|busy"
+    } else {
+        "$lastEntryId|${lastEntry?.content?.length ?: 0}|${lastEntry?.editedAtMs ?: 0L}"
+    }
     var wasRunningForSuggestions by remember(agentId) { mutableStateOf(suggestionsBusy) }
     var focusSuggestionJob by remember(agentId) { mutableStateOf<Job?>(null) }
-    LaunchedEffect(agentId, lastEntryId, quoteState?.entryId, suggestionsBusy, isBackSwipePreview) {
+    LaunchedEffect(agentId, settledSuggestionKey, quoteState?.entryId, quoteState?.excerpt, suggestionsBusy, isBackSwipePreview) {
         if (isBackSwipePreview) return@LaunchedEffect
         if (suggestionsBusy) {
             wasRunningForSuggestions = true
             return@LaunchedEffect
         }
-        val settleDelayMs = if (wasRunningForSuggestions) 1200L else 120L
+        val settleDelayMs = if (wasRunningForSuggestions) 450L else 120L
         wasRunningForSuggestions = false
         delay(settleDelayMs)
         val quotes = quoteState?.let { listOf(it.entryId to it.excerpt) } ?: emptyList()
@@ -1978,7 +2113,8 @@ fun ChatScreen(
 
     // Build a fresh conversation-wide image gallery hydrated from in-memory and disk caches
     fun buildConversationGallery(): List<MediaLightboxItem> = buildList {
-        chatState.normalizedItems.forEach { item ->
+        val latestItems = repository.chatState.value.normalizedItems
+        latestItems.forEach { item ->
             when (item) {
                 is NormalizedChatItem.MessageBubble -> item.attachments
                     .filter { isImageAttachment(it) }
@@ -2751,7 +2887,9 @@ fun ChatScreen(
         }
 
         if (trimmed.isNotEmpty()) {
-            recentSentMap[trimmed] = System.currentTimeMillis()
+            val now = System.currentTimeMillis()
+            recentSentMap.entries.removeAll { now - it.value > RECENT_SENT_TTL_MS }
+            recentSentMap[trimmed] = now
         }
         // Force PINNED_BOTTOM immediately on user send and show bottom-left living bot at 0ms
         scrollModeState.value = ChatScrollMode.PINNED_BOTTOM
@@ -3169,7 +3307,7 @@ fun ChatScreen(
         else -> BotLivingState.IDLE
     }
 
-    val animatedArrivalIds = remember(agentId) { mutableStateMapOf<String, Boolean>() }
+    val arrivalAnimTracker = remember(agentId) { PendingArrivalAnimTracker() }
 
     // Register chronological voice-memo order with AudioBubbleCoordinator so auto-advance
     // always moves forward to the next voice memo regardless of LazyColumn composition order.
@@ -3401,7 +3539,7 @@ fun ChatScreen(
                     !arrival.entryId.startsWith("local-") &&
                     recentSentMap.containsKey(arrival.content.trim())
                 if (!alreadyAnimatedByNonce && !isReconciledUserCopy) {
-                    animatedArrivalIds[arrival.entryId] = true
+                    arrivalAnimTracker.markPending(arrival.entryId)
                 }
             }
             val hasAssistantOrPeerArrival = newlyArrived.any { arrival ->
@@ -3972,6 +4110,32 @@ fun ChatScreen(
                                                 }
                                                 sendTextAndAttachments(chip, emptyList(), q?.entryId)
                                             },
+                                            onTapSuggestionFill = { chip, isPhrase, shown ->
+                                                inlineCompletion = ""
+                                                activeCompletionFull = null
+                                                textValue = TextFieldValue(chip, TextRange(chip.length))
+                                                triggerDraftSave()
+                                                focusComposerIme()
+                                                if (!isPhrase) {
+                                                    scope.launch { repository.api.postSuggestionFeedback(agentId, "tap", chip, shown) }
+                                                }
+                                            },
+                                            onRefreshSuggestions = { exclude ->
+                                                val quotes = quoteState?.let { listOf(it.entryId to it.excerpt) } ?: emptyList()
+                                                scope.launch {
+                                                    repository.loadSuggestions(
+                                                        agentId = agentId,
+                                                        quotes = quotes,
+                                                        force = true,
+                                                        isPrefetch = false,
+                                                        refresh = true,
+                                                        excludeSuggestions = exclude
+                                                    )
+                                                }
+                                            },
+                                            onDismissSingleSuggestion = { chip, shown ->
+                                                scope.launch { repository.api.postSuggestionFeedback(agentId, "dismiss", chip, shown) }
+                                            },
                                             onLongPressSuggestionInsert = { chip ->
                                                 textValue = TextFieldValue(chip, TextRange(chip.length))
                                                 triggerDraftSave()
@@ -4197,9 +4361,6 @@ fun ChatScreen(
                                         CircularProgressIndicator()
                                     }
                                 } else {
-                                    val isListScrollingState = remember(listState) {
-                                        derivedStateOf { listState.isScrollInProgress }
-                                    }
                                     val agentsAppearanceKey = remember(homeState.agents) {
                                         homeState.agents.map {
                                             AgentAppearanceSnapshot(
@@ -4219,8 +4380,139 @@ fun ChatScreen(
                                     val hoistedMentionLookup = remember(agentsAppearanceKey) {
                                         AgentMentionLookup.fromAgents(stableAgents)
                                     }
+                                    val rowActionController = remember(agentId, repository) {
+                                        ChatRowActionController()
+                                    }
+                                    SideEffect {
+                                        rowActionController.agentId = agentId
+                                        rowActionController.isZh = isZh
+                                        rowActionController.latestAgent = agent
+                                        rowActionController.latestAgents = stableAgents
+                                        rowActionController.onOpenBotChat = onOpenBotChat
+                                        rowActionController.onOpenAgentExchange = onOpenAgentExchange
+                                        rowActionController.onOpenExchangeSheet = { peerId, peerBot, peerName ->
+                                            activeAgentExchangeTarget = Triple(peerId, peerBot, peerName)
+                                        }
+                                        rowActionController.onClickGroupMember = { memberBot, displayName ->
+                                            RokBotHaptics.tick(hostView)
+                                            activeGroupMemberTarget = memberBot to displayName
+                                        }
+                                        rowActionController.onOpenVoiceReceipt = { receipt ->
+                                            RokBotHaptics.tick(hostView)
+                                            activeVoiceReceipt = receipt
+                                        }
+                                        rowActionController.onJumpToEntry = { targetId ->
+                                            scope.launch { jumpToEntry(targetId) }
+                                        }
+                                        rowActionController.onToggleReaction = { entryId, emoji ->
+                                            toggleReaction(entryId, emoji)
+                                        }
+                                        rowActionController.onDoubleTapLike = { item ->
+                                            if (isReactable(item)) {
+                                                RokBotHaptics.emojiPop(hostView)
+                                                toggleReaction(item.entryId, "❤️")
+                                            }
+                                        }
+                                        rowActionController.onRetryTurn = { item -> retryTurn(item) }
+                                        rowActionController.onToggleSelect = { item ->
+                                            if (item.isDeletable && !item.entryId.startsWith("local-")) {
+                                                if (item.entryId in selectedIds) {
+                                                    selectedIds.remove(item.entryId)
+                                                } else if (selectedIds.size >= 500) {
+                                                    Toast.makeText(context, trCtxToast(isZh), Toast.LENGTH_SHORT).show()
+                                                } else {
+                                                    selectedIds.add(item.entryId)
+                                                }
+                                            }
+                                        }
+                                        rowActionController.onLongPress = { row, bounds ->
+                                            val isMultiImagePileOnly = (row.item as? NormalizedChatItem.MessageBubble)?.let { b ->
+                                                b.content.isBlank() && b.attachments.count { isImageAttachment(it) } > 1
+                                            } == true
+                                            val targetShape = when (val chatItem = row.item) {
+                                                is NormalizedChatItem.MessageBubble -> {
+                                                    val isVoiceMemoOnly = !chatItem.isUser && chatItem.voiceMemo &&
+                                                        chatItem.attachments.none { isImageAttachment(it) }
+                                                    if (isVoiceMemoOnly) RoundedCornerShape(26.dp)
+                                                    else computeBubbleShape(chatItem.isUser, row.isSameRunAsPrev, row.isSameRunAsNext)
+                                                }
+                                                is NormalizedChatItem.UserAttachmentTile -> {
+                                                    if (chatItem.voiceMemo) RoundedCornerShape(26.dp)
+                                                    else RoundedCornerShape(18.dp)
+                                                }
+                                                else -> RoundedCornerShape(20.dp)
+                                            }
+                                            longPressTarget = LongPressTarget(
+                                                itemKey = row.item.key,
+                                                entryId = row.item.entryId,
+                                                isUser = (row.item as? NormalizedChatItem.MessageBubble)?.isUser
+                                                    ?: (row.item is NormalizedChatItem.UserAttachmentTile),
+                                                screenBounds = bounds,
+                                                reactable = isReactable(row.item),
+                                                bubbleShape = targetShape,
+                                                isSameRunAsPrev = row.isSameRunAsPrev,
+                                                isSameRunAsNext = row.isSameRunAsNext,
+                                                applyOuterShadow = !isMultiImagePileOnly
+                                            )
+                                        }
+                                        rowActionController.onSwipeQuote = { item ->
+                                            val excerpt = resolveReplyExcerpt(item, isZh)
+                                            if (excerpt.isNotBlank()) {
+                                                val b = item as? NormalizedChatItem.MessageBubble
+                                                val author = when {
+                                                    b == null -> null
+                                                    b.isUser -> trZh(isZh, "你", "You")
+                                                    else -> {
+                                                        val liveName = b.author?.id?.takeIf { it.isNotBlank() }
+                                                            ?.let { aid -> stableAgents.find { it.id == aid }?.name?.takeIf { it.isNotBlank() } }
+                                                        liveName ?: b.senderName?.takeIf { it.isNotBlank() } ?: b.author?.name?.takeIf { it.isNotBlank() } ?: agent.name
+                                                    }
+                                                }
+                                                quoteState = QuoteState(item.entryId, excerpt, author)
+                                                triggerDraftSave()
+                                                focusComposerIme()
+                                            }
+                                        }
+                                        rowActionController.onRetryFailed = { entryId ->
+                                            scope.launch { repository.retryFailedMessage(entryId) }
+                                        }
+                                        rowActionController.onOpenImage = { src -> openGalleryAtSource(src) }
+                                        rowActionController.onOpenImageGallery = { galleryItems, localIdx ->
+                                            openGalleryFromItems(galleryItems, localIdx)
+                                        }
+                                        rowActionController.onOpenComputer = { reqId ->
+                                            NativeActivityLauncher.launchComputerViewer(
+                                                context = context,
+                                                agentId = agentId,
+                                                agentName = agent.name,
+                                                interactive = true,
+                                                handoffRequestId = reqId
+                                            )
+                                        }
+                                        rowActionController.onClickBotChip = { targetBot ->
+                                            RokBotHaptics.tick(hostView)
+                                            if (targetBot.id != agentId) {
+                                                onOpenBotChat(targetBot.id)
+                                            }
+                                        }
+                                        rowActionController.onClickAgentAttribution = { peerId, peerBot, peerName ->
+                                            RokBotHaptics.tick(hostView)
+                                            val cb = onOpenAgentExchange
+                                            if (cb != null) {
+                                                cb(agentId, peerId, peerName)
+                                            } else {
+                                                activeAgentExchangeTarget = Triple(peerId, peerBot, peerName)
+                                            }
+                                        }
+                                        rowActionController.onPointerActiveChange = { active -> rowPointerActiveRef.set(active) }
+                                        rowActionController.isListScrolling = { listState.isScrollInProgress }
+                                        rowActionController.listScrollAnchor = { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+                                    }
+                                    val stableRowCallbacks = remember(rowActionController) {
+                                        StableRowCallbacks(rowActionController)
+                                    }
                                     CompositionLocalProvider(
-                                        LocalChatListScrollingState provides isListScrollingState,
+                                        LocalChatScrollSignal provides scrollSignal,
                                         LocalAgentMentionLookup provides hoistedMentionLookup
                                     ) {
                                     LazyColumn(
@@ -4292,7 +4584,10 @@ fun ChatScreen(
                                                         is NormalizedChatItem.MessageBubble -> when {
                                                             entry.isUser -> "msg_user"
                                                             entry.attachments.isNotEmpty() -> "msg_assistant_media"
-                                                            entry.content.contains("```") || entry.content.contains('|') || entry.content.contains("$$") || entry.content.contains("http") -> "msg_assistant_rich"
+                                                            entry.content.contains("```") || entry.content.contains("$$") -> "msg_assistant_code_math"
+                                                            entry.content.contains('|') && entry.content.contains("---") -> "msg_assistant_table"
+                                                            entry.content.contains("http://") || entry.content.contains("https://") || entry.content.contains("/plugins/") -> "msg_assistant_links"
+                                                            entry.content.length > 600 -> "msg_assistant_long_text"
                                                             else -> "msg_assistant_text"
                                                         }
                                                         is NormalizedChatItem.UserAttachmentTile -> "user_attachment"
@@ -4432,7 +4727,9 @@ fun ChatScreen(
                                                             liveName ?: qb.senderName?.takeIf { it.isNotBlank() } ?: qb.author?.name?.takeIf { it.isNotBlank() } ?: agent.name
                                                         }
                                                     }
-                                                    val shouldAnimateArrival = animatedArrivalIds[row.item.entryId] == true
+                                                    val shouldAnimateArrival = remember(row.key) {
+                                                        arrivalAnimTracker.consumeIfPending(row.item.entryId)
+                                                    }
                                                     val reducedMotion = LocalReducedMotion.current
                                                     val animateEntrance = shouldAnimateArrival && !reducedMotion
                                                     val entranceOffsetPx = with(density) { 12.dp.toPx() }
@@ -4446,7 +4743,7 @@ fun ChatScreen(
                                                                     easing = CubicBezierEasing(0.33f, 1f, 0.68f, 1f)
                                                                 )
                                                             )
-                                                            animatedArrivalIds.remove(row.item.entryId)
+                                                            arrivalAnimTracker.markDone(row.item.entryId)
                                                         }
                                                         Modifier.graphicsLayer {
                                                             val p = entranceProgress.value
@@ -4458,6 +4755,12 @@ fun ChatScreen(
                                                         }
                                                     } else {
                                                         Modifier
+                                                    }
+                                                    val isRowSelected = isMultiSelect && (row.item.entryId in selectedIds)
+                                                    val isRowHighlighted = highlightEntryId != null && highlightEntryId == row.item.entryId
+                                                    val canLongPressRow = remember(row.item) { canLongPressItem(row.item) }
+                                                    val rowCallbackTarget = remember(stableRowCallbacks, row.item, row.isSameRunAsPrev, row.isSameRunAsNext) {
+                                                        stableRowCallbacks.forRow(row)
                                                     }
                                                     Box(
                                                         modifier = Modifier
@@ -4474,55 +4777,27 @@ fun ChatScreen(
                                                             gatewayUrl = gatewayUrl,
                                                             repository = repository,
                                                             isMultiSelect = isMultiSelect,
-                                                            isSelected = isMultiSelect && (row.item.entryId in selectedIds),
+                                                            isSelected = isRowSelected,
                                                             isLifted = isLifted,
-                                                            isHighlighted = highlightEntryId != null && highlightEntryId == row.item.entryId,
+                                                            isHighlighted = isRowHighlighted,
                                                             currentUserId = currentUserId,
                                                             quotedPreview = quotedPreview,
                                                             quotedAuthor = quotedAuthor,
-                                                            onClickQuote = {
-                                                                val targetId = (row.item as? NormalizedChatItem.MessageBubble)?.replyTo
-                                                                if (!targetId.isNullOrBlank()) {
-                                                                    scope.launch { jumpToEntry(targetId) }
-                                                                }
-                                                            },
-                                                            onClickGroupMember = { memberBot, displayName ->
-                                                                RokBotHaptics.tick(hostView)
-                                                                activeGroupMemberTarget = memberBot to displayName
-                                                            },
-                                                            onClickBotChip = { targetBot ->
-                                                                RokBotHaptics.tick(hostView)
-                                                                if (targetBot.id != agentId) {
-                                                                    onOpenBotChat(targetBot.id)
-                                                                }
-                                                            },
-                                                            onClickAgentAttribution = { peerId, peerBot, peerName ->
-                                                                RokBotHaptics.tick(hostView)
-                                                                if (onOpenAgentExchange != null) {
-                                                                    onOpenAgentExchange(agentId, peerId, peerName)
-                                                                } else {
-                                                                    activeAgentExchangeTarget = Triple(peerId, peerBot, peerName)
-                                                                }
-                                                            },
-                                                            onOpenVoiceReceipt = { receipt ->
-                                                                RokBotHaptics.tick(hostView)
-                                                                activeVoiceReceipt = receipt
-                                                            },
+                                                            onClickQuote = rowCallbackTarget.onClickQuote,
+                                                            onClickGroupMember = stableRowCallbacks.onClickGroupMember,
+                                                            onClickBotChip = stableRowCallbacks.onClickBotChip,
+                                                            onClickAgentAttribution = stableRowCallbacks.onClickAgentAttribution,
+                                                            onOpenVoiceReceipt = stableRowCallbacks.onOpenVoiceReceipt,
                                                             onOpenVoiceMemoTranscript = null,
-                                                            onToggleReaction = { emoji -> toggleReaction(row.item.entryId, emoji) },
-                                                            onDoubleTapLike = {
-                                                                if (isReactable(row.item)) {
-                                                                    RokBotHaptics.emojiPop(hostView)
-                                                                    toggleReaction(row.item.entryId, "❤️")
-                                                                }
-                                                            },
-                                                            onRetryTurn = { retryTurn(row.item) },
+                                                            onToggleReaction = rowCallbackTarget.onToggleReaction,
+                                                            onDoubleTapLike = rowCallbackTarget.onDoubleTapLike,
+                                                            onRetryTurn = rowCallbackTarget.onRetryTurn,
                                                             peekOffsetPx = 0f,
                                                             peekThresholdPx = peekThresholdPx,
                                                             swipeController = swipeController,
-                                                            onPointerActiveChange = { active -> rowPointerActiveRef.set(active) },
-                                                            isListScrolling = { listState.isScrollInProgress },
-                                                            listScrollAnchor = { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset },
+                                                            onPointerActiveChange = stableRowCallbacks.onPointerActiveChange,
+                                                            isListScrolling = stableRowCallbacks.isListScrolling,
+                                                            listScrollAnchor = stableRowCallbacks.listScrollAnchor,
                                                             timeZone = timeZone,
                                                             edgeExclusionPx = edgeExclusionPx,
                                                             hapticsEnabled = homeState.hapticsEnabled,
@@ -4530,82 +4805,15 @@ fun ChatScreen(
                                                             isSameRunAsNext = row.isSameRunAsNext,
                                                             attributionPeersOverride = row.attributionPeersOverride,
                                                             suppressAttribution = row.suppressAttribution,
-                                                            onToggleSelect = {
-                                                                if (!row.item.isDeletable || row.item.entryId.startsWith("local-")) return@TranscriptEntryRowWrapper
-                                                                if (row.item.entryId in selectedIds) {
-                                                                    selectedIds.remove(row.item.entryId)
-                                                                } else if (selectedIds.size >= 500) {
-                                                                    Toast.makeText(context, trCtxToast(isZh), Toast.LENGTH_SHORT).show()
-                                                                } else {
-                                                                    selectedIds.add(row.item.entryId)
-                                                                }
-                                                            },
-                                                            canLongPress = canLongPressItem(row.item),
-                                                            onLongPress = { bounds ->
-                                                                val isMultiImagePileOnly = (row.item as? NormalizedChatItem.MessageBubble)?.let { b ->
-                                                                    b.content.isBlank() && b.attachments.count { isImageAttachment(it) } > 1
-                                                                } == true
-                                                                val targetShape = when (val chatItem = row.item) {
-                                                                    is NormalizedChatItem.MessageBubble -> {
-                                                                        val isVoiceMemoOnly = !chatItem.isUser && chatItem.voiceMemo &&
-                                                                            chatItem.attachments.none { isImageAttachment(it) }
-                                                                        if (isVoiceMemoOnly) RoundedCornerShape(26.dp)
-                                                                        else computeBubbleShape(chatItem.isUser, row.isSameRunAsPrev, row.isSameRunAsNext)
-                                                                    }
-                                                                    is NormalizedChatItem.UserAttachmentTile -> {
-                                                                        if (chatItem.voiceMemo) RoundedCornerShape(26.dp)
-                                                                        else RoundedCornerShape(18.dp)
-                                                                    }
-                                                                    else -> RoundedCornerShape(20.dp)
-                                                                }
-                                                                longPressTarget = LongPressTarget(
-                                                                    itemKey = row.item.key,
-                                                                    entryId = row.item.entryId,
-                                                                    isUser = (row.item as? NormalizedChatItem.MessageBubble)?.isUser
-                                                                        ?: (row.item is NormalizedChatItem.UserAttachmentTile),
-                                                                    screenBounds = bounds,
-                                                                    reactable = isReactable(row.item),
-                                                                    bubbleShape = targetShape,
-                                                                    isSameRunAsPrev = row.isSameRunAsPrev,
-                                                                    isSameRunAsNext = row.isSameRunAsNext,
-                                                                    applyOuterShadow = !isMultiImagePileOnly
-                                                                )
-                                                            },
-                                                            onSwipeQuote = {
-                                                                val excerpt = resolveReplyExcerpt(row.item, isZh)
-                                                                if (excerpt.isNotBlank()) {
-                                                                    val b = row.item as? NormalizedChatItem.MessageBubble
-                                                                    val author = when {
-                                                                        b == null -> null
-                                                                        b.isUser -> trZh(isZh, "你", "You")
-                                                                        else -> {
-                                                                            val liveName = b.author?.id?.takeIf { it.isNotBlank() }
-                                                                                ?.let { aid -> homeState.agents.find { it.id == aid }?.name?.takeIf { it.isNotBlank() } }
-                                                                            liveName ?: b.senderName?.takeIf { it.isNotBlank() } ?: b.author?.name?.takeIf { it.isNotBlank() } ?: agent.name
-                                                                        }
-                                                                    }
-                                                                    quoteState = QuoteState(row.item.entryId, excerpt, author)
-                                                                    triggerDraftSave()
-                                                                    focusComposerIme()
-                                                                }
-                                                            },
-                                                            onRetryFailed = {
-                                                                scope.launch { repository.retryFailedMessage(row.item.entryId) }
-                                                            },
-                                                            onOpenImage = { src -> openGalleryAtSource(src) },
-                                                            onOpenImageGallery = { galleryItems, localIdx ->
-                                                                openGalleryFromItems(galleryItems, localIdx)
-                                                            },
+                                                            onToggleSelect = rowCallbackTarget.onToggleSelect,
+                                                            canLongPress = canLongPressRow,
+                                                            onLongPress = rowCallbackTarget.onLongPress,
+                                                            onSwipeQuote = rowCallbackTarget.onSwipeQuote,
+                                                            onRetryFailed = rowCallbackTarget.onRetryFailed,
+                                                            onOpenImage = stableRowCallbacks.onOpenImage,
+                                                            onOpenImageGallery = stableRowCallbacks.onOpenImageGallery,
                                                             liftBridge = liftBridge,
-                                                            onOpenComputer = { reqId ->
-                                                                NativeActivityLauncher.launchComputerViewer(
-                                                                    context = context,
-                                                                    agentId = agentId,
-                                                                    agentName = agent.name,
-                                                                    interactive = true,
-                                                                    handoffRequestId = reqId
-                                                                )
-                                                            }
+                                                            onOpenComputer = stableRowCallbacks.onOpenComputer
                                                         )
                                                     }
                                                 }
@@ -5623,7 +5831,7 @@ fun ChatScreen(
 }
 
 @Composable
-private fun BackUnreadButton(
+internal fun BackUnreadButton(
     visible: Boolean,
     arrivalCount: Int,
     unreadCount: Int,
@@ -7556,6 +7764,40 @@ private fun AgentExchangeSheet(
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var items by remember { mutableStateOf<List<AgentExchangeItem>>(emptyList()) }
     var reloadNonce by remember { mutableIntStateOf(0) }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val jumpThresholdPx = remember(density) { with(density) { 320.dp.toPx() } }
+    var didInitialScroll by remember(agentId, peerAgentId) { mutableStateOf(false) }
+
+    LaunchedEffect(items.size) {
+        if (!didInitialScroll && items.isNotEmpty()) {
+            listState.scrollToItem(items.size)
+            didInitialScroll = true
+        }
+    }
+
+    val showJumpToBottom by remember(listState, jumpThresholdPx) {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()
+            val avgSize = if (layout.visibleItemsInfo.isNotEmpty()) {
+                layout.visibleItemsInfo.sumOf { it.size }.toFloat() / layout.visibleItemsInfo.size
+            } else {
+                0f
+            }
+            ChatTranscriptLayoutRules.isForwardListScrolledPastBottomThreshold(
+                canScrollForward = listState.canScrollForward,
+                totalItemsCount = layout.totalItemsCount,
+                lastVisibleIndex = lastVisible?.index ?: -1,
+                lastVisibleBottomOffset = if (lastVisible != null) lastVisible.offset + lastVisible.size else 0,
+                viewportEndContentOffset = layout.viewportEndOffset - layout.afterContentPadding,
+                averageVisibleItemSizePx = avgSize,
+                thresholdPx = jumpThresholdPx,
+                hasTailAnchor = true
+            )
+        }
+    }
 
     LaunchedEffect(loading) {
         if (loading) {
@@ -7715,68 +7957,95 @@ private fun AgentExchangeSheet(
                     }
                 }
                 else -> {
-                    LazyColumn(
-                        modifier = Modifier.weight(1f).fillMaxWidth(),
-                        contentPadding = PaddingValues(vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        itemsIndexed(items, key = { _, item -> item.id }) { _, ex ->
-                            val senderAgent = if (ex.isFromPeer) {
-                                peerAgent ?: AgentSummary(id = peerAgentId, name = peerName)
-                            } else {
-                                selfAgent ?: AgentSummary(id = agentId, name = selfName)
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = if (ex.isFromPeer) RokBotSandTokens.bgCard else colors.bgSurface2,
-                                border = BorderStroke(RokBotSize.border, colors.borderSubtle),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        AgentAvatar(
-                                            agent = senderAgent,
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            itemsIndexed(items, key = { _, item -> item.id }) { _, ex ->
+                                val senderAgent = if (ex.isFromPeer) {
+                                    peerAgent ?: AgentSummary(id = peerAgentId, name = peerName)
+                                } else {
+                                    selfAgent ?: AgentSummary(id = agentId, name = selfName)
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (ex.isFromPeer) RokBotSandTokens.bgCard else colors.bgSurface2,
+                                    border = BorderStroke(RokBotSize.border, colors.borderSubtle),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            AgentAvatar(
+                                                agent = senderAgent,
+                                                allAgents = allAgents,
+                                                gatewayUrl = gatewayUrl,
+                                                size = 18.dp,
+                                                showRunningDot = false
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                text = ex.senderName,
+                                                color = colors.textSecondary,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (ex.timestampLabel.isNotBlank()) {
+                                                Text(
+                                                    text = ex.timestampLabel,
+                                                    color = colors.textMuted,
+                                                    fontSize = 11.sp,
+                                                    style = TextStyle(fontFeatureSettings = "tnum")
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.height(6.dp))
+                                        RokBotMarkdown(
+                                            content = ex.content,
+                                            textColor = colors.textPrimary,
                                             allAgents = allAgents,
                                             gatewayUrl = gatewayUrl,
-                                            size = 18.dp,
-                                            showRunningDot = false
+                                            onClickBotChip = { targetBot ->
+                                                onDismiss()
+                                                onOpenBotChat(targetBot.id)
+                                            }
                                         )
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            text = ex.senderName,
-                                            color = colors.textSecondary,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        if (ex.timestampLabel.isNotBlank()) {
-                                            Text(
-                                                text = ex.timestampLabel,
-                                                color = colors.textMuted,
-                                                fontSize = 11.sp,
-                                                style = TextStyle(fontFeatureSettings = "tnum")
-                                            )
-                                        }
                                     }
-                                    Spacer(Modifier.height(6.dp))
-                                    RokBotMarkdown(
-                                        content = ex.content,
-                                        textColor = colors.textPrimary,
-                                        allAgents = allAgents,
-                                        gatewayUrl = gatewayUrl,
-                                        onClickBotChip = { targetBot ->
-                                            onDismiss()
-                                            onOpenBotChat(targetBot.id)
-                                        }
-                                    )
                                 }
                             }
+                            item(key = "exchange_sheet_tail") {
+                                Spacer(Modifier.height(1.dp))
+                            }
                         }
+
+                        BackUnreadButton(
+                            visible = showJumpToBottom,
+                            arrivalCount = 0,
+                            unreadCount = 0,
+                            isZh = isZh,
+                            onJumpToFirstArrival = {},
+                            onJumpToBottom = {
+                                scope.launch {
+                                    val tailIndex = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                    val lastVis = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                                    if (tailIndex - lastVis > 25) {
+                                        listState.scrollToItem((tailIndex - 12).coerceAtLeast(0))
+                                    }
+                                    listState.animateScrollToItem(tailIndex)
+                                }
+                            },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 12.dp)
+                        )
                     }
                 }
             }

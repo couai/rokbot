@@ -116,7 +116,7 @@ export function computeActiveBackgroundTaskCount(agent: {
   return 0;
 }
 
-export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) => {
+const ChatPaneInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) => {
   const lang = useSessionStore((s) => s.lang);
   const connectionState = useSessionStore((s) => s.connectionState);
   const isInitialConnecting = useSessionStore((s) => s.isInitialConnecting);
@@ -1426,7 +1426,11 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
               <TranscriptList
                 agentId={paneAgent.id}
                 agentName={paneAgent.name}
-                agentPreviewText={paneAgent.lastMessagePreview ?? undefined}
+                agentPreviewText={
+                  isActivePane && entries.length > 0
+                    ? undefined
+                    : (paneAgent.lastMessagePreview ?? undefined)
+                }
                 avatarStyle={(paneAgent as { avatarStyle?: string }).avatarStyle}
                 avatarShape={(paneAgent as { avatarShape?: string }).avatarShape}
                 avatarColor={(paneAgent as { avatarColor?: string }).avatarColor}
@@ -1660,3 +1664,6 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
     </section>
   );
 };
+
+export const ChatPane = React.memo(ChatPaneInner);
+ChatPane.displayName = 'ChatPane';

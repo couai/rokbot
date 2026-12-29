@@ -45,7 +45,18 @@ export async function execContentSubagentsTool(
           ? args.name.trim()
           : undefined;
     const dispatchTurn = args.dispatchTurn !== false;
-    const res = runner.agentMessageFn({
+    const internal = args.internal === true || args.silent === true;
+    const awaitResult = typeof args.awaitResult === 'boolean' ? args.awaitResult : internal;
+    const rawTimeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined;
+    const outerBudgetMs =
+      typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 100
+        ? Math.max(50, Math.floor(opts.timeoutMs) - 50)
+        : undefined;
+    const timeoutMs =
+      outerBudgetMs !== undefined
+        ? Math.min(rawTimeoutMs ?? 60_000, outerBudgetMs)
+        : rawTimeoutMs;
+    const dispatchParams = {
       fromAgentId: agentId,
       userId,
       toAgentId,
@@ -54,7 +65,15 @@ export async function execContentSubagentsTool(
       ...(fallbackContent ? { fallbackContent } : {}),
       dispatchTurn,
       conversationAgentId: convId,
-    });
+      ...(internal ? { internal: true } : {}),
+      ...(typeof args.awaitResult === 'boolean' || internal ? { awaitResult } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    };
+    const res =
+      (internal || awaitResult) && hooks.dispatchAgentMessageAsyncFn
+        ? await hooks.dispatchAgentMessageAsyncFn(dispatchParams)
+        : runner.agentMessageFn(dispatchParams);
     return { output: res, isError: !res.ok };
   }
 

@@ -1,8 +1,16 @@
 import type { EventBus } from '../../events/bus.js';
+import type { FetchLike } from '../../kernel/providers/types.js';
 import type { PushDispatcher } from '../../notifications/push.js';
-import type { HostDatabase } from '../../storage/db.js';
+import type { AgentRecord, HostDatabase } from '../../storage/db.js';
 import { uuid } from '../../util/ids.js';
-import type { ActiveAgentCall, PendingVoiceSession } from '../voice-call-types.js';
+import { getVoiceOptions } from '../external-services.js';
+import type { ActiveAgentCall, PendingVoiceSession, PregeneratedOpeningAudio } from '../voice-call-types.js';
+import {
+  hasAnyVoiceTtsConfigured,
+  normalizeVoicePreference,
+  stripMarkdownForSpeech,
+  synthesizeSpeechAudio,
+} from '../voice-synthesis.js';
 import type { RecordVoiceCallParams } from './receipts.js';
 
 export interface IncomingVoiceCall {
@@ -26,6 +34,24 @@ export interface IncomingVoiceCall {
 
 const INCOMING_CALL_RING_TIMEOUT_MS = 45_000;
 
+/** Generate a short natural opening line when the caller didn't supply one explicitly. */
+export function buildDefaultIncomingOpeningLine(agentName: string, reason?: string): string {
+  const cleanReason = reason ? stripMarkdownForSpeech(reason).trim().slice(0, 200) : '';
+  const safeName = agentName.trim() || 'RokBot';
+  if (cleanReason) {
+    if (/[\u4e00-\u9fff]/.test(cleanReason)) {
+      if (/^(?:喂|你好|哈喽|嗨|在吗|嘿)/.test(cleanReason)) return cleanReason;
+      return `喂，我是${safeName}，${cleanReason}`;
+    }
+    if (/^(?:hi|hello|hey)\b/i.test(cleanReason)) return cleanReason;
+    return `Hi, this is ${safeName} — ${cleanReason}`;
+  }
+  if (/[\u4e00-\u9fff]/.test(safeName)) {
+    return `喂，我是${safeName}，找你聊一下。`;
+  }
+  return `Hi, this is ${safeName} calling — do you have a moment?`;
+}
+
 export type InitiateIncomingCallParams = {
   agentId: string;
   userId: string;
@@ -45,6 +71,7 @@ export type RespondToIncomingCallParams = {
 export class IncomingVoiceCalls {
   private readonly incomingCallsById = new Map<string, IncomingVoiceCall>();
   private readonly incomingCallTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly openingPregens = new Map<string, PregeneratedOpeningAudio>();
 
   constructor(
     private readonly db: HostDatabase,
@@ -52,7 +79,61 @@ export class IncomingVoiceCalls {
     private readonly recordVoiceCall: (params: RecordVoiceCallParams) => void,
     private readonly bus?: EventBus,
     private readonly push?: PushDispatcher,
+    private readonly fetchImpl?: FetchLike,
+    private readonly isDemoVoiceMode?: (agentId: string) => boolean,
   ) {}
+
+  private abortOpeningPregen(callId: string): void {
+    const pregen = this.openingPregens.get(callId);
+    if (!pregen) return;
+    this.openingPregens.delete(callId);
+    pregen.abortController.abort();
+  }
+
+  takeOpeningPregen(callId: string): PregeneratedOpeningAudio | undefined {
+    const pregen = this.openingPregens.get(callId);
+    if (!pregen) return undefined;
+    this.openingPregens.delete(callId);
+    return pregen;
+  }
+
+  private startOpeningPregen(call: IncomingVoiceCall, agent: AgentRecord): void {
+    const speakable = call.openingLine ? stripMarkdownForSpeech(call.openingLine).trim() : '';
+    if (!speakable) return;
+    const demoMode = Boolean(this.isDemoVoiceMode?.(agent.id));
+    if (!hasAnyVoiceTtsConfigured(this.db.dataDir) && !demoMode) {
+      // TTS is unconfigured and we are not in demo mode; ring immediately and deliver opening text on pickup.
+      return;
+    }
+    const voiceDefaults = getVoiceOptions(this.db.dataDir).defaults;
+    const voice = normalizeVoicePreference(agent.voice, {
+      voiceId: voiceDefaults.voiceId,
+      speed: voiceDefaults.speed,
+    });
+    const abortController = new AbortController();
+    const audioPromise = synthesizeSpeechAudio({
+      text: speakable,
+      voice: voice.voiceId,
+      speed: voice.speed,
+      signal: abortController.signal,
+      dataDir: this.db.dataDir,
+      fetchImpl: this.fetchImpl,
+    })
+      .then((synth) => {
+        if (abortController.signal.aborted) return null;
+        if (!synth.buffer || synth.buffer.length === 0) return null;
+        if (synth.isFallback && !demoMode) return null;
+        return synth;
+      })
+      .catch(() => null);
+    this.openingPregens.set(call.callId, {
+      text: speakable,
+      voiceId: voice.voiceId,
+      speed: voice.speed,
+      abortController,
+      audioPromise,
+    });
+  }
 
   private clearIncomingCallTimer(callId: string): void {
     const t = this.incomingCallTimers.get(callId);
@@ -67,6 +148,7 @@ export class IncomingVoiceCalls {
       if (call.status !== 'ringing' && now - call.expiresAtMs > 5 * 60_000) {
         this.incomingCallsById.delete(id);
         this.clearIncomingCallTimer(id);
+        this.abortOpeningPregen(id);
       }
     }
   }
@@ -158,7 +240,10 @@ export class IncomingVoiceCalls {
     const callId = `inc-${uuid().slice(0, 12)}`;
     const ringTimeoutMs = Math.max(2_000, Math.min(120_000, params.ringTimeoutMs ?? INCOMING_CALL_RING_TIMEOUT_MS));
     const reason = (params.reason ?? '').trim().slice(0, 240);
-    const openingLine = (params.openingLine ?? '').trim().slice(0, 600);
+    const cleanedOpening = (params.openingLine ?? '').trim()
+      ? stripMarkdownForSpeech(params.openingLine ?? '').trim().slice(0, 600)
+      : '';
+    const openingLine = cleanedOpening || buildDefaultIncomingOpeningLine(agent.name, reason);
     const summary = this.db.toAgentSummary(agent, false) as unknown as Record<string, unknown>;
     const call: IncomingVoiceCall = {
       callId,
@@ -180,6 +265,8 @@ export class IncomingVoiceCalls {
     };
     this.incomingCallsById.set(callId, call);
     this.publishIncomingCallEvent(call);
+    // Start non-blocking opening-line TTS synthesis while the user's device is ringing.
+    this.startOpeningPregen(call, agent);
 
     if (this.push) {
       const deepLink = `rokbot-local://agent/${encodeURIComponent(agent.id)}?incomingCallId=${encodeURIComponent(callId)}`;
@@ -201,6 +288,7 @@ export class IncomingVoiceCalls {
       const cur = this.incomingCallsById.get(callId);
       this.incomingCallTimers.delete(callId);
       if (!cur || cur.status !== 'ringing') return;
+      this.abortOpeningPregen(callId);
       cur.status = 'missed';
       this.publishIncomingCallEvent(cur);
       try {
@@ -242,6 +330,7 @@ export class IncomingVoiceCalls {
       this.publishIncomingCallEvent(call);
       return { ok: true, call: { ...call }, alreadyResolved: false };
     }
+    this.abortOpeningPregen(call.callId);
     call.status = 'declined';
     this.publishIncomingCallEvent(call);
     try {
@@ -270,6 +359,7 @@ export class IncomingVoiceCalls {
     if (userId && call.userId !== userId) return false;
     if (call.status !== 'ringing') return false;
     this.clearIncomingCallTimer(callId);
+    this.abortOpeningPregen(callId);
     call.status = 'cancelled';
     this.publishIncomingCallEvent(call);
     return true;
@@ -316,6 +406,10 @@ export class IncomingVoiceCalls {
       clearTimeout(t);
     }
     this.incomingCallTimers.clear();
+    for (const pregen of this.openingPregens.values()) {
+      pregen.abortController.abort();
+    }
+    this.openingPregens.clear();
     this.incomingCallsById.clear();
   }
 }

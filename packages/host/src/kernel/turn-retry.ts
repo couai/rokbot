@@ -10,6 +10,7 @@ import {
   DEFERRED_TOOL_EMPTY_RESPONSE_NUDGE_PROMPT,
   detectPhantomDispatchText, EMPTY_RESPONSE_NUDGE_PROMPT, LENGTH_CONTINUATION_PROMPT,
   LENGTH_REASONING_TRUNCATION_PROMPT, promisesLaterReport, schedulesFutureWork,
+  STREAM_INTERRUPTION_CONTINUATION_PROMPT,
   type BackgroundJobManager, type SubagentRecord, type SummarizationOrchestrator,
   type TurnStateHandle, type TurnSteerController, type TurnSteerHandle, type TurnVerificationTracker,
 } from './engine/index.js';
@@ -35,6 +36,7 @@ export interface TurnRetryDeps {
   listSubagents: (id: string) => SubagentRecord[];
   isDemoLlmMode: () => boolean;
   invalidateSentPrefixState: (id: string, reason: 'overflow') => void;
+  buildWarmCompactionPrefix?: ChatHistory['buildWarmCompactionPrefix'];
 }
 
 type Compacted = NonNullable<Awaited<ReturnType<typeof compactMessagesInPlaceForOverflow>>> & {
@@ -74,6 +76,17 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     entries: TolerantTranscriptEntry[];
   } | null = null;
   let skipPerStepCounterReset = false;
+  let activeContinuationPair: [ChatMessage, ChatMessage] | null = null;
+
+  function clearMidStreamContinuation() {
+    if (!activeContinuationPair) return;
+    const [assistantMsg, reminderMsg] = activeContinuationPair;
+    activeContinuationPair = null;
+    const idx = messages.indexOf(assistantMsg);
+    if (idx >= 0 && messages[idx + 1] === reminderMsg) {
+      messages.splice(idx, 2);
+    }
+  }
 
   function tryOverflow(err: unknown, message: string, candidate: StepCandidate) {
     if (autoCompactionThreshold(candidate) <= 0 || inlineCompactionRetries >= MAX_INLINE_COMPACTION_RETRIES ||
@@ -121,6 +134,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       }
       return count + 1;
     }, 0);
+    clearMidStreamContinuation();
     messages.splice(0, messages.length, ...compacted.messages);
     // A member's in-flight context can contain private reminders and tool
     // results. Only normal room compaction may advance the shared checkpoint.
@@ -156,6 +170,54 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       { type: 'appended', agentId: convId, entry: cmpEntry },
       { ownerUserId: conversation.ownerUserId, agentId: convId },
     );
+  }
+
+  function canRetryMidStreamDisconnect(err: unknown, stream?: Pick<StepStream, 'reply' | 'toolCalls'>): boolean {
+    if (signal.aborted) return false;
+    if (stream && (hasVisibleText(stream.reply.draft.text) || stream.toolCalls.length > 0)) return false;
+    return turnState.canRetryMidStreamDisconnect(err);
+  }
+
+  function prepareMidStreamRetry(stream: StepStream): void {
+    stream.flushContinuationBuffer();
+    turnState.recordMidStreamDisconnectRetry();
+    skipPerStepCounterReset = true;
+    clearMidStreamContinuation();
+    if (hasVisibleText(stream.reply.draft.text)) {
+      pendingDraft = stream.reply.draft;
+      const assistantMsg: ChatMessage = { role: 'assistant', content: stream.reply.draft.text };
+      messages.push(assistantMsg);
+      addReminder({ role: 'user', content: STREAM_INTERRUPTION_CONTINUATION_PROMPT });
+      const pushedReminder = messages[messages.length - 1]!;
+      activeContinuationPair = [assistantMsg, pushedReminder];
+    } else {
+      if (stream.reply.draft.entryId) {
+        stream.reply.remove();
+      } else {
+        stream.reply.draft.text = '';
+      }
+      pendingDraft = undefined;
+    }
+  }
+
+  function finalizePartialDraftOnFailure(stream: StepStream): void {
+    stream.flushContinuationBuffer();
+    if (!stream.reply.draft.entryId) return;
+    const raw = stream.reply.draft.text;
+    const verificationEcho = verificationReply !== undefined && verificationReply === raw.trim();
+    const postExplicitDeliveryWithoutNewWork =
+      delivery.explicitDeliveries > 0 && !delivery.workAfterDelivery && stream.toolCalls.length === 0;
+    const suppressPartial =
+      verificationEcho ||
+      postExplicitDeliveryWithoutNewWork ||
+      delivery.alreadyDelivered(raw) ||
+      isSilentSentinelText(raw, { afterSend: delivery.toolDeliveries > 0, silenceAllowed: isSilenceAllowedTurn });
+    if (hasVisibleText(raw) && !suppressPartial) {
+      // Keep already-generated partial text readable and ensure streaming=false is persisted.
+      stream.reply.finalize();
+    } else {
+      stream.reply.remove();
+    }
   }
 
   function retryDecodeOrThrow(err: unknown, message: string) {
@@ -343,6 +405,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
 
   return {
     tryOverflow, applyCompaction, retryDecodeOrThrow, settle,
+    canRetryMidStreamDisconnect, prepareMidStreamRetry, clearMidStreamContinuation, finalizePartialDraftOnFailure,
     beginStep() {
       if (!skipPerStepCounterReset) turnState.resetPerStepCounters();
       skipPerStepCounterReset = false;

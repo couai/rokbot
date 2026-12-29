@@ -104,6 +104,13 @@ class RokBotApp : Application(), SingletonImageLoader.Factory {
         AppContextHolder.setTransportRecoveryListener { recovered ->
             repository.onTransportChanged(recovered)
         }
+        AppContextHolder.setForegroundListener { foreground ->
+            if (foreground) {
+                repository.onAppForeground()
+            } else {
+                repository.onAppBackground()
+            }
+        }
         AppContextHolder.init(this)
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
@@ -112,6 +119,9 @@ class RokBotApp : Application(), SingletonImageLoader.Factory {
             }
 
             override fun onStop(owner: LifecycleOwner) {
+                if (!AppContextHolder.isForeground()) {
+                    dev.rokbot.nativeapp.PushManager.getInstance(this@RokBotApp).onForegroundChanged(false)
+                }
                 repository.onAppBackground()
             }
         })

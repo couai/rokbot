@@ -1,4 +1,5 @@
 import type { ScenarioKey } from '@rokbot/protocol';
+import { sleepAbortable } from '../util/fetch-retry.js';
 import { uuid } from '../util/ids.js';
 import { hasVisibleText } from '../util/silent-reply.js';
 import type { ChatHistory } from './chat-history.js';
@@ -43,6 +44,9 @@ interface TurnSteps extends ToolInteraction {
   turnOpts?: TurnOptions;
   messages: ChatMessage[];
   scenario?: ScenarioKey;
+  prefixCacheScenario?: ScenarioKey;
+  shareParentPrefixForAutomation?: boolean;
+  ephemeralTailHash?: string;
   routeSnapshot: TurnRouteSnapshot;
   dualBrainEnabled: boolean;
   lastUserPromptText: string;
@@ -68,7 +72,8 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
   const repeatTracker = new RepeatToolReminderTracker();
   const timeoutSuspension = new ToolTimeoutSuspension();
   const turnToolNamesUsed: string[] = [];
-  const prefixCacheKey = `${convId}:${speaker.id}:${scenario ?? 'chat'}`;
+  const effectivePrefixScenario = 'prefixCacheScenario' in params ? params.prefixCacheScenario : scenario;
+  const prefixCacheKey = `${convId}:${speaker.id}:${effectivePrefixScenario ?? 'chat'}`;
   let sentState: SentPrefixState | null = deps.getSentPrefixState(prefixCacheKey);
   const addReminder = (message: ChatMessage) => messages.push(turnReminder(message));
 
@@ -194,7 +199,6 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       }
 
       const stepStartMs = Date.now();
-      const pendingDraft = retries.takeDraft();
       const stepAbort = new AbortController();
       // Composition outlives model streaming and remains attached through every
       // prefetched read, tool, approval decision and result in this step.
@@ -225,15 +229,17 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         turnState.stepIndex--;
         continue;
       }
+      const pendingDraft = retries.takeDraft();
       let lastCandidateInfo = request.initialCandidate;
       const stream = createStepStream(deps, {
         ...params, stepSignal, stepAbort, stepTools, steerHandle, delivery, streamingRepliesEnabled,
-        pendingDraft, isOnboarding: turnOpts?.isOnboarding, verifyingReply: retries.verifyingReply,
+        pendingDraft, dedupeContinuationPrefix: pendingDraft?.text,
+        isOnboarding: turnOpts?.isOnboarding, verifyingReply: retries.verifyingReply,
       });
       const usage = createStepUsage(deps, {
         convId, userId, requestId, botId: speaker.id, stepIndex: turnState.stepIndex, stepStartMs,
         stepScenario, stepEffortOverride, stepCompactionSeq: request.stepCompactionSeq,
-        offeredTools, prefixCacheKey, plan, agg,
+        offeredTools, prefixCacheKey, ephemeralTailHash: params.ephemeralTailHash, plan, agg,
       });
       try {
         for await (const { event, candidate } of deps.router.streamWithFallback(
@@ -245,7 +251,14 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
             ...(stepEffortOverride ? { effort: stepEffortOverride } : {}),
             signal: stepSignal,
             retryBudget: isHiddenTurn ? 'background' : 'interactive',
-            metadata: { agentId: convId, botId: speaker.id, botName: speaker.name, isGroup },
+            onToolCallStart: (name) => stream.onToolCallStart(name),
+            metadata: {
+              agentId: convId,
+              botId: speaker.id,
+              botName: speaker.name,
+              isGroup,
+              ...(userId ? { tenantKey: userId } : {}),
+            },
           },
           stepScenario,
           stepRouteSnapshot,
@@ -269,8 +282,15 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         const message = err instanceof Error ? err.message : String(err);
         usage.finish(lastCandidateInfo, stream, message);
         // The loop detector aborts just this sample. Its nudge is handled after cleanup.
+        // Note: router/stream.ts already retries pre-visible transient disconnects before throwing.
         if (!stream.loopDetected) {
-          if (signal.aborted || hasVisibleText(stream.reply.draft.text) || stream.toolCalls.length) throw err;
+          if (!signal.aborted && !pivoted) {
+            retries.finalizePartialDraftOnFailure(stream);
+          }
+          if (signal.aborted || hasVisibleText(stream.reply.draft.text) || stream.toolCalls.length) {
+            if (!signal.aborted) turnState.recordAbandonedStep(message);
+            throw err;
+          }
           const overflow = retries.tryOverflow(err, message, lastCandidateInfo);
           if (overflow) {
             const compacted = await overflow;
@@ -308,6 +328,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       reply.clearComposing();
       turnState.hadToolWork = true;
       for (const tc of toolCalls) turnToolNamesUsed.push(tc.name);
+      retries.clearMidStreamContinuation();
       messages.push(stream.assistantMessage(lastCandidateInfo));
 
       const batch = createTurnToolBatch(deps, {

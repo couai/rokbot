@@ -208,6 +208,7 @@ interface UiState {
   pendingJumpEntryId: string | null;
   pendingJumpSeq: number;
   composerSuggestionsVisible: boolean;
+  suggestionsDisplayStyle: 'popover' | 'strip';
   botColorInChatEnabled: boolean;
   streamingReplies: boolean;
   defaultBotAvatarStyle: BotAvatarStyleId;
@@ -277,6 +278,7 @@ interface UiState {
   setVoiceCallFeedback: (feedback: VoiceCallFeedbackState | null) => void;
   setPendingJumpEntryId: (entryId: string | null) => void;
   setComposerSuggestionsVisible: (visible: boolean) => void;
+  setSuggestionsDisplayStyle: (style: 'popover' | 'strip') => void;
   setBotColorInChatEnabled: (enabled: boolean) => void;
   setStreamingReplies: (enabled: boolean) => void;
   setDefaultBotAvatarStyle: (style: BotAvatarStyleId) => void;
@@ -420,6 +422,15 @@ export const useUiStore = create<UiState>((set, get) => ({
   pendingJumpEntryId: null,
   pendingJumpSeq: 0,
   composerSuggestionsVisible: false,
+  suggestionsDisplayStyle: (() => {
+    try {
+      return typeof localStorage !== 'undefined' && localStorage.getItem('rokbot.suggestionsDisplayStyle') === 'strip'
+        ? 'strip'
+        : 'popover';
+    } catch {
+      return 'popover';
+    }
+  })(),
   botColorInChatEnabled: readStoredBotColorInChat(),
   streamingReplies: (() => {
     try {
@@ -597,6 +608,14 @@ export const useUiStore = create<UiState>((set, get) => ({
       ...(pendingJumpEntryId ? { pendingJumpSeq: s.pendingJumpSeq + 1 } : {}),
     })),
   setComposerSuggestionsVisible: (composerSuggestionsVisible) => set({ composerSuggestionsVisible }),
+  setSuggestionsDisplayStyle: (suggestionsDisplayStyle) => {
+    try {
+      localStorage.setItem('rokbot.suggestionsDisplayStyle', suggestionsDisplayStyle);
+    } catch {
+      // ignore
+    }
+    set({ suggestionsDisplayStyle });
+  },
   setBotColorInChatEnabled: (botColorInChatEnabled) => {
     try {
       localStorage.setItem('rokbot.botColorInChat', botColorInChatEnabled ? '1' : '0');

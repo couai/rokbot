@@ -429,6 +429,8 @@ public final class AppSessionViewModel {
     private var lastUpdateCheckAt: Date?
     private var sessionEpoch: Int = 0
     private var transcriptTailCache: [String: [TranscriptEntry]] = [:]
+    private var transcriptCacheRevision: Int = 0
+    private var transcriptCacheEntryRevisions: [String: [String: Int]] = [:]
     private var tailPrefetchTimestamps: [String: Date] = [:]
     private var tailPrefetchInFlight: Set<String> = []
     private var deferredRefreshTask: Task<Void, Never>?
@@ -1385,6 +1387,8 @@ public final class AppSessionViewModel {
                     list = Array(list.suffix(maxEntries))
                 }
                 transcriptTailCache[agentId] = list
+                transcriptCacheRevision += 1
+                transcriptCacheEntryRevisions[agentId, default: [:]][entry.id] = transcriptCacheRevision
                 return
             }
             var list = (transcriptTailCache[agentId] ?? []).filter { !$0.id.hasPrefix("local-") }
@@ -1403,6 +1407,8 @@ public final class AppSessionViewModel {
                 list = Array(list.suffix(maxEntries))
             }
             transcriptTailCache[agentId] = list
+            transcriptCacheRevision += 1
+            transcriptCacheEntryRevisions[agentId, default: [:]][entry.id] = transcriptCacheRevision
             updated = list
         default:
             break
@@ -1437,14 +1443,23 @@ public final class AppSessionViewModel {
         Task { [weak self] in
             guard let self else { return }
             defer { self.tailPrefetchInFlight.remove(agentId) }
+            let fetchStartRev = self.transcriptCacheRevision
             guard let page = try? await self.http.getAgentTranscriptWindow(id: agentId, limit: 30),
                   !page.entries.isEmpty,
                   self.sessionEpoch == reqEpoch else { return }
-            self.updateTranscriptTailCache(agentId: agentId, entries: page.entries)
-            if !hostId.isEmpty, let merged = self.transcriptTailCache[agentId] {
+            let merged = ChatViewModel.mergeRefreshedWindow(
+                existing: self.transcriptTailCache[agentId] ?? [],
+                fresh: page.entries,
+                existingNextBeforeSeq: nil,
+                freshNextBeforeSeq: page.nextBeforeSeq,
+                fetchStartRevision: fetchStartRev,
+                entryRevisions: self.transcriptCacheEntryRevisions[agentId] ?? [:]
+            ).entries
+            self.updateTranscriptTailCache(agentId: agentId, entries: merged)
+            if !hostId.isEmpty, let cachedTail = self.transcriptTailCache[agentId] {
                 let storeRef = self.store
                 Task.detached(priority: .utility) {
-                    try? await storeRef.saveTail(merged, hostId: hostId, agentId: agentId)
+                    try? await storeRef.saveTail(cachedTail, hostId: hostId, agentId: agentId)
                 }
             }
         }
@@ -1562,7 +1577,7 @@ public final class AppSessionViewModel {
                     }
                     self.pruneUnreadAgainstWatermark()
                 }
-                if let fetchedMainId {
+                if let fetchedMainId, fetchedMainId != self.home.mainAgentId {
                     await self.home.applyFreshData(agents: self.home.agents, settings: self.home.settings, mainAgentId: fetchedMainId)
                 }
                 await self.syncCurrentAccountToStore()

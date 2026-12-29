@@ -276,6 +276,29 @@ export const ReactionPills: React.FC<{
   onToggle: (emoji: string) => void;
   align?: 'start' | 'end';
 }> = ({ pills, onToggle, align = 'start' }) => {
+  const seenEmojisRef = useRef<Set<string> | null>(null);
+  const currentSig = pills.map((p) => p.emoji).join('|');
+  const freshEmojis = useMemo(() => {
+    const fresh = new Set<string>();
+    if (seenEmojisRef.current === null) {
+      seenEmojisRef.current = new Set(pills.map((p) => p.emoji));
+      return fresh;
+    }
+    for (const p of pills) {
+      if (!seenEmojisRef.current.has(p.emoji)) {
+        fresh.add(p.emoji);
+        seenEmojisRef.current.add(p.emoji);
+      }
+    }
+    for (const old of Array.from(seenEmojisRef.current)) {
+      if (!pills.some((p) => p.emoji === old)) {
+        seenEmojisRef.current.delete(old);
+      }
+    }
+    return fresh;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentSig]);
+
   if (pills.length === 0) return null;
   return (
     <div
@@ -292,7 +315,7 @@ export const ReactionPills: React.FC<{
             e.stopPropagation();
             onToggle(p.emoji);
           }}
-          className={`rok-reaction-pill rok-reaction-pill-land h-6 px-2 rounded-full border text-[12px] font-medium flex items-center gap-1 cursor-pointer shadow-2xs ${
+          className={`rok-reaction-pill ${freshEmojis.has(p.emoji) ? 'rok-reaction-pill-land ' : ''}h-6 px-2 rounded-full border text-[12px] font-medium flex items-center gap-1 cursor-pointer shadow-2xs ${
             p.mine
               ? 'bg-[var(--rok-bg-card)] border-[var(--rok-text-primary)]/45 text-[var(--rok-text-primary)]'
               : 'bg-[var(--rok-bg-card)] border-[var(--rok-border)] text-[var(--rok-text-secondary)] hover:border-[var(--rok-text-muted)]'

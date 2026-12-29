@@ -156,6 +156,8 @@ object AvatarHelpers {
         return colors[idx]
     }
 
+    private val WHITESPACE_REGEX = Regex("\\s+")
+
     fun initials(name: String): String {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return "B"
@@ -163,7 +165,7 @@ object AvatarHelpers {
         if (isCjk(first)) {
             return first.toString()
         }
-        val parts = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val parts = trimmed.split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
         return when {
             parts.size >= 2 -> "${parts[0][0].uppercaseChar()}${parts[1][0].uppercaseChar()}"
             parts.size == 1 -> parts[0].take(2).uppercase(Locale.US)

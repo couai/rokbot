@@ -494,7 +494,7 @@ export const SETTINGS_SEARCH_CATALOG: readonly SettingsSearchEntry[] = [
     titleEn: 'Input & AI Suggestions',
     descZh: '输入框聚焦时显示常用语与模型生成的快捷回复建议',
     descEn: 'Show quick phrases and AI-generated reply chips on focus',
-    keywords: ['input suggestions', 'ai suggestions', 'shurujianyi', 'srjy', 'reply chips', 'smart reply'],
+    keywords: ['input suggestions', 'ai suggestions', 'shurujianyi', 'srjy', 'reply chips', 'smart reply', 'display style', 'popover', 'strip', '展示样式', '向上弹框', '横滑浮条'],
     kind: 'item',
   },
   {

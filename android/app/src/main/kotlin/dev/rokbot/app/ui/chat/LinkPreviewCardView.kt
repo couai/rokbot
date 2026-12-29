@@ -56,7 +56,7 @@ import kotlinx.coroutines.withContext
  * refetches or flickers.
  */
 object LinkPreviewCache {
-    private const val MAX_ENTRIES = 64
+    private const val MAX_ENTRIES = 256
     private const val TTL_MS = 24L * 60L * 60L * 1000L
 
     private data class Entry(
@@ -268,10 +268,10 @@ fun LinkPreviewCardView(
         }
     }
 
-    val scrollingState = LocalChatListScrollingState.current
+    val scrollSignal = LocalChatScrollSignal.current
     if (loadState is LinkPreviewLoadState.Idle) {
         LaunchedEffect(url) {
-            awaitChatScrollSettled(scrollingState, settleMs = 120L)
+            awaitChatScrollSettled(scrollSignal, settleMs = 120L)
             if (LinkPreviewCache.hasEntry(url)) {
                 val (ok, cached) = LinkPreviewCache.get(url)
                 loadState = if (ok && cached != null) LinkPreviewLoadState.Loaded(cached) else LinkPreviewLoadState.Failed
@@ -386,20 +386,20 @@ private fun RichLinkCardFace(
         Column(modifier = Modifier.fillMaxWidth()) {
             if (!data.imageDataUrl.isNullOrBlank()) {
                 val ctx = LocalContext.current
-                val scrollingState = LocalChatListScrollingState.current
+                val scrollSignal = LocalChatScrollSignal.current
                 val heroMemKey = remember(pageUrl, data.imageDataUrl) {
-                    "lp_hero:${pageUrl.hashCode()}_${data.imageDataUrl.length}_${data.imageDataUrl.hashCode()}"
+                    "lp_hero:${pageUrl.hashCode()}_${data.imageDataUrl.length}_${fastStringFingerprint(data.imageDataUrl)}"
                 }
                 val hasCoilHit = remember(heroMemKey, ctx) {
                     coil3.SingletonImageLoader.get(ctx).memoryCache
                         ?.get(coil3.memory.MemoryCache.Key(heroMemKey)) != null
                 }
                 var heroDecodeGate by remember(heroMemKey, hasCoilHit) {
-                    mutableStateOf(hasCoilHit || !Snapshot.withoutReadObservation { scrollingState.value })
+                    mutableStateOf(hasCoilHit || !scrollSignal.isScrolling)
                 }
                 LaunchedEffect(heroMemKey, hasCoilHit) {
                     if (!heroDecodeGate) {
-                        awaitChatScrollSettled(scrollingState, settleMs = 80L)
+                        awaitChatScrollSettled(scrollSignal, settleMs = 80L)
                         heroDecodeGate = true
                     }
                 }
@@ -661,11 +661,11 @@ private fun LinkCardFavicon(
     fallbackIconSize: Dp
 ) {
     val ctx = LocalContext.current
-    val scrollingState = LocalChatListScrollingState.current
+    val scrollSignal = LocalChatScrollSignal.current
     val rawFavUrl = faviconDataUrl?.takeIf { it.isNotBlank() }
     val favKey = remember(rawFavUrl) {
         if (rawFavUrl == null || !rawFavUrl.startsWith("data:")) null
-        else "${rawFavUrl.length}:${rawFavUrl.hashCode()}"
+        else "${rawFavUrl.length}:${fastStringFingerprint(rawFavUrl)}"
     }
     var decodedBitmap by remember(rawFavUrl, favKey) {
         mutableStateOf(
@@ -678,7 +678,7 @@ private fun LinkCardFavicon(
     }
     if (decodedBitmap == null && favKey != null && rawFavUrl != null) {
         LaunchedEffect(favKey, rawFavUrl) {
-            awaitChatScrollSettled(scrollingState, settleMs = 100L)
+            awaitChatScrollSettled(scrollSignal, settleMs = 100L)
             val bmp = withContext(Dispatchers.Default) {
                 FaviconDecoder.decodeDataUrlToBitmap(rawFavUrl)?.asImageBitmap()
             }
@@ -702,11 +702,11 @@ private fun LinkCardFavicon(
                 ?.get(coil3.memory.MemoryCache.Key(remoteFavMemKey)) != null
     }
     var remoteFavDecodeGate by remember(remoteFavMemKey, hasRemoteCoilHit) {
-        mutableStateOf(hasRemoteCoilHit || !Snapshot.withoutReadObservation { scrollingState.value })
+        mutableStateOf(hasRemoteCoilHit || !scrollSignal.isScrolling)
     }
     LaunchedEffect(remoteFavMemKey, hasRemoteCoilHit, remoteFailed) {
         if (remoteFavMemKey != null && !remoteFailed && !remoteFavDecodeGate) {
-            awaitChatScrollSettled(scrollingState, settleMs = 100L)
+            awaitChatScrollSettled(scrollSignal, settleMs = 100L)
             remoteFavDecodeGate = true
         }
     }
@@ -728,7 +728,7 @@ private fun LinkCardFavicon(
                 return@LaunchedEffect
             }
             if (!InlineFaviconCache.hasFreshEntry(origin)) {
-                awaitChatScrollSettled(scrollingState, settleMs = 100L)
+                awaitChatScrollSettled(scrollSignal, settleMs = 100L)
                 cachedFallback = InlineFaviconCache.fetch(origin, pageUrl, null)
             }
         }
@@ -789,11 +789,11 @@ private fun LinkCardFavicon(
 
 @Composable
 private fun rememberDataUrlCoilModel(source: String?): Any? {
-    val scrollingState = LocalChatListScrollingState.current
+    val scrollSignal = LocalChatScrollSignal.current
     val rawSource = source?.takeIf { it.isNotBlank() }
     val isBase64Data = rawSource != null && rawSource.startsWith("data:") && rawSource.contains(";base64,")
     val cacheKey = remember(rawSource, isBase64Data) {
-        if (isBase64Data) "${rawSource.length}:${rawSource.hashCode()}" else null
+        if (isBase64Data) "${rawSource.length}:${fastStringFingerprint(rawSource)}" else null
     }
     var decoded by remember(rawSource) {
         mutableStateOf<Any?>(
@@ -808,7 +808,7 @@ private fun rememberDataUrlCoilModel(source: String?): Any? {
     }
     if (isBase64Data && decoded == null && cacheKey != null) {
         LaunchedEffect(rawSource, cacheKey) {
-            awaitChatScrollSettled(scrollingState, settleMs = 80L)
+            awaitChatScrollSettled(scrollSignal, settleMs = 80L)
             val bytes = withContext(Dispatchers.Default) {
                 val b64 = rawSource.substringAfter(";base64,")
                 runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()

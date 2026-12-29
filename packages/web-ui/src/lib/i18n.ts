@@ -408,6 +408,41 @@ function balanceDoubleUnderscore(input: string): string {
   return `${input}__`;
 }
 
+const BALANCE_BACKTICK_RE = /`/g;
+const BALANCE_BOLD_RE = /\*\*/g;
+const BALANCE_STRIKE_RE = /~~/g;
+const PREVIEW_CACHE_LIMIT = 512;
+const displaySegmentsCache = new Map<string, RichPreviewDisplaySegment[]>();
+const sidebarRichPreviewCache = new Map<string, ParsedSidebarPreview>();
+
+function lruGet<T>(map: Map<string, T>, key: string): T | undefined {
+  const hit = map.get(key);
+  if (hit === undefined) return undefined;
+  map.delete(key);
+  map.set(key, hit);
+  return hit;
+}
+
+function lruSet<T>(map: Map<string, T>, key: string, value: T): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  if (map.size > PREVIEW_CACHE_LIMIT) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+function balanceTokenWithRegex(input: string, marker: string, re: RegExp): string {
+  const count = (input.match(re) || []).length;
+  if (count % 2 === 1) {
+    if (input.endsWith(marker)) {
+      return input.slice(0, -marker.length).trimEnd();
+    }
+    return `${input}${marker}`;
+  }
+  return input;
+}
+
 /**
  * Normalizes block-level Markdown & truncated markers for single-line Bot list previews
  * while preserving inline formatting (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`).
@@ -429,28 +464,20 @@ export function normalizeInlineRichPreview(raw: string | null | undefined): stri
     .replace(/\s+/g, ' ')
     .trim();
 
-  const balanceToken = (input: string, marker: string) => {
-    const escaped = marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const count = (input.match(new RegExp(escaped, 'g')) || []).length;
-    if (count % 2 === 1) {
-      if (input.endsWith(marker)) {
-        return input.slice(0, -marker.length).trimEnd();
-      }
-      return `${input}${marker}`;
-    }
-    return input;
-  };
-  text = balanceToken(text, '`');
-  text = balanceToken(text, '**');
+  text = balanceTokenWithRegex(text, '`', BALANCE_BACKTICK_RE);
+  text = balanceTokenWithRegex(text, '**', BALANCE_BOLD_RE);
   text = balanceDoubleUnderscore(text);
-  text = balanceToken(text, '~~');
+  text = balanceTokenWithRegex(text, '~~', BALANCE_STRIKE_RE);
   text = balanceSingleAsterisk(text);
   return text.trim();
 }
 
 /** Parses normalized single-line Markdown into inline styled segments for Bot list previews. */
-export function parseInlineRichSegments(raw: string | null | undefined): InlineRichSegment[] {
-  const clean = normalizeInlineRichPreview(raw);
+export function parseInlineRichSegments(
+  raw: string | null | undefined,
+  alreadyNormalized = false,
+): InlineRichSegment[] {
+  const clean = alreadyNormalized ? (raw ?? '') : normalizeInlineRichPreview(raw);
   if (!clean) return [];
   const out: InlineRichSegment[] = [];
   let plainStart = 0;
@@ -562,9 +589,19 @@ export function parseInlineRichSegments(raw: string | null | undefined): InlineR
 }
 
 /** Splits inline rich segments further by turning mid-sentence TTS prosody tags into subtle `tag` pills. */
-export function parseRichPreviewDisplaySegments(raw: string | null | undefined): RichPreviewDisplaySegment[] {
-  const base = parseInlineRichSegments(raw);
-  if (base.length === 0) return [];
+export function parseRichPreviewDisplaySegments(
+  raw: string | null | undefined,
+  alreadyNormalized = false,
+): RichPreviewDisplaySegment[] {
+  if (!raw) return [];
+  const cacheKey = `${alreadyNormalized ? '1' : '0'}:${raw}`;
+  const cached = lruGet(displaySegmentsCache, cacheKey);
+  if (cached) return cached;
+  const base = parseInlineRichSegments(raw, alreadyNormalized);
+  if (base.length === 0) {
+    lruSet(displaySegmentsCache, cacheKey, base);
+    return base;
+  }
   const out: RichPreviewDisplaySegment[] = [];
   for (const seg of base) {
     if (seg.kind !== 'text') {
@@ -590,6 +627,7 @@ export function parseRichPreviewDisplaySegments(raw: string | null | undefined):
       out.push({ kind: 'text', text: seg.text.slice(last) });
     }
   }
+  lruSet(displaySegmentsCache, cacheKey, out);
   return out;
 }
 
@@ -605,6 +643,16 @@ export function parseSidebarRichPreview(input: {
     | null;
   lastMessagePreview?: string | null;
 }): ParsedSidebarPreview {
+  const entryKey =
+    input.lastEntry?.kind === 'attachment'
+      ? `a:${input.lastEntry.count}:${input.lastEntry.kinds.map((k) => `${k.kind}=${k.count}`).join(',')}`
+      : input.lastEntry?.kind === 'text'
+        ? `t:${input.lastEntry.text}`
+        : 'n';
+  const cacheKey = `${entryKey}\u0000${input.text ?? ''}\u0000${input.lastMessagePreview ?? ''}`;
+  const cached = lruGet(sidebarRichPreviewCache, cacheKey);
+  if (cached) return cached;
+
   let mediaBadge: PreviewMediaBadge | undefined;
   let candidate = '';
 
@@ -637,11 +685,13 @@ export function parseSidebarRichPreview(input: {
   const { toneTags, rest } = extractLeadingToneTags(normalizedPre, 2);
   const text = normalizeInlineRichPreview(rest);
 
-  return {
+  const result: ParsedSidebarPreview = {
     ...(mediaBadge ? { mediaBadge } : {}),
     toneTags,
     text,
   };
+  lruSet(sidebarRichPreviewCache, cacheKey, result);
+  return result;
 }
 
 /** Strips common Markdown delimiters, think tags, and raw voice/prosody brackets for plain-text snippets. */

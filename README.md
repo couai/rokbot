@@ -148,6 +148,36 @@ Objective comparison based on public documentation and product positioning (as o
 
 ---
 
+## Benchmarks
+
+Objective, reproducible measurements from `@rokbot/host`'s built-in benchmark harnesses (`pnpm bench:host` & `pnpm bench:competitor`):
+
+### Host Engineering & KV Cache Suite (`bench:host`, 61 Deterministic Cases)
+
+| Metric | Result | Highlights |
+| :--- | :---: | :--- |
+| **Overall Score & Pass Rate** | **`89.41 / 100`** · **`61 / 61`** | `100.0%` pass rate · **`P0 = 0, P1 = 0`** across all 5 dimensions |
+| **Cross-Turn KV Continuity** | **`97.3%` `warmAppendRatio`** | `214/220` warm appends · **`95.4%` avg KV hit** (`100.0%` post-100K, `99.4%` 100K cliff) |
+| **TTFT & Host Overhead** | **`54 ms` P50 TTFT** · **`7 ms` P50 Overhead** | `P95 TTFT = 519 ms` · `P95 Host Overhead = 21 ms` · `16-turn` overhead slope `0.00 ms/turn` |
+| **5-Dimension Breakdown** | Task `89.34` · Resp `89.94` · KV `85.51` | Product Polish `93.76` (`8/8`) · Reliability & Security `89.54` (`19/19`) |
+
+### 5-Way Competitor Comparison (`bench:competitor`, `full11`, `PARITY=MATCH`)
+
+Head-to-head across 11 coding, refactoring, search, safety & multi-turn tasks on identical model & endpoint (`codex/gpt-6.3-astra`, `--rokbot-single-host`, `Repo=OK`, `Canary=OK`):
+
+| Runner | API Format | Pass | Wall Time | First / TTFT | Input Tokens | KV Hit | Uncached In | Output | Est. USD | Duplicates |
+| :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **RokBot** | `openai` | **11/11** | **207.7s** *(10/11 fastest)* | 4.45s / 7.85s *(**4.65s** w/ #592)* | **369,039** | 89.61% *(**92.06%** w/ #592)* | 38,336 | **3,912** | — | **0** |
+| **Codex CLI** | `openai` | 11/11 | 290.9s | 1.69s / 6.83s | 753,980 | 79.16% | 157,094 | 4,559 | — | 0 |
+| **Claude Code** | `anthropic` | 11/11 | 313.2s | 4.09s / 4.10s | 421,894 | **94.92%** | **21,453** | 8,153 | $0.438 | 0 |
+| **OpenCode** | `openai` | 11/11 | 535.7s | 6.59s / 6.65s | 547,858 | 80.96% | 104,338 | 5,654 | — | 2 |
+| **Oh My Pi (`omp`)** | `openai` | 7/11 *(4 TO)* | 1,273.9s | 13.50s / 13.86s | 916,232 | 83.19% | 154,048 | 8,284 | $1.869 | 0 |
+
+- **Post-#592 Pre-Tool Kickoff Flush (`codex/gpt-6.3-astra`, `full11`)**: RokBot achieved **`11/11`**, cut TTFT by **−40.7%** (`7,847 ms → 4,653 ms`), and lifted KV hit to **`92.06%`** (`32,264` uncached input).
+- **Unified Reference Cost (`auto/deepseek-v4.1-flash`, `full11`, `PARITY=MATCH`)**: All 5 runners passed `11/11`; RokBot led on TTFT (**`7,693 ms`** vs `8,227–40,938 ms`) at **`$0.0437` Ref. USD (`$0.00398/pass`)** vs Codex `$0.0598` (`$0.00544/pass`), OpenCode `$0.0478` (`$0.00435/pass`), Claude `$0.0444` (`$0.00403/pass`), and `omp` `$0.0236` (`$0.00214/pass`).
+
+---
+
 ## Quick Start
 
 **Downloads**: [Official Website & Live Demo](https://rokbot.cosfoc.com) · [GitHub Releases](https://github.com/hongfaqiu/rokbot/releases/latest) · [iOS TestFlight](https://testflight.apple.com/join/fkxkCeAz) · [Cloudflare R2 OTA CDN](https://updates.rokbot.cosfoc.com/)

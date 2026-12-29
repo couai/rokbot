@@ -26,7 +26,10 @@ export function createVoiceSession(
 ) {
   const now = Date.now();
   for (const [k, v] of pending) {
-    if (v.expiresAtMs <= now) pending.delete(k);
+    if (v.expiresAtMs <= now) {
+      v.pregenOpening?.abortController.abort();
+      pending.delete(k);
+    }
   }
   if (pending.size >= 128) {
     throw new HttpError(429, 'too many pending voice sessions');
@@ -52,6 +55,14 @@ export function createVoiceSession(
   const matchedIncoming = params.incomingCallId
     ? incomingCalls.acceptForSession(params.incomingCallId, params)
     : null;
+  const rawPregen = matchedIncoming ? incomingCalls.takeOpeningPregen(matchedIncoming.callId) : undefined;
+  const pregenOpening =
+    rawPregen && rawPregen.voiceId === voice.voiceId && Math.abs(rawPregen.speed - voice.speed) <= 0.01
+      ? rawPregen
+      : (() => {
+          rawPregen?.abortController.abort();
+          return undefined;
+        })();
   const callId = matchedIncoming?.callId ?? `vcall-${uuid().slice(0, 12)}`;
   const clientSecret = newToken(); // 43-char base64url
   const expiresAtMs = now + 60_000;
@@ -66,6 +77,7 @@ export function createVoiceSession(
     expiresAtMs,
     ...(matchedIncoming?.openingLine ? { openingLine: matchedIncoming.openingLine } : {}),
     ...(matchedIncoming?.reason ? { callReason: matchedIncoming.reason } : {}),
+    ...(pregenOpening ? { pregenOpening } : {}),
   });
   const wsOrigin = params.origin.replace(/^http/i, 'ws');
   const transferTargets = db

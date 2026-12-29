@@ -4,7 +4,7 @@ import { buildCohortSections } from './prompt/cohort.js';
 import { buildRuntimeSections } from './prompt/runtime-context.js';
 import { hashPromptSections, RUNTIME_CONTEXT_SECTION_KEYS } from './prompt/sections.js';
 import { PromptSettingsStore } from './prompt/settings-store.js';
-import { permitsBuiltin, type AssembledPrompt, type AssemblePromptParams, type PromptRole, type RuntimeContextSection } from './prompt/types.js';
+import { permitsBuiltin, type AssembledPrompt, type AssemblePromptParams, type PromptRole, type PromptSection, type RuntimeContextSection } from './prompt/types.js';
 
 export {
   normalizePromptLocale, PROMPT_ROLES,
@@ -23,7 +23,11 @@ export {
   modelIdentityDirective, taskProgressDirective, VOICE_CALL_DIRECTIVE,
 } from './prompt/directives.js';
 export { adaptBasePromptForExecutionEnv } from './prompt/execution-env.js';
-export { buildBasePromptForRole, buildDualBrainFrontdeskBasePrompt } from './prompt/role-templates.js';
+export {
+  buildAutomationTailReminder,
+  buildBasePromptForRole,
+  buildDualBrainFrontdeskBasePrompt,
+} from './prompt/role-templates.js';
 export { formatLocalDate, formatLocalTimestamp } from './prompt/runtime-context.js';
 export { formatRuntimeContextDeltaReminder, hashPromptSections, RUNTIME_CONTEXT_SECTION_KEYS } from './prompt/sections.js';
 export {
@@ -93,4 +97,63 @@ export class PromptAssembler {
       },
     };
   }
+}
+
+/** Sections whose values vary per task, host, day, or teammate roster and move
+ * into the pinned tail `<system-reminder>` so `messages[0]` + `tools` stay
+ * byte-identical for cross-task KV-cache sharing. */
+export function isCrossTaskVolatileSection(
+  section: PromptSection,
+  opts: { boxMode?: string; isGroup?: boolean; voiceCallMode?: boolean },
+): boolean {
+  if (section.key === 'timezone' || section.key === 'agent_directory') return true;
+  if (section.key === 'remote_box') return opts.boxMode !== 'none';
+  // Group chats and live voice calls keep their Mode header in messages[0] for
+  // router/eval speaker identification; DMs carry per-task speaker IDs in the tail.
+  if (section.key === 'current_session') return !opts.isGroup && !opts.voiceCallMode;
+  return false;
+}
+
+const VOLATILE_BOX_HEADINGS_RE =
+  /^## (?:Local Box computer & storage|Remote computer & storage|Workspace on |宿主机 |Computer & execution environment)/m;
+
+/** True when a persisted `pinnedSystemPrompt` already embeds a section that
+ * `splitCrossTaskPrompt()` would otherwise move into the volatile tail message. */
+export function hasEmbeddedVolatileSection(
+  systemPrompt: string,
+  opts: { boxMode?: string; isGroup?: boolean; voiceCallMode?: boolean },
+): boolean {
+  if (/^## Current date & time zone\s*$/m.test(systemPrompt)) return true;
+  if (/^## Agent directory\s*$/m.test(systemPrompt)) return true;
+  if (opts.boxMode !== 'none' && VOLATILE_BOX_HEADINGS_RE.test(systemPrompt)) return true;
+  if (!opts.isGroup && !opts.voiceCallMode && /^## Current session\s*$/m.test(systemPrompt)) return true;
+  return false;
+}
+
+export function splitCrossTaskPrompt(
+  assembled: AssembledPrompt,
+  opts: { boxMode?: string; isGroup?: boolean; voiceCallMode?: boolean },
+): {
+  staticPrompt: string;
+  volatileSections: RuntimeContextSection[];
+  volatileReminder: string | null;
+} {
+  const staticParts: string[] = [];
+  const volatileSections: RuntimeContextSection[] = [];
+  for (const s of assembled.sections) {
+    if (!s.content) continue;
+    if (isCrossTaskVolatileSection(s, opts)) {
+      volatileSections.push({ key: s.key, content: s.content });
+    } else {
+      staticParts.push(s.content);
+    }
+  }
+  const volatileReminder = volatileSections.length > 0
+    ? volatileSections.map((s) => s.content).join('\n\n')
+    : null;
+  return {
+    staticPrompt: staticParts.join('\n\n'),
+    volatileSections,
+    volatileReminder,
+  };
 }

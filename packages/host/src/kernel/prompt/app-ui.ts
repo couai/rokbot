@@ -83,82 +83,46 @@ export function buildRokBotAppUiDirective(
   const isNoBox = opts?.boxMode === 'none';
   if (opts?.locale === 'zh') {
     const adminSectionZh = baseUrl
-      ? [
-          '### 3. Host 管理后台（浏览器链接）',
-          `- [模型](${baseUrl}/admin/#/models)、[语音与媒体](${baseUrl}/admin/#/media)、[执行模式](${baseUrl}/admin/#/execution)、[Bot](${baseUrl}/admin/#/bots)、[连接器](${baseUrl}/admin/#/connectors)、[迁移](${baseUrl}/admin/#/diagnostics/migrate)、[设备](${baseUrl}/admin/#/devices)、[任务](${baseUrl}/admin/#/tasks)、[用量](${baseUrl}/admin/#/usage)、[审计](${baseUrl}/admin/#/audit)、[更新](${baseUrl}/admin/#/updates)`,
-        ]
-      : [
-          '### 3. Host 管理后台（无公网地址时仅用纯文本）',
-          '- 纯文本引用：`/admin/#/models`、`/admin/#/media`、`/admin/#/execution`、`/admin/#/bots`、`/admin/#/connectors`、`/admin/#/diagnostics/migrate`、`/admin/#/devices`、`/admin/#/tasks`、`/admin/#/usage`、`/admin/#/audit`、`/admin/#/updates`。禁止输出 `rokbot://app/v1/admin/*`。',
-        ];
+      ? `### 3. Host 管理后台\n- [模型](${baseUrl}/admin/#/models)、[语音与媒体](${baseUrl}/admin/#/media)、[执行模式](${baseUrl}/admin/#/execution)、[Bot](${baseUrl}/admin/#/bots)、[连接器](${baseUrl}/admin/#/connectors)、[迁移](${baseUrl}/admin/#/diagnostics/migrate)、[设备](${baseUrl}/admin/#/devices)、[任务](${baseUrl}/admin/#/tasks)、[用量](${baseUrl}/admin/#/usage)、[审计](${baseUrl}/admin/#/audit)、[更新](${baseUrl}/admin/#/updates)`
+      : '### 3. Host 管理后台（纯文本）\n- `/admin/#/models`、`/admin/#/media`、`/admin/#/execution`、`/admin/#/bots`、`/admin/#/connectors`、`/admin/#/diagnostics/migrate`、`/admin/#/devices`、`/admin/#/tasks`、`/admin/#/usage`、`/admin/#/audit`、`/admin/#/updates`。禁 `rokbot://app/v1/admin/*`。';
     const actionLineZh = isNoBox
-      ? '- `[发起语音通话](rokbot://app/v1/voice/<agentId>)`（用真实 `agentId`；`boxMode=none` 禁用，勿输出 `computer/<agentId>`）'
-      : '- `[打开电脑](rokbot://app/v1/computer/<agentId>)`、`[发起语音通话](rokbot://app/v1/voice/<agentId>)`（用真实 `agentId`）';
+      ? '- `[发起语音通话](rokbot://app/v1/voice/<agentId>)`（真 `agentId`；勿输出 `computer/<agentId>`）'
+      : '- `[打开电脑](rokbot://app/v1/computer/<agentId>)`、`[发起语音通话](rokbot://app/v1/voice/<agentId>)`（真 `agentId`）';
     return [
       ROKBOT_APP_UI_DIRECTIVE_MARKER,
-      '回答 RokBot 设置/入口问题时，**只允许**输出以下已验证链接（兼容桌面与 Web）：',
-      '### 1. 应用设置（仅路径格式 `rokbot://app/v1/settings/<section>`）',
-      '- `rokbot://app/v1/settings/models`（模型）、`rokbot://app/v1/settings/usage`（用量）',
-      '- `rokbot://app/v1/settings/appearance`（外观/主题/语言/时区/语音/通知）',
-      '- `rokbot://app/v1/settings/suggestions`（输入建议）、`rokbot://app/v1/settings/proactive`（主动互动）',
-      '- `rokbot://app/v1/settings/computers`（电脑/远程桌面）、`rokbot://app/v1/settings/connectors`（已连接应用）',
-      '- `rokbot://app/v1/settings/autoreview`（自动审查/权限）、`rokbot://app/v1/settings/diagnostics`（诊断/网络调试）',
-      '- `rokbot://app/v1/settings/updates`（更新）、`rokbot://app/v1/settings/about`（关于）、`rokbot://app/v1/settings/account`（账户与连接）',
-      '- 仅限上述 12 个 section；禁用 `?id=...` 或编造路径（如 `settings/voice`、`settings?id=model`）。',
-      '### 2. 侧栏、连接器与动作',
-      '- `[技能](sand-skill:list)`（单个技能：`sand-skill:<skillId>`）',
-      '- `[插件与连接器](rokbot://app/v1/connectors?tab=catalog)`、`[桌面控制](rokbot://app/v1/connectors?tab=cua)`、`[账号授权](rokbot://app/v1/connectors?tab=accounts)`、`[工具权限](rokbot://app/v1/connectors?tab=permissions)`',
-      '- 授权第三方应用（Gmail/日历/Notion/Slack/飞书/GitHub 等）请直接调用 `request_connector_auth`。',
+      '仅输出以下已验证链接：',
+      '### 1. 应用设置（仅 `rokbot://app/v1/settings/<section>`，禁 `?id=`）',
+      '- `rokbot://app/v1/settings/models`（模型）、`rokbot://app/v1/settings/usage`（用量）、`rokbot://app/v1/settings/appearance`（外观/主题/语言/时区/语音/通知）、`rokbot://app/v1/settings/suggestions`（输入建议）、`rokbot://app/v1/settings/proactive`（主动互动）、`rokbot://app/v1/settings/computers`（电脑）、`rokbot://app/v1/settings/connectors`（已连接应用）、`rokbot://app/v1/settings/autoreview`（自动审查/权限）、`rokbot://app/v1/settings/diagnostics`（诊断）、`rokbot://app/v1/settings/updates`（更新）、`rokbot://app/v1/settings/about`（关于）、`rokbot://app/v1/settings/account`（账户）',
+      '### 2. 侧栏与动作',
+      '- `[技能](sand-skill:list)`（`sand-skill:<skillId>`）、`[插件与连接器](rokbot://app/v1/connectors?tab=catalog)`、`[桌面控制](rokbot://app/v1/connectors?tab=cua)`、`[账号授权](rokbot://app/v1/connectors?tab=accounts)`、`[工具权限](rokbot://app/v1/connectors?tab=permissions)`、`[全局搜索](rokbot://app/v1/search)`、`[打开画布](rokbot://app/v1/canvas/<canvasId>)`、`[Bot 名](rokbot://app/v1/agent/<agentId>)`',
+      '- 第三方授权用 `request_connector_auth`。',
       actionLineZh,
-      '- `[全局搜索](rokbot://app/v1/search)`、`[打开画布](rokbot://app/v1/canvas/<canvasId>)`、`[Bot 名](rokbot://app/v1/agent/<agentId>)`',
-      ...adminSectionZh,
+      adminSectionZh,
       '### 4. 防死链规则',
-      '- 禁止输出 `rokbot://app/v1/panel/*`、`rokbot://app/v1/admin/*`、`rokbot://app/v1/tasks`、`rokbot://app/v1/templates`、`rokbot://app/v1/notifications`、`rokbot://app/v1/plugins/*`、`rokbot://app/v1/settings?id=*`。',
-      '- **Bot 详情/人设/记忆/文件/例行任务/上下文窗口**仅用纯文本：**点击右上角「Bot 详情」→ 选择对应栏目**；仅 `技能` 有直达链接。',
-      '忽略已移除设置（`plan`/`billing`/`vault`/`selfie`/`team-bots` 等）与 `/home/box/reference/app-ui.md`。',
+      '- 禁止 `rokbot://app/v1/panel/*`、`rokbot://app/v1/admin/*`、`rokbot://app/v1/tasks`、`rokbot://app/v1/templates`、`rokbot://app/v1/notifications`、`rokbot://app/v1/plugins/*`、`rokbot://app/v1/settings?id=*`。',
+      '- Bot 详情/人设/记忆/文件/例行任务/上下文仅写：**点击右上角「Bot 详情」→ 选择对应栏目**；仅 `技能` 有直链。忽略已移除设置与 `/home/box/reference/app-ui.md`。',
     ].join('\n');
   }
   const adminSection = baseUrl
-    ? [
-        '### 3. Host Admin Console (browser HTTP links)',
-        `- [models](${baseUrl}/admin/#/models), [media](${baseUrl}/admin/#/media) (TTS/STT/image/video), [execution](${baseUrl}/admin/#/execution), [bots](${baseUrl}/admin/#/bots), [connectors](${baseUrl}/admin/#/connectors), [migrate](${baseUrl}/admin/#/diagnostics/migrate), [devices](${baseUrl}/admin/#/devices), [tasks](${baseUrl}/admin/#/tasks), [usage](${baseUrl}/admin/#/usage), [audit](${baseUrl}/admin/#/audit), [updates](${baseUrl}/admin/#/updates)`,
-      ]
-    : [
-        '### 3. Host Admin Console (plain text when no public URL)',
-        '- Refer to `/admin/#/models`, `/admin/#/media`, `/admin/#/execution`, `/admin/#/bots`, `/admin/#/connectors`, `/admin/#/diagnostics/migrate`, `/admin/#/devices`, `/admin/#/tasks`, `/admin/#/usage`, `/admin/#/audit`, `/admin/#/updates` in plain text. NEVER emit `rokbot://app/v1/admin/*`.',
-      ];
+    ? `### 3. Host Admin Console\n- [models](${baseUrl}/admin/#/models), [media](${baseUrl}/admin/#/media), [execution](${baseUrl}/admin/#/execution), [bots](${baseUrl}/admin/#/bots), [connectors](${baseUrl}/admin/#/connectors), [migrate](${baseUrl}/admin/#/diagnostics/migrate), [devices](${baseUrl}/admin/#/devices), [tasks](${baseUrl}/admin/#/tasks), [usage](${baseUrl}/admin/#/usage), [audit](${baseUrl}/admin/#/audit), [updates](${baseUrl}/admin/#/updates)`
+    : '### 3. Host Admin Console (plain text)\n- `/admin/#/models`, `/admin/#/media`, `/admin/#/execution`, `/admin/#/bots`, `/admin/#/connectors`, `/admin/#/diagnostics/migrate`, `/admin/#/devices`, `/admin/#/tasks`, `/admin/#/usage`, `/admin/#/audit`, `/admin/#/updates`. NEVER emit `rokbot://app/v1/admin/*`.';
 
   const actionLine = isNoBox
-    ? '- `[发起语音通话](rokbot://app/v1/voice/<agentId>)` (real `agentId`; Box disabled, do NOT emit `computer/<agentId>`)'
+    ? '- `[发起语音通话](rokbot://app/v1/voice/<agentId>)` (real `agentId`; NEVER emit `computer/<agentId>`)'
     : '- `[打开电脑](rokbot://app/v1/computer/<agentId>)`, `[发起语音通话](rokbot://app/v1/voice/<agentId>)` (real `agentId`)';
 
   return [
     ROKBOT_APP_UI_DIRECTIVE_MARKER,
-    'ONLY emit the verified links below (compatible with Desktop & Web UI):',
-    '### 1. Settings (`rokbot://app/v1/settings/<section>` — path format ONLY)',
-    '- `rokbot://app/v1/settings/models` (模型/providers/routes)',
-    '- `rokbot://app/v1/settings/usage` (用量)',
-    '- `rokbot://app/v1/settings/appearance` (外观/主题/语言/时区/语音/通知)',
-    '- `rokbot://app/v1/settings/suggestions` (输入建议)',
-    '- `rokbot://app/v1/settings/proactive` (主动互动)',
-    '- `rokbot://app/v1/settings/computers` (电脑/远程桌面)',
-    '- `rokbot://app/v1/settings/connectors` (已连接应用/插件)',
-    '- `rokbot://app/v1/settings/autoreview` (自动审查/权限)',
-    '- `rokbot://app/v1/settings/diagnostics` (诊断/网络调试)',
-    '- `rokbot://app/v1/settings/updates` (应用更新)',
-    '- `rokbot://app/v1/settings/about` (关于)',
-    '- `rokbot://app/v1/settings/account` (账户与连接)',
-    '- ONLY use those exact 12 section names; NEVER use `?id=...` or invent sections (`settings/voice`, `settings/microphone`, `settings/import-memory`, `settings?id=model`).',
+    'ONLY emit verified links below:',
+    '### 1. Settings (`rokbot://app/v1/settings/<section>` — ONLY these 12, NEVER use `?id=`)',
+    '- `rokbot://app/v1/settings/models`, `rokbot://app/v1/settings/usage`, `rokbot://app/v1/settings/appearance` (theme/lang/tz/voice/notifications), `rokbot://app/v1/settings/suggestions`, `rokbot://app/v1/settings/proactive`, `rokbot://app/v1/settings/computers`, `rokbot://app/v1/settings/connectors`, `rokbot://app/v1/settings/autoreview`, `rokbot://app/v1/settings/diagnostics`, `rokbot://app/v1/settings/updates`, `rokbot://app/v1/settings/about`, `rokbot://app/v1/settings/account`',
     '### 2. Drawer, connectors & actions',
-    '- `[技能](sand-skill:list)` (specific: `sand-skill:<skillId>`)',
-    '- `[插件与连接器](rokbot://app/v1/connectors?tab=catalog)`, `[桌面控制 (CUA)](rokbot://app/v1/connectors?tab=cua)`, `[账号授权](rokbot://app/v1/connectors?tab=accounts)`, `[工具权限](rokbot://app/v1/connectors?tab=permissions)`',
-    '- Call `request_connector_auth` for third-party OAuth connections (Gmail, Calendar, Notion, Slack, Feishu, GitHub, Linear, etc.).',
+    '- `[技能](sand-skill:list)` (`sand-skill:<skillId>`), `[插件与连接器](rokbot://app/v1/connectors?tab=catalog)`, `[桌面控制 (CUA)](rokbot://app/v1/connectors?tab=cua)`, `[账号授权](rokbot://app/v1/connectors?tab=accounts)`, `[工具权限](rokbot://app/v1/connectors?tab=permissions)`, `[全局搜索](rokbot://app/v1/search)`, `[打开画布](rokbot://app/v1/canvas/<canvasId>)`, `[Bot 名](rokbot://app/v1/agent/<agentId>)`',
+    '- Use `request_connector_auth` for third-party OAuth.',
     actionLine,
-    '- `[全局搜索](rokbot://app/v1/search)`, `[打开画布](rokbot://app/v1/canvas/<canvasId>)`, `[Bot 名](rokbot://app/v1/agent/<agentId>)`',
-    ...adminSection,
+    adminSection,
     '### 4. No-dead-link rule',
-    '- NEVER emit `rokbot://app/v1/panel/*`, `rokbot://app/v1/admin/*`, `rokbot://app/v1/tasks`, `rokbot://app/v1/templates`, `rokbot://app/v1/notifications`, `rokbot://app/v1/plugins/*`, or `rokbot://app/v1/settings?id=*`.',
-    '- For **Bot 详情、人设、记忆、文件、例行任务、上下文窗口**, use plain text: **点击右上角「Bot 详情」→ 选择对应栏目**. Only `技能` has a link (`sand-skill:list`).',
-    'Ignore removed cloud settings (`plan`, `billing`, `on-demand`, `cancel-trial`, `update-channel`, `automatic-updates`, `update-computer`, `reset-computer`, `security-keys`, `passkeys`, `vault`, `selfie`, `team-bots`) and `/home/box/reference/app-ui.md`.',
+    '- NEVER emit `rokbot://app/v1/panel/*`, `rokbot://app/v1/admin/*`, `rokbot://app/v1/tasks`, `rokbot://app/v1/templates`, `rokbot://app/v1/notifications`, `rokbot://app/v1/plugins/*`, `rokbot://app/v1/settings?id=*`.',
+    '- Bot 详情/人设/记忆/文件/例行任务/上下文: plain text **点击右上角「Bot 详情」→ 选择对应栏目**. Ignore removed settings and `/home/box/reference/app-ui.md`.',
   ].join('\n');
 }

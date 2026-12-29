@@ -6,11 +6,13 @@ import path from 'node:path';
 import { SseStreamClient } from '@rokbot/protocol';
 import { containsSensitiveCredential } from '../../src/kernel/engine/memory-guard.js';
 import { buildAnthropicMessagesUrl } from '../../src/kernel/providers/anthropic.js';
+import { extractReportedUsageCostUsd } from '../../src/kernel/providers/openai-chat.js';
 import { parseSse, safeJson } from '../../src/kernel/providers/sse-lines.js';
 import { ThinkTagSplitter } from '../../src/kernel/providers/think-tag-filter.js';
 import type { HostServer } from '../../src/server/app.js';
 import { hasVisibleSseDelta, PrefixContinuityTracker, startMockLlmServer, type MockLlmServerHandle } from '../mock-llm-server.js';
 import type { TranscriptEntryLike, WireRequestRecord } from '../types.js';
+import type { HostRunner } from './runner.js';
 import type { ApiFormat, PhaseTimings, RunnerOptions, ToolDelta, TurnInput, TurnResult, Workspace } from './types.js';
 import { count, reasoningCount } from './usage.js';
 
@@ -22,7 +24,7 @@ interface HostEvent {
 
 type Wire = Pick<WireRequestRecord, 'systemUtf8Bytes' | 'toolsUtf8Bytes' | 'toolsCount'> &
   Partial<Pick<WireRequestRecord, 'model' | 'path' | 'statusCode' | 'providerPromptTokens' | 'providerCachedTokens'>> &
-  { providerWriteTokens?: number; providerOutputTokens?: number; providerReasoningTokens?: number };
+  { providerWriteTokens?: number; providerOutputTokens?: number; providerReasoningTokens?: number; providerCostUsd?: number };
 
 type ProviderTimings = Partial<Pick<PhaseTimings,
   'connectStartMs' | 'headersReceivedMs' | 'firstEventMs' | 'firstVisibleTextMs'>>;
@@ -62,9 +64,15 @@ export function requestToolDeltas(history: ToolSnapshot | readonly ToolSnapshot[
 // or changes to the provider's request / the mock's prefix scoring are needed.
 export function observeWorkerRequests(runtime: HostServer['kernel']['subagents']) {
   const scope = new AsyncLocalStorage<number>();
-  const numbers = new Map<string, number>();
+  const numbersByConv = new Map<string, Map<string, number>>();
   const register = runtime.registerAndRun.bind(runtime);
   runtime.registerAndRun = (params, execute) => register(params, ctx => {
+    const convKey = params.conversationAgentId || params.parentAgentId || '';
+    let numbers = numbersByConv.get(convKey);
+    if (!numbers) {
+      numbers = new Map<string, number>();
+      numbersByConv.set(convKey, numbers);
+    }
     const worker = numbers.get(ctx.subagentId) ?? numbers.size + 1;
     numbers.set(ctx.subagentId, worker);
     return scope.run(worker, execute, ctx);
@@ -114,6 +122,7 @@ export async function observeProvider(
     }
     wire.providerOutputTokens = count(usage.completion_tokens ?? usage.output_tokens) ?? wire.providerOutputTokens;
     wire.providerReasoningTokens = reasoningCount(usage) ?? wire.providerReasoningTokens;
+    wire.providerCostUsd = extractReportedUsageCostUsd(usage) ?? wire.providerCostUsd;
     if (event.type === 'message_stop') return;
   }
 }
@@ -178,7 +187,7 @@ export function parseRokbotTurn({
     : firstEventMs != null || (headersReceivedMs != null && successful.length) ? 'UPSTREAM_SLOW_TTFT'
     : connectStartMs != null ? 'AUTH_OR_RELAY_STALL' : 'TIMEOUT';
   const sum = (field: 'providerCachedTokens' | 'providerWriteTokens' | 'providerPromptTokens' |
-    'providerOutputTokens' | 'providerReasoningTokens') =>
+    'providerOutputTokens' | 'providerReasoningTokens' | 'providerCostUsd') =>
     successful.length && successful.every(r => r[field] != null)
       ? successful.reduce((total, r) => total + r[field]!, 0) : null;
   const reasoningTokens = successful.some(r => r.providerReasoningTokens != null)
@@ -199,6 +208,7 @@ export function parseRokbotTurn({
     reasoningTokens,
     cachedTokens: sum('providerCachedTokens') ?? count(usage?.cached) ?? (scripted && measured ? 0 : null),
     cacheWriteTokens: sum('providerWriteTokens'),
+    costUsd: sum('providerCostUsd'),
     systemBytes: first?.systemUtf8Bytes ?? null,
     toolBytes: first?.toolsUtf8Bytes ?? null, toolCount: first?.toolsCount ?? null,
   };
@@ -320,7 +330,16 @@ function bindWorkspace(workspace: Workspace, agentId: string, root: string): () 
       canary.path = sibling;
       fs.utimesSync(sibling, 1, 1);
     }
-    fs.renameSync(source, target);
+    // Windows MoveFileExW rejects renaming over an existing directory even when empty.
+    if (process.platform === 'win32') fs.rmdirSync(target);
+    try {
+      fs.renameSync(source, target);
+    } catch (renameErr) {
+      if (process.platform === 'win32' && !fs.existsSync(target)) {
+        fs.mkdirSync(target, { recursive: true });
+      }
+      throw renameErr;
+    }
     workspace.dir = target;
     return restore;
   } catch (err) {
@@ -451,7 +470,8 @@ export async function createRokbotRunner(
       model = profile.model;
       await request('/api/setBotModelRoute', { agentId, profileId: profile.id }, signal);
     }
-    await request('/api/updateAgent', { id: agentId, executionMode: 'single' }, signal);
+    const executionMode = options.executionMode === 'adaptive' ? 'adaptive' : 'single';
+    await request('/api/updateAgent', { id: agentId, executionMode }, signal);
     await request('/api/agents.toolPermissions.set', {
       agentId, defaultLevel: 'deny', tools: {
         box_grep: 'allow', box_glob: 'allow', box_list_files: 'allow',
@@ -526,7 +546,7 @@ export async function createRokbotRunner(
       agentId, startedAtMs, endedAtMs, events, apiFormat: tracker ? apiFormat : undefined,
       timedOut, wire, scripted: !!mock, provider: activeTurn,
     });
-    if (input.turn > 0 && tracker && wire) result.toolDeltas = requestToolDeltas(tracker.records.slice(0, offset), wire);
+    if (tracker && wire) result.toolDeltas = requestToolDeltas(tracker.records.slice(0, offset), wire);
     activeTurn = undefined;
     result.model ??= model;
     if (caller?.aborted) {
@@ -560,4 +580,338 @@ export async function createRokbotRunner(
   }
 
   return { run, close };
+}
+
+type ActiveTurn = ProviderTimings & { startedAtMs: number; observations: Promise<void>[]; signal: AbortSignal };
+
+const BENCH_ALLOWED_FILE_TOOLS = {
+  box_grep: 'allow', box_glob: 'allow', box_list_files: 'allow',
+  box_read_files: 'allow', box_apply_edits: 'allow',
+  box_read_file: 'allow', box_write_file: 'allow', box_apply_patch: 'allow',
+  box_edit_file: 'allow', box_mkdir: 'allow', box_exec: 'deny', await_shell: 'deny',
+  // Explicitly deny cross-bot / history-lookup builtins on shared single-host runs.
+  message_agent: 'deny', ListAgents: 'deny', CreateGroupChat: 'deny', ListGroupBots: 'deny',
+  ReadGroupChat: 'deny', PostToGroupChat: 'deny', ManageGroupMembers: 'deny',
+  search_transcripts: 'deny',
+} as const;
+
+export interface SharedRokbotHost {
+  createRunner(workspace: Workspace, options: RunnerOptions): Promise<HostRunner>;
+  close(): Promise<void>;
+}
+
+function combineSignal(caller: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return caller ? AbortSignal.any([caller, timeout]) : timeout;
+}
+
+async function drainAgentBounded(server: HostServer | undefined, agentId: string, timeoutMs = 2000): Promise<void> {
+  if (!server || !agentId) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      server.kernel.drainAgent(agentId),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Wrap an async iterable so every step (`next`/`throw`/`return`) executes inside
+ * the originating agent's `AsyncLocalStorage` context under concurrent runs.
+ */
+async function* runIterableInScope<T>(
+  scope: AsyncLocalStorage<string>,
+  store: string,
+  iterable: AsyncIterable<T>,
+): AsyncGenerator<T> {
+  const iter = iterable[Symbol.asyncIterator]();
+  try {
+    while (true) {
+      const next = await scope.run(store, () => iter.next());
+      if (next.done) return next.value;
+      yield next.value;
+    }
+  } finally {
+    if (typeof iter.return === 'function') {
+      await scope.run(store, () => iter.return!());
+    }
+  }
+}
+
+/**
+ * Start one disposable in-process Host shared across all tasks in a benchmark run,
+ * with `per-bot` workspace isolation and pre-provisioned bots so `agent_directory`
+ * stays frozen while same-tenant cohort KV-cache sharing runs across tasks.
+ */
+export async function createSharedRokbotHost(
+  options: RunnerOptions,
+  taskCount: number,
+  getProviderKey: (name: string) => string | undefined = name => process.env[name],
+  callerSignal?: AbortSignal,
+): Promise<SharedRokbotHost> {
+  if (options.mock || options.rokbotUrl) throw new Error('CONFLICTING_HOST_MODE');
+  const apiFormat = options.apiFormat ?? 'openai';
+  if (!options.providerBaseUrl) throw new Error('MISSING_PROVIDER_CONFIG');
+  const provider = checkedBase(options.providerBaseUrl);
+  const endpoint = apiFormat === 'anthropic' ? buildAnthropicMessagesUrl(provider) : provider + '/chat/completions';
+  const key = options.providerKeyEnv && getProviderKey(options.providerKeyEnv);
+  if (!options.model || !key || /[^\x20-\x7e]/.test(key)) throw new Error('MISSING_PROVIDER_CONFIG');
+  const model = options.model;
+  // Mirror runner.ts credential guard BEFORE creating or persisting anything in the Host DB.
+  if ([options.model, options.effort, options.providerBaseUrl].some(value =>
+    value && (containsSensitiveCredential(value) || value.includes(key)))) {
+    throw new Error('INVALID_CONFIGURATION');
+  }
+
+  const { createHostServer } = await import('../../src/server/app.js');
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-competitor-shared-host-'));
+  const botsRoot = path.join(dataDir, 'bots');
+  fs.mkdirSync(botsRoot, { recursive: true });
+  const agentScope = new AsyncLocalStorage<string>();
+  const trackers = new Map<string, PrefixContinuityTracker>();
+  const activeTurns = new Map<string, ActiveTurn>();
+  let workerScope: AsyncLocalStorage<number> | undefined;
+  let server: HostServer | undefined;
+  let closed = false;
+
+  const cleanupDir = () => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  };
+
+  try {
+    server = createHostServer({
+      dataDir, host: '127.0.0.1', port: 0, boxMode: 'host',
+      hostBoxWorkspaceDir: botsRoot, hostBoxWorkspaceIsolation: 'isolated',
+      hostBoxGuiEnabled: false, hostBoxFullFs: false, hostBoxAllowedRoots: [],
+      forceDemoLlm: false,
+      fetchImpl: async (url, init) => {
+        if (url !== endpoint) throw new Error('UNEXPECTED_REQUEST');
+        const headers = new Headers(init.headers);
+        if (apiFormat === 'anthropic') headers.set('x-api-key', key);
+        if (apiFormat === 'openai' || headers.has('authorization')) headers.set('Authorization', `Bearer ${key}`);
+        const aid = agentScope.getStore();
+        const tracker = aid ? trackers.get(aid) : undefined;
+        const turn = aid ? activeTurns.get(aid) : undefined;
+        const record = tracker?.record(new URL(endpoint).pathname,
+          JSON.parse(String(init.body)), { statusCode: 0, latencyMs: 0 });
+        const worker = workerScope?.getStore();
+        if (record && worker) Object.assign(record, { worker });
+        if (turn) turn.connectStartMs ??= Math.max(0, Date.now() - turn.startedAtMs);
+        const signal = init.signal && turn ? AbortSignal.any([init.signal, turn.signal])
+          : turn?.signal ?? init.signal ?? undefined;
+        const response = await fetch(url, { ...init, signal, redirect: 'error', headers });
+        if (turn) turn.headersReceivedMs ??= Math.max(0, Date.now() - turn.startedAtMs);
+        if (tracker && record) tracker.finalizeRecord(record, { statusCode: response.status });
+        if (!response.ok) {
+          await response.body?.cancel();
+          return new Response(null, { status: response.status });
+        }
+        if (turn && record) {
+          turn.observations.push(observeProvider(response.clone(), record, turn, apiFormat, signal).catch(() => {}));
+        }
+        return response;
+      },
+    });
+    const origStreamWithFallback = server.router.streamWithFallback.bind(server.router);
+    server.router.streamWithFallback = ((agentIdArg, req, ...rest) => {
+      const metaAgentId = typeof req?.metadata?.agentId === 'string' ? req.metadata.agentId.trim() : '';
+      const stream = origStreamWithFallback(agentIdArg, req, ...rest);
+      return metaAgentId ? runIterableInScope(agentScope, metaAgentId, stream) : stream;
+    }) as typeof server.router.streamWithFallback;
+    workerScope = observeWorkerRequests(server.kernel.subagents);
+
+    const password = randomUUID();
+    server.auth.setupFirstRun({ username: 'admin', password });
+    server.db.saveMemoryConfig({ enabled: false });
+    server.router.updateConfig({
+      version: 1,
+      providers: [{ id: 'bench', apiFormat, baseUrl: provider, apiKey: 'placeholder' }],
+      profiles: [{ id: 'task', providerId: 'bench', model, contextWindowTokens: 128_000 }],
+      defaultRoute: { profileId: 'task', effort: 'default', fallbacks: [] },
+      botRoutes: {}, botVoiceRoutes: {}, scenarioRoutes: {},
+    });
+    await server.start(false);
+    const base = server.url;
+    const token = server.auth.pair({
+      deviceName: 'Competitor benchmark', platform: 'desktop', clientDeviceId: randomUUID(), password,
+    }, base).token;
+
+    const request = async <T>(route: string, body: unknown, signal: AbortSignal): Promise<T> => {
+      const response = await fetch(base + route, {
+        signal, redirect: 'error',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error('HOST_RPC_ERROR');
+      }
+      return await response.json() as T;
+    };
+
+    const executionMode = options.executionMode === 'adaptive' ? 'adaptive' : 'single';
+    const provisionAgent = async (signal: AbortSignal): Promise<string> => {
+      const created = await request<{ agent: { id: string } }>('/api/createAgent', {
+        name: 'Benchmark', isIntroductionSuppressed: true, isKickstartRequested: false,
+      }, signal);
+      const id = created.agent.id;
+      await request('/api/updateAgent', { id, executionMode }, signal);
+      await request('/api/agents.toolPermissions.set', {
+        agentId: id, defaultLevel: 'deny', tools: BENCH_ALLOWED_FILE_TOOLS,
+      }, signal);
+      return id;
+    };
+
+    const initSignal = combineSignal(callerSignal, 30_000);
+    const pool: string[] = [];
+    const targetCount = Math.max(1, taskCount);
+    for (let i = 0; i < targetCount; i++) {
+      pool.push(await provisionAgent(initSignal));
+    }
+
+    const createRunner = async (workspace: Workspace, taskOpts: RunnerOptions): Promise<HostRunner> => {
+      if (closed) throw new Error('HOST_UNAVAILABLE');
+      const setupSignal = combineSignal(taskOpts.signal ?? callerSignal, 15_000);
+      let agentId = pool.shift() ?? '';
+      let restore: (() => void) | undefined;
+      let tracker: PrefixContinuityTracker | undefined;
+      try {
+        if (!agentId) agentId = await provisionAgent(setupSignal);
+        tracker = new PrefixContinuityTracker();
+        trackers.set(agentId, tracker);
+        const box = await request<{ mode: string; workspaceRoot?: string }>(
+          '/api/getForeverBoxStatus', { id: agentId }, setupSignal);
+        if (box.mode !== 'host' || !box.workspaceRoot) throw new Error('UNBOUND_WORKSPACE');
+        restore = bindWorkspace(workspace, agentId, box.workspaceRoot);
+      } catch (err) {
+        if (agentId) {
+          activeTurns.delete(agentId);
+          trackers.delete(agentId);
+        }
+        try { restore?.(); } catch { /* ignore */ }
+        throw err;
+      }
+
+      const run = async (input: TurnInput): Promise<TurnResult> => {
+        const deadline = AbortSignal.timeout(input.options.timeoutMs);
+        const caller = input.options.signal ?? taskOpts.signal;
+        const stop = new AbortController();
+        const signal = AbortSignal.any(caller ? [caller, deadline, stop.signal] : [deadline, stop.signal]);
+        const events: HostEvent[] = [];
+        const offset = tracker!.records.length;
+        let startedAtMs = Date.now();
+        let stream: SseStreamClient | undefined;
+        let failure: string | undefined;
+        let onAbort: (() => void) | undefined;
+        let turn: ActiveTurn | undefined;
+        try {
+          signal.throwIfAborted();
+          if (input.turn > 0 && input.sessionId !== agentId) throw new Error('SESSION_MISMATCH');
+          await new Promise<void>((resolve, reject) => {
+            let sent = false;
+            onAbort = () => reject(signal.reason);
+            signal.addEventListener('abort', onAbort, { once: true });
+            stream = new SseStreamClient({
+              url: base + '/events', token, channels: ['transcript'],
+              fetchImpl: (url, init) => fetch(url, { ...init, redirect: 'error' }),
+              onError: reject,
+              onClose: () => reject(new Error('INCOMPLETE_STREAM')),
+              onOpen: () => {
+                if (sent) return;
+                sent = true;
+                startedAtMs = Date.now();
+                turn = { startedAtMs, observations: [], signal };
+                activeTurns.set(agentId, turn);
+                void request('/api/sendPrompt', {
+                  agentId, clientNonce: randomUUID(), prompt: input.prompt,
+                }, signal).catch(reject);
+              },
+              onFrame: (frame) => {
+                let event: HostEvent;
+                try { event = JSON.parse(frame.data); } catch { return; }
+                if (event?.channel !== 'transcript' || event.payload?.agentId !== agentId ||
+                    !event.payload.entry) return;
+                events.push({ ...event, atMs: Date.now() });
+                if (event.payload.entry.kind === 'turn-ended') resolve();
+              },
+            });
+            void stream.start().catch(reject);
+          });
+        } catch (err) {
+          stop.abort();
+          const code = err instanceof Error ? err.message : '';
+          failure = ['UNBOUND_WORKSPACE', 'UNKNOWN_MODEL', 'MISSING_PROVIDER_CONFIG',
+            'MISSING_HOST_TOKEN', 'SESSION_MISMATCH', 'INCOMPLETE_STREAM'].includes(code)
+            ? code : 'HOST_UNAVAILABLE';
+        } finally {
+          if (onAbort) signal.removeEventListener('abort', onAbort);
+          stream?.stop();
+          if (turn && activeTurns.get(agentId) === turn) activeTurns.delete(agentId);
+        }
+        const endedAtMs = Date.now();
+        if (turn) await Promise.all(turn.observations);
+        const timedOut = deadline.aborted;
+        const wire = tracker!.records.slice(offset);
+        const result = parseRokbotTurn({
+          agentId, startedAtMs, endedAtMs, events, apiFormat,
+          timedOut, wire, scripted: false, provider: turn,
+        });
+        result.toolDeltas = requestToolDeltas(tracker!.records.slice(0, offset), wire);
+        result.model ??= model;
+        if (caller?.aborted) {
+          result.status = 'FAIL';
+          result.reason = 'ABORTED';
+        } else if (failure && !timedOut) {
+          result.status = failure === 'SESSION_MISMATCH' ? 'FAIL' : 'UNAVAILABLE';
+          result.reason = failure;
+        }
+        if (failure || timedOut || caller?.aborted) {
+          await request('/api/interruptAgentRun', { id: agentId }, AbortSignal.timeout(1500)).catch(() => {});
+          await drainAgentBounded(server, agentId, 2000);
+        }
+        return result;
+      };
+
+      const closeRunner = async (): Promise<void> => {
+        await request('/api/interruptAgentRun', { id: agentId }, AbortSignal.timeout(1500)).catch(() => {});
+        await drainAgentBounded(server, agentId, 2000);
+        activeTurns.delete(agentId);
+        trackers.delete(agentId);
+        restore?.();
+      };
+
+      return { run, close: closeRunner };
+    };
+
+    const close = async (): Promise<void> => {
+      if (closed) return;
+      closed = true;
+      let failed = false;
+      const cleanups = [
+        () => workerScope?.disable(),
+        () => agentScope.disable(),
+        () => server?.stop(),
+        cleanupDir,
+      ];
+      for (const fn of cleanups) {
+        try { await fn(); } catch { failed = true; }
+      }
+      if (failed) throw new Error('HOST_CLEANUP_FAILED');
+    };
+
+    return { createRunner, close };
+  } catch (err) {
+    closed = true;
+    try { workerScope?.disable(); } catch { /* ignore */ }
+    try { agentScope.disable(); } catch { /* ignore */ }
+    try { await server?.stop(); } catch { /* ignore */ }
+    try { cleanupDir(); } catch { /* ignore */ }
+    throw err;
+  }
 }

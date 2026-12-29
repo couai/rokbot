@@ -1270,8 +1270,11 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
     isScrubbing && effectiveDuration > 0 ? scrubFraction * effectiveDuration : currentTime;
   const progress = duration > 0 ? Math.min(1, currentTime / duration) : 0;
   const seekTokens = useMemo(
-    () => (resolvedTranscript ? buildTranscriptSeekTokens(resolvedTranscript) : []),
-    [resolvedTranscript],
+    () =>
+      resolvedTranscript && (inlineTranscriptOpen || inlineModalOpen)
+        ? buildTranscriptSeekTokens(resolvedTranscript)
+        : [],
+    [resolvedTranscript, inlineTranscriptOpen, inlineModalOpen],
   );
   const isHighlightActive = effectivePlaying || displayProgress > 0;
   const activeTokenIdx = useMemo(
@@ -1313,7 +1316,7 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
           <audio
             ref={audioRef}
             src={src}
-            preload="metadata"
+            preload={hasInteracted || effectivePlaying || effectiveDuration <= 0 ? 'metadata' : 'none'}
             onLoadedMetadata={(e) => {
               const d = e.currentTarget.duration;
               if (Number.isFinite(d) && d > 0) {
@@ -1679,7 +1682,7 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
           <audio
             ref={audioRef}
             src={src}
-            preload="metadata"
+            preload={hasInteracted || effectivePlaying || effectiveDuration <= 0 ? 'metadata' : 'none'}
             onLoadedMetadata={(e) => {
               const d = e.currentTarget.duration;
               if (Number.isFinite(d) && d > 0) setDuration(d);

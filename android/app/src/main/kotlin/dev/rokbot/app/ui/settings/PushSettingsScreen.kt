@@ -64,6 +64,7 @@ fun PushSettingsScreen(
     var bgEnabled by remember { mutableStateOf(Storage.isBackgroundNotificationsEnabled(context)) }
     var liveUpdatesEnabled by remember { mutableStateOf(LiveActivityManager.isEnabled(context)) }
     var promotedAllowed by remember { mutableStateOf(LiveActivityManager.canPostPromotedNotifications(context)) }
+    var channelAlerting by remember { mutableStateOf(NotificationService.isMessageChannelAlerting(context)) }
     var taskCapsuleEnabled by remember { mutableStateOf(Storage.isTaskCapsuleEnabled(context)) }
     var provider by remember {
         val raw = Storage.getPushProvider(context).orEmpty().lowercase()
@@ -87,6 +88,7 @@ fun PushSettingsScreen(
 
     fun loadInitial() {
         taskCapsuleEnabled = Storage.isTaskCapsuleEnabled(context)
+        channelAlerting = NotificationService.isMessageChannelAlerting(context)
         scope.launch {
             loading = true
             runCatching {
@@ -168,7 +170,7 @@ fun PushSettingsScreen(
                                 repository.syncLocalNotificationPreference(bgEnabled)
                                 LiveActivityManager.setEnabled(context, liveUpdatesEnabled)
                                 Storage.setTaskCapsuleEnabled(context, taskCapsuleEnabled)
-                                val hostFreq = if (frequency == "attention-only") "attention-only" else frequency
+                                val hostFreq = if (frequency == "attention-only") "action-needed" else frequency
                                 runCatching { repository.api.updateNotificationSettings(frequency = hostFreq) }
                                 withContext(Dispatchers.IO) {
                                     val pm = PushManager.getInstance(context)
@@ -365,6 +367,46 @@ fun PushSettingsScreen(
                                 Storage.setTaskCapsuleEnabled(context, it)
                             }
                         )
+                        InsetDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    NotificationService.openMessageChannelSettings(context)
+                                }
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = tr("系统消息横幅与通道设置", "System message channel settings"),
+                                    color = colors.textPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = if (channelAlerting) {
+                                        tr(
+                                            "弹窗与提示音通道已启用（如未弹窗请点按开启系统悬浮通知）",
+                                            "Alerts enabled (tap to check system banner settings)"
+                                        )
+                                    } else {
+                                        tr(
+                                            "消息通道已被系统静音或降级，点按恢复弹窗提醒",
+                                            "Message channel muted or downgraded — tap to restore"
+                                        )
+                                    },
+                                    color = if (channelAlerting) colors.textMuted else colors.warning,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            Icon(
+                                Icons.Rounded.ChevronRight,
+                                contentDescription = null,
+                                tint = colors.textMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
 

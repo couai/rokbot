@@ -489,15 +489,32 @@ public enum TaskDescriptionFormatter {
         return String(text.prefix(safe - 1)).trimmingCharacters(in: .whitespaces) + "…"
     }
 
-    private static func matches(_ pattern: String, _ text: String, caseInsensitive: Bool = false) -> Bool {
+    nonisolated private static let regexCacheLock = NSLock()
+    nonisolated(unsafe) private static var regexCache: [String: NSRegularExpression] = [:]
+
+    nonisolated private static func cachedRegex(_ pattern: String, caseInsensitive: Bool) -> NSRegularExpression? {
+        let key = caseInsensitive ? "i:\(pattern)" : "s:\(pattern)"
+        regexCacheLock.lock()
+        if let hit = regexCache[key] {
+            regexCacheLock.unlock()
+            return hit
+        }
+        regexCacheLock.unlock()
         let opts: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive] : []
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: opts) else { return false }
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: opts) else { return nil }
+        regexCacheLock.lock()
+        regexCache[key] = regex
+        regexCacheLock.unlock()
+        return regex
+    }
+
+    private static func matches(_ pattern: String, _ text: String, caseInsensitive: Bool = false) -> Bool {
+        guard let regex = cachedRegex(pattern, caseInsensitive: caseInsensitive) else { return false }
         return regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
     }
 
     private static func replaceRegex(_ pattern: String, in text: String, with template: String, caseInsensitive: Bool = false) -> String {
-        let opts: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive] : []
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: opts) else { return text }
+        guard let regex = cachedRegex(pattern, caseInsensitive: caseInsensitive) else { return text }
         return regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: template)
     }
 }

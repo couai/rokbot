@@ -175,7 +175,7 @@ export function createProactiveEngine(deps: {
 }) {
   const proactive = new ProactiveEngine(deps.db);
   proactive.setTriggerHandler(async (agentId, userId, promptHint) => {
-    await deps.runHiddenTurn(agentId, userId, promptHint, { role: 'parent' });
+    await deps.runHiddenTurn(agentId, userId, promptHint, { role: 'parent', proactiveTurn: true });
     await deps.drainAgent(agentId);
   });
   proactive.setDecisionGate(async (ctx) => {

@@ -976,7 +976,7 @@ private struct InputSuggestionsView: View {
                     RokBotCardGroup {
                         suggestionToggleRow(
                             title: L10n.t("输入建议", "Input Suggestions"),
-                            subtitle: L10n.t("输入框聚焦时显示常用语与快捷建议，点击直接发送", "Show quick phrases and smart replies on focus; tap to send"),
+                            subtitle: L10n.t("输入框聚焦时显示常用语与智能建议（自定义常用语点击直接发送，AI 建议点击填入编辑）", "Show quick phrases and smart replies on focus (quick phrases send on tap; AI suggestions fill input)"),
                             isOn: Binding(
                                 get: { settings.enabled },
                                 set: { next in
@@ -989,6 +989,36 @@ private struct InputSuggestionsView: View {
                             dimmed: false,
                             palette: p
                         )
+                        RokBotDivider()
+                        VStack(alignment: .leading, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L10n.t("展示样式", "Display style"))
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(p.textPrimary)
+                                Text(L10n.t("选择向上轻量弹框（完整显示）或横滑胶囊浮条", "Choose upward popover list or horizontal pill strip"))
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(p.textSecondary)
+                            }
+                            Picker(
+                                L10n.t("展示样式", "Display style"),
+                                selection: Binding(
+                                    get: { settings.displayStyle == "strip" ? "strip" : "popover" },
+                                    set: { next in
+                                        var optimistic = settings
+                                        optimistic.displayStyle = next
+                                        Task { await mutateSettings(optimistic: optimistic) { try await session.http.updateSuggestionSettings(displayStyle: next) } }
+                                    }
+                                )
+                            ) {
+                                Text(L10n.t("向上弹框", "Upward popover")).tag("popover")
+                                Text(L10n.t("横滑浮条", "Horizontal strip")).tag("strip")
+                            }
+                            .pickerStyle(.segmented)
+                            .disabled(!(writesEnabled && settings.enabled))
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .opacity(settings.enabled ? 1.0 : 0.5)
                         RokBotDivider()
                         suggestionToggleRow(
                             title: L10n.t("AI 生成建议", "AI-Generated Suggestions"),
@@ -1360,6 +1390,7 @@ private struct InputSuggestionsView: View {
         if let data = try? JSONEncoder().encode(value) {
             UserDefaults.standard.set(data, forKey: cacheKey)
         }
+        NotificationCenter.default.post(name: .rokbotSuggestionSettingsDidUpdate, object: value)
     }
 
     private func loadSettings() async {

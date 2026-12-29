@@ -260,11 +260,58 @@ export function mergeWindowWithLoadedHistory(
   incomingTail: TolerantTranscriptEntry[],
   prevNextBeforeSeq: number | null | undefined,
   incomingNextBeforeSeq: number | null,
+  opts?: {
+    fetchStartRev?: number;
+    entryRevs?: ReadonlyMap<string, number>;
+    removedRevs?: ReadonlyMap<string, number>;
+  },
 ): { entries: TolerantTranscriptEntry[]; nextBeforeSeq: number | null } {
-  if (!prevEntries || prevEntries.length === 0 || incomingTail.length === 0) {
-    return { entries: incomingTail, nextBeforeSeq: incomingNextBeforeSeq };
+  const fetchStartRev = opts?.fetchStartRev ?? Number.MAX_SAFE_INTEGER;
+  const entryRevs = opts?.entryRevs;
+  const removedRevs = opts?.removedRevs;
+
+  const filteredIncoming = removedRevs && fetchStartRev < Number.MAX_SAFE_INTEGER
+    ? incomingTail.filter((e) => !e.id || (removedRevs.get(e.id) ?? 0) <= fetchStartRev)
+    : incomingTail;
+
+  if (!prevEntries || prevEntries.length === 0) {
+    return { entries: filteredIncoming, nextBeforeSeq: incomingNextBeforeSeq };
   }
-  const incomingFirst = incomingTail[0]!;
+
+  const prevById = new Map<string, TolerantTranscriptEntry>();
+  for (const e of prevEntries) {
+    if (e.id) prevById.set(e.id, e);
+  }
+  const reconciledIncoming = filteredIncoming.map((inc) => {
+    if (!inc.id || !entryRevs || fetchStartRev === Number.MAX_SAFE_INTEGER) return inc;
+    const prev = prevById.get(inc.id);
+    if (!prev || (entryRevs.get(inc.id) ?? 0) <= fetchStartRev) return inc;
+    const prevRec = prev as { isStreaming?: boolean; streaming?: boolean };
+    const incRec = inc as { isStreaming?: boolean; streaming?: boolean };
+    const prevStreaming = prevRec.isStreaming === true || prevRec.streaming === true;
+    const incFinalized = incRec.isStreaming !== true && incRec.streaming !== true;
+    return prevStreaming && incFinalized ? inc : carryReactions(inc, prev);
+  });
+
+  const incomingIds = new Set<string>();
+  for (const e of filteredIncoming) {
+    if (e.id) incomingIds.add(e.id);
+  }
+  const newerFromSse = entryRevs && fetchStartRev < Number.MAX_SAFE_INTEGER
+    ? prevEntries.filter((e) => Boolean(e.id) && !incomingIds.has(e.id!) && (entryRevs.get(e.id!) ?? 0) > fetchStartRev)
+    : [];
+
+  if (filteredIncoming.length === 0) {
+    if (newerFromSse.length === 0) {
+      return { entries: filteredIncoming, nextBeforeSeq: incomingNextBeforeSeq };
+    }
+    return {
+      entries: mergeTranscriptEntries([], newerFromSse, 'upsert'),
+      nextBeforeSeq: incomingNextBeforeSeq,
+    };
+  }
+
+  const incomingFirst = filteredIncoming[0]!;
   const hasStrictlyOlder = prevEntries.some((e) => {
     if (e.seq !== undefined && incomingFirst.seq !== undefined) {
       return e.seq < incomingFirst.seq;
@@ -274,23 +321,29 @@ export function mergeWindowWithLoadedHistory(
     }
     return false;
   });
-  if (!hasStrictlyOlder) {
-    return { entries: incomingTail, nextBeforeSeq: incomingNextBeforeSeq };
-  }
   const prevKeys = new Set<string>();
   const prevSeqs = new Set<number>();
   for (const e of prevEntries) {
     if (e.id) prevKeys.add(e.id);
     if (e.seq !== undefined) prevSeqs.add(e.seq);
   }
-  const hasOverlap = incomingTail.some(
+  const hasOverlap = filteredIncoming.some(
     (e) => (Boolean(e.id) && prevKeys.has(e.id!)) || (e.seq !== undefined && prevSeqs.has(e.seq)),
   );
-  if (!hasOverlap) {
-    return { entries: incomingTail, nextBeforeSeq: incomingNextBeforeSeq };
+  if (!hasStrictlyOlder || !hasOverlap) {
+    const entries = newerFromSse.length > 0
+      ? mergeTranscriptEntries(reconciledIncoming, newerFromSse, 'upsert')
+      : reconciledIncoming;
+    return { entries, nextBeforeSeq: incomingNextBeforeSeq };
   }
+  const olderPrefix = prevEntries.filter((e) => {
+    if (e.id && incomingIds.has(e.id)) return false;
+    if (e.seq !== undefined && incomingFirst.seq !== undefined) return e.seq < incomingFirst.seq;
+    if (e.timestampMs !== undefined && incomingFirst.timestampMs !== undefined) return e.timestampMs < incomingFirst.timestampMs;
+    return false;
+  });
   return {
-    entries: mergeTranscriptEntries([...prevEntries], incomingTail, 'upsert'),
+    entries: mergeTranscriptEntries([...olderPrefix, ...newerFromSse], reconciledIncoming, 'upsert'),
     nextBeforeSeq: prevNextBeforeSeq ?? incomingNextBeforeSeq,
   };
 }
@@ -945,10 +998,39 @@ export function syncRosterFromEntriesTail(
   }
 }
 
-const TAIL_PERSIST_DEBOUNCE_MS = 1500;
+const TAIL_PERSIST_FALLBACK_MS = 600;
 const tailPersistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const tailPersistIdleIds = new Map<string, number>();
 const pendingTailPersistAgents = new Set<string>();
 let tailPersistLifecycleBound = false;
+
+function cancelTailPersistSchedule(agentId?: string): void {
+  const cancelIdle =
+    typeof window !== 'undefined' && 'cancelIdleCallback' in window
+      ? (window as Window & { cancelIdleCallback: (id: number) => void }).cancelIdleCallback
+      : null;
+  if (agentId) {
+    const t = tailPersistTimers.get(agentId);
+    if (t) {
+      clearTimeout(t);
+      tailPersistTimers.delete(agentId);
+    }
+    const idleId = tailPersistIdleIds.get(agentId);
+    if (idleId !== undefined) {
+      cancelIdle?.(idleId);
+      tailPersistIdleIds.delete(agentId);
+    }
+    return;
+  }
+  for (const t of tailPersistTimers.values()) {
+    clearTimeout(t);
+  }
+  tailPersistTimers.clear();
+  for (const idleId of tailPersistIdleIds.values()) {
+    cancelIdle?.(idleId);
+  }
+  tailPersistIdleIds.clear();
+}
 
 function writeTranscriptTailNow(agentId: string): void {
   const cache = useSessionStore.getState().cache;
@@ -958,13 +1040,49 @@ function writeTranscriptTailNow(agentId: string): void {
   }
 }
 
+let transcriptMutationSeq = 0;
+const entryRevByAgent = new Map<string, Map<string, number>>();
+const removedRevByAgent = new Map<string, Map<string, number>>();
+
+function bumpEntryRev(agentId: string, entryId: string): void {
+  if (!agentId || !entryId) return;
+  const rev = ++transcriptMutationSeq;
+  let map = entryRevByAgent.get(agentId);
+  if (!map) {
+    map = new Map();
+    entryRevByAgent.set(agentId, map);
+  }
+  map.delete(entryId);
+  map.set(entryId, rev);
+  if (map.size > 512) {
+    map.delete(map.keys().next().value!);
+  }
+  removedRevByAgent.get(agentId)?.delete(entryId);
+}
+
+function bumpRemovedRev(agentId: string, entryIds: readonly string[]): void {
+  if (!agentId || entryIds.length === 0) return;
+  const rev = ++transcriptMutationSeq;
+  let map = removedRevByAgent.get(agentId);
+  if (!map) {
+    map = new Map();
+    removedRevByAgent.set(agentId, map);
+  }
+  for (const id of entryIds) {
+    if (!id) continue;
+    map.delete(id);
+    map.set(id, rev);
+    if (map.size > 256) {
+      map.delete(map.keys().next().value!);
+    }
+    entryRevByAgent.get(agentId)?.delete(id);
+  }
+}
+
 export function resetChatRuntime(): void {
   deltaBuffer = [];
   streamFlushPacer.reset();
-  for (const t of tailPersistTimers.values()) {
-    clearTimeout(t);
-  }
-  tailPersistTimers.clear();
+  cancelTailPersistSchedule();
   pendingTailPersistAgents.clear();
   for (const k of Object.keys(draftTimers)) {
     clearTimeout(draftTimers[k]);
@@ -976,25 +1094,22 @@ export function resetChatRuntime(): void {
   }
   openChatSeqByAgent.clear();
   openWindowInFlightByAgent.clear();
+  openWindowStartRevByAgent.clear();
   lastPrefetchedAtByAgent.clear();
+  transcriptMutationSeq = 0;
+  entryRevByAgent.clear();
+  removedRevByAgent.clear();
 }
 
 export function flushPendingTranscriptTailPersist(agentId?: string): void {
   if (agentId) {
-    const t = tailPersistTimers.get(agentId);
-    if (t) {
-      clearTimeout(t);
-      tailPersistTimers.delete(agentId);
-    }
+    cancelTailPersistSchedule(agentId);
     if (pendingTailPersistAgents.delete(agentId)) {
       writeTranscriptTailNow(agentId);
     }
     return;
   }
-  for (const t of tailPersistTimers.values()) {
-    clearTimeout(t);
-  }
-  tailPersistTimers.clear();
+  cancelTailPersistSchedule();
   for (const aid of pendingTailPersistAgents) {
     writeTranscriptTailNow(aid);
   }
@@ -1014,17 +1129,24 @@ function scheduleTranscriptTailPersist(agentId: string): void {
       }
     });
   }
-  const existing = tailPersistTimers.get(agentId);
-  if (existing) clearTimeout(existing);
-  tailPersistTimers.set(
-    agentId,
-    setTimeout(() => {
-      tailPersistTimers.delete(agentId);
-      if (pendingTailPersistAgents.delete(agentId)) {
-        writeTranscriptTailNow(agentId);
+  cancelTailPersistSchedule(agentId);
+  const runPersist = () => {
+    tailPersistTimers.delete(agentId);
+    tailPersistIdleIds.delete(agentId);
+    if (pendingTailPersistAgents.delete(agentId)) {
+      writeTranscriptTailNow(agentId);
+    }
+  };
+  if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+    const idleId = (
+      window as Window & {
+        requestIdleCallback: (cb: () => void, opts?: { timeout?: number }) => number;
       }
-    }, TAIL_PERSIST_DEBOUNCE_MS),
-  );
+    ).requestIdleCallback(runPersist, { timeout: 2000 });
+    tailPersistIdleIds.set(agentId, idleId);
+  } else {
+    tailPersistTimers.set(agentId, setTimeout(runPersist, TAIL_PERSIST_FALLBACK_MS));
+  }
 }
 
 function flushDeltaBuffer(): void {
@@ -1147,6 +1269,7 @@ const openWindowInFlightByAgent = new Map<
   string,
   Promise<Awaited<ReturnType<typeof api.openAgentWindowed>>>
 >();
+const openWindowStartRevByAgent = new Map<string, number>();
 const lastPrefetchedAtByAgent = new Map<string, number>();
 const PREFETCH_FRESHNESS_MS = 15_000;
 const OPEN_SKIP_DUPLICATE_MS = 1_500;
@@ -1492,23 +1615,32 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     s.primeFromCache(agentId);
 
+    const fetchStartRev = transcriptMutationSeq;
     const req = api.getAgentTranscriptWindow({ id: agentId, limit: 80 });
     openWindowInFlightByAgent.set(agentId, req);
+    openWindowStartRevByAgent.set(agentId, fetchStartRev);
     set((cur) => ({
       openingWindowByAgent: { ...cur.openingWindowByAgent, [agentId]: true },
     }));
     try {
       const res = await req;
+      flushDeltaBuffer();
       const entries = normaliseTranscript(res.entries);
-      useSessionStore.getState().cache?.writeTranscriptTail(agentId, entries);
       lastPrefetchedAtByAgent.set(agentId, Date.now());
+      let mergedForCache: TolerantTranscriptEntry[] = entries;
       set((cur) => {
         const mergedWin = mergeWindowWithLoadedHistory(
           cur.entriesByAgent[agentId],
           entries,
           cur.nextBeforeSeqByAgent[agentId],
           res.nextBeforeSeq ?? null,
+          {
+            fetchStartRev,
+            entryRevs: entryRevByAgent.get(agentId),
+            removedRevs: removedRevByAgent.get(agentId),
+          },
         );
+        mergedForCache = mergedWin.entries;
         const unchanged = areTranscriptEntriesEquivalent(cur.entriesByAgent[agentId], mergedWin.entries);
         const nextBefore = mergedWin.nextBeforeSeq;
         if (
@@ -1530,11 +1662,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
               : { ...cur.loadingInitialByAgent, [agentId]: false },
         };
       });
+      useSessionStore.getState().cache?.writeTranscriptTail(agentId, mergedForCache);
     } catch {
       // Best-effort prefetch — ignore transient network errors.
     } finally {
       if (openWindowInFlightByAgent.get(agentId) === req) {
         openWindowInFlightByAgent.delete(agentId);
+        openWindowStartRevByAgent.delete(agentId);
         set((cur) => ({
           openingWindowByAgent: { ...cur.openingWindowByAgent, [agentId]: false },
         }));
@@ -1589,16 +1723,21 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
       let entries: TolerantTranscriptEntry[];
       let nextBeforeSeq: number | null = get().nextBeforeSeqByAgent[agentId] ?? null;
+      let fetchStartRev = transcriptMutationSeq;
 
       if (justPrefetched) {
         entries = get().entriesByAgent[agentId] ?? [];
       } else {
         const existingInFlight = openWindowInFlightByAgent.get(agentId);
+        fetchStartRev = existingInFlight
+          ? (openWindowStartRevByAgent.get(agentId) ?? transcriptMutationSeq)
+          : transcriptMutationSeq;
         const req =
           existingInFlight ??
           api.openAgentWindowed({ id: agentId, limit: 80 });
         if (!existingInFlight) {
           openWindowInFlightByAgent.set(agentId, req);
+          openWindowStartRevByAgent.set(agentId, fetchStartRev);
         }
         set((cur) => ({
           openingWindowByAgent: cur.openingWindowByAgent[agentId]
@@ -1608,12 +1747,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
         try {
           const res = await req;
           if (openChatSeqByAgent.get(agentId) !== reqSeq) return;
+          flushDeltaBuffer();
           entries = normaliseTranscript(res.entries);
           nextBeforeSeq = res.nextBeforeSeq ?? null;
           lastPrefetchedAtByAgent.set(agentId, Date.now());
         } finally {
           if (openWindowInFlightByAgent.get(agentId) === req) {
             openWindowInFlightByAgent.delete(agentId);
+            openWindowStartRevByAgent.delete(agentId);
           }
           if (openChatSeqByAgent.get(agentId) === reqSeq || openWindowInFlightByAgent.get(agentId) === req) {
             set((cur) => ({
@@ -1638,16 +1779,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
         dividerId = firstNewBot?.id ?? null;
       }
 
-      if (!justPrefetched) {
-        cache?.writeTranscriptTail(agentId, entries);
-      }
+      let mergedForCache = entries;
       set((s) => {
         const mergedWin = mergeWindowWithLoadedHistory(
           s.entriesByAgent[agentId],
           entries,
           s.nextBeforeSeqByAgent[agentId],
           nextBeforeSeq,
+          justPrefetched
+            ? undefined
+            : {
+                fetchStartRev,
+                entryRevs: entryRevByAgent.get(agentId),
+                removedRevs: removedRevByAgent.get(agentId),
+              },
         );
+        mergedForCache = mergedWin.entries;
         const unchanged = areTranscriptEntriesEquivalent(s.entriesByAgent[agentId], mergedWin.entries);
         return {
           entriesByAgent: unchanged ? s.entriesByAgent : { ...s.entriesByAgent, [agentId]: mergedWin.entries },
@@ -1665,6 +1812,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
               : { ...s.unreadDividerEntryIdByAgent, [agentId]: dividerId },
         };
       });
+      if (!justPrefetched) {
+        cache?.writeTranscriptTail(agentId, mergedForCache);
+      }
 
       // Defer best-effort cross-device draft fetch so transcript paint finishes first
       const localNow = get().draftByAgent[agentId]?.text?.trim() ?? '';
@@ -1736,19 +1886,27 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   refreshTail: async (agentId) => {
     try {
+      const fetchStartRev = transcriptMutationSeq;
       const res = await api.getAgentTranscriptWindow({
         id: agentId,
         limit: 80,
       });
+      flushDeltaBuffer();
       const entries = normaliseTranscript(res.entries);
-      useSessionStore.getState().cache?.writeTranscriptTail(agentId, entries);
+      let mergedForCache = entries;
       set((s) => {
         const mergedWin = mergeWindowWithLoadedHistory(
           s.entriesByAgent[agentId],
           entries,
           s.nextBeforeSeqByAgent[agentId],
           res.nextBeforeSeq ?? null,
+          {
+            fetchStartRev,
+            entryRevs: entryRevByAgent.get(agentId),
+            removedRevs: removedRevByAgent.get(agentId),
+          },
         );
+        mergedForCache = mergedWin.entries;
         const unchanged = areTranscriptEntriesEquivalent(s.entriesByAgent[agentId], mergedWin.entries);
         const nextBefore = mergedWin.nextBeforeSeq;
         if (unchanged && s.nextBeforeSeqByAgent[agentId] === nextBefore) return s;
@@ -1760,8 +1918,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
               : { ...s.nextBeforeSeqByAgent, [agentId]: nextBefore },
         };
       });
+      useSessionStore.getState().cache?.writeTranscriptTail(agentId, mergedForCache);
       const isSelected = useRosterStore.getState().selectedAgentId === agentId;
-      syncRosterFromEntriesTail(agentId, entries, isSelected);
+      syncRosterFromEntriesTail(agentId, mergedForCache, isSelected);
     } catch {
       // ignore offline
     }
@@ -1804,6 +1963,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   applyTranscriptSnapshot: (agentId, rawEntries) => {
+    flushDeltaBuffer();
     const entries = normaliseTranscript(rawEntries).filter(
       (e) => !HIDDEN_TRANSCRIPT_KINDS.has(e.kind as string),
     );
@@ -1828,6 +1988,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   applyTranscriptRemoved: (agentId, entryIds) => {
+    flushDeltaBuffer();
+    bumpRemovedRev(agentId, entryIds);
     const removeSet = new Set(entryIds);
     set((s) => {
       const current = s.entriesByAgent[agentId] ?? [];
@@ -1840,6 +2002,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   queueStreamingEntry: (agentId, type, entry) => {
+    if (entry.id) bumpEntryRev(agentId, entry.id);
     deltaBuffer.push({ kind: 'transcript', agentId, type, entry });
     streamFlushPacer.schedule(flushDeltaBuffer);
   },
@@ -2207,6 +2370,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   deleteSelected: async (agentId) => {
     const ids = get().selectedEntryIds;
     if (ids.length === 0) return;
+    flushDeltaBuffer();
+    bumpRemovedRev(agentId, ids);
     const prev = get().entriesByAgent[agentId] ?? [];
     const idSet = new Set(ids);
 
@@ -2230,6 +2395,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }));
     } catch (err) {
       // Rollback on error (UX_SPEC §4.7)
+      for (const id of ids) bumpEntryRev(agentId, id);
       set((s) => ({
         entriesByAgent: { ...s.entriesByAgent, [agentId]: prev },
       }));
@@ -2240,6 +2406,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   deleteSingleEntry: async (agentId, entryId) => {
+    flushDeltaBuffer();
+    bumpRemovedRev(agentId, [entryId]);
     const prev = get().entriesByAgent[agentId] ?? [];
     set((s) => ({
       entriesByAgent: {
@@ -2250,6 +2418,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       await api.deleteMessages(agentId, [entryId]);
     } catch (err) {
+      bumpEntryRev(agentId, entryId);
       set((s) => ({
         entriesByAgent: { ...s.entriesByAgent, [agentId]: prev },
       }));
@@ -2269,6 +2438,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set((s) => ({
       entriesByAgent: { ...s.entriesByAgent, [agentId]: apply(s.entriesByAgent[agentId] ?? []) },
     }));
+    bumpEntryRev(agentId, entryId);
     useSessionStore.getState().cache?.writeTranscriptTail(agentId, get().entriesByAgent[agentId] ?? []);
     try {
       const res = await api.reactToMessage(agentId, entryId, emoji);
@@ -2285,12 +2455,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
             ),
           },
         }));
+        bumpEntryRev(agentId, entryId);
       }
     } catch (err) {
       // revert by toggling again (idempotent inverse), leaving other concurrent edits intact
       set((s) => ({
         entriesByAgent: { ...s.entriesByAgent, [agentId]: apply(s.entriesByAgent[agentId] ?? []) },
       }));
+      bumpEntryRev(agentId, entryId);
       useUiStore
         .getState()
         .pushToast(err instanceof Error ? err.message : 'Reaction failed', 'danger');

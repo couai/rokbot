@@ -378,7 +378,7 @@ export async function execMemoryPlanTool(
 
   if (toolName === 'ToolSearch') {
     const allPermitted = runner.getToolsForAgent(agentId, {
-      conversationAgentId: convId, userId, modelSupportsVision: opts?.modelSupportsVision,
+      conversationAgentId: convId, userId, modelSupportsVision: opts?.modelSupportsVision, proactiveTurn: opts?.proactiveTurn,
     });
     const searchable = allPermitted.filter(t =>
       !opts?.excludedTools?.has(t.name) &&

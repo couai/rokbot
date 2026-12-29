@@ -22,8 +22,13 @@ const MIME_TO_EXT: Record<string, string> = {
   'audio/webm': 'webm',
   'video/webm': 'webm',
   'audio/ogg': 'ogg',
+  'audio/opus': 'opus',
+  'audio/3gpp': '3gp',
+  'audio/3gpp2': '3g2',
+  'audio/amr': 'amr',
   'audio/flac': 'flac',
   'audio/aac': 'aac',
+  'audio/x-aac': 'aac',
 };
 
 export function cleanSttTranscript(text: unknown): string {

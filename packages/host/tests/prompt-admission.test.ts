@@ -173,4 +173,33 @@ describe('atomic prompt admission', () => {
     expect(server.db.getTranscriptTail('main').entries.map((e) => e.id)).toEqual(['prior']);
     expect(server.kernel.pendingWorkLedger.listLiveWork()).toEqual([]);
   });
+
+  it('publishes transcript appended events before agent-upserted on prompt admission', async () => {
+    const events: string[] = [];
+    const publishSpy = vi.spyOn(server.bus, 'publish').mockImplementation(function (this: typeof server.bus, channel, payload, opts) {
+      if (channel === 'transcript' && (payload as { type?: string })?.type === 'appended') {
+        events.push('transcript:appended');
+      } else if (channel === 'agent-upserted') {
+        events.push('agent-upserted');
+      }
+      return Object.getPrototypeOf(this).publish.call(this, channel, payload, opts);
+    });
+    const attPath = path.join(dataDir, 'order.txt');
+    fs.writeFileSync(attPath, 'hello');
+    server.kernel.sendPrompt({
+      agentId: 'main',
+      userId,
+      clientNonce: 'order-check',
+      prompt: 'ordered prompt',
+      attachmentPaths: [attPath],
+    });
+    const firstUpsertIdx = events.indexOf('agent-upserted');
+    const transcriptIndices = events
+      .map((name, idx) => (name === 'transcript:appended' ? idx : -1))
+      .filter((idx) => idx >= 0);
+    expect(transcriptIndices.length).toBeGreaterThanOrEqual(2);
+    expect(firstUpsertIdx).toBeGreaterThan(Math.max(transcriptIndices[0]!, transcriptIndices[1]!));
+    publishSpy.mockRestore();
+    await server.kernel.drainAgent('main');
+  });
 });

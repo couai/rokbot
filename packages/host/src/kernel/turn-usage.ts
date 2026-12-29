@@ -35,6 +35,9 @@ export function addUsage(agg: Usage, usage: Usage) {
   agg.cacheRead = (agg.cacheRead ?? 0) + (usage.cacheRead ?? 0);
   agg.cacheWrite = (agg.cacheWrite ?? 0) + (usage.cacheWrite ?? 0);
   agg.reasoning = (agg.reasoning ?? 0) + (usage.reasoning ?? 0);
+  if (typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd) && usage.costUsd >= 0) {
+    agg.costUsd = (agg.costUsd ?? 0) + usage.costUsd;
+  }
 }
 
 /** Usage can arrive before a stream fails. Only a live, completed sample commits its prefix. */
@@ -50,12 +53,13 @@ export function createStepUsage(deps: StepUsageDeps, params: {
   stepCompactionSeq: number;
   offeredTools: ToolSpec[];
   prefixCacheKey: string;
+  ephemeralTailHash?: string;
   plan: ContextPlan;
   agg: Usage;
 }) {
   const {
     convId, userId, requestId, botId, stepIndex, stepStartMs, stepScenario,
-    stepEffortOverride, stepCompactionSeq, offeredTools, prefixCacheKey, plan, agg,
+    stepEffortOverride, stepCompactionSeq, offeredTools, prefixCacheKey, ephemeralTailHash, plan, agg,
   } = params;
   const toolsDigest = messageDigest(sortToolsDeterministically(offeredTools, 'session'));
   // A fallback can select a different image budget. Hash the final snapshot
@@ -79,18 +83,24 @@ export function createStepUsage(deps: StepUsageDeps, params: {
   let sawUsage = false;
 
   function persist(candidate: StepCandidate, usage: Usage, stepFirstTokenMs: number | null) {
-    const stepCostUsd = computeUsageCostUsd(
-      {
-        inputTokens: usage.input,
-        outputTokens: usage.output,
-        cachedTokens: usage.cacheRead,
-        cacheWriteTokens: usage.cacheWrite,
-      },
-      deps.router.getPricingForModel(candidate.model, {
-        providerId: candidate.providerId,
-        profileId: candidate.profileId,
-      }),
-    );
+    const providerCostUsd =
+      typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd) && usage.costUsd >= 0
+        ? usage.costUsd
+        : null;
+    const stepCostUsd =
+      providerCostUsd ??
+      computeUsageCostUsd(
+        {
+          inputTokens: usage.input,
+          outputTokens: usage.output,
+          cachedTokens: usage.cacheRead,
+          cacheWriteTokens: usage.cacheWrite,
+        },
+        deps.router.getPricingForModel(candidate.model, {
+          providerId: candidate.providerId,
+          profileId: candidate.profileId,
+        }),
+      );
     deps.db.recordUsage({
       userId,
       agentId: convId,
@@ -122,7 +132,7 @@ export function createStepUsage(deps: StepUsageDeps, params: {
     const cacheBreakReason: PrefixBreakReason =
       expectedCacheStatus !== 'warm-append'
         ? expectedCacheStatus
-        : usage.input >= 8_192 && hitRatio < 0.5
+        : usage.input >= 4_096 && hitRatio < 0.5
           ? 'provider-evicted-or-cold'
           : null;
     if (cacheBreakReason === 'provider-evicted-or-cold') {
@@ -157,9 +167,22 @@ export function createStepUsage(deps: StepUsageDeps, params: {
       model: candidate.model,
       providerId: candidate.providerId,
     };
-    deps.setSentPrefixState(prefixCacheKey, sentState);
     const sentFingerprint = requestFingerprint(candidate);
-    deps.setLastRequestFingerprint(prefixCacheKey, sentFingerprint);
+    const cut = ephemeralTailHash ? sentState.sourceHashes.lastIndexOf(ephemeralTailHash) : -1;
+    if (cut >= 1) {
+      deps.setSentPrefixState(prefixCacheKey, {
+        ...sentState,
+        messages: sentState.messages.slice(0, cut),
+        sourceHashes: sentState.sourceHashes.slice(0, cut),
+      });
+      deps.setLastRequestFingerprint(prefixCacheKey, {
+        ...sentFingerprint,
+        messageDigests: sentFingerprint.messageDigests.slice(0, cut),
+      });
+    } else {
+      deps.setSentPrefixState(prefixCacheKey, sentState);
+      deps.setLastRequestFingerprint(prefixCacheKey, sentFingerprint);
+    }
     deps.contextCacheTracker.record(
       { scope: `${candidate.providerId}\n${candidate.model}`, prefixDigests: sentFingerprint.messageDigests },
       stepCacheReadTokens,

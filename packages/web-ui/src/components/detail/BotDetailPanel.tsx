@@ -234,7 +234,10 @@ async function fileToResizedPngBase64(file: File, targetSize = 256): Promise<str
   }
 }
 
-export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) => {
+const BotDetailPanelInner: React.FC<{ isCompact?: boolean; isVisible?: boolean }> = ({
+  isCompact = false,
+  isVisible = true,
+}) => {
   const lang = useSessionStore((s) => s.lang);
   const modelSummary = useSessionStore((s) => s.modelSummary);
   const loadModelSummary = useSessionStore((s) => s.loadModelSummary);
@@ -518,10 +521,12 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
     lastActivityAtMs: number;
     entryCount: number;
   }>({ agentId: null, wasRunning: false, lastActivityAtMs: 0, entryCount: 0 });
+  const pendingLiveRefreshRef = useRef(false);
 
   useEffect(() => {
     if (!agentId || isGroup) {
       liveRefreshRef.current = { agentId: null, wasRunning: false, lastActivityAtMs: 0, entryCount: 0 };
+      pendingLiveRefreshRef.current = false;
       return;
     }
     const isRunning = Boolean(agent?.isRunning);
@@ -534,6 +539,7 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
         lastActivityAtMs: lastActivity,
         entryCount: chatEntriesCount,
       };
+      pendingLiveRefreshRef.current = false;
       return;
     }
     const finishedRun = prev.wasRunning && !isRunning;
@@ -545,7 +551,13 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
       lastActivityAtMs: Math.max(prev.lastActivityAtMs, lastActivity),
       entryCount: Math.max(prev.entryCount, chatEntriesCount),
     };
-    if (!finishedRun && !advancedActivity && !grewEntries) return;
+    const shouldRefresh = finishedRun || advancedActivity || grewEntries || pendingLiveRefreshRef.current;
+    if (!shouldRefresh) return;
+    if (!isVisible) {
+      pendingLiveRefreshRef.current = true;
+      return;
+    }
+    pendingLiveRefreshRef.current = false;
 
     let cancelled = false;
     const timer = window.setTimeout(() => {
@@ -566,7 +578,7 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [agentId, isGroup, agent?.isRunning, agent?.lastActivityAtMs, chatEntriesCount, usageRange, loadContext]);
+  }, [agentId, isGroup, isVisible, agent?.isRunning, agent?.lastActivityAtMs, chatEntriesCount, usageRange, loadContext]);
 
   useEffect(() => {
     if (!agentId) return;
@@ -3597,3 +3609,6 @@ export const BotDetailPanel: React.FC<{ isCompact?: boolean }> = ({ isCompact = 
     </aside>
   );
 };
+
+export const BotDetailPanel = React.memo(BotDetailPanelInner);
+BotDetailPanel.displayName = 'BotDetailPanel';

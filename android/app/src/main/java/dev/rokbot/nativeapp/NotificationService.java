@@ -31,6 +31,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.provider.Settings;
 import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -99,6 +100,7 @@ public class NotificationService extends Service {
     private final Object mLock = new Object();
     private volatile boolean mDestroyed = false;
     private volatile long mRunToken = 0L;
+    private volatile boolean mDesiredForeground = false;
     private volatile boolean mLastForegroundSent = false;
     private volatile Closeable mActiveStream;
     private Thread mWorker;
@@ -240,6 +242,24 @@ public class NotificationService extends Service {
 
     private static void deleteLegacyChannels(NotificationManager nm, String activeMsgId, String activeAttId) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || nm == null) return;
+        List<NotificationChannel> existing = null;
+        boolean queried = false;
+        try {
+            existing = nm.getNotificationChannels();
+            queried = true;
+        } catch (Throwable ignored) {}
+
+        if (queried && existing != null) {
+            for (NotificationChannel ch : existing) {
+                if (ch == null) continue;
+                String id = ch.getId();
+                if (isStaleManagedChannel(id, activeMsgId, activeAttId)) {
+                    try { nm.deleteNotificationChannel(id); } catch (Throwable ignored) {}
+                }
+            }
+            return;
+        }
+
         String[] legacyStatic = {
             CHANNEL_MESSAGES,
             CHANNEL_ATTENTION,
@@ -267,18 +287,52 @@ public class NotificationService extends Service {
                 }
             }
         }
+    }
+
+    public static boolean isMessageChannelAlerting(Context context) {
+        if (context == null) return false;
         try {
-            List<NotificationChannel> existing = nm.getNotificationChannels();
-            if (existing != null) {
-                for (NotificationChannel ch : existing) {
-                    if (ch == null) continue;
-                    String id = ch.getId();
-                    if (isStaleManagedChannel(id, activeMsgId, activeAttId)) {
-                        try { nm.deleteNotificationChannel(id); } catch (Throwable ignored) {}
-                    }
-                }
+            NotificationManager nm = context.getSystemService(NotificationManager.class);
+            if (nm == null) return false;
+            if (!nm.areNotificationsEnabled()) return false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                String id = activeChannelId(context, false);
+                NotificationChannel ch = nm.getNotificationChannel(id);
+                if (ch == null) return true;
+                return ch.getImportance() >= NotificationManager.IMPORTANCE_HIGH;
             }
-        } catch (Throwable ignored) {}
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static void openMessageChannelSettings(Context context) {
+        if (context == null) return;
+        Intent intent;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            intent = new Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, context.getPackageName())
+                .putExtra(Settings.EXTRA_CHANNEL_ID, activeChannelId(context, false));
+        } else {
+            intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, context.getPackageName());
+        }
+        if (!(context instanceof android.app.Activity)) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        }
+        try {
+            context.startActivity(intent);
+        } catch (Throwable ignored) {
+            try {
+                Intent fallback = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, context.getPackageName());
+                if (!(context instanceof android.app.Activity)) {
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                }
+                context.startActivity(fallback);
+            } catch (Throwable ignored2) {}
+        }
     }
 
     public static void createChannels(Context context) {
@@ -303,6 +357,8 @@ public class NotificationService extends Service {
                 Localize.t(context, "RokBot 消息", "RokBot Messages"),
                 NotificationManager.IMPORTANCE_HIGH);
             msgChannel.setDescription(Localize.t(context, "接收 Bot 回复与任务完成通知", "Incoming Bot messages and task completion notifications"));
+            msgChannel.enableVibration(true);
+            msgChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
             if (playSound && soundUri != null) {
                 msgChannel.setSound(soundUri, audioAttrs);
             } else if (!playSound) {
@@ -314,6 +370,8 @@ public class NotificationService extends Service {
                 Localize.t(context, "RokBot 需要确认", "RokBot Attention"),
                 NotificationManager.IMPORTANCE_HIGH);
             attentionChannel.setDescription(Localize.t(context, "需要您立即确认的审批与提醒", "Approvals and alerts requiring immediate attention"));
+            attentionChannel.enableVibration(true);
+            attentionChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
             if (playSound && soundUri != null) {
                 attentionChannel.setSound(soundUri, audioAttrs);
             } else if (!playSound) {
@@ -327,7 +385,6 @@ public class NotificationService extends Service {
             svcChannel.setDescription(Localize.t(context, "保持与 Host 的后台实时通知连接", "Keeps background notification stream connected to your Host"));
             svcChannel.setShowBadge(false);
 
-            try { nm.deleteNotificationChannel("voice_call"); } catch (Throwable ignored) {}
             NotificationChannel voiceCallChannel = new NotificationChannel(
                 CHANNEL_VOICE_CALL,
                 Localize.t(context, "RokBot 语音通话", "RokBot Voice Call"),
@@ -395,6 +452,19 @@ public class NotificationService extends Service {
         }
     }
 
+    public static boolean isRunning() {
+        NotificationService svc = sActiveService;
+        return svc != null && !svc.mDestroyed && svc.isWorkerAlive();
+    }
+
+    static boolean shouldRestartForForegroundChange(
+            boolean lastDesiredForeground,
+            boolean lastSentForeground,
+            boolean targetForeground,
+            boolean workerAlive) {
+        return !workerAlive || lastDesiredForeground != targetForeground || lastSentForeground != targetForeground;
+    }
+
     public static void syncFromBoot(Context context, boolean fromBoot) {
         syncFromBoot(context, fromBoot, null);
     }
@@ -404,19 +474,16 @@ public class NotificationService extends Service {
             if (onComplete != null) onComplete.run();
             return;
         }
-        if (fromBoot && Build.VERSION.SDK_INT >= 35) {
-            // Android 15+ prohibits starting FOREGROUND_SERVICE_TYPE_DATA_SYNC from BOOT_COMPLETED.
-            if (Storage.isPaired(context)) {
-                PushManager.getInstance(context).syncDeviceAsync(AppContextHolder.isForeground(), true, onComplete);
-            } else if (onComplete != null) {
-                onComplete.run();
-            }
-            return;
-        }
+        // FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING is permitted from BOOT_COMPLETED on Android 15+.
+        boolean handedOff = false;
         try {
             sync(context, false);
+            if (fromBoot && Storage.isPaired(context)) {
+                PushManager.getInstance(context).syncDeviceAsync(AppContextHolder.isForeground(), true, onComplete);
+                handedOff = true;
+            }
         } finally {
-            if (onComplete != null) onComplete.run();
+            if (!handedOff && onComplete != null) onComplete.run();
         }
     }
 
@@ -436,11 +503,9 @@ public class NotificationService extends Service {
             stopForegroundPresenceStream();
             NotificationService svc = sActiveService;
             if (svc != null) {
-                if (svc.mLastForegroundSent != fg) {
-                    forceRestart = true;
-                }
-                if (forceRestart || !svc.isWorkerAlive()) {
-                    svc.startOrRestartWorker(forceRestart);
+                if (forceRestart || shouldRestartForForegroundChange(
+                        svc.mDesiredForeground, svc.mLastForegroundSent, fg, svc.isWorkerAlive())) {
+                    svc.startOrRestartWorker(forceRestart, fg);
                 }
                 return;
             }
@@ -482,8 +547,9 @@ public class NotificationService extends Service {
             stopForegroundPresenceStream();
             NotificationService svc = sActiveService;
             if (svc != null) {
-                if (svc.mLastForegroundSent != foreground) {
-                    svc.reconnectNow();
+                if (shouldRestartForForegroundChange(
+                        svc.mDesiredForeground, svc.mLastForegroundSent, foreground, svc.isWorkerAlive())) {
+                    svc.startOrRestartWorker(true, foreground);
                 }
             } else {
                 sync(appCtx, foreground);
@@ -553,6 +619,7 @@ public class NotificationService extends Service {
             String deviceId = Storage.getDeviceId(appCtx);
             if (token == null || deviceId == null) break;
 
+            final Closeable[] myStream = new Closeable[1];
             try {
                 if (Storage.getNotificationCursor(appCtx) == null) {
                     JSONArray history = HostApiClient.getNotifications(appCtx);
@@ -568,15 +635,22 @@ public class NotificationService extends Service {
                         new HostApiClient.SseListener() {
                             @Override
                             public void onOpening(Closeable stream) {
-                                if (myToken != sPresenceToken) {
-                                    closeStreamAsync(stream);
-                                    return;
+                                synchronized (sPresenceLock) {
+                                    if (myToken != sPresenceToken) {
+                                        closeStreamAsync(stream);
+                                        return;
+                                    }
+                                    myStream[0] = stream;
+                                    sPresenceStream = stream;
                                 }
-                                sPresenceStream = stream;
                             }
 
                             @Override
-                            public void onConnected() {}
+                            public void onConnected() {
+                                if (!AppContextHolder.isForeground() || myToken != sPresenceToken) {
+                                    closeStreamAsync(myStream[0]);
+                                }
+                            }
 
                             @Override
                             public void onEvent(String id, String event, String data) {
@@ -588,14 +662,17 @@ public class NotificationService extends Service {
                             }
                         }
                 );
-                sPresenceStream = null;
                 failures = 0;
             } catch (HostApiClient.ApiException apiEx) {
-                sPresenceStream = null;
                 if (apiEx.statusCode == 401) break;
             } catch (Throwable ignored) {
-                sPresenceStream = null;
                 if (myToken != sPresenceToken) break;
+            } finally {
+                synchronized (sPresenceLock) {
+                    if (myStream[0] != null && sPresenceStream == myStream[0]) {
+                        sPresenceStream = null;
+                    }
+                }
             }
 
             if (myToken != sPresenceToken || !AppContextHolder.isForeground()
@@ -807,10 +884,17 @@ public class NotificationService extends Service {
     }
 
     public static void showNotification(Context context, JSONObject item) {
-        createChannels(context);
         String agentId = UiChrome.jsonStr(item, "agentId", "agent-default");
         if (agentId.isEmpty()) agentId = "agent-default";
         boolean attention = "attention".equalsIgnoreCase(UiChrome.jsonStr(item, "type"));
+        String channel = activeChannelId(context, attention);
+        NotificationManager nm = context.getSystemService(NotificationManager.class);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+                || nm == null
+                || nm.getNotificationChannel(channel) == null) {
+            createChannels(context);
+            nm = context.getSystemService(NotificationManager.class);
+        }
         String title = UiChrome.jsonStr(item, "title", "RokBot");
         if (title.isEmpty()) title = "RokBot";
         String body = UiChrome.jsonStr(item, "body");
@@ -818,8 +902,7 @@ public class NotificationService extends Service {
         String deepLink = UiChrome.jsonStr(item, "deepLink", defaultDeepLink);
         if (deepLink.isEmpty()
                 || (!deepLink.startsWith("rokbot://")
-                    && !deepLink.startsWith("rokbot-local://")
-                    && !deepLink.startsWith("rokbot://"))) {
+                    && !deepLink.startsWith("rokbot-local://"))) {
             deepLink = defaultDeepLink;
         }
 
@@ -834,7 +917,6 @@ public class NotificationService extends Service {
             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
         );
 
-        String channel = activeChannelId(context, attention);
         Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
             ? new Notification.Builder(context, channel)
             : new Notification.Builder(context);
@@ -846,6 +928,8 @@ public class NotificationService extends Service {
             } else {
                 builder.setSound(null);
             }
+            builder.setPriority(Notification.PRIORITY_HIGH);
+            builder.setDefaults(Notification.DEFAULT_VIBRATE);
         }
 
         applySmallIcon(context, builder);
@@ -855,13 +939,18 @@ public class NotificationService extends Service {
             .setStyle(new Notification.BigTextStyle().bigText(body))
             .setContentIntent(pi)
             .setAutoCancel(true)
+            .setOnlyAlertOnce(false)
+            .setShowWhen(true)
+            .setWhen(System.currentTimeMillis())
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setCategory(Notification.CATEGORY_MESSAGE);
 
         try {
-            NotificationManager nm = context.getSystemService(NotificationManager.class);
             if (nm != null) nm.notify(idFor(agentId), builder.build());
         } catch (SecurityException se) {
             Log.w(TAG, "POST_NOTIFICATIONS permission missing");
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to post notification for " + agentId + ": " + t.getMessage());
         }
     }
 
@@ -981,6 +1070,14 @@ public class NotificationService extends Service {
         createChannels(this);
     }
 
+    private void startForegroundCompat(Notification fg) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(ID_CONNECTION, fg, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
+        } else {
+            startForeground(ID_CONNECTION, fg);
+        }
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         createChannels(this);
@@ -988,11 +1085,7 @@ public class NotificationService extends Service {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 try {
                     Notification fg = buildConnectionNotification(false);
-                    if (Build.VERSION.SDK_INT >= 29) {
-                        startForeground(ID_CONNECTION, fg, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-                    } else {
-                        startForeground(ID_CONNECTION, fg);
-                    }
+                    startForegroundCompat(fg);
                     stopForeground(true);
                 } catch (Throwable ignored) {}
             }
@@ -1011,26 +1104,26 @@ public class NotificationService extends Service {
             stopSelf(startId);
             return START_NOT_STICKY;
         }
-        sActiveService = this;
-        stopForegroundPresenceStream();
         try {
             Notification fg = buildConnectionNotification(false);
-            if (Build.VERSION.SDK_INT >= 29) {
-                startForeground(ID_CONNECTION, fg, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-            } else {
-                startForeground(ID_CONNECTION, fg);
-            }
+            startForegroundCompat(fg);
         } catch (Throwable t) {
             Log.w(TAG, "startForeground failed: " + t.getClass().getSimpleName());
             stopSelf(startId);
+            if (AppContextHolder.isForeground()) {
+                ensureForegroundPresenceStream(getApplicationContext());
+            }
             return START_NOT_STICKY;
         }
+        sActiveService = this;
+        stopForegroundPresenceStream();
         boolean fgNow = AppContextHolder.isForeground();
         String action = intent != null ? intent.getAction() : null;
         boolean restart = ACTION_RESTART.equals(action)
                 || ACTION_SYNC_FOREGROUND.equals(action)
-                || (ACTION_ENSURE.equals(action) && mLastForegroundSent != fgNow);
-        startOrRestartWorker(restart);
+                || (ACTION_ENSURE.equals(action)
+                        && shouldRestartForForegroundChange(mDesiredForeground, mLastForegroundSent, fgNow, isWorkerAlive()));
+        startOrRestartWorker(restart, fgNow);
         return START_STICKY;
     }
 
@@ -1076,15 +1169,22 @@ public class NotificationService extends Service {
     }
 
     public void reconnectNow() {
-        startOrRestartWorker(true);
+        startOrRestartWorker(true, AppContextHolder.isForeground());
     }
 
     private void startOrRestartWorker(boolean forceDisconnect) {
+        startOrRestartWorker(forceDisconnect, AppContextHolder.isForeground());
+    }
+
+    private void startOrRestartWorker(boolean forceDisconnect, boolean foreground) {
         synchronized (mLock) {
             mDestroyed = false;
-            if (mWorker != null && mWorker.isAlive() && !forceDisconnect) return;
+            boolean fgChanged = (mDesiredForeground != foreground) || (mLastForegroundSent != foreground);
+            boolean effectiveForce = forceDisconnect || fgChanged;
+            if (mWorker != null && mWorker.isAlive() && !effectiveForce) return;
+            mDesiredForeground = foreground;
             long token = ++mRunToken;
-            if (forceDisconnect) {
+            if (effectiveForce) {
                 Closeable stream = mActiveStream;
                 mActiveStream = null;
                 closeStreamAsync(stream);
@@ -1110,9 +1210,15 @@ public class NotificationService extends Service {
                     Storage.seedNotifications(this, deviceId, history);
                 }
 
-                boolean sendFg = AppContextHolder.isForeground();
-                mLastForegroundSent = sendFg;
+                final boolean sendFg;
+                synchronized (mLock) {
+                    if (mDestroyed || myToken != mRunToken) break;
+                    sendFg = AppContextHolder.isForeground();
+                    mDesiredForeground = sendFg;
+                    mLastForegroundSent = sendFg;
+                }
 
+                final Closeable[] myStream = new Closeable[1];
                 PowerManager.WakeLock wl = acquireWakeLock("RokBot:NotifyStream", 10000L);
                 try {
                     HostApiClient.openLiveSseStream(
@@ -1122,16 +1228,23 @@ public class NotificationService extends Service {
                         new HostApiClient.SseListener() {
                             @Override
                             public void onOpening(Closeable stream) {
-                                if (mDestroyed || myToken != mRunToken) {
-                                    closeStreamAsync(stream);
-                                    return;
+                                synchronized (mLock) {
+                                    if (mDestroyed || myToken != mRunToken) {
+                                        closeStreamAsync(stream);
+                                        return;
+                                    }
+                                    myStream[0] = stream;
+                                    mActiveStream = stream;
                                 }
-                                mActiveStream = stream;
                             }
 
                             @Override
                             public void onConnected() {
                                 releaseWakeLock(wl);
+                                if (sendFg != AppContextHolder.isForeground()) {
+                                    closeStreamAsync(myStream[0]);
+                                    return;
+                                }
                                 updateForegroundNotification(false);
                                 // Host connection (re)established: pick up profile edits made elsewhere.
                                 HostProfile.refresh(NotificationService.this, true);
@@ -1151,10 +1264,13 @@ public class NotificationService extends Service {
                             }
                         }
                     );
-                    mActiveStream = null;
                     failures = 0;
                 } finally {
-                    mActiveStream = null;
+                    synchronized (mLock) {
+                        if (myStream[0] != null && mActiveStream == myStream[0]) {
+                            mActiveStream = null;
+                        }
+                    }
                     releaseWakeLock(wl);
                 }
             } catch (HostApiClient.ApiException apiEx) {

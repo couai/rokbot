@@ -123,6 +123,10 @@ export class ModelRouter {
     this.runtime.magpiePlugins = magpiePlugins;
   }
 
+  getTransientRetryDelaysMs(): number[] {
+    return this.opts.transientRetryDelaysMs ?? [350, 1000];
+  }
+
   isDemoForced(): boolean {
     if (this.opts.forceDemo) return true;
     return process.env.ROKBOT_DEMO_LLM === '1';

@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { AppWindow, Maximize2 } from 'lucide-react';
+import { useViewportMediaVisible } from '@/lib/viewport-lazy';
 import { useUiStore } from '@/stores/ui-store';
 
 export interface McpAppCardData {
@@ -17,11 +18,17 @@ export const McpAppCard: React.FC<{
   data: McpAppCardData;
 }> = ({ title, subtitle, data }) => {
   const openStageItem = useUiStore((s) => s.openStageItem);
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const inViewport = useViewportMediaVisible(cardRef, false, {
+    rootMargin: '250px 0px',
+    settleMs: 120,
+  });
   const heading = data.appName || data.title || title || 'MCP App';
   const desc = data.description || subtitle || '';
 
   return (
     <div
+      ref={cardRef}
       data-testid="rich-card-mcp-app"
       className="rok-tier-elevated rounded-[18px] p-4 w-full max-w-[420px] text-[var(--rok-text-primary)] space-y-2.5"
     >
@@ -57,14 +64,19 @@ export const McpAppCard: React.FC<{
         )}
       </div>
 
-      {data.html && (
-        <iframe
-          title={heading}
-          sandbox="allow-scripts"
-          srcDoc={data.html}
-          className="w-full h-44 rounded-[12px] border border-[var(--rok-hairline-ring)] bg-white dark:bg-[#111]"
-        />
-      )}
+      {data.html &&
+        (inViewport ? (
+          <iframe
+            title={heading}
+            sandbox="allow-scripts"
+            srcDoc={data.html}
+            className="w-full h-44 rounded-[12px] border border-[var(--rok-hairline-ring)] bg-white dark:bg-[#111]"
+          />
+        ) : (
+          <div className="w-full h-44 rounded-[12px] border border-[var(--rok-hairline-ring)] bg-[var(--rok-bg-surface-2)] flex items-center justify-center text-[11.5px] text-[var(--rok-text-muted)]">
+            {heading}
+          </div>
+        ))}
 
       {!data.html && data.url && (
         <a

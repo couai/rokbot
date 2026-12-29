@@ -156,4 +156,41 @@ final class ChatRefreshFastPathTests: XCTestCase {
         XCTAssertTrue(AppSessionViewModel.shouldResetSocketsOnResume(backgroundedAt: base, now: base.addingTimeInterval(5.0)))
         XCTAssertTrue(AppSessionViewModel.shouldResetSocketsOnResume(backgroundedAt: base, now: base.addingTimeInterval(35.0)))
     }
+
+    @MainActor
+    func testMergeRefreshedWindowPreservesNewerSSEAndOptimisticEntries() {
+        let e1 = TranscriptEntry(id: "e1", kind: "message", seq: 1, timestampMs: 1000, role: "assistant", content: "old")
+        let e2Ready = TranscriptEntry(id: "e2", kind: "message", seq: 2, timestampMs: 2000, role: "assistant", content: "voice-ready", isStreaming: false)
+        let e2Stale = TranscriptEntry(id: "e2", kind: "message", seq: 2, timestampMs: 2000, role: "assistant", content: "voice-synthesizing", isStreaming: false)
+        let e3New = TranscriptEntry(id: "e3", kind: "message", seq: 3, timestampMs: 3000, role: "assistant", content: "new-reply")
+        let localInFlight = TranscriptEntry(id: "local-n1", kind: "message", seq: 4, timestampMs: 4000, role: "user", content: "sending", clientNonce: "n1", localSendStatus: .sending)
+        let removedMidFetch = TranscriptEntry(id: "e4", kind: "message", seq: 4, timestampMs: 4500, role: "assistant", content: "deleted")
+        let remotelyDeleted = TranscriptEntry(id: "e-old-del", kind: "message", seq: 1.5, timestampMs: 1500, role: "assistant", content: "gone")
+
+        let merged = ChatViewModel.mergeRefreshedWindow(
+            existing: [e1, remotelyDeleted, e2Ready, e3New, localInFlight],
+            fresh: [e1, e2Stale, removedMidFetch],
+            existingNextBeforeSeq: nil,
+            freshNextBeforeSeq: nil,
+            fetchStartRevision: 10,
+            entryRevisions: ["e1": 1, "e-old-del": 2, "e2": 11, "e3": 12, "local-n1": 3],
+            removedRevisions: ["e4": 13],
+            inFlightNonces: ["n1"]
+        )
+        XCTAssertEqual(merged.entries.map(\.id), ["e1", "e2", "e3", "local-n1"])
+        XCTAssertEqual(merged.entries[1].content, "voice-ready")
+        XCTAssertEqual(merged.entries[2].content, "new-reply")
+
+        let uEcho = TranscriptEntry(id: "u-echo", kind: "message", seq: 4, timestampMs: 4000, role: "user", content: "sending", clientNonce: "n1")
+        let reconciled = ChatViewModel.mergeRefreshedWindow(
+            existing: [e1, localInFlight],
+            fresh: [e1, uEcho],
+            existingNextBeforeSeq: nil,
+            freshNextBeforeSeq: nil,
+            fetchStartRevision: 10,
+            entryRevisions: ["e1": 1, "local-n1": 3],
+            inFlightNonces: ["n1"]
+        )
+        XCTAssertEqual(reconciled.entries.map(\.id), ["e1", "u-echo"])
+    }
 }

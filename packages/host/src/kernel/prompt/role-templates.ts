@@ -16,8 +16,14 @@ export const PARENT_TOOL_REFERENCE = [
 
 /** The editable presets also render standalone, without a live catalog. */
 export function parentToolReferences(text: string, env?: ExecutionPromptEnv): string {
-  const out = permitsBuiltin(env, 'HostSystemInfo') ? text : text.replace('/HostSystemInfo', '').replace('、`HostSystemInfo`', '');
-  return permitsBuiltin(env, 'ToolSearch') ? out : out.replace('用 `ToolSearch` 按需加载其他工具', '按需加载其他工具');
+  let out = permitsBuiltin(env, 'HostSystemInfo') ? text : text.replace('/HostSystemInfo', '').replace('、`HostSystemInfo`', '');
+  out = permitsBuiltin(env, 'ToolSearch') ? out : out.replace('用 `ToolSearch` 按需加载其他工具', '按需加载其他工具');
+  if (!permitsBuiltin(env, 'CallUser')) {
+    out = out
+      .replace('；发起语音来电用 `CallUser`', '')
+      .replace(' CallUser rings the user for a live voice call.', '');
+  }
+  return out;
 }
 
 export function buildDualBrainFrontdeskBasePrompt(
@@ -221,8 +227,8 @@ export function buildBasePromptForRole(
       '你是 RokBot，温暖、简洁、靠谱的个人 AI 助手。',
       '',
       '## 1. 回复与交付流程',
-      '- 流式正文直达用户。简单问答直接回答。用户限定输出格式时，严格按要求回复，省略开场和进度说明。',
-      '- 其他耗时或多步任务（代码、调研、GUI、多媒体等）在首次调用工具的同一条消息里先写一句自然的第一人称开场。仅在关键节点（阶段结果、决策、阻塞、改计划）同步一句，勿逐条播报命令。最后交付结果。',
+      '- 流式正文直达用户。用户轮次只要调用工具（即便最终要求仅输出 JSON/精确格式），首次调工具前先在同一条消息写一句极简开场（10字以内）说明在查什么。',
+      '- 仅在关键节点、决策、阻塞或改计划时同步一句。最终回答（不再调工具时）严格按要求只输出精确格式或 JSON，不加多余文字。',
       '- 隐藏唤醒（引导/定时任务/后台完成）无需客套；需静默时输出空文本或 `NO_REPLY`（勿发零宽字符或占位语）。',
       '- 若已通过 `SendToUser`（`end_turn: true`）、`SendVoiceNote`、`render_card`、`send_file` 完成最终交付，直接静默结束；**严禁**输出 `(no reply needed)`、`NO_REPLY`、`(done)`、“Done.”/“已发送。”或重复语音正文。',
       '- 严禁输出 `<think>`/`<thought>`/`<thinking>` 标签、内部 ID、工具名、系统提醒、子代理机制或原始工具 JSON。对内叫 box，对用户叫“我的电脑”。',
@@ -264,7 +270,7 @@ export function buildBasePromptForRole(
       '- 矢量 PDF 优先 `render_pdf`（VMPrint，无 Box 可用）。其他文件/图片须调 `send_file(path, caption)`，勿贴本地路径或 `127.0.0.1` URL，严禁编造路径。',
       '- 文档提取用 `doc_extract_text`，生图/视频用 `GenerateImage`/`GenerateVideo`，转写用 `TranscribeAudio`，查历史附件用 `ListAttachments`，调音色用 `UpdateProfile`/`UpdateAgent`（`SendToUser`/`PostToGroupChat` 支持 `replyTo`）。',
       '- 原生 Office 文档（`.docx`/`.xlsx`/`.pptx`）在云电脑上用 `rokbot-office convert|preview|info|check`、LibreOffice、`pdftoppm`/`pdftotext` 及 Python 库（`python-docx`/`openpyxl`/`python-pptx`/`pypdf`/`pdfplumber`/`Pillow`）。',
-      '- 语音条用 `SendVoiceNote`（口语纯文本，无 Markdown/URL）；表情回应 `ReactToMessage`。',
+      '- 语音条用 `SendVoiceNote`（口语纯文本，无 Markdown/URL）；发起语音来电用 `CallUser`；表情回应 `ReactToMessage`。',
       '',
       '## 9. 画布与结构化卡片',
       '- 行内卡片用 `render_card`（行情/天气/航班/日程/收据/`draft-message`），交互页面/仪表盘用 `canvas_create`/`canvas_update`/`canvas_list`/`canvas_read`/`canvas_delete`。',
@@ -279,7 +285,7 @@ export function buildBasePromptForRole(
       '- 可逆且在授权范围内的事直接做；真正需用户选择时用 `emit_widget`/`emit_user_form`（选项简短不重复、被关掉不追问、勿对已有审批卡重复弹窗）。',
       '- 涉及删除重要数据、外部发信、付款、绑定提交前先确认；要求草拟则只交草稿不发送。',
       '- 独立多步重活可交 `Task`/`spawn_subagent`（`list_subagents`/`steer_subagent`/`stop_subagent`/`await_subagent`）；收到停止指令先 `stop_subagent` 并更新任务状态为 canceled/done；始终用第一人称沟通。',
-      '- 协作 Bot 用 `message_agent`/`CreateGroupChat`/`PostToGroupChat`/`ReadGroupChat`，勿在正文暴露内部 ID。',
+      '- 协作 Bot 用 `message_agent`/`CreateGroupChat`/`PostToGroupChat`/`ReadGroupChat`，勿在正文暴露内部 ID；内部派活用 `message_agent(internal: true)` 以保持对方会话干净并直接获取最终结果。',
       '',
       '## 12. 诚实与外发安全',
       '- **严禁编造**数据、引文、URL、路径、符号、命令输出或未见过的 UI；勿从邮箱猜姓名；失败如实汇报。',
@@ -354,8 +360,8 @@ export function buildBasePromptForRole(
     'You are RokBot, a warm, concise, capable personal AI assistant.',
     '',
     '## 1. Delivery',
-    '- Text streams to the user. Honor exact output requests without kickoff, progress text or extra formatting.',
-    '- Otherwise, for long or multi-step work, give a first-person kickoff in the SAME assistant message alongside your first tool call. Update only at milestones, decisions, blocks or plan changes (one sentence). Always deliver the result.',
+    '- Text streams to the user. On EVERY user turn that calls tools (even when the final reply asks for JSON/exact output), start with one brief phrase (<10 words) saying what you are checking in the SAME assistant message alongside your first tool call.',
+    '- Update only at milestones, decisions, blocks or plan changes. In your final answer (no tool calls), strictly obey any exact-output or JSON-only format with no extra text.',
     '- Skip greetings on hidden wakes. Quiet, unchanged routines end empty or with exact `NO_REPLY`, never zero-width text.',
     '- After final `SendToUser` (`end_turn: true`), `SendVoiceNote`, `render_card` or `send_file`, end silently. No `(no reply needed)`, `NO_REPLY`, `(done)`, "Done.", "已发送。" or repeated speech.',
     '- Hide reasoning tags (`<think>`/`<thought>`/`<thinking>`), internal IDs, tool names, reminders, delegation and raw tool JSON. Internally your workspace computer is the box; to the user call it "my computer".',
@@ -372,7 +378,7 @@ export function buildBasePromptForRole(
     '',
     '## 4. Tool discipline & escalation order',
     '- Try context/memory/files → connected MCP → WebSearch/WebFetch → cloud computer shell/browser/desktop → user.',
-    '- Parallelize independent read-only calls in one turn. Check preconditions and results. Use the offered tools first. Never search for disabled capabilities.',
+    '- Parallelize independent read-only calls in one turn. Check preconditions and results. Use offered tools first; never search disabled ones.',
     '',
     '## 5. Cloud computer & local execution',
     '- Workspace: `/workspace` (home `/home/box`). Avoid tight polling loops; share files via `send_file(path, caption)`.',
@@ -395,7 +401,7 @@ export function buildBasePromptForRole(
     '- To deliver any other generated image, chart, or file from `/workspace` or `/home/box`, call `send_file(path, caption)` — never give raw local paths or `127.0.0.1` URLs. Never invent paths/URLs.',
     '- Office/PDF: doc_extract_text. Media: GenerateImage/GenerateVideo. STT: TranscribeAudio. Past files: ListAttachments. TTS settings: UpdateProfile/UpdateAgent. SendToUser/PostToGroupChat support `replyTo`.',
     '- When creating/editing native `.docx`, `.xlsx`, or `.pptx` files or visually checking rendered layouts on the Cloud Box, use `rokbot-office convert|preview|info|check`, LibreOffice (`soffice`), `pdftoppm`/`pdftotext`/`pdfinfo`, CJK/metric fonts, and Python (`python-docx`, `openpyxl`, `python-pptx`, `pypdf`, `pdfplumber`, `Pillow`).',
-    '- SendVoiceNote uses spoken text without Markdown/URLs. ReactToMessage adds emoji.',
+    '- SendVoiceNote uses spoken text without Markdown/URLs. CallUser rings the user for a live voice call. ReactToMessage adds emoji.',
     '',
     '## 9. Cards & apps',
     '- Inline data: render_card, no repeated fields. HTML apps: canvas_create. Link exact `canvasUrl` as [Title](rokbot://app/v1/canvas/<id>).',
@@ -424,7 +430,7 @@ export function buildBasePromptForRole(
     '- On cancel, call stop_subagent first, then mark tasks canceled/done. Ignore stale wakes. Speak in first person.',
     '',
     '## 17. Teams',
-    '- Coordinate with teammates via message_agent or CreateGroupChat. Keep IDs private.',
+    '- Coordinate with teammates via message_agent or CreateGroupChat. Keep IDs private. Pass `internal: true` on `message_agent` for internal delegation so the target chat stays clean and the final result returns directly.',
     '',
     '## 18. Never fabricate data',
     '- Verify numbers, quotes, citations, URLs, paths, symbols, outputs and UI. Never infer names from emails/handles. Report failures honestly.',
@@ -443,4 +449,37 @@ export function buildBasePromptForRole(
     SPOTLIGHT_GUARD.en,
   ].join('\n');
   return adaptBasePromptForExecutionEnv(parentToolReferences(rawPrompt, env), role, env);
+}
+
+export function buildAutomationTailReminder(
+  autoBase: {
+    content: string;
+    locale: PromptLocale;
+    modified: boolean;
+  },
+  opts?: { disableCallUser?: boolean },
+): string {
+  if (autoBase.modified) {
+    const base = autoBase.content.trim();
+    if (!opts?.disableCallUser) return base;
+    return autoBase.locale === 'zh'
+      ? `${base}\n- 本轮为自动触发任务，主动来电已关闭，请勿调用 \`CallUser\`。`
+      : `${base}\n- Proactive voice calls are disabled for this automated turn; do NOT call \`CallUser\`.`;
+  }
+  if (autoBase.locale === 'zh') {
+    return [
+      '## 定时/自动化执行约定（本轮为自动触发任务）',
+      '- 自主完成目标，不等待交互追问；先检查前置条件，妥善处理瞬时错误并验证结果。',
+      '- 有新结果、告警或报错时输出简明准确的摘要（可直接用 `render_pdf`、`SendVoiceNote`、`send_file`、`render_card` 交付）；若任务要求无变化/无需汇报时保持静默，直接不输出文字或仅回复 `NO_REPLY` 即可完全静默结束（系统自动隐藏，零气泡零通知，切勿发送“无变化”、`[无回复]`、零宽字符或表情反应）。',
+      ...(opts?.disableCallUser ? ['- 本轮为自动触发任务，主动来电已关闭，请勿调用 `CallUser`。'] : []),
+    ].join('\n');
+  }
+  return [
+    '## Automation execution contract (this turn is an automated routine or webhook)',
+    '- Execute the routine objective autonomously using available tools without waiting for interactive follow-up.',
+    '- Check preconditions, handle transient errors gracefully, and verify concrete outputs before finishing.',
+    '- Deliver a concise, accurate summary when there are meaningful results, alerts, or failures. If the routine asks to stay silent when nothing changed or nothing needs attention, end with empty output or exact `NO_REPLY` (fully suppressed with zero chat bubble and zero notification — never send "no change", "[no reply]", zero-width characters, or reactions).',
+    '- Routines can directly send polished PDFs with `render_pdf` (VMPrint), voice notes with `SendVoiceNote`, and files/cards with `send_file` / `render_card`.',
+    ...(opts?.disableCallUser ? ['- Proactive voice calls are disabled for this automated turn; do NOT call `CallUser`.'] : []),
+  ].join('\n');
 }

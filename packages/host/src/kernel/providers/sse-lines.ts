@@ -268,6 +268,8 @@ export interface StreamDecoder {
   readonly finished: boolean;
   /** Latest cumulative usage, if the adapter defers emitting it until finish. */
   readonly pendingUsage?: Usage;
+  /** Optional hook returning the tool name once when the first tool call begins streaming. */
+  consumeStartedToolCallName?(): string | undefined;
   /** Trailing events (e.g. pending tool calls) and the final stop reason. */
   finish(): { events: StreamEvent[]; stopReason: DoneReason };
 }
@@ -292,6 +294,7 @@ export interface DriveOptions {
   signal?: AbortSignal;
   idleTimeoutMs?: number;
   onResponseHeaders?: (headers: Headers, status: number) => void;
+  onToolCallStart?: (name?: string) => void;
 }
 
 export function joinUrl(baseUrl: string, path: string): string {
@@ -619,6 +622,8 @@ export async function* driveSseStream(opts: DriveOptions, decoder: StreamDecoder
       })) {
         if (streamController.signal.aborted) break;
         for (const out of decoder.push(ev)) yield out;
+        const startedName = decoder.consumeStartedToolCallName?.();
+        if (startedName !== undefined) opts.onToolCallStart?.(startedName);
         if (decoder.finished) break;
       }
       if (signal?.aborted) {

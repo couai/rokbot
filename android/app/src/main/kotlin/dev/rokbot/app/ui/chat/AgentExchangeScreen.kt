@@ -35,10 +35,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -46,12 +48,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import kotlinx.coroutines.launch
 import dev.rokbot.app.data.model.AgentSummary
 import dev.rokbot.app.data.repo.AgentExchangeMessage
 import dev.rokbot.app.data.repo.ChatRepository
@@ -110,6 +114,9 @@ fun AgentExchangeScreen(
     val isZh = LocalIsChinese.current
     val isBackSwipePreview = LocalIsBackSwipePreview.current
     val hostView = androidx.compose.ui.platform.LocalView.current
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val jumpThresholdPx = remember(density) { with(density) { 320.dp.toPx() } }
     val timeZone = homeState.hostSettings.userTimeZone.takeIf { homeState.hostSettings.userTimeZoneOverride }
     val scrollKey = "exchange:$agentId:$peerAgentId"
 
@@ -262,10 +269,33 @@ fun AgentExchangeScreen(
             }
         }
     }
-    LaunchedEffect(rows.size) {
+    LaunchedEffect(rows.size, hasMoreServer) {
         if (!didRestoreScroll && rows.isNotEmpty() && limitStep == 0) {
-            listState.scrollToItem(rows.lastIndex)
+            val tailIndex = (if (hasMoreServer) 1 else 0) + rows.size
+            listState.scrollToItem(tailIndex)
             didRestoreScroll = true
+        }
+    }
+
+    val showJumpToBottom by remember(listState, jumpThresholdPx) {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()
+            val avgSize = if (layout.visibleItemsInfo.isNotEmpty()) {
+                layout.visibleItemsInfo.sumOf { it.size }.toFloat() / layout.visibleItemsInfo.size
+            } else {
+                0f
+            }
+            ChatTranscriptLayoutRules.isForwardListScrolledPastBottomThreshold(
+                canScrollForward = listState.canScrollForward,
+                totalItemsCount = layout.totalItemsCount,
+                lastVisibleIndex = lastVisible?.index ?: -1,
+                lastVisibleBottomOffset = if (lastVisible != null) lastVisible.offset + lastVisible.size else 0,
+                viewportEndContentOffset = layout.viewportEndOffset - layout.afterContentPadding,
+                averageVisibleItemSizePx = avgSize,
+                thresholdPx = jumpThresholdPx,
+                hasTailAnchor = true
+            )
         }
     }
 
@@ -444,6 +474,10 @@ fun AgentExchangeScreen(
                             }
                         }
                     }
+
+                    item(key = "exchange_tail_anchor") {
+                        Spacer(Modifier.height(1.dp))
+                    }
                 }
             }
         }
@@ -544,6 +578,30 @@ fun AgentExchangeScreen(
                 }
             }
         }
+
+        // Floating bottom jump-to-bottom button above the read-only pill
+        BackUnreadButton(
+            visible = !isBackSwipePreview && rows.isNotEmpty() && showJumpToBottom,
+            arrivalCount = 0,
+            unreadCount = 0,
+            isZh = isZh,
+            onJumpToFirstArrival = {},
+            onJumpToBottom = {
+                scope.launch {
+                    val tailIndex = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                    val lastVis = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                    if (tailIndex - lastVis > 25) {
+                        listState.scrollToItem((tailIndex - 12).coerceAtLeast(0))
+                    }
+                    listState.animateScrollToItem(tailIndex)
+                }
+            },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 68.dp)
+                .zIndex(10f)
+        )
 
         // Floating bottom center frosted pill: 🔒 只读
         Box(
