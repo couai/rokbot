@@ -287,10 +287,8 @@ export class EventBus {
       `data: ${JSON.stringify(notification)}\n\n`;
     for (const sub of [...this.notifSubscribers]) {
       if (sub.userId === userId) {
-        try {
-          sub.res.write(frame);
-        } catch {
-          this.notifSubscribers.delete(sub);
+        if (!this.writeSseFrame(sub.res, frame)) {
+          this.dropSubscriber(this.notifSubscribers, sub);
         }
       }
     }
@@ -300,10 +298,8 @@ export class EventBus {
     const id = uuid();
     const frame = `id: ${id}\ndata: ${JSON.stringify(payload)}\n\n`;
     for (const sub of [...this.pluginSubscribers]) {
-      try {
-        sub.res.write(frame);
-      } catch {
-        this.pluginSubscribers.delete(sub);
+      if (!this.writeSseFrame(sub.res, frame)) {
+        this.dropSubscriber(this.pluginSubscribers, sub);
       }
     }
   }
@@ -313,10 +309,8 @@ export class EventBus {
     const frame = `id: ${id}\ndata: ${JSON.stringify(payload)}\n\n`;
     for (const sub of [...this.notifSettingsSubscribers]) {
       if (sub.userId === userId) {
-        try {
-          sub.res.write(frame);
-        } catch {
-          this.notifSettingsSubscribers.delete(sub);
+        if (!this.writeSseFrame(sub.res, frame)) {
+          this.dropSubscriber(this.notifSettingsSubscribers, sub);
         }
       }
     }
@@ -352,15 +346,9 @@ export class EventBus {
       'X-Accel-Buffering': 'no',
       Connection: 'keep-alive',
     });
-    res.write('retry: 1000\n\n');
-
-    const timer = setInterval(() => {
-      try {
-        res.write(':ping\n\n');
-      } catch {
-        // handled on close
-      }
-    }, this.keepaliveMs);
+    if (!this.writeSseFrame(res, 'retry: 1000\n\n')) {
+      return;
+    }
 
     const sub: EventSubscriber = {
       id: uuid(),
@@ -370,8 +358,14 @@ export class EventBus {
       role,
       channels,
       slimAvatars,
-      timer,
+      timer: undefined as unknown as NodeJS.Timeout,
     };
+    const timer = setInterval(() => {
+      if (!this.writeSseFrame(res, ':ping\n\n')) {
+        this.dropSubscriber(this.subscribers, sub);
+      }
+    }, this.keepaliveMs);
+    sub.timer = timer;
     this.subscribers.add(sub);
 
     res.on('close', () => {
@@ -446,15 +440,9 @@ export class EventBus {
       'X-Accel-Buffering': 'no',
       Connection: 'keep-alive',
     });
-    res.write('retry: 1000\n\n');
-
-    const timer = setInterval(() => {
-      try {
-        res.write(': heartbeat\n\n');
-      } catch {
-        // handled on close
-      }
-    }, this.keepaliveMs);
+    if (!this.writeSseFrame(res, 'retry: 1000\n\n')) {
+      return;
+    }
 
     const sub: NotificationSubscriber = {
       id: uuid(),
@@ -462,8 +450,14 @@ export class EventBus {
       userId,
       deviceId,
       foreground,
-      timer,
+      timer: undefined as unknown as NodeJS.Timeout,
     };
+    const timer = setInterval(() => {
+      if (!this.writeSseFrame(res, ': heartbeat\n\n')) {
+        this.dropSubscriber(this.notifSubscribers, sub);
+      }
+    }, this.keepaliveMs);
+    sub.timer = timer;
     this.notifSubscribers.add(sub);
 
     res.on('close', () => {
@@ -473,14 +467,18 @@ export class EventBus {
 
     if (lastEventId && lastEventId.trim().length > 0) {
       const target = this.db.db
-        .prepare('SELECT created_at_ms FROM notifications WHERE id = ? AND user_id = ?')
-        .get(lastEventId.trim(), userId) as { created_at_ms: number } | undefined;
+        .prepare('SELECT rowid, created_at_ms FROM notifications WHERE id = ? AND user_id = ?')
+        .get(lastEventId.trim(), userId) as { rowid: number; created_at_ms: number } | undefined;
       if (target) {
         const missed = this.db.db
           .prepare(
-            'SELECT id, type, agent_id, title, body, created_at_iso, deep_link FROM notifications WHERE user_id = ? AND created_at_ms > ? ORDER BY created_at_ms ASC LIMIT 100',
+            `SELECT id, type, agent_id, title, body, created_at_iso, deep_link
+             FROM notifications
+             WHERE user_id = ? AND (created_at_ms > ? OR (created_at_ms = ? AND rowid > ?))
+             ORDER BY created_at_ms ASC, rowid ASC
+             LIMIT 100`,
           )
-          .all(userId, target.created_at_ms) as Record<string, unknown>[];
+          .all(userId, target.created_at_ms, target.created_at_ms, target.rowid) as Record<string, unknown>[];
         for (const r of missed) {
           const notif = {
             id: String(r.id),
@@ -491,7 +489,10 @@ export class EventBus {
             createdAt: String(r.created_at_iso),
             deepLink: String(r.deep_link),
           };
-          res.write(`id: ${notif.id}\nevent: notification\ndata: ${JSON.stringify(notif)}\n\n`);
+          if (!this.writeSseFrame(res, `id: ${notif.id}\nevent: notification\ndata: ${JSON.stringify(notif)}\n\n`)) {
+            this.dropSubscriber(this.notifSubscribers, sub);
+            return;
+          }
         }
       }
     }
@@ -513,19 +514,27 @@ export class EventBus {
       'X-Accel-Buffering': 'no',
       Connection: 'keep-alive',
     });
-    res.write('retry: 1000\n\n');
-    if (initialPayload !== undefined) {
-      res.write(`id: ${uuid()}\ndata: ${JSON.stringify(initialPayload)}\n\n`);
+    if (!this.writeSseFrame(res, 'retry: 1000\n\n')) {
+      return;
     }
+    if (initialPayload !== undefined) {
+      if (!this.writeSseFrame(res, `id: ${uuid()}\ndata: ${JSON.stringify(initialPayload)}\n\n`)) {
+        return;
+      }
+    }
+    const set = kind === 'plugins' ? this.pluginSubscribers : this.notifSettingsSubscribers;
+    const sub: SimpleSseSubscriber = {
+      id: uuid(),
+      res,
+      userId,
+      timer: undefined as unknown as NodeJS.Timeout,
+    };
     const timer = setInterval(() => {
-      try {
-        res.write(':ping\n\n');
-      } catch {
-        // ignore
+      if (!this.writeSseFrame(res, ':ping\n\n')) {
+        this.dropSubscriber(set, sub);
       }
     }, this.keepaliveMs);
-    const sub: SimpleSseSubscriber = { id: uuid(), res, userId, timer };
-    const set = kind === 'plugins' ? this.pluginSubscribers : this.notifSettingsSubscribers;
+    sub.timer = timer;
     set.add(sub);
     res.on('close', () => {
       clearInterval(timer);
@@ -657,6 +666,11 @@ export class EventBus {
     return scoped;
   }
 
+  private dropSubscriber<T extends { res: ServerResponse; timer: NodeJS.Timeout }>(set: Set<T>, sub: T): void {
+    clearInterval(sub.timer);
+    set.delete(sub);
+  }
+
   private writeSseFrame(res: ServerResponse, frame: SseFrame | string): boolean {
     try {
       if (res.writableEnded || res.destroyed) return false;
@@ -667,7 +681,12 @@ export class EventBus {
       res.write(typeof frame === 'string' ? frame : serializeFrame(frame));
       return true;
     } catch {
-      // Closed socket handled on close listener.
+      // Closed or broken socket: destroy once so timers/listeners tear down cleanly.
+      try {
+        if (!res.destroyed) res.destroy();
+      } catch {
+        // ignore
+      }
       return false;
     }
   }

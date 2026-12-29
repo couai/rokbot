@@ -4,7 +4,7 @@ import { uuid } from '../util/ids.js';
 import {
   shouldBufferSilentPrefix, hasVisibleText, isExplicitSilentReply, isSilentSentinelText, stripLeadingBlankOrInvisible,
 } from '../util/silent-reply.js';
-import { contextReminder, type ContextPlan, type SentPrefixState } from './context-planner.js';
+import { turnReminder, type ContextPlan, type SentPrefixState } from './context-planner.js';
 import { createMaxStepsWrapUpPrompt, type ContextCacheTracker } from './engine/index.js';
 import { resolvePromptCacheRetentionMs } from './prompt-retention.js';
 import { ThinkTagSplitter } from './providers/think-tag-filter.js';
@@ -45,7 +45,7 @@ export async function runMaxStepsWrapUp(deps: WrapUpDeps, params: {
   const usage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
   const activeCandidate = deps.router.resolveCandidates(speaker.id, params.scenario, params.routeSnapshot)[0];
   const windowLimit = activeCandidate?.contextWindowTokens ?? 128_000;
-  messages.push(contextReminder({ role: 'user', content: createMaxStepsWrapUpPrompt(params.maxSteps) }));
+  messages.push(turnReminder({ role: 'user', content: createMaxStepsWrapUpPrompt(params.maxSteps) }));
   const plan = await deps.planRequestContext(
     convId, messages, deps.getSentPrefixState(params.prefixCacheKey), windowLimit, signal,
     `${activeCandidate?.providerId}\n${activeCandidate?.model}`,

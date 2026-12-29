@@ -301,19 +301,22 @@ export const ADMIN_STYLES_PROVIDERS_OAUTH = `
   white-space: nowrap;
 }
 
-.mq-chart-range {
-  -webkit-appearance: none;
-  appearance: none;
-  border: 0;
-  background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%238E8E93' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 2px center;
-  color: var(--text-secondary);
-  font-size: 11px;
-  cursor: pointer;
-  padding: 2px 15px 2px 4px;
-  border-radius: 5px;
+.rok-select.mq-chart-range {
+  width: auto;
+  flex-shrink: 0;
 }
 
-.mq-chart-range:hover {
+.rok-select.mq-chart-range .rok-select-btn {
+  height: 24px;
+  padding: 0 7px 0 9px;
+  font-size: 11px;
+  border-radius: 999px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.rok-select.mq-chart-range .rok-select-btn:hover {
   background-color: var(--bg-surface-2);
   color: var(--text-primary);
 }

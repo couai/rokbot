@@ -90,6 +90,7 @@ export class SummaryStreams {
 
   async streamSummaryText(params: {
     agentId: string;
+    botId?: string;
     systemPrompt: string;
     transcriptText: string;
     signal: AbortSignal;
@@ -104,12 +105,12 @@ export class SummaryStreams {
       let llmSummary = '';
       const thinkSplitter = new ThinkTagSplitter();
       for await (const { event, candidate } of this.deps.router.streamWithFallback(
-        params.agentId,
+        params.botId ?? params.agentId,
         {
           messages: attemptParams.messages,
           ...(attemptParams.tools ? { tools: attemptParams.tools, toolOrder: 'session' as const } : {}),
           signal: params.signal,
-          metadata: { agentId: params.agentId, scenario: 'compaction' },
+          metadata: { agentId: params.agentId, scenario: 'compaction', ...(params.botId ? { botId: params.botId } : {}) },
         },
         attemptParams.scenario,
       )) {

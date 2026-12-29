@@ -3,7 +3,7 @@ import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { probeCliBinary } from '../codex-bridge.js';
+import { probeCliBinary, resolveWindowsCommandSpawn } from '../codex-bridge.js';
 import { stripParentAgentEnv } from './codex-app-server.js';
 import type {
   WorkbenchApprovalDecision,
@@ -174,7 +174,9 @@ export async function probeAcpEngines(options?: {
     appBundlePaths:
       process.platform === 'darwin'
         ? [path.join(homeDir, '.local', 'bin', 'agy'), '/opt/homebrew/bin/agy', '/usr/local/bin/agy']
-        : [path.join(homeDir, '.local', 'bin', agyExeName)],
+        : process.platform === 'win32'
+          ? [path.join(homeDir, '.local', 'bin', 'agy.exe'), path.join(homeDir, '.local', 'bin', 'agy.cmd')]
+          : [path.join(homeDir, '.local', 'bin', agyExeName)],
     homeDir,
   });
 
@@ -261,11 +263,13 @@ export class AcpAgentClient {
         .filter(Boolean)
         .join(':');
     }
-    const child = spawn(this.opts.executable, this.opts.args ?? [], {
+    const resolved = resolveWindowsCommandSpawn(this.opts.executable, this.opts.args ?? [], { env: cleanEnv });
+    const child = spawn(resolved.command, resolved.args, {
       cwd: this.opts.cwd,
       env: cleanEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
     this.proc = child;
     child.stdout.setEncoding('utf8');

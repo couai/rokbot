@@ -1,0 +1,166 @@
+import {
+  executeToolBatch, formatSemanticToolStep, StreamingToolPrefetcher, summarizeToolDetail,
+  type ExecutedToolOutcome, type SubagentExecutionContext, type ToolBatchStepResult,
+} from '../engine/index.js';
+import type { ChatMessage, ToolCall } from '../providers/types.js';
+import { capToolResultContent, journaledToolResult } from '../tool-results.js';
+import type { ToolExecutionResult } from '../tools.js';
+import type { VisionFrame } from '../turn-attachments.js';
+import { authorizeWorkerTool, speculativeArgs } from './authorization.js';
+import type { WorkerContext } from './context.js';
+import type { WorkerSession } from './lifecycle.js';
+
+/** Bind speculative reads, ordered execution and journaled writes to the same step and schema snapshot. */
+export function createWorkerToolStep(
+  session: WorkerSession,
+  ctx: SubagentExecutionContext,
+  context: WorkerContext,
+  stepIndex: number,
+) {
+  const { deps, params, speaker, conv } = session;
+  const { excludedTools, messages } = context;
+  const tools = context.refreshTools();
+  const journalTurnId = `${ctx.subagentId}:step-${stepIndex}`;
+  const toolOptions = {
+    conversationAgentId: conv.id, sessionTools: tools, excludedTools, hostApproved: true, signal: ctx.signal,
+    modelSupportsVision: context.modelSupportsVision,
+  };
+  const subVisionFrames: VisionFrame[] = [];
+  const prefetcher = new StreamingToolPrefetcher<ToolExecutionResult>({
+    maxConcurrency: 8,
+    isReadOnly: (tc) => !excludedTools.has(tc.name) &&
+      deps.tools.isReadOnlyTool(speaker.id, tc.name, tc.arguments, { userId: params.userId }),
+  });
+  const discardAll = () => prefetcher.discardAll();
+
+  function executeApproved(tc: ToolCall, args: ToolCall['arguments']) {
+    return deps.tools.execute(speaker.id, params.userId, tc.name, args, toolOptions);
+  }
+
+  function prefetch(tc: ToolCall) {
+    const args = speculativeArgs(session, tc, excludedTools);
+    if (!args) return;
+    const review = deps.tools.checkAutoReview(speaker.id, params.userId, tc.name, args);
+    const allowed = !review.required && !review.blocked && !ctx.signal.aborted;
+    prefetcher.maybePrefetch(tc, allowed, () => executeApproved(tc, args));
+  }
+
+  function isConcurrentSafe(tc: ToolCall): boolean {
+    const args = speculativeArgs(session, tc, excludedTools);
+    if (!args || !deps.tools.isReadOnlyTool(speaker.id, tc.name, args, { userId: params.userId })) {
+      return false;
+    }
+    const review = deps.tools.checkAutoReview(speaker.id, params.userId, tc.name, args);
+    return !review.required && !review.blocked;
+  }
+
+  async function executeOne(tc: ToolCall, index: number): Promise<ToolBatchStepResult<ToolExecutionResult>> {
+    const authorization = await authorizeWorkerTool(session, ctx, tc, excludedTools, journalTurnId, discardAll);
+    if ('result' in authorization) {
+      const { result, classification } = authorization;
+      return {
+        status: 'completed',
+        outcome: { toolCall: tc, index, result, isError: Boolean(result.isError), classification },
+      };
+    }
+    ctx.signal.throwIfAborted();
+    const { args: effectiveArgs } = authorization;
+    const subDetail = summarizeToolDetail(tc.name, effectiveArgs);
+    const subActivity = formatSemanticToolStep(tc.name, subDetail, 'zh', effectiveArgs);
+    deps.workerActivity.subagentLiveActivity.set(ctx.subagentId, {
+      activity: subActivity,
+      toolName: tc.name,
+      startedAtMs: Date.now(),
+    });
+    deps.syncActiveProgress(conv.id, { publish: true });
+    const readOnly = deps.tools.isReadOnlyTool(speaker.id, tc.name, effectiveArgs, {
+      userId: params.userId,
+    });
+    const result = readOnly
+      ? await (prefetcher.take(tc.id) ?? executeApproved(tc, effectiveArgs))
+      : await journaledToolResult(deps.toolJournal.run<ToolExecutionResult>({
+          conversationId: conv.id,
+          turnId: journalTurnId,
+          toolCallId: tc.id,
+          toolName: tc.name,
+          args: effectiveArgs,
+          signal: ctx.signal,
+          execute: () => executeApproved(tc, effectiveArgs),
+        }));
+    return {
+      status: 'completed',
+      outcome: {
+        toolCall: tc, index, result,
+        isError: Boolean(result.isError),
+        classification: result.isError ? 'unknown' : 'none',
+      },
+    };
+  }
+
+  async function onOutcome({ toolCall: tc, result: execRes }: ExecutedToolOutcome<ToolExecutionResult>) {
+    if (tc.name === 'ToolSearch' && !execRes.isError) {
+      const out = execRes.output as { activated?: unknown } | undefined;
+      if (Array.isArray(out?.activated) && out.activated.length) context.discover(out.activated);
+    }
+    if (params.background) {
+      session.toolCallCount += 1;
+      deps.pendingWorkLedger.updateSubagentProgress(conv.id, ctx.subagentId, {
+        toolCallCount: session.toolCallCount,
+        lastActivity: tc.name,
+      });
+    }
+    deps.workingState.observeToolOutcome(
+      conv.id,
+      tc.name,
+      tc.arguments,
+      Boolean(execRes.isError),
+      execRes.output,
+      conv.isGroup && speaker.id !== conv.id ? speaker.id : undefined,
+    );
+    if (
+      !execRes.isError &&
+      params.origin !== 'voice' &&
+      (execRes.imageAttachment ||
+        execRes.fileAttachment ||
+        execRes.voiceAttachment ||
+        execRes.videoAttachment ||
+        execRes.handoffCard ||
+        execRes.renderedCard)
+    ) {
+      const subAuthor = conv.isGroup
+        ? { id: speaker.id, name: speaker.name, kind: 'agent' as const }
+        : undefined;
+      await deps.results.publishToolArtifacts(conv.id, conv.ownerUserId, ctx.subagentId, execRes, subAuthor);
+      deps.db.updateAgentFields(conv.id, { lastActivityAtMs: Date.now() });
+    }
+    const collectedVision = deps.turnAttachments.collectVisionFrames(execRes);
+    if (collectedVision.length > 0) {
+      subVisionFrames.push(...collectedVision);
+    }
+    messages.push({
+      role: 'tool',
+      toolCallId: tc.id,
+      name: tc.name,
+      content: capToolResultContent(execRes.output, {
+        spillStore: deps.toolSpills,
+        agentId: conv.id,
+        toolName: tc.name,
+      }),
+      isError: execRes.isError,
+    });
+  }
+
+  async function execute(toolCalls: ToolCall[], plannedMessages: ChatMessage[]) {
+    try {
+      await executeToolBatch(toolCalls, { maxConcurrency: 8, isConcurrentSafe, executeOne, onOutcome });
+    } finally {
+      discardAll();
+    }
+    if (subVisionFrames.length > 0) {
+      const observation = deps.turnAttachments.buildVisionObservationMessage(subVisionFrames, plannedMessages);
+      if (observation) messages.push(observation);
+    }
+  }
+
+  return { tools, prefetch, discardAll, execute };
+}

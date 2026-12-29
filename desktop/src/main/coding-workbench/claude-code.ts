@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { buildCliProbeEnv, probeCliBinary } from '../codex-bridge.js';
+import { buildCliProbeEnv, probeCliBinary, resolveWindowsCommandSpawn } from '../codex-bridge.js';
 import { stripParentAgentEnv } from './codex-app-server.js';
 import type { WorkbenchEngineInfo, WorkbenchModelOption, WorkbenchPermissionMode } from './types.js';
 
@@ -121,11 +121,13 @@ export function runClaudeStreamTurn(params: {
   let cancelled = false;
   let buffer = '';
   const childEnv = buildCliProbeEnv(params.executable, stripParentAgentEnv(process.env));
-  const child: ChildProcessWithoutNullStreams = spawn(params.executable, args, {
+  const resolved = resolveWindowsCommandSpawn(params.executable, args, { env: childEnv });
+  const child: ChildProcessWithoutNullStreams = spawn(resolved.command, resolved.args, {
     cwd: params.cwd,
     env: childEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
+    ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
   });
 
   child.stdout.setEncoding('utf8');

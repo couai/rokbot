@@ -132,6 +132,26 @@ export const TAILCAT_HELP = `用法：rokbot tailcat <子命令> [选项]
   uninstall [--purge]       卸载 OS 自启服务（默认保留身份密钥）
   logs [-f] [--tail N]      查看脱敏日志`;
 
+export function stripCliContextFlags(argv = []) {
+  const out = [];
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === '--') {
+      out.push(...argv.slice(i));
+      break;
+    }
+    if (token === '--home' || token === '--url') {
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--home=') || token.startsWith('--url=')) {
+      continue;
+    }
+    out.push(token);
+  }
+  return out;
+}
+
 async function makeClient(values) {
   const ctx = resolveContext({ homeFlag: values.home, urlFlag: values.url });
   if (!values.url && !ctx.state?.url) {
@@ -214,7 +234,7 @@ async function cmdInit(argv) {
     writeState(ctx.home, { mode: 'native', port, listen, publicUrl, boxMode, ...(hostEntry ? { hostEntry } : {}) });
     out(`[init] 已初始化 native 实例：${ctx.home}`);
     if (values.start) {
-      const r = await startNativeHost(ctx.home, { mode: 'native', port, hostEntry });
+      const r = await startNativeHost(ctx.home, { mode: 'native', port, hostEntry }, { onProgress: (m) => out(`[init] ${m}`) });
       out(`[up] Host 运行中：${r.origin}/admin/ (PID ${r.pid})`);
     }
     return 0;
@@ -531,9 +551,10 @@ async function cmdDoctor(argv) {
 }
 
 async function cmdConfig(argv) {
-  const sub = argv[0] && !argv[0].startsWith('-') ? argv[0] : 'show';
-  const rest = argv[0] && !argv[0].startsWith('-') ? argv.slice(1) : argv;
-  const { values } = parseFlags(rest, { json: { type: 'boolean' }, mode: { type: 'string' }, doctor: { type: 'boolean' } });
+  const { values } = parseFlags(argv, { json: { type: 'boolean' }, mode: { type: 'string' }, doctor: { type: 'boolean' } });
+  const cleanArgv = stripCliContextFlags(argv);
+  const sub = cleanArgv[0] && !cleanArgv[0].startsWith('-') ? cleanArgv[0] : 'show';
+  const rest = cleanArgv[0] && !cleanArgv[0].startsWith('-') ? cleanArgv.slice(1) : cleanArgv;
   const { ctx, client } = await makeClient(values);
 
   if (sub === 'show') {
@@ -560,8 +581,9 @@ async function cmdConfig(argv) {
     return 0;
   }
   // Delegate offline native subcommands when applicable
+  const needsStdin = !process.stdin.isTTY && rest.some((arg) => /stdin/i.test(arg));
   const res = runNativeHostSubcommand(ctx.home, ctx.state || {}, ['config', sub, ...rest], {
-    input: process.stdin.isTTY ? undefined : readStdinTrimmed(),
+    input: needsStdin ? readStdinTrimmed() : undefined,
   });
   if (res.stdout) process.stdout.write(res.stdout);
   if (res.stderr) process.stderr.write(res.stderr);
@@ -685,7 +707,7 @@ export async function main(argv = process.argv.slice(2)) {
         if (res.status !== 0) fail(res.stderr || res.stdout || 'docker compose up 失败');
         out(`[up] Docker 服务已启动：${ctx.origin}/admin/`);
       } else {
-        const r = await startNativeHost(ctx.home, ctx.state || {});
+        const r = await startNativeHost(ctx.home, ctx.state || {}, { onProgress: (m) => out(`[up] ${m}`) });
         out(`[up] Host 已运行：${r.origin}/admin/ (PID ${r.pid})`);
         if (values.open) openBrowser(`${r.origin}/admin/`);
       }
@@ -707,9 +729,17 @@ export async function main(argv = process.argv.slice(2)) {
     if (first === 'restart') {
       const { values } = parseFlags(rest);
       const ctx = resolveContext({ homeFlag: values.home, urlFlag: values.url });
-      await stopNativeHost(ctx.home);
-      const r = await startNativeHost(ctx.home, ctx.state || {});
-      out(`[restart] Host 已重启：${r.origin}/admin/ (PID ${r.pid})`);
+      if (ctx.mode === 'docker') {
+        const downRes = dockerComposeDown(ctx.home);
+        if (downRes.status !== 0) fail(downRes.stderr || downRes.stdout || 'docker compose stop 失败');
+        const upRes = dockerComposeUp(ctx.home);
+        if (upRes.status !== 0) fail(upRes.stderr || upRes.stdout || 'docker compose up 失败');
+        out(`[restart] Docker 服务已重启：${ctx.origin}/admin/`);
+      } else {
+        await stopNativeHost(ctx.home);
+        const r = await startNativeHost(ctx.home, ctx.state || {}, { onProgress: (m) => out(`[restart] ${m}`) });
+        out(`[restart] Host 已重启：${r.origin}/admin/ (PID ${r.pid})`);
+      }
       return 0;
     }
     if (first === 'logs') {
@@ -727,7 +757,8 @@ export async function main(argv = process.argv.slice(2)) {
     if (first === 'admin') {
       const { values } = parseFlags(rest);
       const ctx = resolveContext({ homeFlag: values.home, urlFlag: values.url });
-      const res = runNativeHostSubcommand(ctx.home, ctx.state || {}, ['admin', ...rest]);
+      const forwarded = stripCliContextFlags(rest);
+      const res = runNativeHostSubcommand(ctx.home, ctx.state || {}, ['admin', ...forwarded]);
       if (res.stdout) process.stdout.write(redactSecrets(res.stdout));
       if (res.stderr) process.stderr.write(redactSecrets(res.stderr));
       return res.status;

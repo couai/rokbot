@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { startMockLlmServer, type MockLlmServerHandle } from '../benchmarks/mock-llm-server.js';
-import { contextReminder, planContext, type SentPrefixState } from '../src/kernel/context-planner.js';
+import { contextReminder, planContext, turnReminder, type SentPrefixState } from '../src/kernel/context-planner.js';
 import { estimateMessagesTokens } from '../src/kernel/context-pruning.js';
 import { rebuildPaysOff } from '../src/kernel/engine/context-cache-tracker.js';
 import type { ChatMessage } from '../src/kernel/providers/types.js';
@@ -21,6 +21,37 @@ const wide = { maxContextTokens: 128_000 };
 const tight = { maxContextTokens: 8_000 };
 
 describe('canonical context plan', () => {
+  it.each(['openai', 'anthropic'] as const)('expires unsigned %s reasoning before budgeting the next turn', async apiFormat => {
+    const read = [system, user('Read'), ...toolPair('file', 'x'.repeat(1800))];
+    const thought = 'r'.repeat(22_000);
+    const current = read.map(m => m.role !== 'assistant' ? m : {
+      ...m, reasoning: thought, reasoningOrigin: { apiFormat, model: 'auto/deepseek-v4.1-flash' },
+    });
+    const live = await planContext([...current, turnReminder(user('Keep going'))], wide);
+    expect(live.messages[2]).toMatchObject({ reasoning: thought });
+    const follow = await planContext([...read, assistant('Checking'), ...tail], {
+      ...tight, previous: live.nextSentState,
+    });
+    expect(follow.messages[2]).toEqual(read[2]);
+    expect(follow.messages[3]).toEqual(read[3]);
+    expect(follow.rebuildReason).toBe('none');
+    expect(follow.estimatedTokens).toBeLessThan(1_000);
+    expect(live.messages[2]).toMatchObject({ reasoning: thought });
+  });
+
+  it('preserves signed and redacted Anthropic blocks across real user turns', async () => {
+    const signed: ChatMessage = {
+      role: 'assistant', content: 'Checked.', reasoning: 'private',
+      reasoningOrigin: { apiFormat: 'anthropic' },
+      thinkingBlocks: [{ thinking: 'private', signature: 'sig' }, { thinking: '', redactedData: 'opaque' }],
+    };
+    const live = await planContext([system, user('Check'), signed], wide);
+    const next = await planContext([system, user('Check'), assistant('Checked.'), user('Next')], {
+      ...wide, previous: live.nextSentState,
+    });
+    expect(next.messages[2]).toEqual(signed);
+  });
+
   it('pins the actual emergency preview across appends and moved offsets, never across changed results', async () => {
     const original = 'payload'.repeat(4_000);
     const raw = [system, user('Read'), ...toolPair('file', original), ...tail];

@@ -330,6 +330,7 @@ export async function evaluateProactiveDecisionGate(
 
 export class ProactiveEngine {
   private timer: ReturnType<typeof setInterval> | null = null;
+  private ticking = false;
   private onTrigger: ((agentId: string, userId: string, promptHint: string) => Promise<void>) | null = null;
   private decisionGate?: ProactiveDecisionGate;
 
@@ -402,16 +403,6 @@ export class ProactiveEngine {
       return currentMin >= startMin && currentMin < endMin;
     }
     return currentMin >= startMin || currentMin < endMin;
-  }
-
-  private recordHistory(
-    userId: string,
-    entry: { agentId: string; decision: string; archetype: string; atMs: number; unansweredCount?: number },
-  ): void {
-    const scope = `proactive_history:${userId}`;
-    const list = this.db.getJsonScope<Array<Record<string, unknown>>>(scope, []);
-    const next = [...list, entry].slice(-100);
-    this.db.setJsonScope(scope, next);
   }
 
   getLastUserInteractionAtMs(agentId: string): number {
@@ -527,7 +518,20 @@ export class ProactiveEngine {
   }
 
   async tick(nowMs = Date.now()): Promise<number> {
-    if (!this.onTrigger) return 0;
+    const onTrigger = this.onTrigger;
+    if (!onTrigger || this.ticking) return 0;
+    this.ticking = true;
+    try {
+      return await this.runTick(nowMs, onTrigger);
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  private async runTick(
+    nowMs: number,
+    onTrigger: (agentId: string, userId: string, promptHint: string) => Promise<void>,
+  ): Promise<number> {
     const rows = this.db.db
       .prepare('SELECT * FROM proactive_configs WHERE enabled = 1')
       .all() as Array<Record<string, unknown>>;
@@ -709,7 +713,7 @@ export class ProactiveEngine {
           gateDecision = null;
         }
         if (gateDecision === 'SILENT') {
-          this.recordHistory(ag.ownerUserId, {
+          recordOwnerHistory(ag.ownerUserId, {
             agentId,
             decision: 'skipped_decision_gate',
             archetype: persona.archetype,
@@ -723,7 +727,7 @@ export class ProactiveEngine {
       this.db.db.prepare('UPDATE proactive_configs SET last_sent_at_ms = ? WHERE agent_id = ?').run(nowMs, agentId);
       recordOwnerHistory(ag.ownerUserId, { agentId, decision: 'sent', archetype: persona.archetype, atMs: nowMs });
       try {
-        await this.onTrigger(agentId, ag.ownerUserId, prompt);
+        await onTrigger(agentId, ag.ownerUserId, prompt);
         triggered += 1;
       } catch {
         // non-fatal

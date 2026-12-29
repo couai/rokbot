@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HostServer } from '../src/server/app.js';
 import { DEFAULT_UPDATES_UPSTREAM_URL } from '../src/server/updates.js';
 
@@ -528,6 +528,48 @@ describe('HostUpdatesService', () => {
     const asset = await fetch(`${env.server.url}/web/assets/app-abc12345.js`);
     expect(asset.status).toBe(200);
     expect(await asset.text()).toContain('console.log("updated")');
+  });
+
+  it.each([false, true])('rolls back a failed Web activation only while the active path is vacant (replacement=%s)', async (replacement) => {
+    const { dir, server } = await setupEnv();
+    const archive = buildTarGz([{ name: 'dist/index.html', content: 'upgraded' }]);
+    const sha256 = createHash('sha256').update(archive).digest('hex');
+    const upstream = http.createServer((req, res) => {
+      if (req.url === '/bundle') return res.end(archive);
+      res.end(JSON.stringify({ version: '1.2.3', downloadUrl: `${baseUrl}/bundle`, sha256 }));
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const baseUrl = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
+    cleanups.push(() => new Promise<void>((resolve) => upstream.close(() => resolve())));
+    server.updates.updateConfig({ upstreamBaseUrl: baseUrl, autoCheckEnabled: false });
+
+    const active = path.join(dir, 'web-dist-active');
+    const index = path.join(active, 'index.html');
+    fs.mkdirSync(active);
+    fs.writeFileSync(index, 'previous');
+    const rename = fs.renameSync;
+    const spy = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (to === active && String(from).includes('web-dist-staging-')) {
+        expect(fs.existsSync(active)).toBe(false);
+        if (replacement) {
+          fs.mkdirSync(active);
+          fs.writeFileSync(index, 'concurrent');
+        }
+        throw new Error('activation failed');
+      }
+      rename(from, to);
+    });
+    try {
+      await expect(server.updates.applyWebUpdate()).rejects.toThrow('activation failed');
+      const restores = spy.mock.calls.filter(([from, to]) => to === active && String(from).includes('web-dist-prev-'));
+      expect(restores).toHaveLength(replacement ? 0 : 1);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fs.readFileSync(index, 'utf8')).toBe(replacement ? 'concurrent' : 'previous');
+    expect(fs.readdirSync(dir).filter((name) => /^web-dist-(staging|prev)-/.test(name))).toEqual([]);
+    await expect(server.updates.applyWebUpdate()).resolves.toMatchObject({ ok: true, version: '1.2.3' });
+    expect(fs.readFileSync(index, 'utf8')).toBe('upgraded');
   });
 
   it('localizes update push notifications per user/device locale and propagates bilingual fields', async () => {

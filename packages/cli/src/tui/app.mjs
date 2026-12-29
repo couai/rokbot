@@ -516,7 +516,7 @@ export async function runTui({ homeFlag, urlFlag } = {}) {
       }
       if (actionId === 'host-start') {
         state.busy = '启动原生 Host…'; repaint();
-        const r = await startNativeHost(state.ctx.home, state.ctx.state || {});
+        const r = await startNativeHost(state.ctx.home, state.ctx.state || {}, { onProgress: (m) => { state.busy = m; repaint(); } });
         setToast(`Host 已运行 (PID ${r.pid})`, 'ok');
         await refreshAll(false);
         return;
@@ -530,7 +530,7 @@ export async function runTui({ homeFlag, urlFlag } = {}) {
       if (actionId === 'host-restart') {
         state.busy = '重启原生 Host…'; repaint();
         await stopNativeHost(state.ctx.home);
-        await startNativeHost(state.ctx.home, state.ctx.state || {});
+        await startNativeHost(state.ctx.home, state.ctx.state || {}, { onProgress: (m) => { state.busy = m; repaint(); } });
         setToast('Host 已重启', 'ok');
         await refreshAll(false);
         return;

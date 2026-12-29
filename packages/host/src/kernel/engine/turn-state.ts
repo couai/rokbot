@@ -112,9 +112,8 @@ export const EMPTY_RESPONSE_NUDGE_PROMPT =
   '<system_reminder>Please continue. Respond to the user or make tool calls.</system_reminder>';
 
 export const DEFERRED_TOOL_EMPTY_RESPONSE_NUDGE_PROMPT =
-  '<system_reminder>Your previous step produced no visible reply and no tool call. ' +
-  'If you tried to call an on-demand/deferred tool whose schema is not yet loaded, the model gateway strips unloaded tool calls. ' +
-  'Call `ToolSearch({ names: ["..."] })` or `ToolSearch({ query: "..." })` first to load the tool schema, or reply directly to the user.</system_reminder>';
+  '<system_reminder>No reply or tool call arrived. Reply directly or use the offered tools. ' +
+  'Use `ToolSearch` only for a needed tool in the on-demand catalog.</system_reminder>';
 
 /**
  * Dual-brain frontdesk empty-response recovery prompt. Strict gateways that silently strip

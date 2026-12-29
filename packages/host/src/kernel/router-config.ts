@@ -122,6 +122,7 @@ export function publicModelConfig(
     botRoutes: row.config.botRoutes,
     botVoiceRoutes: row.config.botVoiceRoutes ?? {},
     scenarioRoutes: row.config.scenarioRoutes,
+    ...(row.config.adaptiveRouting !== undefined ? { adaptiveRouting: row.config.adaptiveRouting } : {}),
   };
   return {
     ok: true,

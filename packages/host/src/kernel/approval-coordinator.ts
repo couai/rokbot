@@ -1,4 +1,5 @@
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
+import type { BoxManager } from '../box/client.js';
 import type { EventBus } from '../events/bus.js';
 import type { PushDispatcher } from '../notifications/push.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
@@ -6,7 +7,9 @@ import { HttpError } from '../util/http.js';
 import { uuid } from '../util/ids.js';
 import type { TurnLifecycle, TurnGeneration } from './turn-lifecycle.js';
 import type { ApprovalExpirySweeper } from './approval-expiry.js';
-import type { AutoReviewAppliedRule } from './auto-review.js';
+import { classifyAutoReviewAction, type AutoReviewAppliedRule } from './auto-review.js';
+import { PATH_ACCESS_PREFIX, pathAccessApprovalReview } from './path-access-approval.js';
+import type { ModelRouter } from './router.js';
 import {
   buildPendingToolBatch,
   parseParkedBatch,
@@ -14,11 +17,12 @@ import {
   type PendingToolBatchStore,
   type ToolExecutionJournal,
   type ParkedToolBatch,
+  type PendingToolExecutionContract,
 } from './engine/index.js';
 import type { PromptRole } from './prompt-assembler.js';
 import type { ToolCall } from './providers/types.js';
 import { formatFormSubmissionPrompt, formatWidgetSelectionPrompt } from './widget-selection.js';
-import { APPROVAL_CARD_TTL_MS, type ToolRunner, type ToolExecutionResult } from './tools.js';
+import { APPROVAL_CARD_TTL_MS, type ApprovalCheck, type ToolRunner, type ToolExecutionResult } from './tools.js';
 import type { PendingWorkLedger } from './turn-continuity.js';
 import type { VoiceActivity } from './worker-activity.js';
 import type { WebhookDispatcher } from './webhooks.js';
@@ -49,6 +53,8 @@ function approvalContainerKey(msgType: string) {
 }
 
 interface ApprovalCoordinatorDeps {
+  boxManager: BoxManager;
+  router: ModelRouter;
   db: HostDatabase;
   bus: EventBus;
   push: PushDispatcher | undefined;
@@ -541,6 +547,9 @@ export class ApprovalCoordinator {
     const effectiveDecision = isOrphanSubagentAllow ? 'expire' : params.decision;
     const orphanReason = 'Subagent session ended before approval was resolved';
 
+    const isPathAccessCard =
+      msgType === 'local-tool-permission' && Boolean(aprRow?.action_signature?.startsWith(PATH_ACCESS_PREFIX));
+    let oneShotPathGrant: { agentId: string; folder: string } | null = null;
     if (aprRow) {
       const claim = this.deps.db.db
         .prepare("UPDATE approvals SET status = ?, decision = ?, resolved_at_ms = ? WHERE agent_id = ? AND entry_id = ? AND status = 'pending'")
@@ -549,6 +558,29 @@ export class ApprovalCoordinator {
       if (effectiveStatus === 'always-allowed') {
         const sig = aprRow.action_signature ?? `${String(box.toolName ?? 'box_exec')}:${String(box.command ?? '')}`;
         this.deps.tools.recordAlwaysAllow(params.agentId, params.entryId, msgType, sig);
+      }
+      if (
+        (effectiveStatus === 'approved' || effectiveStatus === 'always-allowed') &&
+        isPathAccessCard &&
+        stored?.toolName && stored.arguments
+      ) {
+        // Recheck the actual speaker, caller and tool arguments. A generic request_approval
+        // can supply an action signature, but cannot authorize a filesystem grant.
+        const speakerId = stored.speakerId ?? params.agentId;
+        const review = pathAccessApprovalReview(this.deps, speakerId, stored.userId ?? '', stored.toolName, stored.arguments);
+        if (review && review.actionSignature === aprRow.action_signature) {
+          const folder = review.actionSignature.slice(PATH_ACCESS_PREFIX.length);
+          if (effectiveStatus === 'always-allowed') {
+            try {
+              this.deps.boxManager.grantBotPathAccess(speakerId, folder, true);
+            } catch (err) {
+              // Settle the claimed card even if the folder can no longer be granted.
+              console.warn('[path-access] refused to grant', folder, err instanceof Error ? err.message : err);
+            }
+          } else {
+            oneShotPathGrant = { agentId: speakerId, folder };
+          }
+        }
       }
     } else if (effectiveStatus === 'always-allowed') {
       const sig = `${String(box.toolName ?? 'box_exec')}:${String(box.command ?? '')}`;
@@ -616,12 +648,143 @@ export class ApprovalCoordinator {
     // fresh cancellation fence, while the journal retains the original action ID.
     const toolName = stored?.toolName ?? aprRow?.tool_name ?? (typeof box.toolName === 'string' ? box.toolName : undefined);
     return this.deps.turns.enqueue(stored?.groupRoomId ?? params.agentId, (turn) =>
-      this.resumeApproval(turn, params, stored, box, toolName), discardBatch);
+      this.resumeApproval(turn, params, stored, box, toolName, oneShotPathGrant), discardBatch);
+  }
+
+  private async runWithOneShotPathAccess<T>(agentId: string, folder: string, fn: () => Promise<T>): Promise<T> {
+    let clientReady = false;
+    try {
+      return await this.deps.boxManager.withOneShotPathAccess(agentId, folder, () => {
+        clientReady = true;
+        return fn();
+      });
+    } catch (err) {
+      if (clientReady) throw err;
+      console.warn('[path-access] refused one-shot grant', folder, err instanceof Error ? err.message : err);
+      return fn();
+    }
+  }
+
+  private parkApprovalCard(params: {
+    agent: AgentRecord;
+    requestId: string;
+    journalTurnId: string;
+    speakerId: string;
+    userId: string;
+    toolCallId: string;
+    toolName: string;
+    args: Record<string, unknown>;
+    review: ApprovalCheck;
+    nextParked: ParkedToolBatch | null;
+    groupRoomId?: string;
+    groupRoomName?: string;
+  }): void {
+    const { agent, requestId, journalTurnId, speakerId, userId, toolCallId, toolName, args, review, nextParked, groupRoomId, groupRoomName } = params;
+    const agentId = agent.id;
+    const nextNow = Date.now();
+    const nextExpiresAtMs = nextNow + APPROVAL_CARD_TTL_MS;
+    const nextCardId = `apr-${uuid().slice(0, 12)}`;
+    const nextType = review.approvalType;
+    const nextKey = nextType === 'local-tool-permission' || nextType === 'connector-grant' ? 'ask' : 'approval';
+    if (nextParked) {
+      this.deps.pendingBatches.park(agentId, nextCardId, nextParked);
+    }
+    const nextCardEntry = this.deps.db.appendTranscriptEntry(agentId, {
+      kind: 'send-message',
+      id: nextCardId,
+      streaming: false,
+      requestId,
+      message: {
+        type: nextType,
+        title: String(args.title ?? `Approve ${toolName}`),
+        [nextKey]: {
+          requestId: toolCallId,
+          toolName: String(args.toolName ?? toolName),
+          title: String(args.title ?? `Approve ${toolName}`),
+          subtitle: String(args.subtitle ?? 'Requires approval'),
+          command: String(args.command ?? JSON.stringify(args)),
+          reason: review.reason ?? String(args.reason ?? ''),
+          status: 'pending',
+          expiresAtMs: nextExpiresAtMs,
+          ...(groupRoomId ? { groupRoomId, groupRoomName } : {}),
+        },
+      },
+      timestampMs: nextNow,
+    });
+    this.deps.db.db
+      .prepare(
+        `INSERT INTO approvals (id, agent_id, entry_id, approval_type, tool_name, action_signature, tool_args_json, status, expires_at_ms, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      )
+      .run(
+        uuid(),
+        agentId,
+        nextCardId,
+        nextType,
+        toolName,
+        review.actionSignature,
+        JSON.stringify({
+          toolCallId,
+          toolName,
+          arguments: args,
+          requestId,
+          journalTurnId,
+          userId,
+          speakerId,
+          ...(groupRoomId ? { groupRoomId, groupRoomName } : {}),
+          ...(nextParked ? { parkedBatch: serializeParkedBatch(nextParked) } : {}),
+        }),
+        nextExpiresAtMs,
+        nextNow,
+      );
+    this.deps.db.updateAgentFields(agentId, {
+      awaitingUserResponse: { kind: 'approval', entryId: nextCardId },
+    });
+    this.deps.approvalExpiry.schedule(agentId, nextCardId, nextExpiresAtMs);
+    this.deps.bus.publish('transcript', { type: 'appended', agentId, entry: nextCardEntry }, { ownerUserId: agent.ownerUserId, agentId });
+    this.deps.syncActiveProgress(agentId, { publish: true });
+  }
+
+  /** Parked siblings have not passed the turn's risk or folder checks yet. */
+  private async reviewParkedCall(
+    batch: ParkedToolBatch, call: PendingToolExecutionContract, signal: AbortSignal,
+  ): Promise<ApprovalCheck> {
+    const { speakerId, userId, requestId } = batch;
+    const { outerToolName: name, arguments: args } = call;
+    const review = this.deps.tools.checkAutoReview(speakerId, userId, name, args, requestId);
+    if (review.required || review.blocked) return review;
+
+    const isReadOnlyBoxGui =
+      name === 'box_gui_action' &&
+      !Array.isArray(args?.actions) &&
+      ['screen', 'windows', 'active_window', 'ui_tree'].includes(String(args?.action ?? ''));
+    if (
+      name === 'box_exec' ||
+      name === 'await_shell' ||
+      name === 'box_write_file' ||
+      name === 'box_edit_file' ||
+      name === 'box_apply_patch' ||
+      name === 'box_apply_edits' ||
+      (name === 'box_gui_action' && !isReadOnlyBoxGui)
+    ) {
+      const risk = await classifyAutoReviewAction({
+        db: this.deps.db, router: this.deps.router, connectors: this.deps.tools.connectors,
+        agentId: speakerId, userId, toolName: name, args, signal,
+      });
+      if (risk.decision === 'block' || (risk.decision === 'ask' && risk.source !== 'default')) {
+        return {
+          required: risk.decision === 'ask', blocked: risk.decision === 'block',
+          approvalType: 'auto-review-approval', actionSignature: review.actionSignature, reason: risk.reason,
+        };
+      }
+    }
+    return pathAccessApprovalReview(this.deps, speakerId, userId, name, args) ?? review;
   }
 
   private async resumeApproval(
     turn: TurnGeneration, params: { agentId: string; entryId: string; decision: string },
     stored: StoredApproval | null, box: Record<string, unknown>, realToolName?: string,
+    oneShotPathGrant: { agentId: string; folder: string } | null = null,
   ): Promise<void> {
     const agent = this.deps.db.getAgentRecord(params.agentId);
     const tcId = stored?.toolCallId ?? `tc-${uuid().slice(0, 8)}`;
@@ -681,7 +844,31 @@ export class ApprovalCoordinator {
 
     if (params.decision === 'allow' || params.decision === 'allow-once' || params.decision === 'always') {
       if (realToolName && realToolName !== 'request_approval') {
-        const execRes = await executeApproved(speakerId, userId, reqId, tcId, realToolName, tcArgs);
+        if (!oneShotPathGrant) {
+          const pathReview = pathAccessApprovalReview(this.deps, speakerId, userId, realToolName, tcArgs);
+          if (pathReview?.required) {
+            this.parkApprovalCard({
+              agent,
+              requestId: reqId,
+              journalTurnId,
+              speakerId,
+              userId,
+              toolCallId: tcId,
+              toolName: realToolName,
+              args: tcArgs,
+              review: pathReview,
+              nextParked: parkedBatch && parkedBatch.remainingCalls.length > 0 ? parkedBatch : null,
+              groupRoomId: stored?.groupRoomId,
+              groupRoomName: stored?.groupRoomName,
+            });
+            return;
+          }
+        }
+        const execRes = oneShotPathGrant
+          ? await this.runWithOneShotPathAccess(oneShotPathGrant.agentId, oneShotPathGrant.folder, () =>
+              executeApproved(speakerId, userId, reqId, tcId, realToolName, tcArgs),
+            )
+          : await executeApproved(speakerId, userId, reqId, tcId, realToolName, tcArgs);
         if (!execRes || signal.aborted) return;
         try {
           const rawOut = typeof execRes.output === 'string' ? execRes.output : JSON.stringify(execRes.output ?? {});
@@ -751,13 +938,8 @@ export class ApprovalCoordinator {
       for (let idx = 0; idx < parkedBatch.remainingCalls.length; idx++) {
         if (signal.aborted) return;
         const sibling = parkedBatch.remainingCalls[idx]!;
-        const siblingReview = this.deps.tools.checkAutoReview(
-          parkedBatch.speakerId,
-          parkedBatch.userId,
-          sibling.outerToolName,
-          sibling.arguments,
-          parkedBatch.requestId,
-        );
+        const siblingReview = await this.reviewParkedCall(parkedBatch, sibling, signal);
+        if (signal.aborted) return;
         if (siblingReview.blocked) {
           const tcEntry = this.deps.db.appendTranscriptEntry(params.agentId, {
             kind: 'tool-call',
@@ -783,11 +965,6 @@ export class ApprovalCoordinator {
           continue;
         }
         if (siblingReview.required) {
-          const nextNow = Date.now();
-          const nextExpiresAtMs = nextNow + APPROVAL_CARD_TTL_MS;
-          const nextCardId = `apr-${uuid().slice(0, 12)}`;
-          const nextType = siblingReview.approvalType;
-          const nextKey = nextType === 'local-tool-permission' || nextType === 'connector-grant' ? 'ask' : 'approval';
           const rest = parkedBatch.remainingCalls.slice(idx + 1).map((c) => ({
             id: c.toolCallId,
             name: c.outerToolName,
@@ -804,61 +981,20 @@ export class ApprovalCoordinator {
                   startIndex: sibling.index + 1,
                 })
               : null;
-          if (nextParked) {
-            this.deps.pendingBatches.park(params.agentId, nextCardId, nextParked);
-          }
-          const nextCardEntry = this.deps.db.appendTranscriptEntry(params.agentId, {
-            kind: 'send-message',
-            id: nextCardId,
-            streaming: false,
+          this.parkApprovalCard({
+            agent,
             requestId: parkedBatch.requestId,
-            message: {
-              type: nextType,
-              title: String(sibling.arguments.title ?? `Approve ${sibling.outerToolName}`),
-              [nextKey]: {
-                requestId: sibling.toolCallId,
-                toolName: String(sibling.arguments.toolName ?? sibling.outerToolName),
-                title: String(sibling.arguments.title ?? `Approve ${sibling.outerToolName}`),
-                subtitle: String(sibling.arguments.subtitle ?? 'Requires approval'),
-                command: String(sibling.arguments.command ?? JSON.stringify(sibling.arguments)),
-                reason: siblingReview.reason ?? String(sibling.arguments.reason ?? ''),
-                status: 'pending',
-                expiresAtMs: nextExpiresAtMs,
-              },
-            },
-            timestampMs: nextNow,
+            journalTurnId,
+            speakerId: parkedBatch.speakerId,
+            userId: parkedBatch.userId,
+            toolCallId: sibling.toolCallId,
+            toolName: sibling.outerToolName,
+            args: sibling.arguments,
+            review: siblingReview,
+            nextParked,
+            groupRoomId: stored?.groupRoomId,
+            groupRoomName: stored?.groupRoomName,
           });
-          this.deps.db.db
-            .prepare(
-              `INSERT INTO approvals (id, agent_id, entry_id, approval_type, tool_name, action_signature, tool_args_json, status, expires_at_ms, created_at_ms)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-            )
-            .run(
-              uuid(),
-              params.agentId,
-              nextCardId,
-              nextType,
-              sibling.outerToolName,
-              siblingReview.actionSignature,
-              JSON.stringify({
-                toolCallId: sibling.toolCallId,
-                toolName: sibling.outerToolName,
-                arguments: sibling.arguments,
-                requestId: parkedBatch.requestId,
-                journalTurnId,
-                userId: parkedBatch.userId,
-                speakerId: parkedBatch.speakerId,
-                ...(stored?.groupRoomId ? { groupRoomId: stored.groupRoomId, groupRoomName: stored.groupRoomName } : {}),
-                ...(nextParked ? { parkedBatch: serializeParkedBatch(nextParked) } : {}),
-              }),
-              nextExpiresAtMs,
-              nextNow,
-            );
-          this.deps.db.updateAgentFields(params.agentId, {
-            awaitingUserResponse: { kind: 'approval', entryId: nextCardId },
-          });
-          this.deps.approvalExpiry.schedule(params.agentId, nextCardId, nextExpiresAtMs);
-          this.deps.bus.publish('transcript', { type: 'appended', agentId: params.agentId, entry: nextCardEntry }, { ownerUserId: agent.ownerUserId, agentId: params.agentId });
           shouldResumeTurn = false;
           break;
         }

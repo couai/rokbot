@@ -1,8 +1,9 @@
+import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { EventBus } from '../events/bus.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { uuid } from '../util/ids.js';
 import { hasVisibleText, isExplicitSilentReply, isSilentSentinelText } from '../util/silent-reply.js';
-import type { ChatHistory } from './chat-history.js';
+import { isSyntheticTimeAnchorMessage, type ChatHistory } from './chat-history.js';
 import { autoCompactionThreshold, compactMessagesInPlaceForOverflow } from './compaction.js';
 import {
   createFrontdeskEmptyResponseNudgePrompt, createLoopReminderMessage, createUnbackedPromiseNudgePrompt,
@@ -33,10 +34,13 @@ export interface TurnRetryDeps {
   backgroundJobs: BackgroundJobManager;
   listSubagents: (id: string) => SubagentRecord[];
   isDemoLlmMode: () => boolean;
-  invalidateSentPrefixState: (id: string) => void;
+  invalidateSentPrefixState: (id: string, reason: 'overflow') => void;
 }
 
-type Compacted = NonNullable<Awaited<ReturnType<typeof compactMessagesInPlaceForOverflow>>>;
+type Compacted = NonNullable<Awaited<ReturnType<typeof compactMessagesInPlaceForOverflow>>> & {
+  previousBoundary: number;
+  activeBeforeCmp: TolerantTranscriptEntry[];
+};
 
 /** A speaker's retry budgets span multiple provider samples. Only length and decode retries
  * carry per-step counters forward. The caller owns generation checks around async compaction. */
@@ -65,6 +69,10 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
   let unbackedPromiseNudged = false;
   let phantomDispatchRetries = 0;
   let inlineCompactionRetries = 0;
+  let lastCompactionSnapshot: {
+    previousBoundary: number;
+    entries: TolerantTranscriptEntry[];
+  } | null = null;
   let skipPerStepCounterReset = false;
 
   function tryOverflow(err: unknown, message: string, candidate: StepCandidate) {
@@ -75,41 +83,71 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
           message,
         })) return;
     inlineCompactionRetries++;
+    // Reuse the retained transcript slice across repeated overflows in this turn so
+    // prompts or attachments admitted during an earlier summary are never swept into
+    // `compactedThroughSeq` when they were absent from `messages`.
+    const previousCmp = !conversation.isGroup && !lastCompactionSnapshot
+      ? deps.db.getLatestActiveCompaction(convId)
+      : null;
+    const previousBoundary = lastCompactionSnapshot
+      ? lastCompactionSnapshot.previousBoundary
+      : (previousCmp?.compactedThroughSeq ?? previousCmp?.seq ?? 0);
+    const activeBeforeCmp = lastCompactionSnapshot
+      ? lastCompactionSnapshot.entries
+      : !conversation.isGroup
+        ? deps.db.getActiveTranscriptAfterSeq(convId, previousBoundary, 500, {
+            excludeTurnMarkers: true,
+          })
+        : [];
     return compactMessagesInPlaceForOverflow({
       agentId: convId,
       messages,
       attempt: inlineCompactionRetries,
       summarizer: deps.summarizer,
       useLlm: !deps.isDemoLlmMode(),
-      streamSummaryFn: (p) => deps.summaries.streamSummaryText(p),
-    });
+      streamSummaryFn: (p) => deps.summaries.streamSummaryText({
+        ...p, ...(conversation.isGroup ? { botId: speaker.id } : {}),
+      }),
+    }).then((compacted) => (compacted ? { ...compacted, previousBoundary, activeBeforeCmp } : null));
   }
 
   function applyCompaction(compacted: Compacted) {
-    const retainedCount = Math.max(0, compacted.messages.filter((m) => m.role !== 'system').length - 1);
+    // The synthetic summary and Host nudges have no corresponding transcript rows.
+    // One assistant message may cover a prose row plus multiple tool-call rows.
+    const retainedCount = (compacted.retainedTail ?? []).reduce((count, m) => {
+      if (m.role === 'user' && (m.turnContinuation || isSyntheticTimeAnchorMessage(m))) return count;
+      if (m.role === 'assistant' && m.toolCalls?.length) {
+        return count + m.toolCalls.length + (m.content.trim() ? 1 : 0);
+      }
+      return count + 1;
+    }, 0);
     messages.splice(0, messages.length, ...compacted.messages);
-    deps.invalidateSentPrefixState(convId);
-    // Map the retained message count back onto transcript entries, counting from where
-    // the in-flight history itself started (the previous compaction's boundary, as in
-    // buildChatHistory). Archived entries are not flagged `branched`, so counting from
-    // the beginning would push the new boundary past turns that are still retained.
-    const previousCmp = deps.db.getLatestActiveCompaction(convId);
-    const activeBeforeCmp = deps.db.getActiveTranscriptAfterSeq(
-      convId,
-      previousCmp ? (previousCmp.compactedThroughSeq ?? previousCmp.seq) : 0,
-      500,
-    );
+    // A member's in-flight context can contain private reminders and tool
+    // results. Only normal room compaction may advance the shared checkpoint.
+    if (conversation.isGroup) return;
+    deps.invalidateSentPrefixState(convId, 'overflow');
+    // Map the retained message count back onto the transcript snapshot captured
+    // before asynchronous summarization began, so any prompt or attachment
+    // admitted while summarizing stays after the checkpoint.
+    const { previousBoundary, activeBeforeCmp } = compacted;
     const archiveEndIdx = Math.max(0, activeBeforeCmp.length - retainedCount);
+    // A second overflow can re-summarize just the previous handoff. Omitting
+    // its boundary would make the new checkpoint hide the entire retained batch.
     const compactedThroughSeq = activeBeforeCmp
       .slice(0, archiveEndIdx)
-      .reduce((maxSeq, item) => (typeof item.seq === 'number' && item.seq > maxSeq ? item.seq : maxSeq), 0);
+      .reduce((maxSeq, item) => (typeof item.seq === 'number' && item.seq > maxSeq ? item.seq : maxSeq), previousBoundary);
+    lastCompactionSnapshot = {
+      previousBoundary: compactedThroughSeq,
+      entries: activeBeforeCmp.slice(archiveEndIdx),
+    };
     const cmpEntry = deps.db.appendTranscriptEntry(convId, {
       kind: 'context-compaction',
       id: `cmp-${uuid().slice(0, 12)}`,
       summary: compacted.summary,
       isSummary: true,
+      ...(compacted.retainedTail ? { inlineSummary: true } : {}),
       compactedEntriesCount: compacted.compactedCount,
-      ...(compactedThroughSeq > 0 ? { compactedThroughSeq } : {}),
+      compactedThroughSeq,
       forced: false,
       timestampMs: Date.now(),
     });
@@ -219,7 +257,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     ) {
       addReminder({
         role: 'user',
-        content: dualBrainEnabled
+        content: dualBrainEnabled && offeredToolNames.has('DispatchWorkerTask')
           ? createFrontdeskEmptyResponseNudgePrompt([...offeredToolNames])
           : opts?.hasDeferredTools
             ? DEFERRED_TOOL_EMPTY_RESPONSE_NUDGE_PROMPT
@@ -248,7 +286,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       addReminder({
         role: 'user',
         content: opts?.hasDeferredTools
-          ? 'Reminder: No tool call or background worker has been started yet (if you tried to call an on-demand/deferred tool without loading it first, the gateway stripped it). Load any needed deferred tool via `ToolSearch` first, then invoke the needed tool(s) right now — do NOT reply with a promise to check.'
+          ? 'No work has started. Use the offered tools now or answer directly. Use `ToolSearch` only for a needed tool in the on-demand catalog.'
           : 'Reminder: No tool call or background worker has been started yet. Do NOT reply with a promise to check later — actually invoke the needed tool(s) right now (or answer directly if no tool is needed).',
       });
       return 'retry';
@@ -269,7 +307,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       addReminder({
         role: 'user',
         content: createUnbackedPromiseNudgePrompt({
-          dualBrainFrontdesk: dualBrainEnabled,
+          dualBrainFrontdesk: dualBrainEnabled && offeredToolNames.has('DispatchWorkerTask'),
           offeredToolNames: [...offeredToolNames],
         }),
       });

@@ -564,7 +564,7 @@ export const ADMIN_UI_CAP_SHARED_JS = `
       '<div class="mq-chart-head">' +
       '<span>' + esc(t('剩余额度走势', 'Remaining quota')) + '</span>' +
       '<span class="mq-chart-forecast">' + esc(forecastHeadline) + '</span>' +
-      '<select class="mq-chart-range" data-quota-range="' + esc(card.accountId) + '">' +
+      '<select class="select mq-chart-range" data-select-pill="1" data-quota-range="' + esc(card.accountId) + '">' +
       '<option value="cycle"' + (range === 'cycle' ? ' selected' : '') + '>' + esc(t('本周期', 'Cycle')) + '</option>' +
       '<option value="7d"' + (range === '7d' ? ' selected' : '') + '>' + esc(t('近 7 天', '7d')) + '</option>' +
       '<option value="30d"' + (range === '30d' ? ' selected' : '') + '>' + esc(t('近 30 天', '30d')) + '</option>' +

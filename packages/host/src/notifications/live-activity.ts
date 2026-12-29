@@ -107,9 +107,14 @@ export class LiveActivityThrottler {
   private readonly lastSentAtMs = new Map<string, number>();
   private readonly lastPhase = new Map<string, string>();
 
-  constructor(private readonly minIntervalMs = 2500) {}
+  constructor(
+    private readonly minIntervalMs = 2500,
+    private readonly maxEntries = 512,
+    private readonly entryTtlMs = 6 * 60 * 60_000,
+  ) {}
 
   shouldSend(snapshot: LiveActivitySnapshot, nowMs = Date.now()): boolean {
+    this.prune(nowMs);
     const urgent =
       snapshot.phase === 'waiting_approval' ||
       snapshot.phase === 'done' ||
@@ -133,8 +138,33 @@ export class LiveActivityThrottler {
     this.lastPhase.delete(activityId);
   }
 
+  get size(): number {
+    return this.lastSentAtMs.size;
+  }
+
+  private prune(nowMs: number): void {
+    if (this.entryTtlMs > 0) {
+      for (const [id, ts] of this.lastSentAtMs) {
+        if (nowMs - ts > this.entryTtlMs) {
+          this.lastSentAtMs.delete(id);
+          this.lastPhase.delete(id);
+        }
+      }
+    }
+    while (this.maxEntries > 0 && this.lastSentAtMs.size > this.maxEntries) {
+      const oldest = this.lastSentAtMs.keys().next().value;
+      if (oldest === undefined) break;
+      this.lastSentAtMs.delete(oldest);
+      this.lastPhase.delete(oldest);
+    }
+  }
+
   private record(snapshot: LiveActivitySnapshot, nowMs: number): void {
+    // Refresh insertion order for LRU eviction.
+    this.lastSentAtMs.delete(snapshot.activityId);
+    this.lastPhase.delete(snapshot.activityId);
     this.lastSentAtMs.set(snapshot.activityId, nowMs);
     this.lastPhase.set(snapshot.activityId, snapshot.phase);
+    this.prune(nowMs);
   }
 }

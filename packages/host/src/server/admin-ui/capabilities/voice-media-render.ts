@@ -198,7 +198,12 @@ export const ADMIN_UI_CAP_VOICE_MEDIA_RENDER_JS = `
     }
     return '<div class="media-audio-bar">' +
       '<div class="row" style="justify-content:space-between;font-size:11.5px;color:var(--text-secondary)"><span>' + esc(ttsAud.label || t('试听音频', 'Preview')) + '</span><span>' + esc((ttsAud.latencyMs != null ? (ttsAud.latencyMs + 'ms') : '') + (ttsAud.bytes ? (' · ' + Math.round(ttsAud.bytes / 1024) + 'KB') : '')) + '</span></div>' +
-      '<audio id="ttsPreviewAudioEl" controls src="' + esc(ttsAud.src) + '"></audio></div>';
+      '<div class="rok-audio">' +
+      '<audio id="ttsPreviewAudioEl" preload="metadata" class="hidden" src="' + esc(ttsAud.src) + '"></audio>' +
+      '<button type="button" class="rok-audio-play" aria-label="' + esc(t('播放', 'Play')) + '"></button>' +
+      '<div class="rok-audio-track" role="slider" aria-label="' + esc(t('播放进度', 'Audio progress')) + '"><div class="rok-audio-fill"></div></div>' +
+      '<span class="rok-audio-time">0:00 / 0:00</span>' +
+      '</div></div>';
   }
 
   function renderSttResultHtml() {
@@ -603,6 +608,10 @@ export const ADMIN_UI_CAP_VOICE_MEDIA_RENDER_JS = `
     conn.url = (secKey === 'realtimeVoice' && epOverride) ? epOverride : (derived.url || '');
     conn.oauthAccountId = (pObj.authType === 'oauth' && pObj.oauthAccountId) ? pObj.oauthAccountId : '';
     conn.hasApiKey = Boolean(pObj.hasApiKey);
+    if (prevProvId !== pObj.id && secKey === 'tts' && pKind === 'volcengine-agent-plan') {
+      conn.voice = getUiMediaProvDesc(pKind).tts.defaultVoice;
+      delete conn.referenceId;
+    }
     if (nextModelId) {
       conn.model = nextModelId;
     } else if (secKey !== 'webSearch' && prevProvId !== pObj.id) {
@@ -795,11 +804,16 @@ export const ADMIN_UI_CAP_VOICE_MEDIA_RENDER_JS = `
                 var isP = state.ttsPlayingVoiceId === vid;
                 var isL = state.ttsLoadingVoiceId === vid;
                 return '<div class="media-fetch-item">' +
-                  '<label><input type="checkbox" data-tts-preview-chk="' + esc(vid) + '"' + (already ? ' disabled' : (checked ? ' checked' : '')) + ' />' +
-                  '<span class="media-fetch-item-text">' +
-                  '<span class="media-fetch-item-name">' + esc(v.name || vid) + (already ? ' <span class="badge badge-success" style="font-size:9px;padding:0 4px">' + esc(t('已在列表', 'Saved')) + '</span>' : '') + '</span>' +
-                  '<span class="media-fetch-item-meta">' + esc(vid.slice(0, 16) + (langStr ? (' · ' + langStr) : '')) + '</span>' +
-                  '</span></label>' +
+                  checkboxHtml(
+                    '',
+                    checked,
+                    '<span class="media-fetch-item-text">' +
+                    '<span class="media-fetch-item-name">' + esc(v.name || vid) + (already ? ' <span class="badge badge-success" style="font-size:9px;padding:0 4px">' + esc(t('已在列表', 'Saved')) + '</span>' : '') + '</span>' +
+                    '<span class="media-fetch-item-meta">' + esc(vid.slice(0, 16) + (langStr ? (' · ' + langStr) : '')) + '</span>' +
+                    '</span>',
+                    'data-tts-preview-chk="' + esc(vid) + '"' + (already ? ' disabled' : ''),
+                    { disabled: already }
+                  ) +
                   '<button type="button" class="media-voice-play-btn' + (isP ? ' playing' : '') + (isL ? ' loading' : '') + '" data-play-tts-voice="' + esc(vid) + '" data-play-tts-name="' + esc(v.name || vid) + '" data-play-tts-url="' + esc(v.previewUrl || '') + '" title="' + esc(isP ? t('停止试听', 'Stop') : t('试听此音色', 'Preview voice')) + '">' + (isL ? '&#8230;' : (isP ? '&#9632;' : '&#9654;')) + '</button>' +
                   '</div>';
               }).join('') + '</div>'
@@ -920,7 +934,7 @@ export const ADMIN_UI_CAP_VOICE_MEDIA_RENDER_JS = `
           wrapStyle: 'flex:1;min-width:0'
         }) +
         '<select class="select" id="mcImgSize" style="width:118px;height:34px;flex-shrink:0">' +
-        ['1024x1024', '1536x1024', '1024x1536', 'auto'].map(function (sz) { return '<option value="' + sz + '"' + ((conn.size || '1024x1024') === sz ? ' selected' : '') + '>' + sz + '</option>'; }).join('') +
+        (conn.provider === 'volcengine-agent-plan' ? ['2K', '1.5K', '1K', '2048x2048', '2496x1664', '1664x2496'] : ['1024x1024', '1536x1024', '1024x1536', 'auto']).map(function (sz) { return '<option value="' + sz + '"' + ((conn.size || '1024x1024') === sz ? ' selected' : '') + '>' + sz + '</option>'; }).join('') +
         '</select>' +
         '</div></div>' +
         renderLinkedStrip(prov, conn) +
@@ -939,7 +953,7 @@ export const ADMIN_UI_CAP_VOICE_MEDIA_RENDER_JS = `
     } else if (secKey === 'videoGen') {
       body =
         unifiedProvRowHtml +
-        '<div class="field-group"><label class="field-label">' + esc(t('模型（支持 OpenRouter Veo / Seedance / Sora / Kling 等）', 'Model (OpenRouter Veo / Seedance / Sora / Kling)')) + '</label>' +
+        '<div class="field-group"><label class="field-label">' + esc(t('模型（Seedance / Veo / Sora / Kling 等）', 'Model (Seedance / Veo / Sora / Kling)')) + '</label>' +
         renderMediaModelPickerTriggerHtml({
           modality: 'video',
           providerId: conn.providerId || '',
@@ -1045,10 +1059,13 @@ export const ADMIN_UI_CAP_VOICE_MEDIA_RENDER_JS = `
 
     var secChecksHtml = (shortcut.bindings || []).map(function (b) {
       var cap = getMediaCapDef(b.section);
-      return '<label class="row" style="gap:6px;font-size:12.5px;padding:6px 10px;border:1px solid var(--border-subtle);border-radius:8px;cursor:pointer">' +
-        '<input type="checkbox" data-sc-section="' + esc(b.section) + '" checked />' +
-        '<span><strong>' + esc(t(cap.titleZh, cap.titleEn)) + '</strong> · <span class="mono" style="font-size:11.5px;color:var(--text-muted)">' + esc(b.model) + '</span></span>' +
-        '</label>';
+      return checkboxHtml(
+        '',
+        true,
+        '<strong>' + esc(t(cap.titleZh, cap.titleEn)) + '</strong> · <span class="mono" style="font-size:11.5px;color:var(--text-muted)">' + esc(b.model) + '</span>',
+        'data-sc-section="' + esc(b.section) + '"',
+        { card: true }
+      );
     }).join('');
 
     var body =
@@ -1072,7 +1089,7 @@ export const ADMIN_UI_CAP_VOICE_MEDIA_RENDER_JS = `
         : '') +
       '<div class="field-group"><label class="field-label">' + esc(t('一键绑定到以下媒体能力', 'Capabilities to bind')) + '</label><div class="stack" style="gap:6px">' + secChecksHtml + '</div></div>' +
       (voiceActionObj
-        ? '<label class="row" style="gap:6px;font-size:12.5px;cursor:pointer"><input type="checkbox" id="scAutoFetchVoices" checked /><span>' + esc(t('保存后自动' + voiceActionObj.labelZh, 'Auto ' + voiceActionObj.label + ' after setup')) + '</span></label>'
+        ? checkboxHtml('scAutoFetchVoices', true, esc(t('保存后自动' + voiceActionObj.labelZh, 'Auto ' + voiceActionObj.label + ' after setup')))
         : '') +
       '<div class="row" style="justify-content:flex-end;gap:8px;padding-top:8px;border-top:1px solid var(--border-subtle)">' +
       '<button type="button" class="btn btn-secondary btn-sm" id="scCancelBtn">' + esc(t('取消', 'Cancel')) + '</button>' +

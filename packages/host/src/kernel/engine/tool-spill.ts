@@ -150,34 +150,46 @@ export class ToolSpillStore {
     return path.join(this.baseDir, sanitizeSegment(agentId));
   }
 
-  save(agentId: string, toolName: string, rawText: string): SpillRecord {
+  private describe(agentId: string, toolName: string, rawText: string) {
     const dir = this.agentDir(agentId);
-    fs.mkdirSync(dir, { recursive: true });
     const safeTool = String(toolName || 'tool');
-    const buf = Buffer.from(rawText, 'utf8');
     const contentHash = createHash('sha256')
       .update(safeTool)
       .update('\0')
-      .update(buf)
+      .update(rawText, 'utf8')
       .digest('hex')
       .slice(0, 16);
     const spillId = `sp-${contentHash}`;
     const filePath = path.join(dir, `${spillId}.txt`);
-    const existing = fs.statSync(filePath, { throwIfNoEntry: false });
-    const createdAtMs = existing?.mtimeMs ?? Date.now();
-    if (!existing) {
-      fs.writeFileSync(filePath, buf);
-      this.pruneAgentDir(dir, filePath, buf.byteLength, createdAtMs);
-    }
-    return {
+    const existing = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    const byteLength = Buffer.byteLength(rawText);
+    if (existing && (!existing.isFile() || existing.size !== byteLength)) throw new Error('Invalid spill file');
+    const record: SpillRecord = {
       spillId,
       path: filePath,
-      byteLength: buf.byteLength,
+      byteLength,
       lineCount: countLines(rawText),
       charLength: rawText.length,
       toolName: safeTool,
-      createdAtMs,
+      createdAtMs: existing?.mtimeMs ?? Date.now(),
     };
+    return { record, existing, dir };
+  }
+
+  /** Replaying a transcript must not re-create expired files or evict newer spills. */
+  findExisting(agentId: string, toolName: string, rawText: string): SpillRecord | undefined {
+    const { existing, record } = this.describe(agentId, toolName, rawText);
+    return existing ? record : undefined;
+  }
+
+  save(agentId: string, toolName: string, rawText: string): SpillRecord {
+    const { existing, record, dir } = this.describe(agentId, toolName, rawText);
+    if (!existing) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(record.path, rawText, 'utf8');
+      this.pruneAgentDir(dir, record.path, record.byteLength, record.createdAtMs);
+    }
+    return record;
   }
 
   formatPreview(

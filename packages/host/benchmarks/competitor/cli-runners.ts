@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import type { TurnInput, TurnResult } from './types.js';
+import { containsSensitiveCredential } from '../../src/kernel/engine/memory-guard.js';
+import { canonicalJsonStringify } from '../../src/kernel/providers/canonical-json.js';
+import type { Runner, TurnInput, TurnResult, UsageCounters } from './types.js';
+import { count, reasoningCount } from './usage.js';
 
-type Cli = 'codex' | 'claude';
+type Cli = Exclude<Runner, 'rokbot'>;
 type Json = Record<string, unknown>;
 
 interface Capture {
@@ -13,6 +15,7 @@ interface Capture {
   exitCode?: number | null;
   stderr?: string;
   timedOut?: boolean;
+  aborted?: boolean;
   unavailable?: boolean;
   truncated?: boolean;
 }
@@ -25,14 +28,42 @@ function number(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
-function usage(cli: Cli, u: Json) {
+function usage(cli: 'claude' | 'codex', u: Json) {
   const input = number(u.input_tokens);
   const cachedTokens = number(cli === 'claude' ? u.cache_read_input_tokens : u.cached_input_tokens);
   const cacheWriteTokens = number(cli === 'claude' ? u.cache_creation_input_tokens : u.cache_write_input_tokens);
   // Anthropic's input_tokens excludes both cache categories. Codex already includes them.
   const inputTokens = cli === 'claude' && input !== null
     ? input + (cachedTokens ?? 0) + (cacheWriteTokens ?? 0) : input;
-  return { inputTokens, cachedTokens, cacheWriteTokens, outputTokens: number(u.output_tokens) };
+  return { inputTokens, cachedTokens, cacheWriteTokens, outputTokens: number(u.output_tokens), reasoningTokens: reasoningCount(u) };
+}
+
+// These two CLIs emit per-step counters, excluding both cache categories from input.
+// Preserve an unknown counter if even one step omits it. Zero cost from a relay
+// means no pricing information, whereas an explicit zero token count is meaningful.
+function addStep(result: TurnResult, cli: 'omp' | 'opencode', u: Json, cost: unknown) {
+  const cache = record(u.cache);
+  const input = count(u.input);
+  const cachedTokens = count(cli === 'omp' ? u.cacheRead : cache.read);
+  const cacheWriteTokens = count(cli === 'omp' ? u.cacheWrite : cache.write);
+  const counters = {
+    inputTokens: input == null ? null : input + (cachedTokens ?? 0) + (cacheWriteTokens ?? 0),
+    cachedTokens, cacheWriteTokens, outputTokens: count(u.output),
+    reasoningTokens: count(cli === 'omp' ? u.reasoningTokens : u.reasoning),
+  };
+  for (const key of Object.keys(counters) as (keyof UsageCounters)[]) {
+    const previous = result.steps ? result[key] : 0;
+    const value = counters[key];
+    result[key] = previous == null || value == null ? null : previous + value;
+  }
+  const amount = number(cost);
+  if (amount) result.costUsd = (result.costUsd ?? 0) + amount;
+  result.steps = (result.steps ?? 0) + 1;
+}
+
+function modelId(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[\w.\-/:\[\]]{1,128}$/.test(value) && !containsSensitiveCredential(value)
+    ? value : undefined;
 }
 
 const codexTools = new Set([
@@ -42,12 +73,14 @@ const codexTools = new Set([
 /** Process one invocation, never echoing raw stderr, model text, commands or session IDs in diagnostics. */
 export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnResult {
   const result: TurnResult = {
+    apiFormat: cli === 'claude' ? 'anthropic' : 'openai',
     status: 'PASS', text: '', transcript: stdout + '\n' + (capture.stderr ?? ''),
     elapsedMs: capture.elapsedMs ?? 0, firstProgressMs: null, toolCalls: 0,
     // The process boundary hides the CLI's actual network connection and headers.
     phase: 'connect', connectStartMs: null, headersReceivedMs: null, cliInitMs: null,
     firstEventMs: null, firstVisibleTextMs: null,
-    duplicates: 0, steps: null, costUsd: null, ...usage(cli, {}),
+    duplicates: 0, steps: cli === 'omp' || cli === 'opencode' ? 0 : null, costUsd: null,
+    inputTokens: null, cachedTokens: null, cacheWriteTokens: null, outputTokens: null, reasoningTokens: null,
   };
   const seenIds = new Set<string>();
   const signatures = new Set<string>();
@@ -65,7 +98,7 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
     }
     result.toolCalls++;
     if (args == null) return;
-    const signature = JSON.stringify([name, args]);
+    const signature = canonicalJsonStringify([name, args]);
     if (signatures.has(signature)) result.duplicates!++;
     signatures.add(signature);
   }
@@ -88,7 +121,8 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
       if (!progressed) result.firstProgressMs = ms;
       progressed = true;
     };
-    const session = cli === 'codex' ? event.thread_id : event.session_id;
+    const session = cli === 'codex' ? event.thread_id : cli === 'claude' ? event.session_id
+      : cli === 'opencode' ? event.sessionID : event.type === 'session' ? event.id : undefined;
     if (typeof session === 'string' && /^[\w][\w.-]{0,127}$/.test(session)) result.sessionId = session;
     if (event.type === 'error' || event.type === 'turn.failed') errors += '\n' + line;
     if (cli === 'codex') {
@@ -106,10 +140,10 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
       if (codexTools.has(item.type)) {
         tool(item.id, item.tool ?? item.type, item.command ?? item.arguments ?? item.changes ?? item.query);
       }
-    } else {
+    } else if (cli === 'claude') {
       if (event.type === 'system' && event.subtype === 'init') {
         result.cliInitMs ??= ms;
-        if (typeof event.model === 'string' && /^[\w.\-/:\[\]]{1,128}$/.test(event.model)) result.model = event.model;
+        result.model = modelId(event.model);
       }
       if (event.type === 'stream_event') {
         // Partial messages carry timing only. Count tools and usage once, on the full message.
@@ -149,23 +183,74 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
           progress();
         }
       }
+    } else if (cli === 'omp') {
+      if (event.type === 'session') result.cliInitMs ??= ms;
+      if (event.type === 'turn_start' || event.type === 'error') completed = false;
+      if (event.type !== 'message_update' && event.type !== 'message_end' && event.type !== 'turn_end') continue;
+      const message = record(event.message);
+      if (message.role && message.role !== 'assistant') continue;
+      // Updates and message_end are timing evidence only. turn_end is the sole
+      // authoritative snapshot, even if agent_end replays the entire conversation.
+      const end = event.type === 'turn_end';
+      const text: string[] = [];
+      const delta = record(event.assistantMessageEvent);
+      if (delta.type === 'text_delta' || delta.type === 'thinking_delta' || delta.type === 'toolcall_delta') {
+        if (delta.type === 'toolcall_delta') partialTool = true;
+        modelEvent(delta.type === 'text_delta' ? delta.delta : undefined);
+        progress();
+      }
+      for (const raw of Array.isArray(message.content) ? message.content : []) {
+        const block = record(raw);
+        if (block.type !== 'toolCall' && block.type !== 'thinking' && block.type !== 'text') continue;
+        modelEvent(block.type === 'text' ? block.text : undefined);
+        progress();
+        if (block.type === 'toolCall') {
+          partialTool = true;
+          if (end) tool(block.id, block.name, block.arguments);
+        }
+        if (end && block.type === 'text' && typeof block.text === 'string') text.push(block.text);
+      }
+      if (!end) continue;
+      const u = record(message.usage);
+      addStep(result, cli, u, record(u.cost).total ?? u.cost);
+      if (text.length) result.text = text.join('');
+      if (message.model) result.model = modelId(message.model);
+      const failed = message.stopReason === 'error' || message.stopReason === 'aborted' || !!message.errorMessage;
+      if (failed) errors += '\n' + line;
+      completed = !failed && message.stopReason !== 'toolUse';
+    } else {
+      const part = record(event.part);
+      if (event.type === 'step_start') { result.cliInitMs ??= ms; completed = false; }
+      if (event.type === 'tool_use' || event.type === 'text') {
+        modelEvent(event.type === 'text' ? part.text : undefined);
+        progress();
+        if (event.type === 'tool_use') tool(part.callID ?? part.id, part.tool, record(part.state).input);
+        else if (typeof part.text === 'string' && part.text.trim()) result.text = part.text;
+      }
+      if (event.type === 'step_finish') {
+        addStep(result, cli, record(part.tokens), part.cost);
+        completed = part.reason !== 'tool-calls' && part.reason !== 'error';
+      }
+      if (event.type === 'error') completed = false;
     }
   }
-  // Claude's result.usage already sums all assistant calls. Some streams end early
-  // or omit it, in which case count only the last snapshot per assistant message.
-  if (terminalUsage) Object.assign(result, usage(cli, terminalUsage));
-  else if (assistantUsage.size) {
-    const snapshots = Array.from(assistantUsage.values(), u => usage(cli, u));
-    for (const key of ['inputTokens', 'cachedTokens', 'cacheWriteTokens', 'outputTokens'] as const) {
-      if (snapshots.every(u => u[key] !== null)) result[key] = snapshots.reduce((n, u) => n + u[key]!, 0);
+  // Claude's result.usage sums assistant calls but can omit individual
+  // counters. Fill gaps only from complete, deduplicated message snapshots.
+  if (terminalUsage && (cli === 'claude' || cli === 'codex')) Object.assign(result, usage(cli, terminalUsage));
+  if (assistantUsage.size) {
+    const snapshots = Array.from(assistantUsage.values(), u => usage('claude', u));
+    for (const key of ['inputTokens', 'cachedTokens', 'cacheWriteTokens', 'outputTokens', 'reasoningTokens'] as const) {
+      if (result[key] == null && snapshots.every(u => u[key] !== null)) {
+        result[key] = snapshots.reduce((n, u) => n + u[key]!, 0);
+      }
     }
   }
   if (capture.unavailable) {
     result.status = 'UNAVAILABLE';
     result.reason = 'CLI_UNAVAILABLE';
-  } else if (capture.timedOut) {
+  } else if (capture.aborted || capture.timedOut) {
     result.status = 'TIMEOUT';
-    result.reason = result.phase === 'connect' ? 'AUTH_OR_RELAY_STALL'
+    result.reason = capture.aborted ? 'ABORTED' : result.phase === 'connect' ? 'AUTH_OR_RELAY_STALL'
       : result.phase === 'stream' && !result.toolCalls && !partialTool ? 'UPSTREAM_SLOW_TTFT' : 'TIMEOUT';
     result.phase = 'timeout';
   } else if (capture.truncated) {
@@ -182,24 +267,57 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
   return result;
 }
 
-function mockCli(cli: Cli, input: TurnInput): TurnResult {
+function mockEvents(cli: Cli, input: TurnInput): object[] {
   const id = input.sessionId ?? 'mock-session';
   const text = input.solution!.text;
   const cached = input.turn ? 1024 : 0;
-  const item = { id: 'item_1', type: 'command_execution', command: 'ls' };
-  const events = cli === 'codex' ? [
-    { type: 'thread.started', thread_id: id }, { type: 'turn.started' },
-    { type: 'item.started', item: { ...item, status: 'in_progress' } },
-    { type: 'item.completed', item: { ...item, status: 'completed', exit_code: 0 } },
-    { type: 'item.completed', item: { type: 'agent_message', id: 'item_2', text } },
-    { type: 'turn.completed', usage: { input_tokens: 1200 * (input.turn + 1), cached_input_tokens: cached, cache_write_input_tokens: 0, output_tokens: 80 * (input.turn + 1) } },
-  ] : [
+  if (cli === 'omp') {
+    const message = {
+      role: 'assistant', content: [{ type: 'toolCall', id: 'read1', name: 'read', arguments: { path: '.' } }],
+      usage: { input: 80, cacheRead: cached, cacheWrite: 1024 - cached, output: 10, reasoningTokens: 0, cost: { total: 0 } },
+    };
+    const reply = { role: 'assistant', content: [{ type: 'text', text }],
+      usage: { input: 16, cacheRead: 0, cacheWrite: 0, output: 65, reasoningTokens: 0 } };
+    return [
+      { type: 'session', id }, { type: 'message_end', message }, { type: 'turn_end', message },
+      { type: 'message_update', message: reply }, { type: 'turn_end', message: reply },
+      { type: 'agent_end', messages: [message, reply] },
+    ];
+  }
+  if (cli === 'opencode') {
+    return [
+      { type: 'step_start' },
+      { type: 'tool_use', part: { tool: 'read', callID: 'read1', state: { input: { path: '.' } } } },
+      { type: 'step_finish', part: { reason: 'tool-calls', cost: 0,
+        tokens: { input: 80, cache: { read: cached, write: 1024 - cached }, output: 10, reasoning: 0 } } },
+      { type: 'step_start' }, { type: 'text', part: { text } },
+      { type: 'step_finish', part: { reason: 'stop', cost: 0,
+        tokens: { input: 16, cache: { read: 0, write: 0 }, output: 65, reasoning: 0 } } },
+    ].map(event => ({ ...event, sessionID: id }));
+  }
+  if (cli === 'codex') {
+    const item = { id: 'item_1', type: 'command_execution', command: 'ls' };
+    return [
+      { type: 'thread.started', thread_id: id }, { type: 'turn.started' },
+      { type: 'item.started', item: { ...item, status: 'in_progress' } },
+      { type: 'item.completed', item: { ...item, status: 'completed', exit_code: 0 } },
+      { type: 'item.completed', item: { type: 'agent_message', id: 'item_2', text } },
+      { type: 'turn.completed', usage: { input_tokens: 1200 * (input.turn + 1), cached_input_tokens: 1024 * input.turn,
+        cache_write_input_tokens: 0, output_tokens: 80 * (input.turn + 1), reasoning_output_tokens: 12 * (input.turn + 1) } },
+    ];
+  }
+  return [
     { type: 'system', subtype: 'init', session_id: id, model: 'mock-claude' },
     { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Glob', id: 'tool_1', input: { pattern: '*' } }] } },
     { type: 'assistant', message: { content: [{ type: 'text', text }] } },
     { type: 'result', subtype: 'success', result: text, num_turns: 2,
-      usage: { input_tokens: 96, cache_read_input_tokens: cached, cache_creation_input_tokens: 1024 - cached, output_tokens: 75 } },
+      usage: { input_tokens: 96, cache_read_input_tokens: cached, cache_creation_input_tokens: 1024 - cached,
+        output_tokens: 75, reasoning_tokens: 0 } },
   ];
+}
+
+function mockCli(cli: Cli, input: TurnInput): TurnResult {
+  const events = mockEvents(cli, input);
   return parseCli(cli, events.map(e => JSON.stringify(e)).join('\n'), {
     elapsedMs: 50, lineTimesMs: events.map((_, i) => 5 * (i + 1)),
   });
@@ -207,14 +325,24 @@ function mockCli(cli: Cli, input: TurnInput): TurnResult {
 
 function normalizeBaseUrl(raw: string, cli: Cli): string {
   const url = new URL(raw);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
+      containsSensitiveCredential(raw)) throw new Error('INVALID_CLI_ENDPOINT');
   const clean = raw.replace(/\/+$/, '');
   if (cli === 'claude') return url.pathname.replace(/\/+$/, '') === '/v1' ? url.origin : clean;
   return url.pathname === '/' || !url.pathname ? clean + '/v1' : clean;
 }
 
-function cliArgs(cli: Cli, input: TurnInput): string[] {
+export function cliArgs(cli: Cli, input: TurnInput): string[] {
   const { options: { model, effort, baseUrl, keyEnv, isolateConfig }, sessionId, prompt, workspace } = input;
   const persist = workspace.prompts.length > 1;
+  if (cli === 'omp' || cli === 'opencode') {
+    const args = cli === 'omp'
+      ? ['-p', '--mode', 'json', '--no-extensions', '--no-skills', '--no-rules', '--no-context-files', '--no-title',
+        '--model', 'bench/' + model, '--cwd', workspace.dir]
+      : ['run', '--pure', '--format', 'json', '--auto', '--dir', workspace.dir, '--model', 'bench/' + model];
+    if (sessionId) args.push(cli === 'omp' ? '--resume' : '--session', sessionId);
+    return [...args, prompt];
+  }
   if (cli === 'codex') {
     const args = ['exec', '--sandbox', 'workspace-write'];
     if (sessionId) args.push('resume');
@@ -244,63 +372,85 @@ function cliArgs(cli: Cli, input: TurnInput): string[] {
   return [...args, prompt];
 }
 
-// Let each installed CLI manage its native login unless an explicit shared/custom
-// endpoint + keyEnv is passed. Never echo or persist credential values.
-function cliEnvironment(cli: Cli, input: TurnInput, isolatedHome?: string): NodeJS.ProcessEnv {
+// A workspace owns its sibling CLI home, including sessions, until the task's
+// finally block. No config writer receives the environment or credential value.
+function writeProviderConfig(cli: 'omp' | 'opencode', dir: string, url: string, model: string, keyEnv: string) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  function write(name: string, contents: string) {
+    const file = path.join(dir, name);
+    if (!fs.existsSync(file)) fs.writeFileSync(file, contents, { flag: 'wx', mode: 0o600 });
+  }
+  if (cli === 'omp') {
+    write('models.yml', [
+      'providers:', '  bench:', '    baseUrl: ' + JSON.stringify(url), '    api: openai-completions',
+      '    apiKey: ' + keyEnv, '    models:', '      - id: ' + JSON.stringify(model), '        contextWindow: 128000', '',
+    ].join('\n'));
+    write('config.yml', 'modelRoles:\n  default: bench/' + model + '\n');
+  } else {
+    write('opencode.json', JSON.stringify({
+      $schema: 'https://opencode.ai/config.json',
+      provider: { bench: {
+        npm: '@ai-sdk/openai-compatible', name: 'Bench',
+        options: { baseURL: url, apiKey: '{env:' + keyEnv + '}' },
+        models: { [model]: { name: model, limit: { context: 128000, output: 16384 } } },
+      } },
+      model: 'bench/' + model,
+    }, null, 2) + '\n');
+  }
+}
+
+export function prepareCliEnvironment(cli: Cli, input: TurnInput, sourceEnv = process.env): NodeJS.ProcessEnv {
   const { baseUrl, keyEnv, model, timeoutMs } = input.options;
-  const useCustom = Boolean(baseUrl && keyEnv);
-  const names = [
-    'PATH', 'USERPROFILE', 'USER', 'SHELL', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL',
-    'SystemRoot', 'PATHEXT', 'APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME',
-    ...(useCustom ? [] : ['HOME']),
-    ...(cli === 'codex'
-      ? (useCustom ? [] : ['CODEX_HOME', 'OPENAI_BASE_URL'])
-      : (useCustom ? [] : ['CLAUDE_CONFIG_DIR', 'ANTHROPIC_BASE_URL'])),
-  ];
+  const names = ['PATH', 'USER', 'SHELL', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'SystemRoot', 'PATHEXT'];
+  if (!baseUrl || !keyEnv) {
+    // Retain native login support for the original two CLIs only.
+    if (cli === 'omp' || cli === 'opencode') throw new Error('CLI_NOT_CONFIGURED');
+    names.push('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME');
+    if (cli === 'codex') names.push('CODEX_HOME', 'OPENAI_BASE_URL');
+    else names.push('CLAUDE_CONFIG_DIR', 'ANTHROPIC_BASE_URL');
+  }
   const env: NodeJS.ProcessEnv = {};
-  for (const name of names) if (process.env[name] !== undefined) env[name] = process.env[name];
-  if (useCustom && baseUrl && keyEnv) {
-    const key = process.env[keyEnv];
-    if (isolatedHome) {
-      env.HOME = isolatedHome;
-      env.USERPROFILE = isolatedHome;
-    }
-    if (cli === 'codex') {
-      if (key) env.CODEX_BENCH_KEY = key;
-    } else {
-      env.ANTHROPIC_BASE_URL = normalizeBaseUrl(baseUrl, 'claude');
-      if (key) env.ANTHROPIC_API_KEY = key;
-      if (model) {
-        env.ANTHROPIC_MODEL = model;
-        env.ANTHROPIC_SMALL_FAST_MODEL = model;
-      }
-      env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
-      env.API_TIMEOUT_MS = String(Math.max(1_000, timeoutMs));
-    }
+  for (const name of names) if (sourceEnv[name] !== undefined) env[name] = sourceEnv[name];
+  if (!baseUrl || !keyEnv) return env;
+
+  const key = sourceEnv[keyEnv];
+  if (!key) throw new Error('CLI_KEY_MISSING');
+  if ([model, baseUrl, input.options.effort, input.sessionId, keyEnv].some(value => value?.includes(key))) {
+    throw new Error('INVALID_CLI_METADATA');
+  }
+  const home = path.join(path.dirname(input.workspace.dir), '.rokbot-' + cli + '-home');
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  env.HOME = env.USERPROFILE = home;
+  env.XDG_CONFIG_HOME = path.join(home, '.config');
+  env.XDG_DATA_HOME = path.join(home, '.local', 'share');
+  env.XDG_CACHE_HOME = path.join(home, '.cache');
+  if (cli === 'codex') {
+    env.CODEX_BENCH_KEY = key;
+  } else if (cli === 'claude') {
+    env.ANTHROPIC_BASE_URL = normalizeBaseUrl(baseUrl, 'claude');
+    env.ANTHROPIC_API_KEY = key;
+    if (model) env.ANTHROPIC_MODEL = env.ANTHROPIC_SMALL_FAST_MODEL = model;
+    env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
+    env.API_TIMEOUT_MS = String(Math.max(1_000, timeoutMs));
+  } else {
+    if (!model || !modelId(model) || !/^[A-Za-z_][A-Za-z_0-9]*$/.test(keyEnv) || keyEnv in env ||
+        keyEnv === 'PI_CODING_AGENT_DIR') throw new Error('CLI_NOT_CONFIGURED');
+    const configDir = cli === 'omp' ? path.join(home, '.omp', 'agent') : path.join(env.XDG_CONFIG_HOME, 'opencode');
+    if (cli === 'omp') env.PI_CODING_AGENT_DIR = configDir;
+    writeProviderConfig(cli, configDir, normalizeBaseUrl(baseUrl, cli), model, keyEnv);
+    env[keyEnv] = key;
   }
   return env;
 }
 
-function invoke(cli: Cli, input: TurnInput): Promise<TurnResult> {
+function invoke(cli: Cli, input: TurnInput, sourceEnv: NodeJS.ProcessEnv): Promise<TurnResult> {
   const start = performance.now();
   const elapsed = () => Math.round(performance.now() - start);
-  const useCustom = Boolean(input.options.baseUrl && input.options.keyEnv);
-  const persistClaude = cli === 'claude' && input.workspace.prompts.length > 1;
-  const isolatedHome = useCustom && (cli === 'claude' || input.options.isolateConfig) && !persistClaude
-    ? fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-cli-home-'))
-    : useCustom && persistClaude
-      ? path.join(path.dirname(input.workspace.dir), '.rokbot-claude-home')
-      : undefined;
-  if (isolatedHome) fs.mkdirSync(isolatedHome, { recursive: true });
-  const cleanupHome = () => {
-    if (isolatedHome && !persistClaude) {
-      try { fs.rmSync(isolatedHome, { recursive: true, force: true }); } catch { /* ignore */ }
-    }
-  };
-  return new Promise(resolve => {
+  const { signal } = input.options;
+  return new Promise((resolve, reject) => {
     const grouped = process.platform !== 'win32';
     const child = spawn(cli, cliArgs(cli, input), {
-      cwd: input.workspace.dir, env: cliEnvironment(cli, input, isolatedHome),
+      cwd: input.workspace.dir, env: prepareCliEnvironment(cli, input, sourceEnv),
       stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: grouped,
     });
     const capture: Capture = { lineTimesMs: [], stderr: '' };
@@ -315,6 +465,8 @@ function invoke(cli: Cli, input: TurnInput): Promise<TurnResult> {
       child.stdout.destroy();
       child.stderr.destroy();
     }
+    const abort = () => { capture.aborted = true; stop(); };
+    signal?.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(() => { capture.timedOut = true; stop(); }, input.options.timeoutMs);
     // Bound malformed/verbose streams and fail closed if an audit transcript is incomplete.
     for (const stream of [child.stdout, child.stderr]) {
@@ -335,17 +487,32 @@ function invoke(cli: Cli, input: TurnInput): Promise<TurnResult> {
     child.on('close', exitCode => {
       clearTimeout(timer);
       capture.lineTimesMs!.push(elapsed());
-      cleanupHome();
-      resolve(parseCli(cli, stdout, { ...capture, exitCode, elapsedMs: elapsed() }));
+      signal?.removeEventListener('abort', abort);
+      try { resolve(parseCli(cli, stdout, { ...capture, exitCode, elapsedMs: elapsed() })); }
+      catch { reject(new Error('CLI_PARSE_FAILED')); }
     });
   });
 }
 
-export async function runCli(cli: Cli, input: TurnInput): Promise<TurnResult> {
+export async function runCli(cli: Cli, input: TurnInput, sourceEnv = process.env): Promise<TurnResult> {
   if (input.turn && !input.sessionId) {
     return { ...parseCli(cli, ''), reason: 'MISSING_SESSION' };
   }
-  const result = input.options.mock ? mockCli(cli, input) : await invoke(cli, input);
+  const { mock, signal, baseUrl, keyEnv, model } = input.options;
+  if (signal?.aborted) return parseCli(cli, '', { aborted: true });
+  if (!mock) {
+    const needsProvider = cli === 'omp' || cli === 'opencode';
+    if ((needsProvider && (!baseUrl || !keyEnv || !model)) || Boolean(baseUrl) !== Boolean(keyEnv)) {
+      return { ...parseCli(cli, ''), status: 'UNAVAILABLE', reason: 'CLI_NOT_CONFIGURED' };
+    }
+    if (keyEnv && !sourceEnv[keyEnv]) return { ...parseCli(cli, ''), status: 'UNAVAILABLE', reason: 'CLI_KEY_MISSING' };
+  }
+  const result = mock ? mockCli(cli, input) : await invoke(cli, input, sourceEnv);
+  // Untrusted CLI fields must never echo the credential into a report or resume argv.
+  const key = !mock && keyEnv && sourceEnv[keyEnv];
+  if (key && (result.model?.includes(key) || result.sessionId?.includes(key))) {
+    return { ...parseCli(cli, ''), reason: 'INVALID_CLI_METADATA' };
+  }
   if (result.status === 'PASS' && input.sessionId && input.sessionId !== result.sessionId) {
     result.status = 'FAIL';
     result.reason = 'SESSION_MISMATCH';

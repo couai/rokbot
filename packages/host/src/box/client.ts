@@ -136,6 +136,8 @@ export class BoxManager {
       getConfig: () => this.getConfig(),
       getFetchImpl: () => this.getFetchImpl(),
       releaseHostClient: (id: string) => this.releaseHostClient(id),
+      releaseAllHostClients: () => this.releaseAllHostClients(),
+      getOrCreateHostClient: (id: string) => this.getOrCreateHostClient(id),
     };
     this.registry = new BoxRegistry(db, opts, runtime, this.verifiedForks);
     this.workspaces = new WorkspaceBindings(db, this.registry, runtime, this.hostClients);
@@ -243,6 +245,39 @@ export class BoxManager {
     return this.workspaces.getBotWorkspaceDir(botId);
   }
 
+  listBotAllowedRoots(): Record<string, string[]> {
+    return this.workspaces.listBotAllowedRoots();
+  }
+
+  grantBotPathAccess(agentId: string, folder: string, persist: boolean): string[] {
+    return this.workspaces.grantBotPathAccess(agentId, folder, persist);
+  }
+
+  withOneShotPathAccess<T>(agentId: string, folder: string, fn: () => Promise<T>): Promise<T> {
+    return this.workspaces.withOneShotPathAccess(agentId, folder, fn);
+  }
+
+  /**
+   * Check whether a bot may touch `inputPath` in host mode.
+   * Uses the same HostLocalBoxClient that enforces access at runtime, so the
+   * pre-check never drifts from actual enforcement. Returns the folder to ask
+   * the user about when access is denied and an approval card is appropriate.
+   */
+  checkHostPathAccess(
+    agentId: string,
+    inputPath: string,
+  ): { allowed: boolean; promptable: boolean; folder: string; resolved: string } {
+    return this.workspaces.checkHostPathAccess(agentId, inputPath);
+  }
+
+  getBotAllowedRoots(botId: string): string[] {
+    return this.workspaces.getBotAllowedRoots(botId);
+  }
+
+  setBotAllowedRoots(botId: string, roots: unknown): { botId: string; allowedRoots: string[] } {
+    return this.workspaces.setBotAllowedRoots(botId, roots);
+  }
+
   setBotBinding(botId: string, executionBoxId: unknown): { botId: string; executionBoxId: string | null } {
     return this.workspaces.setBotBinding(botId, executionBoxId);
   }
@@ -262,8 +297,8 @@ export class BoxManager {
 
   updateBotBoxConfig(
     botId: string,
-    patch: { executionBoxId?: unknown; workspaceDir?: unknown },
-  ): { botId: string; executionBoxId: string | null; workspaceDir: string | null } {
+    patch: { executionBoxId?: unknown; workspaceDir?: unknown; allowedRoots?: unknown },
+  ): { botId: string; executionBoxId: string | null; workspaceDir: string | null; allowedRoots: string[] } {
     return this.workspaces.updateBotBoxConfig(botId, patch);
   }
 
@@ -413,6 +448,8 @@ export class BoxManager {
   }
 
   private getOrCreateHostClient(agentId: string): HostLocalBoxClient {
+    const scopedClient = this.workspaces.getOneShotHostClient(agentId);
+    if (scopedClient) return scopedClient;
     const now = Date.now();
     this.trimHostClients(now);
     const existing = this.hostClients.get(agentId);

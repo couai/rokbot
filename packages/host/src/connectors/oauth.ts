@@ -112,7 +112,7 @@ export function generatePkcePair(): { codeVerifier: string; codeChallenge: strin
   return { codeVerifier, codeChallenge };
 }
 
-function validateOAuthEndpointUrl(raw: string, label: string): URL {
+export function validateOAuthEndpointUrl(raw: string, label: string): URL {
   try {
     return assertSafeEndpointUrlSync(raw, false);
   } catch (err) {
@@ -718,40 +718,69 @@ export class OAuthPkceManager implements AccountTokenRefresher {
 
     // Composio Connect Link completion
     if (entry.authProvider === 'composio') {
-      const extId = params.connectedAccountId?.trim() || entry.connectedAccountId || '';
-      if (!extId) {
+      const expectedExtId = entry.connectedAccountId?.trim() || '';
+      const queryExtId = params.connectedAccountId?.trim() || '';
+      if (!expectedExtId) {
         this.completedStates.set(params.state, {
           state: params.state,
           userId: entry.userId,
           connectorId: entry.connectorId,
           status: 'error',
-          error: 'Missing Composio connectedAccountId',
+          error: 'Missing bound Composio connectedAccountId in OAuth state',
           completedAtMs: Date.now(),
         });
-        throw badRequest('Composio connectedAccountId is required');
+        throw badRequest('Composio connectedAccountId is missing from OAuth state');
       }
+      if (queryExtId && queryExtId !== expectedExtId) {
+        this.completedStates.set(params.state, {
+          state: params.state,
+          userId: entry.userId,
+          connectorId: entry.connectorId,
+          status: 'error',
+          error: 'Composio connectedAccountId mismatch',
+          completedAtMs: Date.now(),
+        });
+        throw badRequest('Composio connectedAccountId mismatch');
+      }
+      const extId = expectedExtId;
       let email: string | undefined;
-      if (this.composio && this.composio.isEnabled()) {
-        try {
-          const acctInfo = await this.composio.getConnectedAccount(extId);
-          const status = String(acctInfo.status ?? 'ACTIVE').toUpperCase();
-          if (status === 'FAILED' || status === 'EXPIRED' || status === 'REVOKED') {
-            throw new Error(`Composio connection status is ${status}`);
-          }
-          const stateObj = acctInfo.state && typeof acctInfo.state === 'object' ? (acctInfo.state as Record<string, unknown>) : null;
-          if (typeof stateObj?.email === 'string') email = stateObj.email;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.completedStates.set(params.state, {
-            state: params.state,
-            userId: entry.userId,
-            connectorId: entry.connectorId,
-            status: 'error',
-            error: msg,
-            completedAtMs: Date.now(),
-          });
-          throw badRequest(msg);
+      if (!this.composio || !this.composio.isEnabled()) {
+        this.completedStates.set(params.state, {
+          state: params.state,
+          userId: entry.userId,
+          connectorId: entry.connectorId,
+          status: 'error',
+          error: 'Composio gateway is not enabled',
+          completedAtMs: Date.now(),
+        });
+        throw badRequest('Composio gateway is not enabled');
+      }
+      try {
+        const acctInfo = await this.composio.getConnectedAccount(extId);
+        const status = typeof acctInfo.status === 'string' ? acctInfo.status.trim().toUpperCase() : '';
+        if (status !== 'ACTIVE') {
+          throw new Error(`Composio connection status is ${status || 'UNKNOWN'} (expected ACTIVE)`);
         }
+        const returnedUserIdRaw =
+          acctInfo.user_id ?? acctInfo.userId ?? acctInfo.entity_id ?? acctInfo.entityId;
+        const returnedUserId = typeof returnedUserIdRaw === 'string' ? returnedUserIdRaw.trim() : '';
+        if (returnedUserId && returnedUserId !== entry.userId) {
+          throw new Error('Composio connected account user mismatch');
+        }
+        const stateObj =
+          acctInfo.state && typeof acctInfo.state === 'object' ? (acctInfo.state as Record<string, unknown>) : null;
+        if (typeof stateObj?.email === 'string') email = stateObj.email;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.completedStates.set(params.state, {
+          state: params.state,
+          userId: entry.userId,
+          connectorId: entry.connectorId,
+          status: 'error',
+          error: msg,
+          completedAtMs: Date.now(),
+        });
+        throw badRequest(msg);
       }
 
       const entryUser = this.db.getUserById(entry.userId);

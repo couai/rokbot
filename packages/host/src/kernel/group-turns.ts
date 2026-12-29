@@ -2,6 +2,7 @@ import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { uuid } from '../util/ids.js';
 import {
   arbitrateUnmentionedGroupSpeakers,
+  groupRelayNotice,
   type GroupOrchestrator,
   isSilentGroupReply,
   planWaveBatches,
@@ -162,7 +163,8 @@ export class GroupTurns {
             addressedBy.length > 0
               ? {
                   ...turnOpts,
-                  hiddenPrompt: `[Group relay] ${addressedBy.join(', ')} addressed you in this group. Take your step from the latest messages above. If nothing is left for you to do, stay silent with empty text or exact NO_REPLY.`,
+                  hiddenPrompt: groupRelayNotice(addressedBy),
+                  contextNotice: true,
                 }
               : turnOpts,
           ),

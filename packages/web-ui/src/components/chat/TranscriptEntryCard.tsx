@@ -1596,6 +1596,24 @@ const VideoPosterTile: React.FC<{
   );
 };
 
+interface MessageEntryBubbleProps {
+  agentId: string;
+  entry: TolerantTranscriptEntry;
+  allEntries?: TolerantTranscriptEntry[];
+  allImages?: LightboxImageItem[];
+  allImagesRef?: React.RefObject<LightboxImageItem[]>;
+  replyToEntry?: TolerantTranscriptEntry;
+  isGroup: boolean;
+  showAuthorHeader: boolean;
+  groupedWithPrev: boolean;
+  groupedWithNext: boolean;
+  isHighlighted: boolean;
+  highlightQuery: string;
+  enterAnimation?: 'new' | 'user' | 'after-collapse';
+  onJumpToEntry?: (entryId: string) => void;
+  onPeekSwipeChange?: (peekPx: number) => void;
+}
+
 const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
   agentId,
   item,
@@ -1615,85 +1633,13 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
   onOpenDetailTab,
   onPeekSwipeChange,
 }) => {
-  const currentEntryId = item.kind === 'entry' ? (item.entry.id ?? null) : item.id;
   const lang = useSessionStore((s) => s.lang);
   const localePackVersion = useSessionStore((s) => s.localePackVersion);
   void localePackVersion;
-  const hostSettings = useSessionStore((s) => s.hostSettings);
   const multiSelectMode = useChatStore((s) => s.multiSelectMode);
-  const selected = useChatStore((s) =>
-    Boolean(item.kind === 'entry' && item.entry.id && s.selectedEntryIds.includes(item.entry.id)),
-  );
-  const toggleSelectEntry = useChatStore((s) => s.toggleSelectEntry);
-  const enterMultiSelect = useChatStore((s) => s.enterMultiSelect);
-  const setQuote = useChatStore((s) => s.setQuote);
-  const deleteSingleEntry = useChatStore((s) => s.deleteSingleEntry);
-  const editMessage = useChatStore((s) => s.editMessage);
-  const regenerateMessage = useChatStore((s) => s.regenerateMessage);
-  const branchConversation = useChatStore((s) => s.branchConversation);
-  const markAsUnreadFromEntry = useChatStore((s) => s.markAsUnreadFromEntry);
-  const activeUserId = useSessionStore((s) => s.activeAccount?.user?.id ?? null);
-  const toggleReaction = useChatStore((s) => s.toggleReaction);
-  const retryMessage = useChatStore((s) => s.retryMessage);
   const openLightbox = useUiStore((s) => s.openLightbox);
   const openComputerModal = useUiStore((s) => s.openComputerModal);
-  const botColorInChatEnabled = useUiStore((s) => s.botColorInChatEnabled);
-  const isContextIdActive = useUiStore((s) =>
-    Boolean(currentEntryId && s.activeContextEntryId === currentEntryId),
-  );
-  const setActiveContextEntryId = useUiStore((s) => s.setActiveContextEntryId);
-  const pushToast = useUiStore((s) => s.pushToast);
-  const { runtime: pluginRuntime } = usePluginRuntime(agentId);
-
-  const rawEntryAuthor =
-    item.kind === 'entry'
-      ? (item.entry as {
-          author?: { id?: string; name?: string };
-          authorId?: string;
-          senderId?: string;
-          senderName?: string;
-          authorName?: string;
-        })
-      : undefined;
-  const authorIdForLookup =
-    rawEntryAuthor?.author?.id || rawEntryAuthor?.authorId || rawEntryAuthor?.senderId;
-  const authorNameForLookup =
-    rawEntryAuthor?.author?.name || rawEntryAuthor?.senderName || rawEntryAuthor?.authorName;
-  const matchedAuthor = useRosterStore((s) => {
-    if (!isGroup || (!authorIdForLookup && !authorNameForLookup)) return undefined;
-    if (authorIdForLookup) {
-      const byId = s.agents.find((a) => a.id === authorIdForLookup);
-      if (byId) return byId;
-    }
-    return authorNameForLookup
-      ? s.agents.find((a) => a.name === authorNameForLookup)
-      : undefined;
-  });
-  const rawInterBotTop =
-    item.kind === 'entry'
-      ? (item.entry as { fromAgent?: unknown; toAgent?: unknown })
-      : undefined;
-  const fromRefTop = rawInterBotTop ? resolvePeerRef(rawInterBotTop.fromAgent) : null;
-  const toRefTop = rawInterBotTop ? resolvePeerRef(rawInterBotTop.toAgent) : null;
-  const interBotAttrTop = fromRefTop
-    ? { direction: 'from' as const, peer: fromRefTop }
-    : toRefTop
-      ? { direction: 'to' as const, peer: toRefTop }
-      : null;
-  const interBotPeerAgent = useRosterStore((s) =>
-    interBotAttrTop
-      ? s.agents.find(
-          (a) =>
-            (interBotAttrTop.peer.id && a.id === interBotAttrTop.peer.id) ||
-            (interBotAttrTop.peer.name && a.name === interBotAttrTop.peer.name),
-        )
-      : undefined,
-  );
-  const currentAgentColorHex = useRosterStore((s) => {
-    const a = s.agents.find((x) => x.id === agentId);
-    return (a as { avatarColor?: string } | undefined)?.avatarColor;
-  });
-  const currentAgentName = useRosterStore((s) => s.agents.find((x) => x.id === agentId)?.name);
+  const openAgentExchange = useUiStore((s) => s.openAgentExchange);
 
   const resolveGalleryImages = (): LightboxImageItem[] =>
     allImages ?? allImagesRef?.current ?? [];
@@ -1701,140 +1647,6 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
   const [thinkingOpen, setThinkingOpen] = useState(false);
   const [subagentOpen, setSubagentOpen] = useState(false);
   const [commPeerMenuOpen, setCommPeerMenuOpen] = useState(false);
-  const bubbleContentRef = useRef<HTMLDivElement>(null);
-  const selectionToolbarRef = useRef<HTMLDivElement>(null);
-  const [selectionToolbar, setSelectionToolbar] = useState<{ text: string; anchor: Rect } | null>(null);
-  const [contextMenu, setContextMenu] = useState<{
-    anchor: Rect;
-    align: 'start' | 'end';
-    reactionsOnly?: boolean;
-    selectedText?: string;
-  } | null>(null);
-  const isContextActive = contextMenu !== null && isContextIdActive;
-  const openContextMenu = (anchor: Rect, align: 'start' | 'end', reactionsOnly = false) => {
-    const selectedText = getSelectionWithin(bubbleContentRef.current)?.text;
-    setSelectionToolbar(null);
-    if (currentEntryId) setActiveContextEntryId(currentEntryId);
-    setContextMenu({ anchor, align, reactionsOnly, selectedText });
-  };
-  const closeContextMenu = () => {
-    setContextMenu(null);
-    if (currentEntryId && useUiStore.getState().activeContextEntryId === currentEntryId) {
-      setActiveContextEntryId(null);
-    }
-  };
-  useEffect(() => {
-    if (contextMenu && currentEntryId && !isContextIdActive) {
-      setContextMenu(null);
-    }
-  }, [isContextIdActive, contextMenu, currentEntryId]);
-  useEffect(() => {
-    if (!selectionToolbar) return;
-    const dismiss = () => setSelectionToolbar(null);
-    const onSelectionChange = () => {
-      if (!getSelectionWithin(bubbleContentRef.current)) {
-        setSelectionToolbar(null);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSelectionToolbar(null);
-    };
-    const onMouseDown = (e: MouseEvent) => {
-      const target = e.target;
-      if (target instanceof Node && selectionToolbarRef.current?.contains(target)) {
-        return;
-      }
-      setSelectionToolbar(null);
-    };
-    document.addEventListener('selectionchange', onSelectionChange);
-    document.addEventListener('keydown', onKeyDown);
-    document.addEventListener('mousedown', onMouseDown);
-    window.addEventListener('scroll', dismiss, true);
-    window.addEventListener('resize', dismiss);
-    return () => {
-      document.removeEventListener('selectionchange', onSelectionChange);
-      document.removeEventListener('keydown', onKeyDown);
-      document.removeEventListener('mousedown', onMouseDown);
-      window.removeEventListener('scroll', dismiss, true);
-      window.removeEventListener('resize', dismiss);
-    };
-  }, [selectionToolbar]);
-  const userContextBgClass = isContextActive
-    ? 'brightness-90 dark:brightness-110 transition-all duration-150'
-    : 'transition-colors duration-150';
-  const assistantContextBgClass = isContextActive
-    ? '!bg-[#E3E4E8] dark:!bg-[#2B2C33] transition-colors duration-150'
-    : 'transition-colors duration-150';
-  const [mediaMenu, setMediaMenu] = useState<{
-    kind: 'image' | 'video';
-    x: number;
-    y: number;
-    name: string;
-    src: string;
-    path?: string;
-    url?: string;
-    onOpen: () => void;
-  } | null>(null);
-  const [editing, setEditing] = useState(false);
-  const [editDraft, setEditDraft] = useState('');
-  const [editBusy, setEditBusy] = useState(false);
-  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
-  const [fullscreenReaderOpen, setFullscreenReaderOpen] = useState(false);
-  const [audioNowPlayingAtt, setAudioNowPlayingAtt] = useState<{
-    src: string;
-    name: string;
-    path?: string;
-    url?: string;
-    mimeType?: string;
-    durationMs?: number;
-    peaks?: number[];
-    transcript?: string;
-  } | null>(null);
-  const [docPreviewAtt, setDocPreviewAtt] = useState<{
-    name: string;
-    mimeType?: string;
-    path?: string;
-    url?: string;
-    streamUrl?: string;
-  } | null>(null);
-  const openAgentExchange = useUiStore((s) => s.openAgentExchange);
-  const [transcriptCache, setTranscriptCache] = useState<Record<string, string>>({});
-  const [transcriptModal, setTranscriptModal] = useState<{
-    open: boolean;
-    state: VoiceMemoTranscriptState;
-    transcript: string;
-    error?: string;
-    att?: {
-      kind: string;
-      path?: string;
-      url?: string;
-      name: string;
-      mimeType?: string;
-      transcript?: string;
-      durationMs?: number;
-      peaks?: number[];
-    };
-  }>({ open: false, state: 'loading', transcript: '' });
-  const [swipeX, setSwipeX] = useState(0);
-  const [isSwiping, setIsSwiping] = useState(false);
-  const swipeStartRef = useRef<{ x: number; y: number; locked: 'h' | 'v' | null } | null>(null);
-  const wheelResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (wheelResetTimerRef.current) clearTimeout(wheelResetTimerRef.current);
-      if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
-      onPeekSwipeChange?.(0);
-    };
-  }, [onPeekSwipeChange]);
-
-  const timeZone = hostSettings.userTimeZoneOverride ? hostSettings.userTimeZone : undefined;
-  const hostBotColorFlag = (hostSettings as { botColorInChatEnabled?: boolean })
-    .botColorInChatEnabled;
-  const effectiveBotColorInChat =
-    hostBotColorFlag !== undefined ? hostBotColorFlag : botColorInChatEnabled;
 
   if (item.kind === 'tool-media') {
     return (
@@ -2303,6 +2115,254 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
     }
     return null;
   }
+
+  return (
+    <MessageEntryBubble
+      agentId={agentId}
+      entry={entry}
+      allEntries={allEntries}
+      allImages={allImages}
+      allImagesRef={allImagesRef}
+      replyToEntry={replyToEntry}
+      isGroup={isGroup}
+      showAuthorHeader={showAuthorHeader}
+      groupedWithPrev={groupedWithPrev}
+      groupedWithNext={groupedWithNext}
+      isHighlighted={isHighlighted}
+      highlightQuery={highlightQuery}
+      enterAnimation={enterAnimation}
+      onJumpToEntry={onJumpToEntry}
+      onPeekSwipeChange={onPeekSwipeChange}
+    />
+  );
+};
+
+const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
+  agentId,
+  entry,
+  allEntries,
+  allImages,
+  allImagesRef,
+  replyToEntry,
+  isGroup,
+  showAuthorHeader,
+  groupedWithPrev,
+  groupedWithNext,
+  isHighlighted,
+  highlightQuery,
+  enterAnimation,
+  onJumpToEntry,
+  onPeekSwipeChange,
+}) => {
+  const currentEntryId = entry.id ?? null;
+  const lang = useSessionStore((s) => s.lang);
+  const localePackVersion = useSessionStore((s) => s.localePackVersion);
+  void localePackVersion;
+  const hostSettings = useSessionStore((s) => s.hostSettings);
+  const multiSelectMode = useChatStore((s) => s.multiSelectMode);
+  const selected = useChatStore((s) =>
+    Boolean(entry.id && s.selectedEntryIds.includes(entry.id)),
+  );
+  const toggleSelectEntry = useChatStore((s) => s.toggleSelectEntry);
+  const enterMultiSelect = useChatStore((s) => s.enterMultiSelect);
+  const setQuote = useChatStore((s) => s.setQuote);
+  const deleteSingleEntry = useChatStore((s) => s.deleteSingleEntry);
+  const editMessage = useChatStore((s) => s.editMessage);
+  const regenerateMessage = useChatStore((s) => s.regenerateMessage);
+  const branchConversation = useChatStore((s) => s.branchConversation);
+  const markAsUnreadFromEntry = useChatStore((s) => s.markAsUnreadFromEntry);
+  const activeUserId = useSessionStore((s) => s.activeAccount?.user?.id ?? null);
+  const toggleReaction = useChatStore((s) => s.toggleReaction);
+  const retryMessage = useChatStore((s) => s.retryMessage);
+  const openLightbox = useUiStore((s) => s.openLightbox);
+  const botColorInChatEnabled = useUiStore((s) => s.botColorInChatEnabled);
+  const isContextIdActive = useUiStore((s) =>
+    Boolean(currentEntryId && s.activeContextEntryId === currentEntryId),
+  );
+  const setActiveContextEntryId = useUiStore((s) => s.setActiveContextEntryId);
+  const pushToast = useUiStore((s) => s.pushToast);
+  const { runtime: pluginRuntime } = usePluginRuntime(agentId);
+
+  const rawEntryAuthor = entry as {
+    author?: { id?: string; name?: string };
+    authorId?: string;
+    senderId?: string;
+    senderName?: string;
+    authorName?: string;
+  };
+  const authorIdForLookup =
+    rawEntryAuthor.author?.id || rawEntryAuthor.authorId || rawEntryAuthor.senderId;
+  const authorNameForLookup =
+    rawEntryAuthor.author?.name || rawEntryAuthor.senderName || rawEntryAuthor.authorName;
+  const matchedAuthor = useRosterStore((s) => {
+    if (!isGroup || (!authorIdForLookup && !authorNameForLookup)) return undefined;
+    if (authorIdForLookup) {
+      const byId = s.agents.find((a) => a.id === authorIdForLookup);
+      if (byId) return byId;
+    }
+    return authorNameForLookup
+      ? s.agents.find((a) => a.name === authorNameForLookup)
+      : undefined;
+  });
+  const rawInterBotTop = entry as { fromAgent?: unknown; toAgent?: unknown };
+  const fromRefTop = resolvePeerRef(rawInterBotTop.fromAgent);
+  const toRefTop = resolvePeerRef(rawInterBotTop.toAgent);
+  const interBotAttrTop = fromRefTop
+    ? { direction: 'from' as const, peer: fromRefTop }
+    : toRefTop
+      ? { direction: 'to' as const, peer: toRefTop }
+      : null;
+  const interBotPeerAgent = useRosterStore((s) =>
+    interBotAttrTop
+      ? s.agents.find(
+          (a) =>
+            (interBotAttrTop.peer.id && a.id === interBotAttrTop.peer.id) ||
+            (interBotAttrTop.peer.name && a.name === interBotAttrTop.peer.name),
+        )
+      : undefined,
+  );
+  const currentAgentColorHex = useRosterStore((s) => {
+    const a = s.agents.find((x) => x.id === agentId);
+    return (a as { avatarColor?: string } | undefined)?.avatarColor;
+  });
+  const currentAgentName = useRosterStore((s) => s.agents.find((x) => x.id === agentId)?.name);
+
+  const resolveGalleryImages = (): LightboxImageItem[] =>
+    allImages ?? allImagesRef?.current ?? [];
+
+  const bubbleContentRef = useRef<HTMLDivElement>(null);
+  const selectionToolbarRef = useRef<HTMLDivElement>(null);
+  const [selectionToolbar, setSelectionToolbar] = useState<{ text: string; anchor: Rect } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    anchor: Rect;
+    align: 'start' | 'end';
+    reactionsOnly?: boolean;
+    selectedText?: string;
+  } | null>(null);
+  const isContextActive = contextMenu !== null && isContextIdActive;
+  const openContextMenu = (anchor: Rect, align: 'start' | 'end', reactionsOnly = false) => {
+    const selectedText = getSelectionWithin(bubbleContentRef.current)?.text;
+    setSelectionToolbar(null);
+    if (currentEntryId) setActiveContextEntryId(currentEntryId);
+    setContextMenu({ anchor, align, reactionsOnly, selectedText });
+  };
+  const closeContextMenu = () => {
+    setContextMenu(null);
+    if (currentEntryId && useUiStore.getState().activeContextEntryId === currentEntryId) {
+      setActiveContextEntryId(null);
+    }
+  };
+  useEffect(() => {
+    if (contextMenu && currentEntryId && !isContextIdActive) {
+      setContextMenu(null);
+    }
+  }, [isContextIdActive, contextMenu, currentEntryId]);
+  useEffect(() => {
+    if (!selectionToolbar) return;
+    const dismiss = () => setSelectionToolbar(null);
+    const onSelectionChange = () => {
+      if (!getSelectionWithin(bubbleContentRef.current)) {
+        setSelectionToolbar(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelectionToolbar(null);
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target;
+      if (target instanceof Node && selectionToolbarRef.current?.contains(target)) {
+        return;
+      }
+      setSelectionToolbar(null);
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('scroll', dismiss, true);
+    window.addEventListener('resize', dismiss);
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange);
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('scroll', dismiss, true);
+      window.removeEventListener('resize', dismiss);
+    };
+  }, [selectionToolbar]);
+  const userContextBgClass = isContextActive
+    ? 'brightness-90 dark:brightness-110 transition-all duration-150'
+    : 'transition-colors duration-150';
+  const assistantContextBgClass = isContextActive
+    ? '!bg-[#E3E4E8] dark:!bg-[#2B2C33] transition-colors duration-150'
+    : 'transition-colors duration-150';
+  const [mediaMenu, setMediaMenu] = useState<{
+    kind: 'image' | 'video';
+    x: number;
+    y: number;
+    name: string;
+    src: string;
+    path?: string;
+    url?: string;
+    onOpen: () => void;
+  } | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState('');
+  const [editBusy, setEditBusy] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [fullscreenReaderOpen, setFullscreenReaderOpen] = useState(false);
+  const [audioNowPlayingAtt, setAudioNowPlayingAtt] = useState<{
+    src: string;
+    name: string;
+    path?: string;
+    url?: string;
+    mimeType?: string;
+    durationMs?: number;
+    peaks?: number[];
+    transcript?: string;
+  } | null>(null);
+  const [docPreviewAtt, setDocPreviewAtt] = useState<{
+    name: string;
+    mimeType?: string;
+    path?: string;
+    url?: string;
+    streamUrl?: string;
+  } | null>(null);
+  const [transcriptCache, setTranscriptCache] = useState<Record<string, string>>({});
+  const [transcriptModal, setTranscriptModal] = useState<{
+    open: boolean;
+    state: VoiceMemoTranscriptState;
+    transcript: string;
+    error?: string;
+    att?: {
+      kind: string;
+      path?: string;
+      url?: string;
+      name: string;
+      mimeType?: string;
+      transcript?: string;
+      durationMs?: number;
+      peaks?: number[];
+    };
+  }>({ open: false, state: 'loading', transcript: '' });
+  const [swipeX, setSwipeX] = useState(0);
+  const [isSwiping, setIsSwiping] = useState(false);
+  const swipeStartRef = useRef<{ x: number; y: number; locked: 'h' | 'v' | null } | null>(null);
+  const wheelResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (wheelResetTimerRef.current) clearTimeout(wheelResetTimerRef.current);
+      if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+      onPeekSwipeChange?.(0);
+    };
+  }, [onPeekSwipeChange]);
+
+  const timeZone = hostSettings.userTimeZoneOverride ? hostSettings.userTimeZone : undefined;
+  const hostBotColorFlag = (hostSettings as { botColorInChatEnabled?: boolean })
+    .botColorInChatEnabled;
+  const effectiveBotColorInChat =
+    hostBotColorFlag !== undefined ? hostBotColorFlag : botColorInChatEnabled;
 
   // Message, send-message, agent-message, user-attachment
   const deletable = isEntryDeletable(entry);

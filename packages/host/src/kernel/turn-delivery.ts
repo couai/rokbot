@@ -278,11 +278,16 @@ export class TurnDelivery {
   remindProgress(
     toolCalls: ToolCall[], turnState: TurnStateHandle, turnOpts: TurnOptions | undefined,
     isDemoLlmMode: () => boolean, addReminder: (message: ChatMessage) => void,
+    userPrompt = '',
   ): void {
     this.stepsSinceVisible += 1;
 
+    // These optional nudges would explicitly contradict a constrained reply.
+    // Approval, verification, recovery and step-budget notices still apply.
+    const exactReply = /\b(?:(?:reply|answer|respond|return|output)\s+(?:with\s+)?(?:only|exactly)|(?:json|csv|xml)\s+only|no progress updates)\b|仅(?:需)?(?:回复|输出|返回)|只(?:需)?(?:回复|输出|返回)|不要(?:汇报|播报)进度/i.test(userPrompt);
     // Gentle mid-turn progress nudge for slow or long-running tool chains with nothing user-visible yet.
     if (
+      !exactReply &&
       !this.midTurnAckNudged &&
       !this.visible &&
       !turnOpts?.isOnboarding &&
@@ -304,6 +309,7 @@ export class TurnDelivery {
           '<system_reminder>You started a longer task without any user-visible reply yet. If more steps remain, immediately write one crisp, natural kickoff sentence telling the user what you are doing right now while continuing; if you already have the answer, deliver it directly.</system_reminder>',
       });
     } else if (
+      !exactReply &&
       this.visible &&
       !this.isSilenceAllowedTurn &&
       !turnOpts?.isOnboarding &&

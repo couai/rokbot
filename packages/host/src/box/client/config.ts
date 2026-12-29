@@ -81,8 +81,9 @@ export function readBoxConfig(db: HostDatabase, opts: BoxDefaults): BoxRuntimeCo
     .split(path.delimiter)
     .map((s) => s.trim())
     .filter(Boolean);
+  // An explicit empty list revokes grants under the startup roots.
   const hostAllowedRoots =
-    Array.isArray(stored.hostAllowedRoots) && stored.hostAllowedRoots.length > 0
+    Array.isArray(stored.hostAllowedRoots)
       ? stored.hostAllowedRoots.map(String).filter(Boolean)
       : opts.hostAllowedRoots ?? envRoots;
 

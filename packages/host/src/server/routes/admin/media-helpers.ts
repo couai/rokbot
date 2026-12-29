@@ -4,7 +4,7 @@ import type { FetchLike } from '../../../kernel/providers/types.js';
 import { HostDatabase } from '../../../storage/db.js';
 import { clearExternalServiceConfigCache } from '../../external-services.js';
 import { MEDIA_SECTION_KEYS, type MediaSectionKey, resolveAllAdminMediaSectionsLive } from '../../admin-media-config.js';
-import { getMediaProviderDescriptor, getWebSearchProviderDescriptor, KEY_OPTIONAL_MEDIA_PROVIDERS, normalizeWebSearchBaseUrl, resolveImageProviderEntry, resolveMediaProviderId, resolveVideoProviderEntry, SUPPORTED_WEB_SEARCH_ADAPTERS } from '../../media-provider-registry.js';
+import { generationDefaults, getMediaProviderDescriptor, getWebSearchProviderDescriptor, KEY_OPTIONAL_MEDIA_PROVIDERS, normalizeWebSearchBaseUrl, resolveImageProviderEntry, resolveMediaProviderId, resolveVideoProviderEntry, SUPPORTED_WEB_SEARCH_ADAPTERS } from '../../media-provider-registry.js';
 
 export function syncBoundMediaFromModelConfig(db: HostDatabase): void {
   const raw = db.getJsonScope<Record<string, unknown>>('media_config', {});
@@ -289,6 +289,7 @@ export function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<stri
         providerId: mediaProvId,
         model: modelName,
         kind: 'image',
+        ...generationDefaults(resolvedImg.adapter, c),
         enabled: imgCfg.enabled !== false && c.enabled !== false,
         name: modelName,
       });
@@ -377,6 +378,7 @@ export function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<stri
         providerId: vidProvKey,
         model: modelName,
         kind: 'video',
+        ...generationDefaults(resolvedVid.adapter, c),
         enabled: vidCfg.enabled !== false && c.enabled !== false,
         name: modelName,
       });
@@ -613,6 +615,9 @@ export async function testMediaSection(
           if (probeCfg.authHeader === 'xi-api-key') headers['xi-api-key'] = apiKey;
           else headers.Authorization = `Bearer ${apiKey}`;
         }
+      } else if (kind === 'tts' && getMediaProviderDescriptor(resolvedProvId)?.tts?.protocol === 'volcengine-tts') {
+        if (apiKey) headers['X-Api-Key'] = apiKey;
+        headers['X-Api-Resource-Id'] = 'seed-tts-2.0';
       } else if (apiKey) {
         headers.Authorization = `Bearer ${apiKey}`;
       }

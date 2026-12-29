@@ -346,7 +346,7 @@ async function main() {
   await waitForHandoffPid();
   const opts = parseArgs(process.argv.slice(2));
   let serverRef: ReturnType<typeof createHostServer> | null = null;
-  let restartingForUpdate = false;
+  let restartScheduled = false;
   const stopServerBounded = async (timeoutMs = 8_000): Promise<void> => {
     const srv = serverRef;
     if (!srv) return;
@@ -368,6 +368,40 @@ async function main() {
       if (timer) clearTimeout(timer);
     }
   };
+  /** Graceful restart: stop the HTTP server, re-exec the same entry point, exit the current process. */
+  const scheduleHostRestart = (nextScriptPath?: string): boolean => {
+    if (restartScheduled) return false;
+    restartScheduled = true;
+    // Give the HTTP response (and audit write) ~350ms to flush before tearing down,
+    // mirroring the delay used by applyHostBundle for the self-update restart.
+    const timer = setTimeout(() => {
+    void (async () => {
+      await stopServerBounded();
+      const supervised = Boolean(process.env.INVOCATION_ID || process.env.ROKBOT_SUPERVISED === '1' || process.pid === 1);
+      if (!supervised) {
+        try {
+          const nextEntry =
+            nextScriptPath && fs.existsSync(nextScriptPath)
+              ? [nextScriptPath, ...process.argv.slice(2)]
+              : process.argv.slice(1);
+          const child = spawn(process.execPath, nextEntry, {
+            detached: true,
+            stdio: 'inherit',
+            cwd: process.cwd(),
+            env: { ...process.env, ROKBOT_HANDOFF_WAIT_PID: String(process.pid) },
+          });
+          child.unref();
+        } catch (err) {
+          console.error('[rokbot-host] Failed to spawn Host process on restart:', err);
+        }
+      }
+      process.exit(0);
+    })();
+    }, 350);
+    timer.unref?.();
+    return true;
+  };
+
   const server = createHostServer({
     port: opts.port,
     host: opts.host,
@@ -383,31 +417,12 @@ async function main() {
     hostBoxVncPassword: opts.hostBoxVncPassword,
     forceDemoLlm: opts.demo && !process.env.ROKBOT_DEMO_LLM ? undefined : opts.demo,
     onHostUpdatedRestart: (info) => {
-      if (restartingForUpdate) return;
-      restartingForUpdate = true;
       console.log(`[rokbot-host] Seamless self-update applied (v${info.previousVersion ?? '?'} -> v${info.version}), restarting…`);
-      void (async () => {
-        await stopServerBounded();
-        const supervised = Boolean(process.env.INVOCATION_ID || process.env.ROKBOT_SUPERVISED === '1' || process.pid === 1);
-        if (!supervised) {
-          try {
-            const nextEntry =
-              info.activeScriptPath && fs.existsSync(info.activeScriptPath)
-                ? [info.activeScriptPath, ...process.argv.slice(2)]
-                : process.argv.slice(1);
-            const child = spawn(process.execPath, nextEntry, {
-              detached: true,
-              stdio: 'inherit',
-              cwd: process.cwd(),
-              env: { ...process.env, ROKBOT_HANDOFF_WAIT_PID: String(process.pid) },
-            });
-            child.unref();
-          } catch (err) {
-            console.error('[rokbot-host] Failed to spawn updated Host process:', err);
-          }
-        }
-        process.exit(0);
-      })();
+      scheduleHostRestart(info.activeScriptPath);
+    },
+    onHostRestartRequest: () => {
+      console.log('[rokbot-host] Restart requested from admin UI; restarting…');
+      scheduleHostRestart();
     },
   });
   serverRef = server;

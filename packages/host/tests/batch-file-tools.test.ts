@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HostLocalBoxClient, type BoxClientLike } from '../src/box/host-local-box.js';
-import { rollbackSnapshotsForRequests } from '../src/kernel/engine/fs-guard.js';
+import { rollbackSnapshotsForRequests, sha256Buffer } from '../src/kernel/engine/fs-guard.js';
 import { capToolResultContent } from '../src/kernel/tool-results.js';
 import { executeBatchFiles } from '../src/kernel/tools/batch-files.js';
 import { buildActionSignature } from '../src/kernel/tools/types.js';
@@ -82,6 +82,18 @@ describe('batch workspace tools', () => {
     expect(server.kernel.toolSpills.read('other', files[1]!.spillId).ok).toBe(false);
   });
 
+  it('directs oversized batch reads to whole-file search or byte ranges while preserving other files', async () => {
+    const { file, read, apply } = setup();
+    fs.writeFileSync(file('large'), 'x'.repeat(2 * 1024 * 1024 + 1));
+    fs.writeFileSync(file('small'), 'ok');
+    expect((await read(['large', 'small'])).output).toMatchObject({ files: [
+      { ok: false, error: expect.stringMatching(/box_grep.*box_read_file.*byte offsets/) },
+      { ok: true, content: 'ok' },
+    ] });
+    expect((await apply([{ path: 'large', content: 'replace' }])).output)
+      .toMatchObject({ ok: false, error: 'File exceeds 2 MiB batch limit.' });
+  });
+
   it('commits ordered writes and exact replacements, journals once and persists one undo record per file', async () => {
     const { file, read, apply, server, runner, userId } = setup();
     fs.writeFileSync(file('a.ts'), 'alpha');
@@ -108,6 +120,107 @@ describe('batch workspace tools', () => {
     await runner.execute('main', userId, 'RollbackTurnFiles', { requestIds: ['edit'] });
     expect(fs.readFileSync(file('a.ts'), 'utf8')).toBe('alpha');
     expect(fs.existsSync(file('dir/b.ts'))).toBe(false);
+  });
+
+  it('combines ordered patches to the same Host file with one read, write and undo snapshot', async () => {
+    const { file, runner, userId, read, server } = setup();
+    const original = 'one two three';
+    fs.writeFileSync(file('a'), original);
+    vi.stubEnv('ROKBOT_REQUIRE_READ_BEFORE_EDIT', '1');
+    await read(['/workspace/a']);
+    const reads = vi.spyOn(HostLocalBoxClient.prototype, 'readFileChunk');
+    const writes = vi.spyOn(HostLocalBoxClient.prototype, 'writeFileChunk');
+    const expectedSha256 = sha256Buffer(Buffer.from(original));
+    const result = await runner.execute('main', userId, 'box_apply_patch', { edits: [
+      { path: 'a', oldString: 'one', newString: 'first', expectedSha256 },
+      { path: file('a'), oldString: 'first two', newString: '$& second', expectedSha256 },
+      { path: '/workspace/a', oldString: 'three', newString: 'third' },
+    ] }, { requestId: 'patch' });
+    expect(result.output).toMatchObject({ ok: true, filesChanged: [{ replacements: 3, created: false }] });
+    expect(reads).toHaveBeenCalledOnce();
+    expect(writes).toHaveBeenCalledOnce();
+    expect(fs.readFileSync(file('a'), 'utf8')).toBe('$& second third');
+    expect(server.db.listTurnFileSnapshotsForRequests('main', ['patch'])).toHaveLength(1);
+    await runner.execute('main', userId, 'RollbackTurnFiles', { requestIds: ['patch'] });
+    expect(fs.readFileSync(file('a'), 'utf8')).toBe(original);
+  });
+
+  it('reports only verified patch reversals and keeps undo records for unsuccessful restores', async () => {
+    const { file, runner, userId, server } = setup();
+    fs.writeFileSync(file('a'), 'old');
+    fs.writeFileSync(file('b'), 'old');
+    const original = HostLocalBoxClient.prototype.writeFileChunk;
+    vi.spyOn(HostLocalBoxClient.prototype, 'writeFileChunk').mockImplementation(async function (this: HostLocalBoxClient, args) {
+      const result = await original.call(this, args);
+      if (args.path === 'new') {
+        fs.writeFileSync(file('b'), 'external');
+        throw new Error('simulated failure after write');
+      }
+      return result;
+    });
+    const edits = ['a', 'b', 'new'].map(path => ({ path, newString: 'changed' }));
+    expect(await runner.execute('main', userId, 'box_apply_patch', { edits }, { requestId: 'patch' }))
+      .toMatchObject({ isError: true, output: { ok: false, rolledBack: ['new', 'a'], rollbackFailed: ['b'] } });
+    expect(fs.readFileSync(file('a'), 'utf8')).toBe('old');
+    expect(fs.readFileSync(file('b'), 'utf8')).toBe('external');
+    expect(fs.existsSync(file('new'))).toBe(false);
+    expect(server.db.listTurnFileSnapshotsForRequests('main', ['patch']).map(s => s.filePath)).toEqual(['b']);
+  });
+
+  it('enforces supplied hashes on forced edits, missing files and later entries before any write', async () => {
+    const { file, runner, userId, apply } = setup();
+    fs.writeFileSync(file('a'), 'x');
+    const writes = vi.spyOn(HostLocalBoxClient.prototype, 'writeFileChunk');
+    const expectedSha256 = sha256Buffer(Buffer.from('x'));
+    const first = { path: 'a', oldString: 'x', newString: 'y', expectedSha256 };
+    const next = { path: 'a', oldString: 'y', newString: 'z', expectedSha256: sha256Buffer(Buffer.from('y')) };
+    const conflict = { isError: true, output: { ok: false, code: 'CONFLICT' } };
+    for (const digest of [next.expectedSha256, '', 42, null]) {
+      expect(await runner.execute('main', userId, 'box_edit_file', { ...first, force: true, expectedSha256: digest }))
+        .toMatchObject(conflict);
+    }
+    expect(await runner.execute('main', userId, 'box_apply_patch', { edits: [first, { ...next, force: true }] }))
+      .toMatchObject(conflict);
+    expect(await runner.execute('main', userId, 'box_write_file', { path: 'new', content: 'x', expectedSha256, force: true }))
+      .toMatchObject(conflict);
+    expect(await apply([first, next])).toMatchObject(conflict);
+    expect(await apply([{ path: 'new', content: 'x', expectedSha256 }])).toMatchObject(conflict);
+    expect(writes).not.toHaveBeenCalled();
+    expect(await apply([first, { ...next, expectedSha256 }])).toMatchObject({ output: { ok: true } });
+    expect(fs.readFileSync(file('a'), 'utf8')).toBe('z');
+  });
+
+  it('preserves whole-file observations across range reads and single/batch path aliases', async () => {
+    const { file, read, apply, runner, userId } = setup();
+    fs.writeFileSync(file('a'), 'one two');
+    vi.stubEnv('ROKBOT_REQUIRE_READ_BEFORE_EDIT', '1');
+    const edit = () => runner.execute('main', userId, 'box_edit_file', {
+      path: '/workspace/a', oldString: 'two', newString: 'second',
+    });
+    const partial = () => runner.execute('main', userId, 'box_read_file', { path: 'a', offset: 4 });
+    expect((await partial()).output).toMatchObject({ sha256Scope: 'chunk', eof: true });
+    expect((await edit()).output).toMatchObject({ code: 'READ_BEFORE_EDIT' });
+    await read(['a']);
+    await partial();
+    expect((await edit()).output).toMatchObject({ ok: true });
+    expect((await apply([{ path: 'a', oldString: 'one', newString: 'first' }])).output).toMatchObject({ ok: true });
+    fs.writeFileSync(file('a'), 'external two');
+    await partial();
+    expect((await edit()).output).toMatchObject({ code: 'STALE_OBSERVATION' });
+    expect(fs.readFileSync(file('a'), 'utf8')).toBe('external two');
+  });
+
+  it('identifies the failing edit and distinguishes absent from ambiguous matches without echoing content', async () => {
+    const { file, apply } = setup();
+    fs.writeFileSync(file('a'), 'sensitive-canary duplicate duplicate');
+    for (const [oldString, reason] of [['absent', 'not found'], ['duplicate', 'multiple times']] as const) {
+      const result = await apply([{ path: 'new', content: 'x' }, { path: 'a', oldString, newString: 'y' }]);
+      const { error } = result.output as { error: string };
+      expect(error).toContain('edits[1]');
+      expect(error).toContain(reason);
+      expect(error).not.toContain('sensitive-canary');
+      expect(fs.existsSync(file('new'))).toBe(false);
+    }
   });
 
   it('preflights escapes, dangling and linked parents, stale reads and ambiguous edits before any write', async () => {

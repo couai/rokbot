@@ -324,7 +324,14 @@ export async function handlePluginRoutes(
         }
       }
     }
-    sendJson(res, 200, engine.buildRuntime(agentId));
+    const runtime = engine.buildRuntime(agentId);
+    const isAdmin = auth.user.role === 'admin';
+    sendJson(res, 200, {
+      ...runtime,
+      plugins: isAdmin
+        ? runtime.plugins
+        : runtime.plugins.map((p) => ({ ...p, config: redactPluginConfig(p.config) })),
+    });
     return true;
   }
 

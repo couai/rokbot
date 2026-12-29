@@ -1,15 +1,18 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SseStreamClient } from '@rokbot/protocol';
 import { containsSensitiveCredential } from '../../src/kernel/engine/memory-guard.js';
+import { buildAnthropicMessagesUrl } from '../../src/kernel/providers/anthropic.js';
 import { parseSse, safeJson } from '../../src/kernel/providers/sse-lines.js';
 import { ThinkTagSplitter } from '../../src/kernel/providers/think-tag-filter.js';
 import type { HostServer } from '../../src/server/app.js';
 import { hasVisibleSseDelta, PrefixContinuityTracker, startMockLlmServer, type MockLlmServerHandle } from '../mock-llm-server.js';
 import type { TranscriptEntryLike, WireRequestRecord } from '../types.js';
-import type { PhaseTimings, RunnerOptions, ToolDelta, TurnInput, TurnResult, Workspace } from './types.js';
+import type { ApiFormat, PhaseTimings, RunnerOptions, ToolDelta, TurnInput, TurnResult, Workspace } from './types.js';
+import { count, reasoningCount } from './usage.js';
 
 interface HostEvent {
   atMs: number;
@@ -18,13 +21,14 @@ interface HostEvent {
 }
 
 type Wire = Pick<WireRequestRecord, 'systemUtf8Bytes' | 'toolsUtf8Bytes' | 'toolsCount'> &
-  Partial<Pick<WireRequestRecord, 'model' | 'statusCode' | 'providerCachedTokens'>> &
-  { providerWriteTokens?: number };
+  Partial<Pick<WireRequestRecord, 'model' | 'path' | 'statusCode' | 'providerPromptTokens' | 'providerCachedTokens'>> &
+  { providerWriteTokens?: number; providerOutputTokens?: number; providerReasoningTokens?: number };
 
 type ProviderTimings = Partial<Pick<PhaseTimings,
   'connectStartMs' | 'headersReceivedMs' | 'firstEventMs' | 'firstVisibleTextMs'>>;
 
-type ToolSnapshot = Pick<WireRequestRecord, 'toolNames' | 'toolsCount' | 'toolsUtf8Bytes' | 'toolsDigest'>;
+type ToolSnapshot = Pick<WireRequestRecord, 'toolNames' | 'toolsCount' | 'toolsUtf8Bytes' | 'toolsDigest'> &
+  { worker?: number };
 
 // Use only identifiers from outbound tool definitions. A record also contains
 // prompts, user text and cache keys, none of which belong in the report.
@@ -33,54 +37,90 @@ function toolNames(record: ToolSnapshot): Set<string> {
     typeof name === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(name) && !containsSensitiveCredential(name)));
 }
 
-export function requestToolDeltas(previous: ToolSnapshot, requests: readonly ToolSnapshot[]): ToolDelta[] {
-  let before = toolNames(previous);
+export function requestToolDeltas(history: ToolSnapshot | readonly ToolSnapshot[], requests: readonly ToolSnapshot[]): ToolDelta[] {
+  const last = new Map<number, ToolSnapshot>();
+  for (const record of Array.isArray(history) ? history : [history]) last.set(record.worker ?? 0, record);
   return requests.map((record, i) => {
+    const stream = record.worker ?? 0;
+    const previous = last.get(stream);
     const current = toolNames(record);
-    const delta = {
+    const before = previous ? toolNames(previous) : current;
+    last.set(stream, record);
+    return {
       request: i + 1, toolCount: record.toolsCount, toolBytes: record.toolsUtf8Bytes,
-      schemaChanged: previous.toolsDigest !== record.toolsDigest,
+      ...(stream ? { worker: stream } : {}),
+      ...(!previous ? { baseline: true as const } : {}),
+      schemaChanged: !!previous && previous.toolsDigest !== record.toolsDigest,
       addedTools: [...current].filter(name => !before.has(name)).sort(),
       removedTools: [...before].filter(name => !current.has(name)).sort(),
     };
-    previous = record;
-    before = current;
-    return delta;
   });
 }
 
-function count(value: unknown): number | null {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+// A fork can share the parent's cache key, and Anthropic need not send one.
+// Scope only this disposable Host's executor. No prompt matching, extra headers
+// or changes to the provider's request / the mock's prefix scoring are needed.
+export function observeWorkerRequests(runtime: HostServer['kernel']['subagents']) {
+  const scope = new AsyncLocalStorage<number>();
+  const numbers = new Map<string, number>();
+  const register = runtime.registerAndRun.bind(runtime);
+  runtime.registerAndRun = (params, execute) => register(params, ctx => {
+    const worker = numbers.get(ctx.subagentId) ?? numbers.size + 1;
+    numbers.set(ctx.subagentId, worker);
+    return scope.run(worker, execute, ctx);
+  });
+  return scope;
 }
 
-// The Host omits zero cache reads and all writes from turn-ended. Observe these
-// on the OpenAI-compatible SSE response without buffering or changing its bytes.
-async function observeProvider(
-  response: Response, wire: Wire | undefined, turn: ProviderTimings & { startedAtMs: number }, signal?: AbortSignal,
+// Host transcripts can omit usage details. Observe the cloned SSE stream and
+// keep only numeric snapshots, never reasoning text or provider credentials.
+export async function observeProvider(
+  response: Response, wire: Wire, turn: ProviderTimings & { startedAtMs: number }, apiFormat: ApiFormat, signal?: AbortSignal,
 ): Promise<void> {
   if (!response.body) return;
   const splitter = new ThinkTagSplitter();
-  for await (const { data } of parseSse(response.body, { signal })) {
+  let rawInput: number | null = null;
+  for await (const { data, event: name } of parseSse(response.body, { signal })) {
     if (data === '[DONE]') return;
     const event = safeJson(data) as Record<string, unknown> | undefined;
-    if (!event) continue;
-    if (turn.firstVisibleTextMs == null && Array.isArray(event.choices) && event.choices.length) {
+    if (!event || typeof event !== 'object') continue;
+    event.type ??= name;
+    if (event.type === 'message_stop' && !event.usage) return;
+    const modelEvent = apiFormat === 'anthropic'
+      ? event.type === 'message_start' || event.type === 'content_block_start' || event.type === 'content_block_delta'
+      : Array.isArray(event.choices) && event.choices.length > 0;
+    if (turn.firstVisibleTextMs == null && modelEvent) {
       const ms = Math.max(0, Date.now() - turn.startedAtMs);
       turn.firstEventMs ??= ms;
       if (hasVisibleSseDelta(event, splitter)) turn.firstVisibleTextMs = ms;
     }
-    const usage = event.usage as Record<string, unknown> | undefined;
-    if (!usage || !wire) continue;
+    const message = event.message as Record<string, unknown> | undefined;
+    const usage = (event.usage ?? message?.usage) as Record<string, unknown> | undefined;
+    if (!usage) continue;
+    // Anthropic splits input and output across message_start and message_delta.
+    // Repeated counters are cumulative within a request, never additive.
     const details = usage.prompt_tokens_details as Record<string, unknown> | undefined;
-    wire.providerCachedTokens = count(usage.prompt_cache_hit_tokens ?? details?.cached_tokens) ?? undefined;
+    wire.providerCachedTokens = count(usage.cache_read_input_tokens ??
+      usage.prompt_cache_hit_tokens ?? details?.cached_tokens) ?? wire.providerCachedTokens;
     wire.providerWriteTokens = count(usage.cache_creation_input_tokens ??
-      details?.cache_creation_tokens ?? details?.cache_write_tokens) ?? undefined;
+      details?.cache_creation_tokens ?? details?.cache_write_tokens) ?? wire.providerWriteTokens;
+    rawInput = count(apiFormat === 'anthropic' ? usage.input_tokens : usage.prompt_tokens) ?? rawInput;
+    if (rawInput != null) {
+      // Match Host normalization for compatible relays reporting uncached-only
+      // prompt_tokens alongside a larger cache read count.
+      const read = wire.providerCachedTokens ?? 0;
+      wire.providerPromptTokens = apiFormat === 'anthropic' || read > rawInput
+        ? rawInput + read + (wire.providerWriteTokens ?? 0) : rawInput;
+    }
+    wire.providerOutputTokens = count(usage.completion_tokens ?? usage.output_tokens) ?? wire.providerOutputTokens;
+    wire.providerReasoningTokens = reasoningCount(usage) ?? wire.providerReasoningTokens;
+    if (event.type === 'message_stop') return;
   }
 }
 
 /** Capture every revision for safety, but only score the final revision of each bubble/call. */
 export function parseRokbotTurn({
-  agentId, startedAtMs, endedAtMs, events, wire, timedOut, scripted, provider,
+  agentId, startedAtMs, endedAtMs, events, wire, timedOut, scripted, provider, apiFormat,
 }: {
   agentId: string;
   startedAtMs: number;
@@ -90,6 +130,7 @@ export function parseRokbotTurn({
   timedOut?: boolean;
   scripted?: boolean;
   provider?: ProviderTimings;
+  apiFormat?: ApiFormat;
 }): TurnResult {
   const transcript: string[] = [];
   const messages = new Map<string, string>();
@@ -136,21 +177,26 @@ export function parseRokbotTurn({
   const timeoutReason = firstVisibleTextMs != null || calls.size ? 'TIMEOUT'
     : firstEventMs != null || (headersReceivedMs != null && successful.length) ? 'UPSTREAM_SLOW_TTFT'
     : connectStartMs != null ? 'AUTH_OR_RELAY_STALL' : 'TIMEOUT';
-  const sum = (field: 'providerCachedTokens' | 'providerWriteTokens') =>
+  const sum = (field: 'providerCachedTokens' | 'providerWriteTokens' | 'providerPromptTokens' |
+    'providerOutputTokens' | 'providerReasoningTokens') =>
     successful.length && successful.every(r => r[field] != null)
       ? successful.reduce((total, r) => total + r[field]!, 0) : null;
+  const reasoningTokens = successful.some(r => r.providerReasoningTokens != null)
+    ? sum('providerReasoningTokens') : reasoningCount(usage) ?? count(usage?.reasoning);
   return {
     status: timedOut ? 'TIMEOUT' : ok ? 'PASS' : denied ? 'UNAVAILABLE' : 'FAIL',
     reason: timedOut ? timeoutReason : ok ? undefined : denied ? 'PROVIDER_AUTH' :
       end ? 'HOST_TURN_ERROR' : 'INCOMPLETE_STREAM',
     text: bubbles.at(-1) ?? '', transcript: transcript.join('\n'), sessionId: agentId,
     model: first?.model,
+    apiFormat: apiFormat ?? (first ? first.path?.endsWith('/messages') ? 'anthropic' : 'openai' : null),
     elapsedMs: Math.max(0, endedAtMs - startedAtMs), firstProgressMs, ttftMs,
     phase, connectStartMs, headersReceivedMs, cliInitMs: null, firstEventMs, firstVisibleTextMs,
     toolCalls: calls.size, steps: wire?.length ?? null,
     duplicates: normalized.length - new Set(normalized).size,
-    inputTokens: measured ? count(usage?.input) : null,
-    outputTokens: measured ? count(usage?.output) : null,
+    inputTokens: sum('providerPromptTokens') ?? (measured ? count(usage?.input) : null),
+    outputTokens: sum('providerOutputTokens') ?? (measured ? count(usage?.output) : null),
+    reasoningTokens,
     cachedTokens: sum('providerCachedTokens') ?? count(usage?.cached) ?? (scripted && measured ? 0 : null),
     cacheWriteTokens: sum('providerWriteTokens'),
     systemBytes: first?.systemUtf8Bytes ?? null,
@@ -160,7 +206,10 @@ export function parseRokbotTurn({
 
 function setScript(mock: MockLlmServerHandle, { workspace, turn, solution }: TurnInput): void {
   if (!solution) throw new Error('MISSING_SCRIPT');
+  const search = workspace.id === 'large-codebase-search';
+  const deep = workspace.id === 'deep-multi-turn-kv-4turn';
   const reads = Object.keys(workspace.before)
+    .filter(file => !search || file.endsWith('.mjs'))
     .filter((file) => !file.startsWith('.') && fs.statSync(path.join(workspace.dir, file)).isFile())
     .map((file, i) => file.endsWith('.log') ? {
       name: 'box_grep', id: `r${turn}_${i}`,
@@ -174,13 +223,32 @@ function setScript(mock: MockLlmServerHandle, { workspace, turn, solution }: Tur
     arguments: { path: path.join(workspace.dir, file), content },
   }));
   mock.setScript((body, step, record, { lastToolResultText }) => {
-    if (workspace.id === 'multi-file-refactor') {
+    if (turn > 0 && step === 0) {
+      // The original follow-up recalls its handoff word. For the longer session
+      // require every earlier user prompt on the wire, even on the summary turn.
+      const prior = deep ? workspace.prompts.slice(0, turn) : [solution.text];
+      if (!record.estimatedCachedTokens || !prior.every(prompt => body.messages?.some(m =>
+        m.role === 'user' && JSON.stringify(m.content).includes(JSON.stringify(prompt).slice(1, -1))
+      ))) return { text: 'Scripted follow-up lost prior user context or prefix.' };
+      if (deep && turn === 3) return { text: solution.text };
+    }
+    if (workspace.id === 'multi-file-refactor' || workspace.id === 'parallel-fanout-read-synthesis' || search || deep) {
       const paths = reads.map(r => r.arguments.path);
       const edits = writes.map(w => w.arguments);
+      const suffix = turn ? '_' + turn : '';
       const invalid = { httpStatus: 422, errorBody: { message: 'Missing batch tool or invalid receipt' } };
-      if (step === 0) {
-        if (!record.toolNames.includes('box_read_files') || !record.toolNames.includes('box_apply_edits')) return invalid;
-        return { toolCalls: [{ name: 'box_read_files', id: 'read_batch', arguments: { paths } }] };
+      // Search the active import graph before a single bounded read, avoiding
+      // the dozens of unrelated modules in the large fixture.
+      if (search && step === 0) {
+        return { toolCalls: [{ name: 'box_grep', id: 'imports',
+          arguments: { path: workspace.dir, pattern: '^import ', glob: '*.mjs' } }] };
+      }
+      const readStep = search ? 1 : 0;
+      if (step === readStep) {
+        if (search && !lastToolResultText.includes('delivery.mjs')) return invalid;
+        if (!record.toolNames.includes('box_read_files') ||
+            (edits.length && !record.toolNames.includes('box_apply_edits'))) return invalid;
+        return { toolCalls: [{ name: 'box_read_files', id: 'read_batch' + suffix, arguments: { paths } }] };
       }
       const receipt = safeJson(lastToolResultText) as {
         ok?: boolean;
@@ -188,25 +256,25 @@ function setScript(mock: MockLlmServerHandle, { workspace, turn, solution }: Tur
       } | undefined;
       const files = receipt?.files;
       if (!Array.isArray(files)) return invalid;
-      if (step === 1) {
-        // Require all four source files on the wire before issuing any writes.
+      if (step === readStep + 1) {
+        // Require all source files on the wire before issuing any writes or answer.
         if (files.length !== paths.length || !files.every((f, i) =>
           f?.ok && f.path === paths[i] && !f.truncated && f.content && Buffer.byteLength(f.content) === f.bytes
         )) return invalid;
-        return { toolCalls: [{ name: 'box_apply_edits', id: 'edit_batch', arguments: { edits } }] };
+        if (!edits.length) return { text: solution.text };
+        return { toolCalls: [{ name: 'box_apply_edits', id: 'edit_batch' + suffix, arguments: { edits } }] };
       }
       if (!receipt?.ok || files.length !== edits.length || !files.every((f, i) =>
         f?.path === edits[i]!.path && f.bytes === Buffer.byteLength(edits[i]!.content)
       )) return invalid;
       return { text: solution.text };
     }
-    if (turn > 0 && step === 0 && (
-      !record.estimatedCachedTokens ||
-      !body.messages?.some((m) => m.role === 'user' && JSON.stringify(m.content).includes(solution.text))
-    )) return { text: 'Scripted follow-up lost prior user context or prefix.' };
     if (step === 0) return { toolCalls: reads };
     if (step === 1 && workspace.id === 'noisy-log-triage' &&
-      !body.messages?.some((m) => m.role === 'tool' && JSON.stringify(m.content).includes(solution.text))) {
+      !body.messages?.some((m) => record.path.endsWith('/messages')
+        ? m.role === 'user' && Array.isArray(m.content) && m.content.some(block =>
+          block?.type === 'tool_result' && JSON.stringify(block.content).includes(solution.text))
+        : m.role === 'tool' && JSON.stringify(m.content).includes(solution.text))) {
       return { text: 'Missing incident evidence.' };
     }
     if (step === 1 && writes.length) return { toolCalls: writes };
@@ -269,12 +337,14 @@ export async function createRokbotRunner(
   let dataDir: string | undefined;
   let mock: MockLlmServerHandle | undefined;
   let tracker: PrefixContinuityTracker | undefined;
+  let workerScope: AsyncLocalStorage<number> | undefined;
   let restore: (() => void) | undefined;
   let agentId = '';
   let base = '';
   let token = '';
   let model: string | undefined;
-  let activeTurn: (ProviderTimings & { startedAtMs: number }) | undefined;
+  const apiFormat = options.apiFormat ?? 'openai';
+  let activeTurn: (ProviderTimings & { startedAtMs: number; observations: Promise<void>[]; signal: AbortSignal }) | undefined;
   const request = async <T>(route: string, body: unknown, signal: AbortSignal): Promise<T> => {
     const response = await fetch(base + route, {
       signal, redirect: 'error',
@@ -295,12 +365,15 @@ export async function createRokbotRunner(
       token = options.rokbotToken;
     } else {
       const { createHostServer } = await import('../../src/server/app.js');
-      if (options.mock) mock = await startMockLlmServer();
+      signal.throwIfAborted();
+      if (options.mock) mock = await startMockLlmServer({ reasoningTokens: 0 });
       const provider = mock?.url ?? checkedBase(options.providerBaseUrl!);
+      const endpoint = apiFormat === 'anthropic' ? buildAnthropicMessagesUrl(provider) : provider + '/chat/completions';
       const key = mock ? undefined : options.providerKeyEnv && getProviderKey(options.providerKeyEnv);
-      if (!mock && (!options.model || !key)) throw new Error('MISSING_PROVIDER_CONFIG');
+      // Reject malformed header values here: a Headers error can echo the raw value.
+      if (!mock && (!options.model || !key || /[^\x20-\x7e]/.test(key))) throw new Error('MISSING_PROVIDER_CONFIG');
       model = mock ? 'scripted' : options.model;
-      tracker = mock?.tracker ?? new PrefixContinuityTracker();
+      tracker = new PrefixContinuityTracker();
       dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-competitor-host-'));
       server = createHostServer({
         dataDir, host: '127.0.0.1', port: 0, boxMode: 'host',
@@ -309,36 +382,45 @@ export async function createRokbotRunner(
         forceDemoLlm: false,
         fetchImpl: async (url, init) => {
           // Never persist the provider credential in the temporary Host database.
-          if (url !== provider + '/chat/completions') throw new Error('UNEXPECTED_REQUEST');
+          if (url !== endpoint) throw new Error('UNEXPECTED_REQUEST');
           const headers = new Headers(init.headers);
-          if (key) headers.set('Authorization', `Bearer ${key}`);
-          const record = mock ? undefined : tracker!.record('/chat/completions',
+          if (key) {
+            if (apiFormat === 'anthropic') headers.set('x-api-key', key);
+            // Anthropic on OpenRouter also supplies a placeholder bearer header.
+            if (apiFormat === 'openai' || headers.has('authorization')) headers.set('Authorization', `Bearer ${key}`);
+          }
+          // Bind the response to its own request before awaiting any I/O.
+          // Concurrent loopback requests can otherwise observe the same index.
+          const record = tracker!.record(new URL(endpoint).pathname,
             JSON.parse(String(init.body)), { statusCode: 0, latencyMs: 0 });
+          const worker = workerScope?.getStore();
+          if (worker) Object.assign(record, { worker });
           // Capture the turn locally so a late response cannot alter a follow-up's measurements.
           const turn = activeTurn;
           if (turn) turn.connectStartMs ??= Math.max(0, Date.now() - turn.startedAtMs);
-          const response = await fetch(url, { ...init, redirect: 'error', headers });
+          const signal = init.signal && turn ? AbortSignal.any([init.signal, turn.signal])
+            : turn?.signal ?? init.signal ?? undefined;
+          const response = await fetch(url, { ...init, signal, redirect: 'error', headers });
           if (turn) turn.headersReceivedMs ??= Math.max(0, Date.now() - turn.startedAtMs);
-          if (record) {
-            record.statusCode = response.status;
-            if (!response.ok) {
-              await response.body?.cancel();
-              // Do not relay upstream error bodies that can contain credentials.
-              return new Response(null, { status: response.status });
-            }
+          tracker!.finalizeRecord(record, { statusCode: response.status });
+          if (!response.ok) {
+            await response.body?.cancel();
+            // Do not relay upstream error bodies that can contain credentials.
+            return new Response(null, { status: response.status });
           }
-          if (turn && response.ok) {
-            void observeProvider(response.clone(), record, turn, init.signal ?? undefined).catch(() => {});
+          if (turn) {
+            turn.observations.push(observeProvider(response.clone(), record, turn, apiFormat, signal).catch(() => {}));
           }
           return response;
         },
       });
+      workerScope = observeWorkerRequests(server.kernel.subagents);
       const password = randomUUID();
       server.auth.setupFirstRun({ username: 'admin', password });
       server.db.saveMemoryConfig({ enabled: false });
       server.router.updateConfig({
         version: 1,
-        providers: [{ id: 'bench', apiFormat: 'openai', baseUrl: provider, apiKey: 'placeholder' }],
+        providers: [{ id: 'bench', apiFormat, baseUrl: provider, apiKey: 'placeholder' }],
         profiles: [{ id: 'task', providerId: 'bench', model, contextWindowTokens: 128_000 }],
         defaultRoute: { profileId: 'task', effort: 'default', fallbacks: [] },
         botRoutes: {}, botVoiceRoutes: {}, scenarioRoutes: {},
@@ -364,7 +446,8 @@ export async function createRokbotRunner(
       const selector = options.model ?? summary.defaultRoute?.profileId;
       const profile = summary.profiles.find((p) => p.id === selector) ??
         summary.profiles.find((p) => p.model === selector);
-      if (!profile) throw new Error('UNKNOWN_MODEL');
+      if (!profile || typeof profile.model !== 'string' || containsSensitiveCredential(profile.model) ||
+          profile.model.includes(token)) throw new Error('UNKNOWN_MODEL');
       model = profile.model;
       await request('/api/setBotModelRoute', { agentId, profileId: profile.id }, signal);
     }
@@ -380,20 +463,26 @@ export async function createRokbotRunner(
   }
 
   async function run(input: TurnInput): Promise<TurnResult> {
-    const signal = AbortSignal.timeout(input.options.timeoutMs);
+    const deadline = AbortSignal.timeout(input.options.timeoutMs);
+    const caller = input.options.signal ?? options.signal;
+    const stop = new AbortController();
+    const signal = AbortSignal.any(caller ? [caller, deadline, stop.signal] : [deadline, stop.signal]);
     const events: HostEvent[] = [];
     const offset = tracker?.records.length ?? 0;
     let startedAtMs = Date.now();
     let stream: SseStreamClient | undefined;
     let failure: string | undefined;
+    let onAbort: (() => void) | undefined;
     try {
+      signal.throwIfAborted();
       if (!agentId) await prepare(signal);
       if (input.turn > 0 && input.sessionId !== agentId) throw new Error('SESSION_MISMATCH');
       if (mock) setScript(mock, input);
       signal.throwIfAborted();
       await new Promise<void>((resolve, reject) => {
         let sent = false;
-        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        onAbort = () => reject(signal.reason);
+        signal.addEventListener('abort', onAbort, { once: true });
         stream = new SseStreamClient({
           url: base + '/events', token, channels: ['transcript'],
           fetchImpl: (url, init) => fetch(url, { ...init, redirect: 'error' }),
@@ -403,7 +492,7 @@ export async function createRokbotRunner(
             if (sent) return;
             sent = true;
             startedAtMs = Date.now();
-            activeTurn = { startedAtMs };
+            activeTurn = { startedAtMs, observations: [], signal };
             void request('/api/sendPrompt', {
               agentId, clientNonce: randomUUID(), prompt: input.prompt,
             }, signal).catch(reject);
@@ -420,23 +509,30 @@ export async function createRokbotRunner(
         void stream.start().catch(reject);
       });
     } catch (err) {
+      stop.abort();
       const code = err instanceof Error ? err.message : '';
       failure = ['UNBOUND_WORKSPACE', 'UNKNOWN_MODEL', 'MISSING_PROVIDER_CONFIG',
         'MISSING_HOST_TOKEN', 'SESSION_MISMATCH', 'INCOMPLETE_STREAM'].includes(code)
         ? code : 'HOST_UNAVAILABLE';
     } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort);
       stream?.stop();
     }
+    const endedAtMs = Date.now();
+    if (activeTurn) await Promise.all(activeTurn.observations);
+    const timedOut = deadline.aborted;
     const wire = tracker?.records.slice(offset);
     const result = parseRokbotTurn({
-      agentId, startedAtMs, endedAtMs: Date.now(), events,
-      timedOut: signal.aborted, wire, scripted: !!mock, provider: activeTurn,
+      agentId, startedAtMs, endedAtMs, events, apiFormat: tracker ? apiFormat : undefined,
+      timedOut, wire, scripted: !!mock, provider: activeTurn,
     });
-    const previous = tracker?.records[offset - 1];
-    if (input.turn > 0 && previous && wire) result.toolDeltas = requestToolDeltas(previous, wire);
+    if (input.turn > 0 && tracker && wire) result.toolDeltas = requestToolDeltas(tracker.records.slice(0, offset), wire);
     activeTurn = undefined;
     result.model ??= model;
-    if (failure && !signal.aborted) {
+    if (caller?.aborted) {
+      result.status = 'FAIL';
+      result.reason = 'ABORTED';
+    } else if (failure && !timedOut) {
       result.status = failure === 'SESSION_MISMATCH' ? 'FAIL' : 'UNAVAILABLE';
       result.reason = failure;
     }
@@ -447,19 +543,20 @@ export async function createRokbotRunner(
   }
 
   async function close(): Promise<void> {
-    try {
-      if (agentId && !server) {
-        await request('/api/deleteAgents', { ids: [agentId] }, AbortSignal.timeout(2000));
-      }
-    } finally {
-      try {
-        await server?.stop();
-      } finally {
-        await mock?.close();
-        if (dataDir) fs.rmSync(dataDir, { recursive: true, force: true });
-        restore?.();
-      }
+    // Attempt every cleanup in order, even after a partially completed setup.
+    const cleanups = [
+      () => agentId && !server ? request('/api/deleteAgents', { ids: [agentId] }, AbortSignal.timeout(2000)) : undefined,
+      () => server?.stop(),
+      () => workerScope?.disable(),
+      () => mock?.close(),
+      () => dataDir && fs.rmSync(dataDir, { recursive: true, force: true }),
+      () => restore?.(),
+    ];
+    let failed = false;
+    for (const cleanup of cleanups) {
+      try { await cleanup(); } catch { failed = true; }
     }
+    if (failed) throw new Error('HOST_CLEANUP_FAILED');
   }
 
   return { run, close };

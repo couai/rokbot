@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { getDecryptedEnvForAgent } from '../../storage/vault.js';
 import type { BackgroundJobManager } from '../engine/background-jobs.js';
-import { CORE_ALWAYS_ON_TOOLS, searchDeferredTools } from '../engine/deferred-tools.js';
+import { CORE_ALWAYS_ON_TOOLS, isCoreWorkspaceTool, searchDeferredTools } from '../engine/deferred-tools.js';
 import { FRONTDESK_ON_DEMAND_TOOLS, FRONTDESK_SLIM_TOOLS } from '../engine/frontdesk-triage.js';
 import { DEFAULT_GOAL_MAX_ROUNDS, HARD_GOAL_MAX_ROUNDS, type GoalMode } from '../engine/goal-driver.js';
 import { HybridMemoryEngine } from '../engine/memory-engine.js';
@@ -377,24 +377,32 @@ export async function execMemoryPlanTool(
   }
 
   if (toolName === 'ToolSearch') {
-    const allPermitted = runner.getToolsForAgent(agentId, { conversationAgentId: convId, userId });
-    const searchable = opts?.frontdeskOnly
-      ? allPermitted.filter(
-          (t) => FRONTDESK_SLIM_TOOLS.has(t.name) || FRONTDESK_ON_DEMAND_TOOLS.has(t.name),
-        )
-      : allPermitted;
+    const allPermitted = runner.getToolsForAgent(agentId, {
+      conversationAgentId: convId, userId, modelSupportsVision: opts?.modelSupportsVision,
+    });
+    const searchable = allPermitted.filter(t =>
+      !opts?.excludedTools?.has(t.name) &&
+      (!opts?.frontdeskOnly || FRONTDESK_SLIM_TOOLS.has(t.name) || FRONTDESK_ON_DEMAND_TOOLS.has(t.name)),
+    );
+    if (!searchable.some(t => t.name === 'ToolSearch' && (!t.source || t.source === 'builtin'))) {
+      return { output: { ok: true, found: false, activated: [], tools: [], message: 'Tool discovery is disabled.' } };
+    }
     const activeNames = opts?.sessionTools
       ? new Set(opts.sessionTools.map(t => t.name))
       : new Set(opts?.frontdeskOnly ? FRONTDESK_SLIM_TOOLS : CORE_ALWAYS_ON_TOOLS);
     if (!opts?.sessionTools) {
       for (const name of hooks.getActivatedDeferredToolsFn?.(convId) ?? []) activeNames.add(name);
     }
-    const matched = searchDeferredTools(searchable, {
+    const matches = searchDeferredTools(searchable, {
       ...(typeof args.query === 'string' ? { query: args.query } : {}),
       ...(Array.isArray(args.names) ? { names: args.names.map(String) } : {}),
       ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
       activeNames,
     });
+    // Without a session snapshot only the core workspace tools are certain.
+    // Direct API lookups can still explicitly pin an automatic plan/goal.
+    const matched = matches.filter(t => t.name !== 'ToolSearch' &&
+      !(opts?.sessionTools ? activeNames.has(t.name) : isCoreWorkspaceTool(t)));
     const names = matched.map((t) => t.name);
     if (names.length > 0) {
       if (!opts?.sessionTools) hooks.activateDeferredToolsFn?.(convId, names);
@@ -407,6 +415,15 @@ export async function execMemoryPlanTool(
         },
       };
     }
+    if (matches.length) {
+      return { output: {
+        ok: true, found: true, activated: [], tools: [],
+        message: `Already available: ${matches.map(t => t.name).join(', ')}.`,
+      } };
+    }
+    if (Array.isArray(args.names) || /^\s*(?:select\s*:|box_\w+\s*$)/i.test(String(args.query ?? ''))) {
+      return { output: { ok: true, found: false, activated: [], tools: [], message: 'Unavailable. Use the offered tools.' } };
+    }
     const groupSet = new Set<string>();
     for (const tool of searchable) {
       if (activeNames.has(tool.name)) continue;
@@ -417,8 +434,8 @@ export async function execMemoryPlanTool(
     const availableGroups = [...groupSet].sort((a, b) => a.localeCompare(b)).slice(0, 20);
     const message =
       availableGroups.length > 0
-        ? `No deferred tools matched that query. Available deferred groups: ${availableGroups.join(', ')}. Retry ToolSearch with a group name or broader keyword.`
-        : 'No deferred tools matched that query. Retry ToolSearch with a broader keyword or exact tool name.';
+        ? `Unavailable. Other groups: ${availableGroups.join(', ')}.`
+        : 'Unavailable. Use the offered tools.';
     return {
       output: {
         ok: true,
@@ -650,8 +667,9 @@ export async function execMemoryPlanTool(
   }
 
   if (toolName === 'ListTurnFileChanges') {
+    const boxAgentId = convId !== agentId && Boolean(runner.db.getAgentRecord(convId)?.isGroup) ? agentId : convId;
     const limit = typeof args.limit === 'number' ? Math.max(1, Math.min(200, Math.floor(args.limit))) : 50;
-    const rows = runner.db.listTurnFileSnapshots(convId, limit).map((r) => ({
+    const rows = runner.db.listTurnFileSnapshots(boxAgentId, limit).map((r) => ({
       id: r.id,
       requestId: r.requestId,
       filePath: r.filePath,
@@ -664,14 +682,15 @@ export async function execMemoryPlanTool(
   }
 
   if (toolName === 'RollbackTurnFiles') {
+    const boxAgentId = convId !== agentId && Boolean(runner.db.getAgentRecord(convId)?.isGroup) ? agentId : convId;
     const requestIds = Array.isArray(args.requestIds)
       ? args.requestIds.map((x) => String(x ?? '').trim()).filter(Boolean)
       : [];
     if (requestIds.length === 0) {
       return { output: { error: 'requestIds must be a non-empty array' }, isError: true };
     }
-    const outcome = await runner.withBoxClientRetry(convId, userId, (client) =>
-      rollbackSnapshotsForRequests(runner.db, client, convId, requestIds),
+    const outcome = await runner.withBoxClientRetry(boxAgentId, userId, (client) =>
+      rollbackSnapshotsForRequests(runner.db, client, boxAgentId, requestIds),
     );
     if (outcome.missing) {
       return { output: { error: BOX_UNCONFIGURED_MSG }, isError: true };

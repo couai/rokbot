@@ -321,6 +321,9 @@ export class ComposioGatewayManager {
     if (!redirectUrl) {
       throw new Error('Composio did not return a Connect Link redirect_url');
     }
+    if (!connectedAccountId) {
+      throw new Error('Composio did not return a Connect Link connected_account_id');
+    }
     return { redirectUrl, connectedAccountId, authConfigId };
   }
 

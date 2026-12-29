@@ -309,12 +309,14 @@ export async function generateMediaImageDirect(opts: {
   }
 
   const endpoint = base.endsWith('/images/generations') ? base : `${base}/images/generations`;
+  const size = opts.size || opts.parameters?.size;
   const bodyObj: Record<string, unknown> = {
     ...(opts.parameters ?? {}),
     model: opts.model,
     prompt: opts.prompt,
-    n: 1,
-    ...(opts.size ? { size: opts.size } : {}),
+    ...(effectiveImageAdapter === 'seedream'
+      ? { size: size && size !== 'auto' ? size : '2K' }
+      : { n: 1, ...(opts.size ? { size: opts.size } : {}) }),
   };
   try {
     const resp = await fetchWithTransientRetry(
@@ -337,13 +339,14 @@ export async function generateMediaImageDirect(opts: {
       return { ok: false, status: resp.status, error: detail ? `Image HTTP ${resp.status}: ${detail}` : `Image HTTP ${resp.status}` };
     }
     const json = (await resp.json()) as {
-      data?: Array<{ b64_json?: string; url?: string }>;
+      data?: Array<{ b64_json?: string; url?: string; error?: { message?: string } }>;
     };
     const first = Array.isArray(json?.data) ? json.data[0] : undefined;
     if (!first) {
       return { ok: false, error: 'Image API returned empty data array' };
     }
 
+    if (first.error?.message) return { ok: false, error: first.error.message };
     if (typeof first.b64_json === 'string' && first.b64_json.trim()) {
       const buffer = Buffer.from(first.b64_json.trim(), 'base64');
       if (buffer.length > 0) {

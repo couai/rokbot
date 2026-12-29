@@ -119,9 +119,25 @@ button, input, select, textarea {
   color: inherit;
 }
 
-button, a, [role="button"], .rok-switch, .rok-check {
+button, a, [role="button"], .rok-switch, .rok-switch-row, .rok-check, .rok-collapse-btn {
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
+}
+
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
 }
 
 .hidden {
@@ -343,12 +359,26 @@ button, a, [role="button"], .rok-switch, .rok-check {
   background-color: var(--bg-surface-2);
   color: var(--text-primary);
   outline: none;
-  transition: border-color 140ms ease, background-color 140ms ease;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.input:hover:not(:disabled), .select:hover:not(:disabled), .textarea:hover:not(:disabled) {
+  border-color: var(--text-muted);
 }
 
 .input:focus, .select:focus, .textarea:focus {
   border-color: var(--accent);
   background-color: var(--bg-card);
+  box-shadow: 0 0 0 2px var(--border-subtle);
+}
+
+.input:disabled, .select:disabled, .textarea:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.input::placeholder, .textarea::placeholder {
+  color: var(--text-muted);
 }
 
 .textarea {
@@ -356,6 +386,7 @@ button, a, [role="button"], .rok-switch, .rok-check {
   resize: vertical;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12.5px;
+  line-height: 1.5;
 }
 
 .pw-toggle {

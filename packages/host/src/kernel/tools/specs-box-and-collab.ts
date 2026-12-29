@@ -141,7 +141,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'ToolSearch',
     description:
-      'Activate tool schemas by query or exact names.',
+      'Load extras by name or query.',
     parameters: {
       type: 'object',
       properties: {
@@ -417,7 +417,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'MessageWorker',
     description:
-      'Asynchronously steer a running worker or resume the latest sticky worker for this conversation with NEW follow-up instructions. NEVER call this right after DispatchWorkerTask to wait on it or say "继续" — workers wake the parent automatically when done.',
+      'Steer a running worker or resume the latest sticky worker with NEW instructions. Never use this to wait or say "继续". Completion wakes the parent automatically.',
     parameters: {
       type: 'object',
       properties: {
@@ -737,7 +737,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'box_edit_file',
     description:
-      'Prefer exact UTF-8 edits at absolute paths. Unique match unless replaceAll. expectedSha256 guards against stale edits.',
+      'Exact UTF-8 edit. Unique unless replaceAll. Optional SHA covers whole file.',
     parameters: {
       type: 'object',
       properties: {
@@ -754,7 +754,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'box_apply_patch',
     description:
-      'Apply exact edits or create files atomically. Roll back on failure.',
+      'Ordered exact edits or creates. Optional SHA of original file. Roll back on failure.',
     parameters: {
       type: 'object',
       properties: {
@@ -801,7 +801,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_glob',
-    description: 'Glob relative to path (default /workspace). Default 100 results, max 500.',
+    description: 'Glob under path. Defaults to /workspace, 100 results (max 500).',
     parameters: {
       type: 'object',
       properties: {
@@ -814,7 +814,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_grep',
-    description: 'Extended regex in file or directory (default /workspace). Default 100 lines, max 300.',
+    description: 'Extended regex over file/dir. Defaults to /workspace, 100 lines (max 300).',
     parameters: {
       type: 'object',
       properties: {

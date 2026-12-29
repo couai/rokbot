@@ -2,6 +2,7 @@ import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { EventBus } from '../events/bus.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { uuid } from '../util/ids.js';
+import { groupRelayNotice } from './group-orchestrator.js';
 import type { AgentMessageDispatchFn } from './tools/types.js';
 import type { TurnLifecycle } from './turn-lifecycle.js';
 
@@ -11,7 +12,7 @@ interface AgentMessagesDeps {
     'appendTranscriptEntry' | 'updateAgentFields' | 'toAgentSummary'>;
   bus: Pick<EventBus, 'publish' | 'hasForegroundClient'>;
   turns: Pick<TurnLifecycle, 'current'>;
-  runHiddenTurn: (agentId: string, userId: string, prompt: string, opts: { groupSpeakerIds: string[] }) => Promise<void>;
+  runHiddenTurn: (agentId: string, userId: string, prompt: string, opts: { groupSpeakerIds: string[]; contextNotice: boolean }) => Promise<void>;
   runFollowUpTurn: (agentId: string, userId: string, prompt: string, opts: { preserveUnread: boolean }) => void;
 }
 
@@ -113,7 +114,8 @@ export class AgentMessages {
         const entry = this.appendGroupPost(room, sender, `@${target.name} ${text}`);
         // The running group turn hands over to the members its posts mention. Without one, start it.
         if (!this.deps.turns.current(room.id)) {
-          void this.deps.runHiddenTurn(room.id, params.userId, `[Message from ${sender.name}]: ${text}`, {
+          void this.deps.runHiddenTurn(room.id, params.userId, groupRelayNotice([sender.name]), {
+            contextNotice: true,
             groupSpeakerIds: [target.id],
           });
         }

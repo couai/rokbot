@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import fs from 'node:fs';
 import path from 'node:path';
 import type { HostDatabase } from '../../storage/db.js';
 import { HttpError } from '../../util/http.js';
@@ -20,13 +22,27 @@ function assertSafeAgentSegment(agentId: string): string {
   return trimmed;
 }
 
+interface OneShotGrantScope {
+  agentId: string;
+  folder: string;
+  client: HostLocalBoxClient;
+  parent?: OneShotGrantScope;
+}
+
 interface WorkspaceRuntime {
   getConfig(): BoxRuntimeConfig;
   releaseHostClient(agentId: string): void;
+  releaseAllHostClients(): void;
+  getOrCreateHostClient(agentId: string): HostLocalBoxClient;
 }
 
 /** Workspace overrides are validated both at binding time and before creating a host client. */
 export class WorkspaceBindings {
+  /** Direct non-persistent grants last until cleared (empty allowedRoots / clearBotBinding) or Host restart. */
+  private readonly sessionAllowedRoots = new Map<string, Set<string>>();
+  /** AsyncLocalStorage-scoped single-request grants for "Allow once" approvals. */
+  private readonly oneShotScope = new AsyncLocalStorage<OneShotGrantScope>();
+
   constructor(
     private readonly db: HostDatabase,
     private readonly registry: BoxRegistry,
@@ -50,6 +66,201 @@ export class WorkspaceBindings {
     return this.registry.readRegistryState().botWorkspaceDirs[botId] ?? null;
   }
 
+  listBotAllowedRoots(): Record<string, string[]> {
+    return { ...this.registry.readRegistryState().botAllowedRoots };
+  }
+
+  private getEffectiveWorkspaceRootForValidation(safeBotId: string, state: BoxRegistryState): string {
+    const cfg = this.runtime.getConfig();
+    const sharedRoot = path.resolve(cfg.hostWorkspaceDir);
+    const rawOverride = state.botWorkspaceDirs[safeBotId] ?? null;
+    const realSharedRoot = resolveLongestExistingRealPath(sharedRoot);
+    const explicitOverride =
+      rawOverride &&
+      cfg.hostWorkspaceIsolation === 'isolated' &&
+      resolveLongestExistingRealPath(path.resolve(rawOverride)) === realSharedRoot
+        ? null
+        : rawOverride;
+    const wsRoot = explicitOverride
+      ? path.resolve(explicitOverride)
+      : cfg.hostWorkspaceIsolation === 'isolated'
+        ? path.join(sharedRoot, safeBotId)
+        : sharedRoot;
+    return resolveLongestExistingRealPath(wsRoot);
+  }
+
+  /** Extra roots must satisfy the workspace policy and cannot grant a whole filesystem, widen past own workspace, or enter another bot's workspace. */
+  private validateAllowedRoot(safeBotId: string, folder: unknown, state: BoxRegistryState): string | null {
+    const normalized = this.validateBotWorkspaceDir(safeBotId, folder, state);
+    if (!normalized) return null;
+    const real = resolveLongestExistingRealPath(normalized);
+    if (path.dirname(real) === real) throw new HttpError(400, 'Cannot grant a filesystem root');
+    const ownWorkspaceRealRoot = this.getEffectiveWorkspaceRootForValidation(safeBotId, state);
+    if (isSubPathOrSame(ownWorkspaceRealRoot, real) && real !== ownWorkspaceRealRoot) {
+      throw new HttpError(400, 'Cannot grant an ancestor directory of the bot workspace');
+    }
+    const realSharedRoot = resolveLongestExistingRealPath(path.resolve(this.runtime.getConfig().hostWorkspaceDir));
+    for (const otherId of this.collectKnownOtherBotIds(safeBotId, state)) {
+      const otherOverride = state.botWorkspaceDirs[otherId];
+      if (!otherOverride || typeof otherOverride !== 'string' || !otherOverride.trim()) continue;
+      let otherReal: string;
+      try {
+        otherReal = resolveLongestExistingRealPath(path.resolve(otherOverride.trim()));
+      } catch {
+        continue;
+      }
+      if (otherReal === realSharedRoot) continue;
+      if (isSubPathOrSame(real, otherReal) || isSubPathOrSame(otherReal, real)) {
+        throw new HttpError(
+          400,
+          `allowedRoot cannot overlap another bot's workspace directory (${otherId})`,
+        );
+      }
+    }
+    return real;
+  }
+
+  private grantableFolder(safeBotId: string, folder: string, state: BoxRegistryState): string | null {
+    try {
+      return this.validateAllowedRoot(safeBotId, folder, state);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Grant a bot access to one extra folder after the user approved a path-access prompt.
+   * `persist: true` remembers it across restarts (registry botAllowedRoots);
+   * `persist: false` keeps it until the Host restarts.
+   * Throws when the folder is not grantable.
+   */
+  grantBotPathAccess(agentId: string, folder: string, persist: boolean): string[] {
+    const safeAgentId = assertSafeAgentSegment(agentId);
+    const state = this.registry.readRegistryState();
+    const validated = this.grantableFolder(safeAgentId, folder, state);
+    if (!validated) {
+      throw new HttpError(400, 'path is not grantable');
+    }
+    if (persist) {
+      const cur = new Set(state.botAllowedRoots[safeAgentId] ?? []);
+      cur.add(validated);
+      state.botAllowedRoots[safeAgentId] = [...cur];
+      this.registry.writeRegistryState(state);
+    } else {
+      const cur = this.sessionAllowedRoots.get(safeAgentId) ?? new Set<string>();
+      cur.add(validated);
+      this.sessionAllowedRoots.set(safeAgentId, cur);
+    }
+    this.runtime.releaseHostClient(safeAgentId);
+    this.registry.invalidateAgentBoxRow(safeAgentId);
+    return state.botAllowedRoots[safeAgentId] ?? [];
+  }
+
+  /**
+   * Stored grants are persisted as canonical real paths. On reload, reject any
+   * entry where the path itself or any existing ancestor segment is a symlink
+   * or no longer resolves to the stored canonical path.
+   */
+  private isStoredGrantUnredirected(stored: string): boolean {
+    if (typeof stored !== 'string' || !path.isAbsolute(stored)) return false;
+    const abs = path.resolve(stored);
+    try {
+      let cur = abs;
+      while (true) {
+        const st = fs.lstatSync(cur, { throwIfNoEntry: false });
+        if (st?.isSymbolicLink()) return false;
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+      return resolveLongestExistingRealPath(abs) === abs;
+    } catch {
+      return false;
+    }
+  }
+
+  private getOneShotScope(agentId: string): OneShotGrantScope | null {
+    const safeAgentId = assertSafeAgentSegment(agentId);
+    let cur = this.oneShotScope.getStore();
+    while (cur) {
+      if (cur.agentId === safeAgentId) return cur;
+      cur = cur.parent;
+    }
+    return null;
+  }
+
+  getOneShotHostClient(agentId: string): HostLocalBoxClient | null {
+    return this.getOneShotScope(agentId)?.client ?? null;
+  }
+
+  /**
+   * Run `fn` with temporary access to one extra folder scoped to this async context.
+   * Uses an isolated HostLocalBoxClient so concurrent requests for the same bot
+   * cannot observe or reuse the temporary grant.
+   * Throws when the folder is not grantable.
+   */
+  async withOneShotPathAccess<T>(agentId: string, folder: string, fn: () => Promise<T>): Promise<T> {
+    const safeAgentId = assertSafeAgentSegment(agentId);
+    const state = this.registry.readRegistryState();
+    const validated = this.grantableFolder(safeAgentId, folder, state);
+    if (!validated) {
+      throw new HttpError(400, 'path is not grantable');
+    }
+    const client = this.createHostClient(safeAgentId, () => {}, validated);
+    const scope: OneShotGrantScope = {
+      agentId: safeAgentId,
+      folder: validated,
+      client,
+      parent: this.oneShotScope.getStore(),
+    };
+    try {
+      return await this.oneShotScope.run(scope, fn);
+    } finally {
+      client.disposeWhenIdle();
+    }
+  }
+
+  /**
+   * Check whether a bot may touch `inputPath` in host mode.
+   * Uses the same HostLocalBoxClient that enforces access at runtime, so the
+   * pre-check never drifts from actual enforcement. Returns the folder to ask
+   * the user about when access is denied and an approval card is appropriate.
+   */
+  checkHostPathAccess(
+    agentId: string,
+    inputPath: string,
+  ): { allowed: boolean; promptable: boolean; folder: string; resolved: string } {
+    const safeAgentId = assertSafeAgentSegment(agentId);
+    const client = this.runtime.getOrCreateHostClient(safeAgentId);
+    const probe = client.probePathAccess(inputPath);
+    if (probe.allowed || !probe.promptable || !probe.folder) return probe;
+    const grantable = this.grantableFolder(safeAgentId, probe.folder, this.registry.readRegistryState());
+    if (!grantable) {
+      return { ...probe, promptable: false };
+    }
+    return { ...probe, folder: grantable, promptable: true };
+  }
+
+  getBotAllowedRoots(botId: string): string[] {
+    return [...(this.registry.readRegistryState().botAllowedRoots[botId] ?? [])];
+  }
+
+  /**
+   * Validate a per-bot extra allowed-roots list (folders outside the bot's
+   * workspaceDir that the bot may still read/write in host mode).
+   */
+  private validateBotAllowedRoots(safeBotId: string, raw: unknown, state: BoxRegistryState): string[] {
+    if (raw === null || raw === undefined) return [];
+    const items = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(/\r?\n|,/) : null;
+    if (!items) throw new HttpError(400, 'allowedRoots must be an array of absolute paths');
+    const out: string[] = [];
+    for (const item of items) {
+      const normalized = this.validateAllowedRoot(safeBotId, item, state);
+      if (normalized) out.push(normalized);
+    }
+    return [...new Set(out)];
+  }
+
   private collectKnownOtherBotIds(excludeBotId: string, state: BoxRegistryState): Set<string> {
     const ids = new Set<string>();
     try {
@@ -64,6 +275,9 @@ export class WorkspaceBindings {
       if (k && k !== excludeBotId) ids.add(k);
     }
     for (const k of Object.keys(state.botWorkspaceDirs)) {
+      if (k && k !== excludeBotId) ids.add(k);
+    }
+    for (const k of Object.keys(state.botAllowedRoots)) {
       if (k && k !== excludeBotId) ids.add(k);
     }
     for (const k of this.hostClients.keys()) {
@@ -179,10 +393,13 @@ export class WorkspaceBindings {
 
   updateBotBoxConfig(
     botId: string,
-    patch: { executionBoxId?: unknown; workspaceDir?: unknown },
-  ): { botId: string; executionBoxId: string | null; workspaceDir: string | null } {
+    patch: { executionBoxId?: unknown; workspaceDir?: unknown; allowedRoots?: unknown },
+  ): { botId: string; executionBoxId: string | null; workspaceDir: string | null; allowedRoots: string[] } {
     const safeBotId = validateBotId(botId);
     const state = this.registry.readRegistryState();
+    const topologyChanged =
+      Object.prototype.hasOwnProperty.call(patch, 'workspaceDir') ||
+      Object.prototype.hasOwnProperty.call(patch, 'allowedRoots');
     if (Object.prototype.hasOwnProperty.call(patch, 'executionBoxId')) {
       this.applyExecutionBoxIdBinding(state, safeBotId, patch.executionBoxId);
     }
@@ -194,14 +411,33 @@ export class WorkspaceBindings {
         state.botWorkspaceDirs[safeBotId] = nextWs;
       }
     }
+    if (Object.prototype.hasOwnProperty.call(patch, 'allowedRoots')) {
+      const nextRoots = this.validateBotAllowedRoots(safeBotId, patch.allowedRoots, state);
+      if (nextRoots.length === 0) {
+        delete state.botAllowedRoots[safeBotId];
+        this.sessionAllowedRoots.delete(safeBotId);
+      } else {
+        state.botAllowedRoots[safeBotId] = nextRoots;
+      }
+    }
     this.registry.writeRegistryState(state);
-    this.runtime.releaseHostClient(safeBotId);
+    if (topologyChanged) {
+      this.runtime.releaseAllHostClients();
+    } else {
+      this.runtime.releaseHostClient(safeBotId);
+    }
     this.registry.invalidateAgentBoxRow(safeBotId);
     return {
       botId: safeBotId,
       executionBoxId: state.botBindings[safeBotId] ?? null,
       workspaceDir: state.botWorkspaceDirs[safeBotId] ?? null,
+      allowedRoots: state.botAllowedRoots[safeBotId] ?? [],
     };
+  }
+
+  setBotAllowedRoots(botId: string, roots: unknown): { botId: string; allowedRoots: string[] } {
+    const updated = this.updateBotBoxConfig(botId, { allowedRoots: roots });
+    return { botId: updated.botId, allowedRoots: updated.allowedRoots };
   }
 
   clearBotBinding(botId: string): { botId: string; executionBoxId: null; workspaceDir: null } {
@@ -209,18 +445,21 @@ export class WorkspaceBindings {
     const state = this.registry.readRegistryState();
     delete state.botBindings[safeBotId];
     delete state.botWorkspaceDirs[safeBotId];
+    delete state.botAllowedRoots[safeBotId];
+    this.sessionAllowedRoots.delete(safeBotId);
     this.registry.writeRegistryState(state);
-    this.runtime.releaseHostClient(safeBotId);
+    this.runtime.releaseAllHostClients();
     this.registry.invalidateAgentBoxRow(safeBotId);
     return { botId: safeBotId, executionBoxId: null, workspaceDir: null };
   }
 
-  resolveHostWorkspaceForAgent(agentId: string): ResolvedHostWorkspace {
+  resolveHostWorkspaceForAgent(agentId: string, oneShotFolder?: string): ResolvedHostWorkspace {
     const safeAgentId = assertSafeAgentSegment(agentId);
     const cfg = this.runtime.getConfig();
     const sharedRoot = path.resolve(cfg.hostWorkspaceDir);
     const agentHomeDir = path.join(this.db.agentsDir, safeAgentId, 'host-home');
-    const rawOverride = this.getBotWorkspaceDir(safeAgentId);
+    const state = this.registry.readRegistryState();
+    const rawOverride = state.botWorkspaceDirs[safeAgentId] ?? null;
     const isolationMode = cfg.hostWorkspaceIsolation;
     const realSharedRoot = resolveLongestExistingRealPath(sharedRoot);
     const explicitOverride =
@@ -235,21 +474,35 @@ export class WorkspaceBindings {
       : isolationMode === 'isolated'
         ? path.join(sharedRoot, safeAgentId)
         : sharedRoot;
-    const allowedRoots = scoped ? [] : cfg.hostAllowedRoots;
+    // Revalidate all kinds of grant against current global roots and bot isolation.
+    const activeOneShot = oneShotFolder ?? this.getOneShotScope(safeAgentId)?.folder;
+    const grants = new Set([
+      ...(state.botAllowedRoots[safeAgentId] ?? []),
+      ...(this.sessionAllowedRoots.get(safeAgentId) ?? []),
+      ...(activeOneShot ? [activeOneShot] : []),
+    ]);
+    const botAllowedRoots: string[] = [];
+    for (const folder of grants) {
+      if (!this.isStoredGrantUnredirected(folder)) continue;
+      const validated = this.grantableFolder(safeAgentId, folder, state);
+      if (validated && validated === path.resolve(folder)) botAllowedRoots.push(validated);
+    }
+    const allowedRoots = scoped ? botAllowedRoots : [...new Set([...cfg.hostAllowedRoots, ...botAllowedRoots])];
     return {
       isolationMode,
       scoped,
       workspaceRoot,
       allowedRoots,
+      botAllowedRoots,
       agentHomeDir,
       explicitOverride,
       sharedRoot,
     };
   }
 
-  createHostClient(agentId: string, onIdle: () => void): HostLocalBoxClient {
+  createHostClient(agentId: string, onIdle: () => void, oneShotFolder?: string): HostLocalBoxClient {
     const cfg = this.runtime.getConfig();
-    const resolvedWs = this.resolveHostWorkspaceForAgent(agentId);
+    const resolvedWs = this.resolveHostWorkspaceForAgent(agentId, oneShotFolder);
     const safeAgentId = assertSafeAgentSegment(agentId);
     const isolatedParentGuards: HostIsolatedParentGuard[] = [];
     if (!cfg.hostFullFs) {
@@ -271,6 +524,7 @@ export class WorkspaceBindings {
         parentRoot: resolvedWs.sharedRoot,
         exceptSubtree: resolvedWs.workspaceRoot,
         alsoAllowSubtree: resolvedWs.agentHomeDir,
+        alsoAllowSubtrees: resolvedWs.botAllowedRoots,
       });
       isolatedParentGuards.push({
         parentRoot: this.db.agentsDir,
@@ -281,6 +535,7 @@ export class WorkspaceBindings {
           parentRoot: path.resolve(r),
           exceptSubtree: resolvedWs.workspaceRoot,
           alsoAllowSubtree: resolvedWs.agentHomeDir,
+          alsoAllowSubtrees: resolvedWs.botAllowedRoots,
         });
       }
     }
@@ -294,6 +549,7 @@ export class WorkspaceBindings {
       vncAvailable: Boolean(cfg.hostVncUrl),
       blockedPaths: [],
       hostDataDir: this.db.dataDir,
+      grantableRoots: [resolvedWs.sharedRoot, ...cfg.hostAllowedRoots],
       isolatedParentGuards,
     }, onIdle);
   }

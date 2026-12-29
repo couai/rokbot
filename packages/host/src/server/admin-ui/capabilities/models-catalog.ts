@@ -164,21 +164,7 @@ export const ADMIN_UI_CAP_MODELS_CATALOG_JS = `
     decisionModels.forEach(function (m) { seenDecision[m.id] = true; });
 
     if (prov && Array.isArray(state.providerCatalog)) {
-      var provBaseLow = String(prov.baseUrl || '').replace(/\\/+$/, '').toLowerCase();
-      var provHost = '';
-      try { provHost = new URL(prov.baseUrl || '').hostname.toLowerCase(); } catch (e) {}
-      var matchedPreset = state.providerCatalog.find(function (item) {
-        if (!item) return false;
-        if (prov.id === ('prov-' + item.id) || prov.id === item.id) return true;
-        if (item.baseUrl && provBaseLow && item.baseUrl.replace(/\\/+$/, '').toLowerCase() === provBaseLow) return true;
-        if (provHost && item.baseUrl) {
-          try {
-            var ih = new URL(item.baseUrl).hostname.toLowerCase();
-            if (ih && ih !== 'your-relay.example.com' && ih !== 'your_resource.openai.azure.com' && ih === provHost) return true;
-          } catch (e2) {}
-        }
-        return false;
-      });
+      var matchedPreset = matchProviderPreset(prov, state.providerCatalog);
       if (matchedPreset && Array.isArray(matchedPreset.mediaModels)) {
         matchedPreset.mediaModels.forEach(function (mm) {
           if (mm && mm.modality === 'decision' && mm.id && !seenDecision[mm.id]) {

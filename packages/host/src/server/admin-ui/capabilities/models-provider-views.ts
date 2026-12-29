@@ -269,7 +269,7 @@ export const ADMIN_UI_CAP_MODELS_PROVIDER_VIEWS_JS = `
     var slot = document.getElementById('pdmAccountsSlot_' + providerId);
     if (!slot) return;
     slot.innerHTML = renderProviderAccountsInnerHtml(p, cfg);
-    enhanceCustomSelects(slot);
+    enhanceCustomControls(slot);
   }
 
   function refreshProviderModelsSlot(providerId) {
@@ -416,13 +416,9 @@ export const ADMIN_UI_CAP_MODELS_PROVIDER_VIEWS_JS = `
       '<span class="mq-sync-meta">' + esc(syncedTimeStr) + '</span>' +
       '<button type="button" class="btn btn-ghost btn-xs" data-prov-clear-filter="' + esc(p.id) + '">' + esc(t('清除', 'Reset')) + '</button>' +
       '</div>' +
-      '<div style="display:flex;flex-direction:column;gap:5px;margin-top:2px">' +
-      '<label class="row" style="gap:7px;font-size:12px;color:var(--text-secondary);cursor:pointer;width:fit-content">' +
-      '<input type="checkbox" id="pdmOnlyViaRouting"' + (p.onlyViaRouting ? ' checked' : '') + ' />' +
-      '<span>' + esc(t('只通过路由分组使用', 'Only use via routing groups')) + '</span></label>' +
-      '<label class="row" style="gap:7px;font-size:12px;color:var(--text-secondary);cursor:pointer;width:fit-content">' +
-      '<input type="checkbox" id="pdmFetchModelsList"' + (p.fetchModelsList !== false ? ' checked' : '') + ' />' +
-      '<span>' + esc(t('拉取模型列表', 'Fetch model list')) + '</span></label>' +
+      '<div style="display:flex;flex-direction:column;gap:6px;margin-top:4px">' +
+      checkboxHtml('pdmOnlyViaRouting', Boolean(p.onlyViaRouting), esc(t('只通过路由分组使用', 'Only use via routing groups'))) +
+      checkboxHtml('pdmFetchModelsList', p.fetchModelsList !== false, esc(t('拉取模型列表', 'Fetch model list'))) +
       '<span style="font-size:11px;color:var(--text-muted)">' + esc(t('Agent 看到的是已勾选的模型。', 'Agents see the checked models.')) + '</span>' +
       '</div>' +
       '<div id="pdmProfilesSlot_' + esc(p.id) + '">' + parts.profilesCollapseHtml + '</div>' +
@@ -485,9 +481,7 @@ export const ADMIN_UI_CAP_MODELS_PROVIDER_VIEWS_JS = `
       '</div>' +
       '<div class="row" style="gap:10px;align-items:center;flex-wrap:wrap">' +
       '<span style="font-size:12px;color:var(--text-secondary);min-width:60px">' + esc(t('流式输出', 'Streaming')) + '</span>' +
-      '<label class="row" style="gap:7px;font-size:12px;color:var(--text-secondary);cursor:pointer">' +
-      '<input type="checkbox" id="pdmStreamEnabled"' + (p.streamEnabled !== false ? ' checked' : '') + ' />' +
-      '<span>' + esc(t('让服务商流式返回回复', 'Stream replies from provider')) + '</span></label>' +
+      switchRowHtml('pdmStreamEnabled', p.streamEnabled !== false, esc(t('让服务商流式返回回复', 'Stream replies from provider')), '', { inline: true }) +
       '</div>' +
       '<div class="row" style="gap:10px;align-items:center;flex-wrap:wrap">' +
       '<span style="font-size:12px;color:var(--text-secondary);min-width:60px">' + esc(t('备用', 'Fallback')) + '</span>' +

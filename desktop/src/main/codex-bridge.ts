@@ -15,6 +15,116 @@ export interface CodexStatus {
 
 export type CliProbeResult = CodexStatus;
 
+export interface ResolvedCommandSpawn {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments?: boolean;
+}
+
+export function isWindowsBatchCommand(executable: string): boolean {
+  return /\.(cmd|bat)$/i.test(executable.trim());
+}
+
+function getEnvPathValue(env: NodeJS.ProcessEnv): string {
+  return env.PATH ?? env.Path ?? '';
+}
+
+function findNodeExecutableForWinShim(shimDir: string, env: NodeJS.ProcessEnv): string | null {
+  const localNode = path.win32.join(shimDir, 'node.exe');
+  if (fsConstants.existsSync(localNode)) return localNode;
+  for (const rawDir of getEnvPathValue(env).split(';')) {
+    const dir = rawDir.trim().replace(/^"(.*)"$/, '$1');
+    if (!dir) continue;
+    const candidate = path.win32.join(dir, 'node.exe');
+    if (fsConstants.existsSync(candidate)) return candidate;
+  }
+  if (path.basename(process.execPath).toLowerCase() === 'node.exe' && fsConstants.existsSync(process.execPath)) {
+    return process.execPath;
+  }
+  return null;
+}
+
+function tryResolveNodeCmdShim(
+  executable: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+): ResolvedCommandSpawn | null {
+  try {
+    const stat = fsConstants.statSync(executable);
+    if (!stat.isFile() || stat.size === 0 || stat.size > 16 * 1024) return null;
+    const content = fsConstants.readFileSync(executable, 'utf8');
+    // Match standard npm/pnpm Node.js .cmd shims that directly invoke a .js/.cjs/.mjs entrypoint with %*
+    const match = /(?:"%_prog%"|\bnode(?:\.exe)?)\s+"%(?:~?dp0%?)\\([^"\r\n]+\.(?:js|cjs|mjs))"\s+%\*/i.exec(content);
+    if (!match?.[1]) return null;
+    const shimDir = path.dirname(executable);
+    const scriptPath = path.resolve(shimDir, match[1]);
+    if (!fsConstants.existsSync(scriptPath)) return null;
+    const nodeExe = findNodeExecutableForWinShim(shimDir, env);
+    if (!nodeExe) return null;
+    return {
+      command: nodeExe,
+      args: [scriptPath, ...args],
+    };
+  } catch {
+    return null;
+  }
+}
+
+function escapeWindowsCmdExePath(executable: string): string {
+  const clean = executable.replace(/[\r\n"]/g, '');
+  return `"${clean}"`;
+}
+
+function escapeWindowsCmdArg(arg: string): string {
+  let s = String(arg).replace(/\r?\n/g, ' ');
+  s = s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, '$1$1');
+  s = `"${s}"`;
+  s = s.replace(/([()%!^"<>&|])/g, '^$1');
+  return s;
+}
+
+/**
+ * Resolves how to spawn/execFile a CLI executable safely across platforms.
+ * On Windows under Node 22/24 (CVE-2024-27980), direct spawn/execFile of `.cmd`/`.bat` throws EINVAL.
+ * Standard npm/pnpm Node shims are resolved directly to `node.exe <script>` (preserving multiline prompts
+ * without a shell), and all other `.cmd`/`.bat` scripts are wrapped via `cmd.exe /d /s /c` with safe
+ * metacharacter escaping and `windowsVerbatimArguments: true`.
+ */
+export function resolveWindowsCommandSpawn(
+  executable: string,
+  args: readonly string[] = [],
+  options?: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv },
+): ResolvedCommandSpawn {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== 'win32' || !isWindowsBatchCommand(executable)) {
+    return { command: executable, args: [...args] };
+  }
+  const env = options?.env ?? process.env;
+  const resolvedShim = tryResolveNodeCmdShim(executable, args, env);
+  if (resolvedShim) return resolvedShim;
+
+  const comSpec =
+    env.ComSpec ||
+    env.COMSPEC ||
+    process.env.ComSpec ||
+    path.win32.join(env.SystemRoot || process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
+  const cmdLine = [escapeWindowsCmdExePath(executable), ...args.map(escapeWindowsCmdArg)].join(' ');
+  return {
+    command: comSpec,
+    args: ['/d', '/s', '/c', `"${cmdLine}"`],
+    windowsVerbatimArguments: true,
+  };
+}
+
+function expandWin32ExeVariants(exeName: string): string[] {
+  const lower = exeName.toLowerCase();
+  const base = path.basename(exeName, path.extname(exeName));
+  if (lower.endsWith('.cmd')) return [exeName, `${base}.exe`];
+  if (lower.endsWith('.exe')) return [exeName, `${base}.cmd`];
+  if (lower.endsWith('.bat')) return [exeName, `${base}.cmd`, `${base}.exe`];
+  return [`${exeName}.exe`, `${exeName}.cmd`, exeName];
+}
+
 let cachedLoginShellPath: string | null | undefined = undefined;
 
 export function clearLoginShellPathCache(): void {
@@ -128,10 +238,11 @@ export async function collectCliCandidates(
     push(env[options.envOverrideKey]);
   }
 
-  for (const dir of (env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
-    push(path.join(dir, exeName));
-    if (process.platform === 'win32' && !exeName.toLowerCase().endsWith('.exe')) {
-      push(path.join(dir, `${path.basename(exeName, path.extname(exeName))}.exe`));
+  const exeVariants = process.platform === 'win32' ? expandWin32ExeVariants(exeName) : [exeName];
+
+  for (const dir of getEnvPathValue(env).split(path.delimiter).filter(Boolean)) {
+    for (const variant of exeVariants) {
+      push(path.join(dir, variant));
     }
   }
 
@@ -154,11 +265,18 @@ export async function collectCliCandidates(
       path.join(homeDir, '.local', 'share', 'pnpm'),
       path.join(homeDir, '.bun', 'bin'),
       path.join(homeDir, '.cargo', 'bin'),
-      '/opt/homebrew/bin',
-      '/usr/local/bin',
+      ...(process.platform === 'win32'
+        ? [
+            env.APPDATA ? path.join(env.APPDATA, 'npm') : '',
+            env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'pnpm') : '',
+            path.join(homeDir, 'scoop', 'shims'),
+          ].filter(Boolean)
+        : ['/opt/homebrew/bin', '/usr/local/bin']),
     ];
     for (const dir of commonDirs) {
-      push(path.join(dir, exeName));
+      for (const variant of exeVariants) {
+        push(path.join(dir, variant));
+      }
     }
   }
 
@@ -186,9 +304,13 @@ export async function probeCliBinary(
   for (const candidate of candidates) {
     try {
       await fs.access(candidate, accessMode);
-      const { stdout } = await execFileAsync(candidate, ['--version'], {
+      const probeEnv = buildCliProbeEnv(candidate, env);
+      const resolved = resolveWindowsCommandSpawn(candidate, ['--version'], { env: probeEnv });
+      const { stdout } = await execFileAsync(resolved.command, resolved.args, {
         timeout: 3000,
-        env: buildCliProbeEnv(candidate, env),
+        env: probeEnv,
+        windowsHide: true,
+        ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       });
       const version = stdout.trim().split(/\r?\n/)[0]?.trim() || undefined;
       return { available: true, path: candidate, version };

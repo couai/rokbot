@@ -16,6 +16,8 @@ export interface CommonProviderPreset {
   name: string;
   nameZh: string;
   category: ProviderCategory;
+  /** Show this preset under a shared catalog tile while keeping credentials separate. */
+  variantOf?: string;
   iconKey: string;
   apiFormat: 'openai' | 'openai-responses' | 'anthropic';
   baseUrl: string;
@@ -31,6 +33,46 @@ export interface CommonProviderPreset {
   websiteUrl: string;
   docsUrl: string;
 }
+
+export const AGENT_PLAN_BASE = 'https://ark.cn-beijing.volces.com/api/plan/v3';
+export const AGENT_PLAN_TTS = 'https://openspeech.bytedance.com/api/v3/plan/tts/unidirectional';
+export const AGENT_PLAN_MODELS = {
+  imageGen: 'doubao-seedream-5.0-pro',
+  videoGen: 'doubao-seedance-2.5',
+  tts: 'doubao-seed-tts-2.0',
+};
+
+export const VOLCENGINE_AGENT_PLAN = {
+  id: 'volcengine-agent-plan',
+  variantOf: 'volcengine-ark',
+  name: 'Volcengine (Agent Plan)',
+  nameZh: '火山引擎（Agent Plan）',
+  category: 'cn',
+  iconKey: 'volcengine',
+  apiFormat: 'openai',
+  baseUrl: AGENT_PLAN_BASE,
+  extraEndpoints: { tts: AGENT_PLAN_TTS },
+  requiresKey: true,
+  models: [
+    'ark-code-latest', 'doubao-seed-2.2-turbo', 'doubao-seed-2.1-pro', 'doubao-seed-2.1-lite',
+    'doubao-seed-2.0-mini', 'deepseek-v4-pro', 'deepseek-v4.1-flash', 'glm-5.4', 'kimi-k3.1-pro', 'minimax-m4',
+  ],
+  mediaModels: [
+    { id: AGENT_PLAN_MODELS.imageGen, displayName: 'Seedream 5.0 Pro', modality: 'image' },
+    { id: 'doubao-seedream-5.0-flash', displayName: 'Seedream 5.0 Flash', modality: 'image' },
+    { id: 'doubao-seedream-5.5', displayName: 'Seedream 5.5', modality: 'image' },
+    { id: AGENT_PLAN_MODELS.tts, displayName: 'Doubao Seed TTS 2.0', modality: 'tts' },
+    { id: AGENT_PLAN_MODELS.videoGen, displayName: 'Seedance 2.5', modality: 'video' },
+    { id: 'doubao-seedance-2.5-flash', displayName: 'Seedance 2.5 Flash', modality: 'video' },
+    { id: 'doubao-seedance-2.0', displayName: 'Seedance 2.0', modality: 'video' },
+    { id: 'doubao-seedance-2.0-fast', displayName: 'Seedance 2.0 Fast', modality: 'video' },
+    { id: 'doubao-seedance-2.0-mini', displayName: 'Seedance 2.0 Mini', modality: 'video' },
+  ],
+  description: 'Use a dedicated Agent Plan API key for chat, images, speech and video. Video requires an eligible plan.',
+  descriptionZh: '专属密钥支持对话、生图、语音合成。视频生成需套餐支持。',
+  websiteUrl: 'https://www.volcengine.com/product/ark',
+  docsUrl: 'https://console.volcengine.com/ark/region:cn-beijing/docs/agent-plan-personal-get-started',
+} satisfies CommonProviderPreset;
 
 export const COMMON_PROVIDER_CATALOG: readonly CommonProviderPreset[] = [
   /* ----------------------------- Global ----------------------------- */
@@ -343,11 +385,12 @@ export const COMMON_PROVIDER_CATALOG: readonly CommonProviderPreset[] = [
       { id: 'doubao-seedream-3-0-t2i-250415', displayName: '豆包 Seedream 3.0', modality: 'image' },
     ],
     badge: '豆包',
-    description: 'ByteDance Volcengine Ark API for Doubao, DeepSeek & Seedream.',
-    descriptionZh: '字节跳动火山方舟，支持豆包、满血 DeepSeek 与 Seedream 生图。',
+    description: 'Standard Ark API key for Doubao, DeepSeek and Seedream.',
+    descriptionZh: '使用普通方舟 API Key 接入豆包、DeepSeek 和 Seedream 生图。',
     websiteUrl: 'https://www.volcengine.com/product/ark',
     docsUrl: 'https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey',
   },
+  VOLCENGINE_AGENT_PLAN,
   {
     id: 'siliconflow-free',
     name: 'SiliconFlow',
@@ -831,7 +874,15 @@ export function findCommonProviderByBaseUrl(baseUrl?: string | null): CommonProv
   if (!baseUrl) return undefined;
   const low = baseUrl.toLowerCase();
   try {
-    const host = new URL(baseUrl).hostname.toLowerCase();
+    const url = new URL(baseUrl);
+    const host = url.hostname.toLowerCase();
+    // The same host can serve multiple plans. Prefer a matching API root before hostname fallback.
+    const root = (url.origin + url.pathname).replace(/\/+$/, '').toLowerCase();
+    const exact = COMMON_PROVIDER_CATALOG.find((p) => {
+      const base = p.baseUrl.toLowerCase().replace(/\/+$/, '');
+      return root === base || root.startsWith(base + '/');
+    });
+    if (exact) return exact;
     return COMMON_PROVIDER_CATALOG.find((p) => {
       try {
         const ph = new URL(p.baseUrl).hostname.toLowerCase();

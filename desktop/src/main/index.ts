@@ -1244,7 +1244,7 @@ async function main(): Promise<void> {
         launchArgs: extractLinuxRelaunchArgs(process.argv),
       });
     },
-    onExitForUpdate: () => {
+    onExitForUpdate: async () => {
       isQuitting = true;
       clearWinFocusTimers();
       if (blurIdleTimer) {
@@ -1261,7 +1261,13 @@ async function main(): Promise<void> {
         hostBridge.disposeVoiceProxy();
         void pluginHost.closeAll();
         toastManager.destroy();
-        void tailcat.stop();
+        await Promise.race([
+          tailcat.stop().catch(() => undefined),
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 2500);
+            timer.unref?.();
+          }),
+        ]);
       } catch {
         // ensure app exits for swap even if cleanup throws
       }

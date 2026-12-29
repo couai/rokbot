@@ -3,7 +3,7 @@ import { resolveModelCapabilities } from './providers/model-policy.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, notFound } from '../util/http.js';
 import { classifyModelModality, extractModelFamily } from './model-catalog.js';
-import { findCommonProviderById } from './provider-catalog.js';
+import { findCommonProviderById, VOLCENGINE_AGENT_PLAN } from './provider-catalog.js';
 import { ProviderPluginManager } from './provider-plugins.js';
 import {
   maskApiKeyPreview,
@@ -398,6 +398,15 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
   }
   if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
     throw badRequest('baseUrl must use http or https');
+  }
+
+  // Editing a quick-connect URL must not silently send a plan key to the standard Ark API (or vice versa).
+  if (preset.id === VOLCENGINE_AGENT_PLAN.id || preset.id === VOLCENGINE_AGENT_PLAN.variantOf) {
+    const other = preset.id === VOLCENGINE_AGENT_PLAN.id ? VOLCENGINE_AGENT_PLAN.variantOf : VOLCENGINE_AGENT_PLAN.id;
+    const otherUrl = new URL(findCommonProviderById(other)!.baseUrl);
+    if (parsedUrl.hostname === otherUrl.hostname && parsedUrl.pathname.replace(/\/+$/, '') === otherUrl.pathname) {
+      throw badRequest('Base URL belongs to ' + other + '. Choose the matching Volcengine preset and API key.');
+    }
   }
 
   const providerName =

@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { buildCliProbeEnv } from '../codex-bridge.js';
+import { buildCliProbeEnv, resolveWindowsCommandSpawn } from '../codex-bridge.js';
 import type {
   WorkbenchApprovalDecision,
   WorkbenchApprovalResponse,
@@ -370,11 +370,13 @@ export class CodexAppServerClient {
     if (this.closed) throw new Error('Codex app-server client is closed');
     const cleanEnv = buildCliProbeEnv(this.opts.executable, stripParentAgentEnv(this.opts.env ?? process.env));
     const spawnArgs = this.opts.args ?? ['app-server', '--listen', 'stdio://', '-c', 'analytics.enabled=false'];
-    const child = spawn(this.opts.executable, spawnArgs, {
+    const resolved = resolveWindowsCommandSpawn(this.opts.executable, spawnArgs, { env: cleanEnv });
+    const child = spawn(resolved.command, resolved.args, {
       cwd: this.opts.cwd,
       env: cleanEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
     this.proc = child;
     this.stderrTail = '';

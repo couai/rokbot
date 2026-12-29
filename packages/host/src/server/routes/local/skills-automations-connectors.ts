@@ -1,6 +1,6 @@
 import { ConnectorsManager, isHostOnlyConnectorMeta } from '../../../connectors/manager.js';
 import { handleConnectorRoutes } from '../../../connectors/routes.js';
-import { getPluginEngine } from '../../../plugins/engine.js';
+import { getPluginEngine, redactPluginConfig } from '../../../plugins/engine.js';
 import { isValidCron } from '../../../kernel/scheduler.js';
 import { badRequest, conflict, forbidden, HttpError, notFound, readJson, sendJson } from '../../../util/http.js';
 import { uuid } from '../../../util/ids.js';
@@ -362,12 +362,20 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
     const body = (await readJson(req, 4 * 1024 * 1024)) as Record<string, unknown>;
     const rpcMethod = decodeURIComponent(mobileRpcMatch[1]!);
     if (rpcMethod === 'ListMarketplaces') {
+      const isAdmin = auth.user.role === 'admin';
       const mkt = getPluginEngine(deps.db, { bus: deps.bus }).listMarketplace();
-      sendJson(res, 200, { marketplaces: mkt.items, registries: mkt.registries, categories: mkt.categories });
+      const marketplaces = isAdmin
+        ? mkt.items
+        : mkt.items.map((item) => ({ ...item, config: redactPluginConfig(item.config) }));
+      sendJson(res, 200, { marketplaces, registries: mkt.registries, categories: mkt.categories });
       return true;
     }
     if (rpcMethod === 'GetEffectiveUserPlugins') {
-      const plugins = getPluginEngine(deps.db, { bus: deps.bus }).getEffectiveUserPlugins();
+      const isAdmin = auth.user.role === 'admin';
+      const rawPlugins = getPluginEngine(deps.db, { bus: deps.bus }).getEffectiveUserPlugins();
+      const plugins = isAdmin
+        ? rawPlugins
+        : rawPlugins.map((p) => ({ ...p, config: redactPluginConfig(p.config) }));
       sendJson(res, 200, { plugins });
       return true;
     }

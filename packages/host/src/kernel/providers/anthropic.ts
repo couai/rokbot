@@ -11,11 +11,12 @@
 import { isOpenRouterBaseUrl } from '../model-catalog.js';
 import { canonicalizeJson, sortToolsDeterministically } from './canonical-json.js';
 import { isReplayRejectedError } from './model-errors.js';
-import { claudeTraits, explicitEffort, supportedClaudeEffort } from './model-policy.js';
+import { claudeTraits, explicitEffort, normalizeModelId, supportedClaudeEffort } from './model-policy.js';
 import {
   driveSseStream,
   joinUrl,
   makeCallId,
+  parseCompleteToolArgs,
   parseToolArgs,
   pickErrorMessage,
   safeJson,
@@ -42,9 +43,6 @@ const ANTHROPIC_VERSION = '2023-06-01';
 const DEFAULT_MAX_TOKENS = 4096;
 const INTERLEAVED_BETA = 'interleaved-thinking-2025-05-14';
 const FALLBACK_BETA = 'server-side-fallback-2026-07-01';
-const MAX_CACHE_BREAKPOINTS = 4;
-const EARLY_USER_BLOCK_ANCHOR = 4;
-const MILESTONE_BLOCK_STRIDE = 16;
 
 const THINKING_BUDGETS: Record<string, number> = {
   minimal: 1024,
@@ -64,6 +62,11 @@ interface PendingToolBlock {
   id: string;
   name: string;
   argsJson: string;
+  initialInput?: Record<string, unknown>;
+}
+
+function completedToolCall(pending: PendingToolBlock, args: Record<string, unknown>): StreamEvent {
+  return { type: 'tool-call', call: { id: pending.id, name: pending.name, arguments: args } };
 }
 
 interface PendingThinkingBlock {
@@ -84,116 +87,19 @@ function resolveCacheControl(req: StreamRequest): { type: 'ephemeral'; ttl?: '1h
   return { type: 'ephemeral' };
 }
 
-function isAnthropicThinkingBlock(tb: ThinkingBlock, providerId: string): boolean {
+function isAnthropicThinkingBlock(tb: ThinkingBlock, providerId: string, model: string): boolean {
   const origin = tb.origin;
   if (origin?.providerId && origin.providerId !== providerId) return false;
+  const route = origin?.requestModel ?? origin?.model;
+  if (route && route !== model) return false;
   if (origin?.apiFormat) return origin.apiFormat === 'anthropic';
   return Boolean(tb.signature || tb.redactedData);
 }
 
-function isEligibleCacheBlock(block: Record<string, unknown>): boolean {
-  if (block.type === 'text') {
-    return typeof block.text === 'string' && block.text.length > 0;
-  }
-  if (block.type === 'tool_result') {
-    return typeof block.content === 'string' ? block.content.length > 0 : Boolean(block.content);
-  }
-  return false;
-}
+type Block = Record<string, unknown>;
 
-function isInjectedSystemBlock(block: Record<string, unknown>): boolean {
-  return (
-    block.type === 'text' &&
-    typeof block.text === 'string' &&
-    /^\s*<(?:system-reminder|system-message)>/i.test(block.text)
-  );
-}
-
-function placeMessageBreakpoints(
-  output: Array<{ role: string; content: unknown }>,
-  cacheControl: { type: 'ephemeral'; ttl?: '1h' },
-  budget: number,
-): number {
-  if (budget <= 0 || output.length === 0) return 0;
-  const flat: Array<{
-    role: string;
-    block: Record<string, unknown>;
-    eligible: boolean;
-    injectedSystem: boolean;
-  }> = [];
-
-  for (const message of output) {
-    if (!Array.isArray(message.content)) continue;
-    for (const rawBlock of message.content) {
-      if (!rawBlock || typeof rawBlock !== 'object') continue;
-      const block = rawBlock as Record<string, unknown>;
-      flat.push({
-        role: message.role,
-        block,
-        eligible: isEligibleCacheBlock(block),
-        injectedSystem: isInjectedSystemBlock(block),
-      });
-    }
-  }
-
-  let tailIdx = -1;
-  for (let i = flat.length - 1; i >= 0; i--) {
-    if (flat[i]!.eligible && !flat[i]!.injectedSystem) {
-      tailIdx = i;
-      break;
-    }
-  }
-  if (tailIdx === -1) {
-    for (let i = flat.length - 1; i >= 0; i--) {
-      if (flat[i]!.eligible) {
-        tailIdx = i;
-        break;
-      }
-    }
-  }
-  if (tailIdx === -1) return 0;
-
-  const chosen = new Set<number>([tailIdx]);
-  if (budget >= 2) {
-    let userBlocks = 0;
-    let fourthUserIdx = -1;
-    for (let i = 0; i < flat.length; i++) {
-      if (flat[i]!.role === 'user' && !flat[i]!.injectedSystem && ++userBlocks === EARLY_USER_BLOCK_ANCHOR) {
-        fourthUserIdx = i;
-        break;
-      }
-    }
-    let anchorIdx = -1;
-    if (fourthUserIdx !== -1) {
-      for (let i = fourthUserIdx; i <= tailIdx; i++) {
-        if (flat[i]!.eligible && !flat[i]!.injectedSystem) {
-          anchorIdx = i;
-          break;
-        }
-      }
-    }
-    if (anchorIdx !== -1) {
-      chosen.add(anchorIdx);
-      let cursor = anchorIdx + MILESTONE_BLOCK_STRIDE;
-      while (chosen.size < budget && cursor < tailIdx) {
-        let milestoneIdx = -1;
-        for (let i = cursor; i < tailIdx; i++) {
-          if (flat[i]!.eligible && !flat[i]!.injectedSystem) {
-            milestoneIdx = i;
-            break;
-          }
-        }
-        if (milestoneIdx === -1 || chosen.has(milestoneIdx)) break;
-        chosen.add(milestoneIdx);
-        cursor = milestoneIdx + MILESTONE_BLOCK_STRIDE;
-      }
-    }
-  }
-
-  for (const idx of chosen) {
-    flat[idx]!.block.cache_control = { ...cacheControl };
-  }
-  return chosen.size;
+function isThinking(block: Block): boolean {
+  return block.type === 'thinking' || block.type === 'redacted_thinking';
 }
 
 function buildMessagesAndSystem(
@@ -201,7 +107,8 @@ function buildMessagesAndSystem(
   opts: {
     providerId: string;
     stripThinking: boolean;
-    hasTools: boolean;
+    model: string;
+    deepSeek: boolean;
     cacheControl: { type: 'ephemeral'; ttl?: '1h' } | null;
   },
 ): {
@@ -214,7 +121,7 @@ function buildMessagesAndSystem(
   for (const m of messages) {
     if (m.role !== 'assistant' || !m.thinkingBlocks) continue;
     for (const tb of m.thinkingBlocks) {
-      if (isAnthropicThinkingBlock(tb, opts.providerId)) {
+      if (isAnthropicThinkingBlock(tb, opts.providerId, opts.model)) {
         anthropicBlocks.push(tb);
       }
     }
@@ -226,27 +133,50 @@ function buildMessagesAndSystem(
       tb.redactedData ? tb.redactedData.length > 0 : typeof tb.signature === 'string' && tb.signature.length > 0,
     );
 
+  // DeepSeek can stream unsigned thinking. Only replay it for an active
+  // tool loop on the exact route that produced it, never as visible text.
+  const lastUser = opts.deepSeek
+    ? messages.findLastIndex(m => m.role === 'user' && !m.turnContinuation) : -1;
+  let replayedThinking = false;
+  let systemPrefixLength = 0;
   const systemParts: string[] = [];
+  let firstUser: Block | undefined;
+  let lastStable: Block | undefined;
   const mapped: Array<{ role: string; content: unknown }> = [];
   const toBlocks = (c: unknown): Record<string, unknown>[] => {
     if (Array.isArray(c)) return c as Record<string, unknown>[];
     if (typeof c === 'string' && c.length > 0) return [{ type: 'text', text: c }];
     return [];
   };
-  const pushMerged = (role: 'user' | 'assistant', content: string | Record<string, unknown>[]) => {
+  const pushMerged = (role: 'user' | 'assistant', content: string | Block[], continuation = false) => {
     const blocks = Array.isArray(content) ? content : content.length > 0 ? [{ type: 'text', text: content }] : [];
     if (blocks.length === 0) return;
+    if (opts.cacheControl && !continuation) {
+      for (const block of blocks) {
+        if (block.type === 'text' && typeof block.text === 'string' && block.text.trim() &&
+            !/^\s*<system[-_](?:reminder|message)\b/i.test(block.text)) {
+          if (role === 'user') firstUser ??= block;
+          lastStable = block;
+        } else if (block.type === 'tool_result' && block.content) {
+          lastStable = block;
+        }
+      }
+    }
     const prev = mapped[mapped.length - 1];
     if (prev && prev.role === role) {
-      const merged = [...toBlocks(prev.content), ...blocks];
-      // Anthropic requires thinking/redacted_thinking blocks to stay first in an assistant message
-      if (role === 'assistant') {
-        const thinking = merged.filter((b) => b.type === 'thinking' || b.type === 'redacted_thinking');
-        const rest = merged.filter((b) => b.type !== 'thinking' && b.type !== 'redacted_thinking');
-        prev.content = [...thinking, ...rest];
+      const merged = toBlocks(prev.content);
+      // Tool results must precede *all* text and images, even if guidance
+      // was interleaved with parallel results. Keep both groups in order.
+      if (role === 'user' && blocks[0]?.type === 'tool_result' && merged.at(-1)?.type !== 'tool_result') {
+        merged.splice(merged.findIndex(b => b.type !== 'tool_result'), 0, ...blocks);
+      } else if (role === 'assistant' && blocks.some(isThinking)) {
+        merged.push(...blocks);
+        prev.content = [...merged.filter(isThinking), ...merged.filter(b => !isThinking(b))];
+        return;
       } else {
-        prev.content = merged;
+        merged.push(...blocks);
       }
+      prev.content = merged;
       return;
     }
     if (!Array.isArray(content) && !opts.cacheControl) {
@@ -256,14 +186,20 @@ function buildMessagesAndSystem(
     }
   };
 
-  for (const m of messages) {
+  for (const [index, m] of messages.entries()) {
     switch (m.role) {
       case 'system':
-        if (m.content) systemParts.push(m.content);
+        if (m.content) {
+          if (!systemParts.length) {
+            const end = m.cachePrefixLength;
+            systemPrefixLength = end && end > 0 && end < m.content.length ? end : m.content.length;
+          }
+          systemParts.push(m.content);
+        }
         break;
       case 'user': {
         if (!m.images || m.images.length === 0) {
-          pushMerged('user', m.content || '');
+          pushMerged('user', m.content || '', m.turnContinuation);
         } else {
           const blocks: Record<string, unknown>[] = m.images.map((img) => ({
             type: 'image',
@@ -276,24 +212,30 @@ function buildMessagesAndSystem(
           if (m.content !== '') {
             blocks.push({ type: 'text', text: m.content });
           }
-          pushMerged('user', blocks);
+          pushMerged('user', blocks, m.turnContinuation);
         }
         break;
       }
       case 'assistant': {
         const hasReplayableThinking =
           replayThinking &&
-          Boolean(m.thinkingBlocks?.some((tb) => isAnthropicThinkingBlock(tb, opts.providerId)));
+          Boolean(m.thinkingBlocks?.some((tb) => isAnthropicThinkingBlock(tb, opts.providerId, opts.model)));
         const hasToolCalls = Boolean(m.toolCalls && m.toolCalls.length > 0);
+        const origin = m.reasoningOrigin;
+        const unsigned = opts.deepSeek && !opts.stripThinking && hasToolCalls &&
+          !m.thinkingBlocks?.length && lastUser >= 0 && index > lastUser &&
+          origin?.apiFormat === 'anthropic' && origin.providerId === opts.providerId &&
+          origin.model === opts.model && m.reasoning;
         if (!hasToolCalls && !hasReplayableThinking) {
           if (m.content.length > 0) {
             pushMerged('assistant', m.content);
           }
         } else {
           const blocks: Record<string, unknown>[] = [];
+          if (unsigned) blocks.push({ type: 'thinking', thinking: unsigned });
           if (hasReplayableThinking && m.thinkingBlocks) {
             for (const tb of m.thinkingBlocks) {
-              if (!isAnthropicThinkingBlock(tb, opts.providerId)) continue;
+              if (!isAnthropicThinkingBlock(tb, opts.providerId, opts.model)) continue;
               if (tb.redactedData) {
                 blocks.push(
                   tb.origin?.emptyThinking
@@ -309,6 +251,7 @@ function buildMessagesAndSystem(
               }
             }
           }
+          if (blocks.length) replayedThinking = true;
           if (m.content !== '') {
             blocks.push({ type: 'text', text: m.content });
           }
@@ -349,21 +292,27 @@ function buildMessagesAndSystem(
   if (systemParts.length > 0) {
     const joined = systemParts.join('\n\n');
     if (opts.cacheControl) {
-      system = [{ type: 'text', text: joined, cache_control: { ...opts.cacheControl } }];
+      // Keep bot/session details and later compaction summaries out of the
+      // shared cache entry. Preserve the exact original text and separators.
+      system = [{ type: 'text', text: joined.slice(0, systemPrefixLength), cache_control: { ...opts.cacheControl } }];
+      if (systemPrefixLength < joined.length) system.push({ type: 'text', text: joined.slice(systemPrefixLength) });
     } else {
       system = joined;
     }
   }
 
   if (opts.cacheControl) {
-    const remainingBudget = MAX_CACHE_BREAKPOINTS - (opts.hasTools ? 1 : 0) - (system ? 1 : 0);
-    placeMessageBreakpoints(mapped, opts.cacheControl, remainingBudget);
+    // Four slots at most: tools, shared system, initial request, and the
+    // latest completed block for Claude's backward prefix lookup. DeepSeek
+    // caches implicitly: moving a no-op marker only changes replayed history.
+    if (firstUser) firstUser.cache_control = { ...opts.cacheControl };
+    if (lastStable && !opts.deepSeek) lastStable.cache_control = { ...opts.cacheControl };
   }
 
   return {
     system,
     mapped,
-    replayedThinking: replayThinking,
+    replayedThinking,
   };
 }
 
@@ -404,20 +353,28 @@ class AnthropicDecoder implements StreamDecoder {
   private readonly thinkSplitter = new ThinkTagSplitter();
   private sawToolUse = false;
   private stopReason: unknown;
-  private usage: Usage | undefined;
   private rawUncachedInput = 0;
-  private usageEmitted = false;
+  pendingUsage?: Usage;
   private responseModel: string;
 
   constructor(
     private readonly providerId: string,
-    initialModel: string,
+    private readonly requestModel: string,
   ) {
-    this.responseModel = initialModel;
+    this.responseModel = requestModel;
+  }
+
+  private thinkingOrigin() {
+    return {
+      apiFormat: 'anthropic' as const,
+      providerId: this.providerId,
+      model: this.responseModel,
+      ...(this.responseModel !== this.requestModel ? { requestModel: this.requestModel } : {}),
+    };
   }
 
   private mergeUsage(raw: Record<string, unknown>): void {
-    const prev = this.usage ?? { input: 0, output: 0 };
+    const prev = this.pendingUsage ?? { input: 0, output: 0 };
     if (typeof raw.input_tokens === 'number' && Number.isFinite(raw.input_tokens)) {
       this.rawUncachedInput = raw.input_tokens;
     }
@@ -443,7 +400,16 @@ class AnthropicDecoder implements StreamDecoder {
     };
     if (cacheRead !== undefined) next.cacheRead = cacheRead;
     if (cacheWrite !== undefined) next.cacheWrite = cacheWrite;
-    this.usage = next;
+    // Some Messages gateways report this subset of output separately.
+    // Never infer a zero count from an absent field or add it to output.
+    const details = raw.output_tokens_details as Record<string, unknown> | undefined;
+    const completion = raw.completion_tokens_details as Record<string, unknown> | undefined;
+    const reasoning = [completion?.reasoning_tokens, raw.reasoning_tokens,
+      details?.reasoning_tokens, raw.reasoning_output_tokens].find(
+      (n): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0,
+    ) ?? prev.reasoning;
+    if (reasoning !== undefined) next.reasoning = reasoning;
+    this.pendingUsage = next;
   }
 
   push(ev: SseEvent): StreamEvent[] {
@@ -456,7 +422,7 @@ class AnthropicDecoder implements StreamDecoder {
     const eventType =
       typeof data.type === 'string' && data.type
         ? data.type
-        : ev.event ?? '';
+        : data.error ? 'error' : ev.event ?? '';
 
     switch (eventType) {
       case 'message_start': {
@@ -483,6 +449,8 @@ class AnthropicDecoder implements StreamDecoder {
               id: typeof block.id === 'string' && block.id ? block.id : makeCallId('toolu'),
               name: typeof block.name === 'string' ? block.name : '',
               argsJson: '',
+              initialInput: block.input && typeof block.input === 'object' && !Array.isArray(block.input)
+                ? block.input as Record<string, unknown> : undefined,
             });
             return flushed;
           }
@@ -519,11 +487,7 @@ class AnthropicDecoder implements StreamDecoder {
                   type: 'reasoning-signature',
                   signature: '',
                   redactedData: redacted,
-                  origin: {
-                    apiFormat: 'anthropic',
-                    providerId: this.providerId,
-                    model: this.responseModel,
-                  },
+                  origin: this.thinkingOrigin(),
                 },
               ];
             }
@@ -597,11 +561,7 @@ class AnthropicDecoder implements StreamDecoder {
                   type: 'reasoning-signature',
                   signature: think.signature,
                   thinking: think.thinking,
-                  origin: {
-                    apiFormat: 'anthropic',
-                    providerId: this.providerId,
-                    model: this.responseModel,
-                  },
+                  origin: this.thinkingOrigin(),
                 },
               ];
             }
@@ -610,12 +570,7 @@ class AnthropicDecoder implements StreamDecoder {
                 type: 'reasoning-signature',
                 signature: think.signature,
                 redactedData: think.signature,
-                origin: {
-                  apiFormat: 'anthropic',
-                  providerId: this.providerId,
-                  model: this.responseModel,
-                  emptyThinking: true,
-                },
+                origin: { ...this.thinkingOrigin(), emptyThinking: true },
               },
             ];
           }
@@ -623,21 +578,15 @@ class AnthropicDecoder implements StreamDecoder {
         }
         const pending = this.pendingBlocks.get(index);
         if (!pending) return this.thinkSplitter.finish();
+        // A block can close mid-JSON before max_tokens arrives. Only prefetch
+        // complete inputs. Relays may supply the whole object at block start.
+        const args = pending.argsJson.trim() ? parseCompleteToolArgs(pending.argsJson) : pending.initialInput ?? {};
+        if (!args) return [];
         this.pendingBlocks.delete(index);
-        return [
-          {
-            type: 'tool-call',
-            call: {
-              id: pending.id,
-              name: pending.name,
-              arguments: parseToolArgs(pending.argsJson),
-            },
-          },
-        ];
+        return [completedToolCall(pending, args)];
       }
 
       case 'message_delta': {
-        const out: StreamEvent[] = [];
         const delta = data.delta as Record<string, unknown> | undefined;
         if (delta?.stop_reason !== undefined && delta.stop_reason !== null) {
           this.stopReason = delta.stop_reason;
@@ -653,15 +602,12 @@ class AnthropicDecoder implements StreamDecoder {
         }
         if (data.usage && typeof data.usage === 'object') {
           this.mergeUsage(data.usage as Record<string, unknown>);
-          if (this.usage) {
-            this.usageEmitted = true;
-            out.push({ type: 'usage', usage: this.usage });
-          }
         }
-        return out;
+        return [];
       }
 
       case 'message_stop':
+        if (data.usage && typeof data.usage === 'object') this.mergeUsage(data.usage as Record<string, unknown>);
         this.finished = true;
         return [];
 
@@ -676,23 +622,22 @@ class AnthropicDecoder implements StreamDecoder {
   }
 
   finish(): { events: StreamEvent[]; stopReason: DoneReason } {
+    if (this.stopReason === 'max_tokens') this.pendingBlocks.clear();
+    // Some relays omit content_block_stop but still terminate the message.
+    // A bare disconnect must never execute a start-only tool input.
+    if (this.pendingBlocks.size && !this.finished && this.stopReason !== 'tool_use') {
+      throw new ProviderError('Anthropic stream ended during tool input', null, true, this.providerId);
+    }
     const events: StreamEvent[] = [...this.thinkSplitter.finish()];
     const remaining = [...this.pendingBlocks.values()].sort((a, b) => a.index - b.index);
     for (const pending of remaining) {
-      events.push({
-        type: 'tool-call',
-        call: {
-          id: pending.id,
-          name: pending.name,
-          arguments: parseToolArgs(pending.argsJson),
-        },
-      });
+      const args = pending.argsJson.trim() ? parseToolArgs(pending.argsJson) : pending.initialInput ?? {};
+      events.push(completedToolCall(pending, args));
     }
     this.pendingBlocks.clear();
-    if (this.usage && !this.usageEmitted) {
-      this.usageEmitted = true;
-      events.push({ type: 'usage', usage: this.usage });
-    }
+    // message_delta counters are cumulative. The Host adds every usage
+    // event to the turn and persists it, so emit a single merged sample.
+    if (this.pendingUsage) events.push({ type: 'usage', usage: this.pendingUsage });
     return {
       events,
       stopReason: mapStopReason(this.stopReason, this.sawToolUse),
@@ -733,6 +678,7 @@ export function createAnthropicProvider(
       const cacheControl = resolveCacheControl(req);
       const traits = claudeTraits(req.model);
       const level = explicitEffort(req.effort);
+      const deepSeek = /^deepseek-(?:v4|flash)(?:[.-]|$)/.test(normalizeModelId(req.model));
 
       const convertedTools =
         req.tools && req.tools.length > 0
@@ -747,8 +693,9 @@ export function createAnthropicProvider(
       const buildPayload = (): Record<string, unknown> => {
         const { system, mapped, replayedThinking } = buildMessagesAndSystem(req.messages, {
           providerId: cfg.id,
-          stripThinking: adaptation.stripReasoning,
-          hasTools: convertedTools.length > 0,
+          stripThinking: adaptation.stripReasoning || (deepSeek && level === 'none'),
+          model: req.model,
+          deepSeek,
           cacheControl,
         });
         lastReplayedThinking = replayedThinking;
@@ -767,14 +714,22 @@ export function createAnthropicProvider(
               ),
           );
 
-        if (hasStrippedToolUse) {
+        if (deepSeek && level) {
+          maxTokens = req.maxOutputTokens ?? Math.min(16_384, traits.maxOutput);
+          thinkingOpts.thinking = { type: level === 'none' ? 'disabled' : 'enabled' };
+          if (level !== 'none') {
+            const effort = level === 'minimal' || level === 'low' ? 'low'
+              : ['max', 'ultra', 'persistent'].includes(level) ? 'max' : 'high';
+            thinkingOpts.output_config = { effort };
+          }
+        } else if (hasStrippedToolUse) {
           maxTokens = req.maxOutputTokens ?? Math.min(16_384, traits.maxOutput);
         } else if (level === 'none' && traits.disable !== 'never') {
           maxTokens = req.maxOutputTokens ?? Math.min(16_384, traits.maxOutput);
-          if (traits.disable === 'disabled' || traits.disable === 'between_tools') {
+          if (traits.known && (traits.disable === 'disabled' || traits.disable === 'between_tools')) {
             thinkingOpts.thinking = { type: traits.disable };
           }
-        } else if (traits.adaptive) {
+        } else if (traits.adaptive && traits.known) {
           maxTokens =
             req.maxOutputTokens !== undefined
               ? Math.min(req.maxOutputTokens, traits.maxOutput)
@@ -851,7 +806,7 @@ export function createAnthropicProvider(
           betas.push(FALLBACK_BETA);
         }
         const thinking = body.thinking as Record<string, unknown> | undefined;
-        if (req.promptCache && thinking?.type === 'enabled') {
+        if (!deepSeek && req.promptCache && thinking?.type === 'enabled') {
           betas.push(INTERLEAVED_BETA);
         }
         if (cfg.headers) {
@@ -893,6 +848,8 @@ export function createAnthropicProvider(
           headers: buildHeaders,
           buildPayload,
           apiKey: cfg.apiKey,
+          // A rejected replay ("invalid signature in thinking block") is
+          // not a rejection of the user's top-level thinking switch.
           optionalParams: OPTIONAL_PARAMS,
           adaptation,
           fallbacks,

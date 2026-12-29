@@ -1,5 +1,7 @@
 # 插件系统与开发指南 (Plugins)
 
+> 🌐 **Languages:** 中文 (this file) · [English](./PLUGINS.en.md) · [Русский](./PLUGINS.ru.md)
+
 RokBot 内置插件引擎与插件市场，支持扩展工具、实时事件桥接与嵌入式 WebUI。
 
 ## 内置插件

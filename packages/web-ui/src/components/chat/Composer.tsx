@@ -26,7 +26,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { AgentSummary, SuggestionsResponse } from '@rokbot/protocol';
+import { isSimplifiedChinese, type AgentSummary, type SuggestionsResponse } from '@rokbot/protocol';
 import { bi } from '@/lib/i18n';
 import {
   acquireMicStream,
@@ -263,7 +263,7 @@ export function buildRunningSuggestionChips(
   lang: import('@/lib/i18n').Lang,
   _opts?: { activeToolName?: string; elapsedSec?: number },
 ): SuggestionChipItem[] {
-  if (lang === 'zh') {
+  if (isSimplifiedChinese(lang)) {
     return [
       { kind: 'phrase', text: '进展如何' },
       { kind: 'phrase', text: '换个快办法' },

@@ -63,7 +63,8 @@ describe('Mode-aware prompts, tool schemas & descriptions across box modes and l
     ) => {
       const speaker = server.db.getAgentRecord(agentId)!;
       const conversation = server.db.getAgentRecord(conversationAgentId)!;
-      const caps = server.boxManager.resolveExecutionCapabilitiesForAgent(conversationAgentId, adminUser.id);
+      const boxAgentId = agentId !== conversationAgentId && conversation.isGroup ? agentId : conversationAgentId;
+      const caps = server.boxManager.resolveExecutionCapabilitiesForAgent(boxAgentId, adminUser.id);
       return server.kernel.prompts.assemble({
         role,
         speaker,
@@ -378,13 +379,13 @@ describe('Mode-aware prompts, tool schemas & descriptions across box modes and l
     expect(cuNone.prompt).toContain('boxMode=none');
   });
 
-  it('aligns tools and prompt using the group conversation binding', async () => {
+  it('aligns tools and prompt using the group speaker binding', async () => {
     const ctx = await setupHost({ boxMode: 'local' });
     const speaker = ctx.createTestAgent('speaker-a', 'SpeakerA');
     const group = ctx.createTestAgent('no-box-group', 'NoBoxGroup', { isGroup: true }, [speaker.id]);
 
-    // Speaker defaults to local, group is pinned to host
-    await ctx.adminJson('PUT', `/bots/${group.id}/box`, { executionBoxId: 'host' });
+    // Group defaults to local, speaker is pinned to host; group execution/tools/prompt all follow speaker
+    await ctx.adminJson('PUT', `/bots/${speaker.id}/box`, { executionBoxId: 'host' });
 
     const groupTools = ctx.server.kernel.tools.getToolsForAgent(speaker.id, {
       conversationAgentId: group.id,

@@ -4,7 +4,9 @@ import type { CuaRelay } from '../kernel/cua-relay.js';
 import { badRequest, forbidden, notFound, readJson, sendJson } from '../util/http.js';
 import type { ComposioGatewayManager } from './composio.js';
 import type { ConnectorsManager } from './manager.js';
-import type { OAuthPkceManager, TokenEndpointAuthMethod } from './oauth.js';
+import { assertValidAddAccountCredentials, buildSanitizedAddAccountInput } from './manager/accounts.js';
+import { isHostOnlyConnectorMeta, normalizeConnectorId } from './manager/records.js';
+import { validateOAuthEndpointUrl, type OAuthPkceManager, type TokenEndpointAuthMethod } from './oauth.js';
 
 export interface ConnectorRouteContext {
   oauth?: OAuthPkceManager;
@@ -13,23 +15,6 @@ export interface ConnectorRouteContext {
   userId?: string;
   role?: 'admin' | 'member';
   origin?: string;
-}
-
-const HOST_ONLY_CONNECTOR_IDS = new Set([
-  'mcp-filesystem',
-  'mcp-git',
-  'mcp-sqlite',
-  'mcp-fetch',
-  'cua-driver',
-]);
-
-function isHostOnlyConnectorInput(input: { id?: unknown; catalogId?: unknown; kind?: unknown }): boolean {
-  const id = typeof input.id === 'string' ? input.id.trim().toLowerCase() : '';
-  const catalogId = typeof input.catalogId === 'string' ? input.catalogId.trim().toLowerCase() : '';
-  const kind = typeof input.kind === 'string' ? input.kind.trim().toLowerCase() : '';
-  if (HOST_ONLY_CONNECTOR_IDS.has(id) || HOST_ONLY_CONNECTOR_IDS.has(catalogId)) return true;
-  if (kind === 'stdio' || kind === 'local-mcp' || kind === 'cua') return true;
-  return false;
 }
 
 function getConnectorOwnerRow(
@@ -53,13 +38,7 @@ function assertConnectorManageAccess(
     }
     return;
   }
-  if (
-    HOST_ONLY_CONNECTOR_IDS.has(connId.toLowerCase()) ||
-    (meta.catalogId && HOST_ONLY_CONNECTOR_IDS.has(meta.catalogId.toLowerCase())) ||
-    meta.kind === 'stdio' ||
-    meta.kind === 'local-mcp' ||
-    meta.kind === 'cua'
-  ) {
+  if (isHostOnlyConnectorMeta({ id: connId, catalogId: meta.catalogId, kind: meta.kind })) {
     throw forbidden('admin permission required for host-local connector');
   }
   if (!meta.ownerUserId || !userId || meta.ownerUserId !== userId) {
@@ -89,7 +68,7 @@ export async function handleConnectorRoutes(
         catalog:
           role === 'admin'
             ? connectors.listCatalog()
-            : connectors.listCatalog().filter((c) => !HOST_ONLY_CONNECTOR_IDS.has(c.id.toLowerCase()) && c.category !== 'local'),
+            : connectors.listCatalog().filter((c) => !isHostOnlyConnectorMeta(c)),
         cua: {
           ...connectors.getCuaCatalogMetadata(),
           enabled: role === 'admin' ? cuaRelay.isComputerControlEnabled() : false,
@@ -100,56 +79,84 @@ export async function handleConnectorRoutes(
     }
     if (method === 'POST') {
       const body = (await readJson(req, 256 * 1024)) as Record<string, unknown>;
-      if (role !== 'admin' && isHostOnlyConnectorInput(body)) {
+      const catalogIdRaw = typeof body.catalogId === 'string' ? body.catalogId.trim() : '';
+      const idRaw = typeof body.id === 'string' ? body.id.trim() : '';
+      const normalizedId = normalizeConnectorId(idRaw);
+      const normalizedCatalogId = normalizeConnectorId(catalogIdRaw);
+      if (role !== 'admin' && isHostOnlyConnectorMeta(body)) {
         throw forbidden('admin permission required to install local/host MCP connectors');
       }
       if (!userId && role !== 'admin') {
         throw forbidden('authentication required');
       }
-      const catalogIdRaw = typeof body.catalogId === 'string' ? body.catalogId.trim() : '';
-      const idRaw = typeof body.id === 'string' ? body.id.trim() : '';
-      const matchedCat = connectors
-        .listCatalog()
-        .find((c) => (catalogIdRaw && c.id === catalogIdRaw) || (idRaw && (c.id === idRaw || c.slug === idRaw)));
-      const isSharedOAuthApp =
-        Boolean(matchedCat) &&
-        !HOST_ONLY_CONNECTOR_IDS.has(matchedCat!.id.toLowerCase()) &&
-        matchedCat!.category !== 'local' &&
-        matchedCat!.kind === 'oauth';
 
-      const targetCheckId = idRaw || (isSharedOAuthApp ? matchedCat!.id : '');
-      if (targetCheckId && role !== 'admin') {
-        const existingMeta = getConnectorOwnerRow(connectors, targetCheckId);
-        if (existingMeta.exists) {
-          if (isSharedOAuthApp && existingMeta.ownerUserId === null && existingMeta.sharedWithMembers) {
-            sendJson(res, 200, {
-              ok: true,
-              connector: connectors.getConnectorForUser(targetCheckId, userId, role),
-            });
+      const catalog = connectors.listCatalog();
+      const matchesCatalogId = (c: (typeof catalog)[number], raw: string, norm: string) => {
+        if (!raw) return false;
+        const cid = c.id.toLowerCase();
+        const cslug = c.slug?.toLowerCase();
+        const lr = raw.toLowerCase();
+        const ln = norm.toLowerCase();
+        return cid === lr || cid === ln || (cslug !== undefined && (cslug === lr || cslug === ln));
+      };
+      const matchedCat =
+        (catalogIdRaw ? catalog.find((c) => matchesCatalogId(c, catalogIdRaw, normalizedCatalogId)) : undefined) ??
+        (idRaw ? catalog.find((c) => matchesCatalogId(c, idRaw, normalizedId)) : undefined);
+      if (role !== 'admin' && matchedCat && isHostOnlyConnectorMeta(matchedCat)) {
+        throw forbidden('admin permission required to install local/host MCP connectors');
+      }
+      const isSharedOAuthApp = matchedCat?.kind === 'oauth' && !isHostOnlyConnectorMeta(matchedCat);
+      // Member OAuth installs always use the catalog ID, even if the request also supplied an ID.
+      const sharedCatalogId = role !== 'admin' && isSharedOAuthApp ? matchedCat.id : undefined;
+      const canonicalId =
+        matchedCat && normalizedId.toLowerCase() === matchedCat.id.toLowerCase()
+          ? matchedCat.id
+          : normalizedId || matchedCat?.id || '';
+      const targetCheckId = normalizeConnectorId(sharedCatalogId || canonicalId);
+      if (targetCheckId) {
+        const existing = getConnectorOwnerRow(connectors, targetCheckId);
+        if (existing.exists && role !== 'admin') {
+          if (isSharedOAuthApp && existing.ownerUserId === null && existing.sharedWithMembers) {
+            const visible = connectors.getConnectorForUser(targetCheckId, userId, role);
+            if (!visible) throw forbidden('access denied to connector');
+            sendJson(res, 200, { ok: true, connector: visible });
             return true;
           }
-          if (existingMeta.ownerUserId !== userId) {
+          if (existing.ownerUserId !== userId) {
             throw forbidden('connector ID is already owned by another user or host');
           }
         }
+        if (role === 'admin' && existing.ownerUserId && userId && existing.ownerUserId !== userId) {
+          throw forbidden('cannot manage another user connector');
+        }
       }
 
-      const installPayload =
-        role === 'admin'
-          ? {
-              ...body,
-              ownerUserId: null,
-              sharedWithMembers:
-                body.sharedWithMembers !== undefined ? Boolean(body.sharedWithMembers) : isSharedOAuthApp,
-            }
-          : isSharedOAuthApp
-            ? { catalogId: matchedCat!.id, ownerUserId: null, sharedWithMembers: true }
-            : { ...body, ownerUserId: userId ?? null, sharedWithMembers: false };
+      let account;
+      if (!sharedCatalogId && body.account != null) {
+        if (typeof body.account !== 'object' || Array.isArray(body.account)) {
+          throw badRequest('account must be a plain object');
+        }
+        account = buildSanitizedAddAccountInput(body.account as Record<string, unknown>, role, userId);
+      }
+      const installPayload = sharedCatalogId
+        ? { catalogId: sharedCatalogId, ownerUserId: null, sharedWithMembers: true }
+        : {
+            ...body,
+            ...(matchedCat?.id || normalizedCatalogId ? { catalogId: matchedCat?.id ?? normalizedCatalogId } : {}),
+            id: canonicalId || undefined,
+            account,
+            ownerUserId: role === 'admin' ? null : userId,
+            sharedWithMembers: role === 'admin' &&
+              (body.sharedWithMembers !== undefined ? Boolean(body.sharedWithMembers) : isSharedOAuthApp),
+          };
 
       const installed = connectors.installConnector(
         installPayload as Parameters<ConnectorsManager['installConnector']>[0],
       );
-      const out = role === 'admin' ? installed : (connectors.getConnectorForUser(installed.id, userId, role) ?? installed);
+      const out = role === 'admin' ? installed : connectors.getConnectorForUser(installed.id, userId, role);
+      if (!out) {
+        throw forbidden('access denied to connector');
+      }
       sendJson(res, 201, { ok: true, connector: out });
       return true;
     }
@@ -276,7 +283,7 @@ export async function handleConnectorRoutes(
     const items =
       role === 'admin'
         ? allItems
-        : allItems.filter((c) => !HOST_ONLY_CONNECTOR_IDS.has(c.id.toLowerCase()) && c.category !== 'local');
+        : allItems.filter((c) => !isHostOnlyConnectorMeta(c));
     sendJson(res, 200, {
       ok: true,
       items,
@@ -359,29 +366,30 @@ export async function handleConnectorRoutes(
   /* ---------------------- /:id/authorize (Smart OAuth / DCR / Composio / Setup) ---------------------- */
   const authorizeMatch = /^\/([^/]+)\/authorize$/.exec(subPath);
   if (authorizeMatch && method === 'POST') {
-    const connId = decodeURIComponent(authorizeMatch[1]!);
+    const rawConnId = decodeURIComponent(authorizeMatch[1]!);
+    const connId = normalizeConnectorId(rawConnId);
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
-    if (role !== 'admin' && HOST_ONLY_CONNECTOR_IDS.has(connId.toLowerCase())) {
+    if (!connId) {
+      throw notFound(`connector not found: ${rawConnId}`);
+    }
+    if (role !== 'admin' && isHostOnlyConnectorMeta({ id: connId })) {
       throw forbidden('admin permission required for host-local connector');
     }
 
-    let connector = connectors.getConnector(connId);
     const cat = connectors.findCatalogEntry(connId);
+    const canonicalConnId = cat?.id ?? connId;
+    let connector =
+      connectors.getConnector(connId) ??
+      (canonicalConnId !== connId ? connectors.getConnector(canonicalConnId) : null);
     if (!connector && !cat) {
       throw notFound(`connector not found: ${connId}`);
     }
-    if (!connector && cat && role !== 'admin' && (HOST_ONLY_CONNECTOR_IDS.has(cat.id.toLowerCase()) || cat.category === 'local')) {
+    if (!connector && cat && role !== 'admin' && isHostOnlyConnectorMeta(cat)) {
       throw forbidden('admin permission required for host-local connector');
     }
     if (connector && role !== 'admin') {
       const meta = getConnectorOwnerRow(connectors, connector.id);
-      if (
-        HOST_ONLY_CONNECTOR_IDS.has(connector.id.toLowerCase()) ||
-        (meta.catalogId && HOST_ONLY_CONNECTOR_IDS.has(meta.catalogId.toLowerCase())) ||
-        meta.kind === 'stdio' ||
-        meta.kind === 'local-mcp' ||
-        meta.kind === 'cua'
-      ) {
+      if (isHostOnlyConnectorMeta({ id: connector.id, catalogId: meta.catalogId, kind: meta.kind })) {
         throw forbidden('admin permission required for host-local connector');
       }
       if (meta.ownerUserId !== userId && !(meta.ownerUserId === null && meta.sharedWithMembers)) {
@@ -391,14 +399,20 @@ export async function handleConnectorRoutes(
 
     const ensureInstalled = (overrideUrl?: string) => {
       if (connector) return connector;
-      const isSharedOAuth =
-        Boolean(cat) &&
-        !HOST_ONLY_CONNECTOR_IDS.has(cat!.id.toLowerCase()) &&
-        cat!.category !== 'local' &&
-        cat!.kind === 'oauth';
+      const targetId = cat?.id ?? connId;
+      const existing = getConnectorOwnerRow(connectors, targetId);
+      if (existing.exists && role !== 'admin') {
+        if (isHostOnlyConnectorMeta({ id: targetId, catalogId: existing.catalogId, kind: existing.kind })) {
+          throw forbidden('admin permission required for host-local connector');
+        }
+        if (existing.ownerUserId !== userId && !(existing.ownerUserId === null && existing.sharedWithMembers)) {
+          throw forbidden('access denied to connector');
+        }
+      }
+      const isSharedOAuth = cat?.kind === 'oauth' && !isHostOnlyConnectorMeta(cat);
       connector = connectors.installConnector({
-        catalogId: cat?.id ?? connId,
-        id: cat?.id ?? connId,
+        catalogId: targetId,
+        id: targetId,
         ...(overrideUrl ? { url: overrideUrl } : {}),
         ownerUserId: role === 'admin' || isSharedOAuth ? null : (userId ?? null),
         sharedWithMembers: role === 'admin' || isSharedOAuth,
@@ -435,8 +449,21 @@ export async function handleConnectorRoutes(
     const explicitScopes = Array.isArray(body.scopes) ? body.scopes.map(String) : undefined;
     const defaultScopes = explicitScopes ?? (Array.isArray(connector?.scopes) && connector.scopes.length > 0 ? connector.scopes.map(String) : cat?.oauthProvider?.scopes ?? cat?.scopes);
 
+    const parseRedirectUri = () => {
+      try {
+        return new URL(redirectUri);
+      } catch {
+        throw badRequest('redirectUri: invalid URL');
+      }
+    };
+
     // 1. Explicit request-body authorizeUrl + clientId (backwards-compatible)
     if (rawAuthUrl && rawClientId) {
+      validateOAuthEndpointUrl(rawAuthUrl, 'authorizeUrl');
+      if (rawTokenUrl) {
+        validateOAuthEndpointUrl(rawTokenUrl, 'tokenUrl');
+      }
+      parseRedirectUri();
       const inst = ensureInstalled();
       const started = ctx.oauth.startAuthorization({
         userId: ctx.userId,
@@ -474,6 +501,7 @@ export async function handleConnectorRoutes(
 
     const tryComposio = async () => {
       if (!ctx.composio || !composioConfigured || !toolkitSlug) return null;
+      const cbUrl = parseRedirectUri();
       const inst = ensureInstalled();
       const stateHolder = ctx.oauth!.registerPendingComposioState({
         userId: ctx.userId!,
@@ -483,7 +511,6 @@ export async function handleConnectorRoutes(
         label: label || `${inst.name} (Composio)`,
         returnTo,
       });
-      const cbUrl = new URL(redirectUri);
       cbUrl.searchParams.set('state', stateHolder.state);
       cbUrl.searchParams.set('provider', 'composio');
       const link = await ctx.composio.createConnectLink({
@@ -492,13 +519,17 @@ export async function handleConnectorRoutes(
         userId: ctx.userId!,
         callbackUrl: cbUrl.toString(),
       });
+      const connectedAccountId = link.connectedAccountId?.trim();
+      if (!connectedAccountId) {
+        throw badRequest('Composio did not return a Connect Link connectedAccountId');
+      }
       // Re-register with the real connectedAccountId returned by Composio
       ctx.oauth!.registerPendingComposioState({
         state: stateHolder.state,
         userId: ctx.userId!,
         connectorId: inst.id,
         toolkitSlug,
-        connectedAccountId: link.connectedAccountId,
+        connectedAccountId,
         redirectUri,
         label: label || `${inst.name} (Composio)`,
         returnTo,
@@ -520,6 +551,11 @@ export async function handleConnectorRoutes(
       const authUrl = rawAuthUrl || appCfg.authorizeUrl || cat?.oauthProvider?.authorizeUrl || '';
       const tokenUrl = rawTokenUrl || appCfg.tokenUrl || cat?.oauthProvider?.tokenUrl || '';
       if (!authUrl) return null;
+      validateOAuthEndpointUrl(authUrl, 'authorizeUrl');
+      if (tokenUrl) {
+        validateOAuthEndpointUrl(tokenUrl, 'tokenUrl');
+      }
+      parseRedirectUri();
       const inst = ensureInstalled();
       const started = ctx.oauth!.startAuthorization({
         userId: ctx.userId!,
@@ -567,6 +603,11 @@ export async function handleConnectorRoutes(
         };
         return null;
       }
+      validateOAuthEndpointUrl(disc.authorizeUrl, 'authorizeUrl');
+      if (disc.tokenUrl) {
+        validateOAuthEndpointUrl(disc.tokenUrl, 'tokenUrl');
+      }
+      parseRedirectUri();
       const inst = ensureInstalled(mcpEndpointUrl);
       const started = ctx.oauth!.startAuthorization({
         userId: ctx.userId!,
@@ -745,46 +786,62 @@ export async function handleConnectorRoutes(
     }
     if (method === 'POST') {
       const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
-      let meta = getConnectorOwnerRow(connectors, connId);
+      const normalizedConnId = normalizeConnectorId(connId);
+      if (!normalizedConnId) throw notFound(`connector not found: ${connId}`);
+      if (role !== 'admin' && isHostOnlyConnectorMeta({ id: normalizedConnId })) {
+        throw forbidden('admin permission required for host-local connector');
+      }
+      const cat = connectors.findCatalogEntry(normalizedConnId);
+      let resolvedConnId = normalizedConnId;
+      let meta = getConnectorOwnerRow(connectors, resolvedConnId);
+      if (!meta.exists && cat && cat.id !== resolvedConnId) {
+        const catMeta = getConnectorOwnerRow(connectors, cat.id);
+        if (catMeta.exists) {
+          resolvedConnId = cat.id;
+          meta = catMeta;
+        }
+      }
       if (!meta.exists) {
-        const cat = connectors.findCatalogEntry(connId);
-        if (!cat) throw notFound(`connector not found: ${connId}`);
-        if (role !== 'admin' && (HOST_ONLY_CONNECTOR_IDS.has(cat.id.toLowerCase()) || cat.category === 'local')) {
+        if (!cat) throw notFound(`connector not found: ${normalizedConnId}`);
+        if (role !== 'admin' && isHostOnlyConnectorMeta(cat)) {
           throw forbidden('admin permission required for host-local connector');
         }
-        const isSharedOAuth =
-          !HOST_ONLY_CONNECTOR_IDS.has(cat.id.toLowerCase()) &&
-          cat.category !== 'local' &&
-          cat.kind === 'oauth';
-        connectors.installConnector({
-          catalogId: cat.id,
-          id: cat.id,
-          ownerUserId: role === 'admin' || isSharedOAuth ? null : (userId ?? null),
-          sharedWithMembers: role === 'admin' || isSharedOAuth,
-        });
-        meta = getConnectorOwnerRow(connectors, cat.id);
-      }
-      if (role !== 'admin') {
-        if (HOST_ONLY_CONNECTOR_IDS.has(connId.toLowerCase()) || meta.kind === 'stdio' || meta.kind === 'local-mcp' || meta.kind === 'cua') {
+        resolvedConnId = cat.id;
+      } else if (role !== 'admin') {
+        if (isHostOnlyConnectorMeta({ id: resolvedConnId, catalogId: meta.catalogId, kind: meta.kind })) {
           throw forbidden('admin permission required for host-local connector');
         }
         if (meta.ownerUserId !== userId && !(meta.ownerUserId === null && meta.sharedWithMembers)) {
           throw forbidden('access denied to connector');
         }
       }
-      const effectiveToken =
-        (typeof body.accessToken === 'string' && body.accessToken.trim()) ||
-        (typeof body.token === 'string' && body.token.trim()) ||
-        undefined;
-      const account = connectors.addAccount(connId, {
-        ...(body as Parameters<ConnectorsManager['addAccount']>[1]),
-        ...(effectiveToken ? { accessToken: effectiveToken } : {}),
-        ownerUserId: role === 'admin' ? null : (userId ?? null),
-      });
+      // Validate/sanitize account input before auto-installing a shared connector
+      // so rejected requests leave no connector side effects behind.
+      const accountInput = buildSanitizedAddAccountInput(body, role, userId);
+      assertValidAddAccountCredentials(accountInput);
+      if (!meta.exists) {
+        const isSharedOAuth = cat!.kind === 'oauth' && !isHostOnlyConnectorMeta(cat!);
+        connectors.installConnector({
+          catalogId: cat!.id,
+          id: cat!.id,
+          ownerUserId: role === 'admin' || isSharedOAuth ? null : (userId ?? null),
+          sharedWithMembers: role === 'admin' || isSharedOAuth,
+        });
+        meta = getConnectorOwnerRow(connectors, resolvedConnId);
+      }
+      if (role !== 'admin') {
+        if (isHostOnlyConnectorMeta({ id: resolvedConnId, catalogId: meta.catalogId, kind: meta.kind })) {
+          throw forbidden('admin permission required for host-local connector');
+        }
+        if (meta.ownerUserId !== userId && !(meta.ownerUserId === null && meta.sharedWithMembers)) {
+          throw forbidden('access denied to connector');
+        }
+      }
+      const account = connectors.addAccount(resolvedConnId, accountInput);
       let health: unknown;
       if (body.verify === true) {
         try {
-          health = await connectors.testConnector(connId, { accountId: account.id, userId, role });
+          health = await connectors.testConnector(resolvedConnId, { accountId: account.id, userId, role });
         } catch (err) {
           health = { ok: false, error: err instanceof Error ? err.message : String(err) };
         }
@@ -855,7 +912,7 @@ export async function handleConnectorRoutes(
     if (method === 'PUT' || method === 'PATCH') {
       assertConnectorManageAccess(connectors, connId, userId, role);
       const body = (await readJson(req, 256 * 1024)) as Record<string, unknown>;
-      if (role !== 'admin' && isHostOnlyConnectorInput(body)) {
+      if (role !== 'admin' && isHostOnlyConnectorMeta(body)) {
         throw forbidden('admin permission required for host-local connector kind');
       }
       const patch = role === 'admin' ? body : { ...body, sharedWithMembers: undefined, ownerUserId: undefined };

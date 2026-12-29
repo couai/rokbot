@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { AGENT_PLAN_BASE, AGENT_PLAN_TTS } from '../../kernel/provider-catalog.js';
 import type { FetchLike } from '../../kernel/providers/types.js';
 import { fetchWithTransientRetry } from '../../util/fetch-retry.js';
 import {
@@ -48,7 +50,7 @@ const LEGACY_BUILTIN_VOICES = new Set([
   'atlas',
 ]);
 const LEGACY_BOT_VOICE_ALIASES = new Set(['castor', 'atlas']);
-const OPENROUTER_FISH_PLACEHOLDER_VOICES = new Set(['default', 'auto', ...LEGACY_BUILTIN_VOICES]);
+const PLACEHOLDER_VOICES = new Set(['default', 'auto', ...LEGACY_BUILTIN_VOICES]);
 
 function resolveVoiceTarget(
   cfg: VoiceFileConfig,
@@ -104,7 +106,7 @@ function resolveVoiceTarget(
         };
       }
     } else if (isOpenRouterFish) {
-      if (!OPENROUTER_FISH_PLACEHOLDER_VOICES.has(needleLower)) {
+      if (!PLACEHOLDER_VOICES.has(needleLower)) {
         return {
           provider: connProvider,
           referenceId: configuredRef || needle,
@@ -147,10 +149,10 @@ function resolveVoiceTarget(
 
   const fallbackRef = tts.referenceId?.trim() || '';
   const fallbackVoice = tts.voice?.trim() || fallbackRef || defaultVoice;
-  if (isOpenRouterFish && OPENROUTER_FISH_PLACEHOLDER_VOICES.has(fallbackVoice.toLowerCase())) {
+  if (isOpenRouterFish && PLACEHOLDER_VOICES.has(fallbackVoice.toLowerCase())) {
     return {
       provider: connProvider,
-      referenceId: OPENROUTER_FISH_PLACEHOLDER_VOICES.has(fallbackRef.toLowerCase()) ? '' : fallbackRef,
+      referenceId: PLACEHOLDER_VOICES.has(fallbackRef.toLowerCase()) ? '' : fallbackRef,
       voice: '',
       matchedCandidate: false,
     };
@@ -206,6 +208,7 @@ export interface ResolvedTtsRequestParams {
   signal: AbortSignal;
   isFish: boolean;
   isElevenLabs: boolean;
+  isVolcengine: boolean;
   isOpenRouterTts: boolean;
   isOpenRouterFish: boolean;
   providerKey: string;
@@ -293,6 +296,7 @@ export async function resolveTtsRequestParams(
   const defaultVoice = isOpenRouterTts ? '' : (desc.tts?.defaultVoice ?? 'alloy');
   const isFish = protocol === 'fish-tts' && !isOpenRouterTts;
   const isElevenLabs = protocol === 'elevenlabs-tts';
+  const isVolcengine = protocol === 'volcengine-tts';
 
   const modelName = cfg.tts?.model || desc.defaultModels?.tts || 'tts-1';
   const isOpenRouterFish = isOpenRouterTts && /fish-audio/i.test(modelName);
@@ -310,10 +314,10 @@ export async function resolveTtsRequestParams(
       : isOpenRouterTts
         ? target.voice || target.referenceId || defaultVoice || ''
         : target.voice || target.referenceId || defaultVoice || 'alloy';
-  const resolvedVoice =
-    isOpenRouterFish &&
-    !target.matchedCandidate &&
-    OPENROUTER_FISH_PLACEHOLDER_VOICES.has(rawResolvedVoice.toLowerCase())
+  const isPlaceholder = PLACEHOLDER_VOICES.has(rawResolvedVoice.toLowerCase());
+  const resolvedVoice = isVolcengine && isPlaceholder
+    ? defaultVoice
+    : isOpenRouterFish && !target.matchedCandidate && isPlaceholder
       ? ''
       : rawResolvedVoice;
   const cleanEp = endpoint.replace(/\/+$/, '');
@@ -324,7 +328,7 @@ export async function resolveTtsRequestParams(
         ? /^https?:\/\/(?:www\.)?openrouter\.ai$/i.test(cleanEp)
           ? 'https://openrouter.ai/api/v1/audio/speech'
           : deriveMediaEndpointForProvider('tts', 'openrouter', cleanEp).endpoint
-        : endpoint;
+        : isVolcengine && cleanEp === AGENT_PLAN_BASE ? AGENT_PLAN_TTS : endpoint;
 
   const headers: Record<string, string> =
     protocol === 'elevenlabs-tts'
@@ -337,10 +341,15 @@ export async function resolveTtsRequestParams(
         }
       : {
           'Content-Type': 'application/json',
-          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+          ...(apiKey && !isVolcengine ? { Authorization: `Bearer ${apiKey}` } : {}),
           ...extraHeaders,
           ...(cfg.tts?.headers ?? {}),
         };
+  if (isVolcengine) {
+    if (apiKey) headers['X-Api-Key'] = apiKey;
+    headers['X-Api-Resource-Id'] = modelName.replace(/^doubao-/, '');
+    headers['X-Api-Request-Id'] = randomUUID();
+  }
   if (protocol === 'fish-tts' && modelName) {
     headers.model = modelName;
   }
@@ -360,12 +369,25 @@ export async function resolveTtsRequestParams(
   const defaultOpenRouterVoiceFallback =
     rawOrDefaultVoice &&
     rawOrDefaultVoice !== resolvedVoice &&
-    !(isOpenRouterFish && OPENROUTER_FISH_PLACEHOLDER_VOICES.has(rawOrDefaultVoice.toLowerCase()))
+    !(isOpenRouterFish && PLACEHOLDER_VOICES.has(rawOrDefaultVoice.toLowerCase()))
       ? rawOrDefaultVoice
       : null;
   const providerKey = `${isFish ? 'fish' : isElevenLabs ? 'elevenlabs' : isOpenRouterTts ? 'openrouter' : target.provider || 'openai'}\0${targetEndpoint}\0${modelName}`;
 
   const makeBody = (format: TtsStreamFormat, bodyOpts?: TtsBodyOptions) => {
+    if (isVolcengine) {
+      return JSON.stringify({
+        req_params: {
+          text: opts.text,
+          speaker: resolvedVoice,
+          audio_params: {
+            format,
+            sample_rate: VOICE_PCM_OUTPUT_SAMPLE_RATE,
+            speech_rate: Math.round((speed - 1) * 100),
+          },
+        },
+      });
+    }
     if (isFish) {
       const effectiveFishRef =
         bodyOpts?.overrideVoice === undefined ? fishRefId : (bodyOpts.overrideVoice ?? '');
@@ -416,6 +438,7 @@ export async function resolveTtsRequestParams(
       signal,
       isFish,
       isElevenLabs,
+      isVolcengine,
       isOpenRouterTts,
       isOpenRouterFish,
       providerKey,
@@ -459,12 +482,56 @@ async function fetchTtsWith429Retry(
   return resp!;
 }
 
+// OpenSpeech sends newline-delimited JSON, independent of HTTP chunk boundaries.
+// Decode incrementally so live voice can start playing before the last packet.
+function decodeVolcengineAudio(resp: Response, format: TtsStreamFormat): Response {
+  if (!resp.body) throw new Error('Empty OpenSpeech response');
+  const decoder = new TextDecoder();
+  let pending = '';
+  let hasAudio = false;
+  const audio = resp.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      pending += decoder.decode(chunk, { stream: true });
+      const lines = pending.split('\n');
+      pending = lines.pop()!;
+      for (const line of lines) {
+        if (decodeLine(line, controller)) {
+          controller.terminate();
+          return;
+        }
+      }
+    },
+    flush(controller) {
+      if (!decodeLine(pending + decoder.decode(), controller)) throw new Error('Incomplete OpenSpeech response');
+    },
+  }));
+
+  function decodeLine(line: string, controller: TransformStreamDefaultController<Uint8Array>): boolean {
+    if (!line.trim()) return false;
+    const packet = JSON.parse(line) as { code?: number; message?: string; data?: string };
+    if (packet.code === 20000000) {
+      if (!hasAudio) throw new Error('OpenSpeech returned no audio');
+      return true;
+    }
+    if (packet.code) throw new Error('OpenSpeech ' + packet.code + ': ' + (packet.message || 'TTS failed'));
+    if (packet.data) {
+      const bytes = Buffer.from(packet.data, 'base64');
+      if (!bytes.length) throw new Error('Invalid OpenSpeech audio packet');
+      hasAudio = true;
+      controller.enqueue(bytes);
+    }
+    return false;
+  }
+  return new Response(audio, { headers: { 'Content-Type': format === 'mp3' ? 'audio/mpeg' : 'audio/pcm' } });
+}
+
 export async function fetchTtsWithSmartFallback(
   params: ResolvedTtsRequestParams,
   format: TtsStreamFormat,
 ): Promise<{ resp: Response; detail: string; usedVoice: string }> {
   let resp = await fetchTtsWith429Retry(params, format);
   if (resp.ok) {
+    if (params.isVolcengine) resp = decodeVolcengineAudio(resp, format);
     return { resp, detail: '', usedVoice: params.resolvedVoice };
   }
   let detail = await readErrorSnippet(resp);

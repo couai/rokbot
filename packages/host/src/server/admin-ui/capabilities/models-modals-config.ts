@@ -169,7 +169,7 @@ export const ADMIN_UI_CAP_MODELS_MODALS_CONFIG_JS = `
       '<input class="input mono" id="pmModelsInput" style="flex:1" value="' + esc(initModelsStr) + '" placeholder="' + esc(t('模型 ID，逗号分隔 · 例如 gpt-5.4, gemini-decision-1, rerank-v3.5', 'Model IDs, comma-separated (supports chat, decision, rerank)')) + '" />' +
       '<button type="button" class="btn btn-secondary btn-xs" id="pmFetchModelsBtn" style="flex-shrink:0;height:34px">' + esc(t('获取模型', 'Fetch Models')) + '</button>' +
       '</div>' +
-      '<label class="row" style="gap:6px;font-size:11.5px;color:var(--text-secondary);cursor:pointer;margin-top:4px;width:fit-content"><input type="checkbox" id="pmBindDecisionGate" /><span>' + esc(t('如包含决策 / 审核 / 重排模型，保存后自动设为快速决策门控 (decisionGate)', 'If decision/moderation/rerank model included, bind as Decision Gate on save')) + '</span></label>' +
+      '<div style="margin-top:4px">' + checkboxHtml('pmBindDecisionGate', false, esc(t('如包含决策 / 审核 / 重排模型，保存后自动设为快速决策门控 (decisionGate)', 'If decision/moderation/rerank model included, bind as Decision Gate on save'))) + '</div>' +
       '<div id="pmFetchedModelsSlot" style="display:flex;flex-wrap:wrap;gap:5px;max-height:140px;overflow-y:auto"></div>' +
       '</div>' +
       '</div>' +
@@ -204,8 +204,8 @@ export const ADMIN_UI_CAP_MODELS_MODALS_CONFIG_JS = `
       '<div class="field-group" style="margin:0;flex:1;min-width:160px"><label class="field-label">' + esc(t('官网 URL', 'Website URL')) + '</label><input class="input mono" id="pmAdvWebsite" placeholder="https://..." value="' + esc((existing && existing.websiteUrl) || '') + '" /></div>' +
       '</div>' +
       '<div class="row" style="gap:16px;flex-wrap:wrap">' +
-      '<label class="row" style="gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer"><input type="checkbox" id="pmAdvOnlyRouting"' + (existing && existing.onlyViaRouting ? ' checked' : '') + ' /><span>' + esc(t('只通过路由分组使用', 'Only use via routing groups')) + '</span></label>' +
-      '<label class="row" style="gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer"><input type="checkbox" id="pmAdvEnabled"' + (!existing || existing.enabled !== false ? ' checked' : '') + ' /><span>' + esc(t('启用该供应商', 'Enable provider')) + '</span></label>' +
+      checkboxHtml('pmAdvOnlyRouting', Boolean(existing && existing.onlyViaRouting), esc(t('只通过路由分组使用', 'Only use via routing groups'))) +
+      checkboxHtml('pmAdvEnabled', !existing || existing.enabled !== false, esc(t('启用该供应商', 'Enable provider'))) +
       '</div>' +
       '</div>' +
 

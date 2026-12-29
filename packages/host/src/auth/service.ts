@@ -443,38 +443,45 @@ export class AuthService {
 
   private readonly stepUpLimiter = new RateLimiter();
 
-  hasValidAdminStepUp(req: IncomingMessage): boolean {
+  hasValidAdminStepUp(req: IncomingMessage, principalKey?: string): boolean {
     const header = req.headers['x-rokbot-admin-password'];
     const pw = Array.isArray(header) ? header[0] : header;
     if (!pw || typeof pw !== 'string') return false;
-    const remoteIp =
-      (typeof req.headers['x-forwarded-for'] === 'string'
-        ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
-        : undefined) ||
-      req.socket?.remoteAddress ||
-      'unknown';
-    const authHdr = typeof req.headers.authorization === 'string' ? sha256Hex(req.headers.authorization).slice(0, 12) : 'anon';
-    const key = `stepup:${remoteIp}:${authHdr}`;
-    const peek = this.stepUpLimiter.peek(key, 5, 15 * 60_000);
-    if (!peek.ok) {
-      this.db.recordSecurityAudit({
-        eventType: 'admin_stepup_rate_limited',
-        remoteIp,
-        outcome: 'blocked',
-      });
-      return false;
+    // Never trust client-controlled X-Forwarded-For for brute-force lockout buckets.
+    const remoteIp = req.socket?.remoteAddress || 'unknown';
+    const keys: string[] = [`stepup:ip:${remoteIp}`];
+    if (principalKey) {
+      keys.push(`stepup:principal:${principalKey}`);
+    } else if (typeof req.headers.authorization === 'string') {
+      keys.push(`stepup:auth:${sha256Hex(req.headers.authorization).slice(0, 16)}`);
+    } else {
+      const cookies = parseCookies(req.headers.cookie);
+      const webToken = cookies[WEB_COOKIE_NAME];
+      if (webToken) keys.push(`stepup:cookie:${sha256Hex(webToken).slice(0, 16)}`);
+    }
+    for (const key of keys) {
+      const peek = this.stepUpLimiter.peek(key, 5, 15 * 60_000);
+      if (!peek.ok) {
+        this.db.recordSecurityAudit({
+          eventType: 'admin_stepup_rate_limited',
+          remoteIp,
+          outcome: 'blocked',
+        });
+        return false;
+      }
     }
     const admins = this.db.listUsers().filter((u) => u.role === 'admin');
     const ok = admins.some((a) => verifyPassword(pw, a.passwordHash));
     if (!ok) {
-      this.stepUpLimiter.record(key, 15 * 60_000);
+      for (const key of keys) {
+        this.stepUpLimiter.record(key, 15 * 60_000);
+      }
     }
     return ok;
   }
 
   authenticateDeviceRequest(req: IncomingMessage): AuthContext {
     const authHeader = req.headers.authorization;
-    const stepUp = this.hasValidAdminStepUp(req);
 
     if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
       const token = authHeader.slice(7).trim();
@@ -490,7 +497,8 @@ export class AuthService {
         throw new HttpError(401, 'user not found');
       }
       this.db.touchDevice(device.id);
-      return { user, device, via: 'bearer', hasAdminStepUp: stepUp || user.role === 'admin' };
+      const hasAdminStepUp = user.role === 'admin' || this.hasValidAdminStepUp(req, `user:${user.id}`);
+      return { user, device, via: 'bearer', hasAdminStepUp };
     }
 
     // Browser cookie auth (`rokbot_web`) + `x-rokbot-web: 1` for non-GET
@@ -513,7 +521,8 @@ export class AuthService {
         throw new HttpError(401, 'user not found');
       }
       this.db.touchDevice(device.id);
-      return { user, device, via: 'web-cookie', hasAdminStepUp: stepUp || user.role === 'admin' };
+      const hasAdminStepUp = user.role === 'admin' || this.hasValidAdminStepUp(req, `user:${user.id}`);
+      return { user, device, via: 'web-cookie', hasAdminStepUp };
     }
 
     throw new HttpError(401, 'missing authorization');

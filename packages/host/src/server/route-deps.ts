@@ -45,6 +45,10 @@ export interface AdminDeps {
   composio?: ComposioGatewayManager;
   cuaRelay: CuaRelay;
   updates?: HostUpdatesService;
+  /** Start a graceful Host restart (re-exec with the same argv). Returns false when unavailable. */
+  requestHostRestart?: () => boolean;
+  /** Whether the running Host can restart itself (a restart hook is wired). */
+  canRestartHost?: () => boolean;
   boxUpdater?: BoxUpdaterService;
   tailcat?: TailcatNetworkService;
   bootId?: string;

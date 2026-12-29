@@ -89,7 +89,7 @@ export const ADMIN_UI_CAP_MODELS_MODALS_ONBOARDING_JS = `
           '</div>' +
           '</form>';
 
-        enhanceCustomSelects(content);
+        enhanceCustomControls(content);
         var tabBtns = content.querySelectorAll('[data-mp-method-idx]');
         for (var i = 0; i < tabBtns.length; i++) {
           tabBtns[i].onclick = function () {
@@ -274,7 +274,7 @@ export const ADMIN_UI_CAP_MODELS_MODALS_ONBOARDING_JS = `
           var formEl = document.getElementById('oauthStartForm');
           if (formEl) formEl.classList.toggle('hidden', !advExpanded);
           advBtn.innerHTML = renderOAuthAdvToggleInner(advExpanded);
-          if (advExpanded) enhanceCustomSelects(formEl);
+          if (advExpanded) enhanceCustomControls(formEl);
         };
       }
 
@@ -451,7 +451,7 @@ export const ADMIN_UI_CAP_MODELS_MODALS_ONBOARDING_JS = `
             var formEl = document.getElementById('oauthStartForm');
             if (formEl) {
               formEl.classList.remove('hidden');
-              enhanceCustomSelects(formEl);
+              enhanceCustomControls(formEl);
             }
             if (advBtn) advBtn.innerHTML = renderOAuthAdvToggleInner(true);
             if (pbox) {
@@ -534,6 +534,45 @@ export const ADMIN_UI_CAP_MODELS_MODALS_ONBOARDING_JS = `
           toast(err.message || t('安装失败，请检查 JSON 或 URL', 'Install failed'), 'danger');
         }
       };
+    });
+  }
+
+  function providerPresetVariants(preset) {
+    return [preset].concat((state.providerCatalog || []).filter(function (item) { return item.variantOf === preset.id; }));
+  }
+
+  function connectedPresetProvider(preset, providers) {
+    return providers.find(function (p) {
+      if (p.id === ('prov-' + preset.id) || p.id === preset.id) return true;
+      return preset.baseUrl && p.baseUrl && p.baseUrl.replace(/\\/+$/, '').toLowerCase() === preset.baseUrl.replace(/\\/+$/, '').toLowerCase();
+    });
+  }
+
+  function openPresetConnection(preset) {
+    var providers = (state.modelResp && state.modelResp.config && state.modelResp.config.providers) || [];
+    var matched = connectedPresetProvider(preset, providers);
+    if (matched) openProviderDetailModal(matched.id);
+    else openQuickConnectModal(preset);
+  }
+
+  function openPresetVariants(variants) {
+    var providers = (state.modelResp && state.modelResp.config && state.modelResp.config.providers) || [];
+    var body = variants.map(function (item, i) {
+      var connected = connectedPresetProvider(item, providers);
+      return '<button type="button" class="btn btn-secondary" data-preset-choice="' + i + '" style="display:block;width:100%;height:auto;text-align:left;white-space:normal;padding:12px;margin-bottom:8px">' +
+        '<span class="row" style="justify-content:space-between"><strong>' + esc(t(item.nameZh || item.name, item.name)) + '</strong>' +
+        '<span class="badge">' + esc(connected ? t('已接入 · 管理', 'Connected · Manage') : t('接入', 'Connect')) + '</span></span>' +
+        '<span style="display:block;margin-top:6px;font-size:12px;color:var(--text-secondary)">' + esc(t(item.descriptionZh, item.description)) + '</span>' +
+        '<span class="mono" style="display:block;margin-top:5px;font-size:11px;overflow-wrap:anywhere">' + esc(item.baseUrl) + '</span></button>';
+    }).join('');
+    openModal(t('选择接入方式', 'Choose a connection'), body, function (close) {
+      document.querySelectorAll('[data-preset-choice]').forEach(function (button) {
+        button.onclick = function () {
+          var chosen = variants[Number(button.getAttribute('data-preset-choice'))];
+          close();
+          openPresetConnection(chosen);
+        };
+      });
     });
   }
 

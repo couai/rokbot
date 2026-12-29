@@ -12,28 +12,38 @@ import {
 } from './engine/index.js';
 import { sliceEndUtf16Safe, truncateUtf16Safe } from '../util/text-safe.js';
 import type { ToolExecutionResult } from './tools.js';
+import { workspaceFileView, workspaceReadSpill, workspaceRows, workspaceSpill, WORKSPACE_PREVIEW_BYTES } from './workspace-tool-output.js';
 
 const LIVE_TOOL_RESULT_MAX_BYTES = 32_768;
 
 export function capToolResultContent(
   raw: unknown,
-  spillOpts?: { spillStore?: ToolSpillStore; agentId?: string; toolName?: string; onSpill?: () => void },
+  spillOpts?: { spillStore?: ToolSpillStore; agentId?: string; toolName?: string; onSpill?: () => void; replay?: boolean },
 ): string {
-  const s = typeof raw === 'string' ? raw : JSON.stringify(raw ?? '');
-  if (Buffer.byteLength(s, 'utf8') <= LIVE_TOOL_RESULT_MAX_BYTES) return s;
+  const rows = workspaceRows(spillOpts?.toolName, raw);
+  const view = rows ? { ...rows.header, [rows.field]: rows.rows } : workspaceFileView(spillOpts?.toolName, raw);
+  const s = typeof view === 'string' ? view : JSON.stringify(view ?? '');
+  const bytes = Buffer.byteLength(s);
+  if (bytes <= (rows ? WORKSPACE_PREVIEW_BYTES : LIVE_TOOL_RESULT_MAX_BYTES)) return s;
   if (spillOpts?.spillStore && spillOpts.agentId) {
     try {
-      const text = formatSpillText(raw, s);
-      const rec = spillOpts.spillStore.save(spillOpts.agentId, spillOpts.toolName ?? 'tool', text);
-      spillOpts.onSpill?.();
-      // Command logs often repeat for thousands of lines. Keep the exit/session
-      // metadata and final diagnostics inline, with the full log searchable by ID.
-      const command = rec.toolName === 'box_exec' || rec.toolName === 'await_shell';
-      return spillOpts.spillStore.formatPreview(text, rec, command ? { headChars: 1_024, tailChars: 1_024 } : {});
+      const workspace = rows ? workspaceSpill(rows) : workspaceReadSpill(spillOpts.toolName, raw);
+      const text = workspace?.text ?? formatSpillText(raw, s);
+      const { spillStore, agentId, toolName = 'tool', replay } = spillOpts;
+      const rec = replay ? spillStore.findExisting(agentId, toolName, text) : spillStore.save(agentId, toolName, text);
+      if (rec) {
+        if (!replay) spillOpts.onSpill?.();
+        if (workspace) return workspace.preview(rec.spillId);
+        // Command logs often repeat for thousands of lines. Keep the exit/session
+        // metadata and final diagnostics inline, with the full log searchable by ID.
+        const command = rec.toolName === 'box_exec' || rec.toolName === 'await_shell';
+        return spillStore.formatPreview(text, rec, command ? { headChars: 1_024, tailChars: 1_024 } : {});
+      }
     } catch {
       // fall through to inline truncation
     }
   }
+  if (bytes <= LIVE_TOOL_RESULT_MAX_BYTES) return s;
   return `${truncateUtf16Safe(s, 24_000)}\n...[truncated at 32 KB]...\n${sliceEndUtf16Safe(s, 4_000)}`;
 }
 
@@ -104,6 +114,7 @@ export class ToolResultPublisher {
     const stopped = this.deps.db.updateTranscriptEntry(agentId, { ...entry, status: 'error' });
     const result = this.deps.db.appendTranscriptEntry(agentId, {
       kind: 'tool-result', id: `tr-${uuid().slice(0, 12)}`, toolCallId,
+      ...(entry.kind === 'tool-call' && entry.groupSpeakerId ? { groupSpeakerId: entry.groupSpeakerId } : {}),
       output: receipt, isError: true, requestId, timestampMs: Date.now(),
     });
     const scope = { ownerUserId, agentId };

@@ -1,4 +1,3 @@
-import path from 'node:path';
 import { HostLocalBoxClient, type BoxClientLike } from '../../box/host-local-box.js';
 import { detectHostSecretScanCommand, resolveHostSandboxMode } from '../../box/os-sandbox.js';
 import { getDecryptedEnvForAgent } from '../../storage/vault.js';
@@ -55,7 +54,8 @@ async function readState(client: HostLocalBoxClient, target: string, limit: numb
   try {
     const chunk = await client.readFileChunk(target, 0, limit, true);
     if (!chunk.eof || chunk.size > limit) {
-      throw new BatchError(`File exceeds ${limit / READ_BYTES} MiB batch limit. Use box_read_file with offsets.`);
+      const hint = limit === READ_BYTES ? ' Search with box_grep or use box_read_file with byte offsets.' : '';
+      throw new BatchError(`File exceeds ${limit / READ_BYTES} MiB batch limit.${hint}`);
     }
     const data = Buffer.from(chunk.data, 'base64');
     if (chunk.path !== target || data.length !== chunk.size || chunk.sha256 !== sha256Buffer(data)) {
@@ -136,36 +136,36 @@ async function stageEdits({ runner, client, agent, secrets, opts }: Context, edi
   const { fsGuard } = runner.getHooks();
   if (!fsGuard) throw new BatchError('File observation guard is unavailable');
   const staged = new Map<string, StagedFile>();
-  for (const raw of edits) {
+  for (const [i, raw] of edits.entries()) {
     opts?.signal?.throwIfAborted();
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new BatchError('Invalid edit');
-    const edit = raw as Record<string, unknown>;
+    const { expectedSha256, ...edit } = raw as Record<string, unknown>;
     const name = checkedName(edit.path, secrets);
     const target = workspacePath(client, name);
     const previous = staged.get(target);
     const before = previous?.before ?? await readState(client, target, EDIT_BYTES);
-    // A prior single-file tool may have observed the relative path or /workspace alias.
-    const relative = path.relative(client.workspaceRealRoot, target);
-    const observed = [name, target, relative, path.join(client.getWorkspaceRoot(), relative), '/workspace/' + relative]
-      .map(key => fsGuard.getObservation(agent, key))
-      .filter(o => o !== undefined)
-      .sort((a, b) => b.observedAtMs - a.observedAtMs)[0];
-    const check = fsGuard.checkWriteAllowed(agent, observed?.path ?? name, before);
-    if (!check.ok) throw new BatchError('Re-read the current file before applying edits', check.code);
+    // Single and batch reads both observe the canonical Host path. An older
+    // alias must never override that observation (even within the same ms).
+    const check = fsGuard.checkWriteAllowed(agent, target, before, { expectedSha256 });
+    if (!check.ok) {
+      const advice = check.code === 'CONFLICT' ? 'expectedSha256 must match the original whole file' : 'Re-read the whole file';
+      throw new BatchError(`edits[${i}]: ${advice}`, check.code);
+    }
     const original = previous?.text ?? (before.data && safeContent(before.data, secrets));
     let text: string;
     if (typeof edit.content === 'string' && Object.keys(edit).length === 2) {
       text = edit.content;
     } else if (typeof edit.oldString === 'string' && edit.oldString && typeof edit.newString === 'string' &&
                Object.keys(edit).length === 3) {
-      if (original === undefined) throw new BatchError('Cannot replace text in a missing file');
+      if (original === undefined) throw new BatchError(`edits[${i}]: Cannot replace text in a missing file`);
       const index = original.indexOf(edit.oldString);
-      if (index < 0 || index !== original.lastIndexOf(edit.oldString)) {
-        throw new BatchError('oldString must match exactly once');
+      if (index < 0) throw new BatchError(`edits[${i}]: oldString not found. Match exact text after prior edits.`);
+      if (index !== original.lastIndexOf(edit.oldString)) {
+        throw new BatchError(`edits[${i}]: oldString matched multiple times. Include surrounding text.`);
       }
       text = original.slice(0, index) + edit.newString + original.slice(index + edit.oldString.length);
     } else {
-      throw new BatchError('Each edit requires path and either content or oldString + newString');
+      throw new BatchError(`edits[${i}]: Use path and either content or nonempty oldString + newString`);
     }
     if (Buffer.byteLength(text) > EDIT_BYTES) throw new BatchError('Edit exceeds 2 MiB limit');
     assertSafeText(text, secrets);

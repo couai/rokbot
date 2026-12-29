@@ -1,9 +1,11 @@
 import type { BotToolPermissions, ToolPermissionLevel } from '@rokbot/protocol';
+import type { ResolvedAgentBox } from '../../box/client.js';
 import { HOST_LOCAL_COMPUTER_ID } from '../../box/host-cua-driver.js';
 import { getHostGuiCapabilityRevision } from '../../box/host-os-drivers.js';
 import { getPluginEngine } from '../../plugins/engine.js';
 import { observeToolPolicyRevision, prepareToolCallerLookup } from '../../storage/tool-policy-revision.js';
 import { COMPUTER_DRIVER_TOOL_NAME, COMPUTER_DRIVER_TOOL_SPEC, NATIVE_COMPUTER_TOOLS } from '../computer-tools.js';
+import { hasFileOnlyWorkspace } from '../engine/deferred-tools.js';
 import { isOasisAvailable } from '../oasis-browser.js';
 import { resolveEffectiveProactiveCallEnabled } from '../proactive.js';
 import { snapshotToolCatalog } from '../providers/canonical-json.js';
@@ -36,22 +38,43 @@ function listingCapabilities(
   } as const;
 }
 
+function resolveBoxComputerId(
+  resolvedBox: ResolvedAgentBox,
+  settings: { localToolPermissionByMachineId?: Record<string, string> } | undefined,
+): string {
+  const byMachine = settings?.localToolPermissionByMachineId;
+  const hasMachineOverride = (id?: string) =>
+    Boolean(id && byMachine && typeof byMachine === 'object' && Object.prototype.hasOwnProperty.call(byMachine, id));
+  if (resolvedBox.kind === 'host' || (resolvedBox.kind === 'unavailable' && resolvedBox.mode === 'host')) {
+    return HOST_LOCAL_COMPUTER_ID;
+  }
+  if (resolvedBox.kind === 'box') {
+    return hasMachineOverride(resolvedBox.boxId) ? resolvedBox.boxId! : 'boxd-primary';
+  }
+  if (resolvedBox.kind === 'unavailable' && hasMachineOverride(resolvedBox.boxId)) {
+    return resolvedBox.boxId!;
+  }
+  return 'local-virtual';
+}
+
 function boxListingDefault(
-  runner: ToolRunnerAccess, agentId: string, userId: string | undefined, botPerms: BotToolPermissions,
+  runner: ToolRunnerAccess,
+  agentId: string,
+  userId: string | undefined,
+  botPerms: BotToolPermissions,
+  resolvedBox: ResolvedAgentBox,
 ): ToolPermissionLevel | null {
   const connectorPerm = botPerms.connectors['box'] ?? botPerms.connectors['conn_box'];
   if (connectorPerm) return connectorPerm;
 
-  const boxComputerId =
-    runner.boxManager.getMode() === 'host'
-      ? HOST_LOCAL_COMPUTER_ID
-      : runner.boxManager.getDefaultEndpoint()
-        ? 'boxd-primary'
-        : 'local-virtual';
   const settings = userId ? runner.db.getHostSettings(userId) : undefined;
+  const boxComputerId = resolveBoxComputerId(resolvedBox, settings);
   const byMachine = (settings as { localToolPermissionByMachineId?: Record<string, string> } | undefined)
     ?.localToolPermissionByMachineId;
-  const machinePerm = byMachine && typeof byMachine === 'object' ? byMachine[boxComputerId] : undefined;
+  const machinePerm =
+    byMachine && typeof byMachine === 'object' && Object.prototype.hasOwnProperty.call(byMachine, boxComputerId)
+      ? byMachine[boxComputerId]
+      : undefined;
   if (machinePerm === 'always') return 'allow';
   if (machinePerm === 'never') return 'deny';
   if (machinePerm === 'ask') return 'ask';
@@ -73,8 +96,11 @@ function resolveToolListing(
   runner: ToolRunnerAccess, agentId: string, opts: LookupOptions | undefined, live: ReturnType<typeof listingCapabilities>,
 ): ToolSpec[] {
   const { targetUserId, targetRole, computerEnabled, hasDriver, excludeDemo, oasisEnabled } = live;
+  const convId = opts?.conversationAgentId ?? agentId;
+  const convForCallCheck = runner.db.getAgentRecord(convId);
+  const boxAgentId = convId !== agentId && Boolean(convForCallCheck?.isGroup) ? agentId : convId;
   const caps = runner.boxManager.resolveExecutionCapabilitiesForAgent(
-    opts?.conversationAgentId ?? agentId,
+    boxAgentId,
     opts?.userId,
   );
   const botPerms = runner.connectors?.getBotToolPermissions(agentId);
@@ -83,10 +109,9 @@ function resolveToolListing(
     if (!botPerms) return true;
     const explicit = botPerms.tools[name] ?? botPerms.tools[`box__${name}`] ?? botPerms.tools[`conn_box__${name}`];
     if (explicit) return explicit !== 'deny';
-    if (boxDefault === undefined) boxDefault = boxListingDefault(runner, agentId, targetUserId, botPerms);
+    if (boxDefault === undefined) boxDefault = boxListingDefault(runner, agentId, targetUserId, botPerms, caps.resolved);
     return boxDefault !== 'deny';
   };
-  const convForCallCheck = runner.db.getAgentRecord(opts?.conversationAgentId ?? agentId);
   const allowCallUser =
     Boolean(convForCallCheck && !convForCallCheck.isGroup) &&
     resolveEffectiveProactiveCallEnabled(runner.db, agentId, targetUserId);
@@ -201,6 +226,14 @@ function resolveToolListing(
     }
   }
 
+  // Single-mode file work has ordinary subagents and no command surface.
+  // Don't advertise sticky dispatch or Host diagnostics as substitutes. Keep
+  // explicit grants and external tools, and use the same listing for search.
+  if (caps.boxMode === 'host' && convForCallCheck?.id === agentId && !convForCallCheck.isGroup &&
+      targetUserId && hasFileOnlyWorkspace(specs) && runner.getHooks().getExecutionMode?.(agentId, targetUserId) === 'single') {
+    return specs.filter(t => (t.name !== 'DispatchWorkerTask' && t.name !== 'HostSystemInfo') ||
+      (t.source && t.source !== 'builtin') || botPerms?.tools[t.name] != null);
+  }
   return specs;
 }
 

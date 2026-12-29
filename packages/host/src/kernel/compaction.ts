@@ -276,6 +276,11 @@ export class AutoCompactionController {
 
 const OVERFLOW_HARD_CAP_CHARS = 12_000;
 
+/** The retry and every later chat turn must use the same unprivileged handoff. */
+export function overflowSummaryMessage(summary: string): ChatMessage {
+  return { role: 'user', content: `[Conversation summary of earlier turns]\n${summary}` };
+}
+
 function hardCapMessageContent(msg: ChatMessage): ChatMessage {
   if (msg.content.length <= OVERFLOW_HARD_CAP_CHARS) return msg;
   const head = msg.content.slice(0, 8_000);
@@ -303,7 +308,13 @@ export async function compactMessagesInPlaceForOverflow(params: {
     transcriptText: string;
     signal: AbortSignal;
   }) => Promise<string>;
-}): Promise<{ messages: ChatMessage[]; summary: string; compactedCount: number } | null> {
+}): Promise<{
+  messages: ChatMessage[];
+  summary: string;
+  compactedCount: number;
+  /** Present only when a handoff was inserted, not for single-message truncation. */
+  retainedTail?: ChatMessage[];
+} | null> {
   const { messages, attempt } = params;
   if (messages.length === 0) return null;
 
@@ -399,13 +410,9 @@ export async function compactMessagesInPlaceForOverflow(params: {
     }
   }
 
-  const summaryMsg: ChatMessage = {
-    role: 'user',
-    content: `[Conversation summary of earlier turns]\n${summary}`,
-  };
-
   return {
-    messages: [...systemMsgs, summaryMsg, ...retainedTail],
+    messages: [...systemMsgs, overflowSummaryMessage(summary), ...retainedTail],
+    retainedTail,
     summary,
     compactedCount: toCompact.length,
   };

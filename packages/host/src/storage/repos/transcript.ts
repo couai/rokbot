@@ -248,8 +248,9 @@ export function upsertPromptBaseline(self: TranscriptStore, row: {
     );
 }
 
-export function clearPromptBaselines(self: TranscriptStore, agentId: string): void {
-  self.db.prepare('DELETE FROM prompt_baselines WHERE agent_id = ?').run(agentId);
+export function clearPromptBaselines(self: TranscriptStore, agentId: string, opts?: { changedOnly?: boolean }): void {
+  const filter = opts?.changedOnly ? ' AND initial_runtime_digest <> last_runtime_digest' : '';
+  self.db.prepare('DELETE FROM prompt_baselines WHERE agent_id = ?' + filter).run(agentId);
 }
 
 export function clearPromptBaselinesForUser(self: TranscriptStore, userId: string): void {
@@ -262,7 +263,7 @@ export function clearPromptBaselinesForUser(self: TranscriptStore, userId: strin
   }
 }
 
-export function getLatestActiveCompaction(self: TranscriptStore, agentId: string): { seq: number; id: string; summary: string; compactedThroughSeq?: number; timestampMs?: number } | null {
+export function getLatestActiveCompaction(self: TranscriptStore, agentId: string): { seq: number; id: string; summary: string; compactedThroughSeq?: number; inlineSummary?: boolean; timestampMs?: number } | null {
   const row = self.db
     .prepare(
       "SELECT seq, id, timestamp_ms, payload_json FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND kind = 'context-compaction' ORDER BY seq DESC LIMIT 1",
@@ -279,12 +280,19 @@ export function getLatestActiveCompaction(self: TranscriptStore, agentId: string
     seq: row.seq,
     id: row.id,
     summary,
+    ...(parsed.inlineSummary === true ? { inlineSummary: true } : {}),
     ...(compactedThroughSeq !== undefined ? { compactedThroughSeq } : {}),
     timestampMs: row.timestamp_ms,
   };
 }
 
-export function getActiveTranscriptAfterSeq(self: TranscriptStore, agentId: string, afterSeq: number, limit = 200, opts?: { windowStride?: number; excludeTurnMarkers?: boolean }): TolerantTranscriptEntry[] {
+export interface ActiveTranscriptOptions {
+  windowStride?: number;
+  excludeTurnMarkers?: boolean;
+  onWindowStepped?: () => void;
+}
+
+export function getActiveTranscriptAfterSeq(self: TranscriptStore, agentId: string, afterSeq: number, limit = 200, opts?: ActiveTranscriptOptions): TolerantTranscriptEntry[] {
   const capped = Math.max(1, Math.min(5000, limit));
   const kindFilter = opts?.excludeTurnMarkers
     ? "kind NOT IN ('reasoning', 'thinking', 'context-compaction', 'turn-started', 'turn-ended')"
@@ -300,6 +308,7 @@ export function getActiveTranscriptAfterSeq(self: TranscriptStore, agentId: stri
       .get(agentId, afterSeq) as { cnt: number } | undefined;
     const total = countRow?.cnt ?? 0;
     const dropCount = total > capped ? Math.ceil((total - capped) / stride) * stride : 0;
+    if (dropCount > 0) opts?.onWindowStepped?.();
     keepCount = Math.max(1, total - dropCount);
   }
   const rows = self.db

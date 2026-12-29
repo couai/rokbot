@@ -149,6 +149,7 @@ export class WorkerDelegation {
       background,
       bubbleApprovals: params.bubbleApprovals ?? (params.origin !== 'voice' && background === true),
       resumeSessionId: session.id,
+      resumeOriginalPrompt: session.prompt,
       resumeMessages: priorMsgs,
       ...(session.model ? { pinnedModelOverride: session.model } : {}),
       ...(existingWorktree ? { existingWorktree } : {}),
@@ -205,6 +206,11 @@ export class WorkerDelegation {
       updatedAtMs: now,
     });
 
+    const speakerId =
+      params.agentId !== params.conversationAgentId &&
+      Boolean(this.deps.db.getAgentRecord(params.conversationAgentId)?.isGroup)
+        ? params.agentId
+        : undefined;
     for (let roundIdx = 1; roundIdx <= maxRounds; roundIdx++) {
       if (this.deps.pendingWorkLedger.shuttingDown) {
         return { ok: false, status: 'aborted', roundsCompleted: goal.roundsCompleted, tokensUsed: goal.tokensUsed };
@@ -215,7 +221,10 @@ export class WorkerDelegation {
         roundIndex: roundIdx,
         maxRounds,
         prevHandoff: goal.lastHandoff,
-        workingStateSummary: this.deps.workingState.formatForPrompt(params.conversationAgentId),
+        workingStateSummary: this.deps.workingState.formatForPrompt(
+          params.conversationAgentId,
+          speakerId ? { speakerId } : undefined,
+        ),
       });
       const workerRes = await this.deps.executeSubagentLoop({
         parentAgentId: params.agentId,

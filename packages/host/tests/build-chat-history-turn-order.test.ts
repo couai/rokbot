@@ -100,6 +100,34 @@ describe('buildChatHistory turn ordering (#333)', () => {
     expect(nonSystem[0]!.content).toBe('Now summarize the findings');
   });
 
+  it('pairs reused call IDs by occurrence across legacy rows, reversed batches and missing results', async () => {
+    const { server, speaker, buildHistory } = await setupHost();
+    const rows = [
+      { kind: 'message', role: 'user', content: 'Review these files.' },
+      { kind: 'tool-call', name: 'ListNotes', toolCallId: 'x' },
+      { kind: 'tool-result', toolCallId: 'x', output: 'first' },
+      { kind: 'tool-call', name: 'ListNotes', toolCallId: 'x', requestId: 'abandoned' },
+      { kind: 'tool-result', toolCallId: 'x', requestId: 'other', output: 'unrelated' },
+      { kind: 'tool-call', name: 'ListNotes', toolCallId: 'x', toolBatchId: 'batch', toolBatchIndex: 1 },
+      { kind: 'tool-call', name: 'ListNotes', toolCallId: 'y', toolBatchId: 'batch', toolBatchIndex: 0 },
+      { kind: 'tool-result', toolCallId: 'x', output: 'third', isError: true },
+      { kind: 'tool-result', toolCallId: 'y', output: 'second' },
+      { kind: 'tool-call', name: 'box_read_file', toolCallId: 'x', input: { path: 'a' } },
+      { kind: 'tool-result', toolCallId: 'x', output: { path: '/private/root/a', content: 'retired' } },
+      { kind: 'tool-call', name: 'ListNotes', toolCallId: 'x' },
+    ];
+    server.connectors.setBotToolPermissions('main', { tools: { box_read_file: 'deny' } });
+    rows.forEach((row, i) => server.db.appendTranscriptEntry('main', {
+      ...row, id: 'row-' + i, timestampMs: Date.now() + i,
+    }));
+    const messages = buildHistory('main', speaker);
+    const tools = messages.filter(m => m.role === 'tool');
+    expect(tools.map(m => [m.toolCallId, m.content])).toEqual([['x', 'first'], ['y', 'second'], ['x', 'third']]);
+    expect(tools[2]?.isError).toBe(true);
+    expect(messages.at(-1)?.content).toContain('retired');
+    expect(messages.at(-1)?.content).not.toContain('/private/root');
+  });
+
   it('merges a mid-turn send-message text with the immediately following tool-call into one assistant turn', async () => {
     const { server, speaker, adminUserId, buildHistory } = await setupHost();
     const baseTs = Date.now() - 10_000;

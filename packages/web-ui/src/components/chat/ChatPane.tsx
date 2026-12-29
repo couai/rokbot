@@ -1094,22 +1094,24 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
                   <Search className="w-4 h-4" />
                   <span>{bi('搜索对话', 'Search in chat', lang)}</span>
                 </button>
-                <button
-                  type="button"
-                  data-testid="chat-voice-btn"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    setVoiceCallAgentId(agent.id);
-                    setVoiceCallMeta({ voiceCallMinimized: false });
-                    window.dispatchEvent(
-                      new CustomEvent('rokbot:voice-call-expand', { detail: { agentId: agent.id } }),
-                    );
-                  }}
-                  className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-[var(--rok-bg-surface-2)] text-left cursor-pointer"
-                >
-                  <Phone className="w-4 h-4" />
-                  <span>{bi('语音通话', 'Voice call', lang)}</span>
-                </button>
+                {!agent.isGroup && (
+                  <button
+                    type="button"
+                    data-testid="chat-voice-btn"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setVoiceCallAgentId(agent.id);
+                      setVoiceCallMeta({ voiceCallMinimized: false });
+                      window.dispatchEvent(
+                        new CustomEvent('rokbot:voice-call-expand', { detail: { agentId: agent.id } }),
+                      );
+                    }}
+                    className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-[var(--rok-bg-surface-2)] text-left cursor-pointer"
+                  >
+                    <Phone className="w-4 h-4" />
+                    <span>{bi('语音通话', 'Voice call', lang)}</span>
+                  </button>
+                )}
                 {!agent.isGroup && (
                   <button
                     type="button"

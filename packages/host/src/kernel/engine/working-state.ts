@@ -30,11 +30,19 @@ export function emptyWorkingState(): WorkingStateData {
   };
 }
 
+interface StoredWorkingState extends WorkingStateData {
+  updatedAtMs?: number;
+  bySpeaker?: Record<string, WorkingStateData & { updatedAtMs?: number }>;
+}
+
 export class WorkingStateProjector {
   constructor(private readonly db: HostDatabase) {}
 
-  get(agentId: string): WorkingStateData {
-    const raw = this.db.getAgentWorkingState(agentId);
+  private readRaw(agentId: string): StoredWorkingState | null {
+    return this.db.getAgentWorkingState(agentId) as StoredWorkingState | null;
+  }
+
+  private normalize(raw?: Partial<WorkingStateData> | null): WorkingStateData {
     if (!raw) return emptyWorkingState();
     return {
       touchedFiles: Array.isArray(raw.touchedFiles) ? raw.touchedFiles.slice(-MAX_TOUCHED_FILES) : [],
@@ -44,57 +52,91 @@ export class WorkingStateProjector {
     };
   }
 
-  private save(agentId: string, state: WorkingStateData): WorkingStateData {
+  private scopeSpeaker(agentId: string, speakerId?: string): string | undefined {
+    return speakerId && speakerId !== agentId ? speakerId : undefined;
+  }
+
+  get(agentId: string, speakerId?: string): WorkingStateData {
+    const raw = this.readRaw(agentId);
+    if (!raw) return emptyWorkingState();
+    const scopedId = this.scopeSpeaker(agentId, speakerId);
+    if (scopedId) {
+      const scoped = raw.bySpeaker && Object.hasOwn(raw.bySpeaker, scopedId)
+        ? raw.bySpeaker[scopedId]
+        : null;
+      return this.normalize(scoped);
+    }
+    return this.normalize(raw);
+  }
+
+  private save(agentId: string, state: WorkingStateData, speakerId?: string): WorkingStateData {
     const trimmed: WorkingStateData = {
       touchedFiles: state.touchedFiles.slice(-MAX_TOUCHED_FILES),
       verifications: state.verifications.slice(-MAX_VERIFICATIONS),
       keyDecisions: state.keyDecisions.slice(-MAX_DECISIONS),
       activeConstraints: state.activeConstraints.slice(-MAX_CONSTRAINTS),
     };
-    this.db.upsertAgentWorkingState(agentId, trimmed);
+    const existing = this.readRaw(agentId);
+    const scopedId = this.scopeSpeaker(agentId, speakerId);
+    if (scopedId) {
+      const nextBySpeaker: Record<string, WorkingStateData & { updatedAtMs?: number }> = {
+        ...(existing?.bySpeaker ?? {}),
+        [scopedId]: { ...trimmed, updatedAtMs: Date.now() },
+      };
+      const payload: StoredWorkingState = {
+        ...this.normalize(existing),
+        bySpeaker: nextBySpeaker,
+      };
+      this.db.upsertAgentWorkingState(agentId, payload);
+      return trimmed;
+    }
+    const payload: StoredWorkingState = existing?.bySpeaker
+      ? { ...trimmed, bySpeaker: existing.bySpeaker }
+      : trimmed;
+    this.db.upsertAgentWorkingState(agentId, payload);
     return trimmed;
   }
 
-  recordTouchedFile(agentId: string, filePath: string): void {
+  recordTouchedFile(agentId: string, filePath: string, speakerId?: string): void {
     const p = String(filePath ?? '').trim();
     if (!p) return;
-    const state = this.get(agentId);
+    const state = this.get(agentId, speakerId);
     const filtered = state.touchedFiles.filter((f) => f !== p);
     filtered.push(p);
     state.touchedFiles = filtered;
-    this.save(agentId, state);
+    this.save(agentId, state, speakerId);
   }
 
-  recordVerification(agentId: string, command: string, passed: boolean, summary = ''): void {
+  recordVerification(agentId: string, command: string, passed: boolean, summary = '', speakerId?: string): void {
     const cmd = String(command ?? '').trim().slice(0, 200);
     if (!cmd) return;
-    const state = this.get(agentId);
+    const state = this.get(agentId, speakerId);
     state.verifications.push({
       command: cmd,
       passed,
       summary: String(summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 180),
       atMs: Date.now(),
     });
-    this.save(agentId, state);
+    this.save(agentId, state, speakerId);
   }
 
-  recordDecision(agentId: string, decision: string): void {
+  recordDecision(agentId: string, decision: string, speakerId?: string): void {
     const d = String(decision ?? '').trim().slice(0, 240);
     if (!d) return;
-    const state = this.get(agentId);
+    const state = this.get(agentId, speakerId);
     if (!state.keyDecisions.includes(d)) {
       state.keyDecisions.push(d);
-      this.save(agentId, state);
+      this.save(agentId, state, speakerId);
     }
   }
 
-  recordConstraint(agentId: string, constraint: string): void {
+  recordConstraint(agentId: string, constraint: string, speakerId?: string): void {
     const c = String(constraint ?? '').trim().slice(0, 240);
     if (!c) return;
-    const state = this.get(agentId);
+    const state = this.get(agentId, speakerId);
     if (!state.activeConstraints.includes(c)) {
       state.activeConstraints.push(c);
-      this.save(agentId, state);
+      this.save(agentId, state, speakerId);
     }
   }
 
@@ -104,10 +146,11 @@ export class WorkingStateProjector {
     args: Record<string, unknown>,
     isError: boolean,
     output?: unknown,
+    speakerId?: string,
   ): void {
     if (toolName === 'box_write_file' || toolName === 'box_edit_file') {
       if (!isError && typeof args.path === 'string' && args.path.trim()) {
-        this.recordTouchedFile(agentId, args.path);
+        this.recordTouchedFile(agentId, args.path, speakerId);
       }
       return;
     }
@@ -117,7 +160,7 @@ export class WorkingStateProjector {
           edit && typeof edit === 'object' && typeof (edit as { path?: unknown }).path === 'string'
             ? (edit as { path: string }).path.trim()
             : '';
-        if (p) this.recordTouchedFile(agentId, p);
+        if (p) this.recordTouchedFile(agentId, p, speakerId);
       }
       return;
     }
@@ -132,12 +175,25 @@ export class WorkingStateProjector {
               ? `exit=${rec.exitCode}`
               : String(rec.stderr || rec.stdout || '').slice(0, 120);
         }
-        this.recordVerification(agentId, cmd, !isError, summary);
+        this.recordVerification(agentId, cmd, !isError, summary, speakerId);
       }
     }
   }
 
-  clear(agentId: string): void {
+  clear(agentId: string, speakerId?: string): void {
+    const scopedId = this.scopeSpeaker(agentId, speakerId);
+    if (scopedId) {
+      const existing = this.readRaw(agentId);
+      if (!existing?.bySpeaker || !Object.hasOwn(existing.bySpeaker, scopedId)) return;
+      const nextBySpeaker = { ...existing.bySpeaker };
+      delete nextBySpeaker[scopedId];
+      const payload: StoredWorkingState = {
+        ...this.normalize(existing),
+        ...(Object.keys(nextBySpeaker).length > 0 ? { bySpeaker: nextBySpeaker } : {}),
+      };
+      this.db.upsertAgentWorkingState(agentId, payload);
+      return;
+    }
     this.db.upsertAgentWorkingState(agentId, emptyWorkingState());
   }
 
@@ -163,24 +219,29 @@ export class WorkingStateProjector {
 
   formatForPrompt(
     agentId: string,
-    opts?: { maxAgeMs?: number; force?: boolean; now?: number },
+    opts?: { maxAgeMs?: number; force?: boolean; now?: number; speakerId?: string },
   ): string {
-    const rawRow = this.db.getAgentWorkingState(agentId);
+    const rawRow = this.readRaw(agentId);
     if (!rawRow) return '';
+    const scopedId = this.scopeSpeaker(agentId, opts?.speakerId);
+    const scopedRow = scopedId
+      ? (rawRow.bySpeaker && Object.hasOwn(rawRow.bySpeaker, scopedId) ? rawRow.bySpeaker[scopedId] : null)
+      : rawRow;
+    if (!scopedRow) return '';
     if (
       !opts?.force &&
       typeof opts?.maxAgeMs === 'number' &&
       opts.maxAgeMs > 0 &&
-      Array.isArray(rawRow.verifications)
+      Array.isArray(scopedRow.verifications)
     ) {
       const updatedAtMs =
-        (rawRow as { updatedAtMs?: number }).updatedAtMs ??
-        rawRow.verifications.reduce((max, v) => Math.max(max, v.atMs || 0), 0);
+        scopedRow.updatedAtMs ??
+        scopedRow.verifications.reduce((max, v) => Math.max(max, v.atMs || 0), 0);
       if (updatedAtMs > 0 && (opts.now ?? Date.now()) - updatedAtMs > opts.maxAgeMs) {
         return '';
       }
     }
-    const state = this.get(agentId);
+    const state = this.normalize(scopedRow);
     const hasAny =
       state.touchedFiles.length > 0 ||
       state.verifications.length > 0 ||

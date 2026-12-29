@@ -157,6 +157,8 @@ export interface BoxRegistryState {
   boxes: RegisteredBoxRecord[];
   botBindings: Record<string, string>;
   botWorkspaceDirs: Record<string, string>;
+  /** Per-bot extra folders allowed in addition to the bot workspaceDir. */
+  botAllowedRoots: Record<string, string[]>;
   userBoxes: Record<string, UserBoxConfig>;
   tenantBoxPolicy: TenantBoxPolicy;
 }
@@ -751,6 +753,7 @@ export function normalizeBoxRegistryState(raw: unknown): BoxRegistryState {
     boxes: [],
     botBindings: {},
     botWorkspaceDirs: {},
+    botAllowedRoots: {},
     userBoxes: {},
     tenantBoxPolicy: defaultTenantBoxPolicy(),
   };
@@ -773,6 +776,14 @@ export function normalizeBoxRegistryState(raw: unknown): BoxRegistryState {
       if (k && typeof v === 'string' && v.trim()) {
         botWorkspaceDirs[k] = v.trim();
       }
+    }
+  }
+  const botAllowedRoots: Record<string, string[]> = {};
+  if (o.botAllowedRoots && typeof o.botAllowedRoots === 'object' && !Array.isArray(o.botAllowedRoots)) {
+    for (const [k, v] of Object.entries(o.botAllowedRoots as Record<string, unknown>)) {
+      if (!k || !Array.isArray(v)) continue;
+      const list = v.filter((p): p is string => typeof p === 'string' && p.trim().length > 0).map((p) => p.trim());
+      if (list.length > 0) botAllowedRoots[k] = [...new Set(list)];
     }
   }
   const userBoxes: Record<string, UserBoxConfig> = {};
@@ -799,6 +810,7 @@ export function normalizeBoxRegistryState(raw: unknown): BoxRegistryState {
     boxes,
     botBindings,
     botWorkspaceDirs,
+    botAllowedRoots,
     userBoxes,
     tenantBoxPolicy: normalizeTenantBoxPolicy(o.tenantBoxPolicy),
   };

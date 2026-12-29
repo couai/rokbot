@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { getPluginEngine } from '../../plugins/engine.js';
+import { getPluginEngine, redactPluginConfig } from '../../plugins/engine.js';
 import { generateMediaImageWithResult, generateMediaVideoWithResult, isTtsConfigured, readSpeechConfig, runWebFetch, runWebSearch, transcribeAudioDirect } from '../../server/external-services.js';
 import { stripMarkdownForSpeech } from '../../server/voice-synthesis.js';
 import { mimeForFilename, readImageDimensions } from '../../server/attachments.js';
@@ -484,15 +484,30 @@ export async function execWebMediaCommsTool(
   }
 
   if (toolName === 'ListPlugins') {
+    const isAdmin = runner.db.getUserById(userId)?.role === 'admin';
     const engine = getPluginEngine(runner.db);
-    const installed = engine.listInstalled();
+    const rawInstalled = engine.listInstalled();
+    const installed = isAdmin
+      ? rawInstalled
+      : rawInstalled.map((p) => ({ ...p, config: redactPluginConfig(p.config) }));
     const includeMarketplace = args.includeMarketplace === true;
     const query = typeof args.query === 'string' ? args.query.trim() : '';
+    const marketplace = includeMarketplace
+      ? (() => {
+          const mkt = engine.listMarketplace(query);
+          return isAdmin
+            ? mkt
+            : {
+                ...mkt,
+                items: mkt.items.map((item) => ({ ...item, config: redactPluginConfig(item.config) })),
+              };
+        })()
+      : undefined;
     return {
       output: {
         ok: true,
         installed,
-        ...(includeMarketplace ? { marketplace: engine.listMarketplace(query) } : {}),
+        ...(marketplace ? { marketplace } : {}),
       },
     };
   }
@@ -646,8 +661,14 @@ export async function execWebMediaCommsTool(
     };
   }
 
+  let cachedBoxAgentId: string | undefined;
+  const getBoxAgentId = () => {
+    cachedBoxAgentId ??= convId !== agentId && Boolean(runner.db.getAgentRecord(convId)?.isGroup) ? agentId : convId;
+    return cachedBoxAgentId;
+  };
+
   if (BOX_DISABLED_TOOLS.has(toolName)) {
-    const resolvedBox = runner.boxManager.resolveBoxForAgent(convId, userId);
+    const resolvedBox = runner.boxManager.resolveBoxForAgent(getBoxAgentId(), userId);
     if (resolvedBox.kind === 'none') {
       return {
         output: {
@@ -707,7 +728,7 @@ export async function execWebMediaCommsTool(
         ? args.boxPath.trim()
         : `/workspace/${base}`;
     const CHUNK_SIZE = 4 * 1024 * 1024;
-    const writeRes = await runner.withBoxClientRetry(convId, userId, async (client) => {
+    const writeRes = await runner.withBoxClientRetry(getBoxAgentId(), userId, async (client) => {
       let last: unknown = null;
       if (buf.length === 0) {
         return client.writeFileChunk({
@@ -741,7 +762,7 @@ export async function execWebMediaCommsTool(
   if (toolName === 'CopyFromBox') {
     const boxPath = String(args.boxPath ?? '').trim();
     if (!boxPath) return { output: { error: 'boxPath is required' }, isError: true };
-    const copyFromRes = await runner.withBoxClientRetry(convId, userId, async (client) => {
+    const copyFromRes = await runner.withBoxClientRetry(getBoxAgentId(), userId, async (client) => {
       const chunks: Buffer[] = [];
       let offset = 0;
       while (true) {

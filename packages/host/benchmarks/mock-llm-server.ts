@@ -271,8 +271,10 @@ function extractBotIdentityFromSystemPrompt(systemText: string): string | null {
   if (!systemText) return null;
   const dmMatch = /Mode:\s*Direct Message with [^\n`]+?\(`([^`\n]+)`\)/.exec(systemText);
   if (dmMatch?.[1]) return `bot:${dmMatch[1]}`;
-  const groupMatch = /Mode:\s*Group Chat \("[^"\n]*",\s*id:\s*`([^`\n]+)`\)/.exec(systemText);
-  if (groupMatch?.[1]) return `group:${groupMatch[1]}`;
+  const groupMatch = /Mode:\s*Group Chat \("[^"\n]*",\s*id:\s*`([^`\n]+)`\)(?:\.\s*You are speaking as [^\n`]+?\(`([^`\n]+)`\))?/.exec(systemText);
+  if (groupMatch?.[1]) {
+    return groupMatch[2] ? `group:${groupMatch[1]}:${groupMatch[2]}` : `group:${groupMatch[1]}`;
+  }
   return null;
 }
 
@@ -751,7 +753,7 @@ function defaultMockScript(body: RecordedChatRequestBody): MockResponseSpec {
 async function writeOpenAiSseResponse(
   res: ServerResponse,
   spec: MockResponseSpec,
-  usage: { promptTokens: number; cachedTokens: number },
+  usage: { promptTokens: number; cachedTokens: number; reasoningTokens?: number },
   signal: { closed: boolean },
 ): Promise<void> {
   if (spec.httpStatus && spec.httpStatus >= 400) {
@@ -864,6 +866,7 @@ async function writeOpenAiSseResponse(
       usage: {
         prompt_tokens: usage.promptTokens,
         completion_tokens: completionTokens,
+        ...(usage.reasoningTokens != null ? { completion_tokens_details: { reasoning_tokens: usage.reasoningTokens } } : {}),
         total_tokens: usage.promptTokens + completionTokens,
         prompt_tokens_details: {
           cached_tokens: usage.cachedTokens,
@@ -875,6 +878,43 @@ async function writeOpenAiSseResponse(
   res.end();
 }
 
+/** Scripted Messages endpoint for the offline competitor benchmark. */
+function writeAnthropicSseResponse(
+  res: ServerResponse, spec: MockResponseSpec, wire: WireRequestRecord, reasoningTokens?: number,
+): void {
+  const emit = (type: string, fields: Record<string, unknown> = {}) =>
+    res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+  emit('message_start', { message: {
+    id: 'msg_bench', type: 'message', role: 'assistant', model: wire.model, content: [],
+    usage: {
+      input_tokens: wire.estimatedPromptTokens - wire.estimatedCachedTokens,
+      cache_read_input_tokens: wire.estimatedCachedTokens, cache_creation_input_tokens: 0, output_tokens: 0,
+    },
+  } });
+  let index = 0;
+  const text = spec.chunks?.join('') ?? spec.text ?? '';
+  if (text) {
+    emit('content_block_start', { index, content_block: { type: 'text', text: '' } });
+    emit('content_block_delta', { index, delta: { type: 'text_delta', text } });
+    emit('content_block_stop', { index: index++ });
+  }
+  const calls = spec.toolCalls ?? [];
+  for (const call of calls) {
+    emit('content_block_start', { index, content_block: {
+      type: 'tool_use', id: call.id ?? `toolu_bench_${index}`, name: call.name, input: {},
+    } });
+    emit('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(call.arguments) } });
+    emit('content_block_stop', { index: index++ });
+  }
+  emit('message_delta', {
+    delta: { stop_reason: calls.length ? 'tool_use' : 'end_turn' },
+    usage: { output_tokens: Math.max(4, approxTokens(text) + calls.length * 12), reasoning_tokens: reasoningTokens },
+  });
+  emit('message_stop');
+  res.end();
+}
+
 function classifyChatRoute(reqUrl: string): { isChat: boolean; providerRoute: string; reqPath: string } {
   const reqPath = reqUrl.split('?')[0] ?? reqUrl;
   if (reqPath === '/primary/v1/chat/completions' || reqPath.startsWith('/primary/v1/chat/completions')) {
@@ -883,13 +923,13 @@ function classifyChatRoute(reqUrl: string): { isChat: boolean; providerRoute: st
   if (reqPath === '/fallback/v1/chat/completions' || reqPath.startsWith('/fallback/v1/chat/completions')) {
     return { isChat: true, providerRoute: 'fallback', reqPath };
   }
-  if (reqPath === '/v1/chat/completions' || reqPath.startsWith('/v1/chat/completions')) {
+  if (reqPath === '/v1/messages' || reqPath === '/v1/chat/completions' || reqPath.startsWith('/v1/chat/completions')) {
     return { isChat: true, providerRoute: 'default', reqPath };
   }
   return { isChat: false, providerRoute: 'default', reqPath };
 }
 
-export async function startMockLlmServer(): Promise<MockLlmServerHandle> {
+export async function startMockLlmServer(options: { reasoningTokens?: number } = {}): Promise<MockLlmServerHandle> {
   const tracker = new PrefixContinuityTracker();
   let activeScript: MockScriptHandler | null = null;
   let ttsMode: MockTtsMode = 'ok';
@@ -963,7 +1003,11 @@ export async function startMockLlmServer(): Promise<MockLlmServerHandle> {
       const raw = Buffer.concat(chunks).toString('utf8');
       const body = (raw ? JSON.parse(raw) : {}) as RecordedChatRequestBody;
       const msgs = Array.isArray(body.messages) ? body.messages : [];
-      const lastToolMsg = [...msgs].reverse().find((m) => m.role === 'tool');
+      const anthropic = reqPath === '/v1/messages';
+      const lastToolMsg = anthropic
+        ? msgs.flatMap(m => m.role === 'user' && Array.isArray(m.content) ? m.content : [])
+          .findLast(block => block?.type === 'tool_result')
+        : [...msgs].reverse().find((m) => m.role === 'tool');
       const lastAssistantMsg = [...msgs].reverse().find((m) => m.role === 'assistant');
 
       const wire = tracker.record(chatRoute.reqPath, body, {
@@ -993,15 +1037,20 @@ export async function startMockLlmServer(): Promise<MockLlmServerHandle> {
           statusCode: finalStatus,
           injectedTtftDelayMs: injectedDelay,
         });
-        await writeOpenAiSseResponse(
-          res,
-          spec,
-          {
-            promptTokens: Math.max(32, wire.estimatedPromptTokens),
-            cachedTokens: wire.estimatedCachedTokens,
-          },
-          signal,
-        );
+        if (anthropic && finalStatus === 200) {
+          writeAnthropicSseResponse(res, spec, wire, options.reasoningTokens);
+        } else {
+          await writeOpenAiSseResponse(
+            res,
+            spec,
+            {
+              promptTokens: Math.max(32, wire.estimatedPromptTokens),
+              cachedTokens: wire.estimatedCachedTokens,
+              reasoningTokens: options.reasoningTokens,
+            },
+            signal,
+          );
+        }
         wire.latencyMs = Date.now() - startMs;
       } catch (err) {
         tracker.finalizeRecord(wire, {

@@ -718,7 +718,8 @@ export const ADMIN_STYLES_BOXES_UPDATES = `
   .page-container {
     padding: 18px 14px calc(44px + env(safe-area-inset-bottom));
   }
-  .kpi-grid-4 {
+  .kpi-grid-4,
+  .grid-4 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
   }
@@ -820,8 +821,42 @@ export const ADMIN_STYLES_BOXES_UPDATES = `
     top: 12px;
     right: 12px;
   }
-  .input, .select, .textarea {
+  .input, .select, .textarea, .rok-number-input {
     font-size: 16px;
+  }
+  .rok-number {
+    min-height: 40px;
+  }
+  .rok-number-btn {
+    width: 36px;
+  }
+  .rok-check {
+    min-height: 36px;
+    padding: 3px 0;
+  }
+  .rok-switch-row {
+    padding: 11px 12px;
+    min-height: 46px;
+  }
+  .rok-file-picker {
+    width: 100%;
+  }
+  .rok-file-btn {
+    height: 38px;
+  }
+  .ops-inline-form .rok-number,
+  .ops-inline-form .rok-file-picker {
+    width: 100% !important;
+    min-width: 0 !important;
+    flex: 1 1 100% !important;
+  }
+  .table-wrap th,
+  .table-wrap td {
+    padding: 9px 10px;
+    font-size: 12.5px;
+  }
+  .modal-card .row:last-child {
+    flex-wrap: wrap;
   }
   .mp-search-wrap {
     height: 46px;

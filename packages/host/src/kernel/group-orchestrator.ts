@@ -27,6 +27,11 @@ export function isSilentGroupReply(text: string): boolean {
   return isSilentSentinelText(text, { silenceAllowed: true });
 }
 
+/** The post itself is already in the room. Only the addressing notice is ephemeral. */
+export function groupRelayNotice(addressedBy: string[]): string {
+  return `[Group relay] ${addressedBy.join(', ')} addressed you in this group. Take your step from the latest messages above. If nothing is left for you to do, stay silent with empty text or exact NO_REPLY.`;
+}
+
 /** Splits speakers into bounded concurrent wave batches preserving member order. */
 export function planWaveBatches<T>(items: T[], maxParallel = MAX_GROUP_WAVE_PARALLEL): T[][] {
   const width = Math.max(1, Math.min(8, Math.floor(maxParallel)));

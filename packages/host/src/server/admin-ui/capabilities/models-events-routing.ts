@@ -741,17 +741,9 @@ export const ADMIN_UI_CAP_MODELS_EVENTS_ROUTING_JS = `
         var pid = this.getAttribute('data-quick-provider');
         var preset = findCommonOrPluginPreset(pid);
         if (!preset) return;
-        var providersList = (state.modelResp && state.modelResp.config && state.modelResp.config.providers) || [];
-        var matched = providersList.find(function (p) {
-          if (p.id === ('prov-' + preset.id) || p.id === preset.id) return true;
-          if (preset.baseUrl && p.baseUrl && p.baseUrl.replace(/\\/+$/, '').toLowerCase() === preset.baseUrl.replace(/\\/+$/, '').toLowerCase()) return true;
-          return false;
-        });
-        if (matched) {
-          openProviderDetailModal(matched.id);
-        } else {
-          openQuickConnectModal(preset);
-        }
+        var variants = providerPresetVariants(preset);
+        if (variants.length > 1 && !preset.variantOf) openPresetVariants(variants);
+        else openPresetConnection(preset);
       };
     }
 

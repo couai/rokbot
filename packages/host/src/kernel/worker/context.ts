@@ -1,0 +1,271 @@
+import type { ScenarioKey } from '@rokbot/protocol';
+import { stablePrefixMessageDigest, type SentPrefixState } from '../context-planner.js';
+import {
+  BROWSER_USE_SPECIALIST_TOOLS, COMPUTER_USE_SPECIALIST_TOOLS,
+  buildByteExactForkMessages, compareToolNames, computeToolsSchemaDigest,
+  filterToolsForWorkerDomain, partitionDeferredTools, planContextImages, verifyForkPrefixParity,
+  type SubagentExecutionContext, type WorkerToolDomain,
+} from '../engine/index.js';
+import { systemPromptMessage } from '../prompt/sections.js';
+import type { ChatMessage, ToolSpec } from '../providers/types.js';
+import type { WorkerSession } from './lifecycle.js';
+
+// A fork inherits the parent's selection and byte ordering, never its authorization.
+// Rebind selected names to current schemas after a policy, connector or plugin update.
+function refreshWorkerSchemas(selected: ToolSpec[], permitted: ToolSpec[]): ToolSpec[] {
+  const current = new Map(permitted.map(tool => [tool.name, tool]));
+  const result: ToolSpec[] = [];
+  for (const prior of selected) {
+    const tool = current.get(prior.name);
+    if (tool && tool.source === prior.source) result.push(tool);
+  }
+  return result;
+}
+
+/** The worker owns its prompt, selected schemas and discovery order, including on sticky resumes. */
+export async function prepareWorkerContext(
+  session: WorkerSession,
+  ctx: SubagentExecutionContext,
+  subScenario: ScenarioKey | undefined,
+  preclassifiedDomain: WorkerToolDomain,
+  subVisionSupported: boolean,
+) {
+  const { deps, params, conv, speaker } = session;
+  const isFork = params.fork === true;
+  const excludedTools = new Set([
+    'Task',
+    'spawn_subagent',
+    'await_subagent',
+    'steer_subagent',
+    'stop_subagent',
+    'DispatchWorkerTask',
+    'MessageWorker',
+    'CancelWorker',
+    'emit_widget',
+    'emit_user_form',
+    'RunRalphLoop',
+  ]);
+  const readPermitted = () => deps.tools.getToolsForAgent(speaker.id, {
+    conversationAgentId: conv.id,
+    userId: params.userId,
+    modelSupportsVision: subVisionSupported,
+  });
+  let allPermitted = readPermitted();
+  const boxEnv = deps.resolvePromptBoxEnv(conv.id, params.userId, allPermitted);
+  await session.prepareWorkspace(ctx, boxEnv.boxWorkspaceRoot);
+  const { activeWorktree } = session;
+  const worktreeNotice = activeWorktree
+    ? `\n\n[Isolated git worktree active: path=\`${activeWorktree.worktreePath}\`, branch=\`${activeWorktree.branch}\`. Make edits inside this worktree so you do not conflict with sibling agents.]`
+    : '';
+
+  const initialImgs =
+    subVisionSupported && Array.isArray(params.initialImages) && params.initialImages.length > 0
+      ? params.initialImages.slice(-2)
+      : undefined;
+
+  let messages: ChatMessage[];
+  let tools: ToolSpec[];
+  let initialForkSentState: SentPrefixState | null = null;
+  let shareParentCacheKey = false;
+  const partitionOptions = deps.history.getDeferredPartitionOptions(conv.id, speaker, false, params.userId);
+  const buildWorkerCandidateTools = (): ToolSpec[] => {
+    const base = allPermitted.filter((t) => !excludedTools.has(t.name));
+    const filtered = filterToolsForWorkerDomain(base, preclassifiedDomain);
+    const toolSearchSpec = base.find((t) => t.name === 'ToolSearch');
+    if (toolSearchSpec && !filtered.some((t) => t.name === 'ToolSearch')) {
+      return [...filtered, toolSearchSpec];
+    }
+    return filtered;
+  };
+  const getWorkerActivatedTools = (): Set<string> => {
+    // Non-forks have their own prompt and discovery history. Only
+    // conversation-wide plan and goal state carry over from the parent.
+    const activated = new Set<string>([...deps.history.getEffectiveActivatedTools(conv.id)]
+      .filter(name => name === 'ManagePlan' || name === 'ManageGoal'));
+    if (params.subagentType === 'computerUse') {
+      for (const name of COMPUTER_USE_SPECIALIST_TOOLS) activated.add(name);
+    } else if (params.subagentType === 'browserUse') {
+      for (const name of BROWSER_USE_SPECIALIST_TOOLS) activated.add(name);
+    }
+    return activated;
+  };
+  const appendDiscoveries = (names: readonly unknown[], available: ToolSpec[]) => {
+    const currentNames = new Set(tools.map(t => t.name));
+    for (const name of names) {
+      if (typeof name !== 'string' || currentNames.has(name) || excludedTools.has(name)) continue;
+      const spec = available.find(t => t.name === name);
+      if (spec) {
+        tools.push(spec);
+        currentNames.add(name);
+        shareParentCacheKey = false;
+      }
+    }
+  };
+  if (params.resumeMessages && params.resumeMessages.length > 0) {
+    messages = params.resumeMessages.map((m) => ({ ...m }));
+    tools = partitionDeferredTools(
+      isFork ? allPermitted : buildWorkerCandidateTools(),
+      isFork ? deps.history.getEffectiveActivatedTools(conv.id) : getWorkerActivatedTools(),
+      partitionOptions,
+    ).activeTools;
+    // Restore discoveries from the worker's own retained tool results.
+    // An explicit lookup can extend the initial domain. Append it in the
+    // same order as a live result, rebinding to current permissions.
+    for (const message of messages) {
+      if (message.role !== 'tool' || message.name !== 'ToolSearch' || message.isError) continue;
+      try {
+        const result = JSON.parse(message.content);
+        if (result?.ok && Array.isArray(result.activated)) {
+          appendDiscoveries(result.activated, allPermitted);
+        }
+      } catch { /* A truncated or spilled result can be looked up again. */ }
+    }
+  } else if (isFork) {
+    const parentDualBrain = deps.isDualBrainFrontdeskEnabled(params.userId, conv.id) && !conv.isGroup;
+    const cachedParent = deps.getSentPrefixState(`${conv.id}:${speaker.id}:chat`);
+    const parentMsgs =
+      cachedParent && cachedParent.messages.length > 0
+        ? cachedParent.messages.map((m) => ({ ...m }))
+        : planContextImages(deps.history.buildChatHistory(conv.id, speaker, {
+            role: 'parent',
+            userId: params.userId,
+            includeUserTimestamps: true,
+            pinSystemBaseline: true,
+            deferImageReads: true,
+          }));
+    if (parentDualBrain) {
+      // In Dual-Brain mode the parent prompt carries DUAL_BRAIN_FRONTDESK_DIRECTIVE and a slimmed toolset;
+      // assemble a proper worker prompt with a concise recent text tail instead of inheriting mismatched schemas.
+      const assembled = deps.prompts.assemble({
+        role: params.subagentType,
+        speaker,
+        conversation: conv,
+        userId: params.userId,
+        isGroup: false,
+        scenario: subScenario,
+        modelSupportsVision: subVisionSupported,
+        ...boxEnv,
+      });
+      const recentTail = parentMsgs
+        .filter(
+          (m) =>
+            (m.role === 'user' || m.role === 'assistant') &&
+            typeof m.content === 'string' &&
+            m.content.trim().length > 0 &&
+            !(m.role === 'assistant' && Array.isArray(m.toolCalls) && m.toolCalls.length > 0),
+        )
+        .slice(-8)
+        .map((m) => ({ role: m.role, content: m.content } as ChatMessage));
+      messages = [
+        systemPromptMessage(assembled),
+        ...recentTail,
+        {
+          role: 'user',
+          content: `[Forked worker task — complete ONLY this focused subtask directly and return a concise result. Do not spawn further subagents.]${worktreeNotice}\n\n${params.prompt}`,
+          ...(initialImgs ? { images: initialImgs } : {}),
+        },
+      ];
+      tools = filterToolsForWorkerDomain(
+        allPermitted.filter((t) => !excludedTools.has(t.name)),
+        preclassifiedDomain,
+      ).sort(compareToolNames);
+    } else {
+      messages = buildByteExactForkMessages({
+        parentMessages: parentMsgs,
+        taskPrompt: params.prompt,
+        worktreeNotice,
+        ...(initialImgs ? { initialImages: initialImgs } : {}),
+      });
+      // Keep the parent's recursive tools masked at execution, preserving a warm fork when policy is unchanged.
+      const fallbackParentTools = partitionDeferredTools(
+        allPermitted,
+        deps.history.getEffectiveActivatedTools(conv.id),
+        partitionOptions,
+      ).activeTools;
+      tools =
+        cachedParent?.tools && cachedParent.tools.length > 0
+          ? refreshWorkerSchemas(cachedParent.tools, allPermitted)
+          : fallbackParentTools;
+      const parity = verifyForkPrefixParity({
+        parentMessages: parentMsgs,
+        forkMessages: messages,
+        parentTools: cachedParent?.tools && cachedParent.tools.length > 0 ? cachedParent.tools : fallbackParentTools,
+        forkTools: tools,
+      });
+      deps.observations.lastForkParityByAgent.set(conv.id, {
+        ...parity,
+        atMs: Date.now(),
+        subagentId: ctx.subagentId,
+      });
+      shareParentCacheKey = parity.parityOk;
+      if (cachedParent && cachedParent.messages.length > 0) {
+        initialForkSentState = {
+          sourceHashes: cachedParent.messages.map(stablePrefixMessageDigest),
+          messages: cachedParent.messages.map((m) => ({ ...m })),
+          rebuiltTokens: cachedParent.rebuiltTokens,
+          appends: cachedParent.appends,
+          ...(cachedParent.tools ? { tools } : {}),
+          ...(cachedParent.model ? { model: cachedParent.model } : {}),
+          ...(cachedParent.providerId ? { providerId: cachedParent.providerId } : {}),
+        };
+      }
+    }
+  } else {
+    const workerPartitioned = partitionDeferredTools(
+      buildWorkerCandidateTools(),
+      getWorkerActivatedTools(),
+      partitionOptions,
+    );
+    const assembled = deps.prompts.assemble({
+      role: params.subagentType,
+      speaker,
+      conversation: conv,
+      userId: params.userId,
+      isGroup: false,
+      scenario: subScenario,
+      modelSupportsVision: subVisionSupported,
+      ...boxEnv,
+      extraRuntimeSections: deps.history.buildExtraRuntimeSections(conv.id, workerPartitioned.deferredCatalog, {
+        speaker,
+      }),
+    });
+    messages = [
+      systemPromptMessage(assembled),
+      {
+        role: 'user',
+        content: `${params.prompt}${worktreeNotice}`,
+        ...(initialImgs ? { images: initialImgs } : {}),
+      },
+    ];
+    tools = workerPartitioned.activeTools;
+  }
+
+  function refreshTools(): ToolSpec[] {
+    const current = readPermitted();
+    if (current.length !== allPermitted.length || current.some((tool, i) => tool !== allPermitted[i])) {
+      allPermitted = current;
+      const refreshed = refreshWorkerSchemas(tools, current);
+      // A catalog eviction can change object identities without changing
+      // the wire schema. Only a real change ends parent cache sharing.
+      if (shareParentCacheKey && computeToolsSchemaDigest(refreshed) !== computeToolsSchemaDigest(tools)) {
+        shareParentCacheKey = false;
+      }
+      tools = refreshed;
+    }
+    return tools;
+  }
+
+  return {
+    messages,
+    initialForkSentState,
+    excludedTools,
+    modelSupportsVision: subVisionSupported,
+    refreshTools,
+    get shareParentCacheKey() { return shareParentCacheKey; },
+    discover(names: readonly unknown[]) {
+      appendDiscoveries(names, readPermitted());
+    },
+  };
+}
+
+export type WorkerContext = Awaited<ReturnType<typeof prepareWorkerContext>>;

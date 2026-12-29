@@ -10,7 +10,7 @@ import {
   Target,
   XCircle,
 } from 'lucide-react';
-import type { TolerantTranscriptEntry, ToolCallTranscriptEntry, ToolResultTranscriptEntry } from '@rokbot/protocol';
+import { isSimplifiedChinese, type TolerantTranscriptEntry, type ToolCallTranscriptEntry, type ToolResultTranscriptEntry } from '@rokbot/protocol';
 import { bi } from '@/lib/i18n';
 import { RokBotLivingAvatar, type BotLivingState } from '@/components/common/LivingAvatar';
 import type { RightPanelTab } from '@/stores/ui-store';
@@ -963,7 +963,7 @@ export const BotActivityRow: React.FC<BotActivityRowProps> = ({
     if (!isRunning && activeBgCount > 0) {
       if (workerSnippet) {
         const raw = workerSnippet.replace(/[…\.]+$/, '').trim();
-        if (lang === 'zh') {
+        if (isSimplifiedChinese(lang)) {
           const prefixed = /^(正在|在)/.test(raw) ? raw : `正在${raw}`;
           return `${prefixed}…`;
         }

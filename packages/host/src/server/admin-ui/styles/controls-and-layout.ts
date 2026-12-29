@@ -199,14 +199,16 @@ export const ADMIN_STYLES_CONTROLS_LAYOUT = `
 
 /* Custom Checkbox */
 .rok-check {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   font-size: 12.5px;
   color: var(--text-primary);
   cursor: pointer;
   user-select: none;
-  line-height: 1.3;
+  line-height: 1.4;
+  min-height: 24px;
 }
 
 .rok-check input {
@@ -219,8 +221,8 @@ export const ADMIN_STYLES_CONTROLS_LAYOUT = `
 }
 
 .rok-check-box {
-  width: 16px;
-  height: 16px;
+  width: 17px;
+  height: 17px;
   border-radius: 5px;
   border: 1.5px solid var(--border);
   background-color: var(--bg-card);
@@ -229,7 +231,7 @@ export const ADMIN_STYLES_CONTROLS_LAYOUT = `
   justify-content: center;
   flex-shrink: 0;
   color: var(--accent-text);
-  transition: background-color 120ms ease, border-color 120ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
 }
 
 .rok-check:hover .rok-check-box {
@@ -246,6 +248,31 @@ export const ADMIN_STYLES_CONTROLS_LAYOUT = `
   outline-offset: 2px;
 }
 
+.rok-check input:disabled + .rok-check-box {
+  opacity: 0.45;
+  background-color: var(--bg-surface-2);
+}
+
+.rok-check.is-disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.rok-check-card {
+  display: flex;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface-2);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.rok-check-card:hover {
+  border-color: var(--border);
+  background-color: var(--bg-card);
+}
+
 .rok-check-box svg {
   width: 11px;
   height: 11px;
@@ -257,6 +284,275 @@ export const ADMIN_STYLES_CONTROLS_LAYOUT = `
 .rok-check input:checked + .rok-check-box svg {
   opacity: 1;
   transform: scale(1);
+}
+
+/* Custom Switch Row */
+.rok-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface-2);
+  cursor: pointer;
+  user-select: none;
+  min-height: 42px;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.rok-switch-row:hover {
+  border-color: var(--border);
+  background-color: var(--bg-card);
+}
+
+.rok-switch-row-text {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text-primary);
+  min-width: 0;
+  flex: 1;
+}
+
+.rok-switch-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  cursor: pointer;
+  user-select: none;
+}
+
+/* Custom Number Stepper */
+.rok-number {
+  display: inline-flex;
+  align-items: stretch;
+  width: 100%;
+  min-width: 116px;
+  height: 36px;
+  border-radius: var(--radius-input);
+  border: 1px solid var(--border);
+  background-color: var(--bg-surface-2);
+  overflow: hidden;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.rok-number:hover:not(.is-disabled) {
+  border-color: var(--text-muted);
+}
+
+.rok-number:focus-within:not(.is-disabled) {
+  border-color: var(--accent);
+  background-color: var(--bg-card);
+  box-shadow: 0 0 0 2px var(--border-subtle);
+}
+
+.rok-number.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.rok-number-compact {
+  height: 32px;
+  border-radius: 10px;
+  min-width: 108px;
+}
+
+.rok-number-xs {
+  height: 28px;
+  border-radius: 8px;
+  min-width: 106px;
+}
+
+.rok-number-btn {
+  width: 30px;
+  flex-shrink: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.rok-number-compact .rok-number-btn,
+.rok-number-xs .rok-number-btn {
+  width: 26px;
+}
+
+.rok-number-btn:hover:not(:disabled) {
+  background-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.rok-number-btn:active:not(:disabled) {
+  background-color: var(--border);
+}
+
+.rok-number-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.rok-number-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.rok-number-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.rok-number-input {
+  flex: 1 1 0;
+  width: 100%;
+  min-width: 36px;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 0 4px !important;
+  height: 100% !important;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+
+/* Custom Combobox (replaces native datalist) */
+.rok-combo {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.rok-combo .input {
+  padding-right: 34px;
+}
+
+.rok-combo-btn {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  bottom: 2px;
+  width: 28px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.rok-combo-btn:hover {
+  background-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.rok-combo-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+/* Custom Collapsible Card/Panel */
+.rok-collapse-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rok-collapse-chev {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  transition: transform 160ms ease, color 140ms ease;
+}
+
+.rok-collapse-btn[aria-expanded="true"] .rok-collapse-chev {
+  transform: rotate(180deg);
+  color: var(--text-primary);
+}
+
+/* Custom Audio Player (replaces native <audio controls>) */
+.rok-audio {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background-color: var(--bg-card);
+  width: 100%;
+}
+
+.rok-audio-play {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: 0;
+  background-color: var(--accent);
+  color: var(--accent-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: opacity 120ms ease, transform 100ms ease;
+}
+
+.rok-audio-play:hover {
+  opacity: 0.88;
+}
+
+.rok-audio-play:active {
+  transform: scale(0.95);
+}
+
+.rok-audio-track {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 60px;
+  height: 6px;
+  border-radius: 999px;
+  background-color: var(--bg-surface-2);
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.rok-audio-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background-color: var(--accent);
+  transition: width 80ms linear;
+}
+
+.rok-audio-time {
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Custom File Picker */
@@ -281,9 +577,9 @@ export const ADMIN_STYLES_CONTROLS_LAYOUT = `
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 32px;
+  height: 34px;
   padding: 0 12px;
-  border-radius: 9px;
+  border-radius: 10px;
   border: 1px solid var(--border);
   background-color: var(--bg-card);
   color: var(--text-primary);
@@ -297,6 +593,12 @@ export const ADMIN_STYLES_CONTROLS_LAYOUT = `
 
 .rok-file-btn:hover {
   background-color: var(--bg-surface-2);
+  border-color: var(--text-muted);
+}
+
+.rok-file-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .rok-file-name {
@@ -489,7 +791,27 @@ export const ADMIN_STYLES_CONTROLS_LAYOUT = `
 
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .grid-5 { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+
+.card-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 4px;
+}
+
+.provider-card-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background-color: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
 
 /* Buttons & Badges */
 .btn {
@@ -509,8 +831,14 @@ export const ADMIN_STYLES_CONTROLS_LAYOUT = `
   transition: opacity 120ms ease, transform 100ms ease, background-color 120ms ease;
 }
 
+.btn-primary {
+  background-color: var(--accent);
+  color: var(--accent-text);
+}
+
 .btn:hover { opacity: 0.9; }
 .btn:active { transform: scale(0.98); }
+.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
 
 .btn-secondary {
@@ -575,10 +903,11 @@ export const ADMIN_STYLES_CONTROLS_LAYOUT = `
   color: var(--text-secondary);
 }
 
-.badge-success { background-color: var(--success-bg); color: var(--success); }
+.badge-success, .badge-ok { background-color: var(--success-bg); color: var(--success); }
 .badge-warning { background-color: var(--warning-bg); color: var(--warning); }
 .badge-danger { background-color: var(--danger-bg); color: var(--danger); }
 .badge-info { background-color: var(--bg-surface-2); color: var(--text-primary); border: 1px solid var(--border); }
+.badge-muted { background-color: var(--bg-surface-2); color: var(--text-muted); }
 
 /* Hero Overview Banner */
 .hero-banner {

@@ -145,9 +145,9 @@ export const ADMIN_UI_CAP_WEBHOOKS_MEMORY_JS = `
           var r = await api('/webhooks/' + encodeURIComponent(wid) + '/logs');
           var logs = r.logs || r.deliveries || [];
           var html = logs.length
-            ? '<table><thead><tr><th>Time</th><th>Status</th><th>Latency</th></tr></thead><tbody>' + logs.map(function (l) {
+            ? '<div class="table-wrap"><table><thead><tr><th>Time</th><th>Status</th><th>Latency</th></tr></thead><tbody>' + logs.map(function (l) {
                 return '<tr><td>' + esc(fmtTime(l.receivedAtMs || l.createdAtMs)) + '</td><td>' + esc(String(l.statusCode || l.status || '-')) + '</td><td>' + esc(String(l.latencyMs || 0)) + 'ms</td></tr>';
-              }).join('') + '</tbody></table>'
+              }).join('') + '</tbody></table></div>'
             : '<div style="color:var(--text-muted)">' + esc(t('暂无投递日志', 'No delivery logs yet')) + '</div>';
           openModal(t('Webhook 投递日志', 'Webhook Delivery Logs'), html);
         } catch (e) { toast(e.message, 'danger'); }
@@ -275,14 +275,14 @@ export const ADMIN_UI_CAP_WEBHOOKS_MEMORY_JS = `
 
       '<div class="card" style="margin-bottom:14px">' +
         '<div class="card-title">' + esc(t('核心记忆策略与防毒护栏', 'Core Memory Policy & Write Guard')) + '</div>' +
-        '<div class="grid-2" style="gap:12px;margin-top:10px">' +
-          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memWriteGuard"' + (cfg.writeGuardEnabled !== false ? ' checked' : '') + ' /><span>' + esc(t('启用防反噬与注入扫描防火墙（强烈推荐）', 'Enable anti-poisoning & prompt-injection Write Guard')) + '</span></label>' +
-          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memEnabled"' + (cfg.enabled === true ? ' checked' : '') + ' /><span>' + esc(t('默认开启后台自动提炼（默认关闭，推荐显式管理）', 'Enable background auto-extraction globally (opt-in)')) + '</span></label>' +
-          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memFallbackChat"' + (cfg.fallbackToChatModel !== false ? ' checked' : '') + ' /><span>' + esc(t('未指定记忆模型时回退到对话模型', 'Fallback to Bot chat model when no memory route is set')) + '</span></label>' +
-          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memPreCompaction"' + (cfg.preCompactionFlush === true ? ' checked' : '') + ' /><span>' + esc(t('压缩上下文前强制刷盘 (Pre-Compaction Flush)', 'Pre-compaction memory flush')) + '</span></label>' +
-          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memAutoDream"' + (cfg.autoDreamEnabled === true ? ' checked' : '') + ' /><span>' + esc(t('启用空闲睡眠整理 (Auto Dream)', 'Enable Auto Dream sleep-time consolidation')) + '</span></label>' +
-          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memFromCron"' + (cfg.extractFromCron ? ' checked' : '') + ' /><span>' + esc(t('从定时任务巡检中提炼（默认关闭）', 'Extract from cron automation turns')) + '</span></label>' +
-          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memFromGroup"' + (cfg.extractFromGroupChat === true ? ' checked' : '') + ' /><span>' + esc(t('从群聊对话中提炼（默认关闭防串味）', 'Extract from group chat turns')) + '</span></label>' +
+        '<div class="grid-2" style="gap:10px;margin-top:10px">' +
+          switchRowHtml('memWriteGuard', cfg.writeGuardEnabled !== false, esc(t('启用防反噬与注入扫描防火墙（强烈推荐）', 'Enable anti-poisoning & prompt-injection Write Guard'))) +
+          switchRowHtml('memEnabled', cfg.enabled === true, esc(t('默认开启后台自动提炼（默认关闭，推荐显式管理）', 'Enable background auto-extraction globally (opt-in)'))) +
+          switchRowHtml('memFallbackChat', cfg.fallbackToChatModel !== false, esc(t('未指定记忆模型时回退到对话模型', 'Fallback to Bot chat model when no memory route is set'))) +
+          switchRowHtml('memPreCompaction', cfg.preCompactionFlush === true, esc(t('压缩上下文前强制刷盘 (Pre-Compaction Flush)', 'Pre-compaction memory flush'))) +
+          switchRowHtml('memAutoDream', cfg.autoDreamEnabled === true, esc(t('启用空闲睡眠整理 (Auto Dream)', 'Enable Auto Dream sleep-time consolidation'))) +
+          switchRowHtml('memFromCron', Boolean(cfg.extractFromCron), esc(t('从定时任务巡检中提炼（默认关闭）', 'Extract from cron automation turns'))) +
+          switchRowHtml('memFromGroup', cfg.extractFromGroupChat === true, esc(t('从群聊对话中提炼（默认关闭防串味）', 'Extract from group chat turns'))) +
         '</div>' +
         '<div class="grid-3" style="gap:12px;margin-top:14px">' +
           '<div class="field-group"><label class="field-label">' + esc(t('单 Bot 记忆预算 (字符)', 'Per-Bot budget (chars)')) + '</label><input class="input" id="memAgentBudgetChars" type="number" min="500" max="16000" value="' + esc(String(cfg.agentBudgetChars || 3000)) + '" /></div>' +
@@ -344,8 +344,8 @@ export const ADMIN_UI_CAP_WEBHOOKS_MEMORY_JS = `
             '<input class="input mono" id="memExtBaseUrl" value="' + esc(ext.baseUrl || '') + '" placeholder="' + esc(providerHint || 'https://api.mem0.ai') + '" />' +
           '</div>' +
           '<div class="field-group"><label class="field-label">' + esc(t('API Key（留空保持已存密钥）', 'API Key (leave blank to keep)')) + (ext.hasApiKey ? ' <span class="badge badge-ok" style="margin-left:4px">' + esc(ext.apiKeyMasked || t('已保存', 'Saved')) + '</span>' : '') + '</label>' +
-            '<div class="row" style="gap:6px"><input class="input mono" id="memExtApiKey" type="password" placeholder="' + esc(ext.hasApiKey ? t('••••••••（已加密保存）', '•••••••• (encrypted)') : t('输入 API Key', 'Enter API Key')) + '" />' +
-            (ext.hasApiKey ? '<label class="row" style="gap:4px;white-space:nowrap;font-size:12px"><input type="checkbox" id="memExtClearKey" />' + esc(t('清除', 'Clear')) + '</label>' : '') +
+            '<div class="row" style="gap:8px;flex-wrap:nowrap"><input class="input mono" id="memExtApiKey" type="password" placeholder="' + esc(ext.hasApiKey ? t('••••••••（已加密保存）', '•••••••• (encrypted)') : t('输入 API Key', 'Enter API Key')) + '" />' +
+            (ext.hasApiKey ? checkboxHtml('memExtClearKey', false, esc(t('清除', 'Clear'))) : '') +
             '</div>' +
           '</div>' +
           '<div class="field-group"><label class="field-label">' + esc(t('超时 (ms) / Prefetch 超时 (ms)', 'Timeout / Prefetch timeout (ms)')) + '</label>' +
@@ -353,10 +353,10 @@ export const ADMIN_UI_CAP_WEBHOOKS_MEMORY_JS = `
           '</div>' +
         '</div>' +
         '<div class="grid-2" style="gap:10px;margin-top:10px">' +
-          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memExtPrefetch"' + (ext.prefetchEnabled === true ? ' checked' : '') + ' /><span>' + esc(t('每轮自动预取相关外部记忆 (Prefetch)', 'Prefetch relevant external memories per turn')) + '</span></label>' +
-          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memExtSyncTurn"' + (ext.syncTurnEnabled === true ? ' checked' : '') + ' /><span>' + esc(t('每轮结束异步同步对话到外部后端 (Sync Turn)', 'Sync completed turns to external backend')) + '</span></label>' +
-          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memExtForget"' + (ext.forgetEnabled !== false ? ' checked' : '') + ' /><span>' + esc(t('删除/归档时联动外部忘记 (Forget)', 'Propagate delete/archive to external forget')) + '</span></label>' +
-          '<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" id="memExtAllowLocal"' + (ext.allowLocalhost !== false ? ' checked' : '') + ' /><span>' + esc(t('允许本机 / 自托管地址（屏蔽云元数据 IP）', 'Allow localhost / self-hosted endpoints')) + '</span></label>' +
+          switchRowHtml('memExtPrefetch', ext.prefetchEnabled === true, esc(t('每轮自动预取相关外部记忆 (Prefetch)', 'Prefetch relevant external memories per turn'))) +
+          switchRowHtml('memExtSyncTurn', ext.syncTurnEnabled === true, esc(t('每轮结束异步同步对话到外部后端 (Sync Turn)', 'Sync completed turns to external backend'))) +
+          switchRowHtml('memExtForget', ext.forgetEnabled !== false, esc(t('删除/归档时联动外部忘记 (Forget)', 'Propagate delete/archive to external forget'))) +
+          switchRowHtml('memExtAllowLocal', ext.allowLocalhost !== false, esc(t('允许本机 / 自托管地址（屏蔽云元数据 IP）', 'Allow localhost / self-hosted endpoints'))) +
         '</div>' +
         testBadge +
       '</div>' +
@@ -432,10 +432,14 @@ export const ADMIN_UI_CAP_WEBHOOKS_MEMORY_JS = `
     var saveBtn = document.getElementById('memSaveBtn');
     if (saveBtn) {
       saveBtn.onclick = async function () {
+        // Read the form BEFORE touching state / re-rendering: render() rebuilds the page
+        // from the stored state.memoryData, which would wipe the user's unsaved edits and
+        // make the PUT send the old values back (saved settings kept reverting to defaults).
+        var payload = readMemoryFormPayload();
         state.memorySaving = true;
-        render();
+        saveBtn.disabled = true;
+        saveBtn.textContent = t('保存中…', 'Saving…');
         try {
-          var payload = readMemoryFormPayload();
           var r = await api('/memory/config', { method: 'PUT', body: JSON.stringify(payload) });
           state.memoryData = Object.assign({}, state.memoryData || {}, { config: r.config, stats: r.stats });
           toast(t('长期记忆配置已保存', 'Memory settings saved'), 'success');

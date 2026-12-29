@@ -216,10 +216,13 @@ export const ADMIN_UI_OPS_EXECUTION_PAGE_JS = `
       '<span class="badge">' + esc(String(doc.mode || (state.execBoxDraft && state.execBoxDraft.mode) || '-')) + '</span>' +
       '</div>' +
       '<div class="doctor-list" style="display:flex;flex-direction:column;gap:8px">' + rowsHtml + '</div>' +
-      '<details style="margin-top:12px">' +
-      '<summary style="cursor:pointer;font-size:12px;color:var(--text-secondary);user-select:none">' + t('查看原始 JSON 诊断输出', 'Inspect raw JSON output') + '</summary>' +
-      '<pre class="mono" style="margin:8px 0 0;padding:10px;border-radius:10px;background:var(--bg-surface-2);border:1px solid var(--border-subtle);font-size:11.5px;overflow:auto;max-height:200px">' + esc(JSON.stringify(doc, null, 2)) + '</pre>' +
-      '</details>' +
+      '<div style="margin-top:12px">' +
+      '<button type="button" class="rok-collapse-btn" style="width:auto;gap:6px;font-size:12px;color:var(--text-secondary)" data-rok-collapse-toggle="boxDoctorRawJsonBody" aria-expanded="false">' +
+      '<span>' + t('查看原始 JSON 诊断输出', 'Inspect raw JSON output') + '</span>' +
+      '<span class="rok-collapse-chev">' + CHEV_SVG + '</span>' +
+      '</button>' +
+      '<pre class="mono hidden" id="boxDoctorRawJsonBody" style="margin:8px 0 0;padding:10px;border-radius:10px;background:var(--bg-surface-2);border:1px solid var(--border-subtle);font-size:11.5px;overflow:auto;max-height:200px">' + esc(JSON.stringify(doc, null, 2)) + '</pre>' +
+      '</div>' +
       '</div>'
     );
   }

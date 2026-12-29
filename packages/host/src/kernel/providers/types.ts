@@ -19,6 +19,8 @@ export interface ReasoningOrigin {
   apiFormat: ApiFormat;
   providerId?: string;
   model?: string;
+  /** Requested route when an Anthropic gateway resolves the model alias. */
+  requestModel?: string;
   itemId?: string;
   summarized?: boolean;
   emptyThinking?: boolean;
@@ -49,8 +51,10 @@ export function createProviderAdaptationState(): ProviderAdaptationState {
 }
 
 export type ChatMessage =
-  | { role: 'system'; content: string }
-  | { role: 'user'; content: string; images?: { mimeType: string; base64: string }[] }
+  /** UTF-16 offset of the reusable system prefix. Only the Anthropic adapter splits it into blocks. */
+  | { role: 'system'; content: string; cachePrefixLength?: number }
+  /** Only Host-inserted guidance during a running tool loop continues the current turn. */
+  | { role: 'user'; content: string; images?: { mimeType: string; base64: string }[]; turnContinuation?: true }
   | {
       role: 'assistant';
       content: string;

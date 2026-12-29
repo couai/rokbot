@@ -7,8 +7,9 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 
-const dir = process.env.TAILCAT_DIR || path.dirname(new URL(import.meta.url).pathname);
+const dir = process.env.TAILCAT_DIR || path.dirname(fileURLToPath(import.meta.url));
 const stateDir = path.join(dir, process.env.TAILCAT_STATE || 'state');
 const publicDir = path.join(dir, process.env.TAILCAT_PUBLIC || 'public');
 const configFile = path.join(stateDir, 'tailcat.json');

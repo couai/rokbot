@@ -20,7 +20,7 @@ import {
   type WorkerResourceLock,
   type SummarizableEntry,
 } from './engine/index.js';
-import type { PromptAssembler, ExecutionPromptEnv } from './prompt-assembler.js';
+import type { PromptAssembler } from './prompt-assembler.js';
 import type { ChatMessage } from './providers/types.js';
 import type { ModelRouter } from './router.js';
 import type { ToolRunner } from './tools.js';
@@ -31,7 +31,7 @@ import type {
   WorkerContextSnapshot,
 } from './context-observations.js';
 import type { WorkerActivity } from './worker-activity.js';
-import { computeActiveTranscriptWindow, type ChatHistory } from './chat-history.js';
+import { computeActiveTranscriptWindow, type ChatHistory, type ResolvePromptBoxEnv } from './chat-history.js';
 import type { SummaryStreams } from './summary-streams.js';
 import type { WorkerDelegation } from './worker-delegation.js';
 
@@ -49,7 +49,7 @@ interface ContextMaintenanceDeps {
   summarizer: SummarizationOrchestrator;
   compactTimestamps: CompactionHistory;
   isDemoLlmMode: () => boolean;
-  resolvePromptBoxEnv: (agentId: string, userId?: string) => ExecutionPromptEnv;
+  resolvePromptBoxEnv: ResolvePromptBoxEnv;
   invalidateSentPrefixState: (agentId: string) => void;
   interruptAgentRun: (agentId: string) => void;
   resolveAgentExecutionMode: (userId: string, agentId?: string) => ExecutionMode;
@@ -89,15 +89,13 @@ export class ContextMaintenance {
     // 1) Measure real assembled system prompt tokens + active offered tool schema tokens
     let systemPromptTokens = 0;
     if (agent) {
-      const boxEnv = this.deps.resolvePromptBoxEnv(agentId, agent.ownerUserId);
       const assembled = this.deps.prompts.assemble({
         role: 'parent',
         speaker: agent,
         conversation: agent,
         userId: agent.ownerUserId,
         isGroup: agent.isGroup,
-        ...boxEnv,
-        permittedTools: allPermittedTools,
+        ...this.deps.resolvePromptBoxEnv(agentId, agent.ownerUserId, allPermittedTools),
         extraRuntimeSections: this.deps.history.buildExtraRuntimeSections(agentId, catalog, {
           speaker: agent,
         }),

@@ -3,7 +3,7 @@ import { uuid } from '../util/ids.js';
 import { hasVisibleText } from '../util/silent-reply.js';
 import type { ChatHistory } from './chat-history.js';
 import { autoCompactionThreshold } from './compaction.js';
-import { contextReminder, type SentPrefixState } from './context-planner.js';
+import { turnReminder, type SentPrefixState } from './context-planner.js';
 import {
   checkForAgentMessageLooping, createLoopReminderMessage, createMaxStepsFallbackNotice,
   decideMidTurnSteerIntent, decideSemanticLoopProgress, ExplorationBudgetTracker,
@@ -70,7 +70,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
   const turnToolNamesUsed: string[] = [];
   const prefixCacheKey = `${convId}:${speaker.id}:${scenario ?? 'chat'}`;
   let sentState: SentPrefixState | null = deps.getSentPrefixState(prefixCacheKey);
-  const addReminder = (message: ChatMessage) => messages.push(contextReminder(message));
+  const addReminder = (message: ChatMessage) => messages.push(turnReminder(message));
 
   function appendStopNotice(content: string) {
     const entry = deps.db.appendTranscriptEntry(convId, {
@@ -91,6 +91,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
 
   turn.assertLive();
   const turnTaskIntent = !isHiddenTurn ? summarizeTaskIntent(lastUserPromptText, 44) : '';
+  let progressPrompt = lastUserPromptText;
   const steerHandle: TurnSteerHandle | null = !isGroup
     ? deps.turnSteer.registerTurn(convId, turnTaskIntent || undefined)
     : null;
@@ -178,6 +179,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
             }
             if (!deps.turnSteer.consume(convId, steerHandle, s)) continue;
             messages.push({ role: 'user', content: steerPrompt });
+            progressPrompt = s.text;
             // The active turn now owns this input and its transcript context.
             if (s.pendingWorkKey) deps.pendingWorkLedger.endTurn(s.pendingWorkKey);
             steeredAny = true;
@@ -204,7 +206,13 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         stepAbort.abort(new DOMException('User redirected this step', 'AbortError'));
       });
 
-      const request = prepareStepRequest(deps, { ...params, sentState, lastStepWasCuaVisual, stepSignal });
+      const requestDeps = isGroup ? {
+        ...deps,
+        history: Object.assign(Object.create(deps.history), {
+          getEffectiveActivatedTools: (id: string) => deps.history.getEffectiveActivatedTools(id, speaker.id),
+        }) as typeof deps.history,
+      } : deps;
+      const request = prepareStepRequest(requestDeps, { ...params, sentState, lastStepWasCuaVisual, stepSignal });
       const { stepScenario, stepRouteSnapshot, stepEffortOverride, offeredTools, offeredToolNames, hasDeferredTools, stepTools } = request;
       const plan = await request.plan.catch((error) => {
         // A pivot can arrive while an image is being compressed, before the
@@ -411,7 +419,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         }
       }
 
-      delivery.remindProgress(toolCalls, turnState, turnOpts, () => deps.isDemoLlmMode(), addReminder);
+      delivery.remindProgress(toolCalls, turnState, turnOpts, () => deps.isDemoLlmMode(), addReminder, progressPrompt);
 
       // Best-effort speculative background summarization once context crosses 85% threshold.
       const thresholdTokens = autoCompactionThreshold(lastCandidateInfo);

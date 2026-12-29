@@ -304,7 +304,7 @@ export const ADMIN_UI_CAP_MODELS_PAGE_JS = `
         var modalCardEl = contentEl.closest ? contentEl.closest('.modal-card') : null;
         var prevScrollTop = modalCardEl ? modalCardEl.scrollTop : 0;
         contentEl.innerHTML = renderSingleProviderDetailHtml(p, cfg, defRoute);
-        enhanceCustomSelects(contentEl);
+        enhanceCustomControls(contentEl);
         bindModelsProviderListEvents(saveCfg, contentEl);
         if (modalCardEl) modalCardEl.scrollTop = prevScrollTop;
       }
@@ -587,21 +587,23 @@ export const ADMIN_UI_CAP_MODELS_PAGE_JS = `
       }).join('');
 
       var catalogTilesHtml = filteredCatalog.map(function (item) {
-        var matchedProv = providers.find(function (p) {
-          if (p.id === ('prov-' + item.id) || p.id === item.id) return true;
-          if (item.baseUrl && p.baseUrl && p.baseUrl.replace(/\\/+$/, '').toLowerCase() === item.baseUrl.replace(/\\/+$/, '').toLowerCase()) return true;
-          return false;
-        });
+        if (item.variantOf && filteredCatalog.some(function (other) { return other.id === item.variantOf; })) return '';
+        var variants = providerPresetVariants(item);
+        var matchedProv = variants.some(function (variant) { return connectedPresetProvider(variant, providers); });
         var label = t(item.nameZh || item.name, item.name);
+        var tileTitle = variants.length > 1
+          ? variants.map(function (v) { return t(v.nameZh || v.name, v.name); }).join(' / ')
+          : item.baseUrl || label;
         var tagHtml = matchedProv
           ? '<span class="mq-dot-on"></span>'
           : (!item.requiresKey
               ? '<span class="mq-free-tag">' + esc(t('免 Key', 'No Key')) + '</span>'
               : (item.freeTier ? '<span class="mq-free-tag">' + esc(t('免费', 'Free')) + '</span>' : ''));
         return (
-          '<button type="button" class="mq-sub-tile" data-quick-provider="' + esc(item.id) + '" title="' + esc(item.baseUrl || label) + '">' +
+          '<button type="button" class="mq-sub-tile" data-quick-provider="' + esc(item.id) + '" title="' + esc(tileTitle) + '">' +
           renderProviderIcon(item.iconKey || item.id, 17, item.iconSvg || '') +
           '<span class="mq-sub-tile-name">' + esc(label) + '</span>' +
+          (variants.length > 1 ? '<span class="badge">' + variants.length + '</span>' : '') +
           tagHtml +
           '</button>'
         );
@@ -829,7 +831,7 @@ export const ADMIN_UI_CAP_MODELS_PAGE_JS = `
             (envForced ? ' <span class="badge">' + esc(t('环境变量强制覆盖', 'Forced by env')) + '</span>' : '') +
             '<div style="font-size:12px;color:var(--text-muted);margin-top:2px">' + esc(t('自适应模式（推荐）：日常短任务零额外开销直出，重活期间支持并发 Fork 与长命令自动后台升格，冷窗期零费用微压缩。也可按单个 Bot 在详情页单独覆盖。', 'Adaptive mode (recommended): zero extra token tax on everyday short tasks, parallel Fork and auto-background shell promotion when busy, and zero-LLM cold-window micro-compaction. Individual bots can override this in Bot Detail.')) + '</div></div>' +
             '<div class="row" style="gap:10px;align-items:center">' +
-            '<select id="executionModeSelect" class="input" style="min-width:210px;height:34px;font-size:12.5px"' + (envForced ? ' disabled' : '') + '>' +
+            '<select id="executionModeSelect" class="select" data-select-compact="1" style="min-width:210px"' + (envForced ? ' disabled' : '') + '>' +
             '<option value="adaptive"' + (execMode === 'adaptive' ? ' selected' : '') + '>' + esc(t('自适应模式（推荐）', 'Adaptive (Recommended)')) + '</option>' +
             '<option value="single"' + (execMode === 'single' ? ' selected' : '') + '>' + esc(t('单脑模式（串行单循环）', 'Single-Brain (Strict Serial)')) + '</option>' +
             '</select>' +
@@ -880,11 +882,11 @@ export const ADMIN_UI_CAP_MODELS_PAGE_JS = `
             editorHtml =
               '<div style="border-top:1px solid var(--border);padding:14px 18px">' +
               '<div class="row" style="gap:10px;flex-wrap:wrap;justify-content:space-between;align-items:center;margin-bottom:10px">' +
-              '<select id="promptRoleSelect" class="input" style="min-width:220px;height:32px;font-size:12.5px">' + roleOpts + '</select>' +
+              '<select id="promptRoleSelect" class="select" data-select-compact="1" style="min-width:220px">' + roleOpts + '</select>' +
               '<span style="font-size:12px;color:var(--text-muted)">' + revInfo + '</span>' +
               '</div>' +
               warnHtml +
-              '<textarea id="promptEditorTextarea" class="input" rows="16" style="width:100%;font-family:var(--mono,ui-monospace,monospace);font-size:12px;line-height:1.45;resize:vertical;min-height:240px">' + esc(contentVal) + '</textarea>' +
+              '<textarea id="promptEditorTextarea" class="textarea mono" rows="16" style="width:100%;font-size:12px;line-height:1.45;min-height:240px">' + esc(contentVal) + '</textarea>' +
               '<div class="row" style="gap:8px;flex-wrap:wrap;justify-content:space-between;margin-top:10px">' +
               '<div class="row" style="gap:8px;flex-wrap:wrap">' +
               '<button type="button" class="btn btn-secondary btn-sm" id="applyZhPresetBtn">' + esc(t('填入中文预设', 'Load Chinese Preset')) + '</button>' +
@@ -902,7 +904,7 @@ export const ADMIN_UI_CAP_MODELS_PAGE_JS = `
             '<div style="flex:1;min-width:240px"><strong style="font-size:14px">' + esc(t('系统基础提示词', 'Base System Prompts')) + '</strong>' + badges +
             '<div style="font-size:12px;color:var(--text-muted);margin-top:2px">' + esc(t('支持切换官方精简中/英文预设或自定义覆盖，覆盖按角色稳定保存，版本升级不丢失。', 'Switch between compact English and Simplified Chinese official presets or customize per role; overrides survive upgrades.')) + '</div></div>' +
             '<div class="row" style="gap:10px;align-items:center">' +
-            '<select id="promptLocaleSelect" class="input" style="min-width:210px;height:34px;font-size:12.5px">' +
+            '<select id="promptLocaleSelect" class="select" data-select-compact="1" style="min-width:210px">' +
             '<option value="en"' + (pLocale === 'en' ? ' selected' : '') + '>' + esc(t('英文（默认精简版）', 'English (Compact Default)')) + '</option>' +
             '<option value="zh"' + (pLocale === 'zh' ? ' selected' : '') + '>' + esc(t('简体中文（官方精简版）', 'Simplified Chinese (Compact)')) + '</option>' +
             '</select>' +
@@ -929,14 +931,14 @@ export const ADMIN_UI_CAP_MODELS_PAGE_JS = `
             models.forEach(function (m) {
               if (m && m.modality === 'decision' && !dlSeen[m.id]) {
                 dlSeen[m.id] = true;
-                dlOpts.push('<option value="' + esc(pid + '/' + m.id) + '">' + esc((m.displayName || m.id) + ' (decision)') + '</option>');
+                dlOpts.push({ value: pid + '/' + m.id, label: (m.displayName || m.id) + ' (decision)' });
               }
             });
           });
           allProfs.forEach(function (pr) {
             if (!dlSeen[pr.id]) {
               dlSeen[pr.id] = true;
-              dlOpts.push('<option value="' + esc(pr.id) + '">' + esc(pr.name + ' (' + pr.model + ')') + '</option>');
+              dlOpts.push({ value: pr.id, label: pr.name + ' (' + pr.model + ')' });
             }
           });
           var tierDefs = [
@@ -963,15 +965,14 @@ export const ADMIN_UI_CAP_MODELS_PAGE_JS = `
             '<div class="row" style="padding:14px 18px;border-bottom:1px solid var(--border-subtle);justify-content:space-between;gap:12px;flex-wrap:wrap">' +
             '<div><strong style="font-size:14px">' + esc(t('工作子线程智能选模', 'Worker Sub-Thread Adaptive Routing')) + '</strong><div style="font-size:12px;color:var(--text-muted);margin-top:2px">' + esc(t('主对话线程保持模型固定以保护 KV 缓存与人格稳定性；仅在派发后台或委派子线程时调用可选决策模型（如 JEV）选择合适模型档位（超时或失败自动回退默认路由）', 'Keeps the main conversation thread pinned for KV cache and persona stability; selects a model tier when launching background/delegated workers via an optional decision model such as JEV (fail-safe fallback to default route)')) + '</div></div>' +
             '<div class="row" style="gap:10px;align-items:center">' +
-            '<label class="row" style="gap:7px;font-size:12.5px;cursor:pointer"><input type="checkbox" id="adaptiveRoutingEnabled"' + (arEnabled ? ' checked' : '') + ' /><span>' + esc(t('启用', 'Enabled')) + '</span></label>' +
+            switchRowHtml('adaptiveRoutingEnabled', arEnabled, esc(t('启用', 'Enabled')), '', { inline: true }) +
             '<button type="button" class="btn btn-secondary btn-sm" id="saveAdaptiveRoutingBtn">' + esc(t('保存', 'Save')) + '</button>' +
             '</div>' +
             '</div>' +
             '<div style="padding:14px 18px;display:flex;flex-direction:column;gap:10px">' +
             '<div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">' +
             '<span style="min-width:86px;font-size:12.5px;font-weight:600;color:var(--text-secondary)">' + esc(t('分类模型', 'Classifier')) + '</span>' +
-            '<input class="input mono" id="adaptiveClassifierModel" list="adaptiveClassifierList" style="flex:1;min-width:220px;height:32px;font-size:12px" placeholder="' + esc(t('如 gemini-decision-1 或 profileId / providerId/modelId', 'e.g. gemini-decision-1, profileId, or providerId/modelId')) + '" value="' + esc(arModel) + '" />' +
-            '<datalist id="adaptiveClassifierList">' + dlOpts.join('') + '</datalist>' +
+            '<input class="input mono" id="adaptiveClassifierModel" data-rok-combo="1" data-rok-combo-options="' + esc(JSON.stringify(dlOpts)) + '" style="flex:1;min-width:220px;height:32px;font-size:12px" placeholder="' + esc(t('如 gemini-decision-1 或 profileId / providerId/modelId', 'e.g. gemini-decision-1, profileId, or providerId/modelId')) + '" value="' + esc(arModel) + '" />' +
             '</div>' +
             tierRowsHtml +
             '</div>' +

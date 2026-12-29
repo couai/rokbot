@@ -139,6 +139,16 @@ export class SummarizationOrchestrator {
   private readonly cachedByAgent = new Map<string, BackgroundSummaryCandidate>();
   private readonly inFlightByAgent = new Map<string, { prefixHash: string; controller: AbortController }>();
 
+  constructor(private readonly isGroup?: (agentId: string) => boolean) {}
+
+  private formatTranscript(agentId: string, entries: SummarizableEntry[]): string {
+    // A room checkpoint goes to every member, including members without
+    // access to the original speaker's tools. Legacy rows have no owner.
+    return formatEntriesForSummary(this.isGroup?.(agentId)
+      ? entries.filter(e => e.kind !== 'tool-call' && e.kind !== 'tool-result')
+      : entries);
+  }
+
   computePrefixHash(entries: SummarizableEntry[]): string {
     return computeEntriesPrefixHash(entries);
   }
@@ -172,7 +182,7 @@ export class SummarizationOrchestrator {
       this.inFlightByAgent.delete(params.agentId);
     }
 
-    const transcriptText = formatEntriesForSummary(params.entries);
+    const transcriptText = this.formatTranscript(params.agentId, params.entries);
     if (!transcriptText) return false;
 
     const controller = new AbortController();
@@ -259,7 +269,7 @@ export class SummarizationOrchestrator {
     }
 
     if (params.useLlm && params.streamSummaryFn && params.entries.length > 0) {
-      const transcriptText = formatEntriesForSummary(params.entries);
+      const transcriptText = this.formatTranscript(params.agentId, params.entries);
       if (transcriptText) {
         try {
           const timeoutSignal = AbortSignal.timeout(params.timeoutMs ?? DEFAULT_SUMMARY_TIMEOUT_MS);

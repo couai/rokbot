@@ -1,0 +1,140 @@
+import { oauthEntry } from './oauth-entry.js';
+import type { CatalogEntry } from './types.js';
+
+export const DEVELOPMENT_ENTRIES: CatalogEntry[] = [
+  oauthEntry(
+    'github',
+    'GitHub',
+    'dev',
+    'Search repositories, inspect pull requests, issues, and CI runs.',
+    ['repo', 'read:user'],
+    [
+      { name: 'github_list_repos', description: 'List repositories for the connected GitHub account', readOnly: true, params: { per_page: { type: 'number' } } },
+      { name: 'github_list_issues', description: 'List issues in a GitHub repository', readOnly: true, params: { repo: { type: 'string' }, state: { type: 'string' } } },
+      { name: 'github_create_issue', description: 'Create a GitHub issue', params: { repo: { type: 'string' }, title: { type: 'string' }, body: { type: 'string' } } },
+    ],
+    {
+      featured: true,
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://api.githubcopilot.com/mcp/',
+      supportsDcr: true,
+      composioToolkit: 'github',
+      oauthProvider: {
+        authorizeUrl: 'https://github.com/login/oauth/authorize',
+        tokenUrl: 'https://github.com/login/oauth/access_token',
+        scopes: ['repo', 'read:user'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        docsUrl: 'https://github.com/settings/developers',
+      },
+      authFields: [
+        { key: 'token', label: 'Personal Access Token (PAT)', labelZh: '个人访问令牌 (PAT)', type: 'password', placeholder: 'ghp_... / github_pat_...', required: true },
+      ],
+      tokenGuideUrl: 'https://github.com/settings/tokens',
+    },
+  ),
+  oauthEntry(
+    'linear',
+    'Linear',
+    'dev',
+    'Browse Linear teams, issues, and update issue status.',
+    ['read', 'write'],
+    [
+      { name: 'linear_search_issues', description: 'Search Linear issues', readOnly: true },
+      { name: 'linear_create_issue', description: 'Create a Linear issue' },
+    ],
+    {
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://mcp.linear.app/mcp',
+      supportsDcr: true,
+      composioToolkit: 'linear',
+      oauthProvider: {
+        authorizeUrl: 'https://linear.app/oauth/authorize',
+        tokenUrl: 'https://api.linear.app/oauth/token',
+        scopes: ['read', 'write'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        docsUrl: 'https://linear.app/settings/api',
+      },
+      authFields: [
+        { key: 'token', label: 'Linear API Key', labelZh: 'Linear API Key', type: 'password', placeholder: 'lin_api_...', required: true },
+      ],
+      tokenGuideUrl: 'https://linear.app/settings/api',
+    },
+  ),
+  oauthEntry(
+    'jira',
+    'Jira',
+    'dev',
+    'Query Jira projects, sprints, and issues.',
+    ['read:jira-work', 'write:jira-work', 'offline_access'],
+    [{ name: 'jira_search_issues', description: 'Search Jira issues with JQL', readOnly: true }],
+    {
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://mcp.atlassian.com/v2/mcp',
+      supportsDcr: true,
+      composioToolkit: 'jira',
+      oauthProvider: {
+        authorizeUrl: 'https://auth.atlassian.com/authorize',
+        tokenUrl: 'https://auth.atlassian.com/oauth/token',
+        scopes: ['read:jira-work', 'write:jira-work', 'offline_access'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        extraAuthParams: { audience: 'api.atlassian.com', prompt: 'consent' },
+        docsUrl: 'https://developer.atlassian.com/console/myapps/',
+      },
+    },
+  ),
+  oauthEntry(
+    'sentry',
+    'Sentry',
+    'dev',
+    'Inspect Sentry error issues, stack traces, and release health.',
+    ['event:read', 'project:read'],
+    [{ name: 'sentry_list_issues', description: 'List recent Sentry issues', readOnly: true }],
+    {
+      authType: 'oauth',
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://mcp.sentry.dev/mcp',
+      supportsDcr: true,
+      composioToolkit: 'sentry',
+      authFields: [
+        { key: 'token', label: 'Auth Token', labelZh: 'Sentry Auth Token', type: 'password', placeholder: 'sntrys_...', required: true },
+      ],
+      tokenGuideUrl: 'https://sentry.io/settings/account/api/auth-tokens/',
+    },
+  ),
+  oauthEntry(
+    'cloudflare',
+    'Cloudflare',
+    'dev',
+    'Inspect Cloudflare Workers, docs, DNS, and edge deployments via MCP.',
+    ['account:read'],
+    [{ name: 'cloudflare_docs_search', description: 'Search Cloudflare documentation', readOnly: true }],
+    {
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://docs.mcp.cloudflare.com/mcp',
+      supportsDcr: true,
+      composioToolkit: 'cloudflare',
+      authFields: [
+        { key: 'token', label: 'API Token', labelZh: 'Cloudflare API Token', type: 'password', placeholder: 'cfut_...' },
+      ],
+      tokenGuideUrl: 'https://dash.cloudflare.com/profile/api-tokens',
+    },
+  ),
+  oauthEntry(
+    'vercel',
+    'Vercel',
+    'dev',
+    'Inspect Vercel projects, deployments, logs, and previews via official MCP.',
+    ['read'],
+    [{ name: 'vercel_list_deployments', description: 'List Vercel deployments', readOnly: true }],
+    {
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://mcp.vercel.com',
+      supportsDcr: true,
+      composioToolkit: 'vercel',
+      authFields: [
+        { key: 'token', label: 'Access Token', labelZh: 'Vercel Access Token', type: 'password', placeholder: 'vercel_...' },
+      ],
+      tokenGuideUrl: 'https://vercel.com/account/tokens',
+    },
+  ),
+];

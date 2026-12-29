@@ -1,6 +1,6 @@
 import type { FetchLike } from '../../kernel/providers/types.js';
 import { fetchWithTransientRetry } from '../../util/fetch-retry.js';
-import { detectMediaProviderKind, getMediaProviderDescriptor } from '../media-provider-registry.js';
+import { deriveMediaEndpointForProvider, detectMediaProviderKind, getMediaProviderDescriptor } from '../media-provider-registry.js';
 import {
   getExternalOAuthResolver,
   isUnreachableLocalSidecarUrl,
@@ -67,6 +67,7 @@ export async function generateMediaVideoDirect(opts: {
     provider.adapter ||
     getMediaProviderDescriptor(detectMediaProviderKind(base, undefined, provider.id))?.videoGen?.adapter ||
     'openai-videos';
+  const isSeedance = effectiveVideoAdapter === 'seedance';
   const isOpenRouter = effectiveVideoAdapter === 'openrouter-videos';
   const extraVidHeaders = isOpenRouter
     ? (getMediaProviderDescriptor('openrouter')?.videoGen?.extraHeaders ?? {
@@ -74,7 +75,9 @@ export async function generateMediaVideoDirect(opts: {
         'X-Title': 'RokBot',
       })
     : {};
-  const endpoint = /\/videos$/i.test(base) ? base : `${base}/videos`;
+  const endpoint = isSeedance
+    ? deriveMediaEndpointForProvider('videoGen', 'volcengine-agent-plan', base).endpoint
+    : /\/videos$/i.test(base) ? base : `${base}/videos`;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
@@ -85,14 +88,20 @@ export async function generateMediaVideoDirect(opts: {
 
   const payload: Record<string, unknown> = {
     model: opts.model,
-    prompt: opts.prompt.trim(),
+    ...(isSeedance
+      ? { content: [{ type: 'text', text: opts.prompt.trim() }] }
+      : { prompt: opts.prompt.trim() }),
     ...(opts.duration && opts.duration > 0 ? { duration: opts.duration } : {}),
     ...(opts.resolution ? { resolution: opts.resolution } : {}),
-    ...(opts.aspectRatio ? { aspect_ratio: opts.aspectRatio } : {}),
+    ...(opts.aspectRatio ? { [isSeedance ? 'ratio' : 'aspect_ratio']: opts.aspectRatio } : {}),
     ...(typeof opts.generateAudio === 'boolean' ? { generate_audio: opts.generateAudio } : {}),
   };
 
   const extractVideoUrl = (j: Record<string, unknown>): string | undefined => {
+    if (isSeedance) {
+      const content = j.content as { video_url?: unknown } | undefined;
+      return typeof content?.video_url === 'string' ? content.video_url.trim() || undefined : undefined;
+    }
     const unsigned = Array.isArray(j.unsigned_urls) ? j.unsigned_urls : [];
     const urls = Array.isArray(j.urls) ? j.urls : [];
     const data = Array.isArray(j.data) ? (j.data as Array<{ url?: unknown }>) : [];
@@ -106,6 +115,17 @@ export async function generateMediaVideoDirect(opts: {
       '';
     return cand || undefined;
   };
+
+  function jobError(job: Record<string, unknown>, status: string, videoUrl?: string): string | undefined {
+    if (['failed', 'error', 'cancelled', 'canceled', 'expired'].includes(status) || (isSeedance && job.error)) {
+      const error = job.error as { message?: string; code?: string } | string | undefined;
+      return (typeof error === 'string' ? error : error?.message || error?.code) || 'Video generation ' + status;
+    }
+    if (isSeedance && !videoUrl && ['completed', 'succeeded'].includes(status)) {
+      return 'Seedance task completed without content.video_url';
+    }
+    return undefined;
+  }
 
   try {
     const resp = await fetchWithTransientRetry(
@@ -129,11 +149,15 @@ export async function generateMediaVideoDirect(opts: {
     }
     const initial = (await resp.json()) as Record<string, unknown>;
     const jobId = typeof initial.id === 'string' && initial.id.trim() ? initial.id.trim() : undefined;
-    let status = typeof initial.status === 'string' ? initial.status.trim().toLowerCase() : 'completed';
+    // Seedance acknowledges a new asynchronous task with just its ID.
+    let status = typeof initial.status === 'string' ? initial.status.trim().toLowerCase() : isSeedance ? 'queued' : 'completed';
     const pollingUrl =
-      (typeof initial.polling_url === 'string' && initial.polling_url.trim()) ||
+      (!isSeedance && typeof initial.polling_url === 'string' && initial.polling_url.trim()) ||
       (jobId ? `${endpoint}/${encodeURIComponent(jobId)}` : undefined);
     let videoUrl = extractVideoUrl(initial);
+    const initialError = jobError(initial, status, videoUrl);
+    if (initialError) return { ok: false, error: initialError };
+    if (isSeedance && !jobId && !videoUrl) return { ok: false, error: 'Seedance response missing task ID' };
 
     if (videoUrl || status === 'completed' || status === 'succeeded') {
       return {
@@ -144,13 +168,6 @@ export async function generateMediaVideoDirect(opts: {
         ...(pollingUrl ? { pollingUrl } : {}),
         model: opts.model,
         providerId: provider.id,
-      };
-    }
-
-    if (status === 'failed' || status === 'error') {
-      return {
-        ok: false,
-        error: String(initial.error ?? 'Video generation job failed'),
       };
     }
 
@@ -195,6 +212,8 @@ export async function generateMediaVideoDirect(opts: {
       const pj = (await pollResp.json()) as Record<string, unknown>;
       status = typeof pj.status === 'string' ? pj.status.trim().toLowerCase() : status;
       videoUrl = extractVideoUrl(pj);
+      const pollError = jobError(pj, status, videoUrl);
+      if (pollError) return { ok: false, error: pollError };
       if (videoUrl || status === 'completed' || status === 'succeeded') {
         return {
           ok: true,
@@ -204,12 +223,6 @@ export async function generateMediaVideoDirect(opts: {
           ...(pollingUrl ? { pollingUrl } : {}),
           model: opts.model,
           providerId: provider.id,
-        };
-      }
-      if (status === 'failed' || status === 'error' || status === 'cancelled') {
-        return {
-          ok: false,
-          error: String(pj.error ?? `Video generation ${status}`),
         };
       }
     }
@@ -276,14 +289,15 @@ export async function generateMediaVideoWithResult(
   for (const model of ordered) {
     const provider = providersById.get(model.providerId);
     if (!provider) continue;
+    const defaults = provider.adapter === 'seedance' ? model.parameters : undefined;
     const res = await generateMediaVideoDirect({
       provider,
       model: model.model,
       prompt: opts.prompt,
-      duration: opts.duration,
-      resolution: opts.resolution,
-      aspectRatio: opts.aspectRatio,
-      generateAudio: opts.generateAudio,
+      duration: opts.duration ?? (typeof defaults?.duration === 'number' ? defaults.duration : undefined),
+      resolution: opts.resolution ?? (typeof defaults?.resolution === 'string' ? defaults.resolution : undefined),
+      aspectRatio: opts.aspectRatio ?? (typeof defaults?.aspectRatio === 'string' ? defaults.aspectRatio : undefined),
+      generateAudio: opts.generateAudio ?? (typeof defaults?.generateAudio === 'boolean' ? defaults.generateAudio : undefined),
       waitForCompletion: opts.waitForCompletion,
       signal: opts.signal,
       fetchImpl: opts.fetchImpl,

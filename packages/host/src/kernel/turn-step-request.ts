@@ -108,7 +108,7 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
   const partitionedTools = partitionDeferredTools(
     allPermittedTools,
     activatedSet,
-    deps.history.getDeferredPartitionOptions(convId, speaker, false),
+    deps.history.getDeferredPartitionOptions(convId, speaker, false, userId),
   );
   const frontdeskResolved = dualBrainEnabled
     ? deps.history.resolveDualBrainFrontdeskTools(
@@ -118,9 +118,9 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
       )
     : null;
   const offeredTools = frontdeskResolved ? frontdeskResolved.offeredTools : partitionedTools.activeTools;
-  const hasDeferredTools = frontdeskResolved
+  const hasDeferredTools = offeredTools.some(t => t.name === 'ToolSearch' && (!t.source || t.source === 'builtin')) && (frontdeskResolved
     ? frontdeskResolved.onDemandCatalog.length > 0
-    : partitionedTools.deferredActive;
+    : partitionedTools.deferredActive);
   // Permitted direct calls do not change the schema. Only ToolSearch
   // explicitly activates additional schemas after permission filtering.
   const offeredToolNames = frontdeskResolved
@@ -128,6 +128,7 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
     : new Set(allPermittedTools.map((t) => t.name));
   const stepTools = createStepTools(deps.tools, {
     speaker, userId, convId, requestId, author, dualBrainEnabled, offeredTools, offeredToolNames, stepSignal,
+    modelSupportsVision: visionKey,
   });
   const activeApiFormat = activeCandidate?.provider?.apiFormat ?? activeCandidate?.providerConfig?.apiFormat ?? '';
   const activeScope = `${activeCandidate?.providerId ?? initialCandidate.providerId}\n${activeCandidate?.model ?? initialCandidate.model}`;

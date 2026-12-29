@@ -21,6 +21,7 @@ export function clearTtsStreamFormatCache(): void {
 }
 
 function getPreferredStreamFormats(params: ResolvedTtsRequestParams): TtsStreamFormat[] {
+  if (params.isVolcengine) return ['pcm'];
   if (params.isElevenLabs) return ['mp3'];
   const cached = providerStreamFormatCache.get(params.providerKey);
   if (params.isOpenRouterTts) {

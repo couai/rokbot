@@ -1,6 +1,8 @@
 import type { BenchCaseSpec, BenchSuite } from '../types.js';
 import { ARCHITECTURE_STRESS_CASES } from './architecture-stress.js';
 import { CUA_EFFICIENCY_CASES } from './cua-efficiency.js';
+import { EXPANDED_BATCH1_CASES } from './expanded-scenarios-b1.js';
+import { EXPANDED_BATCH2_CASES } from './expanded-scenarios-b2.js';
 import { INTERJECTION_DUAL_BRAIN_CASES } from './interjection-dual-brain.js';
 import { PRODUCT_POLISH_CASES } from './product-polish.js';
 import { RELIABILITY_CASES } from './reliability.js';
@@ -15,6 +17,8 @@ export const ALL_BENCH_CASES: readonly BenchCaseSpec[] = [
   ...RELIABILITY_CASES,
   ...ARCHITECTURE_STRESS_CASES,
   ...CUA_EFFICIENCY_CASES,
+  ...EXPANDED_BATCH1_CASES,
+  ...EXPANDED_BATCH2_CASES,
 ];
 
 export function selectBenchCases(opts: {

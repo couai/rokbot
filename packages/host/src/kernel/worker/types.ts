@@ -1,0 +1,90 @@
+import type { ConnectorsManager } from '../../connectors/manager.js';
+import type { HostDatabase } from '../../storage/db.js';
+import type { ApprovalCoordinator } from '../approval-coordinator.js';
+import type { AutoReviewCacheEntry } from '../auto-review.js';
+import type { ChatHistory, ResolvePromptBoxEnv } from '../chat-history.js';
+import type { ContextObservations } from '../context-observations.js';
+import type { SentPrefixState, ContextPlan } from '../context-planner.js';
+import type {
+  ContextCacheTracker, SubagentRecord, SubagentRuntime, SummarizationOrchestrator,
+  ToolExecutionJournal, ToolSpillStore, WorkingStateProjector, WorktreeInfo,
+} from '../engine/index.js';
+import type { PromptAssembler, PromptRole } from '../prompt-assembler.js';
+import type { ChatMessage } from '../providers/types.js';
+import type { ModelRouter } from '../router.js';
+import type { SummaryStreams } from '../summary-streams.js';
+import type { ToolResultPublisher } from '../tool-results.js';
+import type { ToolRunner } from '../tools.js';
+import type { TurnAttachments } from '../turn-attachments.js';
+import type { PendingWorkLedger } from '../turn-continuity.js';
+import type { WorkerActivity, VoiceActivity } from '../worker-activity.js';
+
+export interface WorkerLoopDeps {
+  db: HostDatabase;
+  router: ModelRouter;
+  connectors: ConnectorsManager | undefined;
+  observations: ContextObservations;
+  workerActivity: WorkerActivity;
+  voiceActivity: VoiceActivity;
+  prompts: PromptAssembler;
+  tools: ToolRunner;
+  pendingWorkLedger: PendingWorkLedger;
+  toolJournal: ToolExecutionJournal;
+  subagents: SubagentRuntime;
+  summarizer: SummarizationOrchestrator;
+  contextCacheTracker: ContextCacheTracker;
+  toolSpills: ToolSpillStore;
+  workingState: WorkingStateProjector;
+  autoReviewCache: Map<string, AutoReviewCacheEntry>;
+  isDemoLlmMode: () => boolean;
+  isDualBrainFrontdeskEnabled: (userId: string, agentId?: string) => boolean;
+  getSentPrefixState: (key: string) => SentPrefixState | null;
+  resolvePromptBoxEnv: ResolvePromptBoxEnv;
+  syncActiveProgress: (agentId: string, opts?: { publish?: boolean }) => void;
+  planRequestContext: (agentId: string, messages: ChatMessage[], previous: SentPrefixState | null,
+    maxContextTokens: number, signal: AbortSignal, scope: string, retentionMs: number, compactionSeq?: number) => Promise<ContextPlan>;
+  results: ToolResultPublisher;
+  turnAttachments: TurnAttachments;
+  history: ChatHistory;
+  summaries: SummaryStreams;
+  approvals: ApprovalCoordinator;
+}
+
+export interface WorkerParams {
+  parentAgentId: string;
+  conversationAgentId: string;
+  userId: string;
+  prompt: string;
+  subagentType: PromptRole;
+  maxSteps?: number;
+  background: boolean;
+  wakeParent?: boolean;
+  fork?: boolean;
+  worktree?: boolean;
+  bubbleApprovals?: boolean;
+  resumeSessionId?: string;
+  resumeOriginalPrompt?: string;
+  resumeMessages?: ChatMessage[];
+  existingWorktree?: WorktreeInfo;
+  pinnedModelOverride?: string;
+  maxTokenBudget?: number;
+  timeoutMs?: number;
+  origin?: 'chat' | 'voice';
+  voiceCallId?: string;
+  initialImages?: Array<{ mimeType: string; base64: string }>;
+}
+
+export interface WorkerHandle {
+  record: SubagentRecord;
+  promise: Promise<{
+    ok: boolean;
+    result: string;
+    error?: string;
+    subagentId: string;
+    tokensUsed?: number;
+    worktreePath?: string;
+    worktreeBranch?: string;
+    changedFiles?: string[];
+    diffStat?: string;
+  }>;
+}

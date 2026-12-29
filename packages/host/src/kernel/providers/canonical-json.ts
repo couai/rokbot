@@ -6,7 +6,8 @@ export function canonicalizeJson(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalizeJson);
   if (!value || typeof value !== 'object') return value;
   const src = value as Record<string, unknown>;
-  const sorted: Record<string, unknown> = {};
+  // Parsed schemas and arguments may have a literal "__proto__" property.
+  const sorted: Record<string, unknown> = Object.create(null);
   for (const key of Object.keys(src).sort()) {
     if (src[key] !== undefined) sorted[key] = canonicalizeJson(src[key]);
   }

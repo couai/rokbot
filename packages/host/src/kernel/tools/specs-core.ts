@@ -46,7 +46,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_read_files',
-    description: 'Read workspace UTF-8 files (1 MiB each). Large results spill.',
+    description: 'Batch UTF-8 workspace reads (1 MiB each). Large results spill.',
     parameters: {
       type: 'object',
       properties: {
@@ -57,7 +57,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_apply_edits',
-    description: 'Ordered workspace writes (content) or unique exact replacements (oldString, newString). Read first. Best-effort rollback.',
+    description: 'Mix creates/writes (content) and unique exact edits (oldString + newString). Repeat paths in order. Read existing files once. SHA optional, original whole file only. Best-effort rollback.',
     parameters: {
       type: 'object',
       properties: {
@@ -70,6 +70,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
               content: { type: 'string' },
               oldString: { type: 'string' },
               newString: { type: 'string' },
+              expectedSha256: { type: 'string' },
             },
             required: ['path'],
           },

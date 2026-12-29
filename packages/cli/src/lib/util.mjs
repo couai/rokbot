@@ -67,11 +67,25 @@ export function writePrivateFile(filePath, content) {
   return filePath;
 }
 
+function isUnixPathToken(match, offset, full) {
+  if (match.includes('+')) return false;
+  let start = offset;
+  while (start > 0 && /[A-Za-z0-9._/-]/.test(full[start - 1])) {
+    start -= 1;
+  }
+  const expanded = full.slice(start, offset + match.length);
+  if (!expanded.startsWith('/')) return false;
+  const segments = expanded.split('/').filter(Boolean);
+  return segments.length >= 2 && segments.every((seg) => seg.length < 48);
+}
+
 export function redactSecrets(raw) {
   return String(raw ?? '')
     .replace(/(nodekey|discokey|privkey|nlpub|tc)[:A-Za-z0-9_-]{20,}/gi, '$1:<redacted>')
     .replace(/(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._-]{16,})/gi, '<redacted>')
-    .replace(/[A-Za-z0-9+/_-]{48,}/g, '<redacted>');
+    .replace(/[A-Za-z0-9+/_-]{48,}/g, (match, offset, full) => (
+      isUnixPathToken(match, offset, full) ? match : '<redacted>'
+    ));
 }
 
 export function maskSecretValue(val) {
@@ -89,7 +103,10 @@ export function commandExists(cmd) {
 }
 
 export function capture(cmd, args = [], opts = {}) {
-  const res = spawnSync(cmd, args, {
+  const isWinBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(String(cmd));
+  const execCmd = isWinBatch ? (process.env.ComSpec || 'cmd.exe') : cmd;
+  const execArgs = isWinBatch ? ['/d', '/s', '/c', String(cmd), ...args] : args;
+  const res = spawnSync(execCmd, execArgs, {
     encoding: 'utf8',
     timeout: opts.timeout ?? 60_000,
     input: opts.input,

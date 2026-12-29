@@ -4,6 +4,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { clearHostGuiCapabilityCache } from '../src/box/host-os-drivers.js';
 import { TOOL_LOOKUP_CACHE_LIMIT } from '../src/kernel/tools/tool-lookup.js';
+import { CUA_DRIVER_BACKGROUND_PLAYBOOK, DESKTOP_CUA_PLAYBOOK } from '../src/kernel/prompt-assembler.js';
 import { DEMO_ONLY_TOOL_NAMES } from '../src/kernel/tools/types.js';
 import { formatDeferredToolCatalog, partitionDeferredTools, searchDeferredTools } from '../src/kernel/engine/deferred-tools.js';
 import { sortToolsDeterministically } from '../src/kernel/providers/canonical-json.js';
@@ -37,6 +38,144 @@ function setup(fetchImpl?: FetchLike) {
 }
 
 describe('ToolRunner resolved tool catalogs', () => {
+  it('scopes Host discovery to the live workspace while honoring explicit grants and mixed requests', async () => {
+    const { server, runner, tools, names, userId } = setup();
+    server.db.updateAgentFields('main', { executionMode: 'single' });
+    server.connectors.setBotToolPermissions('main', { defaultLevel: 'deny', tools: {
+      box_read_file: 'allow', box_edit_file: 'allow', box_grep: 'allow',
+    } });
+    const extra = ['DispatchWorkerTask', 'HostSystemInfo'];
+    const sessionTools = partitionDeferredTools(tools(), new Set(), {
+      executionMode: 'single', managedShell: true, isGroup: false,
+    }).activeTools;
+    const search = (names: string[]) => runner.execute('main', userId, 'ToolSearch', { names }, { sessionTools });
+    for (const name of extra) expect(names()).not.toContain(name);
+    const mixed = await search(['ToolSearch', 'box_grep', ...extra, 'ListPlugins']);
+    expect(mixed.output).toMatchObject({ activated: ['ListPlugins'], tools: [{ name: 'ListPlugins' }] });
+    expect([...(runner.getHooks().getActivatedDeferredToolsFn!('main'))]).toEqual([]);
+    server.db.updateAgentFields('main', { executionMode: 'adaptive' });
+    expect(names()).toEqual(expect.arrayContaining(extra));
+    server.db.updateAgentFields('main', { executionMode: 'single' });
+    server.connectors.setBotToolPermissions('main', { tools: { await_shell: 'allow' } });
+    expect(names()).toEqual(expect.arrayContaining(extra));
+    server.connectors.setBotToolPermissions('main', { tools: {
+      await_shell: 'deny', DispatchWorkerTask: 'allow', HostSystemInfo: 'ask',
+    } });
+    expect((await search(extra)).output).toMatchObject({ activated: extra });
+  });
+
+  it('respects connector groups, native vision and disabled discovery in the calling session', async () => {
+    const { server, runner, tools, userId } = setup();
+    server.connectors.installConnector({
+      id: 'files', name: 'Files', kind: 'mcp-http', url: 'https://example.invalid/mcp',
+      tools: ['cloud_list', 'analyze_image'].map(name => ({ name, description: name, inputSchema: { type: 'object' } })),
+    });
+    const sessionTools = partitionDeferredTools(tools(), new Set()).activeTools;
+    const search = (query: string, modelSupportsVision: boolean) =>
+      runner.execute('main', userId, 'ToolSearch', { query }, { sessionTools, modelSupportsVision });
+    expect((await search('Files', true)).output).toMatchObject({ activated: ['cloud_list'] });
+    expect((await search('analyze_image', true)).output).toMatchObject({ found: false, activated: [] });
+    expect((await search('analyze_image', false)).output).toMatchObject({ activated: ['analyze_image'] });
+    for (const query of ['box_grep', 'read', 'write', 'edit file']) {
+      const direct = await runner.execute('main', userId, 'ToolSearch', { query });
+      expect(direct.output, query).toMatchObject({ found: true, activated: [], tools: [] });
+    }
+    server.connectors.setBotToolPermissions('main', { tools: { ToolSearch: 'deny' } });
+    expect((await search('ListPlugins', false)).output).toMatchObject({ found: false, activated: [] });
+    expect([...runner.getHooks().getActivatedDeferredToolsFn!('main')]).toEqual([]);
+  });
+
+  it('keeps direct note calls schema-stable in single mode and appends only permitted discoveries', async () => {
+    const { server, userId, tools } = setup();
+    server.db.updateAgentFields('main', { executionMode: 'single' });
+    server.db.saveMemoryConfig({ enabled: false });
+    server.connectors.setBotToolPermissions('main', {
+      defaultLevel: 'deny', tools: { box_read_file: 'allow', box_read_files: 'allow', DeleteNote: 'deny' },
+    });
+    const requested = ['ListNotes', 'RecallMemory', 'DispatchWorkerTask'];
+    const candidate = server.router.resolveCandidates('main')[0]!;
+    const calls: string[][] = [];
+    const prompts: string[] = [];
+    let receipt = '';
+    vi.spyOn(server.router, 'streamWithFallback').mockImplementation(async function* (_, req) {
+      calls.push((req.tools ?? []).map(t => t.name));
+      prompts.push(String(req.messages[0]?.content));
+      if (calls.length === 1) {
+        yield { candidate, event: {
+          type: 'tool-call', call: { id: 'direct', name: 'ListNotes', arguments: {} },
+        } } as const;
+      } else if (calls.length === 2) {
+        receipt = String(req.messages.find(m => m.role === 'tool')?.content);
+        yield { candidate, event: {
+          type: 'tool-call', call: {
+            id: 'discover', name: 'ToolSearch', arguments: { names: [...requested, 'DeleteNote', 'computer_act'] },
+          },
+        } } as const;
+      } else {
+        yield { candidate, event: { type: 'text', delta: 'No notes found.' } } as const;
+      }
+      yield { candidate, event: { type: 'done', stopReason: 'stop' } } as const;
+    });
+    server.kernel.sendPrompt({ agentId: 'main', userId, prompt: 'List my notes.', clientNonce: 'notes' });
+    await server.kernel.drainAgent('main');
+    expect(calls).toHaveLength(3);
+    const permitted = tools().map(t => t.name);
+    expect(permitted).toEqual(expect.arrayContaining([...requested, 'ManageMemory', 'UpdateMemory', 'WriteNote']));
+    expect(calls[0]).toEqual(expect.arrayContaining(['ToolSearch', 'box_read_files', 'WriteNote', 'message_agent']));
+    const index = prompts[0]!.split('## Additional tools')[1]!;
+    for (const name of permitted.filter(name => !calls[0]!.includes(name))) {
+      expect(index).toContain(`\`${name}\``);
+    }
+    for (const name of [...requested, 'ManageMemory', 'UpdateMemory', 'GenerateVideo', 'CreateGroupChat']) {
+      expect(calls[0]).not.toContain(name);
+    }
+    expect(index).not.toContain('DeleteNote');
+    expect(receipt).toContain('"notes":[]');
+    expect(calls[1]).toEqual(calls[0]);
+    expect(calls[2]).toEqual([...calls[0]!, ...requested]);
+    expect(new Set(prompts).size).toBe(1);
+  });
+
+  it('matches desktop playbooks to permitted deferred native tools and live relay capabilities', () => {
+    const { server, userId } = setup();
+    const relay = vi.spyOn(server.cuaRelay, 'isComputerControlEnabled').mockReturnValue(true);
+    vi.spyOn(server.cuaRelay, 'hasCapability').mockReturnValue(true);
+    const assemble = vi.spyOn(server.kernel.prompts, 'assemble');
+    const inspect = (tools: Record<string, 'allow' | 'deny'>) => {
+      server.connectors.setBotToolPermissions('main', { defaultLevel: 'deny', tools });
+      server.kernel.inspectContext('main');
+      return assemble.mock.results.at(-1)!.value.prompt as string;
+    };
+    const denied = inspect({});
+    expect(denied).not.toContain(DESKTOP_CUA_PLAYBOOK);
+    expect(denied).not.toContain(CUA_DRIVER_BACKGROUND_PLAYBOOK);
+    const native = inspect({ computer_act: 'allow' });
+    expect(native).toContain(DESKTOP_CUA_PLAYBOOK);
+    expect(native).not.toContain(CUA_DRIVER_BACKGROUND_PLAYBOOK);
+    expect(inspect({ computer_driver: 'allow' })).toContain(CUA_DRIVER_BACKGROUND_PLAYBOOK);
+    relay.mockReturnValue(false);
+    const offline = inspect({ computer_driver: 'allow', computer_act: 'allow' });
+    expect(offline).not.toContain(DESKTOP_CUA_PLAYBOOK);
+    expect(offline).not.toContain(CUA_DRIVER_BACKGROUND_PLAYBOOK);
+    expect(server.kernel.tools.getToolsForAgent('main', { userId }).some(t => t.source === 'computer')).toBe(false);
+  });
+
+  it('selects one background launcher and keeps group and memory tools ready when relevant', () => {
+    const { tools } = setup();
+    const all = tools();
+    const select = (memoryEnabled: boolean, isGroup: boolean, executionMode: 'adaptive' | 'single' = 'adaptive') => partitionDeferredTools(
+      all, new Set(), { enabled: true, executionMode, memoryEnabled, isGroup },
+    ).activeTools.map(t => t.name);
+    const memory = ['RecallMemory', 'UpdateMemory', 'ManageMemory'];
+    const adaptive = select(true, false);
+    const single = select(false, false, 'single');
+    expect(adaptive).toEqual(expect.arrayContaining([...memory, 'DispatchWorkerTask', 'Task']));
+    expect(adaptive).not.toContain('spawn_subagent');
+    expect(single).toEqual(expect.arrayContaining(['spawn_subagent', 'Task']));
+    for (const name of [...memory, 'DispatchWorkerTask', 'ReadGroupChat']) expect(single).not.toContain(name);
+    expect(select(false, true)).toEqual(expect.arrayContaining(['ReadGroupChat', 'ManageGroupMembers']));
+  });
+
   it('pairs managed shell output with a permitted producer and keeps the initial schema compact', () => {
     const { server, tools } = setup();
     const active = () => partitionDeferredTools(
@@ -62,6 +201,22 @@ describe('ToolRunner resolved tool catalogs', () => {
     expect(matches('install plugins')).toContain('ManagePlugin');
     expect(matches('list plugin')).toContain('ListPlugins');
     expect(matches('ListPlugins')).toEqual(['ListPlugins']);
+  });
+
+  it('treats explicit tool lists as ordered lookups and distinguishes worker controls from shell jobs', () => {
+    const { server, tools } = setup();
+    const matches = (query: string) => searchDeferredTools(tools(), { query, limit: 12 }).map(t => t.name);
+    expect(matches('spawn_subagent,await_subagent')).toEqual(['spawn_subagent', 'await_subagent']);
+    expect(matches('select:await_subagent,spawn_subagent,await_subagent')).toEqual(['await_subagent', 'spawn_subagent']);
+    expect(matches('worker')).toContain('DispatchWorkerTask');
+    expect(matches('worker')).not.toContain('ReadBackgroundJob');
+    expect(matches('job')).toContain('ReadBackgroundJob');
+    expect(matches('test')).not.toContain('MessageWorker');
+    expect(matches('test')).not.toContain('ReactToMessage');
+    server.connectors.setBotToolPermissions('main', { tools: { spawn_subagent: 'deny', computer_window: 'deny' } });
+    expect(matches('shell').sort()).toEqual(['await_shell', 'box_exec']);
+    expect(matches('select:spawn_subagent')).toEqual([]);
+    expect(matches('spawn_subagent,await_subagent')).toEqual(['await_subagent']);
   });
 
   it('preserves a plan schema position across discoveries and removes only implicit activations on exit', async () => {
@@ -94,11 +249,56 @@ describe('ToolRunner resolved tool catalogs', () => {
     const sessionTools = partitionDeferredTools(tools(), active()).activeTools;
     const staged = await runner.execute('main', userId, 'ToolSearch', { query: 'TeamTasks' }, { sessionTools });
     expect(staged.output).toMatchObject({ activated: ['TeamTasks'] });
-    for (const query of ['run shell command', 'box_exec', 'box_exec shell run command', '']) {
+    for (const query of ['run shell command', 'box_exec', 'box_exec shell run command', 'shell', 'run', '']) {
       const result = await runner.execute('main', userId, 'ToolSearch', { query });
       expect(result.output, query).toMatchObject({ found: false, activated: [] });
     }
     expect([...active()]).toEqual([]);
+  });
+
+  it('isolates worker discoveries and preserves their order across code worker steps and resumes', async () => {
+    const { server, userId, runner } = setup();
+    server.db.updateAgentFields('main', { executionMode: 'single' });
+    server.connectors.setBotToolPermissions('main', {
+      defaultLevel: 'deny', tools: { box_read_file: 'allow', box_exec: 'deny', await_shell: 'deny' },
+    });
+    await runner.execute('main', userId, 'ToolSearch', { names: ['ReadBackgroundJob'] });
+    const candidate = server.router.resolveCandidates('main')[0]!;
+    const calls: string[][] = [];
+    const receipts: string[][] = [];
+    vi.spyOn(server.router, 'streamWithFallback').mockImplementation(async function* (_, req) {
+      calls.push((req.tools ?? []).map(t => t.name));
+      const receipt = req.messages.findLast(m => m.role === 'tool' && m.name === 'ToolSearch');
+      if (receipt) receipts.push(JSON.parse(receipt.content).activated);
+      if (calls.length <= 2) {
+        const names = calls.length === 1 ? ['Task', 'DispatchWorkerTask', 'spawn_subagent', 'RunRalphLoop']
+          : ['ReadBackgroundJob', 'spawn_subagent', 'WebFetch'];
+        yield { candidate, event: {
+          type: 'tool-call', call: { id: 'discover-' + calls.length, name: 'ToolSearch', arguments: { names } },
+        } } as const;
+      } else {
+        yield { candidate, event: { type: 'text', delta: 'Done.' } } as const;
+      }
+      yield { candidate, event: { type: 'done', stopReason: 'stop' } } as const;
+    });
+    const result = await server.kernel.runSubagent({
+      parentAgentId: 'main', conversationAgentId: 'main', userId,
+      prompt: 'Inspect the code and tests.', subagentType: 'generalPurpose', maxSteps: 4,
+    });
+    expect(result.ok).toBe(true);
+    expect(receipts).toEqual([[], ['ReadBackgroundJob', 'WebFetch']]);
+    expect(calls[0]).not.toContain('ReadBackgroundJob');
+    expect(calls[0]).not.toContain('WebFetch');
+    expect(calls[1]).toEqual(calls[0]);
+    expect(calls[2]).toEqual([...calls[0]!, 'ReadBackgroundJob', 'WebFetch']);
+    await runner.execute('main', userId, 'ToolSearch', { names: ['ListNotes'] });
+    const resumed = await server.kernel.messageSubagent({
+      parentAgentId: 'main', conversationAgentId: 'main', userId, subagentId: result.subagentId,
+      message: 'Continue.', origin: 'chat', awaitResult: true,
+    });
+    expect(resumed).toMatchObject({ ok: true, mode: 'resumed' });
+    expect(calls[3]).toEqual(calls[2]);
+    expect([...runner.getHooks().getActivatedDeferredToolsFn!('main')]).toEqual(['ReadBackgroundJob', 'ListNotes']);
   });
 
   it('keeps the initial Host wire under budget and only activates requested schemas', async () => {

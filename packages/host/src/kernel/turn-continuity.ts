@@ -767,6 +767,7 @@ export function recoverInterruptedRuns(
         const trEntry = db.appendTranscriptEntry(ag.id, {
           kind: 'tool-result',
           id: `tr-rec-${uuid().slice(0, 8)}`,
+          ...(e.groupSpeakerId ? { groupSpeakerId: e.groupSpeakerId } : {}),
           toolCallId,
           output: {
             ok: false,

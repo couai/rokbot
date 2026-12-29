@@ -316,8 +316,7 @@ ${ADMIN_UI_PAGES_OPS_JS}
       bindShellEvents();
       bindPageEvents();
     }
-    enhanceCustomSelects(root);
-    enhanceCustomFileInputs(root);
+    enhanceCustomControls(root);
     if (state.authenticated && !state.setupWizardActive) {
       if (samePage) {
         var sbAfter = root.querySelector('.sidebar-nav');

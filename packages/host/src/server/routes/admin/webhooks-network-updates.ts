@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { parseAcceptLanguageHeader } from '@rokbot/protocol';
 import { deliverOutboundWebhook } from '../../../kernel/kernel.js';
-import { HttpError, notFound, readJson, sendJson } from '../../../util/http.js';
+import { forbidden, HttpError, notFound, readJson, sendJson } from '../../../util/http.js';
 import { newToken, uuid } from '../../../util/ids.js';
 import { HOST_BOOT_ID, HOST_VERSION } from '../../rpc.js';
 import type { AdminRouteContext } from './context.js';
@@ -496,6 +496,34 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
       ...overview,
       box,
     });
+    return true;
+  }
+
+  if (sub === '/host/restart' && method === 'POST') {
+    if (auth.user.role !== 'admin') throw forbidden('admin role required to restart Host');
+    const requestRestart = deps.requestHostRestart;
+    if (!requestRestart || deps.canRestartHost?.() === false) {
+      throw new HttpError(503, 'host restart is not available in this runtime');
+    }
+    deps.db.recordSecurityAudit({
+      eventType: 'host_restart_requested',
+      actorUserId: auth.user.id,
+      targetId: 'host',
+      remoteIp: req.socket.remoteAddress ?? '127.0.0.1',
+      outcome: 'allowed',
+    });
+    // Send the response first; schedule the restart only once it has been written
+    // so the audit row and the HTTP 200 are not racing with server shutdown.
+    res.once('finish', () => {
+      setTimeout(() => {
+        try {
+          requestRestart();
+        } catch (err) {
+          console.error('[rokbot-host] restart request failed:', err);
+        }
+      }, 0);
+    });
+    sendJson(res, 200, { ok: true, restarting: true, bootId: deps.bootId ?? HOST_BOOT_ID });
     return true;
   }
 

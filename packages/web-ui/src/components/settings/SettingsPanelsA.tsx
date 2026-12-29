@@ -4176,11 +4176,14 @@ const MicrophoneSettingsSection: React.FC<{ lang: Lang }> = ({ lang }) => {
   const [testGain, setTestGain] = useState(1.0);
   const [testError, setTestError] = useState<string | null>(null);
   const testCleanupRef = useRef<(() => void) | null>(null);
+  const testSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const micPrefRef = useRef<MicPreferences>(micPref);
   const agcRef = useRef<SoftwareMicAgc | null>(null);
 
   const refreshDevices = async () => {
     const list = await listAudioInputDevices();
+    if (!mountedRef.current) return;
     setDevices(list);
   };
 
@@ -4193,6 +4196,7 @@ const MicrophoneSettingsSection: React.FC<{ lang: Lang }> = ({ lang }) => {
   }, [micPref]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void refreshDevices();
     const unsub = subscribeMicPreferences((next) => {
       micPrefRef.current = next;
@@ -4206,6 +4210,8 @@ const MicrophoneSettingsSection: React.FC<{ lang: Lang }> = ({ lang }) => {
       md.addEventListener('devicechange', onChange);
     }
     return () => {
+      mountedRef.current = false;
+      testSeqRef.current += 1;
       unsub();
       if (md && typeof md.removeEventListener === 'function') {
         md.removeEventListener('devicechange', onChange);
@@ -4216,6 +4222,7 @@ const MicrophoneSettingsSection: React.FC<{ lang: Lang }> = ({ lang }) => {
   }, []);
 
   const stopMicTest = () => {
+    testSeqRef.current += 1;
     testCleanupRef.current?.();
     testCleanupRef.current = null;
     agcRef.current = null;
@@ -4227,6 +4234,7 @@ const MicrophoneSettingsSection: React.FC<{ lang: Lang }> = ({ lang }) => {
 
   const startMicTest = async () => {
     stopMicTest();
+    const seq = (testSeqRef.current += 1);
     setTestError(null);
     let stream: MediaStream | null = null;
     let audioCtx: AudioContext | null = null;
@@ -4250,6 +4258,10 @@ const MicrophoneSettingsSection: React.FC<{ lang: Lang }> = ({ lang }) => {
     try {
       const pref = micPrefRef.current;
       stream = await acquireMicStream('dictation', pref);
+      if (!mountedRef.current || seq !== testSeqRef.current) {
+        cleanup();
+        return;
+      }
       const track = stream.getAudioTracks()[0];
       setActiveTrackLabel(track?.label?.trim() || bi('默认麦克风', 'Default microphone', lang));
       void refreshDevices();
@@ -4324,6 +4336,9 @@ const MicrophoneSettingsSection: React.FC<{ lang: Lang }> = ({ lang }) => {
       setTesting(true);
     } catch (err) {
       cleanup();
+      if (!mountedRef.current || seq !== testSeqRef.current) {
+        return;
+      }
       const msg = isMicPermissionDeniedError(err)
         ? bi('麦克风权限被拒绝', 'Microphone permission denied', lang)
         : bi('无法打开麦克风，请检查输入设备', 'Unable to open microphone, check input device', lang);

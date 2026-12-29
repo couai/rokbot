@@ -3,11 +3,19 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
+import { builtinMediaModelsForProvider } from '../src/kernel/model-catalog.js';
+import { findCommonProviderByBaseUrl } from '../src/kernel/provider-catalog.js';
+import { createOpenAiChatProvider } from '../src/kernel/providers/openai-chat.js';
+import { ADMIN_UI_CORE_MEDIA_MODEL_PICKER_JS } from '../src/server/admin-ui/core/media-model-picker.js';
+import { ADMIN_UI_CAP_MODELS_MODALS_ONBOARDING_JS } from '../src/server/admin-ui/capabilities/models-modals-onboarding.js';
 import { ADMIN_HTML } from '../src/server/admin-ui.js';
 import { createHostServer, type HostServer } from '../src/server/app.js';
 import {
   clearExternalServiceConfigCache,
+  generateMediaVideoDirect,
+  readMediaConfig,
   readVoiceConfig,
+  synthesizeSpeechStreamDirect,
   synthesizeSpeechDirect,
   synthesizeSpeechFromConfig,
   transcribeAudioDirect,
@@ -69,6 +77,145 @@ describe('generic voice/media provider registry, provider-agnostic candidates & 
 
     return { server, tmpDir, adminJson };
   }
+
+  const planBase = 'https://ark.cn-beijing.volces.com/api/plan/v3';
+  const planSpeech = 'https://openspeech.bytedance.com/api/v3/plan/tts/unidirectional';
+  const planVideo = planBase + '/contents/generations/tasks';
+
+  it('keeps Agent Plan separate from pay-as-you-go Ark on the same host', async () => {
+    const ark = 'https://ark.cn-beijing.volces.com/api/v3';
+    expect(findCommonProviderByBaseUrl(ark)?.id).toBe('volcengine-ark');
+    expect(detectMediaProviderKind(ark)).not.toBe('volcengine-agent-plan');
+    const plan = findCommonProviderByBaseUrl(planBase + '/')!;
+    expect(plan.id).toBe('volcengine-agent-plan');
+    expect(detectMediaProviderKind(planBase)).toBe(plan.id);
+    expect(detectMediaProviderKind(planSpeech)).toBe(plan.id);
+    expect(builtinMediaModelsForProvider({ baseUrl: ark }).map(m => m.id)).toEqual(['doubao-seedream-3-0-t2i-250415']);
+    expect(builtinMediaModelsForProvider({ baseUrl: planBase }).map(m => m.id)).toContain('doubao-seed-tts-2.0');
+
+    const ui = vm.createContext({
+      URL,
+      state: { providerCatalog: [findCommonProviderByBaseUrl(ark), plan] },
+      planBase,
+    });
+    vm.runInContext(ADMIN_UI_CORE_MEDIA_MODEL_PICKER_JS + ADMIN_UI_CAP_MODELS_MODALS_ONBOARDING_JS, ui);
+    expect(vm.runInContext('providerPresetVariants(state.providerCatalog[0]).map(p => p.id)', ui))
+      .toEqual(['volcengine-ark', 'volcengine-agent-plan']);
+    expect(vm.runInContext("collectMediaModelsForProvider({ id: 'custom', baseUrl: planBase }, 'image').map(m => m.id)", ui))
+      .toEqual(plan.mediaModels!.filter(m => m.modality === 'image').map(m => m.id));
+
+    const chat = createOpenAiChatProvider({ ...plan, apiKey: 'plan-key' }, async (url, init) => {
+      expect(url).toBe(planBase + '/chat/completions');
+      expect(new Headers(init.headers).get('Authorization')).toBe('Bearer plan-key');
+      expect(JSON.parse(String(init.body)).model).toBe('ark-code-latest');
+      return new Response('data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        { headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    const events = await Array.fromAsync(chat.stream({ model: plan.models[0]!, messages: [{ role: 'user', content: 'Hi' }] }));
+    expect(events).toContainEqual({ type: 'done', stopReason: 'stop' });
+  });
+
+  it('binds the Agent Plan shortcut to all three generators and uses its own key', async () => {
+    const calls: string[] = [];
+    const ctx = await setupHost(async (input, init) => {
+      const url = String(input);
+      calls.push(url);
+      const headers = new Headers(init?.headers);
+      const body = JSON.parse(String(init?.body || '{}'));
+      if (url === planSpeech) {
+        expect(headers.has('Authorization')).toBe(false);
+        expect(headers.get('X-Api-Key')).toBe('plan-key');
+        expect(headers.get('X-Api-Resource-Id')).toBe('seed-tts-2.0');
+        expect(body.req_params).toMatchObject({
+          text: '你好', speaker: 'zh_female_vv_uranus_bigtts',
+          audio_params: { format: 'mp3', sample_rate: 24000, speech_rate: 20 },
+        });
+        return new Response('{"code":0,"data":"SUQz"}\r\n{"code":0,"data":"AQI="}\n{"code":20000000}');
+      }
+      expect(headers.get('Authorization')).toBe('Bearer plan-key');
+      if (url === planBase + '/images/generations') {
+        expect(body).toEqual({ model: 'doubao-seedream-5.0-pro', prompt: 'sunset', size: '2K' });
+        return Response.json({ data: [{ b64_json: 'iVBORw0KGgo=' }] });
+      }
+      if (url === planVideo) {
+        expect(body).toMatchObject({
+          model: 'doubao-seedance-2.5', content: [{ type: 'text', text: 'ocean' }],
+          ratio: '16:9', resolution: '720p', duration: 5, generate_audio: false,
+        });
+        expect(body).not.toHaveProperty('aspect_ratio');
+        expect(body).not.toHaveProperty('prompt');
+        return Response.json({ id: 'task-1' });
+      }
+      throw new Error('Unexpected URL ' + url);
+    });
+    const mismatched = await ctx.adminJson('POST', '/models/quick-connect', {
+      presetId: 'volcengine-ark', apiKey: 'standard-key', baseUrl: planBase + '/',
+    });
+    expect(mismatched.status).toBe(400);
+    for (const [presetId, apiKey] of [['volcengine-ark', 'standard-key'], ['volcengine-agent-plan', 'plan-key']]) {
+      const qc = await ctx.adminJson('POST', '/models/quick-connect', { presetId, apiKey, autoSync: false });
+      expect(qc.json.providerId).toBe('prov-' + presetId);
+    }
+    const setup = await ctx.adminJson('POST', '/media-config/apply-shortcut', {
+      shortcutId: 'volcengine-agent-plan', autoFetchVoices: true,
+    });
+    expect(setup.json.boundSections).toEqual(['tts', 'imageGen', 'videoGen']);
+    expect(setup.json.voicesFetch).toMatchObject({ ok: true, voices: expect.arrayContaining([expect.objectContaining({ id: 'zh_female_vv_uranus_bigtts' })]) });
+    expect(JSON.stringify(setup.json)).not.toContain('plan-key');
+    const media = readMediaConfig(ctx.tmpDir);
+    expect(media?.providers?.map(p => p.adapter)).toEqual(expect.arrayContaining(['seedream', 'seedance']));
+    expect(media?.models?.find(m => m.kind === 'image')?.parameters).toEqual({ size: '2K' });
+    expect(media?.models?.find(m => m.kind === 'video')?.parameters).toMatchObject({ duration: 5, aspectRatio: '16:9', resolution: '720p' });
+    const tts = await ctx.adminJson('POST', '/media-config/test-tts', { text: '你好', speed: 1.2 });
+    expect(tts.json).toMatchObject({ ok: true, audioBase64: 'SUQzAQI=', contentType: 'audio/mpeg' });
+    const image = await ctx.adminJson('POST', '/media-config/test-image', { prompt: 'sunset' });
+    expect(image.json).toMatchObject({ ok: true, imageBase64: 'iVBORw0KGgo=' });
+    const video = await ctx.adminJson('POST', '/media-config/test-video', { prompt: 'ocean', generateAudio: false, waitForCompletion: false });
+    expect(video.json).toMatchObject({ ok: true, status: 'queued', pollingUrl: planVideo + '/task-1' });
+    expect(calls).toEqual([planSpeech, planBase + '/images/generations', planVideo]);
+  });
+
+  it('streams split OpenSpeech packets as PCM and rejects API errors inside HTTP 200', async () => {
+    const cfg = { tts: { provider: 'volcengine-agent-plan', endpoint: planSpeech, apiKey: 'plan-key' } };
+    const pcm = Buffer.alloc(128);
+    const chunks = await Array.fromAsync(synthesizeSpeechStreamDirect(cfg, {
+      text: 'test',
+      fetchImpl: async (_, init) => {
+        expect(JSON.parse(String(init.body)).req_params.audio_params.format).toBe('pcm');
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(Buffer.from('{"code":0,"da'));
+            controller.enqueue(Buffer.from('ta":"' + pcm.toString('base64') + '"}\n{"code":20000000}\n'));
+            controller.close();
+          },
+        }));
+      },
+    }));
+    expect(chunks[0]?.kind).toBe('pcm');
+    expect(Buffer.concat(chunks.map(c => c.data))).toEqual(pcm);
+    const err = await synthesizeSpeechDirect(cfg, {
+      text: 'test', fetchImpl: async () => Response.json({ code: 45000001, message: 'bad speaker' }),
+    });
+    expect(err).toMatchObject({ ok: false, error: expect.stringContaining('bad speaker') });
+  });
+
+  it.each([
+    [{ status: 'succeeded', content: { video_url: 'https://cdn.example/video.mp4' } }, { ok: true, videoUrl: 'https://cdn.example/video.mp4' }],
+    [{ status: 'failed', error: { message: 'invalid input' } }, { ok: false, error: 'invalid input' }],
+    [{ status: 'expired' }, { ok: false, error: 'Video generation expired' }],
+  ])('polls Seedance task IDs until a terminal state %j', async (reply, expected) => {
+    const calls: string[] = [];
+    const result = await generateMediaVideoDirect({
+      provider: { id: 'plan', baseUrl: planVideo, adapter: 'seedance', apiKey: 'plan-key' },
+      model: 'doubao-seedance-2.5', prompt: 'ocean', pollIntervalMs: 100,
+      fetchImpl: async (url, init) => {
+        calls.push(init.method + ' ' + url);
+        return Response.json(calls.length === 1 ? { id: 'task-1' } : reply);
+      },
+    });
+    expect(result).toMatchObject(expected);
+    expect(calls).toEqual(['POST ' + planVideo, 'GET ' + planVideo + '/task-1']);
+  });
 
   it('(1) synthesizes according to active primary provider even when candidate provider/endpoint differs, handles legacy bot voices & manual IDs', async () => {
     const calls: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];

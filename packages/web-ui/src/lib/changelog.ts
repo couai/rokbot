@@ -19,6 +19,40 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.3.6',
+    date: '2026-12-29',
+    highlightsZh: [
+      'Composer 诚实回执、SSE 去重窗与引用回复上下文（#538、#543）：持久化草稿 `clientNonce`，HTTP 409 冲突保留草稿，独立 256-ID 去重窗抑制重复回调，并透传 `replyTo` 引用消息。',
+      '主题切换颜色同步与首次 SSE 握手提示优化（#548、#549）：隐藏首次连接期间的重连提示条，切换主题时同步桌面端配色。',
+    ],
+    highlightsEn: [
+      'Truthful Composer Acks, SSE Dedupe & Quoted Reply Context (#538, #543): Persists draft `clientNonce`, preserves drafts on HTTP 409 conflict, adds independent 256-ID SSE dedupe buffers, and sends `replyTo` quoted message context.',
+      'Theme Color Sync & Initial SSE Banner Fix (#548, #549): Hides the transient reconnecting banner during initial SSE handshake and keeps desktop colors synchronized on theme switch.',
+    ],
+    items: [
+      {
+        zh: 'Composer 诚实回执、`clientNonce` 持久化、HTTP 409 保留草稿、SSE 256-ID 去重窗及 `replyTo` 引用回复上下文（#538、#543）。',
+        en: 'Truthful Composer acks, persistent `clientNonce`, HTTP 409 draft retention, 256-ID SSE dedupe buffers, and `replyTo` quoted reply context (#538, #543).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '隐藏首次 SSE 握手期间的重连提示条（#549）。',
+        en: 'Suppresses the transient reconnecting banner during initial SSE handshake (#549).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '主题切换时保持桌面端配色同步（#548）。',
+        en: 'Keeps desktop colors synchronized when switching themes (#548).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '修复 Windows 安装向导外阴影被裁剪的问题（#544）。',
+        en: 'Removes the clipped outer shadow on the Windows setup wizard (#544).',
+        platforms: ['win'],
+      },
+    ],
+  },
+  {
     version: '0.3.5',
     date: '2026-12-29',
     highlightsZh: [

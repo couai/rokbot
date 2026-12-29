@@ -8,6 +8,8 @@ export interface ResolvedHostWorkspace {
   scoped: boolean;
   workspaceRoot: string;
   allowedRoots: string[];
+  /** Extra folders explicitly allowed for this bot (host mode, even with workspaceDir override). */
+  botAllowedRoots: string[];
   agentHomeDir: string;
   explicitOverride: string | null;
   sharedRoot: string;

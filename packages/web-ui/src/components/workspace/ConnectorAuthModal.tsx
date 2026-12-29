@@ -9,7 +9,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
-import type { ConnectorCatalogItem } from '@rokbot/protocol';
+import { isSimplifiedChinese, type ConnectorCatalogItem } from '@rokbot/protocol';
 import { Modal } from '@/components/common/Modal';
 import { RokBotSelect } from '@/components/common/RokBotSelect';
 import { copyTextToClipboard } from '@/lib/clipboard';
@@ -740,7 +740,7 @@ export const ConnectorAuthModal: React.FC<ConnectorAuthModalProps> = ({
                   authFields.map((field) => (
                     <div key={field.key} className="space-y-1">
                       <label className="text-[11px] font-semibold text-[var(--rok-text-secondary)]">
-                        {lang === 'zh' ? field.labelZh || field.label : field.label}
+                        {isSimplifiedChinese(lang) ? field.labelZh || field.label : field.label}
                         {field.required ? ' *' : ''}
                       </label>
                       {field.type === 'select' && field.options?.length ? (

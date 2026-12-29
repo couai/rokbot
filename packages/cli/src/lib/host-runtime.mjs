@@ -5,7 +5,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { DEFAULT_NATIVE_PORT, DEFAULT_UPDATES_URL, localOriginFromEnv, readInstanceEnv } from './state.mjs';
-import { capture, ensurePrivateDir, fail, writePrivateFile } from './util.mjs';
+import { capture, commandExists, ensurePrivateDir, expandHome, fail, writePrivateFile } from './util.mjs';
 
 export function pidFile(home) {
   return path.join(home, 'host.pid');
@@ -105,10 +105,9 @@ export async function downloadHostBundle(home, { updatesUrl = DEFAULT_UPDATES_UR
 
   const hostDir = path.join(home, 'host');
   const tmpDir = path.join(home, `.host-dl-${Date.now()}`);
+  const keptModulesDir = path.join(home, `.host-modules-${Date.now()}`);
   try {
     extractTarGzSafe(buf, tmpDir);
-    fs.rmSync(hostDir, { recursive: true, force: true });
-    fs.mkdirSync(hostDir, { recursive: true });
     const srcRoot = fs.existsSync(path.join(tmpDir, 'dist', 'cli.standalone.mjs'))
       ? tmpDir
       : fs
@@ -117,7 +116,30 @@ export async function downloadHostBundle(home, { updatesUrl = DEFAULT_UPDATES_UR
           .map((d) => path.join(tmpDir, d.name))
           .find((p) => fs.existsSync(path.join(p, 'dist', 'cli.standalone.mjs')));
     if (!srcRoot) fail('下载的安装包中缺少 dist/cli.standalone.mjs');
+    // 重装 host 目录时保留已装好的 node_modules（tarball 不含依赖），依赖声明未变才复用。
+    const prevDepsSig = readDepsSignature(path.join(hostDir, 'package.json'));
+    let keptModules = false;
+    try {
+      if (fs.existsSync(path.join(hostDir, 'node_modules'))) {
+        fs.renameSync(path.join(hostDir, 'node_modules'), keptModulesDir);
+        keptModules = true;
+      }
+    } catch {
+      keptModules = false;
+    }
+    fs.rmSync(hostDir, { recursive: true, force: true });
+    fs.mkdirSync(hostDir, { recursive: true });
     fs.cpSync(srcRoot, hostDir, { recursive: true });
+    if (keptModules) {
+      const nextDepsSig = readDepsSignature(path.join(hostDir, 'package.json'));
+      if (nextDepsSig && nextDepsSig === prevDepsSig) {
+        try {
+          fs.renameSync(keptModulesDir, path.join(hostDir, 'node_modules'));
+        } catch {
+          // 保留失败就重新安装
+        }
+      }
+    }
     writePrivateFile(
       path.join(hostDir, '.rokbot-installed.json'),
       JSON.stringify({ version, sha256: actualSha, downloadUrl, installedAt: new Date().toISOString() }, null, 2),
@@ -126,6 +148,17 @@ export async function downloadHostBundle(home, { updatesUrl = DEFAULT_UPDATES_UR
     return { version, entry, sha256: actualSha, size: buf.length };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(keptModulesDir, { recursive: true, force: true });
+  }
+}
+
+function readDepsSignature(pkgPath) {
+  try {
+    if (!fs.existsSync(pkgPath)) return '';
+    const raw = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    return JSON.stringify(raw.dependencies ?? {});
+  } catch {
+    return '';
   }
 }
 
@@ -146,7 +179,183 @@ export async function waitForHealth(origin, { timeoutMs = 25_000 } = {}) {
   return null;
 }
 
-export async function startNativeHost(home, state = {}, { wait = true } = {}) {
+/** 原生 Host 安装包的根目录：`<host>/dist/cli.standalone.mjs` → `<host>`。 */
+export function nativeHostRootDir(entry) {
+  const dir = path.dirname(path.resolve(entry));
+  return path.basename(dir) === 'dist' ? path.dirname(dir) : dir;
+}
+
+function isSymlinkPath(p) {
+  try {
+    return fs.lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function normalizePathForCompare(p) {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    const parent = path.dirname(resolved);
+    if (parent === resolved) return resolved;
+    return path.join(normalizePathForCompare(parent), path.basename(resolved));
+  }
+}
+
+export function isManagedNativeHostEntry(home, foundOrEntry) {
+  const entry = typeof foundOrEntry === 'string' ? foundOrEntry : foundOrEntry?.entry;
+  const source = typeof foundOrEntry === 'string' ? undefined : foundOrEntry?.source;
+  if (!home || !entry) return false;
+  if (source === 'env:ROKBOT_HOST_BIN' || source === 'cwd') return false;
+  const rawRoot = nativeHostRootDir(entry);
+  if (isSymlinkPath(rawRoot)) return false;
+  const resolvedHome = normalizePathForCompare(home);
+  const rawRootResolved = path.resolve(rawRoot);
+  const rawRootReal = normalizePathForCompare(rawRoot);
+  const candidateManagedRoots = [
+    path.join(home, 'host'),
+    path.join(home, 'data', 'host-dist-active'),
+  ];
+  for (const candidate of candidateManagedRoots) {
+    if (isSymlinkPath(candidate)) continue;
+    const candidateResolved = path.resolve(candidate);
+    const candidateReal = normalizePathForCompare(candidate);
+    const relToHome = path.relative(resolvedHome, candidateReal);
+    if (relToHome.startsWith('..') || path.isAbsolute(relToHome)) continue;
+    if (rawRootResolved === candidateResolved || rawRootReal === candidateReal) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Probe resolvability and actual loadability of critical external Host runtime deps
+ * (`better-sqlite3` native binding and `ws`, both CJS and ESM) in a short-lived child
+ * process so the CLI process never caches stale modules or locks native `.node` files.
+ */
+export function probeNativeHostDeps(entry) {
+  const target = path.resolve(entry);
+  const targetDir = path.dirname(target);
+  const script = [
+    "const { createRequire } = require('node:module');",
+    'const req = createRequire(process.argv[1]);',
+    '(async () => {',
+    "  let dep = 'better-sqlite3';",
+    '  try {',
+    "    const Database = req('better-sqlite3');",
+    "    if (typeof Database !== 'function') throw new Error('better-sqlite3 export is not a constructor');",
+    "    const db = new Database(':memory:');",
+    "    if (db && typeof db.close === 'function') db.close();",
+    "    dep = 'ws';",
+    "    req('ws');",
+    "    await import('ws');",
+    '  } catch (err) {',
+    "    const msg = err && err.message ? err.message : String(err);",
+    "    process.stderr.write(dep + ': ' + msg + '\\n');",
+    '    process.exit(1);',
+    '  }',
+    '})();',
+  ].join('\n');
+  const res = capture(process.execPath, ['-e', script, target], {
+    timeout: 15_000,
+    ...(fs.existsSync(targetDir) ? { cwd: targetDir } : {}),
+  });
+  if (res.status === 0) return { ok: true, dep: null, reason: '' };
+  const lines = (res.stderr || res.stdout || '').trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const first = lines[0] || (res.error ? res.error.message : `exit ${res.status}`);
+  const m = /^(better-sqlite3|ws):\s*(.*)$/.exec(first);
+  if (m) return { ok: false, dep: m[1], reason: `${m[1]}: ${m[2]}` };
+  return { ok: false, dep: 'better-sqlite3', reason: first };
+}
+
+export function nativeHostDepsMissing(entry) {
+  return !probeNativeHostDeps(entry).ok;
+}
+
+/**
+ * 云端 Host 独立包（tarball）里不含 node_modules，依赖需要单独安装。
+ * `host/start.sh` 会在首次启动时执行 `npm install --omit=dev`，但 CLI 直接 spawn
+ * `dist/cli.standalone.mjs`，从不经过 start.sh，所以这里补上同样的引导逻辑。
+ *
+ * 仅对 RokBot 受管下载目录（`<home>/host` 或 `<home>/data/host-dist-active`）自动安装；
+ * 对 `ROKBOT_HOST_BIN`、工作区构建或其他非受管路径仅做加载探测，绝不执行 `npm install`。
+ *
+ * npm 优先取与 `process.execPath` 同目录的那一个，并把该目录前置到 PATH：npm 的
+ * shebang 是 `#!/usr/bin/env node`，多版本 Node 或非登录 shell 下若沿用了 PATH 里
+ * 另一个版本的 node，better-sqlite3 等原生扩展会按错的 ABI 安装/编译（ERR_DLOPEN_FAILED）。
+ */
+export function ensureNativeHostDeps(entry, { onProgress, home, source } = {}) {
+  const root = nativeHostRootDir(entry);
+  const managed = home ? isManagedNativeHostEntry(home, { entry, source }) : false;
+  if (!managed) {
+    const probe = probeNativeHostDeps(entry);
+    if (probe.ok) return false;
+    fail(
+      `Host 运行时依赖无法加载（${probe.reason}）。` +
+        `为避免修改非受管目录，CLI 不会在 ${root} 自动执行 npm install。` +
+        `请先在该目录或工作区根目录安装/重建 better-sqlite3 与 ws 后重试。`,
+    );
+  }
+  if (!fs.existsSync(path.join(root, 'package.json'))) return false;
+  if (probeNativeHostDeps(entry).ok) return false;
+  const execDir = path.dirname(process.execPath);
+  const npmName = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const siblingNpm = path.join(execDir, npmName);
+  const npmBin = fs.existsSync(siblingNpm) ? siblingNpm : commandExists(npmName) ? npmName : null;
+  if (!npmBin) {
+    fail(
+      `Host 运行时依赖缺失或损坏（${root}），且找不到 npm。` +
+        `请先安装 Node.js（含 npm），或在 ${root} 手动执行 \`npm install --omit=dev\` 后重试。`,
+    );
+  }
+  if (!isManagedNativeHostEntry(home, { entry, source })) {
+    fail(
+      `Host 目录已被符号链接或不再受管，为避免修改非受管目录，CLI 不会在 ${root} 自动执行 npm install。`,
+    );
+  }
+  const modulesDir = path.join(root, 'node_modules');
+  try {
+    if (fs.lstatSync(modulesDir).isSymbolicLink()) {
+      fs.unlinkSync(modulesDir);
+    }
+  } catch {
+    // does not exist
+  }
+  onProgress?.('安装 Host 运行时依赖（npm install --omit=dev）...');
+  const env = { ...process.env, PATH: `${execDir}${path.delimiter}${process.env.PATH || ''}` };
+  const res = capture(npmBin, ['install', '--omit=dev', '--no-audit', '--no-fund'], {
+    cwd: root,
+    timeout: 10 * 60_000,
+    env,
+  });
+  if (res.status !== 0) {
+    const tail = (res.stderr || res.stdout || '').trim().split(/\r?\n/).slice(-5).join('\n');
+    fail(`安装 Host 运行时依赖失败（在 ${root} 执行 npm install --omit=dev）：${tail || `exit ${res.status}`}`);
+  }
+  const afterInstall = probeNativeHostDeps(entry);
+  if (afterInstall.ok) return true;
+  if (afterInstall.dep === 'better-sqlite3') {
+    onProgress?.('重建 Host 原生依赖（npm rebuild better-sqlite3）...');
+    const rebuildRes = capture(npmBin, ['rebuild', 'better-sqlite3'], {
+      cwd: root,
+      timeout: 10 * 60_000,
+      env,
+    });
+    if (rebuildRes.status !== 0) {
+      const tail = (rebuildRes.stderr || rebuildRes.stdout || '').trim().split(/\r?\n/).slice(-5).join('\n');
+      fail(`重建 Host 原生依赖失败（在 ${root} 执行 npm rebuild better-sqlite3）：${tail || `exit ${rebuildRes.status}`}`);
+    }
+    const afterRebuild = probeNativeHostDeps(entry);
+    if (afterRebuild.ok) return true;
+    fail(`Host 运行时依赖在安装与重建后仍无法加载（${afterRebuild.reason}），请检查 ${root}/node_modules 与 Node.js 版本。`);
+  }
+  fail(`Host 运行时依赖在安装后仍无法加载（${afterInstall.reason}），请检查 ${root}/node_modules 与 Node.js 版本。`);
+}
+
+export async function startNativeHost(home, state = {}, { wait = true, onProgress } = {}) {
   const found = findNativeHostEntry(home, state);
   if (!found) {
     fail('找不到原生 Host 入口。请运行 `rokbot init --download-host` 下载，或设置 ROKBOT_HOST_BIN。');
@@ -158,6 +367,8 @@ export async function startNativeHost(home, state = {}, { wait = true } = {}) {
     const health = await waitForHealth(origin, { timeoutMs: 2_000 });
     return { alreadyRunning: true, pid: existingPid, entry: found.entry, origin, health };
   }
+
+  ensureNativeHostDeps(found.entry, { home, source: found.source, onProgress });
 
   const dataDir = env.ROKBOT_DATA_DIR ? path.resolve(home, env.ROKBOT_DATA_DIR) : path.join(home, 'data');
   const logsDir = ensurePrivateDir(path.join(home, 'logs'));
@@ -223,7 +434,21 @@ export async function stopNativeHost(home, { timeoutMs = 10_000 } = {}) {
 export function runNativeHostSubcommand(home, state = {}, subArgs = [], { input, timeout = 60_000 } = {}) {
   const found = findNativeHostEntry(home, state);
   if (!found) fail('找不到原生 Host 入口，请设置 ROKBOT_HOST_BIN 或先运行 `rokbot init --download-host`。');
-  return capture(process.execPath, [found.entry, ...subArgs], { input, timeout });
+  ensureNativeHostDeps(found.entry, { home, source: found.source });
+  const instEnv = readInstanceEnv(home);
+  const dataDir = instEnv.ROKBOT_DATA_DIR
+    ? path.resolve(home, expandHome(instEnv.ROKBOT_DATA_DIR))
+    : path.join(home, 'data');
+  return capture(process.execPath, [found.entry, ...subArgs], {
+    input,
+    timeout,
+    ...(fs.existsSync(home) ? { cwd: home } : {}),
+    env: {
+      ...process.env,
+      ...instEnv,
+      ROKBOT_DATA_DIR: dataDir,
+    },
+  });
 }
 
 export async function tailFile(filePath, { tail = 100, follow = false, signal } = {}) {
@@ -275,10 +500,12 @@ export async function tailFile(filePath, { tail = 100, follow = false, signal } 
 
 export function dockerComposeUp(home, { build = false } = {}) {
   const args = ['compose', 'up', '-d', ...(build ? ['--build'] : [])];
-  return capture('docker', args, { cwd: home, timeout: 10 * 60_000 });
+  const dockerBin = process.env.ROKBOT_DOCKER_BIN?.trim() || 'docker';
+  return capture(dockerBin, args, { cwd: home, timeout: 10 * 60_000 });
 }
 
 export function dockerComposeDown(home, { remove = false } = {}) {
   const args = remove ? ['compose', 'down'] : ['compose', 'stop'];
-  return capture('docker', args, { cwd: home, timeout: 120_000 });
+  const dockerBin = process.env.ROKBOT_DOCKER_BIN?.trim() || 'docker';
+  return capture(dockerBin, args, { cwd: home, timeout: 120_000 });
 }

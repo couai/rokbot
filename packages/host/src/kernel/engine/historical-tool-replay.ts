@@ -8,9 +8,38 @@
  * entries remain untouched; only the LLM replay view is degraded.
  */
 
+import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import { truncateUtf16Safe } from '../../util/text-safe.js';
 import { canonicalJsonStringify } from '../providers/canonical-json.js';
 import type { ToolCall } from '../providers/types.js';
+import { workspaceFileView } from '../workspace-tool-output.js';
+
+export interface HistoricalToolResult {
+  entry: TolerantTranscriptEntry;
+  output: unknown;
+  isError: boolean;
+}
+
+/** A provider can restart its call IDs on each sample. Pair results in
+ * transcript order before regrouping parallel calls into model order. */
+export function pairToolResults(entries: readonly TolerantTranscriptEntry[]) {
+  const open = new Map<string, TolerantTranscriptEntry>();
+  const paired = new Map<TolerantTranscriptEntry, HistoricalToolResult>();
+  for (const entry of entries) {
+    if (entry.kind !== 'tool-call' && entry.kind !== 'tool-result') continue;
+    const id = entry.toolCallId;
+    if (typeof id !== 'string' || !id || entry.branched) continue;
+    if (entry.kind === 'tool-call') {
+      open.set(id, entry);
+      continue;
+    }
+    const call = open.get(id);
+    if (!call || (call.requestId && entry.requestId && call.requestId !== entry.requestId)) continue;
+    paired.set(call, { entry, output: entry.output, isError: Boolean(entry.isError) });
+    open.delete(id);
+  }
+  return paired;
+}
 
 const DEFAULT_MAX_ARGS_CHARS = 240;
 const DEFAULT_MAX_OUTPUT_CHARS = 500;
@@ -147,7 +176,8 @@ export function formatDegradedHistoricalToolCall(
   const maxArgsChars = opts?.maxArgsChars ?? DEFAULT_MAX_ARGS_CHARS;
   const maxOutputChars = opts?.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS;
   const argsText = truncatePreview(stringifyToolArguments(call.arguments), maxArgsChars);
-  const outputText = truncatePreview(stringifyToolOutput(result.output), maxOutputChars) || '(empty)';
+  const view = workspaceFileView(call.name, result.output);
+  const outputText = truncatePreview(stringifyToolOutput(view), maxOutputChars) || '(empty)';
   const resultKind = result.isError ? 'error' : 'output';
   return `[Historical tool execution (not directly callable in current mode) — action: ${call.name} | input: ${argsText} | ${resultKind}: ${outputText}]`;
 }

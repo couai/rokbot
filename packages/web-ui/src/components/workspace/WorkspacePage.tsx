@@ -70,6 +70,7 @@ export function mapDeepLinkAnchor(anchor: string): SettingsAnchor {
   if (a.includes('cua') || a.includes('computer-control') || a.includes('native-cua')) return 'computer-control';
   if (a.includes('computer') || a.includes('desktop') || a.includes('execution')) return 'computers';
   if (a.includes('plugin')) return 'plugins';
+  if (a.includes('mcp-bridge')) return 'mcp-bridge';
   if (a.includes('connector') || a.includes('connected-app') || a.includes('mcp')) return 'connectors';
   if (a.includes('review')) return 'autoreview';
   if (a.includes('vault') || a.includes('secret')) return 'vault';

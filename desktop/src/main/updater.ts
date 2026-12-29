@@ -882,6 +882,13 @@ export function extractLinuxRelaunchArgs(argv: readonly string[]): string[] {
   return out;
 }
 
+function resolveZipStagePath(outPath: string, platform?: DesktopPlatform): string {
+  if (platform !== 'win32') return outPath;
+  if (outPath.toLowerCase().endsWith('.zip')) return outPath;
+  const parsed = path.parse(outPath);
+  return path.join(parsed.dir, `${parsed.name}.zip`);
+}
+
 /**
  * Stages a desktop update package strictly in-app using:
  * 0) macOS `bundle-delta` (RBBUNDLE1 against installed RokBot.app bundle)
@@ -1182,14 +1189,15 @@ export async function stageDesktopUpdatePackage(options: {
           const recon = applyRbDeltaBuffer(baseBuf, deltaBuf);
           const reconSha = crypto.createHash('sha256').update(recon).digest('hex');
           if (reconSha === targetSha) {
-            await fs.mkdir(path.dirname(options.outPath), { recursive: true });
-            await fs.writeFile(options.outPath, recon);
+            const zipOutPath = resolveZipStagePath(options.outPath, options.platform);
+            await fs.mkdir(path.dirname(zipOutPath), { recursive: true });
+            await fs.writeFile(zipOutPath, recon);
             return {
               usedDelta: true,
               updateKind: 'zip-delta',
               downloadBytes: deltaBuf.length,
               sha256: reconSha,
-              outPath: options.outPath,
+              outPath: zipOutPath,
             };
           }
         }
@@ -1236,14 +1244,15 @@ export async function stageDesktopUpdatePackage(options: {
   if (targetSha && fullSha !== targetSha) {
     throw new Error('Downloaded update SHA-256 mismatch');
   }
-  await fs.mkdir(path.dirname(options.outPath), { recursive: true });
-  await fs.writeFile(options.outPath, fullBuf);
+  const zipOutPath = resolveZipStagePath(options.outPath, options.platform);
+  await fs.mkdir(path.dirname(zipOutPath), { recursive: true });
+  await fs.writeFile(zipOutPath, fullBuf);
   return {
     usedDelta: false,
     updateKind: 'zip-full',
     downloadBytes: fullBuf.length,
     sha256: fullSha,
-    outPath: options.outPath,
+    outPath: zipOutPath,
   };
 }
 
@@ -1272,31 +1281,58 @@ export function toVbsStringExpr(str: string): string {
   return parts.join(' & ');
 }
 
-function buildVbsWaitAndTerminateBlock(parentPid: number, exePath: string): string[] {
+function buildVbsWaitAndTerminateBlock(parentPid: number, exePath: string, installDir?: string): string[] {
+  const normalizedInstallPrefix = installDir
+    ? `${installDir.replace(/[\\/]+$/, '')}\\`
+    : '';
   return [
-    `Dim parentPid, exePath, wmi, waitCount, killed`,
+    `Dim parentPid, exePath, installPrefix, wmi, waitCount, killed`,
     `parentPid = ${Math.trunc(parentPid)}`,
     `exePath = ${toVbsStringExpr(exePath)}`,
+    `installPrefix = ${toVbsStringExpr(normalizedInstallPrefix)}`,
     `Set wmi = GetObject("winmgmts:\\\\.\\root\\cimv2")`,
-    `Sub TerminateTree(targetPid, targetExe)`,
-    `  Dim procs, p, lowerExe`,
-    `  lowerExe = LCase(targetExe)`,
-    `  Set procs = wmi.ExecQuery("SELECT ProcessId, ParentProcessId, ExecutablePath FROM Win32_Process")`,
+    `Function IsInstallTailcat(procExe, prefix)`,
+    `  Dim lp, lpre`,
+    `  IsInstallTailcat = False`,
+    `  If Len(prefix) = 0 Or Len(procExe) = 0 Then Exit Function`,
+    `  lp = LCase(procExe)`,
+    `  lpre = LCase(prefix)`,
+    `  If Left(lp, Len(lpre)) = lpre And Right(lp, 19) = "\\rokbot-tailcat.exe" Then`,
+    `    IsInstallTailcat = True`,
+    `  End If`,
+    `End Function`,
+    `Sub TerminateInstallTailcat(prefix)`,
+    `  Dim procs, p`,
+    `  If Len(prefix) = 0 Then Exit Sub`,
+    `  Set procs = wmi.ExecQuery("SELECT ProcessId, ExecutablePath FROM Win32_Process")`,
     `  If Not IsObject(procs) Then Exit Sub`,
     `  For Each p In procs`,
-    `    If p.ProcessId = targetPid Or p.ParentProcessId = targetPid Or (Len(lowerExe) > 0 And LCase(p.ExecutablePath & "") = lowerExe) Then`,
+    `    If IsInstallTailcat(p.ExecutablePath & "", prefix) Then`,
     `      p.Terminate`,
     `    End If`,
     `  Next`,
     `End Sub`,
-    `Function IsProcessRunning(targetPid, targetExe)`,
-    `  Dim procs, p, lowerExe`,
+    `Sub TerminateTree(targetPid, targetExe, prefix)`,
+    `  Dim procs, p, lowerExe, procExe`,
+    `  lowerExe = LCase(targetExe)`,
+    `  Set procs = wmi.ExecQuery("SELECT ProcessId, ParentProcessId, ExecutablePath FROM Win32_Process")`,
+    `  If Not IsObject(procs) Then Exit Sub`,
+    `  For Each p In procs`,
+    `    procExe = p.ExecutablePath & ""`,
+    `    If p.ProcessId = targetPid Or p.ParentProcessId = targetPid Or (Len(lowerExe) > 0 And LCase(procExe) = lowerExe) Or IsInstallTailcat(procExe, prefix) Then`,
+    `      p.Terminate`,
+    `    End If`,
+    `  Next`,
+    `End Sub`,
+    `Function IsProcessRunning(targetPid, targetExe, prefix)`,
+    `  Dim procs, p, lowerExe, procExe`,
     `  IsProcessRunning = False`,
     `  lowerExe = LCase(targetExe)`,
     `  Set procs = wmi.ExecQuery("SELECT ProcessId, ExecutablePath FROM Win32_Process")`,
     `  If Not IsObject(procs) Then Exit Function`,
     `  For Each p In procs`,
-    `    If p.ProcessId = targetPid Or (Len(lowerExe) > 0 And LCase(p.ExecutablePath & "") = lowerExe) Then`,
+    `    procExe = p.ExecutablePath & ""`,
+    `    If p.ProcessId = targetPid Or (Len(lowerExe) > 0 And LCase(procExe) = lowerExe) Or IsInstallTailcat(procExe, prefix) Then`,
     `      IsProcessRunning = True`,
     `      Exit Function`,
     `    End If`,
@@ -1304,13 +1340,14 @@ function buildVbsWaitAndTerminateBlock(parentPid: number, exePath: string): stri
     `End Function`,
     `killed = False`,
     `For waitCount = 1 To 20`,
-    `  If Not IsProcessRunning(parentPid, exePath) Then Exit For`,
+    `  If Not IsProcessRunning(parentPid, exePath, installPrefix) Then Exit For`,
     `  If waitCount >= 8 And Not killed Then`,
-    `    TerminateTree parentPid, exePath`,
+    `    TerminateTree parentPid, exePath, installPrefix`,
     `    killed = True`,
     `  End If`,
     `  WScript.Sleep 500`,
     `Next`,
+    `TerminateInstallTailcat installPrefix`,
   ];
 }
 
@@ -1338,7 +1375,7 @@ export function buildWindowsSilentAsarUpdateVbs(params: {
     `unKey = ${toVbsStringExpr(unKey)}`,
     `verStr = ${toVbsStringExpr(params.version)}`,
     `displayName = ${toVbsStringExpr(`RokBot ${params.version}`)}`,
-    ...buildVbsWaitAndTerminateBlock(params.parentPid, exePath),
+    ...buildVbsWaitAndTerminateBlock(params.parentPid, exePath, params.installDir),
     'If fso.FileExists(targetPath) Then',
     '  Err.Clear',
     '  fso.CopyFile targetPath, backupPath, True',
@@ -1382,7 +1419,7 @@ export function buildWindowsSilentZipUpdateVbs(params: {
   return [
     'Option Explicit',
     'On Error Resume Next',
-    'Dim fso, sh, shellApp, stagedPath, extractDir, installDir, baselinePath, unKey, verStr, displayName, srcItems, dstFolder, waitZip',
+    'Dim fso, sh, shellApp, stagedPath, zipPath, extractDir, installDir, baselinePath, unKey, verStr, displayName, srcNs, srcItems, dstFolder, waitZip',
     'Set fso = CreateObject("Scripting.FileSystemObject")',
     'Set sh = CreateObject("WScript.Shell")',
     'Set shellApp = CreateObject("Shell.Application")',
@@ -1406,26 +1443,39 @@ export function buildWindowsSilentZipUpdateVbs(params: {
     '    CopyTree sf.Path, targetSub',
     '  Next',
     'End Sub',
-    ...buildVbsWaitAndTerminateBlock(params.parentPid, exePath),
+    ...buildVbsWaitAndTerminateBlock(params.parentPid, exePath, params.installDir),
+    'zipPath = stagedPath',
+    'If LCase(fso.GetExtensionName(stagedPath)) <> "zip" And fso.FileExists(stagedPath) Then',
+    '  zipPath = stagedPath & ".zip"',
+    '  If fso.FileExists(zipPath) Then fso.DeleteFile zipPath, True',
+    '  fso.MoveFile stagedPath, zipPath',
+    'End If',
     'If fso.FolderExists(extractDir) Then fso.DeleteFolder extractDir, True',
     'fso.CreateFolder extractDir',
-    'Set srcItems = shellApp.NameSpace(stagedPath).Items',
+    'Set srcNs = Nothing',
+    'Set srcItems = Nothing',
+    'Set dstFolder = Nothing',
+    'If fso.FileExists(zipPath) Then Set srcNs = shellApp.NameSpace(zipPath)',
+    'If Not srcNs Is Nothing Then Set srcItems = srcNs.Items',
     'Set dstFolder = shellApp.NameSpace(extractDir)',
-    'If IsObject(srcItems) And IsObject(dstFolder) Then',
-    '  dstFolder.CopyHere srcItems, 4 + 16 + 512 + 1024',
-    '  For waitZip = 1 To 120',
-    '    If dstFolder.Items.Count >= srcItems.Count Then Exit For',
-    '    WScript.Sleep 500',
-    '  Next',
-    '  If fso.FolderExists(extractDir) Then',
-    '    CopyTree extractDir, installDir',
-    '    If fso.FileExists(stagedPath) Then fso.CopyFile stagedPath, baselinePath, True',
-    '    sh.RegWrite unKey & "DisplayVersion", verStr, "REG_SZ"',
-    '    sh.RegWrite unKey & "DisplayName", displayName, "REG_SZ"',
+    'If Not srcItems Is Nothing And Not dstFolder Is Nothing Then',
+    '  If srcItems.Count > 0 Then',
+    '    dstFolder.CopyHere srcItems, 4 + 16 + 512 + 1024',
+    '    For waitZip = 1 To 120',
+    '      If dstFolder.Items.Count >= srcItems.Count Then Exit For',
+    '      WScript.Sleep 500',
+    '    Next',
+    '    If fso.FolderExists(extractDir) And dstFolder.Items.Count > 0 Then',
+    '      CopyTree extractDir, installDir',
+    '      If fso.FileExists(zipPath) Then fso.CopyFile zipPath, baselinePath, True',
+    '      sh.RegWrite unKey & "DisplayVersion", verStr, "REG_SZ"',
+    '      sh.RegWrite unKey & "DisplayName", displayName, "REG_SZ"',
+    '    End If',
     '  End If',
     'End If',
     'If fso.FolderExists(extractDir) Then fso.DeleteFolder extractDir, True',
-    'If fso.FileExists(stagedPath) Then fso.DeleteFile stagedPath, True',
+    'If fso.FileExists(zipPath) Then fso.DeleteFile zipPath, True',
+    'If zipPath <> stagedPath And fso.FileExists(stagedPath) Then fso.DeleteFile stagedPath, True',
     'sh.Run """" & exePath & """", 1, False',
     'fso.DeleteFile WScript.ScriptFullName, True',
     '',
@@ -1736,22 +1786,32 @@ export async function applyStagedDesktopUpdate(params: {
   if (params.platform === 'win32') {
     const installDir = path.dirname(params.execPath);
     const scriptPath = path.join(os.tmpdir(), `rokbot-update-${ts}.vbs`);
-    const script =
-      params.updateKind === 'asar-delta' || params.updateKind === 'asar-full'
-        ? buildWindowsSilentAsarUpdateVbs({
-            parentPid: params.parentPid,
-            stagedAsarPath: params.stagedPath,
-            installDir,
-            version: params.version,
-          })
-        : buildWindowsSilentZipUpdateVbs({
-            parentPid: params.parentPid,
-            stagedZipPath: params.stagedPath,
-            installDir,
-            extractDir: path.join(os.tmpdir(), `rokbot-extract-${ts}`),
-            baselineZipPath,
-            version: params.version,
-          });
+    const isAsarUpdate = params.updateKind === 'asar-delta' || params.updateKind === 'asar-full';
+    let effectiveStagedPath = params.stagedPath;
+    if (!isAsarUpdate && !effectiveStagedPath.toLowerCase().endsWith('.zip')) {
+      const zipPath = resolveZipStagePath(effectiveStagedPath, 'win32');
+      try {
+        await fs.rename(effectiveStagedPath, zipPath);
+        effectiveStagedPath = zipPath;
+      } catch {
+        // Leave effectiveStagedPath as-is; VBS also normalizes non-.zip extensions defensively.
+      }
+    }
+    const script = isAsarUpdate
+      ? buildWindowsSilentAsarUpdateVbs({
+          parentPid: params.parentPid,
+          stagedAsarPath: effectiveStagedPath,
+          installDir,
+          version: params.version,
+        })
+      : buildWindowsSilentZipUpdateVbs({
+          parentPid: params.parentPid,
+          stagedZipPath: effectiveStagedPath,
+          installDir,
+          extractDir: path.join(os.tmpdir(), `rokbot-extract-${ts}`),
+          baselineZipPath,
+          version: params.version,
+        });
     await fs.writeFile(scriptPath, script, 'utf8');
     const wscriptPath = path.win32.join(
       process.env.SystemRoot || 'C:\\Windows',
@@ -2155,7 +2215,7 @@ export class UpdaterController {
     updateKind: DesktopUpdateKind;
     version: string;
   }) => Promise<void>;
-  private readonly onExitForUpdate?: () => void;
+  private readonly onExitForUpdate?: () => void | Promise<void>;
   private readonly onOpenDownload?: (url: string) => Promise<void>;
   private readonly onRelaunch?: () => void;
   private readonly onStateChange?: (info: DesktopUpdateInfo) => void;
@@ -2192,7 +2252,7 @@ export class UpdaterController {
       updateKind: DesktopUpdateKind;
       version: string;
     }) => Promise<void>;
-    onExitForUpdate?: () => void;
+    onExitForUpdate?: () => void | Promise<void>;
     onOpenDownload?: (url: string) => Promise<void>;
     onRelaunch?: () => void;
     onStateChange?: (info: DesktopUpdateInfo) => void;
@@ -2521,7 +2581,7 @@ export class UpdaterController {
               updatedAtMs: Date.now(),
             }).catch(() => undefined);
             if (this.onExitForUpdate) {
-              this.onExitForUpdate();
+              await this.onExitForUpdate();
             } else {
               this.onRelaunch?.();
             }

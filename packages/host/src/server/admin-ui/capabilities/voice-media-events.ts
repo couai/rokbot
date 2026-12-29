@@ -532,6 +532,7 @@ export const ADMIN_UI_CAP_VOICE_MEDIA_EVENTS_JS = `
       var slot = document.getElementById('ttsAudioSlot');
       if (!slot) return;
       slot.innerHTML = renderTtsAudioSlotHtml();
+      enhanceCustomControls(slot);
       var el = document.getElementById('ttsPreviewAudioEl');
       if (!el) return;
       el.onplay = function () {
@@ -814,30 +815,38 @@ export const ADMIN_UI_CAP_VOICE_MEDIA_EVENTS_JS = `
         var vid = this.getAttribute('data-remove-tts-voice') || '';
         var vname = this.getAttribute('data-remove-tts-name') || vid;
         if (!vid) return;
-        if (!window.confirm(t('确定从已保存列表中移除音色「' + vname + '」吗？', 'Remove voice "' + vname + '" from saved list?'))) return;
-        var tc = getTtsConnNow();
-        var ck = getTtsCacheKeyNow(tc.payload);
-        var provName = tc.payload.provider || 'openai';
-        try {
-          var resp = await api('/media-config/voices/save', {
-            method: 'POST',
-            body: JSON.stringify({
-              cacheKey: ck,
-              providerId: tc.payload.providerId || undefined,
-              provider: provName,
-              mode: 'remove',
-              voiceId: vid
-            })
-          });
-          state.mediaVoicesCache = state.mediaVoicesCache || {};
-          state.mediaVoicesCache[resp.cacheKey || ck] = { cacheKey: resp.cacheKey || ck, provider: provName, voices: resp.voices || [], fetchedAtMs: resp.fetchedAtMs || Date.now() };
-          var act = getActiveMediaConn('tts');
-          act.sec.voiceCandidates = resp.voices || [];
-          toast(t('已移除音色：' + vname, 'Removed: ' + vname), 'info');
-          render();
-        } catch (err) {
-          toast((err && err.message) || t('移除失败', 'Remove failed'), 'danger');
-        }
+        confirmModal({
+          title: t('移除已保存音色', 'Remove Saved Voice'),
+          message: t('确定从已保存列表中移除音色「' + vname + '」吗？', 'Remove voice "' + vname + '" from saved list?'),
+          confirmLabel: t('移除', 'Remove'),
+          cancelLabel: t('取消', 'Cancel'),
+          danger: true,
+          onConfirm: async function () {
+            var tc = getTtsConnNow();
+            var ck = getTtsCacheKeyNow(tc.payload);
+            var provName = tc.payload.provider || 'openai';
+            try {
+              var resp = await api('/media-config/voices/save', {
+                method: 'POST',
+                body: JSON.stringify({
+                  cacheKey: ck,
+                  providerId: tc.payload.providerId || undefined,
+                  provider: provName,
+                  mode: 'remove',
+                  voiceId: vid
+                })
+              });
+              state.mediaVoicesCache = state.mediaVoicesCache || {};
+              state.mediaVoicesCache[resp.cacheKey || ck] = { cacheKey: resp.cacheKey || ck, provider: provName, voices: resp.voices || [], fetchedAtMs: resp.fetchedAtMs || Date.now() };
+              var act = getActiveMediaConn('tts');
+              act.sec.voiceCandidates = resp.voices || [];
+              toast(t('已移除音色：' + vname, 'Removed: ' + vname), 'info');
+              render();
+            } catch (err) {
+              toast((err && err.message) || t('移除失败', 'Remove failed'), 'danger');
+            }
+          }
+        });
       };
     }
 

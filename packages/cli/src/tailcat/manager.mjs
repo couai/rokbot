@@ -649,7 +649,8 @@ export async function stopExternalTailcat({ dir = defaultTailcatDir(), disable =
     const parsed = Number.parseInt(fs.readFileSync(p.pidFile, 'utf8').trim(), 10);
     if (parsed > 0) pids.add(parsed);
   }
-  if (st.runnerPid > 0) pids.add(Number(st.runnerPid));
+  if (Number(st.runnerPid) > 0) pids.add(Number(st.runnerPid));
+  if (Number(st.pid) > 0) pids.add(Number(st.pid));
   for (const pid of pids) {
     if (!isPidAlive(pid)) continue;
     try {
@@ -661,6 +662,14 @@ export async function stopExternalTailcat({ dir = defaultTailcatDir(), disable =
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline && Array.from(pids).some(isPidAlive)) {
     await new Promise((r) => setTimeout(r, 150));
+  }
+  for (const pid of pids) {
+    if (!isPidAlive(pid)) continue;
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // ignore
+    }
   }
   fs.rmSync(p.pidFile, { force: true });
   const stoppedPayload = `${JSON.stringify(

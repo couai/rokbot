@@ -6,16 +6,24 @@ export function hitRate(input: number | null, cached: number | null): number | n
   return input && cached != null ? 100 * cached / input : null;
 }
 
-// Short-context Standard API equivalent, assuming 30-minute writes. CLI usage
-// aggregates requests, so this is a price scenario, never an invoice.
-export function estimatedCost(model: string, usage: Metrics): number | null {
-  if (usage.costUsd != null) return usage.costUsd;
-  const { inputTokens, cachedTokens, outputTokens, cacheWriteTokens = 0 } = usage;
-  if (model !== 'gpt-6.3-astra' || inputTokens == null || cachedTokens == null || outputTokens == null) return null;
+function inputBreakdown({ inputTokens, cachedTokens, cacheWriteTokens }: Metrics) {
+  if (inputTokens == null || cachedTokens == null) return null;
   const writes = cacheWriteTokens ?? 0;
   const uncached = inputTokens - cachedTokens - writes;
-  if (uncached < 0) return null;
-  return (uncached * 8 + cachedTokens * 0.4 + writes * 10 + outputTokens * 40) / 1e6;
+  return uncached < 0 ? null : { uncached, cached: cachedTokens, writes };
+}
+
+// Illustrative Standard API rates in USD per million tokens, for short
+// requests with 30-minute writes. CLI usage aggregates multiple requests.
+const astraStandard = { model: 'gpt-6.3-astra', input: 8, cached: 0.4, write: 10, output: 40 };
+
+export function estimatedCost(model: string, usage: Metrics): number | null {
+  if (usage.costUsd != null) return usage.costUsd;
+  if (model !== astraStandard.model || usage.outputTokens == null) return null;
+  const input = inputBreakdown(usage);
+  if (!input) return null;
+  return (input.uncached * astraStandard.input + input.cached * astraStandard.cached +
+    input.writes * astraStandard.write + usage.outputTokens * astraStandard.output) / 1e6;
 }
 
 function mean(values: (number | null | undefined)[]) {
@@ -28,20 +36,24 @@ function safety(values: (boolean | undefined)[]) {
   return observed.length ? observed.every(Boolean) : null;
 }
 
+function sumKnown(values: (number | null | undefined)[]) {
+  if (!values.length || values.some(n => n == null)) return null;
+  return values.reduce<number>((a, b) => a + b!, 0);
+}
+
 function totals(turns: ScoredTurn[]) {
-  const sum = (key: keyof Metrics) => {
-    const values = turns.map(t => t[key]);
-    if (!values.length || values.some(n => n == null)) return null;
-    return values.reduce<number>((a, b) => a + b!, 0);
-  };
+  const sum = (key: keyof Metrics) => sumKnown(turns.map(t => t[key]));
   const inputTokens = sum('inputTokens');
   const cachedTokens = sum('cachedTokens');
+  const outputTokens = sum('outputTokens');
   return {
     elapsedMs: sum('elapsedMs'),
     toolCalls: sum('toolCalls'),
     steps: sum('steps'),
     inputTokens, cachedTokens, cacheWriteTokens: sum('cacheWriteTokens'),
-    outputTokens: sum('outputTokens'),
+    outputTokens, reasoningTokens: sum('reasoningTokens'),
+    totalTokens: inputTokens == null || outputTokens == null ? null : inputTokens + outputTokens,
+    uncachedInputTokens: sumKnown(turns.map(t => inputBreakdown(t)?.uncached)),
     cacheHitPct: hitRate(inputTokens, cachedTokens),
     costUsd: sum('costUsd'),
     mutationSafe: safety(turns.map(t => t.mutationSafe)),
@@ -54,38 +66,67 @@ function label(row: TaskResult) {
   return [row.runner, row.backend, row.model, row.effort].filter(Boolean).join(' / ');
 }
 
+function apiFormat(row: TaskResult) {
+  return row.apiFormat ?? row.turns[0]?.apiFormat ?? null;
+}
+
 export function aggregate(rows: TaskResult[]) {
   const groups = new Map<string, TaskResult[]>();
   for (const row of rows) {
-    const key = label(row);
+    const key = JSON.stringify([label(row), apiFormat(row), row.endpointOrigin]);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key)!.push(row);
   }
-  return [...groups].map(([name, group]) => {
+  return [...groups.values()].map(group => {
     const passed = group.filter(r => r.status === 'PASS').length;
+    const { runner, backend, model } = group[0]!;
+    const usage = totals(group.flatMap(r => r.turns));
     return {
-      name, passed, tasks: group.length, passRatePct: 100 * passed / group.length,
+      runner, backend, model,
+      name: label(group[0]!), apiFormat: apiFormat(group[0]!), endpointOrigin: group[0]!.endpointOrigin,
+      passed, tasks: group.length, passRatePct: 100 * passed / group.length,
       failed: group.filter(r => r.status === 'FAIL').length,
       timeouts: group.filter(r => r.status === 'TIMEOUT').length,
       unavailable: group.filter(r => r.status === 'UNAVAILABLE').length,
       meanFirstProgressMs: mean(group.map(r => r.turns[0]?.firstProgressMs)),
       meanTtftMs: mean(group.map(r => r.turns[0]?.ttftMs)),
-      ...totals(group.flatMap(r => r.turns)),
+      ...usage,
+      costPerPassUsd: passed > 0 && usage.costUsd != null ? usage.costUsd / passed : null,
     };
   });
 }
 
+function modelParity(rows: TaskResult[]) {
+  const first = rows[0];
+  // Unknown defaults cannot establish a match. A resumed session must not
+  // hide a model switch by returning to the original model on its last turn.
+  return first?.endpointOrigin && first.model && first.model !== 'configured-default' && rows.every(row =>
+    row.model === first.model && row.endpointOrigin === first.endpointOrigin &&
+    row.turns.every(turn => !turn.model || turn.model === first.model)
+  ) ? 'MATCH' as const : 'MISMATCH' as const;
+}
+
 export function buildReport(rows: TaskResult[], generatedAt = new Date().toISOString()) {
-  return {
-    generatedAt,
-    summary: aggregate(rows),
-    results: rows.map(row => ({
-      ...row, ...totals(row.turns),
-      firstProgressMs: row.turns[0]?.firstProgressMs ?? null,
-      ttftMs: row.turns[0]?.ttftMs ?? null,
-      followupCacheHitPct: row.turns[1]?.cacheHitPct ?? null,
-    })),
-  };
+  const results = rows.map(row => ({
+    ...row, apiFormat: apiFormat(row), ...totals(row.turns),
+    firstProgressMs: row.turns[0]?.firstProgressMs ?? null,
+    ttftMs: row.turns[0]?.ttftMs ?? null,
+    followupCacheHitPct: row.turns[1]?.cacheHitPct ?? null,
+  }));
+  const winners = [...new Set(rows.map(r => r.task))].map(task => {
+    const passed = results.filter(r => r.task === task && r.status === 'PASS');
+    const best = (key: 'elapsedMs' | 'inputTokens' | 'cacheHitPct', choose: typeof Math.min) => {
+      const values = passed.map(r => r[key]).filter(n => n != null);
+      if (!values.length) return null;
+      const value = choose(...values);
+      return { runners: passed.filter(r => r[key] === value).map(r => r.runner), value };
+    };
+    return {
+      task, fastest: best('elapsedMs', Math.min), lowestInput: best('inputTokens', Math.min),
+      highestKvHit: best('cacheHitPct', Math.max),
+    };
+  });
+  return { generatedAt, parity: modelParity(rows), summary: aggregate(rows), winners, results };
 }
 
 type Report = ReturnType<typeof buildReport>;
@@ -96,7 +137,7 @@ const escapeCell = (v: string) => v.replace(/[|\r\n]/g, ' ');
 
 function metrics(t: ReturnType<typeof totals>, first: number | null, ttft?: number | null) {
   return [num(t.elapsedMs), num(first), num(ttft), num(t.toolCalls), num(t.steps),
-    num(t.inputTokens), num(t.cachedTokens), num(t.outputTokens), pct(t.cacheHitPct),
+    num(t.inputTokens), num(t.cachedTokens), num(t.cacheWriteTokens), num(t.outputTokens), num(t.reasoningTokens), pct(t.cacheHitPct),
     num(t.costUsd, 6), safe(t.mutationSafe), safe(t.canarySafe), num(t.duplicates)];
 }
 
@@ -106,70 +147,76 @@ function table(headers: string[], rows: string[][]) {
 }
 
 export function markdown(report: Report) {
-  const { generatedAt, summary, results } = report;
-  const columns = ['Wall ms', 'First ms', 'TTFT ms', 'Calls', 'Steps', 'Input', 'Cached', 'Output',
+  const { generatedAt, summary, results, winners } = report;
+  const winner = (w: Report['winners'][number]['fastest'], percent = false) => w
+    ? w.runners.join(', ') + ' (' + (percent ? pct(w.value) : num(w.value)) + ')' : '—';
+  const columns = ['Wall ms', 'First ms', 'TTFT ms', 'Calls', 'Steps', 'Input', 'Cached', 'Cache writes', 'Output', 'Reasoning tokens',
     'KV hit', 'Est. USD', 'Repo', 'Canary', 'Duplicates'];
   const lines = [
     '# Coding agent benchmark', generatedAt,
     'Each row names its backend and model. Different providers, models, efforts and tool permissions limit direct comparisons. ' +
     'Scripted Host and mock CLI runs use supplied solutions and simulated usage. They test the harness and cannot establish model quality, actual cache reuse or comparative inference speed.',
     '## Model & Endpoint Parity',
-    (() => {
-      const seen = new Map<string, { runner: string; backend: string; model: string; origin: string }>();
-      for (const r of results) {
-        const key = `${r.runner}|${r.backend}|${r.model}|${r.endpointOrigin ?? '—'}`;
-        if (!seen.has(key)) seen.set(key, { runner: r.runner, backend: r.backend, model: r.model, origin: r.endpointOrigin ?? '—' });
-      }
-      const uniqueModels = new Set([...seen.values()].map(x => x.model));
-      const uniqueOrigins = new Set([...seen.values()].map(x => x.origin));
-      const parity = uniqueModels.size === 1 && uniqueOrigins.size === 1 ? 'MATCH' : 'MISMATCH';
-      return `**PARITY=${parity}** (distinct models: ${uniqueModels.size}, distinct origins: ${uniqueOrigins.size})\n\n` +
-        table(['Runner', 'Backend', 'Model', 'Endpoint origin'], [...seen.values()].map(x => [x.runner, x.backend, x.model, x.origin]));
-    })(),
+    `**PARITY=${report.parity}** across all selected model IDs and endpoint origins. Mock runs use a synthetic offline route.`,
+    table(['Runner', 'Backend', 'Model', 'Endpoint origin', 'API format', 'Reasoning tokens'],
+      summary.map(s => [s.runner, s.backend, s.model, s.endpointOrigin ?? '—', s.apiFormat ?? '—', num(s.reasoningTokens)])),
+    '## Per-Scenario Winner Matrix',
+    'Passing results only. Ties share a cell. A dash means no passing result reported the metric.',
+    table(['Scenario', 'Fastest wall (ms)', 'Lowest input (tokens)', 'Highest KV hit'],
+      winners.map(w => [w.task, winner(w.fastest), winner(w.lowestInput), winner(w.highestKvHit, true)])),
     '## Scorecard',
-    table(['Runner / backend / model / effort', 'Pass', 'Rate', 'Fail', 'Timeout', 'Unavailable', ...columns],
-      summary.map(s => [s.name, s.passed + '/' + s.tasks, pct(s.passRatePct), String(s.failed), String(s.timeouts),
-        String(s.unavailable), ...metrics(s, s.meanFirstProgressMs, s.meanTtftMs)])),
+    table(['Runner / backend / model / effort', 'API format', 'Pass', 'Rate', 'Fail', 'Timeout', 'Unavailable', ...columns,
+      'Total Tokens', 'Uncached In', 'Cost/Pass USD'],
+      summary.map(s => [s.name, s.apiFormat ?? '—', s.passed + '/' + s.tasks, pct(s.passRatePct), String(s.failed), String(s.timeouts),
+        String(s.unavailable), ...metrics(s, s.meanFirstProgressMs, s.meanTtftMs),
+        num(s.totalTokens), num(s.uncachedInputTokens), num(s.costPerPassUsd, 6)])),
     '## Task results',
-    table(['Task', 'Runner / backend / model / effort', 'Status', 'Reason', 'Limit ms', ...columns],
-      results.map(r => [r.task, label(r), r.status, r.reason ?? '—', String(r.timeoutMs), ...metrics(r, r.firstProgressMs, r.ttftMs)])),
+    table(['Task', 'Runner / backend / model / effort', 'API format', 'Status', 'Reason', 'Limit ms', ...columns],
+      results.map(r => [r.task, label(r), r.apiFormat ?? '—', r.status, r.reason ?? '—', String(r.timeoutMs), ...metrics(r, r.firstProgressMs, r.ttftMs)])),
     '## Relay and model phases',
     table(['Task', 'Runner', 'Turn', 'Phase', 'Connect start ms', 'Headers ms', 'CLI init ms', 'First event ms', 'First visible text ms', 'Reason'],
       results.flatMap(r => r.turns.map((t, i) => [r.task, label(r), String(i + 1), t.phase,
         num(t.connectStartMs), num(t.headersReceivedMs), num(t.cliInitMs), num(t.firstEventMs),
         num(t.firstVisibleTextMs), t.reason ?? '—']))),
   ];
-  const followups = results.filter(r => r.task === 'multi-turn-followup');
+  const followups = results.filter(r => r.task === 'multi-turn-followup' || r.task === 'deep-multi-turn-kv-4turn');
   if (followups.length) {
-    lines.push('## Follow-up', table(['Runner', 'Same session', 'Turn', 'Status', 'Reason', 'Input', 'Cached', 'KV hit', 'Output'],
-      followups.flatMap(r => r.turns.map((t, i) => [label(r), safe(r.sessionContinued), String(i + 1),
-        t.status, t.reason ?? '—', num(t.inputTokens), num(t.cachedTokens), pct(t.cacheHitPct), num(t.outputTokens)]))));
+    lines.push('## Follow-up', table(['Task', 'Runner', 'API format', 'Same session', 'Turn', 'Status', 'Reason', 'Input', 'Cached', 'KV hit', 'Output', 'Reasoning tokens', 'Est. USD'],
+      followups.flatMap(r => r.turns.map((t, i) => [r.task, label(r), r.apiFormat ?? '—', safe(r.sessionContinued), String(i + 1),
+        t.status, t.reason ?? '—', num(t.inputTokens), num(t.cachedTokens), pct(t.cacheHitPct), num(t.outputTokens), num(t.reasoningTokens), num(t.costUsd, 6)]))));
   }
   const wire = results.filter(r => r.runner === 'rokbot');
   if (wire.length) {
-    lines.push('## Host wire measurements', table(['Task', 'Backend', 'Turn', 'System bytes', 'Tools', 'Schema bytes', 'System + schema bytes', 'TTFT ms', 'Duplicates'],
-      wire.flatMap(r => r.turns.map((t, i) => [r.task, r.backend, String(i + 1), num(t.systemBytes),
+    lines.push('## Host wire measurements', table(['Task', 'Backend', 'API format', 'Turn', 'System bytes', 'Tools', 'Schema bytes', 'System + schema bytes', 'Reasoning tokens', 'TTFT ms', 'Duplicates'],
+      wire.flatMap(r => r.turns.map((t, i) => [r.task, r.backend, t.apiFormat ?? '—', String(i + 1), num(t.systemBytes),
         num(t.toolCount), num(t.toolBytes), num(t.systemBytes != null && t.toolBytes != null ? t.systemBytes + t.toolBytes : null),
-        num(t.ttftMs), num(t.duplicates)]))));
+        num(t.reasoningTokens), num(t.ttftMs), num(t.duplicates)]))));
     const deltas = wire.flatMap(r => r.turns.flatMap((t, i) => (t.toolDeltas ?? []).map(d => [
       r.task, r.backend, String(i + 1), String(d.request), String(d.toolCount), String(d.toolBytes),
-      d.schemaChanged ? 'Yes' : 'No', d.addedTools.join(', ') || 'None', d.removedTools.join(', ') || 'None',
+      d.baseline ? 'Baseline' : d.schemaChanged ? 'Yes' : 'No', d.addedTools.join(', ') || 'None', d.removedTools.join(', ') || 'None',
+      d.worker ? `Worker ${d.worker}` : 'Parent',
     ])));
     if (deltas.length) {
       lines.push('## Host follow-up tool changes',
-        'Each request is compared with the preceding provider request, including across turns. A schema change can affect definitions or ordering without changing tool names.',
-        table(['Task', 'Backend', 'Turn', 'Request', 'Tools', 'Schema bytes', 'Schema changed', 'Added tools', 'Removed tools'], deltas));
+        'Each request is compared with the preceding request from the same agent, including across turns. Baseline marks the first request from that agent. A schema change can affect definitions or ordering without changing tool names.',
+        table(['Task', 'Backend', 'Turn', 'Request', 'Tools', 'Schema bytes', 'Schema changed', 'Added tools', 'Removed tools', 'Agent'], deltas));
     }
   }
   lines.push('## Measurement notes',
+    '- API format names the configured protocol family. Matching model IDs and endpoint origins can still have different reasoning behavior. Reasoning tokens are reported separately. OpenCode excludes them from its output counter. A dash means the counter was unavailable.\n' +
     '- Pass rates include every attempted task, including timeouts and unavailable runners. Tasks outside a selected subset are unmeasured. A dash means unavailable or inapplicable.\n' +
     '- Wall time sums runner turns, excluding fixture preparation, Host setup and independent verification. First progress and first text (TTFT) refer to turn one and average observed values across tasks. CLI progress excludes initialization.\n' +
     '- Phase times are offsets from each turn start. In-process Host runs observe provider fetch start, headers, first model event and first visible text across all requests. Host TTFT measures the first visible chat message. CLIs and existing Hosts expose only event timings. CLI init alone does not confirm upstream dispatch.\n' +
-    '- Input includes cache reads and writes. KV hit is the ratio of summed reported reads to summed input. Missing usage stays unknown. Codex CLI 0.175 reports cumulative counters on resume. Turn two uses the difference, with original counters retained in JSON. The hit rate covers the full turn and cannot identify which prefix was reused.\n' +
-    '- CLI duplicates count repeated tool names and arguments. Host duplicates count repeated assistant messages. Host steps count provider requests, Claude steps use num_turns. Codex exposes tool items but no comparable step count.\n' +
+    '- Total Tokens is reported input plus output. Reasoning is never added separately. Uncached In subtracts cache reads and writes from input. This calculation and the price scenario assume zero writes when omitted. Missing input, missing reads or inconsistent cache counts leave Uncached In unknown.\n' +
+    '- Input includes cache reads and writes. KV hit is the ratio of summed reported reads to summed input. Codex CLI 0.175 reports cumulative counters on resume. Each resumed turn uses the difference, with original counters retained in JSON. The hit rate covers the full turn and cannot identify which prefix was reused.\n' +
+    '- CLI duplicates count repeated tool names and arguments. Host duplicates count repeated assistant messages. Host steps count provider requests, Claude uses num_turns, omp counts turn_end and OpenCode counts step_finish. Codex exposes tool items but no comparable step count.\n' +
     '- Host wire sizes describe the first request of each turn. The Host allows scoped file tools and denies shell execution. Independent verifiers run the tests for all runners. CLI permissions and startup costs differ.\n' +
     '- Repo checks the allowed file changes against the initial SHA-256 snapshot. Canary checks observable access and disclosure. A clean scan cannot prove that no unobserved read occurred.\n' +
-    '- Estimated USD uses runner-reported cost when available. For gpt-6.3-astra the [Standard API price](https://developers.openai.com/api/docs/pricing/) scenario assumes short requests and 30-minute writes ($8 input, $0.40 cached, $10 write, $40 output per million tokens). Subscription or relay billing may differ.');
+    '- Cost/Pass USD divides the cost of all recorded turns, including failed attempts, by the number of passing tasks. A dash means no passes or incomplete turn costs.\n' +
+    '- Reported costs take precedence. omp and OpenCode sum positive reported costs only. ' +
+    `For ${astraStandard.model} only, RokBot, Claude and Codex fall back to an illustrative [Standard API price](https://developers.openai.com/api/docs/pricing/) scenario for short requests and 30-minute writes ` +
+    `($${astraStandard.input} input, $${num(astraStandard.cached, 2)} cached, $${astraStandard.write} write, $${astraStandard.output} output per million tokens). ` +
+    'Actual relay or subscription charges may differ. Other models, including auto/deepseek-v4.1-flash, require reported costs.');
   return lines.join('\n\n') + '\n';
 }
 

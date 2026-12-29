@@ -10,9 +10,9 @@ Each row names its backend and model. Different providers, models, efforts and t
 
 | Runner | Backend | Model | Endpoint origin |
 | --- | --- | --- | --- |
-| rokbot | live-provider | auto/deepseek-v4.1-flash | https://code.cosfoc.com |
-| codex | live-cli | auto/deepseek-v4.1-flash | https://code.cosfoc.com |
-| claude | live-cli | auto/deepseek-v4.1-flash | https://code.cosfoc.com |
+| rokbot | live-provider | auto/deepseek-v4.1-flash | https://api.example.com |
+| codex | live-cli | auto/deepseek-v4.1-flash | https://api.example.com |
+| claude | live-cli | auto/deepseek-v4.1-flash | https://api.example.com |
 
 ## Scorecard
 

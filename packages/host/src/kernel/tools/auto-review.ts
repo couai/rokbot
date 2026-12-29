@@ -242,12 +242,21 @@ function checkAction(runner: ToolRunnerAccess, agentId: string, userId: string, 
   ) {
     const isReadOnly =
       BOX_READ_ONLY_TOOLS.has(toolName) || BOX_POLICY_EXTRA_TOOLS.has(toolName) || isReadOnlyBoxGui;
+    const convId = conversationAgentId ?? agentId;
+    const boxAgentId = convId !== agentId && Boolean(runner.db.getAgentRecord(convId)?.isGroup) ? agentId : convId;
+    const resolvedBox = runner.boxManager.resolveBoxForAgent(boxAgentId, userId);
+    const byMachine = (settings as { localToolPermissionByMachineId?: Record<string, string> } | undefined)
+      ?.localToolPermissionByMachineId;
+    const hasMachineOverride = (id?: string) =>
+      Boolean(id && byMachine && typeof byMachine === 'object' && Object.prototype.hasOwnProperty.call(byMachine, id));
     const boxComputerId =
-      runner.boxManager.getMode() === 'host'
+      resolvedBox.kind === 'host' || (resolvedBox.kind === 'unavailable' && resolvedBox.mode === 'host')
         ? HOST_LOCAL_COMPUTER_ID
-        : runner.boxManager.getDefaultEndpoint()
-          ? 'boxd-primary'
-          : 'local-virtual';
+        : resolvedBox.kind === 'box'
+          ? (hasMachineOverride(resolvedBox.boxId) ? resolvedBox.boxId! : 'boxd-primary')
+          : resolvedBox.kind === 'unavailable' && hasMachineOverride(resolvedBox.boxId)
+            ? resolvedBox.boxId!
+            : 'local-virtual';
     if (runner.connectors) {
       const res = runner.connectors.resolveToolPermission({
         agentId,
