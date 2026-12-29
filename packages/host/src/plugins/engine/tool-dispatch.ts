@@ -1,3 +1,4 @@
+import { isValidToolFunctionName, sanitizeConnectorToolName } from '../../connectors/tool-names.js';
 import type { ToolExecutionResult } from '../../kernel/tools/result.js';
 import type { HostDatabase } from '../../storage/db.js';
 import {
@@ -71,7 +72,11 @@ export function findEnabledTool(
   const enabled = installed.filter((p) => p.enabled);
   for (const plugin of enabled) {
     if (!plugin.manifest?.tools?.length) continue;
-    const found = plugin.manifest.tools.find((t) => t.name === toolName);
+    const found = plugin.manifest.tools.find(
+      (t) =>
+        t.name === toolName ||
+        (!isValidToolFunctionName(t.name) && sanitizeConnectorToolName(t.name) === toolName),
+    );
     if (found) return { plugin, tool: found };
   }
   if (toolName === 'plugin_platform_triggers' && triggers?.hasEventfulPlugins(enabled)) {
@@ -105,8 +110,9 @@ export async function dispatchTool(
   if (!match) {
     return { output: { error: `Plugin tool "${toolName}" is not installed or enabled` }, isError: true };
   }
+  const effectiveName = match.tool.name;
 
-  if (toolName === 'plugin_fire_webhook') {
+  if (effectiveName === 'plugin_fire_webhook') {
     const dispatched = await host.fireWebhook(match.plugin, agentId, args, userId);
     return {
       output: dispatched,
@@ -114,7 +120,7 @@ export async function dispatchTool(
     };
   }
 
-  if (toolName === 'plugin_agy_remote_status') {
+  if (effectiveName === 'plugin_agy_remote_status') {
     const callerRole = host.db.getUserById(userId)?.role ?? 'member';
     const [health, portsRes] = await Promise.all([
       fetchAgyHealth(match.plugin.config, host.agyRuntime, userId, undefined, callerRole),
@@ -133,7 +139,7 @@ export async function dispatchTool(
     };
   }
 
-  if (toolName === 'plugin_agy_remote_caffeinate') {
+  if (effectiveName === 'plugin_agy_remote_caffeinate') {
     const desired = typeof args.enabled === 'boolean' ? args.enabled : undefined;
     const res = await toggleAgyCaffeinate(match.plugin.config, desired, host.agyRuntime, userId);
     return {
@@ -142,14 +148,14 @@ export async function dispatchTool(
     };
   }
 
-  if (toolName === 'plugin_agy_remote_list_machines') {
+  if (effectiveName === 'plugin_agy_remote_list_machines') {
     const health = await fetchAgyHealth(match.plugin.config, host.agyRuntime, userId);
     return {
       output: { ok: health.online, machines: health.machines ?? [] },
     };
   }
 
-  if (toolName === 'plugin_agy_remote_list_ports') {
+  if (effectiveName === 'plugin_agy_remote_list_ports') {
     const machineId = typeof args.machineId === 'string' && args.machineId.trim() ? args.machineId.trim() : null;
     const portsRes = await discoverAgyLanPorts(match.plugin.config, host.agyRuntime, userId, machineId);
     return {
@@ -164,7 +170,7 @@ export async function dispatchTool(
     };
   }
 
-  if (toolName === 'plugin_agy_remote_handoff') {
+  if (effectiveName === 'plugin_agy_remote_handoff') {
     const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
     const machineId = typeof args.machineId === 'string' && args.machineId.trim() ? args.machineId.trim() : undefined;
     const conversationId = typeof args.conversationId === 'string' && args.conversationId.trim() ? args.conversationId.trim() : undefined;
@@ -185,11 +191,11 @@ export async function dispatchTool(
     };
   }
 
-  if (toolName.startsWith('plugin_agy_remote_')) {
+  if (effectiveName.startsWith('plugin_agy_remote_')) {
     return host.executeAgyExtendedTool(match.plugin);
   }
 
-  if (toolName.startsWith('plugin_coding_workbench_')) {
+  if (effectiveName.startsWith('plugin_coding_workbench_')) {
     return host.executeCodingWorkbenchTool(match.plugin);
   }
 
@@ -197,7 +203,7 @@ export async function dispatchTool(
     output: {
       ok: true,
       pluginId: match.plugin.id,
-      toolName,
+      toolName: effectiveName,
       agentId,
       args,
     },

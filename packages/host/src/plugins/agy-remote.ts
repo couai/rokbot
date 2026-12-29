@@ -29,3 +29,13 @@ export { rewriteAgyHtml } from './agy-remote/pages.js';
 export { handleAgyRemoteHttp } from './agy-remote/http-proxy.js';
 export { handleAgyRemoteUpgrade } from './agy-remote/ws-proxy.js';
 export { AgyRemoteEventBridge } from './agy-remote/event-bridge.js';
+export {
+  detectRunningNonDaemonSteps,
+  extractHierarchyFromObject,
+  hasDaemonFlag,
+  inspectMainTaskActiveSubtasks,
+  isChildConversation,
+  type AgyConversationHierarchy,
+  type MainTaskActiveSubtasksResult,
+  type RunningNonDaemonStepsResult,
+} from './agy-remote/task-hierarchy.js';

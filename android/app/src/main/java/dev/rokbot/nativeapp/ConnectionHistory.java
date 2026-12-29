@@ -671,7 +671,8 @@ public final class ConnectionHistory {
             }
         } else {
             status = verify(app, target.address, token, 10000, 20000);
-            Storage.saveCredentials(app, token, target.address, target.deviceId, target.reportedGatewayUrl);
+            Storage.saveCredentials(app, token, target.address, target.deviceId,
+                    GatewayEndpointRouter.resolveCanonicalGatewayUrl(target.address, target.reportedGatewayUrl));
             TailcatManager.get().clear();
         }
 

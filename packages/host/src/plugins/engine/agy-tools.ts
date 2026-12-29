@@ -22,6 +22,14 @@ import {
 import type { PluginTriggerEngine } from '../triggers.js';
 import type { InstalledPluginRecord } from '../types.js';
 
+export interface AgyTaskEvent {
+  kind: 'started' | 'watched' | 'cancelled';
+  conversationId: string;
+  agentId?: string;
+  ownerUserId: string;
+  title?: string;
+}
+
 interface AgyToolHost {
   db: HostDatabase;
   getTriggers(): PluginTriggerEngine | undefined;
@@ -29,6 +37,7 @@ interface AgyToolHost {
   getRuntime(): AgyRuntimeContext | undefined;
   updateConfig(pluginId: string, patch: Record<string, unknown>): InstalledPluginRecord;
   redactPluginConfig(config: Record<string, unknown>): Record<string, unknown>;
+  onAgyTaskEvent?: (ev: AgyTaskEvent) => void;
 }
 
 export async function executeAgyExtendedTool(
@@ -66,6 +75,15 @@ export async function executeAgyExtendedTool(
         },
         { userId, createdByAgentId: agentId },
       );
+      if (trigger.conversationId) {
+        host.onAgyTaskEvent?.({
+          kind: 'watched',
+          conversationId: trigger.conversationId,
+          agentId: trigger.agentId,
+          ownerUserId: userId,
+          title: trigger.name,
+        });
+      }
       return { output: { ok: true, trigger } };
     }
 
@@ -186,6 +204,13 @@ export async function executeAgyExtendedTool(
           },
           { userId, createdByAgentId: agentId },
         );
+        host.onAgyTaskEvent?.({
+          kind: 'started',
+          conversationId: created.id,
+          agentId: trigger.agentId,
+          ownerUserId: userId,
+          title: created.title,
+        });
       }
       return { output: { ...created, trigger } };
     }
@@ -215,17 +240,28 @@ export async function executeAgyExtendedTool(
           },
           { userId, createdByAgentId: agentId },
         );
+        host.onAgyTaskEvent?.({
+          kind: 'started',
+          conversationId: sent.conversationId,
+          agentId: trigger.agentId,
+          ownerUserId: userId,
+        });
       }
       return { output: { ...sent, trigger } };
     }
     if (toolName === 'plugin_agy_remote_cancel_task') {
-      return {
-        output: await cancelAgyTask(baseUrl, {
-          conversationId: String(args.conversationId ?? ''),
-          killBackgroundTasks: typeof args.killBackgroundTasks === 'boolean' ? args.killBackgroundTasks : true,
-          force: Boolean(args.force),
-        }),
-      };
+      const convId = String(args.conversationId ?? '');
+      const result = await cancelAgyTask(baseUrl, {
+        conversationId: convId,
+        killBackgroundTasks: typeof args.killBackgroundTasks === 'boolean' ? args.killBackgroundTasks : true,
+        force: Boolean(args.force),
+      });
+      host.onAgyTaskEvent?.({
+        kind: 'cancelled',
+        conversationId: convId,
+        ownerUserId: userId,
+      });
+      return { output: result };
     }
     if (toolName === 'plugin_agy_remote_respond_interaction') {
       return {

@@ -53,6 +53,14 @@ export {
   normalizeConnectorId,
   type ExtendedInstalledConnector,
 } from './manager/records.js';
+import {
+  buildQualifiedConnectorToolName,
+  disambiguateToolName,
+  isValidToolFunctionName,
+  matchesDisambiguatedToolName,
+  normalizeConnectorTools,
+  sanitizeConnectorToolName,
+} from './tool-names.js';
 
 export class ConnectorsManager {
   private readonly defaultWorkspaceDir: string;
@@ -306,7 +314,7 @@ export class ConnectorsManager {
     const hideHostAuth = viewer && viewer.viewerRole !== 'admin' && ownerUserId === null;
     const activeAcct = accounts.find((a) => a.isDefault) ?? accounts[0] ?? null;
     const disabledTools = Array.isArray(cfg.disabledTools) ? cfg.disabledTools.map(String) : [];
-    const tools = safeJson<ConnectorToolDef[]>(r.tools_json, []);
+    const tools = normalizeConnectorTools(safeJson<ConnectorToolDef[]>(r.tools_json, []), id);
     const disabledSet = new Set(disabledTools);
     const mappedTools = tools.map((t) => ({
       ...t,
@@ -415,11 +423,13 @@ export class ConnectorsManager {
       ...(input.disabledTools !== undefined ? { disabledTools: input.disabledTools } : {}),
     };
     const auth = isHttpMcp(kind) ? prepareHttpMcpAuth(config, input) : { ...input.auth };
-    const defaultTools: ConnectorToolDef[] =
+    const defaultTools: ConnectorToolDef[] = normalizeConnectorTools(
       input.tools ??
-      (isLocalMcpId(catalogId ?? id)
-        ? getLocalMcpTools(catalogId ?? id)
-        : catItem?.defaultTools ?? []);
+        (isLocalMcpId(catalogId ?? id)
+          ? getLocalMcpTools(catalogId ?? id)
+          : catItem?.defaultTools ?? []),
+      id,
+    );
 
     const initialStatus = isLocalMcpId(catalogId ?? id)
       ? 'connected'
@@ -530,7 +540,9 @@ export class ConnectorsManager {
         patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : Number(cur.enabled),
         JSON.stringify(nextCfg),
         sealSecretObject(this.db.dataDir, nextAuth),
-        patch.tools !== undefined ? JSON.stringify(patch.tools) : String(cur.tools_json ?? '[]'),
+        patch.tools !== undefined
+          ? JSON.stringify(normalizeConnectorTools(patch.tools, id))
+          : String(cur.tools_json ?? '[]'),
         nextShared,
         now,
         id,
@@ -586,31 +598,67 @@ export class ConnectorsManager {
 
   /* ---------------------------- Tool Resolution ---------------------------- */
 
-  listEnabledConnectorTools(caller?: { userId?: string; role?: 'admin' | 'member' }): { connector: ExtendedInstalledConnector; tool: ConnectorToolDef; qualifiedName: string }[] {
-    const out: { connector: ExtendedInstalledConnector; tool: ConnectorToolDef; qualifiedName: string }[] = [];
+  listEnabledConnectorTools(
+    caller?: { userId?: string; role?: 'admin' | 'member' },
+  ): {
+    connector: ExtendedInstalledConnector;
+    tool: ConnectorToolDef;
+    sanitizedName: string;
+    qualifiedName: string;
+  }[] {
+    const out: {
+      connector: ExtendedInstalledConnector;
+      tool: ConnectorToolDef;
+      sanitizedName: string;
+      qualifiedName: string;
+    }[] = [];
     const list = caller?.userId
       ? this.listInstalledForUser(caller.userId, caller.role ?? 'member')
       : this.listInstalled();
     for (const conn of list) {
       if (!conn.enabled || (isHttpMcp(conn.kind) && conn.status === 'auth-required')) continue;
+      const seenInConn = new Set<string>();
       for (const tool of conn.tools) {
         if (tool.enabled === false || conn.disabledTools.includes(tool.name)) continue;
+        const baseSanitized =
+          tool.exposedName && isValidToolFunctionName(tool.exposedName)
+            ? tool.exposedName
+            : sanitizeConnectorToolName(tool.name);
+        const sanitizedName = disambiguateToolName(baseSanitized, `${conn.id}\0${tool.name}`, seenInConn);
+        seenInConn.add(sanitizedName);
         out.push({
           connector: conn,
           tool,
-          qualifiedName: `conn_${conn.id}__${tool.name}`,
+          sanitizedName,
+          qualifiedName: buildQualifiedConnectorToolName(conn.id, tool.name),
         });
       }
     }
     return out;
   }
 
-  findToolOwner(toolName: string, caller?: { userId?: string; role?: 'admin' | 'member' }): { connector: ExtendedInstalledConnector; tool: ConnectorToolDef } | null {
+  findToolOwner(
+    toolName: string,
+    caller?: { userId?: string; role?: 'admin' | 'member' },
+  ): {
+    connector: ExtendedInstalledConnector;
+    tool: ConnectorToolDef;
+    sanitizedName: string;
+    qualifiedName: string;
+  } | null {
     const all = this.listEnabledConnectorTools(caller);
     const byQualified = all.find((x) => x.qualifiedName === toolName);
-    if (byQualified) return { connector: byQualified.connector, tool: byQualified.tool };
+    if (byQualified) return byQualified;
+    const bySanitized = all.find((x) => x.sanitizedName === toolName);
+    if (bySanitized) return bySanitized;
     const byRaw = all.find((x) => x.tool.name === toolName);
-    if (byRaw) return { connector: byRaw.connector, tool: byRaw.tool };
+    if (byRaw) return byRaw;
+    const byFallback = all.find(
+      (x) =>
+        matchesDisambiguatedToolName(toolName, x.qualifiedName, `${x.connector.id}\0${x.tool.name}`) ||
+        matchesDisambiguatedToolName(toolName, x.sanitizedName, `${x.connector.id}\0${x.tool.name}`),
+    );
+    if (byFallback) return byFallback;
     return null;
   }
 
@@ -621,20 +669,23 @@ export class ConnectorsManager {
       const res = (await this.mcp.request(conn, 'tools/list', {})) as { tools?: Array<Record<string, unknown>> } | null;
       const tools = Array.isArray(res?.tools) ? res.tools : [];
       if (tools.length === 0) return 0;
-      const mapped: ConnectorToolDef[] = tools
-        .filter((t) => typeof t?.name === 'string' && t.name)
-        .map((t) => ({
-          name: String(t.name),
-          description: typeof t.description === 'string' ? t.description : '',
-          enabled: true,
-          inputSchema:
-            t.inputSchema && typeof t.inputSchema === 'object'
-              ? (t.inputSchema as Record<string, unknown>)
-              : { type: 'object', properties: {} },
-          ...(t.annotations && typeof t.annotations === 'object' && (t.annotations as { readOnlyHint?: unknown }).readOnlyHint === true
-            ? { readOnlyHint: true }
-            : {}),
-        }));
+      const mapped: ConnectorToolDef[] = normalizeConnectorTools(
+        tools
+          .filter((t) => typeof t?.name === 'string' && t.name.trim().length > 0)
+          .map((t) => ({
+            name: String(t.name),
+            description: typeof t.description === 'string' ? t.description : '',
+            enabled: true,
+            inputSchema:
+              t.inputSchema && typeof t.inputSchema === 'object'
+                ? (t.inputSchema as Record<string, unknown>)
+                : { type: 'object', properties: {} },
+            ...(t.annotations && typeof t.annotations === 'object' && (t.annotations as { readOnlyHint?: unknown }).readOnlyHint === true
+              ? { readOnlyHint: true }
+              : {}),
+          })),
+        connectorId,
+      );
       if (mapped.length > 0) {
         this.db.db
           .prepare('UPDATE connectors SET tools_json = ?, updated_at_ms = ? WHERE id = ?')

@@ -10,6 +10,7 @@ import { executeNativeConnectorTool, testFeishuCredentials } from '../native-exe
 import type { ConnectorAccounts } from './accounts.js';
 import { ignoreUnsupportedInitialize, isAuthRequired, type McpTransport } from './mcp-transport.js';
 import { isHttpMcp, type ExtendedInstalledConnector } from './records.js';
+import { normalizeConnectorTools } from '../tool-names.js';
 
 interface HealthCheckDeps {
   db: HostDatabase;
@@ -35,7 +36,7 @@ export async function checkConnectorHealth(
 
   try {
     if (isLocalMcpId(presetId)) {
-      const tools = getLocalMcpTools(presetId);
+      const tools = normalizeConnectorTools(getLocalMcpTools(presetId), id);
       // Verify local MCP readiness
       if (presetId === 'mcp-filesystem') {
         const dir = typeof conn.config.rootDir === 'string' && conn.config.rootDir ? conn.config.rootDir : deps.defaultWorkspaceDir;
@@ -137,13 +138,18 @@ export async function checkConnectorHealth(
         tools?: { name: string; description?: string; inputSchema?: Record<string, unknown> }[];
       };
       const rawTools = Array.isArray(listResult?.tools) ? listResult.tools : [];
-      const discovered: ConnectorToolDef[] = rawTools.map((t) => ({
-        name: String(t.name),
-        connectorId: id,
-        description: String(t.description ?? ''),
-        inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
-        enabled: !conn.disabledTools.includes(String(t.name)),
-      }));
+      const discovered: ConnectorToolDef[] = normalizeConnectorTools(
+        rawTools
+          .filter((t) => typeof t?.name === 'string' && t.name.trim().length > 0)
+          .map((t) => ({
+            name: String(t.name),
+            connectorId: id,
+            description: String(t.description ?? ''),
+            inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
+            enabled: !conn.disabledTools.includes(String(t.name)),
+          })),
+        id,
+      );
       const now = Date.now();
       deps.db.db
         .prepare("UPDATE connectors SET tools_json = ?, status = 'connected', last_checked_at_ms = ?, last_error = NULL, updated_at_ms = ? WHERE id = ?")

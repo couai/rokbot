@@ -147,6 +147,7 @@ export type InstalledConnector = z.infer<typeof InstalledConnectorSchema>;
 export const ConnectorToolDefSchema = z
   .object({
     name: z.string().min(1),
+    exposedName: z.string().min(1).optional(),
     connectorId: z.string().min(1).optional(),
     title: z.string().optional(),
     description: z.string().default(''),

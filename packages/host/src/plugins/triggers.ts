@@ -124,6 +124,7 @@ export interface PluginEventEnvelope {
   data?: Record<string, unknown>;
   ownerUserId?: string;
   ts?: number;
+  explicitConversationOnly?: boolean;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -184,6 +185,7 @@ export class PluginTriggerEngine {
   private readonly enrichers = new Map<string, PluginTriggerEnricher>();
   private readonly pluginMeta = new Map<string, PluginTriggerMeta>();
   private readonly cooldowns = new Map<string, number>();
+  private readonly changeListeners = new Set<(affectedAgentIds: string[]) => void>();
   private readonly now: () => number;
   private bus?: EventBus;
   private wakeBotFn?: WakeBotFn;
@@ -203,6 +205,25 @@ export class PluginTriggerEngine {
 
   setWakeBot(fn: WakeBotFn): void {
     this.wakeBotFn = fn;
+  }
+
+  onChange(listener: (affectedAgentIds: string[]) => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
+  private notifyChange(agentIds: Array<string | undefined | null>): void {
+    if (this.changeListeners.size === 0) return;
+    const unique = Array.from(new Set(agentIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)));
+    for (const listener of this.changeListeners) {
+      try {
+        listener(unique);
+      } catch {
+        // non-fatal listener error
+      }
+    }
   }
 
   private readStore(): PluginTriggerStore {
@@ -433,6 +454,15 @@ export class PluginTriggerEngine {
     });
   }
 
+  listEnabledTriggers(pluginId?: string): PluginTriggerRecord[] {
+    const clean = pluginId ? pluginId.trim().toLowerCase() : '';
+    return this.readStore().triggers.filter((t) => {
+      if (!t.enabled) return false;
+      if (clean && t.pluginId !== clean && t.pluginId !== '*') return false;
+      return true;
+    });
+  }
+
   getHistory(opts: { pluginId?: string; userId?: string; role?: 'admin' | 'member'; limit?: number } = {}): PluginTriggerHistoryEntry[] {
     const clean = opts.pluginId ? opts.pluginId.trim().toLowerCase() : '';
     const role = opts.role ?? 'member';
@@ -483,11 +513,13 @@ export class PluginTriggerEngine {
       const updated = this.sanitizeTrigger(enrichedInput, opts.userId, store, existing);
       store.triggers[existingIdx] = updated;
       this.writeStore(store);
+      this.notifyChange([existing.agentId, updated.agentId]);
       return updated;
     }
     const trigger = this.sanitizeTrigger(enrichedInput, opts.userId, store);
     store.triggers.push(trigger);
     this.writeStore(store);
+    this.notifyChange([trigger.agentId]);
     return trigger;
   }
 
@@ -516,6 +548,7 @@ export class PluginTriggerEngine {
     const updated = this.sanitizeTrigger(nextPatch, existing.ownerUserId, store, existing);
     store.triggers[idx] = updated;
     this.writeStore(store);
+    this.notifyChange([existing.agentId, updated.agentId]);
     return updated;
   }
 
@@ -528,12 +561,13 @@ export class PluginTriggerEngine {
     if (!this.canAccess(existing.ownerUserId, opts.userId, role)) throw notFound(`Trigger not found: ${id}`);
     store.triggers.splice(idx, 1);
     this.writeStore(store);
+    this.notifyChange([existing.agentId]);
     return { ok: true, deleted: true, id };
   }
 
   private matchesTrigger(
     trigger: PluginTriggerRecord,
-    evt: { pluginId: string; event: string; data: Record<string, unknown>; ownerUserId?: string },
+    evt: { pluginId: string; event: string; data: Record<string, unknown>; ownerUserId?: string; explicitConversationOnly?: boolean },
     enriched: PluginTriggerEnrichedContext,
   ): boolean {
     if (!trigger.enabled) return false;
@@ -541,6 +575,7 @@ export class PluginTriggerEngine {
     if (!evt.ownerUserId || !trigger.ownerUserId || trigger.ownerUserId !== evt.ownerUserId) return false;
     if (trigger.pluginId !== '*' && trigger.pluginId !== evt.pluginId) return false;
     if (!trigger.events.includes('*') && !trigger.events.includes(evt.event)) return false;
+    if (evt.explicitConversationOnly && !trigger.conversationId) return false;
     const projectId =
       (enriched.projectId && enriched.projectId.trim()) ||
       (typeof evt.data.projectId === 'string' ? evt.data.projectId.trim() : '');
@@ -642,6 +677,7 @@ export class PluginTriggerEngine {
       results,
     });
     this.writeStore(freshStore);
+    this.notifyChange([targetRecord.agentId, agentId]);
     if (!ok) {
       console.warn(
         `[plugin-triggers] trigger ${trigger.id} (${trigger.pluginId}:${evt.event}) finished with ok=false: ${JSON.stringify(results)}`,
@@ -762,7 +798,13 @@ export class PluginTriggerEngine {
     const fired: Array<{ triggerId: string; ok: boolean; results: Record<string, unknown> }> = [];
     const tsNow = this.now();
     for (const trigger of store.triggers) {
-      if (!this.matchesTrigger(trigger, { pluginId, event: eventName, data, ownerUserId: rawEvent.ownerUserId }, enriched)) {
+      if (!this.matchesTrigger(trigger, {
+        pluginId,
+        event: eventName,
+        data,
+        ownerUserId: rawEvent.ownerUserId,
+        explicitConversationOnly: rawEvent.explicitConversationOnly,
+      }, enriched)) {
         continue;
       }
       const convKey =

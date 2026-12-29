@@ -3,7 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CredentialStore, type SafeCipher } from '../src/main/credential-store.js';
-import { HostBridge } from '../src/main/host-bridge.js';
+import {
+  HostBridge,
+  isPrivateOrLoopbackOrigin,
+  resolveCanonicalDesktopGatewayUrl,
+} from '../src/main/host-bridge.js';
 import { IPC } from '../src/shared/ipc-channels.js';
 
 const tempDirs: string[] = [];
@@ -231,5 +235,98 @@ describe('HostBridge', () => {
     await expect(bridge.resolveVncUrl('/vnc/desktop\\..\\secret')).rejects.toThrow(/Invalid VNC path/);
     await expect(bridge.resolveVncUrl('//evil.com/vnc/desktop/vnc.html')).rejects.toThrow(/Invalid VNC path/);
     await expect(bridge.resolveVncUrl('https://evil.com/vnc/desktop/vnc.html')).rejects.toThrow(/Invalid VNC path/);
+  });
+
+  it('classifies private/loopback/internal origins and preserves reachable gatewayUrl behind FRP/reverse proxies', () => {
+    expect(isPrivateOrLoopbackOrigin('http://192.168.1.5:18990')).toBe(true);
+    expect(isPrivateOrLoopbackOrigin('http://10.0.0.1:18990')).toBe(true);
+    expect(isPrivateOrLoopbackOrigin('http://172.17.0.2:18990')).toBe(true);
+    expect(isPrivateOrLoopbackOrigin('http://100.64.0.1:18990')).toBe(true);
+    expect(isPrivateOrLoopbackOrigin('http://169.254.1.1:18990')).toBe(true);
+    expect(isPrivateOrLoopbackOrigin('http://127.0.0.1:18990')).toBe(true);
+    expect(isPrivateOrLoopbackOrigin('http://[::1]:18990')).toBe(true);
+    expect(isPrivateOrLoopbackOrigin('http://[::ffff:192.168.1.5]:18990')).toBe(true);
+    expect(isPrivateOrLoopbackOrigin('http://[::ffff:c0a8:0105]:18990')).toBe(true);
+    expect(isPrivateOrLoopbackOrigin('http://[fd00::1]:18990')).toBe(true);
+    expect(isPrivateOrLoopbackOrigin('http://[fe80::1]:18990')).toBe(true);
+    expect(isPrivateOrLoopbackOrigin('http://rokbot:18990')).toBe(true);
+    expect(isPrivateOrLoopbackOrigin('http://nas.local:18990')).toBe(true);
+
+    expect(isPrivateOrLoopbackOrigin('https://frp.example.com')).toBe(false);
+    expect(isPrivateOrLoopbackOrigin('http://172.32.0.1:18990')).toBe(false);
+    expect(isPrivateOrLoopbackOrigin('http://8.8.8.8:18990')).toBe(false);
+    expect(isPrivateOrLoopbackOrigin('http://[2001:4860:4860::8888]:18990')).toBe(false);
+
+    expect(resolveCanonicalDesktopGatewayUrl('http://frp.example.com:18990/', 'http://192.168.1.5:18990')).toBe(
+      'http://frp.example.com:18990',
+    );
+    expect(resolveCanonicalDesktopGatewayUrl('https://frp.example.com/', 'http://192.168.1.5:18990')).toBe(
+      'https://frp.example.com',
+    );
+    expect(resolveCanonicalDesktopGatewayUrl('https://frp.example.com', 'http://172.17.0.2:18990')).toBe(
+      'https://frp.example.com',
+    );
+    expect(resolveCanonicalDesktopGatewayUrl('https://frp.example.com', 'http://rokbot:18990')).toBe(
+      'https://frp.example.com',
+    );
+    expect(resolveCanonicalDesktopGatewayUrl('http://192.168.1.10:18990', 'http://172.17.0.2:18990')).toBe(
+      'http://192.168.1.10:18990',
+    );
+    expect(resolveCanonicalDesktopGatewayUrl('http://192.168.1.10:18990', 'http://127.0.0.1:18990')).toBe(
+      'http://192.168.1.10:18990',
+    );
+    expect(resolveCanonicalDesktopGatewayUrl('https://frp.example.com', 'http://frp.example.com')).toBe(
+      'https://frp.example.com',
+    );
+    expect(resolveCanonicalDesktopGatewayUrl('http://frp.example.com:18990', 'https://frp.example.com/')).toBe(
+      'https://frp.example.com',
+    );
+    // Tailcat entry without explicit publicServer preserves existing non-loopback acceptance
+    expect(
+      resolveCanonicalDesktopGatewayUrl('http://127.0.0.1:45678', 'http://192.168.1.5:18990', {
+        isTailcatEntry: true,
+        hasExplicitPublicServer: false,
+      }),
+    ).toBe('http://192.168.1.5:18990');
+    expect(
+      resolveCanonicalDesktopGatewayUrl('http://127.0.0.1:45678', 'http://127.0.0.1:18990', {
+        isTailcatEntry: true,
+        hasExplicitPublicServer: false,
+      }),
+    ).toBe('http://127.0.0.1:45678');
+  });
+
+  it('preserves FRP public gatewayUrl in bridge.pair() when /connect/login reports a private LAN IP', async () => {
+    const store = await makeStore();
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/connect/login')) {
+        return new Response(
+          JSON.stringify({
+            deviceId: 'dev-frp-1',
+            token: 'C'.repeat(43),
+            gatewayUrl: 'http://192.168.1.50:18990',
+            user: { id: 'u1', username: 'admin', displayName: 'Admin', role: 'admin' },
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ error: 'unexpected' }), { status: 404 });
+    };
+
+    const bridge = new HostBridge({
+      store,
+      platform: 'linux',
+      clientDeviceId: 'desktop-frp-id',
+      fetchImpl: mockFetch,
+    });
+
+    const account = await bridge.pair({
+      gatewayUrl: 'https://frp.example.com/',
+      username: 'admin',
+      password: 'admin-password',
+    });
+
+    expect(account.gatewayUrl).toBe('https://frp.example.com');
   });
 });

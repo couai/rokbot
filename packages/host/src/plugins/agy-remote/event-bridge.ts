@@ -3,6 +3,7 @@ import http from 'node:http';
 import https from 'node:https';
 import type { EventBus } from '../../events/bus.js';
 import type { HostDatabase } from '../../storage/db.js';
+import type { LiveWorkerSummary } from '../../storage/repos/context.js';
 import {
   assertConnectRpcResponse,
   createHttpConnectRpc,
@@ -16,10 +17,55 @@ import type { PluginTriggerEngine } from '../triggers.js';
 import type { RemotePluginHost } from '../types.js';
 import { AGY_REMOTE_MOUNT_PREFIX, AGY_REMOTE_PLUGIN_ID } from './constants.js';
 import { resolveAgyTarget, resolveAgyUpstreamUrl, type AgyRuntimeContext } from './discovery.js';
+import {
+  extractHierarchyFromObject,
+  inspectMainTaskActiveSubtasks,
+  isChildConversation,
+} from './task-hierarchy.js';
 
 type AgyBridgeTarget =
   | { kind: 'http'; key: string; url: string; ownerUserId?: string; machineId?: string }
   | { kind: 'tunnel'; key: string; session: AgyTunnelSession; ownerUserId: string; machineId: string };
+
+interface ConvMetaCacheEntry {
+  ts: number;
+  hierarchyTs?: number;
+  hierarchyChecked?: boolean;
+  projectId?: string;
+  projectName?: string;
+  title?: string;
+  workspace?: string;
+  parentConversationId?: string;
+  rootConversationId?: string;
+}
+
+interface TrajStateEntry {
+  conversationId: string;
+  ownerUserId?: string;
+  rawStatus: string;
+  effectiveStatus: 'running' | 'waiting_for_user' | 'idle';
+  runningSince: number;
+  title: string;
+  stepCount: number | null;
+  subtaskWaiting: boolean;
+  activeSubtaskCount: number;
+  subtaskDetail?: string;
+  idleSettlingSince: number;
+}
+
+interface RecentWatchEntry {
+  conversationId: string;
+  ownerUserId: string;
+  agentId: string;
+  title?: string;
+  startedAtMs: number;
+  optimisticUntilMs: number;
+}
+
+const META_TTL_MS = 60_000;
+const HIERARCHY_TTL_MS = 10 * 60_000;
+const DEFAULT_SUBTASK_SETTLE_MS = 8_000;
+const DEFAULT_OPTIMISTIC_START_GRACE_MS = 20_000;
 
 function extractTrajectoryWorkspace(trajInfo: Record<string, unknown> | undefined): string {
   if (!trajInfo || typeof trajInfo !== 'object') return '';
@@ -38,10 +84,16 @@ function extractTrajectoryWorkspace(trajInfo: Record<string, unknown> | undefine
   return raw;
 }
 
+function stripTriggerNamePrefix(name: string | undefined): string {
+  if (!name) return '';
+  return name.replace(/^(?:完成提醒|跟进提醒)\s*[·•-]\s*/, '').trim();
+}
+
 /**
  * Optional SSE & trajectory polling bridge forwarding `task_done` / `waiting_for_user`
  * events from local/remote agy-remote targets (HTTP or WS tunnel) into RokBot's
- * notifications feed & PluginTriggerEngine.
+ * notifications feed & PluginTriggerEngine. Also projects active watched remote tasks
+ * into the owning Bot's live working status.
  */
 export class AgyRemoteEventBridge {
   private stopped = true;
@@ -50,14 +102,17 @@ export class AgyRemoteEventBridge {
   private pollTimer: NodeJS.Timeout | null = null;
   private pollPromise: Promise<void> | null = null;
   private readonly pollIntervalMs: number;
+  private readonly subtaskSettleMs: number;
+  private readonly optimisticStartGraceMs: number;
+  private readonly onAgentWorkChanged?: (agentId: string) => void;
+  private readonly now: () => number;
   private readonly initializedTargets = new Set<string>();
-  private readonly trajStates = new Map<string, { status: string; runningSince: number; title: string }>();
+  private readonly trajStates = new Map<string, TrajStateEntry>();
   private readonly tunnelSseControllers = new Map<string, AbortController>();
   private readonly projectsCache = new Map<string, { ts: number; projects: AgyProjectInfo[] }>();
-  private readonly convMetaCache = new Map<
-    string,
-    { ts: number; projectId?: string; projectName?: string; title?: string; workspace?: string }
-  >();
+  private readonly convMetaCache = new Map<string, ConvMetaCacheEntry>();
+  private readonly recentWatches = new Map<string, RecentWatchEntry>();
+  private readonly lastPublishedWorkSig = new Map<string, string>();
   private readonly warnLastAt = new Map<string, number>();
   private readonly pollBackoffUntil = new Map<string, number>();
   private readonly recentDispatchedEvents = new Map<string, number>();
@@ -69,9 +124,19 @@ export class AgyRemoteEventBridge {
     private readonly engine: RemotePluginHost,
     private readonly runtime?: AgyRuntimeContext,
     private readonly triggers?: PluginTriggerEngine,
-    opts?: { pollIntervalMs?: number },
+    opts?: {
+      pollIntervalMs?: number;
+      subtaskSettleMs?: number;
+      optimisticStartGraceMs?: number;
+      onAgentWorkChanged?: (agentId: string) => void;
+      now?: () => number;
+    },
   ) {
     this.pollIntervalMs = Math.max(100, opts?.pollIntervalMs ?? 5_000);
+    this.subtaskSettleMs = Math.max(0, opts?.subtaskSettleMs ?? DEFAULT_SUBTASK_SETTLE_MS);
+    this.optimisticStartGraceMs = Math.max(0, opts?.optimisticStartGraceMs ?? DEFAULT_OPTIMISTIC_START_GRACE_MS);
+    this.onAgentWorkChanged = opts?.onAgentWorkChanged;
+    this.now = opts?.now ?? (() => Date.now());
     if (this.runtime) {
       this.runtime.tunnelHub.setTaskDoneHandler((userId, machineId, info) => {
         const session = this.runtime?.tunnelHub.getSession(userId, machineId) ?? null;
@@ -103,8 +168,180 @@ export class AgyRemoteEventBridge {
     }
   }
 
+  noteTaskDispatched(info: {
+    conversationId: string;
+    agentId?: string;
+    ownerUserId: string;
+    title?: string;
+  }): void {
+    const convId = info.conversationId.trim();
+    const ownerUserId = info.ownerUserId.trim();
+    if (!convId || !ownerUserId) return;
+    const now = this.now();
+    const key = `${ownerUserId}::${convId}`;
+    this.recentWatches.set(key, {
+      conversationId: convId,
+      ownerUserId,
+      agentId: info.agentId?.trim() ?? '',
+      ...(info.title?.trim() ? { title: info.title.trim() } : {}),
+      startedAtMs: now,
+      optimisticUntilMs: now + this.optimisticStartGraceMs,
+    });
+    this.syncWatchedAgentsProgress(info.agentId ? [info.agentId] : undefined);
+  }
+
+  noteTaskCancelled(conversationId: string): void {
+    const convId = conversationId.trim();
+    if (!convId) return;
+    for (const [k, watch] of this.recentWatches) {
+      if (watch.conversationId === convId) {
+        this.recentWatches.delete(k);
+      }
+    }
+    for (const state of this.trajStates.values()) {
+      if (state.conversationId === convId) {
+        state.effectiveStatus = 'idle';
+        state.subtaskWaiting = false;
+        state.activeSubtaskCount = 0;
+        state.subtaskDetail = undefined;
+        state.idleSettlingSince = 0;
+      }
+    }
+    this.syncWatchedAgentsProgress();
+  }
+
+  private clearRecentWatchForConv(conversationId: string, ownerUserId?: string): void {
+    for (const [k, watch] of this.recentWatches) {
+      if (watch.conversationId !== conversationId) continue;
+      if (ownerUserId && watch.ownerUserId !== ownerUserId) continue;
+      this.recentWatches.delete(k);
+    }
+  }
+
+  getLiveWorkersForAgent(agentId: string): LiveWorkerSummary[] {
+    if (!this.triggers || typeof this.triggers.listEnabledTriggers !== 'function') return [];
+    const agent = this.db.getAgentRecord(agentId);
+    if (!agent) return [];
+
+    const enabledTriggers = this.triggers.listEnabledTriggers(AGY_REMOTE_PLUGIN_ID);
+    const matchingByConv = new Map<string, { triggerName: string }>();
+    for (const t of enabledTriggers) {
+      if (t.agentId !== agentId) continue;
+      if (t.ownerUserId !== agent.ownerUserId) continue;
+      const convId = t.conversationId.trim();
+      if (!convId) continue;
+      if (!t.events.includes('task_done') && !t.events.includes('*')) continue;
+      if (!matchingByConv.has(convId)) {
+        matchingByConv.set(convId, { triggerName: t.name });
+      }
+    }
+    if (matchingByConv.size === 0) return [];
+
+    const now = this.now();
+    const out: LiveWorkerSummary[] = [];
+    for (const [convId, { triggerName }] of matchingByConv) {
+      let runningEntry: TrajStateEntry | undefined;
+      for (const entry of this.trajStates.values()) {
+        if (entry.conversationId !== convId) continue;
+        if (entry.effectiveStatus !== 'running') continue;
+        if (entry.ownerUserId && entry.ownerUserId !== agent.ownerUserId) continue;
+        runningEntry = entry;
+        break;
+      }
+
+      const watchKey = `${agent.ownerUserId}::${convId}`;
+      const watch = this.recentWatches.get(watchKey);
+      const optimisticActive = Boolean(watch && now < watch.optimisticUntilMs);
+      if (!runningEntry && !optimisticActive) continue;
+
+      let cachedTitle = '';
+      for (const [mk, meta] of this.convMetaCache) {
+        if (mk.endsWith(`::${convId}`) && meta.title) {
+          cachedTitle = meta.title;
+          break;
+        }
+      }
+
+      const title =
+        runningEntry?.title ||
+        cachedTitle ||
+        watch?.title ||
+        stripTriggerNamePrefix(triggerName) ||
+        `反重力任务 ${convId.slice(0, 8)}`;
+
+      const lastActivity =
+        runningEntry?.subtaskWaiting && runningEntry.activeSubtaskCount > 0
+          ? `反重力执行中（${runningEntry.activeSubtaskCount} 个子任务）`
+          : runningEntry?.subtaskWaiting && runningEntry.idleSettlingSince > 0
+            ? '反重力汇总中'
+            : '反重力远程执行中';
+
+      const startedAtMs = runningEntry?.runningSince || watch?.startedAtMs || now;
+      out.push({
+        kind: 'agy-remote',
+        workId: `agy:${convId}`,
+        title,
+        status: 'running',
+        elapsedMs: Math.max(0, now - startedAtMs),
+        toolCallCount: Math.max(0, runningEntry?.stepCount ?? 0),
+        lastActivity,
+        stalled: false,
+        startedAtMs,
+        background: true,
+      });
+    }
+    return out;
+  }
+
+  syncWatchedAgentsProgress(extraAgentIds?: Iterable<string>): void {
+    const candidateIds = new Set<string>();
+    if (extraAgentIds) {
+      for (const id of extraAgentIds) {
+        if (id && id.trim()) candidateIds.add(id.trim());
+      }
+    }
+    for (const id of this.lastPublishedWorkSig.keys()) {
+      candidateIds.add(id);
+    }
+    if (this.triggers && typeof this.triggers.listEnabledTriggers === 'function') {
+      for (const t of this.triggers.listEnabledTriggers(AGY_REMOTE_PLUGIN_ID)) {
+        if (t.agentId && t.conversationId) {
+          candidateIds.add(t.agentId);
+        }
+      }
+    }
+    for (const watch of this.recentWatches.values()) {
+      if (watch.agentId) candidateIds.add(watch.agentId);
+    }
+
+    for (const agentId of candidateIds) {
+      const workers = this.getLiveWorkersForAgent(agentId);
+      const sig = workers.map((w) => `${w.workId}|${w.title}|${w.lastActivity}`).join(';');
+      const prevSig = this.lastPublishedWorkSig.get(agentId) ?? '';
+      if (sig === prevSig) continue;
+      if (sig) {
+        this.lastPublishedWorkSig.set(agentId, sig);
+      } else {
+        this.lastPublishedWorkSig.delete(agentId);
+      }
+      try {
+        this.onAgentWorkChanged?.(agentId);
+      } catch (err) {
+        this.warnThrottled(`sync:${agentId}`, `onAgentWorkChanged failed for ${agentId}`, err);
+      }
+    }
+  }
+
+  private hasExplicitConversationTrigger(conversationId: string, ownerUserId?: string): boolean {
+    if (!this.triggers || typeof this.triggers.listEnabledTriggers !== 'function' || !conversationId) return false;
+    return this.triggers.listEnabledTriggers(AGY_REMOTE_PLUGIN_ID).some((t) => {
+      if (ownerUserId && t.ownerUserId !== ownerUserId) return false;
+      return t.conversationId.trim() === conversationId;
+    });
+  }
+
   private warnThrottled(key: string, message: string, err?: unknown, intervalMs = 60_000): void {
-    const now = Date.now();
+    const now = this.now();
     const prev = this.warnLastAt.get(key) ?? 0;
     if (now - prev < intervalMs) return;
     this.warnLastAt.set(key, now);
@@ -176,13 +413,38 @@ export class AgyRemoteEventBridge {
     return targets;
   }
 
-  private async enrichEventPayload(
+  private getCachedHierarchy(
+    targetKey: string,
+    conversationId: string,
+    trajInfo?: Record<string, unknown>,
+  ): { parentConversationId?: string; rootConversationId?: string; checked: boolean } {
+    const fromTraj = extractHierarchyFromObject(trajInfo);
+    const cached = this.convMetaCache.get(`${targetKey}::${conversationId}`);
+    const now = this.now();
+    const hierarchyValid = Boolean(
+      cached?.hierarchyChecked && cached.hierarchyTs && now - cached.hierarchyTs < HIERARCHY_TTL_MS,
+    );
+    const parentConversationId = fromTraj.parentConversationId || (hierarchyValid ? cached?.parentConversationId : undefined);
+    const rootConversationId = fromTraj.rootConversationId || (hierarchyValid ? cached?.rootConversationId : undefined);
+    const checked = Boolean(fromTraj.parentConversationId || fromTraj.rootConversationId || hierarchyValid);
+    return {
+      ...(parentConversationId ? { parentConversationId } : {}),
+      ...(rootConversationId ? { rootConversationId } : {}),
+      checked,
+    };
+  }
+
+  private async resolveConversationMeta(
     target: AgyBridgeTarget | null,
     rawInfo: Record<string, unknown>,
-    trajInfo?: Record<string, unknown>,
+    opts: { trajInfo?: Record<string, unknown>; requireHierarchy?: boolean } = {},
   ): Promise<Record<string, unknown>> {
+    const trajInfo = opts.trajInfo;
     const conversationId = String(rawInfo.conversationId ?? rawInfo.id ?? '').trim();
     const trajMeta = (trajInfo?.metadata ?? {}) as Record<string, unknown>;
+    const rawHierarchy = extractHierarchyFromObject(rawInfo);
+    const trajHierarchy = extractHierarchyFromObject(trajInfo);
+
     const initialProjectId =
       (typeof rawInfo.projectId === 'string' ? rawInfo.projectId.trim() : '') ||
       (typeof trajInfo?.projectId === 'string' ? trajInfo.projectId.trim() : '') ||
@@ -199,26 +461,47 @@ export class AgyRemoteEventBridge {
     let projectName = initialProjectName;
     let title = initialTitle;
     let workspace = initialWorkspace;
+    let parentConversationId = rawHierarchy.parentConversationId || trajHierarchy.parentConversationId || '';
+    let rootConversationId = rawHierarchy.rootConversationId || trajHierarchy.rootConversationId || '';
 
-    if (target && conversationId && (!projectId || !projectName)) {
+    if (target && conversationId) {
       const cacheKey = `${target.key}::${conversationId}`;
-      const now = Date.now();
+      const now = this.now();
       const cached = this.convMetaCache.get(cacheKey);
-      if (cached && now - cached.ts < 60_000 && cached.projectId && cached.projectName) {
-        projectId = projectId || cached.projectId;
-        projectName = projectName || cached.projectName;
-        title = title || cached.title || '';
-        workspace = workspace || cached.workspace || '';
-      } else {
+      const projectCacheValid = Boolean(cached && now - cached.ts < META_TTL_MS);
+      const hierarchyCacheValid = Boolean(
+        cached?.hierarchyChecked && cached.hierarchyTs && now - cached.hierarchyTs < HIERARCHY_TTL_MS,
+      );
+
+      if (projectCacheValid) {
+        projectId = projectId || cached?.projectId || '';
+        projectName = projectName || cached?.projectName || '';
+        title = title || cached?.title || '';
+        workspace = workspace || cached?.workspace || '';
+      }
+      if (hierarchyCacheValid) {
+        parentConversationId = parentConversationId || cached?.parentConversationId || '';
+        rootConversationId = rootConversationId || cached?.rootConversationId || '';
+      }
+
+      const needProject = !projectId || !projectName;
+      const needHierarchy = Boolean(
+        opts.requireHierarchy && !parentConversationId && !rootConversationId && !hierarchyCacheValid,
+      );
+
+      if (needProject || needHierarchy) {
         try {
           const cachedProjects = this.projectsCache.get(target.key);
-          const projects = cachedProjects && now - cachedProjects.ts < 60_000 ? cachedProjects.projects : undefined;
+          const projects = cachedProjects && now - cachedProjects.ts < META_TTL_MS ? cachedProjects.projects : undefined;
           const resolved = await resolveAgyConversationProjectMeta(this.createRpcCaller(target), {
             conversationId,
             title,
             workspace,
             projectId,
             projectName,
+            parentConversationId: parentConversationId || undefined,
+            rootConversationId: rootConversationId || undefined,
+            requireHierarchy: needHierarchy,
             projects,
             mountPrefix: AGY_REMOTE_MOUNT_PREFIX,
           });
@@ -229,15 +512,21 @@ export class AgyRemoteEventBridge {
           projectName = resolved.projectName || projectName;
           title = resolved.title || title;
           workspace = resolved.workspace || workspace;
-          if (projectId || projectName) {
-            this.convMetaCache.set(cacheKey, {
-              ts: now,
-              ...(projectId ? { projectId } : {}),
-              ...(projectName ? { projectName } : {}),
-              ...(title ? { title } : {}),
-              ...(workspace ? { workspace } : {}),
-            });
-          }
+          parentConversationId = resolved.parentConversationId || parentConversationId;
+          rootConversationId = resolved.rootConversationId || rootConversationId;
+          const nextEntry: ConvMetaCacheEntry = {
+            ts: now,
+            ...(projectId ? { projectId } : {}),
+            ...(projectName ? { projectName } : {}),
+            ...(title ? { title } : {}),
+            ...(workspace ? { workspace } : {}),
+            ...(parentConversationId ? { parentConversationId } : cached?.parentConversationId ? { parentConversationId: cached.parentConversationId } : {}),
+            ...(rootConversationId ? { rootConversationId } : cached?.rootConversationId ? { rootConversationId: cached.rootConversationId } : {}),
+            ...(needHierarchy || cached?.hierarchyChecked
+              ? { hierarchyChecked: true, hierarchyTs: now }
+              : {}),
+          };
+          this.convMetaCache.set(cacheKey, nextEntry);
         } catch (err) {
           this.warnThrottled(
             `meta:${target.key}:${conversationId}`,
@@ -256,32 +545,92 @@ export class AgyRemoteEventBridge {
       ...(projectId ? { projectId } : {}),
       ...(projectName ? { projectName } : {}),
       ...(workspace ? { workspace } : {}),
+      ...(parentConversationId ? { parentConversationId } : {}),
+      ...(rootConversationId ? { rootConversationId } : {}),
       ...(target?.machineId && rawInfo.machineId === undefined ? { machineId: target.machineId } : {}),
     };
+  }
+
+  private async enrichEventPayload(
+    target: AgyBridgeTarget | null,
+    rawInfo: Record<string, unknown>,
+    trajInfo?: Record<string, unknown>,
+    requireHierarchy = true,
+  ): Promise<Record<string, unknown>> {
+    return this.resolveConversationMeta(target, rawInfo, { trajInfo, requireHierarchy });
   }
 
   private async dispatchEvent(
     target: AgyBridgeTarget | null,
     eventName: 'task_done' | 'waiting_for_user',
     rawInfo: Record<string, unknown>,
-    opts: { ownerUserId?: string; machineId?: string; broadcast?: boolean; trajInfo?: Record<string, unknown> } = {},
+    opts: {
+      ownerUserId?: string;
+      machineId?: string;
+      broadcast?: boolean;
+      trajInfo?: Record<string, unknown>;
+      alreadyVerifiedMainDone?: boolean;
+    } = {},
   ): Promise<void> {
     const convKey = String(rawInfo.conversationId ?? rawInfo.id ?? '').trim();
-    if (convKey) {
-      const dedupeKey = `${target?.key ?? 'global'}:${eventName}:${convKey}`;
-      const now = Date.now();
-      const prevAt = this.recentDispatchedEvents.get(dedupeKey) ?? 0;
-      if (now - prevAt < 5_000) {
+    const enriched = await this.enrichEventPayload(target, rawInfo, opts.trajInfo, true);
+    const resolvedOwner =
+      opts.ownerUserId ??
+      target?.ownerUserId ??
+      ((this.db.db.prepare("SELECT id FROM users WHERE role = 'admin' ORDER BY created_at_ms ASC LIMIT 1").get() as { id?: string } | undefined)?.id);
+
+    const hierarchy = extractHierarchyFromObject(enriched);
+    const isChild = Boolean(convKey && isChildConversation(convKey, hierarchy));
+
+    if (isChild) {
+      // Child/subagent completions never broadcast global task_done and only wake exact child-pinned triggers.
+      if (!this.hasExplicitConversationTrigger(convKey, resolvedOwner)) {
         return;
       }
-      this.recentDispatchedEvents.set(dedupeKey, now);
-      if (this.recentDispatchedEvents.size > 256) {
-        for (const [k, ts] of this.recentDispatchedEvents) {
-          if (now - ts >= 10_000) this.recentDispatchedEvents.delete(k);
-        }
+      if (!this.recordDispatchedDedupe(target?.key ?? 'global', eventName, convKey)) {
+        return;
+      }
+      this.clearRecentWatchForConv(convKey, resolvedOwner);
+      await this.emitToTriggers(eventName, enriched, resolvedOwner, { explicitConversationOnly: true });
+      this.syncWatchedAgentsProgress();
+      return;
+    }
+
+    if (eventName === 'task_done' && target && convKey && !opts.alreadyVerifiedMainDone) {
+      const subtasks = await inspectMainTaskActiveSubtasks(this.createRpcCaller(target), {
+        conversationId: convKey,
+      });
+      if (subtasks.hasActiveSubtasks) {
+        const stateKey = `${target.key}::${convKey}`;
+        const prev = this.trajStates.get(stateKey);
+        const now = this.now();
+        const title = String(enriched.title ?? prev?.title ?? '').trim().slice(0, 100);
+        this.trajStates.set(stateKey, {
+          conversationId: convKey,
+          ...(target.ownerUserId ? { ownerUserId: target.ownerUserId } : {}),
+          rawStatus: prev?.rawStatus ?? 'CASCADE_RUN_STATUS_IDLE',
+          effectiveStatus: 'running',
+          runningSince: prev?.runningSince || now,
+          title,
+          stepCount: prev?.stepCount ?? null,
+          subtaskWaiting: true,
+          activeSubtaskCount: subtasks.activeChildCount + subtasks.activeBgStepCount,
+          subtaskDetail: subtasks.detail,
+          idleSettlingSince: 0,
+        });
+        this.syncWatchedAgentsProgress();
+        return;
       }
     }
-    const enriched = await this.enrichEventPayload(target, rawInfo, opts.trajInfo);
+
+    if (convKey && !this.recordDispatchedDedupe(target?.key ?? 'global', eventName, convKey)) {
+      return;
+    }
+
+    if (eventName === 'task_done' && convKey) {
+      this.clearRecentWatchForConv(convKey, resolvedOwner);
+    }
+
     const machineId = opts.machineId ?? target?.machineId;
     if (opts.broadcast && eventName === 'task_done') {
       this.broadcastTaskDone(
@@ -290,24 +639,45 @@ export class AgyRemoteEventBridge {
         opts.ownerUserId ?? target?.ownerUserId,
       );
     }
-    const resolvedOwner =
-      opts.ownerUserId ??
-      target?.ownerUserId ??
-      ((this.db.db.prepare("SELECT id FROM users WHERE role = 'admin' ORDER BY created_at_ms ASC LIMIT 1").get() as { id?: string } | undefined)?.id);
     await this.emitToTriggers(eventName, enriched, resolvedOwner);
+    if (eventName === 'task_done') {
+      this.syncWatchedAgentsProgress();
+    }
+  }
+
+  private recordDispatchedDedupe(targetKey: string, eventName: string, convKey: string): boolean {
+    const dedupeKey = `${targetKey}:${eventName}:${convKey}`;
+    const now = this.now();
+    const prevAt = this.recentDispatchedEvents.get(dedupeKey) ?? 0;
+    if (now - prevAt < 5_000) {
+      return false;
+    }
+    this.recentDispatchedEvents.set(dedupeKey, now);
+    if (this.recentDispatchedEvents.size > 256) {
+      for (const [k, ts] of this.recentDispatchedEvents) {
+        if (now - ts >= 10_000) this.recentDispatchedEvents.delete(k);
+      }
+    }
+    return true;
   }
 
   private emitToTriggers(
     eventName: 'task_done' | 'waiting_for_user',
     info: Record<string, unknown>,
     ownerUserId?: string,
+    opts?: { explicitConversationOnly?: boolean },
   ): Promise<unknown> | void {
     if (!this.triggers) return;
+    if (opts?.explicitConversationOnly) {
+      const convId = String(info.conversationId ?? info.id ?? '').trim();
+      if (!convId || !this.hasExplicitConversationTrigger(convId, ownerUserId)) return;
+    }
     return this.triggers
       .handleEvent({
         pluginId: AGY_REMOTE_PLUGIN_ID,
         event: eventName,
         ownerUserId,
+        ...(opts?.explicitConversationOnly ? { explicitConversationOnly: true } : {}),
         data: {
           ...info,
           conversationId: String(info.conversationId ?? info.id ?? ''),
@@ -401,6 +771,20 @@ export class AgyRemoteEventBridge {
         }
       }
     }
+    // Clean up trajStates for any target that disappeared even before initialization completed.
+    for (const sk of [...this.trajStates.keys()]) {
+      const sepIdx = sk.indexOf('::');
+      if (sepIdx > 0 && !activeKeys.has(sk.slice(0, sepIdx))) {
+        this.trajStates.delete(sk);
+      }
+    }
+
+    const now = this.now();
+    for (const [wk, watch] of this.recentWatches) {
+      if (now >= watch.optimisticUntilMs) {
+        this.recentWatches.delete(wk);
+      }
+    }
 
     if (plugin.config.forwardNotificationsToRokBot !== false) {
       this.syncTunnelSseConnections(targets);
@@ -409,9 +793,11 @@ export class AgyRemoteEventBridge {
       this.tunnelSseControllers.clear();
     }
 
-    if (plugin.config.pollWaitingTasks === false || targets.length === 0) return;
+    if (plugin.config.pollWaitingTasks !== false && targets.length > 0) {
+      await Promise.allSettled(targets.map((target) => this.pollTargetTrajectories(target)));
+    }
 
-    await Promise.allSettled(targets.map((target) => this.pollTargetTrajectories(target)));
+    this.syncWatchedAgentsProgress();
   }
 
   private async pollTargetTrajectories(target: AgyBridgeTarget): Promise<void> {
@@ -423,53 +809,304 @@ export class AgyRemoteEventBridge {
       return;
     }
     const backoffUntil = this.pollBackoffUntil.get(target.key) ?? 0;
-    if (backoffUntil > Date.now()) return;
+    if (backoffUntil > this.now()) return;
     try {
-      const trajMap = await getAllCascadeTrajectoriesWithRpc(this.createRpcCaller(target), 4_000);
+      const rpc = this.createRpcCaller(target);
+      const trajMap = await getAllCascadeTrajectoriesWithRpc(rpc, 4_000);
       this.pollBackoffUntil.delete(target.key);
-      const now = Date.now();
+      const now = this.now();
       const targetInitialized = this.initializedTargets.has(target.key);
+
+      // Remove stale trajStates entries that disappeared from trajMap for this target.
+      const prefix = `${target.key}::`;
+      for (const sk of [...this.trajStates.keys()]) {
+        if (!sk.startsWith(prefix)) continue;
+        const entryId = sk.slice(prefix.length);
+        if (!(entryId in trajMap)) {
+          this.trajStates.delete(sk);
+        }
+      }
+
+      // Resolve hierarchy for currently active trajectories so we can index running children by parent/root.
+      const activeIds: string[] = [];
       for (const [id, info] of Object.entries(trajMap)) {
         if (!id || !info || typeof info !== 'object') continue;
         const status = String(info.status ?? 'CASCADE_RUN_STATUS_IDLE');
+        if (status === 'CASCADE_RUN_STATUS_RUNNING' || status === 'CASCADE_RUN_STATUS_WAITING_FOR_USER') {
+          activeIds.push(id);
+        }
+      }
+      const runningDescendantsByParent = new Map<string, Set<string>>();
+      const addDescendant = (parentId: string | undefined, childId: string) => {
+        if (!parentId || parentId === childId) return;
+        let set = runningDescendantsByParent.get(parentId);
+        if (!set) {
+          set = new Set();
+          runningDescendantsByParent.set(parentId, set);
+        }
+        set.add(childId);
+      };
+      // Bounded concurrency resolution for active trajectories (cap to 24 per cycle).
+      const toResolve = activeIds.slice(0, 24);
+      const CONCURRENCY = 6;
+      for (let i = 0; i < toResolve.length; i += CONCURRENCY) {
+        const batch = toResolve.slice(i, i + CONCURRENCY);
+        await Promise.allSettled(
+          batch.map(async (id) => {
+            const info = trajMap[id]!;
+            const resolved = await this.resolveConversationMeta(
+              target,
+              { id, conversationId: id },
+              { trajInfo: info, requireHierarchy: true },
+            );
+            const h = extractHierarchyFromObject(resolved);
+            addDescendant(h.parentConversationId, id);
+            addDescendant(h.rootConversationId, id);
+          }),
+        );
+      }
+
+      for (const [id, info] of Object.entries(trajMap)) {
+        if (!id || !info || typeof info !== 'object') continue;
+        const rawStatus = String(info.status ?? 'CASCADE_RUN_STATUS_IDLE');
         const title = String(info.summary ?? '').trim().slice(0, 100);
+        const stepCount = typeof info.stepCount === 'number' && Number.isFinite(info.stepCount) ? info.stepCount : null;
         const stateKey = `${target.key}::${id}`;
         const prev = this.trajStates.get(stateKey);
-        if (!prev) {
+
+        let hierarchy = this.getCachedHierarchy(target.key, id, info);
+        const isRunningRaw = rawStatus === 'CASCADE_RUN_STATUS_RUNNING';
+        const isWaitingRaw = rawStatus === 'CASCADE_RUN_STATUS_WAITING_FOR_USER';
+
+        // Handle child/subagent trajectories strictly: never broadcast, never fire wildcard/project triggers.
+        if (isChildConversation(id, hierarchy)) {
+          const childEffective: 'running' | 'waiting_for_user' | 'idle' = isWaitingRaw
+            ? 'waiting_for_user'
+            : isRunningRaw
+              ? 'running'
+              : 'idle';
+          if (targetInitialized && prev) {
+            if (isWaitingRaw && prev.effectiveStatus !== 'waiting_for_user') {
+              await this.dispatchEvent(
+                target,
+                'waiting_for_user',
+                { id, conversationId: id, title: title || prev.title, ...hierarchy },
+                { trajInfo: info },
+              );
+            } else if (prev.effectiveStatus === 'running' && !isRunningRaw && !isWaitingRaw) {
+              const elapsedSec = prev.runningSince ? Math.round((now - prev.runningSince) / 1000) : undefined;
+              await this.dispatchEvent(
+                target,
+                'task_done',
+                { id, conversationId: id, title: title || prev.title, elapsedSec, ...hierarchy },
+                { trajInfo: info },
+              );
+            }
+          }
           this.trajStates.set(stateKey, {
-            status,
-            runningSince: status === 'CASCADE_RUN_STATUS_RUNNING' ? now : 0,
-            title,
+            conversationId: id,
+            ...(target.ownerUserId ? { ownerUserId: target.ownerUserId } : {}),
+            rawStatus,
+            effectiveStatus: childEffective,
+            runningSince:
+              childEffective === 'running'
+                ? prev?.effectiveStatus === 'running'
+                  ? prev.runningSince
+                  : now
+                : 0,
+            title: title || prev?.title || '',
+            stepCount,
+            subtaskWaiting: false,
+            activeSubtaskCount: 0,
+            idleSettlingSince: 0,
           });
           continue;
         }
-        if (targetInitialized) {
-          if (status === 'CASCADE_RUN_STATUS_WAITING_FOR_USER' && prev.status !== 'CASCADE_RUN_STATUS_WAITING_FOR_USER') {
+
+        const knownRunningChildIds = runningDescendantsByParent.get(id);
+        const knownChildCount = knownRunningChildIds?.size ?? 0;
+
+        if (isRunningRaw) {
+          this.clearRecentWatchForConv(id, target.ownerUserId);
+          this.trajStates.set(stateKey, {
+            conversationId: id,
+            ...(target.ownerUserId ? { ownerUserId: target.ownerUserId } : {}),
+            rawStatus,
+            effectiveStatus: 'running',
+            runningSince: prev?.effectiveStatus === 'running' ? prev.runningSince : now,
+            title: title || prev?.title || '',
+            stepCount,
+            subtaskWaiting: false,
+            activeSubtaskCount: knownChildCount,
+            idleSettlingSince: 0,
+          });
+          continue;
+        }
+
+        if (isWaitingRaw) {
+          if (targetInitialized && prev && prev.effectiveStatus !== 'waiting_for_user') {
             await this.dispatchEvent(
               target,
               'waiting_for_user',
               { id, conversationId: id, title: title || prev.title },
               { trajInfo: info },
             );
-          } else if (prev.status === 'CASCADE_RUN_STATUS_RUNNING' && status === 'CASCADE_RUN_STATUS_IDLE') {
+          }
+          this.trajStates.set(stateKey, {
+            conversationId: id,
+            ...(target.ownerUserId ? { ownerUserId: target.ownerUserId } : {}),
+            rawStatus,
+            effectiveStatus: 'waiting_for_user',
+            runningSince: 0,
+            title: title || prev?.title || '',
+            stepCount,
+            subtaskWaiting: false,
+            activeSubtaskCount: knownChildCount,
+            idleSettlingSince: 0,
+          });
+          continue;
+        }
+
+        // rawStatus is IDLE (or other non-running state).
+        if (prev && prev.effectiveStatus === 'running') {
+          if (!hierarchy.checked) {
+            const resolved = await this.resolveConversationMeta(
+              target,
+              { id, conversationId: id },
+              { trajInfo: info, requireHierarchy: true },
+            );
+            hierarchy = { ...extractHierarchyFromObject(resolved), checked: true };
+            if (isChildConversation(id, hierarchy)) {
+              if (targetInitialized) {
+                const elapsedSec = prev.runningSince ? Math.round((now - prev.runningSince) / 1000) : undefined;
+                await this.dispatchEvent(
+                  target,
+                  'task_done',
+                  { id, conversationId: id, title: title || prev.title, elapsedSec, ...hierarchy },
+                  { trajInfo: info },
+                );
+              }
+              this.trajStates.set(stateKey, {
+                conversationId: id,
+                ...(target.ownerUserId ? { ownerUserId: target.ownerUserId } : {}),
+                rawStatus,
+                effectiveStatus: 'idle',
+                runningSince: 0,
+                title: title || prev.title,
+                stepCount,
+                subtaskWaiting: false,
+                activeSubtaskCount: 0,
+                idleSettlingSince: 0,
+              });
+              continue;
+            }
+          }
+
+          const subtasks = await inspectMainTaskActiveSubtasks(rpc, {
+            conversationId: id,
+            trajMap,
+            stepCount,
+            knownRunningChildIds,
+          });
+
+          if (subtasks.hasActiveSubtasks) {
+            this.trajStates.set(stateKey, {
+              conversationId: id,
+              ...(target.ownerUserId ? { ownerUserId: target.ownerUserId } : {}),
+              rawStatus,
+              effectiveStatus: 'running',
+              runningSince: prev.runningSince || now,
+              title: title || prev.title,
+              stepCount,
+              subtaskWaiting: true,
+              activeSubtaskCount: subtasks.activeChildCount + subtasks.activeBgStepCount,
+              subtaskDetail: subtasks.detail,
+              idleSettlingSince: 0,
+            });
+            continue;
+          }
+
+          if (prev.subtaskWaiting && this.subtaskSettleMs > 0) {
+            if (prev.idleSettlingSince === 0) {
+              this.trajStates.set(stateKey, {
+                conversationId: id,
+                ...(target.ownerUserId ? { ownerUserId: target.ownerUserId } : {}),
+                rawStatus,
+                effectiveStatus: 'running',
+                runningSince: prev.runningSince || now,
+                title: title || prev.title,
+                stepCount,
+                subtaskWaiting: true,
+                activeSubtaskCount: 0,
+                subtaskDetail: undefined,
+                idleSettlingSince: now,
+              });
+              continue;
+            }
+            if (now - prev.idleSettlingSince < this.subtaskSettleMs) {
+              this.trajStates.set(stateKey, {
+                ...prev,
+                rawStatus,
+                title: title || prev.title,
+                stepCount,
+              });
+              continue;
+            }
+          }
+
+          // Confirmed main-task completion.
+          this.trajStates.set(stateKey, {
+            conversationId: id,
+            ...(target.ownerUserId ? { ownerUserId: target.ownerUserId } : {}),
+            rawStatus,
+            effectiveStatus: 'idle',
+            runningSince: 0,
+            title: title || prev.title,
+            stepCount,
+            subtaskWaiting: false,
+            activeSubtaskCount: 0,
+            idleSettlingSince: 0,
+          });
+          if (targetInitialized) {
             const elapsedSec = prev.runningSince ? Math.round((now - prev.runningSince) / 1000) : undefined;
             await this.dispatchEvent(
               target,
               'task_done',
               { id, conversationId: id, title: title || prev.title, elapsedSec },
-              { trajInfo: info },
+              { trajInfo: info, alreadyVerifiedMainDone: true },
             );
           }
+          continue;
         }
+
+        // Not previously running, but active child descendants exist (e.g. Host restarted mid-delegation).
+        if (knownChildCount > 0) {
+          this.trajStates.set(stateKey, {
+            conversationId: id,
+            ...(target.ownerUserId ? { ownerUserId: target.ownerUserId } : {}),
+            rawStatus,
+            effectiveStatus: 'running',
+            runningSince: now,
+            title: title || prev?.title || '',
+            stepCount,
+            subtaskWaiting: true,
+            activeSubtaskCount: knownChildCount,
+            idleSettlingSince: 0,
+          });
+          continue;
+        }
+
         this.trajStates.set(stateKey, {
-          status,
-          runningSince:
-            status === 'CASCADE_RUN_STATUS_RUNNING'
-              ? prev.status === 'CASCADE_RUN_STATUS_RUNNING'
-                ? prev.runningSince
-                : now
-              : 0,
-          title: title || prev.title,
+          conversationId: id,
+          ...(target.ownerUserId ? { ownerUserId: target.ownerUserId } : {}),
+          rawStatus,
+          effectiveStatus: 'idle',
+          runningSince: 0,
+          title: title || prev?.title || '',
+          stepCount,
+          subtaskWaiting: false,
+          activeSubtaskCount: 0,
+          idleSettlingSince: 0,
         });
       }
       this.initializedTargets.add(target.key);
@@ -485,7 +1122,7 @@ export class AgyRemoteEventBridge {
       }
       const isUnreachable = /ECONNREFUSED|ECONNRESET|ETIMEDOUT|socket hang up|fetch failed/i.test(msg);
       if (isUnreachable) {
-        this.pollBackoffUntil.set(target.key, Date.now() + 30_000);
+        this.pollBackoffUntil.set(target.key, this.now() + 30_000);
         this.warnThrottled(`poll:${target.key}`, `pollTrajectories failed (${target.key})`, err, 15 * 60_000);
         return;
       }
@@ -668,7 +1305,7 @@ export class AgyRemoteEventBridge {
     if (info.id) qs.set('c', info.id);
     if (machineId) qs.set('machine', machineId);
     const deepLink = `rokbot://plugins/agy-remote${qs.toString() ? `?${qs.toString()}` : ''}`;
-    const now = Date.now();
+    const now = this.now();
     // Scope notifications strictly to tunnel owner, or admins only for host-local targets
     const users = ownerUserId
       ? ([{ id: ownerUserId }] as Array<{ id: string }>)

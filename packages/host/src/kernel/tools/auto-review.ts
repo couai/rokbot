@@ -24,20 +24,14 @@ export function isReadOnlyTool(runner: ToolRunnerAccess, agentId: string, toolNa
     const targetUserId = opts?.userId ?? runner.db.getAgentRecord(agentId)?.ownerUserId;
     const targetRole: 'admin' | 'member' =
       targetUserId && runner.db.getUserById(targetUserId)?.role === 'admin' ? 'admin' : 'member';
-    const connList = targetUserId
-      ? runner.connectors.listEnabledConnectorTools({ userId: targetUserId, role: targetRole })
-      : runner.connectors.listEnabledConnectorTools();
-    for (const { tool, qualifiedName } of connList) {
-      if (toolName === tool.name || toolName === qualifiedName) {
-        return tool.readOnlyHint === true;
-      }
+    const owner = runner.connectors.findToolOwner(toolName, { userId: targetUserId, role: targetRole });
+    if (owner) {
+      return owner.tool.readOnlyHint === true;
     }
   }
-  const pluginEngine = getPluginEngine(runner.db);
-  for (const { tool } of pluginEngine.listEnabledTools()) {
-    if (toolName === tool.name) {
-      return tool.readOnlyHint === true;
-    }
+  const pluginMatch = getPluginEngine(runner.db).findEnabledTool(toolName);
+  if (pluginMatch) {
+    return pluginMatch.tool.readOnlyHint === true;
   }
   return false;
 }
@@ -205,6 +199,7 @@ function checkAction(runner: ToolRunnerAccess, agentId: string, userId: string, 
         agentId,
         userId,
         toolName: owner.tool.name,
+        toolAliases: [owner.qualifiedName, toolName, owner.sanitizedName],
         connectorId: owner.connector.id,
         args,
         requestId,
@@ -350,7 +345,7 @@ function checkAction(runner: ToolRunnerAccess, agentId: string, userId: string, 
   const pluginMatch = getPluginEngine(runner.db).findEnabledTool(toolName);
   if (pluginMatch) {
     const botPerms = runner.connectors?.getBotToolPermissions(agentId);
-    if (botPerms?.tools[toolName] === 'deny') {
+    if (botPerms?.tools[toolName] === 'deny' || botPerms?.tools[pluginMatch.tool.name] === 'deny') {
       return {
         required: false,
         blocked: true,

@@ -203,6 +203,8 @@ struct TrackDRound6Tests {
         #expect(sample.strippedMarkdownPreview == "杭州今天： 晴 10~18°C 详情")
         let codeBlock = "```\nSECRET=OK\n```"
         #expect(codeBlock.strippedMarkdownPreview == "SECRET=OK")
+        let snake = "MIMO_TOKEN a__b__c 中文_foo_中文 __粗体__ _斜体_"
+        #expect(TranscriptNormaliser.stripMarkdownForPreview(snake) == "MIMO_TOKEN a__b__c 中文_foo_中文 粗体 斜体")
     }
 
     @Test("R24: normalizedRichPreviewMarkdown preserves inline styles and closes truncated markers cleanly")
@@ -215,6 +217,7 @@ struct TrackDRound6Tests {
         #expect(danglingTrailing.normalizedRichPreviewMarkdown == "杭州天气")
         let truncatedLink = "<think>hmm</think>看这里<br>[文档](https://example.com/lo"
         #expect(truncatedLink.normalizedRichPreviewMarkdown == "看这里 文档")
+        #expect("foo__bar_baz".normalizedRichPreviewMarkdown == "foo__bar_baz")
     }
 
     @Test("Rich preview parser extracts voice/media badges, prosody tone tags, and preserves transcripts")

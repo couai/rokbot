@@ -700,12 +700,12 @@ object TranscriptNormalizer {
     private val PREVIEW_LIST_PREFIX_REGEX = Regex("(?m)^\\s{0,3}[-*+]\\s+")
     private val PREVIEW_INLINE_CODE_REGEX = Regex("`([^`]+)`")
     private val PREVIEW_BOLD_STAR_REGEX = Regex("\\*\\*([^*]+)\\*\\*")
-    private val PREVIEW_BOLD_UNDER_REGEX = Regex("__([^_]+)__")
+    private val PREVIEW_BOLD_UNDER_REGEX = Regex("(?<![\\p{L}\\p{N}_])__(?!\\s)([^_\\n]*(?:_(?!_)[^_\\n]*)*?)(?<!\\s)__(?![\\p{L}\\p{N}_])")
     private val PREVIEW_STRIKE_REGEX = Regex("~~([^~]+)~~")
     private val PREVIEW_ITALIC_STAR_REGEX = Regex("(?<!\\w)\\*([^*\\n]+)\\*(?!\\w)")
-    private val PREVIEW_ITALIC_UNDER_REGEX = Regex("(?<!\\w)_([^_\\n]+)_(?!\\w)")
+    private val PREVIEW_ITALIC_UNDER_REGEX = Regex("(?<![\\p{L}\\p{N}_])_(?!\\s)([^_\\n]*(?:(?<=[\\p{L}\\p{N}])_(?=[\\p{L}\\p{N}])[^_\\n]*)*?)(?<!\\s)_(?![\\p{L}\\p{N}_])")
     private val PREVIEW_MULTI_SPACE_REGEX = Regex("\\s+")
-    private val PREVIEW_RICH_TOKEN_REGEX = Regex("(`[^`\\n]+`|\\*\\*[^*\\n]+?\\*\\*|__[^_\\n]+?__|~~[^~\\n]+?~~|\\*[^*\\n]+?\\*)")
+    private val PREVIEW_RICH_TOKEN_REGEX = Regex("(`[^`\\n]+`|\\*\\*[^*\\n]+?\\*\\*|(?<![\\p{L}\\p{N}_])__(?!\\s)[^_\\n]*(?:_(?!_)[^_\\n]*)*?(?<!\\s)__(?![\\p{L}\\p{N}_])|~~[^~\\n]+?~~|\\*[^*\\n]+?\\*|(?<![\\p{L}\\p{N}_])_(?!\\s)[^_\\n]*(?:(?<=[\\p{L}\\p{N}])_(?=[\\p{L}\\p{N}])[^_\\n]*)*?(?<!\\s)_(?![\\p{L}\\p{N}_]))")
     private val CUA_IMAGE_PATH_REGEX = Regex("""(/[^"\s<>]+\.(?:png|jpg|jpeg|webp))""", RegexOption.IGNORE_CASE)
     private val CUA_DATA_URL_REGEX = Regex("""(data:image/[a-zA-Z0-9+.-]+;base64,[A-Za-z0-9+/=]+)""")
 
@@ -753,9 +753,42 @@ object TranscriptNormalizer {
             }
             return input
         }
+        fun balanceDoubleUnderscore(input: String): String {
+            var open = false
+            var openIdx = -1
+            var i = 0
+            while (i < input.length) {
+                if (input[i] != '_') {
+                    i++
+                    continue
+                }
+                var runEnd = i
+                while (runEnd < input.length && input[runEnd] == '_') runEnd++
+                if (runEnd - i == 2) {
+                    val prev = input.getOrNull(i - 1)
+                    val next = input.getOrNull(i + 2)
+                    val prevWord = prev != null && (prev.isLetterOrDigit() || prev == '_')
+                    val nextWord = next != null && (next.isLetterOrDigit() || next == '_')
+                    if (!open && !prevWord && next != null && !next.isWhitespace() && next != '_') {
+                        open = true
+                        openIdx = i
+                    } else if (open && prev != null && !prev.isWhitespace() && prev != '_' && !nextWord) {
+                        open = false
+                        openIdx = -1
+                    }
+                }
+                i = runEnd
+            }
+            if (!open) return input
+            return if (openIdx == input.length - 2) {
+                input.dropLast(2).trimEnd()
+            } else {
+                "${input}__"
+            }
+        }
         text = balanceToken(text, "`")
         text = balanceToken(text, "**")
-        text = balanceToken(text, "__")
+        text = balanceDoubleUnderscore(text)
         text = balanceToken(text, "~~")
         return text.trim()
     }
@@ -779,7 +812,8 @@ object TranscriptNormalizer {
                     out.add(RichPreviewToken(RichPreviewSpanKind.BOLD, token.substring(2, token.length - 2)))
                 token.startsWith("~~") && token.endsWith("~~") ->
                     out.add(RichPreviewToken(RichPreviewSpanKind.STRIKE, token.substring(2, token.length - 2)))
-                token.startsWith("*") && token.endsWith("*") && token.length >= 2 ->
+                ((token.startsWith("*") && token.endsWith("*")) ||
+                    (token.startsWith("_") && token.endsWith("_"))) && token.length >= 2 ->
                     out.add(RichPreviewToken(RichPreviewSpanKind.ITALIC, token.substring(1, token.length - 1)))
                 else -> out.add(RichPreviewToken(RichPreviewSpanKind.TEXT, token))
             }

@@ -96,6 +96,146 @@ public final class GatewayEndpointRouter {
         return "127.0.0.1".equals(h) || "localhost".equals(h) || "::1".equals(h) || "[::1]".equals(h);
     }
 
+    private static String unwrapHost(String host) {
+        String h = normalizeHost(host);
+        if (h.startsWith("[") && h.endsWith("]") && h.length() >= 2) {
+            return h.substring(1, h.length() - 1);
+        }
+        return h;
+    }
+
+    private static String stripTrailingSlashes(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        int end = s.length();
+        while (end > 0 && s.charAt(end - 1) == '/') {
+            end--;
+        }
+        return s.substring(0, end);
+    }
+
+    private static boolean isPrivateOrLoopbackIpv4(int a, int b) {
+        if (a == 0 || a == 10 || a == 127) return true;
+        if (a == 169 && b == 254) return true;
+        if (a == 172 && b >= 16 && b <= 31) return true;
+        if (a == 192 && b == 168) return true;
+        if (a == 100 && b >= 64 && b <= 127) return true;
+        return false;
+    }
+
+    private static int[] parseIpv4Octets(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        String[] parts = raw.split("\\.", -1);
+        if (parts.length != 4) return null;
+        int[] out = new int[4];
+        for (int i = 0; i < 4; i++) {
+            String p = parts[i];
+            if (p.isEmpty() || p.length() > 3) return null;
+            int val = 0;
+            for (int j = 0; j < p.length(); j++) {
+                char c = p.charAt(j);
+                if (c < '0' || c > '9') return null;
+                val = val * 10 + (c - '0');
+            }
+            if (val > 255) return null;
+            out[i] = val;
+        }
+        return out;
+    }
+
+    private static boolean isHexSegment(String s) {
+        if (s == null || s.isEmpty() || s.length() > 4) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Classifies loopback, RFC1918, CGNAT (100.64/10), link-local, IPv6 ULA/link-local,
+     * internal DNS suffixes, and single-label Docker/service hostnames.
+     */
+    public static boolean isPrivateOrLoopbackHost(String host) {
+        String h = unwrapHost(host);
+        if (h.isEmpty()) return false;
+        if ("localhost".equals(h)
+                || h.endsWith(".localhost")
+                || "::1".equals(h)
+                || "0.0.0.0".equals(h)
+                || "::".equals(h)
+                || h.endsWith(".local")
+                || h.endsWith(".internal")
+                || h.endsWith(".lan")) {
+            return true;
+        }
+        int[] ipv4 = parseIpv4Octets(h);
+        if (ipv4 != null) {
+            return isPrivateOrLoopbackIpv4(ipv4[0], ipv4[1]);
+        }
+        if (h.startsWith("::ffff:")) {
+            String tail = h.substring("::ffff:".length());
+            int[] mappedV4 = parseIpv4Octets(tail);
+            if (mappedV4 != null) {
+                return isPrivateOrLoopbackIpv4(mappedV4[0], mappedV4[1]);
+            }
+            String[] hexParts = tail.split(":", -1);
+            if (hexParts.length == 2 && isHexSegment(hexParts[0]) && isHexSegment(hexParts[1])) {
+                int hi = Integer.parseInt(hexParts[0], 16);
+                return isPrivateOrLoopbackIpv4((hi >> 8) & 0xff, hi & 0xff);
+            }
+        }
+        if (h.contains(":")) {
+            if (h.matches("^f[cd][0-9a-f]{0,2}:.*")) return true;
+            if (h.matches("^fe[89ab][0-9a-f]?:.*")) return true;
+            return false;
+        }
+        // Single-label internal hostnames (e.g. Docker service name `http://rokbot:18990`).
+        return !h.contains(".");
+    }
+
+    /**
+     * Prevents a Host-reported `gatewayUrl` from replacing a reachable public FRP/reverse-proxy
+     * URL with a loopback/private/Docker address or downgrading HTTPS to HTTP.
+     */
+    public static String resolveCanonicalGatewayUrl(String enteredUrl, String reportedGatewayUrl) {
+        String entered = stripTrailingSlashes(enteredUrl);
+        String reported = stripTrailingSlashes(reportedGatewayUrl);
+        if (reported.isEmpty()) return entered;
+        if (entered.isEmpty()) return reported;
+        try {
+            URI repUri = URI.create(reported);
+            String repScheme = repUri.getScheme();
+            String repHost = repUri.getHost();
+            if (repHost == null || repHost.isEmpty()
+                    || (!"http".equalsIgnoreCase(repScheme) && !"https".equalsIgnoreCase(repScheme))) {
+                return entered;
+            }
+            URI entUri = URI.create(entered);
+            String entScheme = entUri.getScheme();
+            String entHost = entUri.getHost();
+            if (entHost == null || entHost.isEmpty()
+                    || (!"http".equalsIgnoreCase(entScheme) && !"https".equalsIgnoreCase(entScheme))) {
+                return reported;
+            }
+            boolean repLoopback = isLoopbackHost(repHost);
+            boolean entLoopback = isLoopbackHost(entHost);
+            boolean repPrivate = isPrivateOrLoopbackHost(repHost);
+            boolean entPrivate = isPrivateOrLoopbackHost(entHost);
+            boolean sameHost = unwrapHost(repHost).equals(unwrapHost(entHost));
+            boolean downgradesHttps = "https".equalsIgnoreCase(entScheme) && "http".equalsIgnoreCase(repScheme);
+
+            if (repLoopback && !entLoopback) return entered;
+            if (repPrivate && !entPrivate) return entered;
+            if (repPrivate && !entLoopback && !sameHost) return entered;
+            if (downgradesHttps) return entered;
+            return reported;
+        } catch (Throwable ignored) {
+            return entered;
+        }
+    }
+
     public static String resolveDirectServerOriginIfCandidate(Context context, String reqHost) {
         if (context == null || reqHost == null || reqHost.isEmpty()) return null;
         if (Storage.isTailcatEnabled(context)) {

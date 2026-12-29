@@ -3354,9 +3354,15 @@ export const BotToolsSubTab: React.FC<{ agentId: string }> = ({ agentId }) => {
     const toolsPatch: Record<string, ToolPermissionLevel | 'inherit'> = {};
     const childKeys = isCua
       ? [...CUA_TOOLS.map((t) => t.id), 'computer_driver']
-      : Object.keys(botPerms.tools ?? {}).filter(
-          (k) => k.startsWith(`${cid}:`) || k.startsWith(`${cid}__`) || k.startsWith(`conn_${cid}__`),
-        );
+      : Object.keys(botPerms.tools ?? {}).filter((k) => {
+          const safeCid = cid.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^[_-]+|[_-]+$/g, '') || 'conn';
+          return (
+            k.startsWith(`${cid}:`) ||
+            k.startsWith(`${cid}__`) ||
+            k.startsWith(`conn_${cid}__`) ||
+            k.startsWith(`conn_${safeCid}__`)
+          );
+        });
     for (const k of childKeys) {
       if (k in nextTools) {
         delete nextTools[k];

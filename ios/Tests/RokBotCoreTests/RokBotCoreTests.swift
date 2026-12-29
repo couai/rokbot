@@ -523,6 +523,14 @@ struct HTTPClientTests {
         #expect(AppSessionViewModel.resolveCanonicalOrigin(enteredURL: httpsEntered, reportedGatewayURL: "http://host.example.com").absoluteString == "https://host.example.com")
         #expect(AppSessionViewModel.resolveCanonicalOrigin(enteredURL: httpsEntered, reportedGatewayURL: "https://host.example.com/").absoluteString == "https://host.example.com")
         #expect(AppSessionViewModel.resolveCanonicalOrigin(enteredURL: localEntered, reportedGatewayURL: "http://127.0.0.1:18990/").absoluteString == "http://127.0.0.1:18990")
+
+        let httpFrpEntered = URL(string: "http://frp.example.com:18990/")!
+        #expect(AppSessionViewModel.resolveCanonicalOrigin(enteredURL: httpFrpEntered, reportedGatewayURL: "http://192.168.1.5:18990").absoluteString == "http://frp.example.com:18990")
+        #expect(AppSessionViewModel.resolveCanonicalOrigin(enteredURL: httpsEntered, reportedGatewayURL: "http://192.168.1.5:18990").absoluteString == "https://host.example.com")
+        #expect(AppSessionViewModel.resolveCanonicalOrigin(enteredURL: httpsEntered, reportedGatewayURL: "https://10.0.0.5:18990").absoluteString == "https://host.example.com")
+        #expect(AppSessionViewModel.resolveCanonicalOrigin(enteredURL: httpsEntered, reportedGatewayURL: "http://rokbot:18990").absoluteString == "https://host.example.com")
+        #expect(AppSessionViewModel.resolveCanonicalOrigin(enteredURL: lanEntered, reportedGatewayURL: "http://172.17.0.2:18990").absoluteString == "http://192.168.1.10:8000")
+        #expect(AppSessionViewModel.resolveCanonicalOrigin(enteredURL: httpFrpEntered, reportedGatewayURL: "https://frp.example.com/").absoluteString == "https://frp.example.com")
     }
 
     @Test("sendPrompt checks promptAcceptanceStatus on transient failure and resolveApproval dispatches properly")
@@ -869,6 +877,11 @@ struct ChatRedesignParityTests {
 
         let currencySegments = InlineMathParser.splitSegments("Costs $10 and $20 today.")
         #expect(currencySegments.allSatisfy { !$0.isMath })
+
+        let envVarSegments = InlineMathParser.splitSegments(
+            "用户刚说新增了 $MIMO_TOKEN。Vault元数据确认secret名称mimo、envVarName $MIMO_TOKEN、global。适配层用 $MIMO_API_KEY 读取，需在服务配置映射 $MIMO_API_TOKEN"
+        )
+        #expect(envVarSegments.allSatisfy { !$0.isMath })
     }
 
     @Test("ProseMirrorRichTextParser converts doc JSON to Markdown")

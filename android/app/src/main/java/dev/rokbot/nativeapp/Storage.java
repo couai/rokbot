@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import javax.crypto.Cipher;
@@ -336,18 +337,23 @@ public class Storage {
 
     public static String getDirectFallbackUrl(Context context) {
         String reported = getReportedGatewayUrl(context);
-        if (reported != null) {
-            String r = reported.trim();
-            if (r.startsWith("http://") || r.startsWith("https://")) {
-                return r;
-            }
-        }
+        String cleanReported = reported != null ? reported.trim() : "";
+        String lowerReported = cleanReported.toLowerCase(Locale.ROOT);
+        boolean hasReportedHttp = lowerReported.startsWith("http://") || lowerReported.startsWith("https://");
+
         String gw = getGatewayUrl(context);
-        if (gw != null) {
-            String g = gw.trim();
-            if (g.startsWith("http://") || g.startsWith("https://")) {
-                return g;
-            }
+        String cleanGw = gw != null ? gw.trim() : "";
+        String lowerGw = cleanGw.toLowerCase(Locale.ROOT);
+        boolean hasGwHttp = lowerGw.startsWith("http://") || lowerGw.startsWith("https://");
+
+        if (hasGwHttp && hasReportedHttp) {
+            return GatewayEndpointRouter.resolveCanonicalGatewayUrl(cleanGw, cleanReported);
+        }
+        if (hasReportedHttp) {
+            return cleanReported;
+        }
+        if (hasGwHttp) {
+            return cleanGw;
         }
         return "";
     }

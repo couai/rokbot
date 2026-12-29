@@ -68,6 +68,118 @@ function isLoopbackOrigin(rawUrl: string): boolean {
   }
 }
 
+function unwrapHost(rawHost: string): string {
+  let h = rawHost.trim().toLowerCase();
+  while (h.endsWith('.')) {
+    h = h.slice(0, -1);
+  }
+  if (h.startsWith('[') && h.endsWith(']') && h.length >= 2) {
+    h = h.slice(1, -1);
+  }
+  return h;
+}
+
+function isPrivateOrLoopbackIpv4(octets: readonly [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+function parseIpv4Octets(raw: string): [number, number, number, number] | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(raw);
+  if (!m) return null;
+  const nums = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])] as const;
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return [nums[0], nums[1], nums[2], nums[3]];
+}
+
+export function isPrivateOrLoopbackOrigin(rawUrl: string): boolean {
+  try {
+    const h = unwrapHost(new URL(rawUrl).hostname);
+    if (!h) return false;
+    if (
+      h === 'localhost' ||
+      h.endsWith('.localhost') ||
+      h === '::1' ||
+      h === '0.0.0.0' ||
+      h === '::' ||
+      h.endsWith('.local') ||
+      h.endsWith('.internal') ||
+      h.endsWith('.lan')
+    ) {
+      return true;
+    }
+    const ipv4 = parseIpv4Octets(h);
+    if (ipv4) return isPrivateOrLoopbackIpv4(ipv4);
+    if (h.startsWith('::ffff:')) {
+      const tail = h.slice('::ffff:'.length);
+      const mappedV4 = parseIpv4Octets(tail);
+      if (mappedV4) return isPrivateOrLoopbackIpv4(mappedV4);
+      const hexPair = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+      if (hexPair) {
+        const hi = parseInt(hexPair[1]!, 16);
+        const lo = parseInt(hexPair[2]!, 16);
+        return isPrivateOrLoopbackIpv4([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
+      }
+    }
+    if (h.includes(':')) {
+      if (/^f[cd][0-9a-f]{0,2}:/.test(h)) return true;
+      if (/^fe[89ab][0-9a-f]?:/.test(h)) return true;
+      return false;
+    }
+    // Single-label internal hostnames (e.g. Docker service name `http://rokbot:18990`).
+    return !h.includes('.');
+  } catch {
+    return false;
+  }
+}
+
+export function resolveCanonicalDesktopGatewayUrl(
+  enteredGatewayUrl: string,
+  reportedGatewayUrl?: string | null,
+  opts?: { isTailcatEntry?: boolean; hasExplicitPublicServer?: boolean },
+): string {
+  const entered = enteredGatewayUrl.trim().replace(/\/+$/, '');
+  const rawReported = typeof reportedGatewayUrl === 'string' ? reportedGatewayUrl.trim() : '';
+  if (!rawReported) return entered;
+
+  let candidate: string;
+  try {
+    candidate = normalizeGatewayUrl(rawReported);
+  } catch {
+    return entered;
+  }
+
+  if (opts?.isTailcatEntry && !opts?.hasExplicitPublicServer) {
+    return isLoopbackOrigin(candidate) ? entered : candidate;
+  }
+
+  try {
+    const entUrl = new URL(entered);
+    const repUrl = new URL(candidate);
+    if (repUrl.protocol !== 'http:' && repUrl.protocol !== 'https:') return entered;
+    if (entUrl.protocol !== 'http:' && entUrl.protocol !== 'https:') return candidate;
+
+    const repLoopback = isLoopbackOrigin(candidate);
+    const entLoopback = isLoopbackOrigin(entered);
+    const repPrivate = isPrivateOrLoopbackOrigin(candidate);
+    const entPrivate = isPrivateOrLoopbackOrigin(entered);
+    const sameHost = unwrapHost(repUrl.hostname) === unwrapHost(entUrl.hostname);
+
+    if (repLoopback && !entLoopback) return entered;
+    if (repPrivate && !entPrivate) return entered;
+    if (repPrivate && !entLoopback && !sameHost) return entered;
+    if (entUrl.protocol === 'https:' && repUrl.protocol === 'http:') return entered;
+    return candidate;
+  } catch {
+    return entered;
+  }
+}
+
 export function normalizeGatewayUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
   if (!trimmed) {
@@ -710,10 +822,10 @@ export class HostBridge {
 
     let canonicalGateway = gatewayUrl;
     if (reply.gatewayUrl) {
-      const candidate = normalizeGatewayUrl(reply.gatewayUrl);
-      if (!isTailcatEntry || !isLoopbackOrigin(candidate)) {
-        canonicalGateway = candidate;
-      }
+      canonicalGateway = resolveCanonicalDesktopGatewayUrl(gatewayUrl, reply.gatewayUrl, {
+        isTailcatEntry,
+        hasExplicitPublicServer: Boolean(req.publicServer),
+      });
     } else if (finalPublicServer && isTailcatEntry) {
       canonicalGateway = finalPublicServer;
     }

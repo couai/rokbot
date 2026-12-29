@@ -697,9 +697,15 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
             'computer_permissions',
             'computer_driver',
           ]
-        : Object.keys(botPerms.tools ?? {}).filter(
-            (k) => k.startsWith(`${key}:`) || k.startsWith(`${key}__`) || k.startsWith(`conn_${key}__`),
-          );
+        : Object.keys(botPerms.tools ?? {}).filter((k) => {
+            const safeKey = key.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^[_-]+|[_-]+$/g, '') || 'conn';
+            return (
+              k.startsWith(`${key}:`) ||
+              k.startsWith(`${key}__`) ||
+              k.startsWith(`conn_${key}__`) ||
+              k.startsWith(`conn_${safeKey}__`)
+            );
+          });
       for (const k of childKeys) {
         if (k in nextTools) {
           delete nextTools[k];

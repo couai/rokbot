@@ -584,7 +584,117 @@ function remarkHtmlBr() {
   };
 }
 
-const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkHtmlBr];
+interface MicromarkPointLike {
+  offset: number;
+}
+
+interface MicromarkTokenLike {
+  type: string;
+  start: MicromarkPointLike;
+  end: MicromarkPointLike;
+}
+
+type MicromarkEventLike = [string, MicromarkTokenLike, unknown];
+
+interface MicromarkTokenizerContextLike {
+  previous?: number | null;
+  events: MicromarkEventLike[];
+  sliceSerialize: (token: { start: MicromarkPointLike; end: MicromarkPointLike }) => string;
+}
+
+interface MicromarkConstructLike {
+  tokenize?: (
+    this: MicromarkTokenizerContextLike,
+    effects: unknown,
+    ok: (code: number | null) => unknown,
+    nok: (code: number | null) => unknown,
+  ) => unknown;
+}
+
+function isAsciiAlnumOrUnderscoreCode(code: number | null | undefined): boolean {
+  if (code === null || code === undefined || code < 0) return false;
+  return (
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    code === 95 // _
+  );
+}
+
+/**
+ * Guards single-dollar `$...$` inline math so shell/env variables (`$MIMO_TOKEN ... $MIMO_API_KEY`),
+ * currency amounts (`$10 ... $20`), and CJK prose spanning unrelated `$` signs are never fed into
+ * KaTeX (where `_` becomes a subscript and letters render as math italics), while keeping `$$...$$`
+ * and genuine inline math (`$x^2 + y^2 = z^2$`, `$\text{...}$`) intact.
+ */
+function isLikelySingleDollarMath(
+  prevCode: number | null | undefined,
+  inner: string,
+  nextCode: number | null | undefined,
+): boolean {
+  if (!inner) return false;
+  if (isAsciiAlnumOrUnderscoreCode(prevCode) || isAsciiAlnumOrUnderscoreCode(nextCode)) {
+    return false;
+  }
+  if (/^\s|\s$/.test(inner)) {
+    return false;
+  }
+  if (/^[\d.,\s]+$/.test(inner)) {
+    return false;
+  }
+  if (/^[A-Z][A-Z0-9_]*_[A-Z0-9_]+$/.test(inner)) {
+    return false;
+  }
+  if (/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(inner) && !/\\[A-Za-z]+/.test(inner)) {
+    return false;
+  }
+  return true;
+}
+
+function remarkSafeMath(this: unknown) {
+  (remarkMath as (this: unknown) => void).call(this);
+  const self = this as {
+    data?: () => {
+      micromarkExtensions?: Array<{ text?: Record<number, MicromarkConstructLike> }>;
+    };
+  };
+  const extensions = self.data?.()?.micromarkExtensions;
+  const mathExt = extensions?.[extensions.length - 1];
+  const mathTextConstruct = mathExt?.text?.[36];
+  const origTokenize = mathTextConstruct?.tokenize;
+  if (!mathTextConstruct || typeof origTokenize !== 'function') return;
+
+  mathTextConstruct.tokenize = function safeMathTextTokenize(effects, ok, nok) {
+    const startEventIdx = this.events.length;
+    const prevCode = this.previous;
+    const safeOk = (code: number | null) => {
+      let openSeqToken: MicromarkTokenLike | undefined;
+      let closeSeqToken: MicromarkTokenLike | undefined;
+      for (let i = startEventIdx; i < this.events.length; i += 1) {
+        const [kind, tok] = this.events[i]!;
+        if (tok.type !== 'mathTextSequence') continue;
+        if (kind === 'exit' && !openSeqToken) openSeqToken = tok;
+        if (kind === 'enter') closeSeqToken = tok;
+      }
+      if (openSeqToken && closeSeqToken) {
+        const openLen = openSeqToken.end.offset - openSeqToken.start.offset;
+        if (openLen === 1) {
+          const inner = this.sliceSerialize({
+            start: openSeqToken.end,
+            end: closeSeqToken.start,
+          });
+          if (!isLikelySingleDollarMath(prevCode, inner, code)) {
+            return nok(code);
+          }
+        }
+      }
+      return ok(code);
+    };
+    return origTokenize.call(this, effects, safeOk, nok);
+  };
+}
+
+const REMARK_PLUGINS = [remarkGfm, remarkSafeMath, remarkHtmlBr];
 const REHYPE_PLUGINS = [[rehypeKatex, { strict: false, throwOnError: false }]] as const;
 const EMPTY_AGENTS_MD: AgentSummary[] = [];
 

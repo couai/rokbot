@@ -1110,7 +1110,10 @@ public struct InlineMathSegment: Sendable, Equatable {
 }
 
 public enum InlineMathParser {
-    private static let inlineMathRegex = try? NSRegularExpression(pattern: #"(?<!\\|\$)\$(?!\s|\$)([^$\n]+?)(?<!\\|\s|\$)\$(?!\$|\d)"#)
+    private static let inlineMathRegex = try? NSRegularExpression(pattern: #"(?<!\\|\$|[A-Za-z0-9_])\$(?!\s|\$)([^$\n]+?)(?<!\\|\s|\$)\$(?!\$|[A-Za-z0-9_])"#)
+    private static let envVarRegex = try? NSRegularExpression(pattern: #"^[A-Z][A-Z0-9_]*_[A-Z0-9_]+$"#)
+    private static let latexCommandRegex = try? NSRegularExpression(pattern: #"\\[A-Za-z]+"#)
+    private static let cjkOrFullwidthRegex = try? NSRegularExpression(pattern: #"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]"#)
 
     public static func splitSegments(_ input: String) -> [InlineMathSegment] {
         guard input.contains("$"), let regex = inlineMathRegex else {
@@ -1130,6 +1133,18 @@ public enum InlineMathParser {
             let inner = String(input[innerRange]).trimmingCharacters(in: .whitespaces)
             // Skip pure numeric amounts like "$10 and $20"
             if inner.allSatisfy({ $0.isNumber || $0 == "." || $0 == "," }) {
+                continue
+            }
+            let innerNs = inner as NSString
+            let innerFull = NSRange(location: 0, length: innerNs.length)
+            // Skip uppercase snake_case shell env vars like "$MIMO_TOKEN$"
+            if let envVarRegex, envVarRegex.firstMatch(in: inner, range: innerFull) != nil {
+                continue
+            }
+            // Skip CJK/fullwidth prose spanning unrelated '$' without any LaTeX command
+            if let cjkOrFullwidthRegex,
+               cjkOrFullwidthRegex.firstMatch(in: inner, range: innerFull) != nil,
+               latexCommandRegex?.firstMatch(in: inner, range: innerFull) == nil {
                 continue
             }
             if cursor < fullRange.lowerBound {

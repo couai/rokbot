@@ -31,6 +31,7 @@ import dev.rokbot.app.ui.chat.formatFirstMarkdownTableAsMarkdown
 import dev.rokbot.app.ui.chat.formatLivingActivityElapsed
 import dev.rokbot.app.ui.chat.hasPassedLiftSlideThreshold
 import dev.rokbot.app.ui.chat.prettifyMathExpression
+import dev.rokbot.app.ui.chat.isLikelyInlineMathContent
 import dev.rokbot.app.ui.chat.resolveMentionPopup
 import dev.rokbot.app.ui.chat.resolveSemanticActivity
 import dev.rokbot.app.ui.chat.resolveTableColumnAlignment
@@ -302,5 +303,64 @@ class ChatRedesignV17Test {
         assertEquals(2, tiles[1].attachments.size)
         assertTrue(tiles[2].voiceMemo)
         assertFalse(tiles[3].voiceMemo)
+    }
+
+    @Test
+    fun `intraword underscores and shell env vars stay plain in markdown and preview normalizer`() {
+        assertFalse(isLikelyInlineMathContent("MIMO_TOKEN"))
+        assertFalse(isLikelyInlineMathContent("10"))
+        assertFalse(isLikelyInlineMathContent("MIMO_TOKEN。Vault元数据确认"))
+        assertTrue(isLikelyInlineMathContent("x^2 + y^2 = z^2"))
+        assertTrue(isLikelyInlineMathContent("""\text{速度} = v"""))
+
+        val envMsg =
+            "用户刚说新增了 \$MIMO_TOKEN。Vault元数据确认secret名称mimo、envVarName \$MIMO_TOKEN、global。适配层用 \$MIMO_API_KEY 读取"
+        val rendered = buildInlineAnnotatedString(
+            raw = envMsg,
+            textColor = Color.Black,
+            linkColor = Color.Blue,
+            inlineCodeSize = 14.sp,
+            allAgents = emptyList(),
+            isDark = false,
+            isUserBubble = false,
+            isZh = true,
+            outTargets = LinkedHashMap(),
+            onOpenUrl = {}
+        )
+        assertEquals(envMsg, rendered.text)
+        assertTrue(rendered.spanStyles.none { it.item.fontStyle == FontStyle.Italic })
+
+        val intrawordBold = buildInlineAnnotatedString(
+            raw = "a__b__c 中文_foo_中文 __粗体__ _斜体_",
+            textColor = Color.Black,
+            linkColor = Color.Blue,
+            inlineCodeSize = 14.sp,
+            allAgents = emptyList(),
+            isDark = false,
+            isUserBubble = false,
+            isZh = true,
+            outTargets = LinkedHashMap(),
+            onOpenUrl = {}
+        )
+        assertEquals("a__b__c 中文_foo_中文 粗体 斜体", intrawordBold.text)
+        assertEquals(
+            listOf("粗体"),
+            intrawordBold.spanStyles.filter { it.item.fontWeight == FontWeight.SemiBold }
+                .map { intrawordBold.text.substring(it.start, it.end) }
+        )
+        assertEquals(
+            listOf("斜体"),
+            intrawordBold.spanStyles.filter { it.item.fontStyle == FontStyle.Italic }
+                .map { intrawordBold.text.substring(it.start, it.end) }
+        )
+
+        assertEquals(
+            "MIMO_TOKEN a__b__c 中文_foo_中文 粗体 斜体",
+            TranscriptNormalizer.stripMarkdownForPreview("MIMO_TOKEN a__b__c 中文_foo_中文 __粗体__ _斜体_")
+        )
+        assertEquals(
+            "foo__bar_baz",
+            TranscriptNormalizer.normalizeInlineRichPreview("foo__bar_baz")
+        )
     }
 }

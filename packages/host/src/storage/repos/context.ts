@@ -21,22 +21,24 @@ export interface AgentRecords {
   updateAgentFields(id: string, patch: Partial<AgentRecord>): AgentRecord | null;
 }
 
+export interface LiveWorkerSummary {
+  kind: string;
+  workId: string;
+  title: string;
+  status: string;
+  elapsedMs: number;
+  toolCallCount: number;
+  lastActivity: string;
+  stalled: boolean;
+  model?: string;
+  startedAtMs?: number;
+  background?: boolean;
+}
+
 export interface ProgressHooks {
   onTaskCompleted?: (agentId: string, task: { id: string; title: string; status: string }) => void;
 
-  getLiveWorkersForAgent?: (agentId: string) => Array<{
-    kind: string;
-    workId: string;
-    title: string;
-    status: string;
-    elapsedMs: number;
-    toolCallCount: number;
-    lastActivity: string;
-    stalled: boolean;
-    model?: string;
-    startedAtMs?: number;
-    background?: boolean;
-  }>;
+  getLiveWorkersForAgent?: (agentId: string) => LiveWorkerSummary[];
 
   getLiveBackgroundJobsForAgent?: (agentId: string) => Array<{
     jobId: string;

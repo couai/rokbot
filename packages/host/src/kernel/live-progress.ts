@@ -1,5 +1,6 @@
 import type { EventBus } from '../events/bus.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
+import type { LiveWorkerSummary } from '../storage/repos/context.js';
 import {
   buildSessionProjection, formatSemanticToolStep, summarizeTaskIntent,
   type BackgroundJobManager, type PlanModeManager, type SessionProjection, type SpanCollector,
@@ -17,6 +18,7 @@ export function attachLiveProgress(deps: {
   subagentLiveActivity: WorkerActivity['subagentLiveActivity'];
   backgroundJobs: BackgroundJobManager;
   turnSteer: TurnSteerController;
+  getExternalWorkers?: (agentId: string) => LiveWorkerSummary[];
 }): void {
   deps.db.getLiveWorkersForAgent = (agentId: string) => {
     const now = Date.now();
@@ -36,7 +38,7 @@ export function attachLiveProgress(deps: {
       if (r === 'general' || r === 'assistant' || !r) return '处理中';
       return '处理中';
     };
-    return runningSubs.map((r) => {
+    const subagentWorkers: LiveWorkerSummary[] = runningSubs.map((r) => {
       const entry = ledgerByWorkId.get(r.id);
       const live = deps.subagentLiveActivity.get(r.id);
       return {
@@ -53,6 +55,15 @@ export function attachLiveProgress(deps: {
         background: r.background,
       };
     });
+    let externalWorkers: LiveWorkerSummary[] = [];
+    if (deps.getExternalWorkers) {
+      try {
+        externalWorkers = deps.getExternalWorkers(agentId);
+      } catch {
+        externalWorkers = [];
+      }
+    }
+    return externalWorkers.length > 0 ? [...subagentWorkers, ...externalWorkers] : subagentWorkers;
   };
   deps.db.getLiveBackgroundJobsForAgent = (agentId: string) =>
     deps.backgroundJobs.listJobs(agentId);

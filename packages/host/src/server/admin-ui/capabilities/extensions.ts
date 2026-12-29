@@ -86,8 +86,10 @@ export const ADMIN_UI_CAP_EXTENSIONS_JS = `
 
       var chipsHtml = tools.map(function (tl) {
         var tName = typeof tl === 'string' ? tl : tl.name;
+        var tExposed = (typeof tl === 'object' && tl && tl.exposedName) ? String(tl.exposedName) : '';
+        var titleAttr = (tExposed && tExposed !== tName) ? ' title="' + esc(tExposed) + '"' : '';
         var isDis = disabledTools.indexOf(tName) >= 0;
-        return '<button type="button" class="tool-chip' + (isDis ? ' disabled' : '') + '" data-toggle-tool="' + esc(inst ? inst.id : item.id) + '" data-tool-name="' + esc(tName) + '">' + esc(tName) + '</button>';
+        return '<button type="button" class="tool-chip' + (isDis ? ' disabled' : '') + '"' + titleAttr + ' data-toggle-tool="' + esc(inst ? inst.id : item.id) + '" data-tool-name="' + esc(tName) + '">' + esc(tName) + '</button>';
       }).join('');
 
       return (

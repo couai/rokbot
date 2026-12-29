@@ -1,4 +1,5 @@
 import type { ExecutionMode } from '@rokbot/protocol';
+import { sanitizeConnectorToolName } from '../../connectors/tool-names.js';
 import type { ToolSpec } from '../providers/types.js';
 
 /**
@@ -420,7 +421,26 @@ export function searchDeferredTools(
     for (const rawName of names) {
       const name = String(rawName ?? '').trim();
       if (!name) continue;
-      const found = byName.get(name) ?? lowerMap.get(name.toLowerCase());
+      let found = byName.get(name) ?? lowerMap.get(name.toLowerCase());
+      if (!found) {
+        const sanitized = sanitizeConnectorToolName(name);
+        if (sanitized !== name) {
+          found = byName.get(sanitized) ?? lowerMap.get(sanitized.toLowerCase());
+        }
+      }
+      if (!found) {
+        const suffix = `] ${name}`;
+        const matchesByDesc = allTools.filter((t) => {
+          const desc = String(t.description ?? '');
+          const idx = desc.indexOf(suffix);
+          if (idx < 0) return false;
+          const after = desc.slice(idx + suffix.length);
+          return after === '' || after.startsWith(':');
+        });
+        if (matchesByDesc.length === 1) {
+          found = matchesByDesc[0];
+        }
+      }
       if (found && !seen.has(found.name)) {
         seen.add(found.name);
         picked.push(found);

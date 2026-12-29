@@ -12,7 +12,7 @@ import { type CodingWorkbenchRuntimeContext } from './coding-workbench-remote.js
 import { AGY_REMOTE_PLUGIN_ID, invalidateAgyUpstreamCache, type AgyRuntimeContext } from './agy-remote.js';
 import { normalizeAgyUpstreamInput, type AgyImageMediaInput } from './agy-remote-client.js';
 import { executeAction } from './engine/actions.js';
-import { executeAgyExtendedTool } from './engine/agy-tools.js';
+import { executeAgyExtendedTool, type AgyTaskEvent } from './engine/agy-tools.js';
 import {
   installPlugin,
   installRemoteOrBundlePlugin,
@@ -107,6 +107,7 @@ export class PluginEngine {
   private workbenchRuntime?: CodingWorkbenchRuntimeContext;
   private triggers?: PluginTriggerEngine;
   private mcpStore?: McpStore;
+  private agyTaskListener?: (ev: AgyTaskEvent) => void;
   private fetchImpl: FetchLike;
   private onConnectorsChanged?: () => void;
 
@@ -146,6 +147,10 @@ export class PluginEngine {
 
   attachAgyRuntime(runtime: AgyRuntimeContext): void {
     this.agyRuntime = runtime;
+  }
+
+  attachAgyTaskListener(cb: (ev: AgyTaskEvent) => void): void {
+    this.agyTaskListener = cb;
   }
 
   attachWorkbenchRuntime(runtime: CodingWorkbenchRuntimeContext): void {
@@ -596,6 +601,7 @@ export class PluginEngine {
       loadImages: (images) => this.resolveAndLoadAgyImages(images, agentId, execCtx),
       updateConfig: (id, patch) => this.updateConfig(id, patch),
       redactPluginConfig,
+      onAgyTaskEvent: this.agyTaskListener,
     }, plugin, agentId, userId, toolName, args);
   }
 

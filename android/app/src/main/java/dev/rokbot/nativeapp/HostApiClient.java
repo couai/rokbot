@@ -350,19 +350,7 @@ public class HostApiClient {
                 return new PairResult(deviceId, token, canonicalAddress, notificationUrl, true, canonicalAddress, pending.identityJson, reportedGatewayUrl,
                         userId, parsedUsername, userDisplayName, userRole, effectiveCid, canonicalAddress);
             } else {
-                String fallbackHttpUrl = server;
-                if (!reportedGatewayUrl.isEmpty()) {
-                    try {
-                        URI repUri = URI.create(reportedGatewayUrl);
-                        URI srvUri = URI.create(server);
-                        boolean repLoopback = GatewayEndpointRouter.isLoopbackHost(repUri.getHost());
-                        boolean srvLoopback = GatewayEndpointRouter.isLoopbackHost(srvUri.getHost());
-                        boolean downgradesHttps = "https".equalsIgnoreCase(srvUri.getScheme()) && "http".equalsIgnoreCase(repUri.getScheme());
-                        if (!(repLoopback && !srvLoopback) && !downgradesHttps) {
-                            fallbackHttpUrl = reportedGatewayUrl;
-                        }
-                    } catch (Throwable ignored) {}
-                }
+                String fallbackHttpUrl = GatewayEndpointRouter.resolveCanonicalGatewayUrl(server, reportedGatewayUrl);
                 String discoveredTailcat = UiChrome.jsonStr(json, "tailcatLink").trim();
                 if (discoveredTailcat.isEmpty()) {
                     JSONObject tcObj = json.optJSONObject("tailcat");

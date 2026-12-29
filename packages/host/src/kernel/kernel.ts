@@ -11,6 +11,7 @@ import {
   type AgentRecord,
   type HostDatabase,
 } from '../storage/db.js';
+import type { LiveWorkerSummary } from '../storage/repos/context.js';
 import { uuid } from '../util/ids.js';
 import { CompactionHistory } from './compaction-history.js';
 import { TurnLifecycle, type TurnGeneration } from './turn-lifecycle.js';
@@ -201,6 +202,7 @@ export class AgentKernel {
   private readonly goalContinuationTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly pendingSidecars = new Set<Promise<void>>();
   private readonly autoReviewCache = new Map<string, AutoReviewCacheEntry>();
+  private readonly externalWorkerProviders: Array<(agentId: string) => LiveWorkerSummary[]> = [];
 
   constructor(
     private readonly db: HostDatabase,
@@ -279,6 +281,14 @@ export class AgentKernel {
     attachLiveProgress({
       db, subagents: this.subagents, pendingWorkLedger: this.pendingWorkLedger,
       subagentLiveActivity: this.subagentLiveActivity, backgroundJobs: this.backgroundJobs, turnSteer: this.turnSteer,
+      getExternalWorkers: (agentId) =>
+        this.externalWorkerProviders.flatMap((fn) => {
+          try {
+            return fn(agentId);
+          } catch {
+            return [];
+          }
+        }),
     });
     this.groupOrchestrator = new GroupOrchestrator(db);
     this.agentMessages = new AgentMessages({
@@ -634,7 +644,15 @@ export class AgentKernel {
     return promptAcceptanceStatus(this.db, clientNonce, userId, agentId);
   }
 
-  private syncActiveProgress(agentId: string, opts: { publish?: boolean } = {}): AgentRecord | null {
+  registerExternalWorkerProvider(provider: (agentId: string) => LiveWorkerSummary[]): () => void {
+    this.externalWorkerProviders.push(provider);
+    return () => {
+      const idx = this.externalWorkerProviders.indexOf(provider);
+      if (idx >= 0) this.externalWorkerProviders.splice(idx, 1);
+    };
+  }
+
+  syncActiveProgress(agentId: string, opts: { publish?: boolean } = {}): AgentRecord | null {
     return syncActiveProgress(this.db, this.bus, this.planMode, agentId, opts);
   }
 

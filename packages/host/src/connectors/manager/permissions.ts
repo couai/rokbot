@@ -36,6 +36,7 @@ export type ToolPermissionRequest = {
   agentId: string;
   userId: string;
   toolName: string;
+  toolAliases?: string[];
   connectorId?: string;
   computerId?: string;
   args?: Record<string, unknown>;
@@ -292,11 +293,12 @@ export class ConnectorPermissions {
   }
 
   resolveToolPermission(params: ToolPermissionRequest): { decision: ToolPermissionLevel; ruleId: string | null; reason: string } {
-    const { agentId, userId, toolName, connectorId, computerId, args, requestId } = params;
+    const { agentId, userId, toolName, toolAliases, connectorId, computerId, args, requestId } = params;
     const cmdText = args ? JSON.stringify(args) : '';
     const botPerms = this.getBotToolPermissions(agentId);
     const rawTool = toolName.includes('__') ? toolName.split('__').slice(1).join('__') : toolName;
-    const searchHaystack = `${toolName} ${rawTool} ${connectorId ?? ''} ${cmdText}`.toLowerCase();
+    const candidateToolNames = [...new Set([toolName, rawTool, ...(toolAliases ?? [])].filter(Boolean))];
+    const searchHaystack = `${candidateToolNames.join(' ')} ${connectorId ?? ''} ${cmdText}`.toLowerCase();
     const userRow = this.db.getUserById(userId);
     const userRole: 'admin' | 'member' = userRow?.role === 'admin' ? 'admin' : 'member';
     const settings = this.db.getHostSettings(userId);
@@ -306,8 +308,7 @@ export class ConnectorPermissions {
       if (
         rule.toolNames &&
         rule.toolNames.length > 0 &&
-        !rule.toolNames.includes(toolName) &&
-        !rule.toolNames.includes(rawTool)
+        !rule.toolNames.some((name) => candidateToolNames.includes(name))
       ) {
         return false;
       }
@@ -333,12 +334,20 @@ export class ConnectorPermissions {
       }
     }
 
-    // 2. Explicit per-bot tool override (supports raw, connector-qualified, and conn_-prefixed names)
-    const explicitTool =
-      botPerms.tools[toolName] ??
+    // 2. Explicit per-bot tool override (supports exposed/sanitized, connector-qualified, conn_-prefixed, and raw names)
+    let explicitTool =
       (connectorId ? botPerms.tools[`${connectorId}__${rawTool}`] : undefined) ??
       (connectorId ? botPerms.tools[`conn_${connectorId}__${rawTool}`] : undefined) ??
+      botPerms.tools[toolName] ??
       botPerms.tools[rawTool];
+    if (!explicitTool && toolAliases) {
+      for (const alias of toolAliases) {
+        if (alias && botPerms.tools[alias] !== undefined) {
+          explicitTool = botPerms.tools[alias];
+          break;
+        }
+      }
+    }
     if (explicitTool) {
       const reason = `Bot tool override (${explicitTool})`;
       this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: explicitTool, reason });

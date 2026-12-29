@@ -739,9 +739,9 @@ export function validatePluginManifest(raw: unknown, opts: { allowBuiltinId?: bo
     if (!Array.isArray(obj.tools)) throw badRequest('manifest.tools must be an array');
     tools = obj.tools.map((rawTool, idx) => {
       const tObj = asObject(rawTool, `manifest.tools[${idx}]`);
-      const toolName = requireNonEmptyString(tObj.name, `manifest.tools[${idx}].name`, 80);
-      if (!/^[a-zA-Z0-9_-]+$/.test(toolName)) {
-        throw badRequest(`manifest.tools[${idx}].name must be alphanumeric/underscore/hyphen`);
+      const toolName = requireNonEmptyString(tObj.name, `manifest.tools[${idx}].name`, 64);
+      if (!/^[a-zA-Z0-9_-]{1,64}$/.test(toolName)) {
+        throw badRequest(`manifest.tools[${idx}].name must match ^[a-zA-Z0-9_-]{1,64}$`);
       }
       if (RESERVED_KERNEL_TOOL_NAMES.has(toolName) || toolName.startsWith('plg_cua_driver_')) {
         throw badRequest(`manifest.tools[${idx}].name "${toolName}" conflicts with reserved kernel tool`);

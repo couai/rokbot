@@ -365,6 +365,49 @@ function balanceSingleAsterisk(input: string): string {
   return input;
 }
 
+const UNDERSCORE_WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
+
+function isValidUnderscoreOpener(input: string, index: number, len: 1 | 2): boolean {
+  const prev = input[index - 1];
+  const next = input[index + len];
+  if (prev && UNDERSCORE_WORD_CHAR_RE.test(prev)) return false;
+  if (!next || /\s|_/.test(next)) return false;
+  return true;
+}
+
+function isValidUnderscoreCloser(input: string, index: number, len: 1 | 2): boolean {
+  const prev = input[index - 1];
+  const next = input[index + len];
+  if (!prev || /\s|_/.test(prev)) return false;
+  if (next && UNDERSCORE_WORD_CHAR_RE.test(next)) return false;
+  return true;
+}
+
+function balanceDoubleUnderscore(input: string): string {
+  let open = false;
+  let openIdx = -1;
+  for (let i = 0; i < input.length; i += 1) {
+    if (input[i] !== '_') continue;
+    let runEnd = i;
+    while (runEnd < input.length && input[runEnd] === '_') runEnd += 1;
+    if (runEnd - i === 2) {
+      if (!open && isValidUnderscoreOpener(input, i, 2)) {
+        open = true;
+        openIdx = i;
+      } else if (open && isValidUnderscoreCloser(input, i, 2)) {
+        open = false;
+        openIdx = -1;
+      }
+    }
+    i = runEnd - 1;
+  }
+  if (!open) return input;
+  if (openIdx === input.length - 2) {
+    return input.slice(0, -2).trimEnd();
+  }
+  return `${input}__`;
+}
+
 /**
  * Normalizes block-level Markdown & truncated markers for single-line Bot list previews
  * while preserving inline formatting (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`).
@@ -399,7 +442,7 @@ export function normalizeInlineRichPreview(raw: string | null | undefined): stri
   };
   text = balanceToken(text, '`');
   text = balanceToken(text, '**');
-  text = balanceToken(text, '__');
+  text = balanceDoubleUnderscore(text);
   text = balanceToken(text, '~~');
   text = balanceSingleAsterisk(text);
   return text.trim();
@@ -410,37 +453,111 @@ export function parseInlineRichSegments(raw: string | null | undefined): InlineR
   const clean = normalizeInlineRichPreview(raw);
   if (!clean) return [];
   const out: InlineRichSegment[] = [];
-  const re =
-    /(`[^`\n]+`|\*\*[^*\n]+?\*\*|__[^_\n]+?__|~~[^~\n]+?~~|\*[^*\n]+?\*|(?<!\w)_[^_\n]+?_(?!\w))/g;
-  let last = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(clean)) !== null) {
-    if (m.index > last) {
-      out.push({ kind: 'text', text: clean.slice(last, m.index) });
+  let plainStart = 0;
+  let i = 0;
+
+  const flushPlain = (end: number) => {
+    if (end > plainStart) {
+      out.push({ kind: 'text', text: clean.slice(plainStart, end) });
     }
-    const token = m[0];
-    if (token.startsWith('`') && token.endsWith('`') && token.length >= 2) {
-      out.push({ kind: 'code', text: token.slice(1, -1) });
-    } else if (
-      (token.startsWith('**') && token.endsWith('**')) ||
-      (token.startsWith('__') && token.endsWith('__'))
-    ) {
-      out.push({ kind: 'bold', text: token.slice(2, -2) });
-    } else if (token.startsWith('~~') && token.endsWith('~~')) {
-      out.push({ kind: 'strike', text: token.slice(2, -2) });
-    } else if (
-      (token.startsWith('*') && token.endsWith('*')) ||
-      (token.startsWith('_') && token.endsWith('_'))
-    ) {
-      out.push({ kind: 'italic', text: token.slice(1, -1) });
-    } else {
-      out.push({ kind: 'text', text: token });
+  };
+
+  const findClosing = (from: number, marker: string, mode?: 'singleStar' | 1 | 2): number => {
+    let idx = from;
+    while (idx <= clean.length - marker.length) {
+      if (clean[idx] === '\n') return -1;
+      if (clean.startsWith(marker, idx)) {
+        if (mode === 1 || mode === 2) {
+          if (
+            clean[idx - 1] !== '_' &&
+            clean[idx + mode] !== '_' &&
+            isValidUnderscoreCloser(clean, idx, mode)
+          ) {
+            return idx;
+          }
+        } else if (mode === 'singleStar') {
+          if (clean[idx - 1] !== '*' && clean[idx + 1] !== '*') {
+            return idx;
+          }
+        } else {
+          return idx;
+        }
+      }
+      idx += 1;
     }
-    last = m.index + token.length;
+    return -1;
+  };
+
+  while (i < clean.length) {
+    const ch = clean[i]!;
+    if (ch === '`') {
+      const close = clean.indexOf('`', i + 1);
+      if (close > i + 1) {
+        flushPlain(i);
+        out.push({ kind: 'code', text: clean.slice(i + 1, close) });
+        i = close + 1;
+        plainStart = i;
+        continue;
+      }
+    } else if (clean.startsWith('**', i)) {
+      const close = findClosing(i + 2, '**');
+      if (close > i + 2) {
+        flushPlain(i);
+        out.push({ kind: 'bold', text: clean.slice(i + 2, close) });
+        i = close + 2;
+        plainStart = i;
+        continue;
+      }
+    } else if (
+      clean.startsWith('__', i) &&
+      clean[i - 1] !== '_' &&
+      clean[i + 2] !== '_' &&
+      isValidUnderscoreOpener(clean, i, 2)
+    ) {
+      const close = findClosing(i + 2, '__', 2);
+      if (close > i + 2) {
+        flushPlain(i);
+        out.push({ kind: 'bold', text: clean.slice(i + 2, close) });
+        i = close + 2;
+        plainStart = i;
+        continue;
+      }
+    } else if (clean.startsWith('~~', i)) {
+      const close = findClosing(i + 2, '~~');
+      if (close > i + 2) {
+        flushPlain(i);
+        out.push({ kind: 'strike', text: clean.slice(i + 2, close) });
+        i = close + 2;
+        plainStart = i;
+        continue;
+      }
+    } else if (ch === '*' && clean[i - 1] !== '*' && clean[i + 1] !== '*') {
+      const close = findClosing(i + 1, '*', 'singleStar');
+      if (close > i + 1) {
+        flushPlain(i);
+        out.push({ kind: 'italic', text: clean.slice(i + 1, close) });
+        i = close + 1;
+        plainStart = i;
+        continue;
+      }
+    } else if (
+      ch === '_' &&
+      clean[i - 1] !== '_' &&
+      clean[i + 1] !== '_' &&
+      isValidUnderscoreOpener(clean, i, 1)
+    ) {
+      const close = findClosing(i + 1, '_', 1);
+      if (close > i + 1) {
+        flushPlain(i);
+        out.push({ kind: 'italic', text: clean.slice(i + 1, close) });
+        i = close + 1;
+        plainStart = i;
+        continue;
+      }
+    }
+    i += 1;
   }
-  if (last < clean.length) {
-    out.push({ kind: 'text', text: clean.slice(last) });
-  }
+  flushPlain(clean.length);
   return out;
 }
 
@@ -538,11 +655,12 @@ export function stripMarkdownForPreview(raw: string | null | undefined): string 
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)\n]*$/g, '$1');
-  const mediaStripped = parseLeadingMediaPrefix(cleaned).rest;
-  return mediaStripped
+  const mediaStripped = parseLeadingMediaPrefix(cleaned).rest
     .replace(INLINE_TONE_TAG_RE, ' ')
-    .replace(/(^|\s)[>#*-]+(?=\s)/g, '$1')
-    .replace(/(\*\*|__|\*|~~)/g, '')
+    .replace(/(^|\s)[>#*-]+(?=\s)/g, '$1');
+  return parseInlineRichSegments(mediaStripped)
+    .map((seg) => seg.text)
+    .join('')
     .replace(/\s+/g, ' ')
     .trim();
 }

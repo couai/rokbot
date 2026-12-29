@@ -2,6 +2,7 @@ import type { BotToolPermissions, ToolPermissionLevel } from '@rokbot/protocol';
 import type { ResolvedAgentBox } from '../../box/client.js';
 import { HOST_LOCAL_COMPUTER_ID } from '../../box/host-cua-driver.js';
 import { getHostGuiCapabilityRevision } from '../../box/host-os-drivers.js';
+import { disambiguateToolName, isValidToolFunctionName, sanitizeConnectorToolName } from '../../connectors/tool-names.js';
 import { getPluginEngine } from '../../plugins/engine.js';
 import { observeToolPolicyRevision, prepareToolCallerLookup } from '../../storage/tool-policy-revision.js';
 import { COMPUTER_DRIVER_TOOL_NAME, COMPUTER_DRIVER_TOOL_SPEC, NATIVE_COMPUTER_TOOLS } from '../computer-tools.js';
@@ -171,7 +172,7 @@ function resolveToolListing(
     const connList = targetUserId
       ? runner.connectors.listEnabledConnectorTools({ userId: targetUserId, role: targetRole })
       : runner.connectors.listEnabledConnectorTools();
-    for (const { connector, tool, qualifiedName } of connList) {
+    for (const { connector, tool, sanitizedName, qualifiedName } of connList) {
       if (
         opts?.modelSupportsVision === true &&
         isRedundantExternalVisionTool(tool, {
@@ -182,8 +183,12 @@ function resolveToolListing(
       ) {
         continue;
       }
+      const preferredName = seen.has(sanitizedName) ? qualifiedName : sanitizedName;
+      const exposedName = disambiguateToolName(preferredName, `${connector.id}\0${tool.name}`, seen);
       const explicitToolPerm =
+        botPerms?.tools[exposedName] ??
         botPerms?.tools[qualifiedName] ??
+        botPerms?.tools[sanitizedName] ??
         botPerms?.tools[`${connector.id}__${tool.name}`] ??
         botPerms?.tools[`conn_${connector.id}__${tool.name}`] ??
         botPerms?.tools[tool.name];
@@ -191,16 +196,18 @@ function resolveToolListing(
       if (effectivePerm === 'deny') {
         continue;
       }
-      const exposedName = seen.has(tool.name) ? qualifiedName : tool.name;
-      if (!seen.has(exposedName)) {
-        specs.push({
-          name: exposedName,
-          description: `[${connector.name}] ${tool.description}`,
-          parameters: tool.inputSchema ?? { type: 'object', properties: {} },
-          source: 'connector',
-        });
-        seen.add(exposedName);
-      }
+      const rawDesc = String(tool.description ?? '');
+      const needsOriginalHint = exposedName !== tool.name && !rawDesc.includes(tool.name);
+      const description = needsOriginalHint
+        ? `[${connector.name}] ${tool.name}${rawDesc ? `: ${rawDesc}` : ''}`
+        : `[${connector.name}] ${rawDesc}`;
+      specs.push({
+        name: exposedName,
+        description,
+        parameters: tool.inputSchema ?? { type: 'object', properties: {} },
+        source: 'connector',
+      });
+      seen.add(exposedName);
     }
   }
 
@@ -212,17 +219,24 @@ function resolveToolListing(
     ) {
       continue;
     }
-    if (botPerms?.tools[tool.name] === 'deny') {
+    const exposedName = isValidToolFunctionName(tool.name)
+      ? tool.name
+      : sanitizeConnectorToolName(tool.name);
+    if (botPerms?.tools[exposedName] === 'deny' || botPerms?.tools[tool.name] === 'deny') {
       continue;
     }
-    if (!seen.has(tool.name)) {
+    if (!seen.has(exposedName)) {
+      const rawDesc = String(tool.description ?? '');
+      const needsOriginalHint = exposedName !== tool.name && !rawDesc.includes(tool.name);
       specs.push({
-        name: tool.name,
-        description: `[plugin:${pluginId}] ${tool.description}`,
+        name: exposedName,
+        description: needsOriginalHint
+          ? `[plugin:${pluginId}] ${tool.name}${rawDesc ? `: ${rawDesc}` : ''}`
+          : `[plugin:${pluginId}] ${rawDesc}`,
         parameters: tool.parameters ?? { type: 'object', properties: {} },
         source: 'plugin',
       });
-      seen.add(tool.name);
+      seen.add(exposedName);
     }
   }
 

@@ -913,9 +913,47 @@ extension String {
             return input + marker
         }
 
+        func balanceDoubleUnderscore(_ input: String) -> String {
+            let chars = Array(input)
+            func isWordOrUnderscore(_ ch: Character?) -> Bool {
+                guard let ch else { return false }
+                return ch.isLetter || ch.isNumber || ch == "_"
+            }
+            var open = false
+            var openIdx = -1
+            var i = 0
+            while i < chars.count {
+                if chars[i] != "_" {
+                    i += 1
+                    continue
+                }
+                var runEnd = i
+                while runEnd < chars.count && chars[runEnd] == "_" {
+                    runEnd += 1
+                }
+                if runEnd - i == 2 {
+                    let prev: Character? = i > 0 ? chars[i - 1] : nil
+                    let next: Character? = i + 2 < chars.count ? chars[i + 2] : nil
+                    if !open && !isWordOrUnderscore(prev), let next, !next.isWhitespace, next != "_" {
+                        open = true
+                        openIdx = i
+                    } else if open, let prev, !prev.isWhitespace, prev != "_", !isWordOrUnderscore(next) {
+                        open = false
+                        openIdx = -1
+                    }
+                }
+                i = runEnd
+            }
+            guard open else { return input }
+            if openIdx == chars.count - 2 {
+                return String(input.dropLast(2)).trimmingCharacters(in: .whitespaces)
+            }
+            return input + "__"
+        }
+
         text = balance(text, marker: "`")
         text = balance(text, marker: "**")
-        text = balance(text, marker: "__")
+        text = balanceDoubleUnderscore(text)
         text = balance(text, marker: "~~")
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }

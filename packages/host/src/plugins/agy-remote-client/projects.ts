@@ -133,6 +133,9 @@ export async function resolveAgyConversationProjectMeta(
     workspace?: string;
     projectId?: string;
     projectName?: string;
+    parentConversationId?: string;
+    rootConversationId?: string;
+    requireHierarchy?: boolean;
     projects?: AgyProjectInfo[];
     mountPrefix?: string;
   },
@@ -141,12 +144,16 @@ export async function resolveAgyConversationProjectMeta(
   projectName?: string;
   title?: string;
   workspace?: string;
+  parentConversationId?: string;
+  rootConversationId?: string;
   projects?: AgyProjectInfo[];
 }> {
   const convId = String(opts.conversationId || '').trim();
   let projectId = typeof opts.projectId === 'string' ? opts.projectId.trim() : '';
   let projectName = typeof opts.projectName === 'string' ? opts.projectName.trim() : '';
   let title = typeof opts.title === 'string' ? opts.title.trim() : '';
+  let parentConversationId = typeof opts.parentConversationId === 'string' ? opts.parentConversationId.trim() : '';
+  let rootConversationId = typeof opts.rootConversationId === 'string' ? opts.rootConversationId.trim() : '';
   const workspace = typeof opts.workspace === 'string' ? opts.workspace.trim() : '';
   let projects = opts.projects;
 
@@ -161,13 +168,19 @@ export async function resolveAgyConversationProjectMeta(
     if (!projectId && typeof meta.projectId === 'string' && meta.projectId.trim()) {
       projectId = meta.projectId.trim();
     }
+    if (!parentConversationId && typeof meta.parentConversationId === 'string' && meta.parentConversationId.trim()) {
+      parentConversationId = meta.parentConversationId.trim();
+    }
+    if (!rootConversationId && typeof meta.rootConversationId === 'string' && meta.rootConversationId.trim()) {
+      rootConversationId = meta.rootConversationId.trim();
+    }
     if (!title) {
       const candidate = String(ann.title || st.summary || '').trim();
       if (candidate) title = compactSummary(candidate, 100);
     }
   };
 
-  if (convId && (!projectId || !title)) {
+  if (convId && (!projectId || !title || (opts.requireHierarchy && !parentConversationId && !rootConversationId))) {
     try {
       const conv = await rpc('/product.v1.ConversationService/GetConversation', { conversationId: convId }, 3_500);
       extractConvFields(conv);
@@ -229,6 +242,8 @@ export async function resolveAgyConversationProjectMeta(
     ...(projectName ? { projectName } : {}),
     ...(title ? { title } : {}),
     ...(workspace ? { workspace } : {}),
+    ...(parentConversationId ? { parentConversationId } : {}),
+    ...(rootConversationId ? { rootConversationId } : {}),
     ...(projects ? { projects } : {}),
   };
 }

@@ -549,7 +549,24 @@ export class HostServer {
           authenticate: ctx.authenticate ?? (() => null),
         }),
     });
-    this.agyBridge = new AgyRemoteEventBridge(this.db, this.bus, pluginEngine, this.agyRuntime, this.pluginTriggers);
+    this.agyBridge = new AgyRemoteEventBridge(this.db, this.bus, pluginEngine, this.agyRuntime, this.pluginTriggers, {
+      onAgentWorkChanged: (agentId) => {
+        this.kernel.syncActiveProgress(agentId, { publish: true });
+      },
+    });
+    this.kernel.registerExternalWorkerProvider((agentId) => this.agyBridge.getLiveWorkersForAgent(agentId));
+    pluginEngine.attachAgyTaskListener((ev) => {
+      if (ev.kind === 'started') {
+        this.agyBridge.noteTaskDispatched(ev);
+      } else if (ev.kind === 'cancelled') {
+        this.agyBridge.noteTaskCancelled(ev.conversationId);
+      } else if (ev.kind === 'watched') {
+        this.agyBridge.syncWatchedAgentsProgress(ev.agentId ? [ev.agentId] : undefined);
+      }
+    });
+    this.pluginTriggers.onChange((agentIds) => {
+      this.agyBridge.syncWatchedAgentsProgress(agentIds);
+    });
     this.workbenchBridge = new CodingWorkbenchEventBridge(this.db, this.bus, pluginEngine, this.workbenchRuntime, this.pluginTriggers);
     pluginEngine.attachConnectorsReloader(() => {
       this.connectors.reloadPlugins();
