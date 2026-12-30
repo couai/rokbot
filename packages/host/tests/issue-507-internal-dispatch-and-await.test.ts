@@ -106,6 +106,7 @@ describe('issue #507: internal silent peer dispatch (Bug 1) and final-result awa
     });
 
     const target = (await client.createAgent({ name: 'OpsBot', instructions: 'OPS_UNIQUE_MARKER' })).agent;
+    const targetInitialActivity = server.db.getAgentRecord(target.id)!.lastActivityAtMs;
     const events: Array<{ channel: string; payload: unknown }> = [];
     const origPublish = server.bus.publish.bind(server.bus);
     const pubSpy = vi.spyOn(server.bus, 'publish').mockImplementation((channel, payload, scope) => {
@@ -129,28 +130,122 @@ describe('issue #507: internal silent peer dispatch (Bug 1) and final-result awa
         result: 'DOMAIN_RESULT: 3 open tickets',
       });
 
-      const subagentId = (exec.output as { subagentId?: string }).subagentId!;
+      const { subagentId, senderEntryId, recipientEntryId } = exec.output as {
+        subagentId?: string;
+        senderEntryId?: string;
+        recipientEntryId?: string;
+      };
       expect(subagentId).toBeTruthy();
+      expect(senderEntryId).toBeTruthy();
+      expect(recipientEntryId).toBeTruthy();
 
-      // Target bot's visible transcript & unread stay completely untouched.
-      const targetTail = server.db.getTranscriptTail(target.id, undefined, 20).entries;
-      expect(targetTail).toHaveLength(0);
+      // Private exchange history is persisted on both sides with channel: 'internal-peer'.
+      const mainExchange = server.db.getAgentExchange('main', target.id);
+      const targetExchange = server.db.getAgentExchange(target.id, 'main');
+      expect(mainExchange).toHaveLength(2);
+      expect(targetExchange).toHaveLength(2);
+      expect(mainExchange[0]).toMatchObject({
+        id: senderEntryId,
+        kind: 'message',
+        role: 'assistant',
+        channel: 'internal-peer',
+        content: 'Check open tickets',
+        toAgent: { id: target.id, name: 'OpsBot', kind: 'agent' },
+      });
+      expect(mainExchange[1]).toMatchObject({
+        kind: 'message',
+        role: 'assistant',
+        channel: 'internal-peer',
+        content: 'DOMAIN_RESULT: 3 open tickets',
+        fromAgent: { id: target.id, name: 'OpsBot', kind: 'agent' },
+      });
+      expect(targetExchange[0]).toMatchObject({
+        id: recipientEntryId,
+        kind: 'message',
+        role: 'assistant',
+        channel: 'internal-peer',
+        content: 'Check open tickets',
+        fromAgent: { id: 'main', kind: 'agent' },
+      });
+      expect(targetExchange[1]).toMatchObject({
+        kind: 'message',
+        role: 'assistant',
+        channel: 'internal-peer',
+        content: 'DOMAIN_RESULT: 3 open tickets',
+        toAgent: { id: 'main', kind: 'agent' },
+      });
+
+      // Display window includes internal-peer rows (for the collapsed comm pill),
+      // with zero regular assistant chat replies on target.
+      const mainDisplay = server.db.getTranscriptWindowForDisplay('main').entries;
+      const targetDisplay = server.db.getTranscriptWindowForDisplay(target.id).entries;
+      expect(mainDisplay.filter((e) => (e as { channel?: string }).channel === 'internal-peer')).toHaveLength(2);
+      expect(targetDisplay.filter((e) => (e as { channel?: string }).channel === 'internal-peer')).toHaveLength(2);
+      expect(
+        targetDisplay.filter(
+          (e) =>
+            e.kind === 'send-message' ||
+            (e.kind === 'message' && !(e as { fromAgent?: unknown }).fromAgent && !(e as { toAgent?: unknown }).toAgent),
+        ),
+      ).toHaveLength(0);
+
+      // Target bot's unread state, lastActivityAtMs, and sidebar summary stay completely untouched.
       const targetRec = server.db.getAgentRecord(target.id)!;
       expect(targetRec.hasUnread).toBe(false);
       expect(targetRec.unreadCount).toBe(0);
+      expect(targetRec.lastActivityAtMs).toBe(targetInitialActivity);
+      const targetSummary = server.db.toAgentSummary(targetRec, false);
+      expect(targetSummary.lastEntry).toBeNull();
+      expect(targetSummary.lastMessagePreview).toBeNull();
 
-      // Zero transcript SSE events emitted for target, zero activity-inbox notifications emitted.
+      // Onboarding guard still sees target as having no visible conversation entries.
+      expect(server.db.hasVisibleConversationEntries(target.id)).toBe(false);
+
+      // LLM context, compaction, and memory extraction never see internal-peer rows.
+      expect(server.db.getActiveTranscriptAfterSeq(target.id, 0, 50)).toHaveLength(0);
+      const buildHistory = (agentId: string) => {
+        const agentRec = server.db.getAgentRecord(agentId)!;
+        return (
+          server.kernel as unknown as {
+            history: {
+              buildChatHistory: (
+                id: string,
+                speaker: typeof agentRec,
+                opts: Record<string, unknown>,
+              ) => Array<{ role: string; content: string }>;
+            };
+          }
+        ).history.buildChatHistory(agentId, agentRec, { role: 'parent', userId: admin.id, pinSystemBaseline: true });
+      };
+      const targetHistoryText = buildHistory(target.id).map((m) => String(m.content ?? '')).join('\n');
+      const mainHistoryText = buildHistory('main').map((m) => String(m.content ?? '')).join('\n');
+      expect(targetHistoryText).not.toContain('Check open tickets');
+      expect(targetHistoryText).not.toContain('DOMAIN_RESULT: 3 open tickets');
+      expect(targetHistoryText).not.toContain('Peer-bot message:');
+      expect(mainHistoryText).not.toContain('Check open tickets');
+      expect(mainHistoryText).not.toContain('DOMAIN_RESULT: 3 open tickets');
+      expect(mainHistoryText).not.toContain('Peer-bot message:');
+
+      // Only transcript appended events for internal-peer are emitted (no agent-upserted for target, no activity-inbox).
       expect(
         events.some(
           (e) =>
-            e.channel === 'transcript' &&
-            (e.payload as { agentId?: string }).agentId === target.id,
+            e.channel === 'agent-upserted' &&
+            (e.payload as { activeAgentId?: string }).activeAgentId === target.id,
         ),
       ).toBe(false);
       expect(events.some((e) => e.channel === 'activity-inbox')).toBe(false);
+      expect(
+        events.filter(
+          (e) =>
+            e.channel === 'transcript' &&
+            (e.payload as { agentId?: string }).agentId === target.id &&
+            ((e.payload as { entry?: { channel?: string } }).entry?.channel === 'internal-peer'),
+        ),
+      ).toHaveLength(2);
 
       // Audit session stored invisibly + read activity item records peerDelegation metadata on caller.
-      const session = server.db.getSubagentSession(subagentId);
+      const session = server.db.getSubagentSession(subagentId!);
       expect(session).toBeTruthy();
       expect(session!.parentAgentId).toBe('main');
       expect(session!.conversationAgentId).toBe('main');
@@ -225,9 +320,12 @@ describe('issue #507: internal silent peer dispatch (Bug 1) and final-result awa
 
     const groupTail = server.db.getTranscriptTail(group.id, undefined, 20).entries;
     expect(groupTail).toHaveLength(0);
-    const workerTail = server.db.getTranscriptTail(worker.id, undefined, 20).entries;
-    expect(workerTail).toHaveLength(0);
-    expect(server.db.getAgentRecord(worker.id)!.hasUnread).toBe(false);
+    expect(server.db.getAgentExchange(lead.id, worker.id)).toHaveLength(2);
+    expect(server.db.getAgentExchange(worker.id, lead.id)).toHaveLength(2);
+    const workerRec = server.db.getAgentRecord(worker.id)!;
+    expect(workerRec.hasUnread).toBe(false);
+    expect(server.db.toAgentSummary(workerRec, false).lastEntry).toBeNull();
+    expect(server.db.getActiveTranscriptAfterSeq(worker.id, 0, 20)).toHaveLength(0);
   });
 
   it('Bug 1 + Bug 5: caller owns delegated worker lifecycle, interrupting target does not abort it, and concurrent group wakeups stay partitioned per caller', async () => {
@@ -278,6 +376,10 @@ describe('issue #507: internal silent peer dispatch (Bug 1) and final-result awa
     const subIdA = (execA.output as { subagentId?: string }).subagentId!;
     const subIdB = (execB.output as { subagentId?: string }).subagentId!;
 
+    // Outbound prompts are visible in each pair's exchange immediately while still running.
+    expect(server.db.getAgentExchange(leadA.id, target.id)).toHaveLength(1);
+    expect(server.db.getAgentExchange(target.id, leadA.id)).toHaveLength(1);
+
     // Interrupting target's unrelated chat must NOT abort caller-owned delegated tasks.
     server.kernel.interruptAgentRun(target.id);
 
@@ -300,7 +402,11 @@ describe('issue #507: internal silent peer dispatch (Bug 1) and final-result awa
     expect(
       seenPrompts.some((p) => p.includes('SPEAKER_MARKER_B') && p.includes('SLOW_FINAL_B')),
     ).toBe(true);
-    expect(server.db.getTranscriptTail(target.id, undefined, 20).entries).toHaveLength(0);
+    expect(server.db.getAgentExchange(leadA.id, target.id)).toHaveLength(2);
+    expect(server.db.getAgentExchange(target.id, leadA.id)).toHaveLength(2);
+    expect(server.db.getAgentExchange(leadB.id, target.id)).toHaveLength(2);
+    expect(server.db.getAgentExchange(target.id, leadB.id)).toHaveLength(2);
+    expect(server.db.getActiveTranscriptAfterSeq(target.id, 0, 20)).toHaveLength(0);
     expect(server.db.getAgentRecord(target.id)!.hasUnread).toBe(false);
   });
 
@@ -655,5 +761,65 @@ describe('issue #507: internal silent peer dispatch (Bug 1) and final-result awa
     await server.kernel.drainAgent(resetBot.id);
     await server.kernel.drainAgent('main');
     expect(callerWakePrompts).toHaveLength(0);
+  });
+
+  it('Bug 1 guards: internal-peer reset invalidates late reply persistence and does not confuse visible awaitResult or echo guards', async () => {
+    const { server, client, admin } = await startHost(async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        messages?: Array<{ role: string; content?: string }>;
+      };
+      const allText = (body.messages ?? []).map((m) => m.content ?? '').join('\n');
+      if (allText.includes('SLOW_INTERNAL_RESET_TEST')) {
+        await new Promise((r) => setTimeout(r, 260));
+        return sseText('LATE_INTERNAL_REPLY_IGNORED');
+      }
+      if (allText.includes('[Internal task delegated by teammate') && allText.includes('VISIBLE_FOLLOWUP_PROMPT')) {
+        return sseText('INTERNAL_REPLY_OK');
+      }
+      if (allText.includes('VISIBLE_FOLLOWUP_PROMPT')) {
+        return sseText('VISIBLE_ACTUAL_REPLY');
+      }
+      return sseText('INTERNAL_REPLY_OK');
+    });
+
+    const teammate = (await client.createAgent({ name: 'ResetExchangeBot' })).agent;
+
+    // 1. resetAgentRuntime on caller before internal task finishes prevents late reply persistence on reset caller.
+    const pendingRes = await server.kernel.tools.execute('main', admin.id, 'message_agent', {
+      toAgentId: teammate.id,
+      message: 'SLOW_INTERNAL_RESET_TEST',
+      internal: true,
+      timeoutMs: 80,
+    });
+    expect(pendingRes.output).toMatchObject({ ok: true, internal: true, status: 'pending' });
+    const mainExchangeBeforeReset = server.db.getAgentExchange('main', teammate.id).length;
+    expect(mainExchangeBeforeReset).toBe(1);
+    server.kernel.resetAgentRuntime('main');
+
+    await new Promise((r) => setTimeout(r, 420));
+    expect(server.db.getAgentExchange('main', teammate.id)).toHaveLength(1);
+
+    // 2. Existing internal-peer rows never confuse visible echo/dup checks or visible awaitResult correlation.
+    const otherBot = (await client.createAgent({ name: 'VisibleBot' })).agent;
+    const internalExec = await server.kernel.tools.execute('main', admin.id, 'message_agent', {
+      toAgentId: otherBot.id,
+      message: 'VISIBLE_FOLLOWUP_PROMPT',
+      internal: true,
+    });
+    expect(internalExec.isError).toBe(false);
+    expect(internalExec.output).toMatchObject({ ok: true, result: 'INTERNAL_REPLY_OK' });
+
+    const visibleExec = await server.kernel.tools.execute('main', admin.id, 'message_agent', {
+      toAgentId: otherBot.id,
+      message: 'VISIBLE_FOLLOWUP_PROMPT',
+      awaitResult: true,
+      timeoutMs: 5_000,
+    });
+    expect(visibleExec.isError).toBe(false);
+    expect(visibleExec.output).toMatchObject({
+      ok: true,
+      status: 'completed',
+      result: 'VISIBLE_ACTUAL_REPLY',
+    });
   });
 });

@@ -1,10 +1,11 @@
 package dev.rokbot.app.ui.chat
 
-import android.media.MediaPlayer
-import android.media.PlaybackParams
-import android.os.Build
+import android.net.Uri
 import android.util.Base64
 import android.widget.Toast
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -173,7 +174,7 @@ private val voiceCallDetailCache = ConcurrentHashMap<String, VoiceCallRecord>()
  *  - Lazily fetches full call turns via `POST /api/getVoiceCall` for Legacy Host summary-only receipts
  *  - Adjacent 36dp circular Play / Stop / Loading / Error replay button calling `POST /local/voice/replay`
  *  - Header `"Play Full Call"` sequential playback mode
- *  - Single active `MediaPlayer` guarded by monotonic `requestSeq` token
+ *  - Single active `ExoPlayer` guarded by monotonic `requestSeq` token
  */
 @Composable
 fun VoiceCallTranscriptSheet(
@@ -230,13 +231,16 @@ fun VoiceCallTranscriptSheet(
     var playbackSpeed by remember { mutableFloatStateOf(1f) }
 
     val requestSeqRef = remember { mutableIntStateOf(0) }
-    val playerRef = remember { mutableStateOf<MediaPlayer?>(null) }
+    val playerRef = remember { mutableStateOf<ExoPlayer?>(null) }
+    val tempFileRef = remember { mutableStateOf<File?>(null) }
 
     fun stopPlayback(resetFullCall: Boolean = true) {
         requestSeqRef.intValue += 1
         runCatching { playerRef.value?.stop() }
         runCatching { playerRef.value?.release() }
         playerRef.value = null
+        runCatching { tempFileRef.value?.delete() }
+        tempFileRef.value = null
         activeTurnIdx = -1
         activeState = TurnReplayState.IDLE
         if (resetFullCall) playingFullCall = false
@@ -274,99 +278,160 @@ fun VoiceCallTranscriptSheet(
         if (errorTurnIdx == idx) errorTurnIdx = -1
 
         scope.launch {
+            var tempFile: File? = null
+            var createdPlayer: ExoPlayer? = null
             try {
                 val pref = repository.getBotVoicePreference(agentId)
                 val speaker = if (turn.speaker.equals("user", ignoreCase = true)) "user" else "assistant"
-                val resp = repository.api.replayVoiceTurn(
+                val callIdOpt = receipt.callId.takeIf { it.isNotBlank() }
+
+                val streamResult = repository.api.createVoiceReplayStreamSpec(
                     agentId = agentId,
                     speaker = speaker,
                     text = turn.text,
                     voiceId = pref?.resolvedId,
                     speed = pref?.speed,
-                    callId = receipt.callId.takeIf { it.isNotBlank() }
+                    callId = callIdOpt
                 )
                 if (requestSeqRef.intValue != seq) return@launch
-                var audioBytes: ByteArray? = resp.resolvedAudioBase64?.let { Base64.decode(it, Base64.DEFAULT) }
-                var resolvedMime = resp.mimeType
 
-                // Prefer real rokbot-tts MP3 synthesis for assistant turns if replay returned fallback WAV
-                if (speaker == "assistant" && !resolvedMime.contains("mpeg", ignoreCase = true) && !resolvedMime.contains("mp3", ignoreCase = true)) {
-                    runCatching {
-                        repository.api.synthesizeSpeech(
-                            text = turn.text,
-                            voiceId = pref?.resolvedId,
-                            agentId = agentId
-                        )
-                    }.onSuccess { (speechBytes, speechMime) ->
-                        if (speechBytes.isNotEmpty() && (speechMime.contains("mpeg", ignoreCase = true) || speechMime.contains("mp3", ignoreCase = true))) {
-                            audioBytes = speechBytes
-                            resolvedMime = speechMime
+                val uriAndHeaders: Pair<Uri, Map<String, String>> = if (streamResult != null) {
+                    Uri.parse(streamResult.first.url) to streamResult.first.headers
+                } else {
+                    val resp = repository.api.replayVoiceTurn(
+                        agentId = agentId,
+                        speaker = speaker,
+                        text = turn.text,
+                        voiceId = pref?.resolvedId,
+                        speed = pref?.speed,
+                        callId = callIdOpt
+                    )
+                    if (requestSeqRef.intValue != seq) return@launch
+                    var audioBytes: ByteArray? = resp.resolvedAudioBase64?.let { Base64.decode(it, Base64.DEFAULT) }
+                    var resolvedMime = resp.mimeType
+
+                    // Prefer real rokbot-tts MP3 synthesis for assistant turns if replay returned fallback WAV
+                    if (speaker == "assistant" && !resolvedMime.contains("mpeg", ignoreCase = true) && !resolvedMime.contains("mp3", ignoreCase = true)) {
+                        runCatching {
+                            repository.api.synthesizeSpeech(
+                                text = turn.text,
+                                voiceId = pref?.resolvedId,
+                                agentId = agentId
+                            )
+                        }.onSuccess { (speechBytes, speechMime) ->
+                            if (speechBytes.isNotEmpty() && (speechMime.contains("mpeg", ignoreCase = true) || speechMime.contains("mp3", ignoreCase = true))) {
+                                audioBytes = speechBytes
+                                resolvedMime = speechMime
+                            }
                         }
                     }
-                }
-                if (requestSeqRef.intValue != seq) return@launch
-                val finalBytes = audioBytes
-                if (finalBytes == null || finalBytes.isEmpty()) {
-                    throw IllegalStateException(if (isZh) "音频内容为空" else "Empty replay audio")
-                }
-
-                val ext = if (resolvedMime.contains("mpeg", ignoreCase = true) || resolvedMime.contains("mp3", ignoreCase = true)) {
-                    "mp3"
-                } else {
-                    "wav"
-                }
-                val file = withContext(Dispatchers.IO) {
-                    File(context.cacheDir, "voice_replay_${receipt.callId.hashCode()}_${idx}_${System.currentTimeMillis()}.$ext").also { f ->
-                        FileOutputStream(f).use { it.write(finalBytes) }
+                    if (requestSeqRef.intValue != seq) return@launch
+                    val finalBytes = audioBytes
+                    if (finalBytes == null || finalBytes.isEmpty()) {
+                        throw IllegalStateException(if (isZh) "音频内容为空" else "Empty replay audio")
                     }
-                }
-                if (requestSeqRef.intValue != seq) {
-                    runCatching { file.delete() }
-                    return@launch
-                }
 
-                val mp = withContext(Dispatchers.IO) {
-                    MediaPlayer().apply {
-                        setDataSource(file.absolutePath)
-                        prepare()
-                    }
-                }
-                if (requestSeqRef.intValue != seq) {
-                    runCatching { mp.release() }
-                    runCatching { file.delete() }
-                    return@launch
-                }
-
-                mp.setOnCompletionListener { finished ->
-                    runCatching { finished.release() }
-                    runCatching { file.delete() }
-                    if (playerRef.value === finished) playerRef.value = null
-                    if (requestSeqRef.intValue != seq) return@setOnCompletionListener
-                    if (playingFullCall && idx + 1 < activeTurns.size) {
-                        playTurn(idx + 1, sequential = true)
+                    val ext = if (resolvedMime.contains("mpeg", ignoreCase = true) || resolvedMime.contains("mp3", ignoreCase = true)) {
+                        "mp3"
                     } else {
+                        "wav"
+                    }
+                    val file = withContext(Dispatchers.IO) {
+                        File(context.cacheDir, "voice_replay_${receipt.callId.hashCode()}_${idx}_${System.currentTimeMillis()}.$ext").also { f ->
+                            FileOutputStream(f).use { it.write(finalBytes) }
+                        }
+                    }
+                    tempFile = file
+                    if (requestSeqRef.intValue != seq) {
+                        runCatching { file.delete() }
+                        tempFile = null
+                        return@launch
+                    }
+                    Uri.fromFile(file) to emptyMap()
+                }
+
+                // ExoPlayer must be instantiated and accessed on the Main thread.
+                val exo = createStreamingExoPlayer(
+                    context = context,
+                    uri = uriAndHeaders.first,
+                    headers = uriAndHeaders.second,
+                    useCache = false
+                )
+                createdPlayer = exo
+                if (requestSeqRef.intValue != seq) {
+                    runCatching { exo.release() }
+                    runCatching { tempFile?.delete() }
+                    tempFile = null
+                    return@launch
+                }
+
+                val capturedTempFile = tempFile
+                exo.addListener(object : Player.Listener {
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        if (isPlaying && requestSeqRef.intValue == seq && playerRef.value === exo) {
+                            activeState = TurnReplayState.PLAYING
+                        }
+                    }
+
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (playbackState == Player.STATE_READY && requestSeqRef.intValue == seq && playerRef.value === exo) {
+                            activeState = TurnReplayState.PLAYING
+                        } else if (playbackState == Player.STATE_ENDED) {
+                            runCatching { exo.release() }
+                            runCatching { capturedTempFile?.delete() }
+                            if (playerRef.value === exo) playerRef.value = null
+                            if (tempFileRef.value === capturedTempFile) tempFileRef.value = null
+                            if (requestSeqRef.intValue != seq) return
+                            if (playingFullCall && idx + 1 < activeTurns.size) {
+                                playTurn(idx + 1, sequential = true)
+                            } else {
+                                activeTurnIdx = -1
+                                activeState = TurnReplayState.IDLE
+                                playingFullCall = false
+                            }
+                        }
+                    }
+
+                    override fun onPlayerError(error: PlaybackException) {
+                        runCatching { exo.release() }
+                        runCatching { capturedTempFile?.delete() }
+                        if (playerRef.value === exo) playerRef.value = null
+                        if (tempFileRef.value === capturedTempFile) tempFileRef.value = null
+                        if (requestSeqRef.intValue != seq) return
+                        errorTurnIdx = idx
                         activeTurnIdx = -1
                         activeState = TurnReplayState.IDLE
-                        playingFullCall = false
+                        haptics.reject()
+                        Toast.makeText(
+                            context,
+                            error.message ?: if (isZh) "语音回放失败" else "Replay failed",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        if (playingFullCall && idx + 1 < activeTurns.size) {
+                            scope.launch {
+                                delay(350L)
+                                if (requestSeqRef.intValue == seq && playingFullCall) {
+                                    playTurn(idx + 1, sequential = true)
+                                }
+                            }
+                        } else {
+                            playingFullCall = false
+                        }
+                        scope.launch {
+                            delay(3000L)
+                            if (errorTurnIdx == idx) errorTurnIdx = -1
+                        }
                     }
-                }
-                mp.setOnErrorListener { failed, _, _ ->
-                    runCatching { failed.release() }
-                    runCatching { file.delete() }
-                    if (playerRef.value === failed) playerRef.value = null
-                    activeTurnIdx = -1
-                    activeState = TurnReplayState.IDLE
-                    playingFullCall = false
-                    true
-                }
+                })
 
-                playerRef.value = mp
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && playbackSpeed != 1f) {
-                    runCatching { mp.playbackParams = PlaybackParams().setSpeed(playbackSpeed) }
-                }
-                activeState = TurnReplayState.PLAYING
-                mp.start()
+                playerRef.value = exo
+                tempFileRef.value = capturedTempFile
+                exo.setPlaybackSpeed(playbackSpeed)
+                exo.playWhenReady = true
+                exo.play()
             } catch (e: Throwable) {
+                runCatching { createdPlayer?.release() }
+                runCatching { tempFile?.delete() }
                 if (e is CancellationException) return@launch
                 if (requestSeqRef.intValue != seq) return@launch
                 val is404 = (e as? HostHttpException)?.statusCode == 404
@@ -461,8 +526,8 @@ fun VoiceCallTranscriptSheet(
                                 else -> 1f
                             }
                             playbackSpeed = next
-                            playerRef.value?.let { mp ->
-                                runCatching { mp.playbackParams = PlaybackParams().setSpeed(next) }
+                            playerRef.value?.let { exo ->
+                                runCatching { exo.setPlaybackSpeed(next) }
                             }
                         },
                         interactionSource = speedInteraction,

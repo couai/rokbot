@@ -651,6 +651,11 @@ private val linkHeroDataByteCache = object : LruCache<String, Pair<String, ByteA
     override fun sizeOf(key: String, value: Pair<String, ByteArray>): Int = value.second.size
 }
 
+internal fun clearLinkPreviewCaches() {
+    linkFaviconBitmapCache.evictAll()
+    linkHeroDataByteCache.evictAll()
+}
+
 @Composable
 private fun LinkCardFavicon(
     faviconDataUrl: String?,

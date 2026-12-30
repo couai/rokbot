@@ -15,7 +15,7 @@ import {
 import type { ChatMessage, Usage } from './providers/types.js';
 import type { TurnRouteSnapshot } from './router.js';
 import type { TurnAttachments } from './turn-attachments.js';
-import { TurnDelivery } from './turn-delivery.js';
+import { TurnDelivery, HIDDEN_REPLY_DEDUPE_WINDOW_MS, isDuplicateOfRecentBotReply } from './turn-delivery.js';
 import type { TurnGeneration, TurnLifecycle } from './turn-lifecycle.js';
 import type { TurnOptions } from './turn-options.js';
 import { createTurnRetries, type TurnRetryDeps } from './turn-retry.js';
@@ -37,6 +37,8 @@ interface TurnStepsDeps extends TurnToolBatchDeps, StepRequestDeps, StepUsageDep
   appendReplyToPrompt: (agentId: string, text: string, replyTo?: string) => string;
   executeTurn: (agentId: string, userId: string, prompt: string, regeneratedFromEntryId?: string,
     options?: TurnOptions) => Promise<void>;
+  getLastUserTurnAtMs?: (agentId: string) => number;
+  onBackgroundJobReported?: (agentId: string, jobId: string) => void;
 }
 
 interface TurnSteps extends ToolInteraction {
@@ -48,7 +50,6 @@ interface TurnSteps extends ToolInteraction {
   shareParentPrefixForAutomation?: boolean;
   ephemeralTailHash?: string;
   routeSnapshot: TurnRouteSnapshot;
-  dualBrainEnabled: boolean;
   lastUserPromptText: string;
   isHiddenTurn: boolean;
   isSilenceAllowedTurn: boolean;
@@ -59,12 +60,32 @@ interface TurnSteps extends ToolInteraction {
 export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
   const {
     conversation, speaker, userId, requestId, isGroup, author, regeneratedFromEntryId, turn, turnOpts,
-    messages, scenario, routeSnapshot, dualBrainEnabled, lastUserPromptText, isHiddenTurn, isSilenceAllowedTurn,
+    messages, scenario, routeSnapshot, lastUserPromptText, isHiddenTurn, isSilenceAllowedTurn,
   } = params;
   const convId = conversation.id;
   const { signal } = turn;
   const agg: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
-  const delivery = new TurnDelivery(deps.turns, convId, isSilenceAllowedTurn);
+  const delivery = new TurnDelivery(
+    deps.turns,
+    convId,
+    isSilenceAllowedTurn,
+    deps.onBackgroundJobReported ? (jobId) => deps.onBackgroundJobReported?.(convId, jobId) : undefined,
+  );
+  const lastUserTurnAtMs = deps.getLastUserTurnAtMs?.(convId) ?? 0;
+  const dedupeHiddenReplies =
+    Boolean(isHiddenTurn) &&
+    !isGroup &&
+    !turnOpts?.groupRelay &&
+    !turnOpts?.groupSpeakerIds;
+  const isDuplicateHiddenReply = dedupeHiddenReplies
+    ? (text: string) => isDuplicateOfRecentBotReply(deps.db, convId, text, lastUserTurnAtMs)
+    : undefined;
+  const hasRecentVisibleReply = dedupeHiddenReplies
+    ? () => {
+        const sinceMs = Math.max(Date.now() - HIDDEN_REPLY_DEDUPE_WINDOW_MS, lastUserTurnAtMs);
+        return deps.db.getRecentVisibleBotReplyTexts(convId, sinceMs).length > 0;
+      }
+    : undefined;
   const streamingRepliesEnabled = deps.db.getHostSettings(conversation.ownerUserId).streamingReplies === true;
   const turnState = new TurnStateHandle({ maxSteps: resolveMaxSteps() });
   const verificationTracker = new TurnVerificationTracker();
@@ -123,7 +144,8 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
   if (steerHandle) turn.setSteeringSeal(sealSteering);
   const retries = createTurnRetries(deps, {
     conversation, speaker, turnOpts, signal, messages, turnToolNamesUsed, addReminder, steerHandle,
-    turnState, delivery, verificationTracker, isSilenceAllowedTurn, dualBrainEnabled,
+    turnState, delivery, verificationTracker, isHiddenTurn: dedupeHiddenReplies, isSilenceAllowedTurn,
+    isDuplicateHiddenReply,
   });
   let loopBrokeEarly = false;
   let lastStepExecutedToolCalls = false;
@@ -141,14 +163,14 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         deps.turnSteer.setStepIndex(convId, steerHandle, turnState.stepIndex + 1);
         const steers = deps.turnSteer.pending(convId, steerHandle);
         if (steers.length > 0) {
-          const steerGate = !deps.isDemoLlmMode()
+          const activeTurnSummary = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+          const needsSteerIntent =
+            Boolean(activeTurnSummary) &&
+            steers.some((s) => !(isCancelOrRedirectToolMessage(s.text) || isStatusCheckMessage(s.text)));
+          const steerGate = needsSteerIntent && !deps.isDemoLlmMode()
             ? await deps.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null)
             : null;
           turn.assertLive();
-          const activeTurnSummary =
-            steerGate && steerGate.provider.kind !== 'openai-moderation'
-              ? ([...messages].reverse().find((m) => m.role === 'user')?.content ?? '')
-              : '';
           let steeredAny = false;
           for (const s of steers) {
             const steerPrompt = deps.appendReplyToPrompt(convId, s.text, s.replyTo);
@@ -216,7 +238,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
           getEffectiveActivatedTools: (id: string) => deps.history.getEffectiveActivatedTools(id, speaker.id),
         }) as typeof deps.history,
       } : deps;
-      const request = prepareStepRequest(requestDeps, { ...params, sentState, lastStepWasCuaVisual, stepSignal });
+      const request = prepareStepRequest(requestDeps, { ...params, sentState, lastStepWasCuaVisual, stepSignal, dedupeHiddenReplies });
       const { stepScenario, stepRouteSnapshot, stepEffortOverride, offeredTools, offeredToolNames, hasDeferredTools, stepTools } = request;
       const plan = await request.plan.catch((error) => {
         // A pivot can arrive while an image is being compressed, before the
@@ -234,13 +256,73 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       const stream = createStepStream(deps, {
         ...params, stepSignal, stepAbort, stepTools, steerHandle, delivery, streamingRepliesEnabled,
         pendingDraft, dedupeContinuationPrefix: pendingDraft?.text,
-        isOnboarding: turnOpts?.isOnboarding, verifyingReply: retries.verifyingReply,
+        isOnboarding: turnOpts?.isOnboarding, isHiddenTurn: dedupeHiddenReplies, verifyingReply: retries.verifyingReply,
+        hasRecentVisibleReply, isDuplicateHiddenReply,
       });
       const usage = createStepUsage(deps, {
         convId, userId, requestId, botId: speaker.id, stepIndex: turnState.stepIndex, stepStartMs,
         stepScenario, stepEffortOverride, stepCompactionSeq: request.stepCompactionSeq,
         offeredTools, prefixCacheKey, ephemeralTailHash: params.ephemeralTailHash, plan, agg,
       });
+      let retryProgressSnap: {
+        retryTag: string;
+        stepText: string;
+      } | null = null;
+      const clearRetryProgress = () => {
+        if (!retryProgressSnap) return;
+        const { retryTag, stepText } = retryProgressSnap;
+        retryProgressSnap = null;
+        if (!deps.db.db.open) return;
+        const cur = deps.db.getAgentRecord(convId);
+        if (!cur) return;
+        const curAp =
+          cur.activeProgress && typeof cur.activeProgress === 'object'
+            ? (cur.activeProgress as Record<string, unknown>)
+            : null;
+        const curRetryStep = curAp?.retryStep as
+          | { retryTag?: unknown; detail?: unknown; activeRetries?: unknown }
+          | undefined;
+        const prevList = Array.isArray(curRetryStep?.activeRetries)
+          ? (curRetryStep!.activeRetries as Array<{ retryTag?: unknown; detail?: unknown }>)
+              .filter(
+                (entry): entry is { retryTag: string; detail: string } =>
+                  Boolean(entry && typeof entry.retryTag === 'string' && typeof entry.detail === 'string'),
+              )
+          : typeof curRetryStep?.retryTag === 'string' && typeof curRetryStep?.detail === 'string'
+            ? [{ retryTag: curRetryStep.retryTag, detail: curRetryStep.detail }]
+            : [];
+        const ownedInList = prevList.some((entry) => entry.retryTag === retryTag);
+        if (!ownedInList) {
+          return;
+        }
+        const remaining = prevList.filter((entry) => entry.retryTag !== retryTag);
+        const strippedAp: Record<string, unknown> = { ...(curAp ?? {}) };
+        if (remaining.length > 0) {
+          const nextActive = remaining[remaining.length - 1]!;
+          strippedAp.retryStep = {
+            retryTag: nextActive.retryTag,
+            detail: nextActive.detail,
+            activeRetries: remaining,
+          };
+          if (strippedAp.currentStep === stepText) strippedAp.currentStep = nextActive.detail;
+          if (strippedAp.summary === stepText) strippedAp.summary = nextActive.detail;
+        } else {
+          delete strippedAp.retryStep;
+          if (strippedAp.currentStep === stepText) delete strippedAp.currentStep;
+          if (strippedAp.summary === stepText) delete strippedAp.summary;
+          if (strippedAp.title === stepText) delete strippedAp.title;
+        }
+        deps.db.updateAgentFields(convId, { activeProgress: strippedAp });
+        deps.db.recomputeActiveProgress(convId);
+        const latest = deps.db.getAgentRecord(convId);
+        if (latest) {
+          deps.bus.publish(
+            'agent-upserted',
+            { agent: deps.db.toAgentSummary(latest, false) },
+            { ownerUserId: conversation.ownerUserId, agentId: convId },
+          );
+        }
+      };
       try {
         for await (const { event, candidate } of deps.router.streamWithFallback(
           speaker.id,
@@ -252,6 +334,91 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
             signal: stepSignal,
             retryBudget: isHiddenTurn ? 'background' : 'interactive',
             onToolCallStart: (name) => stream.onToolCallStart(name),
+            onRetryDelay: ({ attempt, delayMs, status }) => {
+              if (isHiddenTurn) return;
+              const cur = deps.db.getAgentRecord(convId);
+              if (!cur?.isRunning) return;
+              const existingAp =
+                cur.activeProgress && typeof cur.activeProgress === 'object'
+                  ? (cur.activeProgress as Record<string, unknown>)
+                  : null;
+              const existingRetry = existingAp?.retryStep as
+                | { retryTag?: unknown; detail?: unknown; activeRetries?: unknown }
+                | undefined;
+              if (
+                existingAp?.kind === 'needs_you' ||
+                existingAp?.phase === 'blocked' ||
+                cur.awaitingUserResponse != null
+              ) {
+                return;
+              }
+              const retryTag = `retry:${speaker.id}:${requestId}:${turnState.stepIndex}:${attempt}`;
+              const waitSec = Math.max(1, Math.ceil(delayMs / 1000));
+              const stepText = status === 429 || status === 503
+                ? `服务繁忙，${waitSec}s 后自动重试…`
+                : `连接波动，${waitSec}s 后自动重试…`;
+              const priorRetries = Array.isArray(existingRetry?.activeRetries)
+                ? (existingRetry!.activeRetries as Array<{ retryTag?: unknown; detail?: unknown }>)
+                    .filter(
+                      (entry): entry is { retryTag: string; detail: string } =>
+                        Boolean(
+                          entry &&
+                            typeof entry.retryTag === 'string' &&
+                            typeof entry.detail === 'string' &&
+                            entry.retryTag !== retryTag,
+                        ),
+                    )
+                : typeof existingRetry?.retryTag === 'string' &&
+                    typeof existingRetry?.detail === 'string' &&
+                    existingRetry.retryTag !== retryTag
+                  ? [{ retryTag: existingRetry.retryTag, detail: existingRetry.detail }]
+                  : [];
+              const activeRetries = [...priorRetries, { retryTag, detail: stepText }];
+              retryProgressSnap = { retryTag, stepText };
+              const hasExistingTitle = typeof existingAp?.title === 'string' && existingAp.title.trim().length > 0;
+              const hasExistingSummary = typeof existingAp?.summary === 'string' && existingAp.summary.trim().length > 0;
+              const baseAp: Record<string, unknown> = { ...(existingAp ?? {}) };
+              // Only clear finished-tool liveStep on 1:1 turns when steerHook reports no active tool
+              if (!isGroup && !deps.db.getLiveStepForAgent?.(convId)) {
+                delete baseAp.liveStep;
+              }
+              const updated = deps.db.updateAgentFields(convId, {
+                activeProgress: {
+                  done: 0,
+                  total: 0,
+                  open: 0,
+                  blocked: 0,
+                  runningWorkers: 0,
+                  ...baseAp,
+                  phase: typeof existingAp?.phase === 'string' && existingAp.phase === 'blocked' ? 'blocked' : 'working',
+                  kind:
+                    typeof existingAp?.kind === 'string' && existingAp.kind !== 'idle' && existingAp.kind !== 'tasks'
+                      ? existingAp.kind
+                      : 'live_step',
+                  title: hasExistingTitle ? existingAp!.title : (turnTaskIntent || stepText),
+                  // Preserve active sibling tool's currentStep when a sibling liveStep already owns display
+                  currentStep: baseAp.liveStep ? (typeof existingAp?.currentStep === 'string' && existingAp.currentStep ? existingAp.currentStep : stepText) : stepText,
+                  summary: hasExistingSummary ? existingAp!.summary : (turnTaskIntent || stepText),
+                  retryStep: {
+                    retryTag,
+                    detail: stepText,
+                    activeRetries,
+                  },
+                },
+              });
+              if (updated) {
+                deps.db.recomputeActiveProgress(convId);
+                const canonical = deps.db.getAgentRecord(convId);
+                if (canonical) {
+                  deps.bus.publish(
+                    'agent-upserted',
+                    { agent: deps.db.toAgentSummary(canonical, false) },
+                    { ownerUserId: conversation.ownerUserId, agentId: convId },
+                  );
+                }
+              }
+            },
+            onRetrySettled: clearRetryProgress,
             metadata: {
               agentId: convId,
               botId: speaker.id,
@@ -308,6 +475,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
           continue;
         }
       } finally {
+        clearRetryProgress();
         stream.dispose(signal.aborted || pivoted);
       }
 
@@ -333,6 +501,8 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
 
       const batch = createTurnToolBatch(deps, {
         conversation, speaker, userId, requestId, isGroup, author, regeneratedFromEntryId,
+        automationRun: turnOpts?.automationRun,
+        approvalExpiredFallback: turnOpts?.approvalExpiredFallback,
         turn, stepSignal, turnState, steerHandle, turnTaskIntent, pendingWorkKey: turnOpts?.pendingWorkKey,
         toolCallCount: turnToolNamesUsed.length, messages, toolCalls, stepTools, timeoutSuspension,
         delivery, verificationTracker,
@@ -367,10 +537,9 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       }
 
       if (
-        (delivery.shouldEndTurn || dualBrainEnabled) &&
+        delivery.shouldEndTurn &&
         !signal.aborted &&
-        !(steerHandle && deps.turnSteer.hasPending(convId)) &&
-        (delivery.shouldEndTurn || delivery.canFinishFrontdesk(toolCalls, batch, reply.draft.text))
+        !(steerHandle && deps.turnSteer.hasPending(convId))
       ) {
         loopBrokeEarly = true;
         break;
@@ -478,7 +647,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         const wrapUp = await runMaxStepsWrapUp(deps, {
           speaker, conversation, userId, requestId, messages, signal, streamingRepliesEnabled,
           scenario, routeSnapshot, author, regeneratedFromEntryId, maxSteps: turnState.maxSteps,
-          prefixCacheKey, isSilenceAllowedTurn,
+          prefixCacheKey, isSilenceAllowedTurn, isHiddenTurn: dedupeHiddenReplies, isDuplicateHiddenReply,
         });
         addUsage(agg, wrapUp.usage);
         wrapUpText = wrapUp.text;

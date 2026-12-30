@@ -6,11 +6,10 @@ import { hasVisibleText, isExplicitSilentReply, isSilentSentinelText } from '../
 import { isSyntheticTimeAnchorMessage, type ChatHistory } from './chat-history.js';
 import { autoCompactionThreshold, compactMessagesInPlaceForOverflow } from './compaction.js';
 import {
-  createFrontdeskEmptyResponseNudgePrompt, createLoopReminderMessage, createUnbackedPromiseNudgePrompt,
-  DEFERRED_TOOL_EMPTY_RESPONSE_NUDGE_PROMPT,
+  createLoopReminderMessage, DEFERRED_TOOL_EMPTY_RESPONSE_NUDGE_PROMPT,
   detectPhantomDispatchText, EMPTY_RESPONSE_NUDGE_PROMPT, LENGTH_CONTINUATION_PROMPT,
   LENGTH_REASONING_TRUNCATION_PROMPT, promisesLaterReport, schedulesFutureWork,
-  STREAM_INTERRUPTION_CONTINUATION_PROMPT,
+  STREAM_INTERRUPTION_CONTINUATION_PROMPT, UNBACKED_PROMISE_NUDGE_PROMPT,
   type BackgroundJobManager, type SubagentRecord, type SummarizationOrchestrator,
   type TurnStateHandle, type TurnSteerController, type TurnSteerHandle, type TurnVerificationTracker,
 } from './engine/index.js';
@@ -58,12 +57,14 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
   turnState: TurnStateHandle;
   delivery: TurnDelivery;
   verificationTracker: TurnVerificationTracker;
+  isHiddenTurn?: boolean;
   isSilenceAllowedTurn: boolean;
-  dualBrainEnabled: boolean;
+  isDuplicateHiddenReply?: (text: string) => boolean;
 }) {
   const {
     conversation, speaker, turnOpts, signal, messages, turnToolNamesUsed, addReminder, steerHandle,
-    turnState, delivery, verificationTracker, isSilenceAllowedTurn, dualBrainEnabled,
+    turnState, delivery, verificationTracker, isHiddenTurn, isSilenceAllowedTurn,
+    isDuplicateHiddenReply,
   } = params;
   const convId = conversation.id;
   let verificationReply: string | undefined;
@@ -211,6 +212,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       verificationEcho ||
       postExplicitDeliveryWithoutNewWork ||
       delivery.alreadyDelivered(raw) ||
+      (Boolean(isHiddenTurn) && Boolean(isDuplicateHiddenReply?.(raw))) ||
       isSilentSentinelText(raw, { afterSend: delivery.toolDeliveries > 0, silenceAllowed: isSilenceAllowedTurn });
     if (hasVisibleText(raw) && !suppressPartial) {
       // Keep already-generated partial text readable and ensure streaming=false is persisted.
@@ -259,12 +261,18 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       afterSend: delivery.toolDeliveries > 0,
       silenceAllowed: isSilenceAllowedTurn,
     };
+    const duplicateHiddenReply =
+      Boolean(isHiddenTurn) &&
+      hasVisibleText(raw) &&
+      !stepCallsSendToUser &&
+      Boolean(isDuplicateHiddenReply?.(raw));
     const suppressTrailingText =
       verificationEcho ||
       !hasVisibleText(raw) ||
       stepCallsSendToUser ||
       postExplicitDeliveryWithoutNewWork ||
       alreadyDelivered ||
+      duplicateHiddenReply ||
       (Boolean(turnOpts?.isOnboarding) && delivery.toolDeliveries > 0) ||
       isSilentSentinelText(raw, silentSentinelOpts);
     if (willRetryLength) {
@@ -319,11 +327,9 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     ) {
       addReminder({
         role: 'user',
-        content: dualBrainEnabled && offeredToolNames.has('DispatchWorkerTask')
-          ? createFrontdeskEmptyResponseNudgePrompt([...offeredToolNames])
-          : opts?.hasDeferredTools
-            ? DEFERRED_TOOL_EMPTY_RESPONSE_NUDGE_PROMPT
-            : EMPTY_RESPONSE_NUDGE_PROMPT,
+        content: opts?.hasDeferredTools
+          ? DEFERRED_TOOL_EMPTY_RESPONSE_NUDGE_PROMPT
+          : EMPTY_RESPONSE_NUDGE_PROMPT,
       });
       turnState.recordEmptyResponseRetry();
       return 'retry';
@@ -368,10 +374,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       messages.push({ role: 'assistant', content: textAccum });
       addReminder({
         role: 'user',
-        content: createUnbackedPromiseNudgePrompt({
-          dualBrainFrontdesk: dualBrainEnabled && offeredToolNames.has('DispatchWorkerTask'),
-          offeredToolNames: [...offeredToolNames],
-        }),
+        content: UNBACKED_PROMISE_NUDGE_PROMPT,
       });
       return 'retry';
     }

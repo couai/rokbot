@@ -21,12 +21,14 @@ export function createToolEventHooks(deps: {
   cancelScheduledGoalRound: (agentId: string) => void;
   syncActiveProgress: (agentId: string, opts: { publish: boolean }) => void;
   runHiddenTurn: RunHiddenTurn;
+  isDuplicateHiddenReply?: (agentId: string, text: string) => boolean;
 }): Pick<ToolRunnerHooks,
-  'sendToUserFn' | 'onTasksChanged' | 'onMemoryUpdated' | 'onGoalUpdated' | 'onProgressStateChanged' |
+  'sendToUserFn' | 'isDuplicateHiddenReply' | 'onTasksChanged' | 'onMemoryUpdated' | 'onGoalUpdated' | 'onProgressStateChanged' |
   'onSkillReview' | 'onCanvasUpdated' | 'postToGroupFn' | 'onSkillsChanged' | 'onTranscriptAppended' | 'onTranscriptUpdated'
 > {
   return {
-    sendToUserFn: ({ agentId, userId, content, requestId, author, replyTo }) => {
+    isDuplicateHiddenReply: deps.isDuplicateHiddenReply,
+    sendToUserFn: ({ agentId, userId, content, requestId, author, replyTo, isHiddenTurn }) => {
       const rawCleaned = stripThinkTagBlocks(content);
       if (!hasVisibleText(rawCleaned)) {
         if (containsOnlyInvisibleNonWhitespace(rawCleaned)) {
@@ -38,6 +40,9 @@ export function createToolEventHooks(deps: {
         return { ok: true, suppressedSilent: true, endTurn: true };
       }
       const cleaned = stripLeadingBlankOrInvisible(rawCleaned).trim();
+      if (isHiddenTurn && deps.isDuplicateHiddenReply?.(agentId, cleaned)) {
+        return { ok: true, suppressedSilent: true, endTurn: true };
+      }
       const ag = deps.db.getAgentRecord(agentId);
       const ownerId = ag?.ownerUserId ?? userId;
       const entry = deps.db.appendTranscriptEntry(agentId, {

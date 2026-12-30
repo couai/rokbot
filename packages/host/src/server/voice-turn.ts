@@ -1,3 +1,4 @@
+import { raceWithAbort } from '../kernel/engine/index.js';
 import type { EventBus } from '../events/bus.js';
 import type { AgentKernel } from '../kernel/kernel.js';
 import type { FetchLike } from '../kernel/providers/types.js';
@@ -102,8 +103,27 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
     if (!text) return null;
     const respState = new VoiceResponse(true);
     const { respId, outItemId } = respState;
+    let noticeRecorded = false;
+    const recordInterruptedNotice = () => {
+      if (noticeRecorded) return;
+      noticeRecorded = true;
+      setActiveResponse?.(null);
+      const interruptedNotice: VoiceCallTurnRecord = {
+        speaker: 'assistant',
+        text: `${text} [interrupted]`,
+        timestampMs: Date.now(),
+        hasCachedAudio: false,
+      };
+      respState.attachReceipt(interruptedNotice);
+      onAssistantSpoken?.(interruptedNotice.modelFacingText ?? '');
+      callTurns.push(interruptedNotice);
+    };
+    respState.onInterrupt = recordInterruptedNotice;
     setActiveResponse?.(respState);
-    if (respState.cancelled || respState.abortController.signal.aborted) return null;
+    if (respState.cancelled || respState.abortController.signal.aborted) {
+      recordInterruptedNotice();
+      return null;
+    }
 
     sendEvent('response.created', { response: { id: respId, status: 'in_progress' } });
     sendEvent('response.output_item.added', { response_id: respId, item: { id: outItemId, role: 'assistant' } });
@@ -121,8 +141,8 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
           pregen.voiceId === activeCall.voice.voiceId &&
           Math.abs(pregen.speed - activeCall.voice.speed) <= 0.01,
       );
-      let synth: { buffer: Buffer; contentType: string; isFallback: boolean } | null = null;
       if (usePregen && pregen) {
+        let synth: { buffer: Buffer; contentType: string; isFallback: boolean } | null = null;
         const onAbort = () => pregen.abortController.abort();
         if (respState.abortController.signal.aborted) {
           onAbort();
@@ -130,76 +150,132 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
           respState.abortController.signal.addEventListener('abort', onAbort, { once: true });
         }
         try {
-          synth = await pregen.audioPromise;
+          synth = await raceWithAbort(pregen.audioPromise, respState.abortController.signal, 'Opening audio').catch(() => null);
         } finally {
           respState.abortController.signal.removeEventListener('abort', onAbort);
         }
-      } else if (hasAnyVoiceTtsConfigured(db.dataDir) || demoMode) {
-        synth = await synthesizeSpeechAudio({
-          text: speakable,
-          voice: activeCall.voice.voiceId,
-          speed: activeCall.voice.speed,
-          signal: respState.abortController.signal,
-          dataDir: db.dataDir,
-          fetchImpl,
-        });
-      }
-      if (synth && !respState.cancelled && !respState.abortController.signal.aborted && synth.buffer.length > 0) {
-        if (!synth.isFallback && !isValidWavBuffer(synth.buffer)) {
-          emittedAudio = true;
-          estimatedAudioMs = estimateMp3DurationMs(synth.buffer, speakable, activeCall.voice.speed);
-          if (synth.contentType.includes('mpeg')) {
-            hasCachedAudio = context.cacheTurnAudio(session.agentId, 'assistant', text, synth.buffer, 'audio/mpeg');
-          }
-          sendEvent('response.audio.mp3', {
-            response_id: respId,
-            item_id: outItemId,
-            chunk_index: 0,
-            is_chunk: true,
-            audio: synth.buffer.toString('base64'),
-            mimeType: synth.contentType,
-          });
-        } else if (!synth.isFallback || demoMode) {
-          const extractWavData = (buf: Buffer): Buffer => {
-            if (!isValidWavBuffer(buf)) return buf;
-            let offset = 12;
-            while (offset + 8 <= buf.length) {
-              const chunkId = buf.toString('ascii', offset, offset + 4);
-              const chunkSize = buf.readUInt32LE(offset + 4);
-              const dataStart = offset + 8;
-              if (chunkId === 'data') {
-                return buf.subarray(dataStart, Math.min(buf.length, dataStart + chunkSize));
-              }
-              offset = dataStart + chunkSize + (chunkSize % 2);
-            }
-            return buf.subarray(44);
-          };
-          const botPcm = isValidWavBuffer(synth.buffer)
-            ? extractWavData(synth.buffer)
-            : synthesizeDemoWav(speakable, activeCall.voice).pcm;
-          if (botPcm.length > 0) {
+        if (synth && !respState.cancelled && !respState.abortController.signal.aborted && synth.buffer.length > 0) {
+          if (!synth.isFallback && !isValidWavBuffer(synth.buffer)) {
             emittedAudio = true;
-            estimatedAudioMs = Math.max(250, Math.round((botPcm.length / (SAMPLE_RATE * 2)) * 1000));
-            const wavToCache = isValidWavBuffer(synth.buffer)
-              ? synth.buffer
-              : encodePcm16ToWav(botPcm, SAMPLE_RATE, 1);
-            hasCachedAudio = context.cacheTurnWav(session.agentId, 'assistant', text, wavToCache);
+            estimatedAudioMs = estimateMp3DurationMs(synth.buffer, speakable, activeCall.voice.speed);
+            if (synth.contentType.includes('mpeg') || synth.contentType.includes('mp3')) {
+              hasCachedAudio = context.cacheTurnAudio(session.agentId, 'assistant', text, synth.buffer, 'audio/mpeg');
+            }
+            sendEvent('response.audio.mp3', {
+              response_id: respId,
+              item_id: outItemId,
+              chunk_index: 0,
+              is_chunk: true,
+              audio: synth.buffer.toString('base64'),
+              mimeType: synth.contentType,
+            });
+          } else if (!synth.isFallback || demoMode) {
+            const extractWavData = (buf: Buffer): Buffer => {
+              if (!isValidWavBuffer(buf)) return buf;
+              let offset = 12;
+              while (offset + 8 <= buf.length) {
+                const chunkId = buf.toString('ascii', offset, offset + 4);
+                const chunkSize = buf.readUInt32LE(offset + 4);
+                const dataStart = offset + 8;
+                if (chunkId === 'data') {
+                  return buf.subarray(dataStart, Math.min(buf.length, dataStart + chunkSize));
+                }
+                offset = dataStart + chunkSize + (chunkSize % 2);
+              }
+              return buf.subarray(44);
+            };
+            const botPcm = isValidWavBuffer(synth.buffer)
+              ? extractWavData(synth.buffer)
+              : synthesizeDemoWav(speakable, activeCall.voice).pcm;
+            if (botPcm.length > 0) {
+              emittedAudio = true;
+              estimatedAudioMs = Math.max(250, Math.round((botPcm.length / (SAMPLE_RATE * 2)) * 1000));
+              const wavToCache = isValidWavBuffer(synth.buffer)
+                ? synth.buffer
+                : encodePcm16ToWav(botPcm, SAMPLE_RATE, 1);
+              hasCachedAudio = context.cacheTurnWav(session.agentId, 'assistant', text, wavToCache);
+            }
+            const chunkBytes = 4800;
+            for (let off = 0; off < botPcm.length; off += chunkBytes) {
+              if (respState.cancelled || respState.abortController.signal.aborted) break;
+              sendEvent('response.audio.delta', {
+                response_id: respId,
+                item_id: outItemId,
+                delta: botPcm.subarray(off, Math.min(botPcm.length, off + chunkBytes)).toString('base64'),
+              });
+            }
           }
-          const chunkBytes = 4800;
-          for (let off = 0; off < botPcm.length; off += chunkBytes) {
-            if (respState.cancelled || respState.abortController.signal.aborted) break;
+        }
+      } else if (hasAnyVoiceTtsConfigured(db.dataDir) || demoMode) {
+        const noticeCoalescer = new PcmStreamCoalescer();
+        const noticeMp3Chunks: Buffer[] = [];
+        const noticePcmChunks: Buffer[] = [];
+        let noticeChunkIdx = 0;
+        const emitNoticePcm = (buffers: Buffer[]) => {
+          for (const pcm of buffers) {
+            if (respState.cancelled || respState.abortController.signal.aborted || pcm.length === 0) return;
+            noticePcmChunks.push(pcm);
             sendEvent('response.audio.delta', {
               response_id: respId,
               item_id: outItemId,
-              delta: botPcm.subarray(off, Math.min(botPcm.length, off + chunkBytes)).toString('base64'),
+              delta: pcm.toString('base64'),
             });
+          }
+        };
+        try {
+          for await (const chunk of synthesizeSpeechStreamAudio({
+            text: speakable,
+            voice: activeCall.voice.voiceId,
+            speed: activeCall.voice.speed,
+            signal: respState.abortController.signal,
+            dataDir: db.dataDir,
+            fetchImpl,
+            allowDemoFallback: demoMode,
+          })) {
+            if (respState.cancelled || respState.abortController.signal.aborted) break;
+            if (chunk.kind === 'pcm') {
+              if (chunk.data.length === 0) continue;
+              emittedAudio = true;
+              emitNoticePcm(noticeCoalescer.push(chunk.data));
+            } else if (chunk.data.length > 0) {
+              emittedAudio = true;
+              if (chunk.contentType.includes('mpeg') || chunk.contentType.includes('mp3')) {
+                noticeMp3Chunks.push(chunk.data);
+              }
+              sendEvent('response.audio.mp3', {
+                response_id: respId,
+                item_id: outItemId,
+                chunk_index: noticeChunkIdx++,
+                is_chunk: true,
+                audio: chunk.data.toString('base64'),
+                mimeType: chunk.contentType,
+              });
+            }
+          }
+          if (!respState.cancelled && !respState.abortController.signal.aborted) {
+            emitNoticePcm(noticeCoalescer.flush());
+          }
+        } catch {
+          // Ignore notice TTS failure; transcript notice is still emitted below.
+        }
+        if (!respState.cancelled && !respState.abortController.signal.aborted) {
+          if (noticeMp3Chunks.length > 0 && noticePcmChunks.length === 0) {
+            const combinedMp3 = Buffer.concat(
+              noticeMp3Chunks.map((chunk, idx) => (idx === 0 ? chunk : stripId3v2Header(chunk))),
+            );
+            estimatedAudioMs = estimateMp3DurationMs(combinedMp3, speakable, activeCall.voice.speed);
+            hasCachedAudio = context.cacheTurnAudio(session.agentId, 'assistant', text, combinedMp3, 'audio/mpeg');
+          } else if (noticePcmChunks.length > 0) {
+            const combinedPcm = Buffer.concat(noticePcmChunks);
+            estimatedAudioMs = Math.max(250, Math.round((combinedPcm.length / (SAMPLE_RATE * 2)) * 1000));
+            hasCachedAudio = context.cacheTurnWav(session.agentId, 'assistant', text, encodePcm16ToWav(combinedPcm, SAMPLE_RATE, 1));
           }
         }
       }
     }
 
     if (respState.cancelled || respState.abortController.signal.aborted) {
-      setActiveResponse?.(null);
+      recordInterruptedNotice();
       return null;
     }
 
@@ -207,6 +283,7 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
       estimatedAudioMs = estimateSpokenVoiceDurationMs(text, activeCall.voice.speed);
     }
 
+    respState.onInterrupt = undefined;
     respState.completed = true;
     if (emittedAudio) {
       respState.beginSegment(speakable, estimatedAudioMs);
@@ -214,6 +291,7 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
       respState.endSegment();
       respState.sent(estimatedAudioMs);
     }
+    noticeRecorded = true;
     const noticeTurn: VoiceCallTurnRecord = { speaker: 'assistant', text, timestampMs: Date.now(), hasCachedAudio };
     respState.attachReceipt(noticeTurn);
     callTurns.push(noticeTurn);
@@ -267,7 +345,14 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
             sttErrorDetail = err;
           },
         });
-        if (respState.abortController.signal.aborted) return;
+        if (respState.abortController.signal.aborted) {
+          if (!respState.cancelled) {
+            respState.completed = true;
+            respState.drained = true;
+          }
+          setActiveResponse?.(null);
+          return;
+        }
         if (stt?.text) {
           const recentBotText = hooks?.getRecentAssistantEcho();
           if (recentBotText) {
@@ -285,6 +370,9 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
     }
     if (sttDroppedAsEcho) {
       // Pure speaker self-echo transcribed from playback; ignore silently without triggering a self-reply.
+      respState.completed = true;
+      respState.drained = true;
+      setActiveResponse?.(null);
       return;
     }
     if (!resolvedUserText) {
@@ -302,6 +390,9 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
           code: 'stt_unavailable',
           message: sttMsg,
         });
+        respState.completed = true;
+        respState.drained = true;
+        setActiveResponse?.(null);
         return;
       }
       resolvedUserText = '语音对话输入';
@@ -330,6 +421,7 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
     let emittedAnyAudioChunk = false;
     let ttsErrorDetail: string | undefined;
     let ttsErrorEmitted = false;
+    let segmentUsedEstimatedFallback = false;
     const mp3CacheChunks: Buffer[] = [];
     const pcmCacheChunks: Buffer[] = [];
 
@@ -409,7 +501,10 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
             ttsErrorDetail = err;
           },
         }),
-      onSegmentStart: (text) => respState.beginSegment(text, estimateSpokenVoiceDurationMs(text, activeCall.voice.speed)),
+      onSegmentStart: (text) => {
+        segmentUsedEstimatedFallback = false;
+        respState.beginSegment(text, estimateSpokenVoiceDurationMs(text, activeCall.voice.speed));
+      },
       onSegmentEnd: () => respState.endSegment(),
       onChunk: (chunk, text) => {
         if (respState.cancelled || respState.abortController.signal.aborted) return;
@@ -420,10 +515,19 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
           emitPcmBuffers(pcmCoalescer.push(chunk.data));
         } else if (chunk.data.length > 0) {
           emittedAnyAudioChunk = true;
-          const ms = parseMp3DurationMs(chunk.data) ?? estimateSpokenVoiceDurationMs(text, activeCall.voice.speed);
+          const parsedMs = parseMp3DurationMs(chunk.data);
+          let ms: number;
+          if (parsedMs !== null) {
+            ms = parsedMs;
+          } else if (!segmentUsedEstimatedFallback) {
+            segmentUsedEstimatedFallback = true;
+            ms = estimateSpokenVoiceDurationMs(text, activeCall.voice.speed);
+          } else {
+            ms = Math.max(50, Math.round((chunk.data.length / 6000) * 1000));
+          }
           respState.addSegmentAudio(ms);
           respState.sent(ms);
-          if (chunk.contentType.includes('mpeg')) {
+          if (chunk.contentType.includes('mpeg') || chunk.contentType.includes('mp3')) {
             mp3CacheChunks.push(chunk.data);
           }
           sendEvent('response.audio.mp3', {
@@ -490,6 +594,17 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
           recordInterruptedTurn();
           return;
         }
+        // Preserve both the user turn and an assistant failure boundary so adjacent user turns never coalesce.
+        if (!turnRecorded) {
+          turnRecorded = true;
+          callTurns.push(caller, {
+            speaker: 'assistant',
+            text: '[failed]',
+            modelFacingText: '[previous assistant reply failed]',
+            timestampMs: now + 5,
+            hasCachedAudio: false,
+          });
+        }
         const errCode = llmRes.errorCode || 'voice_llm_failed';
         const errMsg = llmRes.error || 'Voice model returned an empty reply.';
         sendEvent('error', {
@@ -502,6 +617,10 @@ export function createVoiceTurnProcessor(context: VoiceTurnServices) {
           message: errMsg,
         });
         sendEvent('response.done', { response: { id: respId, status: 'failed' } });
+        respState.completed = true;
+        if (!emittedAnyAudioChunk) {
+          respState.drained = true;
+        }
         setActiveResponse?.(null);
         return;
       }

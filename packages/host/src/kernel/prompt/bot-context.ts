@@ -10,14 +10,13 @@ import { permitsBuiltin, type AssemblePromptParams, type PromptRole, type Prompt
 interface BotPromptContext {
   role: PromptRole;
   isZh: boolean;
-  isDualBrainFrontdesk: boolean;
   baseContent: string;
   memoryMounts: boolean;
 }
 
 export function buildBotSections(db: HostDatabase, params: AssemblePromptParams, context: BotPromptContext) {
   const { speaker, userId } = params;
-  const { role, isZh, isDualBrainFrontdesk } = context;
+  const { role, isZh } = context;
   const sections: PromptSection[] = [];
   const profileLines = [`## Bot profile`, `- Name: ${speaker.name}`];
   if (speaker.title) profileLines.push(`- Title: ${speaker.title}`);
@@ -62,14 +61,11 @@ export function buildBotSections(db: HostDatabase, params: AssemblePromptParams,
   )) {
     if (typeof v === 'string' && v.trim()) mcpLines.push(`- Server ${k}: ${v.trim()}`);
   }
-  const dualBrainDelegationNote = permitsBuiltin(params, 'DispatchWorkerTask')
-    ? 'These MCP/plugin capabilities run via `DispatchWorkerTask`; do not invoke their tools directly from this frontdesk thread.'
-    : 'MCP/plugin execution is unavailable from this frontdesk thread.';
   if (mcpLines.length > 0) {
     sections.push({
       tier: 'bot',
       key: 'mcp_instructions',
-      content: `## MCP instructions\n${isDualBrainFrontdesk ? `${dualBrainDelegationNote}\n` : ''}${mcpLines.join('\n')}`,
+      content: `## MCP instructions\n${mcpLines.join('\n')}`,
     });
   }
 
@@ -125,7 +121,7 @@ export function buildBotSections(db: HostDatabase, params: AssemblePromptParams,
     sections.push({
       tier: 'bot',
       key: 'plugin_instructions',
-      content: `## Plugin instructions\n${isDualBrainFrontdesk ? `${dualBrainDelegationNote}\n` : ''}${pLines.join('\n')}`,
+      content: `## Plugin instructions\n${pLines.join('\n')}`,
     });
   }
 
@@ -135,34 +131,9 @@ export function buildBotSections(db: HostDatabase, params: AssemblePromptParams,
 
 function executionContext(db: HostDatabase, params: AssemblePromptParams, context: BotPromptContext): string {
   const { speaker, conversation } = params;
-  const { role, isZh, isDualBrainFrontdesk, baseContent, memoryMounts } = context;
+  const { role, isZh, baseContent, memoryMounts } = context;
   const attDir = path.join(db.agentsDir, conversation.id, 'attachments');
-  if (isDualBrainFrontdesk) {
-    if (!permitsBuiltin(params, 'DispatchWorkerTask')) return 'Use only the offered frontdesk tools. Delegation is unavailable.';
-    const boxModeLabel = params.boxMode ?? 'local';
-    const boxLines: string[] = ['## Computer & execution environment'];
-    if (params.boxMode === 'none') {
-      boxLines.push('- Server-side Cloud Computer (Box) is **disabled** on this Host (`boxMode=none`).');
-      boxLines.push('- Background workers still handle delegated terminal/shell, file, desktop, and browser tasks without relying on a server-side Cloud Computer environment.');
-    } else if (params.boxMode === 'host') {
-      const wsRoot = params.boxWorkspaceRoot || path.join(db.dataDir, 'host-workspace');
-      boxLines.push('- Execution environment: Host local mode (`boxMode=host`); background workers run directly on the deployment Host.');
-      boxLines.push(`- Workspace root: \`${wsRoot}\` (virtual alias \`/workspace\` maps here).`);
-    } else if (params.boxMode === 'remote') {
-      boxLines.push('- Execution environment: remote Cloud Computer (`boxMode=remote`) with workspace `/workspace` and home `/home/box`.');
-      boxLines.push(`- Computer status: ${params.boxAvailable ? 'connected' : 'available on demand'}.`);
-    } else {
-      boxLines.push('- Execution environment: local Cloud Computer (`boxMode=local`) with workspace `/workspace` and home `/home/box`.');
-      boxLines.push(`- Computer status: ${params.boxAvailable ? 'connected' : 'available on demand'}.`);
-    }
-    boxLines.push(
-      '- For terminal/shell, file or code read-write, desktop GUI, browser automation, or external connector/MCP/plugin tasks, delegate to a background worker by calling `DispatchWorkerTask` (`background: true`).',
-    );
-    boxLines.push(
-      `- **Runtime environment precedence**: If any older memory, skill, or migrated legacy instruction mentions a different environment, follow THIS live \`boxMode=${boxModeLabel}\` environment instead.`,
-    );
-    return boxLines.join('\n');
-  } else if (params.boxMode === 'none' && /^## 5\. (?:Execution environment|执行环境)/m.test(baseContent)) {
+  if (params.boxMode === 'none' && /^## 5\. (?:Execution environment|执行环境)/m.test(baseContent)) {
     return isZh
       ? '运行环境优先：当前 `boxMode=none` 覆盖旧记忆或技能里的容器描述。'
       : 'Runtime environment precedence: `boxMode=none` overrides older Box instructions in memory or skills.';

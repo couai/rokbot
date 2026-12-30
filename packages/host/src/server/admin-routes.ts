@@ -13,6 +13,7 @@ import { handleAdminBackupRoutes } from './routes/admin/backup-system.js';
 import { handleAdminComputersBoxesRoutes } from './routes/admin/computers-boxes.js';
 import { handleAdminWebhooksNetworkUpdatesRoutes } from './routes/admin/webhooks-network-updates.js';
 import { handleAdminMigrateMemoryRoutes } from './routes/admin/migrate-memory.js';
+import { handleAdminAcpAgentsRoutes } from './routes/admin/acp-agents.js';
 
 export type { AdminDeps } from './route-deps.js';
 export { isLoopbackAdminRequest };
@@ -28,6 +29,7 @@ const AUTH_ADMIN_SUB_ROUTERS: Array<(ctx: AdminRouteContext) => Promise<boolean>
   handleAdminComputersBoxesRoutes,
   handleAdminWebhooksNetworkUpdatesRoutes,
   handleAdminMigrateMemoryRoutes,
+  handleAdminAcpAgentsRoutes,
 ];
 
 export async function handleAdminApi(

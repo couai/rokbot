@@ -139,6 +139,7 @@ export function createWorkerToolStep(
       await deps.results.publishToolArtifacts(conv.id, conv.ownerUserId, ctx.subagentId, execRes, subAuthor);
       deps.db.updateAgentFields(conv.id, { lastActivityAtMs: Date.now() });
     }
+    await deps.turnAttachments.prewarmHeicForToolResult?.(execRes);
     const collectedVision = deps.turnAttachments.collectVisionFrames(execRes);
     if (collectedVision.length > 0) {
       subVisionFrames.push(...collectedVision);

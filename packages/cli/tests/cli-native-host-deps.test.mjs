@@ -13,11 +13,13 @@ import {
   isManagedNativeHostEntry,
   nativeHostDepsMissing,
   nativeHostRootDir,
+  pidFile,
   probeNativeHostDeps,
   runNativeHostSubcommand,
   startNativeHost,
   stopNativeHost,
 } from '../src/lib/host-runtime.mjs';
+import { main } from '../src/main.mjs';
 import { writePrivateFile } from '../src/lib/util.mjs';
 
 function buildTarGz(files) {
@@ -596,6 +598,131 @@ test('ws missing ESM wrapper.mjs is detected by probeNativeHostDeps and repaired
   } finally {
     if (restoreExec) restoreExec();
     process.env.PATH = prevPath;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('startNativeHost injects ROKBOT_PID_FILE pointing at host.pid', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-cli-pidfile-env-'));
+  try {
+    const home = path.join(tmpRoot, 'inst');
+    const hostRoot = path.join(home, 'host');
+    const entry = path.join(hostRoot, 'dist', 'cli.standalone.mjs');
+    const envDump = path.join(tmpRoot, 'pid-file-env.txt');
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    writeWorkingDepStubs(hostRoot);
+    fs.writeFileSync(
+      entry,
+      `
+import fs from 'node:fs';
+import http from 'node:http';
+const args = process.argv.slice(2);
+const get = (k) => args[args.indexOf(k) + 1];
+fs.writeFileSync(${JSON.stringify(envDump)}, process.env.ROKBOT_PID_FILE || '');
+const srv = http.createServer((req, res) => {
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ ok: true, initialized: true, version: '0.3.7', bootId: 'boot-test-1' }));
+});
+srv.listen(Number(get('--port')), get('--host'));
+process.on('SIGTERM', () => srv.close(() => process.exit(0)));
+`,
+    );
+    fs.writeFileSync(path.join(hostRoot, 'package.json'), JSON.stringify({ name: '@rokbot/host', type: 'module' }));
+    const port = await freePort();
+    writePrivateFile(
+      path.join(home, '.env'),
+      `HOST=127.0.0.1\nPORT=${port}\nROKBOT_LISTEN_ADDRESS=127.0.0.1\nROKBOT_PUBLIC_PORT=${port}\nROKBOT_PUBLIC_URL=http://127.0.0.1:${port}\nROKBOT_DATA_DIR=./data\nROKBOT_BOX_MODE=host\n`,
+    );
+
+    const r = await startNativeHost(home, { mode: 'native', port });
+    assert.equal(r.alreadyRunning, false);
+    assert.equal(fs.readFileSync(envDump, 'utf8'), pidFile(home));
+
+    const stopped = await stopNativeHost(home);
+    assert.equal(stopped.stopped, true);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('startNativeHost detects unmanaged live Host when host.pid is missing/stale without spawning duplicate', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-cli-unmanaged-'));
+  let srv = null;
+  try {
+    const home = path.join(tmpRoot, 'inst');
+    const hostRoot = path.join(home, 'host');
+    const entry = path.join(hostRoot, 'dist', 'cli.standalone.mjs');
+    const spawnMarker = path.join(tmpRoot, 'spawned.txt');
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    writeWorkingDepStubs(hostRoot);
+    fs.writeFileSync(entry, `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(spawnMarker)}, 'yes');\n`);
+    fs.writeFileSync(path.join(hostRoot, 'package.json'), JSON.stringify({ name: '@rokbot/host', type: 'module' }));
+
+    srv = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, initialized: true, version: '0.3.7', bootId: 'boot-live-99' }));
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = srv.address().port;
+    writePrivateFile(
+      path.join(home, '.env'),
+      `HOST=127.0.0.1\nPORT=${port}\nROKBOT_LISTEN_ADDRESS=127.0.0.1\nROKBOT_PUBLIC_PORT=${port}\nROKBOT_PUBLIC_URL=http://127.0.0.1:${port}\nROKBOT_DATA_DIR=./data\nROKBOT_BOX_MODE=host\n`,
+    );
+    writePrivateFile(pidFile(home), '999999\n');
+
+    const r = await startNativeHost(home, { mode: 'native', port });
+    assert.equal(r.alreadyRunning, true);
+    assert.equal(r.pid, null);
+    assert.equal(r.unmanaged, true);
+    assert.equal(r.health?.bootId, 'boot-live-99');
+    assert.equal(fs.existsSync(spawnMarker), false);
+    assert.equal(fs.readFileSync(pidFile(home), 'utf8').trim(), '999999');
+  } finally {
+    if (srv) await new Promise((r) => srv.close(r));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('rokbot restart fails cleanly instead of fake success when unmanaged Host remains alive', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-cli-restart-guard-'));
+  let srv = null;
+  const origWrite = process.stderr.write;
+  const stderrChunks = [];
+  try {
+    const home = path.join(tmpRoot, 'inst');
+    const hostRoot = path.join(home, 'host');
+    const entry = path.join(hostRoot, 'dist', 'cli.standalone.mjs');
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    writeWorkingDepStubs(hostRoot);
+    fs.writeFileSync(entry, 'process.exit(1);\n');
+    fs.writeFileSync(path.join(hostRoot, 'package.json'), JSON.stringify({ name: '@rokbot/host', type: 'module' }));
+
+    srv = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, initialized: true, version: '0.3.7', bootId: 'boot-sticky-1' }));
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = srv.address().port;
+    writePrivateFile(
+      path.join(home, '.env'),
+      `HOST=127.0.0.1\nPORT=${port}\nROKBOT_LISTEN_ADDRESS=127.0.0.1\nROKBOT_PUBLIC_PORT=${port}\nROKBOT_PUBLIC_URL=http://127.0.0.1:${port}\nROKBOT_DATA_DIR=./data\nROKBOT_BOX_MODE=host\n`,
+    );
+    writePrivateFile(
+      path.join(home, 'rokbot.json'),
+      JSON.stringify({ mode: 'native', port, url: `http://127.0.0.1:${port}` }),
+    );
+    writePrivateFile(pidFile(home), '999999\n');
+
+    process.stderr.write = (chunk) => {
+      stderrChunks.push(String(chunk));
+      return true;
+    };
+    const code = await main(['restart', '--home', home]);
+    assert.notEqual(code, 0);
+    assert.match(stderrChunks.join(''), /仍在监听|未能完成重启/);
+  } finally {
+    process.stderr.write = origWrite;
+    if (srv) await new Promise((r) => srv.close(r));
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

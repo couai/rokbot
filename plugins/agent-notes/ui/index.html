@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agent Notes</title>
+    <link rel="stylesheet" href="./app.css" />
+  </head>
+  <body>
+    <main class="notes-shell">
+      <header class="notes-header">
+        <h1>Agent Notes</h1>
+        <span id="scope-label" class="notes-scope"></span>
+      </header>
+      <form id="note-form" class="note-form">
+        <input id="note-input" type="text" placeholder="Add a note for this bot..." autocomplete="off" />
+        <button type="submit">Add</button>
+      </form>
+      <div id="status" class="notes-status"></div>
+      <ul id="notes-list" class="notes-list"></ul>
+    </main>
+    <script src="./app.js"></script>
+  </body>
+</html>

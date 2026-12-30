@@ -10,6 +10,7 @@ import {
   Check,
   ChevronDown,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   Globe,
@@ -31,6 +32,11 @@ import {
   useVerifiedFavicon,
 } from '@/lib/link-favicon';
 import {
+  copyImageSrcToClipboard,
+  downloadMediaFromUrl,
+  useMediaTouchLongPress,
+} from '@/lib/media-actions';
+import {
   appendThumbnailWidthParam,
   computeConstrainedImageBox,
   getCachedMediaDims,
@@ -38,6 +44,7 @@ import {
   markImageSrcLoaded,
   setCachedMediaDims,
 } from '@/lib/media-cache';
+import { MediaContextMenu } from './MediaContextMenu';
 import { dispatchRokBotOAuthCallbackUrl } from '@/lib/oauth-flow';
 import {
   buildActivePluginDeepLinkRules,
@@ -426,6 +433,85 @@ export function splitMarkdownTableSegments(markdown: string): MarkdownSegment[] 
 
   flushProse();
   return segments;
+}
+
+export type MarkdownBubbleSegment =
+  | MarkdownSegment
+  | { type: 'image'; alt: string; src: string };
+
+const STANDALONE_MD_IMAGE_RE = /^\s*!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/;
+
+/**
+ * Splits markdown into prose segments, standalone GFM table segments, and standalone image
+ * segments (ignoring fenced code blocks) so tables and standalone images can render outside
+ * the assistant text bubble with independent context menus / long-press actions.
+ */
+export function splitMarkdownBubbleSegments(markdown: string): MarkdownBubbleSegment[] {
+  const baseSegments = splitMarkdownTableSegments(markdown);
+  const out: MarkdownBubbleSegment[] = [];
+
+  for (const seg of baseSegments) {
+    if (seg.type !== 'markdown') {
+      out.push(seg);
+      continue;
+    }
+    const lines = seg.content.split('\n');
+    let proseBuf: string[] = [];
+    let inFence = false;
+    let fenceMarker = '';
+    let fenceLen = 0;
+
+    const flushProse = () => {
+      const joined = proseBuf.join('\n').trim();
+      if (joined) out.push({ type: 'markdown', content: joined });
+      proseBuf = [];
+    };
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!inFence) {
+        const openFence = /^(```+|~~~+)/.exec(trimmed);
+        if (openFence) {
+          const marker = openFence[1]![0]!;
+          const info = trimmed.slice(openFence[1]!.length);
+          if (marker !== '`' || !info.includes('`')) {
+            inFence = true;
+            fenceMarker = marker;
+            fenceLen = openFence[1]!.length;
+            proseBuf.push(line);
+            continue;
+          }
+        }
+      } else {
+        const closeRe = fenceMarker === '`' ? /^(`+)\s*$/ : /^(~+)\s*$/;
+        const closeFence = closeRe.exec(trimmed);
+        if (closeFence && closeFence[1]!.length >= fenceLen) {
+          inFence = false;
+          fenceMarker = '';
+          fenceLen = 0;
+        }
+        proseBuf.push(line);
+        continue;
+      }
+
+      const imgMatch = STANDALONE_MD_IMAGE_RE.exec(line);
+      if (imgMatch) {
+        flushProse();
+        out.push({
+          type: 'image',
+          alt: imgMatch[1] || 'Image',
+          src: imgMatch[2]!,
+        });
+        continue;
+      }
+
+      proseBuf.push(line);
+    }
+
+    flushProse();
+  }
+
+  return out;
 }
 
 let highlighterPromise: Promise<ShikiHighlighter | null> | null = null;
@@ -2458,12 +2544,15 @@ const MdCode: React.FC<React.HTMLAttributes<HTMLElement>> = ({
 };
 const MdPre: React.FC<{ children?: React.ReactNode }> = ({ children }) => <>{children}</>;
 const MdImgInner: React.FC<{ src: string; alt: string }> = ({ src, alt }) => {
+  const lang = useSessionStore((s) => s.lang);
+  const pushToast = useUiStore((s) => s.pushToast);
   const resolvedSrc = api.transport.assetUrl(src);
   const displaySrc = appendThumbnailWidthParam(resolvedSrc, 720);
   const [dims, setDims] = useState<{ w: number; h: number } | null>(() =>
     getCachedMediaDims(resolvedSrc),
   );
   const [loaded, setLoaded] = useState<boolean>(() => isImageSrcLoaded(displaySrc));
+  const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
     setDims(getCachedMediaDims(resolvedSrc));
@@ -2488,42 +2577,95 @@ const MdImgInner: React.FC<{ src: string; alt: string }> = ({ src, alt }) => {
       [{ id: `md-${resolvedSrc}`, src: resolvedSrc, name: alt || 'image.png' }],
       0,
     );
+  const longPress = useMediaTouchLongPress((x, y) => setMenuPos({ x, y }));
+  const imgName = alt || 'image.png';
 
   return (
-    <span
-      className={
-        box
-          ? 'my-2 block rounded-[12px] overflow-hidden border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-surface-2)]/40'
-          : 'my-2 block'
-      }
-      style={
-        box
-          ? { width: `min(100%, ${box.width}px)`, aspectRatio: `${box.width} / ${box.height}` }
-          : undefined
-      }
-    >
-      <img
-        ref={(el) => {
-          if (el && el.complete && el.naturalWidth > 0) {
-            if (!dims || dims.w !== el.naturalWidth || dims.h !== el.naturalHeight || !loaded) {
-              handleReady(el);
-            }
-          }
+    <>
+      <span
+        data-media-interactive="true"
+        style={{
+          WebkitTouchCallout: 'none',
+          ...(box ? { width: `min(100%, ${box.width}px)`, aspectRatio: `${box.width} / ${box.height}` } : {}),
         }}
-        src={displaySrc}
-        alt={alt || 'Image'}
-        width={dims?.w}
-        height={dims?.h}
-        decoding="async"
-        onLoad={(e) => handleReady(e.currentTarget)}
-        onClick={open}
         className={
           box
-            ? 'w-full h-full object-contain block cursor-zoom-in'
-            : 'max-w-full max-h-[380px] rounded-[12px] border border-[var(--rok-border-subtle)] object-contain cursor-zoom-in block'
+            ? `my-2 block rounded-[12px] overflow-hidden border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-surface-2)]/40 select-none ${
+                menuPos ? 'ring-2 ring-[var(--rok-blue-accent)]' : ''
+              }`
+            : 'my-2 block select-none'
         }
-      />
-    </span>
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setMenuPos({ x: e.clientX, y: e.clientY });
+        }}
+        onPointerDown={longPress.onPointerDown}
+        onPointerMove={longPress.onPointerMove}
+        onPointerUp={longPress.onPointerUp}
+        onPointerCancel={longPress.onPointerCancel}
+      >
+        <img
+          ref={(el) => {
+            if (el && el.complete && el.naturalWidth > 0) {
+              if (!dims || dims.w !== el.naturalWidth || dims.h !== el.naturalHeight || !loaded) {
+                handleReady(el);
+              }
+            }
+          }}
+          src={displaySrc}
+          alt={imgName}
+          width={dims?.w}
+          height={dims?.h}
+          decoding="async"
+          onLoad={(e) => handleReady(e.currentTarget)}
+          onClick={() => {
+            if (longPress.consumeSuppressedClick()) return;
+            open();
+          }}
+          className={
+            box
+              ? 'w-full h-full object-contain block cursor-zoom-in'
+              : `max-w-full max-h-[380px] rounded-[12px] border border-[var(--rok-border-subtle)] object-contain cursor-zoom-in block ${
+                  menuPos ? 'ring-2 ring-[var(--rok-blue-accent)]' : ''
+                }`
+          }
+        />
+      </span>
+      {menuPos && (
+        <MediaContextMenu
+          open={Boolean(menuPos)}
+          x={menuPos.x}
+          y={menuPos.y}
+          onClose={() => setMenuPos(null)}
+          testId="chat-media-context-menu"
+          items={[
+            {
+              id: 'open',
+              label: bi('查看大图', 'View image', lang),
+              icon: <Maximize2 className="w-3.5 h-3.5" />,
+              onSelect: open,
+            },
+            {
+              id: 'copy',
+              label: bi('复制图片', 'Copy image', lang),
+              icon: <Copy className="w-3.5 h-3.5" />,
+              onSelect: () => {
+                void copyImageSrcToClipboard(resolvedSrc, lang, pushToast);
+              },
+            },
+            {
+              id: 'save',
+              label: bi('保存图片', 'Save image', lang),
+              icon: <Download className="w-3.5 h-3.5" />,
+              onSelect: () => {
+                void downloadMediaFromUrl(resolvedSrc, imgName, undefined, lang, pushToast);
+              },
+            },
+          ]}
+        />
+      )}
+    </>
   );
 };
 

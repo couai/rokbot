@@ -17,8 +17,10 @@ import {
 } from 'lucide-react';
 import { bi, type Lang } from '@/lib/i18n';
 import { useChatStore } from '@/stores/chat-store';
-import { useSessionStore } from '@/stores/session-store';
+import { useRosterStore } from '@/stores/roster-store';
+import { selectEffectiveTheme, useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
+import { usePluginIframeBridge } from './usePluginIframeBridge';
 import {
   api,
   type I18nText,
@@ -928,9 +930,21 @@ export const PluginSlotRenderer: React.FC<PluginSlotRendererProps> = ({
 export const PluginSandboxedDrawer: React.FC = () => {
   const drawer = useUiStore((s) => s.pluginDrawer);
   const setDrawer = useUiStore((s) => s.setPluginDrawer);
+  const selectedAgentId = useRosterStore((s) => s.selectedAgentId);
   const lang = useSessionStore((s) => s.lang);
+  const effectiveTheme = useSessionStore(selectEffectiveTheme);
   const [reloadKey, setReloadKey] = useState(0);
   const [loaded, setLoaded] = useState(false);
+  const sandboxedIframeRef = useRef<HTMLIFrameElement>(null);
+
+  usePluginIframeBridge({
+    iframeRef: sandboxedIframeRef,
+    pluginId: drawer?.pluginId ?? '',
+    agentId: selectedAgentId,
+    theme: effectiveTheme === 'dark' ? 'dark' : 'light',
+    lang,
+    enabled: Boolean(drawer && drawer.pluginId !== 'agy-remote' && !drawer.url.includes('/plugins/agy-remote')),
+  });
 
   useEffect(() => {
     setLoaded(false);
@@ -1022,10 +1036,11 @@ export const PluginSandboxedDrawer: React.FC = () => {
             />
           ) : (
             <iframe
+              ref={sandboxedIframeRef}
               key={`${drawer.url}#${reloadKey}`}
               data-testid="plugin-sandboxed-iframe"
               title={drawer.title}
-              sandbox=""
+              sandbox="allow-scripts allow-forms"
               src={drawer.url}
               onLoad={() => setLoaded(true)}
               className="w-full h-full border-0 bg-[var(--rok-bg-paper)]"

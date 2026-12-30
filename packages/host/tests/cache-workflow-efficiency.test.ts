@@ -6,8 +6,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { classifyAutoReviewAction, type AutoReviewCacheEntry } from '../src/kernel/auto-review.js';
 import {
   CORE_ALWAYS_ON_TOOLS,
-  FRONTDESK_ON_DEMAND_TOOLS,
-  FRONTDESK_SLIM_TOOLS,
   IdleCompactionScheduler,
   SPILL_ON_DEMAND_TOOLS,
   ToolSpillStore,
@@ -491,14 +489,5 @@ describe('Cache, workflow & efficiency optimizations', () => {
     expect(oldMsg?.images).toBeUndefined();
     expect(readSpy.mock.calls.some(([p]) => String(p).endsWith('old.png'))).toBe(false);
     expect(readSpy.mock.calls.some(([p]) => String(p).endsWith('new-5.png'))).toBe(true);
-  });
-
-  it('#13 trims low-frequency admin tools out of FRONTDESK_SLIM_TOOLS into FRONTDESK_ON_DEMAND_TOOLS', () => {
-    expect(FRONTDESK_SLIM_TOOLS.size).toBeLessThanOrEqual(53);
-    expect(FRONTDESK_SLIM_TOOLS.has('message_agent')).toBe(true);
-    expect(FRONTDESK_SLIM_TOOLS.has('ManageMemory')).toBe(true);
-    expect(FRONTDESK_ON_DEMAND_TOOLS.has('DeleteAgent')).toBe(true);
-    expect(FRONTDESK_ON_DEMAND_TOOLS.has('ManagePlugin')).toBe(true);
-    expect(FRONTDESK_ON_DEMAND_TOOLS.has('canvas_delete')).toBe(true);
   });
 });

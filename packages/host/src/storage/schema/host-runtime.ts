@@ -167,4 +167,19 @@ CREATE TABLE IF NOT EXISTS vault_secrets (
   updated_at_ms INTEGER NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_vault_secrets_user ON vault_secrets(user_id, scope, agent_id);`;
+CREATE INDEX IF NOT EXISTS idx_vault_secrets_user ON vault_secrets(user_id, scope, agent_id);
+
+CREATE TABLE IF NOT EXISTS plugin_state (
+  plugin_id TEXT NOT NULL REFERENCES plugins(id) ON DELETE CASCADE,
+  owner_user_id TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'user',
+  agent_id TEXT NOT NULL DEFAULT '',
+  state_key TEXT NOT NULL,
+  value_json TEXT NOT NULL,
+  byte_size INTEGER NOT NULL DEFAULT 0,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (plugin_id, owner_user_id, scope, agent_id, state_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_plugin_state_lookup
+  ON plugin_state(plugin_id, owner_user_id, scope, agent_id, updated_at_ms DESC);`;

@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { ResolvedExecutionCapabilities } from '../../box/client.js';
+import { detectHostSecretScanCommand } from '../../box/os-sandbox.js';
 import type { ToolSpec } from '../providers/types.js';
 
 export const ALWAYS_ALLOW_TTL_MS = 24 * 60 * 60 * 1000;
@@ -14,6 +15,170 @@ export const APPROVAL_CARD_TTL_MS = positiveIntEnv(process.env.ROKBOT_APPROVAL_C
 function positiveIntEnv(raw: string | undefined): number | null {
   const value = Number(raw);
   return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+/**
+ * Clamp an automation approval card TTL so it expires BEFORE the owning routine run times out.
+ */
+export function computeAutomationApprovalExpiresAtMs(
+  now: number,
+  automationRun?: { startedAtMs: number; runTimeoutMs: number },
+): number {
+  const defaultExpiry = now + APPROVAL_CARD_TTL_MS;
+  if (!automationRun || !Number.isFinite(automationRun.runTimeoutMs) || automationRun.runTimeoutMs <= 0) {
+    return defaultExpiry;
+  }
+  const safetyMarginMs = Math.min(
+    60_000,
+    Math.max(100, Math.floor(automationRun.runTimeoutMs * 0.2)),
+    Math.max(0, automationRun.runTimeoutMs - 200),
+  );
+  const runBudgetMs = Math.max(200, automationRun.runTimeoutMs - safetyMarginMs);
+  const runExpiry = automationRun.startedAtMs + runBudgetMs;
+  return Math.min(defaultExpiry, Math.max(now + 200, runExpiry));
+}
+
+const READ_ONLY_SIMPLE_CMDS = new Set([
+  'ls', 'll', 'pwd', 'cat', 'head', 'tail', 'wc', 'stat', 'file', 'which', 'type',
+  'date', 'uname', 'whoami', 'id', 'hostname', 'uptime', 'df', 'du', 'ps', 'echo',
+  'printf', 'grep', 'egrep', 'fgrep', 'rg', 'sort', 'uniq', 'cut', 'tr', 'jq',
+  'basename', 'dirname', 'realpath', 'readlink', 'diff', 'comm', 'tree',
+]);
+const FIND_MUTATING_FLAGS = new Set([
+  '-exec', '-execdir', '-ok', '-okdir', '-delete', '-fprint', '-fprint0', '-fprintf', '-fls',
+]);
+const GIT_READ_ONLY_SUBCMDS = new Set([
+  'status', 'log', 'diff', 'show', 'rev-parse', 'ls-files', 'ls-tree', 'describe', 'shortlog', 'blame',
+]);
+const GIT_DANGEROUS_FLAGS = ['-c', '--config-env', '--exec-path', '--upload-pack', '--git-dir'];
+const GIT_BRANCH_MUTATING_FLAGS = new Set([
+  '-d', '-D', '-m', '-M', '-c', '-C', '-f', '--delete', '--move', '--copy', '--force',
+]);
+const GH_SCOPES = new Set(['pr', 'issue', 'run', 'release', 'repo', 'workflow']);
+const GH_READ_ACTIONS = new Set(['list', 'view', 'status', 'checks', 'diff']);
+const TEA_BARE_SCOPES = new Set([
+  'whoami', 'issues', 'issue', 'pulls', 'pull', 'pr', 'repos', 'repo', 'releases', 'milestones', 'notifications', 'orgs',
+]);
+const TEA_SCOPES = new Set([
+  'issue', 'issues', 'pull', 'pulls', 'pr', 'repo', 'repos', 'release', 'releases',
+  'milestone', 'milestones', 'notification', 'notifications', 'org', 'orgs', 'time', 'times',
+]);
+const TEA_READ_ACTIONS = new Set(['list', 'ls', 'view', 'show', 'info', 'status']);
+const DOCKER_READ_ACTIONS = new Set(['ps', 'images', 'logs', 'inspect', 'version', 'info']);
+const KUBECTL_READ_ACTIONS = new Set(['get', 'describe', 'logs', 'version']);
+
+function tokenizeSimpleShellSegment(segment: string): string[] | null {
+  const tokens: string[] = [];
+  let cur = '';
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (quote) return null;
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function isReadOnlyShellSegment(segment: string): boolean {
+  const tokens = tokenizeSimpleShellSegment(segment);
+  if (!tokens || tokens.length === 0) return false;
+  const cmd = tokens[0]!;
+  const args = tokens.slice(1);
+  if (READ_ONLY_SIMPLE_CMDS.has(cmd)) return true;
+  if (cmd === 'find') {
+    return !args.some((a) => FIND_MUTATING_FLAGS.has(a));
+  }
+  if (cmd === 'git') {
+    for (const a of args) {
+      if (GIT_DANGEROUS_FLAGS.some((flag) => a === flag || a.startsWith(`${flag}=`))) {
+        return false;
+      }
+    }
+    const sub = args[0];
+    if (!sub) return false;
+    if (GIT_READ_ONLY_SUBCMDS.has(sub)) return true;
+    if (sub === 'branch') {
+      const branchArgs = args.slice(1);
+      if (branchArgs.some((a) => GIT_BRANCH_MUTATING_FLAGS.has(a))) return false;
+      const hasPositional = branchArgs.some((a) => !a.startsWith('-'));
+      return !hasPositional;
+    }
+    if (sub === 'tag') {
+      const tagArgs = args.slice(1);
+      if (tagArgs.length === 0) return true;
+      return tagArgs.includes('-l') || tagArgs.includes('--list');
+    }
+    if (sub === 'remote') {
+      const remArgs = args.slice(1);
+      if (remArgs.length === 0) return true;
+      return remArgs[0] === '-v' || remArgs[0] === '--verbose' || remArgs[0] === 'show' || remArgs[0] === 'get-url';
+    }
+    return false;
+  }
+  if (cmd === 'gh') {
+    return args.length >= 2 && GH_SCOPES.has(args[0]!) && GH_READ_ACTIONS.has(args[1]!);
+  }
+  if (cmd === 'tea') {
+    if (args.length === 1) return TEA_BARE_SCOPES.has(args[0]!);
+    if (args.length >= 2 && TEA_SCOPES.has(args[0]!)) {
+      return TEA_READ_ACTIONS.has(args[1]!) || args[1]!.startsWith('-');
+    }
+    return false;
+  }
+  if (cmd === 'docker') {
+    return args.length >= 1 && DOCKER_READ_ACTIONS.has(args[0]!);
+  }
+  if (cmd === 'kubectl') {
+    return args.length >= 1 && KUBECTL_READ_ACTIONS.has(args[0]!);
+  }
+  return false;
+}
+
+/**
+ * Strict allowlist classifier for read-only shell commands used by automation `allow-read-only`.
+ * Rejects command chaining, redirection, subshells, secret scans, and unknown commands.
+ */
+export function isReadOnlyBoxCommand(rawCommand: string): boolean {
+  const cmd = String(rawCommand ?? '').trim();
+  if (!cmd) return false;
+  if (detectHostSecretScanCommand(cmd).blocked) return false;
+  if (
+    cmd.includes('`') ||
+    cmd.includes('$(') ||
+    cmd.includes('<(') ||
+    cmd.includes('>(') ||
+    cmd.includes('>') ||
+    cmd.includes('<') ||
+    cmd.includes(';') ||
+    cmd.includes('&&') ||
+    cmd.includes('||') ||
+    cmd.includes('&') ||
+    cmd.includes('\n') ||
+    cmd.includes('\r') ||
+    cmd.includes('\0')
+  ) {
+    return false;
+  }
+  const segments = cmd.split('|');
+  if (segments.length < 1 || segments.length > 8) return false;
+  return segments.every((seg) => isReadOnlyShellSegment(seg.trim()));
 }
 
 export const BOX_UNCONFIGURED_MSG = 'Cloud computer (boxd) is not configured — set ROKBOT_BOX_EXEC_URL';
@@ -59,6 +224,11 @@ export const BOX_DISABLED_TOOLS = new Set([
   'box_browser_console',
   'CopyToBox',
   'CopyFromBox',
+  'acp_list_agents',
+  'acp_run',
+  'acp_send',
+  'acp_status',
+  'acp_cancel',
 ]);
 
 const EXTERNAL_VISION_EXCLUDE_RE =

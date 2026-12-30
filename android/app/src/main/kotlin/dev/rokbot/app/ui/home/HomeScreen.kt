@@ -276,8 +276,21 @@ internal fun partitionPinnedAndListAgents(
  * Computes total visible items across [PinnedStrip] and status/list buckets so an all-pinned
  * roster (e.g., 1 bot pinned, 0 unpinned) still renders [PinnedStrip] instead of an empty state.
  */
-internal fun computeHomeVisibleCount(pinnedCount: Int, grouped: GroupedAgents): Int =
-    pinnedCount + grouped.pending.size + grouped.running.size + grouped.unread.size + grouped.read.size
+internal fun computeHomeVisibleCount(
+    pinnedCount: Int,
+    grouped: GroupedAgents,
+    isStatusGroupedMode: Boolean = true,
+    hasExplicitBotGroups: Boolean = false,
+    flatCount: Int = 0,
+    botSectionAgentCount: Int = 0,
+): Int = when {
+    isStatusGroupedMode ->
+        pinnedCount + grouped.pending.size + grouped.running.size + grouped.unread.size + grouped.read.size
+    hasExplicitBotGroups ->
+        pinnedCount + botSectionAgentCount
+    else ->
+        pinnedCount + flatCount
+}
 
 internal data class UnreadJumpTarget(
     val count: Int,
@@ -885,7 +898,14 @@ fun HomeScreen(
                                 transformOrigin = TransformOrigin(0.5f, if (dy >= 0f) topAnchorFraction else 1f)
                             }
                     ) {
-                        val visibleCount = computeHomeVisibleCount(pinnedAgents.size, grouped)
+                        val visibleCount = computeHomeVisibleCount(
+                            pinnedCount = pinnedAgents.size,
+                            grouped = grouped,
+                            isStatusGroupedMode = isStatusGroupedMode,
+                            hasExplicitBotGroups = hasExplicitBotGroups,
+                            flatCount = flatAgents.size,
+                            botSectionAgentCount = botSections.sumOf { it.agents.size },
+                        )
                         when {
                         visibleCount == 0 && !state.isLoading && hiddenAgents.isNotEmpty() -> {
                             Column(

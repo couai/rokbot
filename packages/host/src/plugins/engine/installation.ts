@@ -132,6 +132,8 @@ export function writeManifestPlugin(
 ): void {
   const hasUi = Boolean(
     manifest.ui?.panelHtml ||
+      manifest.ui?.entry ||
+      manifest.ui?.workbenchTabs?.length ||
       manifest.ui?.slots?.length ||
       (manifest.ui?.themeTokens && Object.keys(manifest.ui.themeTokens).length > 0),
   );

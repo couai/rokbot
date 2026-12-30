@@ -23,9 +23,10 @@ import { receiptTurn } from './voice/playback-turns.js';
 import { VoiceCallReceipts, type RecordVoiceCallParams, type VoiceCallRecord } from './voice/receipts.js';
 import { VoiceReplay, type ReplayTurnParams, type ReplayedTurn } from './voice/replay.js';
 import { createVoiceSession, type CreateVoiceSessionParams } from './voice/sessions.js';
+import { AudioStreamTicketStore, type AudioStreamTicketEntry } from './voice/stream-tickets.js';
 import { requestVoiceHangup, VoiceSockets, type MainThreadNotice } from './voice/websocket.js';
 
-export type { IncomingVoiceCall, VoiceCallRecord };
+export type { AudioStreamTicketEntry, IncomingVoiceCall, VoiceCallRecord };
 export type { VoiceCallTurnRecord } from './voice-call-types.js';
 export { stripAssistantEchoFromTranscript } from './voice-echo.js';
 export {
@@ -49,6 +50,7 @@ export {
   estimateMp3DurationMs,
   estimateSpokenVoiceDurationMs,
   synthesizeSpeechAudio,
+  synthesizeSpeechRawStreamAudio,
   synthesizeSpeechStreamAudio,
   fetchTtsVoices,
   normalizeVoicePreference,
@@ -89,6 +91,7 @@ export class VoiceGateway {
   private readonly incomingCalls: IncomingVoiceCalls;
   private readonly receipts: VoiceCallReceipts;
   private readonly replay: VoiceReplay;
+  private readonly streamTickets = new AudioStreamTicketStore();
 
   private readonly processVoiceTurn: VoiceTurnProcessor['processVoiceTurn'];
   private readonly speakSystemNotice: VoiceTurnProcessor['speakSystemNotice'];
@@ -97,7 +100,7 @@ export class VoiceGateway {
     private readonly db: HostDatabase,
     private readonly bus?: EventBus,
     private readonly kernel?: AgentKernel,
-    fetchImpl?: FetchLike,
+    private readonly fetchImpl?: FetchLike,
     push?: PushDispatcher,
   ) {
     this.replay = new VoiceReplay(db, fetchImpl);
@@ -298,6 +301,27 @@ export class VoiceGateway {
     return this.replay.replayTurnAsync(params);
   }
 
+  createSpeechStream(opts: { text: string; voice?: string; speed?: number }) {
+    return this.streamTickets.createSpeechStream({
+      ...opts,
+      dataDir: this.db.dataDir,
+      fetchImpl: this.fetchImpl,
+    });
+  }
+
+  createReplayStream(opts: { agentId: string; speaker: 'user' | 'assistant'; text: string; voice?: unknown }) {
+    return this.streamTickets.createReplayStream({
+      ...opts,
+      replay: this.replay,
+      db: this.db,
+      fetchImpl: this.fetchImpl,
+    });
+  }
+
+  getStreamTicket(ticket: string): AudioStreamTicketEntry | null {
+    return this.streamTickets.get(ticket);
+  }
+
   recordVoiceCall(params: RecordVoiceCallParams) {
     return this.receipts.recordVoiceCall(params);
   }
@@ -330,27 +354,27 @@ export class VoiceGateway {
         });
       },
       onClose: (callTurns, callEnding) => {
-        this.sockets.unregister(deviceKey, session.agentId, callId);
+        const ownsCallReceipt = this.sockets.unregister(deviceKey, session.agentId, callId, ws);
+        if (!ownsCallReceipt) return;
 
         const endedAtMs = Date.now();
         const durationMs = Math.max(0, endedAtMs - startedAt);
-        if (callTurns.length > 0) {
-          try {
-            if (this.db.getAgentRecord(session.agentId)) {
-              this.recordVoiceCall({
-                agentId: session.agentId,
-                userId: session.userId,
-                callId,
-                startedAtMs: startedAt,
-                endedAtMs,
-                durationMs,
-                turns: callTurns,
-                ...(callEnding ? { ending: callEnding } : {}),
-              });
-            }
-          } catch {
-            // ignore if DB already closed during shutdown
+        try {
+          if (this.db.getAgentRecord(session.agentId)) {
+            this.recordVoiceCall({
+              agentId: session.agentId,
+              userId: session.userId,
+              callId,
+              startedAtMs: startedAt,
+              endedAtMs,
+              durationMs,
+              turns: callTurns,
+              authoritativeCallId: true,
+              ...(callEnding ? { ending: callEnding } : {}),
+            });
           }
+        } catch {
+          // ignore if DB already closed during shutdown
         }
       },
     });
@@ -463,6 +487,7 @@ export class VoiceGateway {
   }
 
   closeAll(): void {
+    this.streamTickets.closeAll();
     this.incomingCalls.closeAll();
     this.sockets.closeAll();
   }

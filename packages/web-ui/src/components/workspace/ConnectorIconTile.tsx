@@ -94,6 +94,20 @@ export const ConnectorIconTile: React.FC<ConnectorIconTileProps> = ({
       break;
     }
 
+    case 'gitea':
+    case 'forgejo': {
+      bg = '#609926';
+      isDarkTile = true;
+      glyph = (
+        <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M7 9h8v5a4 4 0 01-4 4 4 4 0 01-4-4V9z" />
+          <path d="M15 10h2a2 2 0 010 4h-2" />
+          <path d="M10 6l1-2M13 6l1-2" />
+        </svg>
+      );
+      break;
+    }
+
     case 'gmail': {
       bg = '#FFFFFF';
       glyph = (

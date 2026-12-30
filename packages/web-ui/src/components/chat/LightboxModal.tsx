@@ -1673,7 +1673,7 @@ export const LightboxModal: React.FC = () => {
           {current.caption && (
             <div
               data-testid="lightbox-caption"
-              className="pointer-events-auto max-w-lg px-3.5 py-1 rounded-full bg-black/[0.06] dark:bg-white/[0.10] backdrop-blur-md text-[12px] text-[#3A3A3C] dark:text-white/90 text-center"
+              className="pointer-events-auto max-w-lg px-3.5 py-1.5 rounded-2xl bg-black/[0.06] dark:bg-white/[0.10] backdrop-blur-md text-[12px] leading-[1.45] text-[#3A3A3C] dark:text-white/90 text-center whitespace-pre-wrap break-words line-clamp-3"
             >
               {current.caption}
             </div>

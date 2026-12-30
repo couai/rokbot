@@ -1,4 +1,3 @@
-import type { ExecutionMode } from '@rokbot/protocol';
 import type { HostDatabase } from '../storage/db.js';
 import {
   buildRalphWorkerPrompt,
@@ -26,8 +25,6 @@ interface WorkerDelegationDeps {
   subagents: SubagentRuntime;
   workerResourceLock: WorkerResourceLock;
   workingState: WorkingStateProjector;
-  isDualBrainFrontdeskEnabled: (userId: string, agentId?: string) => boolean;
-  resolveAgentExecutionMode: (userId: string, agentId?: string) => ExecutionMode;
   syncActiveProgress: (agentId: string, opts?: { publish?: boolean }) => void;
   executeSubagentLoop: WorkerLoop['executeSubagentLoop'];
   turnAttachments: TurnAttachments;
@@ -87,7 +84,6 @@ export class WorkerDelegation {
     voiceCallId?: string;
     bubbleApprovals?: boolean;
   }): Promise<Record<string, unknown>> {
-    const forceAsyncFrontdesk = !params.origin && this.deps.isDualBrainFrontdeskEnabled(params.userId, params.conversationAgentId);
     const live = this.deps.subagents.getSubagent(params.subagentId);
     if (live?.peerDelegation) {
       return {
@@ -100,15 +96,6 @@ export class WorkerDelegation {
         return { ok: false, error: 'forbidden' };
       }
       const steered = this.deps.subagents.steerSubagent(params.subagentId, params.message);
-      if (forceAsyncFrontdesk) {
-        return {
-          ...steered,
-          mode: 'steered',
-          background: true,
-          subagentId: params.subagentId,
-          note: 'Steered asynchronously in background; end your turn now and the worker will wake you when finished. Always speak to the user strictly in first person ("我" / "I") — never mention workers, subtasks, 子任务, or 我让人.',
-        };
-      }
       if (params.awaitResult && steered.ok) {
         const outcome = await this.awaitSubagent(params.subagentId, params.timeoutMs, params.parentAgentId, {
           suppressWakeup: true,
@@ -150,8 +137,7 @@ export class WorkerDelegation {
         : undefined;
     const background =
       params.background === true ||
-      (params.origin === 'voice' && params.awaitResult === false) ||
-      forceAsyncFrontdesk;
+      (params.origin === 'voice' && params.awaitResult === false);
     const { record, promise } = this.deps.executeSubagentLoop({
       parentAgentId: session.parentAgentId,
       conversationAgentId: session.conversationAgentId,
@@ -178,9 +164,6 @@ export class WorkerDelegation {
         background: true,
         status: record.status,
         subagentId: record.id,
-        ...(forceAsyncFrontdesk
-          ? { note: 'Resumed asynchronously in background; end your turn now and the worker will wake you when finished. Always speak to the user strictly in first person ("我" / "I") — never mention workers, subtasks, 子任务, or 我让人.' }
-          : {}),
       };
     }
     const res = await promise;
@@ -365,12 +348,10 @@ export class WorkerDelegation {
     maxSteps?: number;
     bubbleApprovals?: boolean;
   }): Promise<Record<string, unknown>> {
-    const executionMode = this.deps.resolveAgentExecutionMode(params.userId, params.conversationAgentId);
-    const forceAsyncFrontdesk = false;
     const effectiveFork =
       typeof params.fork === 'boolean'
         ? params.fork
-        : executionMode === 'adaptive' && params.subagentType !== 'computerUse' && !params.reuseSticky;
+        : params.subagentType !== 'computerUse' && !params.reuseSticky;
     const sticky = params.reuseSticky ? this.getRecentStickyWorker(params.conversationAgentId) : null;
     if (sticky) {
       return await this.messageSubagent({
@@ -379,8 +360,7 @@ export class WorkerDelegation {
         parentAgentId: params.parentAgentId,
         conversationAgentId: params.conversationAgentId,
         userId: params.userId,
-        awaitResult: forceAsyncFrontdesk ? false : params.background === false,
-        ...(forceAsyncFrontdesk ? { background: true } : {}),
+        awaitResult: params.background === false,
         ...(params.bubbleApprovals !== undefined ? { bubbleApprovals: params.bubbleApprovals } : {}),
       });
     }
@@ -399,7 +379,7 @@ export class WorkerDelegation {
       }
     }
 
-    const background = forceAsyncFrontdesk ? true : params.background !== false;
+    const background = params.background !== false;
     const initialImages = !params.fork
       ? this.deps.turnAttachments.collectRecentTurnImages(params.conversationAgentId)
       : [];
@@ -483,15 +463,13 @@ export class WorkerDelegation {
     if (!targetId) {
       return { ok: false, error: 'No active or recent sticky worker found for this conversation.' };
     }
-    const forceAsyncFrontdesk = this.deps.isDualBrainFrontdeskEnabled(params.userId, params.conversationAgentId);
     return await this.messageSubagent({
       subagentId: targetId,
       message: params.message,
       parentAgentId: params.parentAgentId,
       conversationAgentId: params.conversationAgentId,
       userId: params.userId,
-      awaitResult: forceAsyncFrontdesk ? false : params.awaitResult,
-      ...(forceAsyncFrontdesk ? { background: true } : {}),
+      awaitResult: params.awaitResult,
       timeoutMs: params.timeoutMs,
       ...(params.bubbleApprovals !== undefined ? { bubbleApprovals: params.bubbleApprovals } : {}),
     });

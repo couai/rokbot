@@ -1,7 +1,9 @@
 import { ConnectorsManager } from '../../../connectors/manager.js';
 import { handleConnectorRoutes } from '../../../connectors/routes.js';
+import { BUILTIN_PLUGIN_MAP } from '../../../plugins/catalog.js';
+import { getPluginEngine } from '../../../plugins/engine.js';
 import { badRequest, HttpError, notFound, readJson, sendJson } from '../../../util/http.js';
-import { ADMIN_BUILTIN_PLUGIN_CATALOG, getPluginTableColumns, isMcpConnectorId, sanitizePluginHtml } from './context.js';
+import { ADMIN_BUILTIN_PLUGIN_CATALOG, isMcpConnectorId } from './context.js';
 import type { AdminRouteContext } from './context.js';
 
 export async function handleAdminExtensionsPromptsRoutes(ctx: AdminRouteContext): Promise<boolean> {
@@ -90,120 +92,37 @@ export async function handleAdminExtensionsPromptsRoutes(ctx: AdminRouteContext)
       throw badRequest('MCP connectors belong in Connectors & CUA, not Plugins Marketplace');
     }
 
+    if (!isCustom && (BUILTIN_PLUGIN_MAP.has(pluginId) || pluginId === 'cua-driver')) {
+      const config =
+        body.config && typeof body.config === 'object' && !Array.isArray(body.config)
+          ? (body.config as Record<string, unknown>)
+          : undefined;
+      const installed = getPluginEngine(deps.db, { bus: deps.bus }).installPlugin({ pluginId, config });
+      sendJson(res, 200, { ok: true, id: installed.id, manifest: installed.manifest, plugin: installed });
+      return true;
+    }
+
     const catEntry = ADMIN_BUILTIN_PLUGIN_CATALOG.find((c) => c.id === pluginId);
-    const nameObj = rawManifest.name && typeof rawManifest.name === 'object' ? (rawManifest.name as Record<string, unknown>) : null;
-    const descObj =
-      rawManifest.description && typeof rawManifest.description === 'object'
-        ? (rawManifest.description as Record<string, unknown>)
-        : null;
-    const pluginName =
-      typeof rawManifest.name === 'string'
-        ? rawManifest.name.trim()
-        : nameObj
-          ? String(nameObj.zh ?? nameObj.en ?? pluginId)
-          : catEntry
-            ? catEntry.name.zh
-            : pluginId;
-    const pluginDesc =
-      typeof rawManifest.description === 'string'
-        ? rawManifest.description.trim()
-        : descObj
-          ? String(descObj.zh ?? descObj.en ?? '')
-          : catEntry
-            ? catEntry.description.zh
-            : 'Custom RokBot plugin';
-    const version = typeof rawManifest.version === 'string' && rawManifest.version.trim() ? rawManifest.version.trim() : '1.0.0';
-    const category =
-      typeof rawManifest.category === 'string' && rawManifest.category.trim()
-        ? rawManifest.category.trim()
-        : catEntry?.category ?? 'ui';
-    const icon = typeof rawManifest.icon === 'string' && rawManifest.icon.trim() ? rawManifest.icon.trim() : catEntry?.icon ?? 'puzzle';
-
-    const sanitizedManifest: Record<string, unknown> = { ...rawManifest, id: pluginId };
-    if (sanitizedManifest.ui && typeof sanitizedManifest.ui === 'object' && !Array.isArray(sanitizedManifest.ui)) {
-      const uiObj = { ...(sanitizedManifest.ui as Record<string, unknown>) };
-      if (typeof uiObj.panelHtml === 'string') {
-        uiObj.panelHtml = sanitizePluginHtml(uiObj.panelHtml);
-      }
-      sanitizedManifest.ui = uiObj;
-    }
-
-    const uiRaw = sanitizedManifest.ui as Record<string, unknown> | undefined;
-    const hasUi = Boolean(uiRaw && (uiRaw.slots || uiRaw.themeTokens || uiRaw.panelHtml));
-    const caps: string[] = [];
-    if (uiRaw?.slots && Array.isArray(uiRaw.slots)) caps.push('ui-slots');
-    if (uiRaw?.themeTokens) caps.push('theme-tokens');
-    if (Array.isArray(sanitizedManifest.tools) && sanitizedManifest.tools.length > 0) caps.push('tools');
-    if (Array.isArray(sanitizedManifest.slashCommands) && sanitizedManifest.slashCommands.length > 0) {
-      caps.push('slash-commands');
-    }
-
-    const now = Date.now();
-    const cols = getPluginTableColumns(deps);
-    if (cols.has('manifest_json') && cols.has('source')) {
-      deps.db.db
-        .prepare(
-          `INSERT INTO plugins (id, machine_id, name, description, icon, category, version, removable, enabled, available, running, has_ui, ui_json, capabilities_json, manifest_json, source, created_at_ms, updated_at_ms)
-           VALUES (?, 'local', ?, ?, ?, ?, ?, 1, 1, 1, 1, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(id) DO UPDATE SET
-             name = excluded.name,
-             description = excluded.description,
-             category = excluded.category,
-             version = excluded.version,
-             enabled = 1,
-             has_ui = excluded.has_ui,
-             ui_json = excluded.ui_json,
-             capabilities_json = excluded.capabilities_json,
-             manifest_json = excluded.manifest_json,
-             source = excluded.source,
-             updated_at_ms = excluded.updated_at_ms`,
-        )
-        .run(
-          pluginId,
-          pluginName,
-          pluginDesc,
-          icon,
-          category,
-          version,
-          hasUi ? 1 : 0,
-          uiRaw ? JSON.stringify(uiRaw) : null,
-          JSON.stringify(caps),
-          JSON.stringify(sanitizedManifest),
-          isCustom ? 'custom' : 'marketplace',
-          now,
-          now,
-        );
-    } else {
-      deps.db.db
-        .prepare(
-          `INSERT INTO plugins (id, machine_id, name, description, icon, category, version, removable, enabled, available, running, has_ui, ui_json, capabilities_json, created_at_ms)
-           VALUES (?, 'local', ?, ?, ?, ?, ?, 1, 1, 1, 1, ?, ?, ?, ?)
-           ON CONFLICT(id) DO UPDATE SET
-             name = excluded.name,
-             description = excluded.description,
-             category = excluded.category,
-             version = excluded.version,
-             enabled = 1,
-             has_ui = excluded.has_ui,
-             ui_json = excluded.ui_json,
-             capabilities_json = excluded.capabilities_json`,
-        )
-        .run(
-          pluginId,
-          pluginName,
-          pluginDesc,
-          icon,
-          category,
-          version,
-          hasUi ? 1 : 0,
-          uiRaw ? JSON.stringify(uiRaw) : null,
-          JSON.stringify(caps),
-          now,
-        );
-    }
-
-    deps.bus.publishPluginEvent({ ok: true, installed: pluginId });
-    sendJson(res, 200, { ok: true, id: pluginId, manifest: sanitizedManifest });
+    const normalizedManifest: Record<string, unknown> = {
+      ...rawManifest,
+      id: pluginId,
+      ...(rawManifest.name === undefined && catEntry ? { name: catEntry.name } : {}),
+      ...(rawManifest.description === undefined && catEntry ? { description: catEntry.description } : {}),
+      ...(rawManifest.category === undefined && catEntry ? { category: catEntry.category } : {}),
+      ...(rawManifest.icon === undefined && catEntry ? { icon: catEntry.icon } : {}),
+    };
+    const config =
+      body.config && typeof body.config === 'object' && !Array.isArray(body.config)
+        ? (body.config as Record<string, unknown>)
+        : undefined;
+    const engine = getPluginEngine(deps.db, { bus: deps.bus });
+    const installed = engine.createCustomPlugin({
+      manifest: normalizedManifest,
+      config,
+      enabled: body.enabled !== false,
+      allowBuiltinId: isCustom && BUILTIN_PLUGIN_MAP.has(pluginId),
+    });
+    sendJson(res, 200, { ok: true, id: installed.id, manifest: installed.manifest, plugin: installed });
     return true;
   }
 
@@ -211,11 +130,8 @@ export async function handleAdminExtensionsPromptsRoutes(ctx: AdminRouteContext)
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const pluginId = String(body.pluginId ?? '').trim();
     if (!pluginId) throw badRequest('pluginId is required');
-    const enabled = body.enabled ? 1 : 0;
-    const upd = deps.db.db.prepare('UPDATE plugins SET enabled = ? WHERE id = ?').run(enabled, pluginId);
-    if (upd.changes === 0) throw notFound(`plugin not found: ${pluginId}`);
-    deps.bus.publishPluginEvent({ ok: true, toggled: pluginId, enabled: Boolean(enabled) });
-    sendJson(res, 200, { ok: true, id: pluginId, enabled: Boolean(enabled) });
+    const updated = getPluginEngine(deps.db, { bus: deps.bus }).togglePlugin(pluginId, Boolean(body.enabled));
+    sendJson(res, 200, { ok: true, id: updated.id, enabled: updated.enabled, plugin: updated });
     return true;
   }
 
@@ -223,9 +139,8 @@ export async function handleAdminExtensionsPromptsRoutes(ctx: AdminRouteContext)
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const pluginId = String(body.pluginId ?? '').trim();
     if (!pluginId) throw badRequest('pluginId is required');
-    deps.db.db.prepare('DELETE FROM plugins WHERE id = ? AND removable = 1').run(pluginId);
-    deps.bus.publishPluginEvent({ ok: true, uninstalled: pluginId });
-    sendJson(res, 200, { ok: true, id: pluginId });
+    const result = getPluginEngine(deps.db, { bus: deps.bus }).uninstallPlugin(pluginId);
+    sendJson(res, 200, { ok: true, id: pluginId, ...result });
     return true;
   }
 

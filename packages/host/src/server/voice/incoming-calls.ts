@@ -303,6 +303,7 @@ export class IncomingVoiceCalls {
             turns: [],
             summary: cur.reason ? `Missed call — ${cur.reason}` : 'Missed voice call',
             ending: 'missed',
+            authoritativeCallId: true,
           });
         }
       } catch {
@@ -345,6 +346,7 @@ export class IncomingVoiceCalls {
           turns: [],
           summary: call.reason ? `Declined call — ${call.reason}` : 'Declined voice call',
           ending: 'declined',
+          authoritativeCallId: true,
         });
       }
     } catch {

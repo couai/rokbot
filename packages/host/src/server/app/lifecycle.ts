@@ -225,6 +225,7 @@ export class HostLifecycle {
     this.services.agyRuntime.tailcatForwarder.closeAll();
     await this.services.workbenchRuntime.localProxy?.stop();
     await this.services.agyRuntime.localProxy.stop();
+    await kernel.acpRunner.shutdown().catch(() => {});
     await kernel.stopAll();
     bus.closeAll();
     this.services.voice.closeAll();

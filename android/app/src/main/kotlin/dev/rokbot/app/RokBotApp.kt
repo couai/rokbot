@@ -1,6 +1,7 @@
 package dev.rokbot.app
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -13,6 +14,10 @@ import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
+import dev.rokbot.app.ui.chat.clearLinkPreviewCaches
+import dev.rokbot.app.ui.chat.clearVideoPosterMemoryCache
+import dev.rokbot.app.ui.components.clearAvatarDataUriByteCache
+import dev.rokbot.nativeapp.UiChrome
 import okio.Path.Companion.toOkioPath
 import java.io.File
 import dev.rokbot.app.data.local.LocalCacheDb
@@ -172,6 +177,37 @@ class RokBotApp : Application(), SingletonImageLoader.Factory {
                 add(OkHttpNetworkFetcherFactory(callFactory = { authClient }))
             }
             .build()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+        ) {
+            clearMemoryCaches(trimAll = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL || level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        clearMemoryCaches(trimAll = true)
+    }
+
+    private fun clearMemoryCaches(trimAll: Boolean) {
+        runCatching {
+            val mem = SingletonImageLoader.get(this).memoryCache
+            if (trimAll) {
+                mem?.clear()
+            } else if (mem != null) {
+                mem.trimToSize(mem.maxSize / 2)
+            }
+        }
+        runCatching { UiChrome.clearAvatarCache() }
+        runCatching { clearAvatarDataUriByteCache() }
+        runCatching { clearLinkPreviewCaches() }
+        runCatching { clearVideoPosterMemoryCache() }
     }
 
     companion object {

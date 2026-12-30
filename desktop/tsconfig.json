@@ -13,6 +13,7 @@
     "allowImportingTsExtensions": false,
     "baseUrl": ".",
     "paths": {
+      "@rokbot/protocol/acp": ["../packages/protocol/src/acp/connection.ts"],
       "@rokbot/protocol": ["../packages/protocol/src/index.ts"]
     }
   },

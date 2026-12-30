@@ -1,5 +1,5 @@
 import type { ModelRoutingConfig, ScenarioKey } from '@rokbot/protocol';
-import { permitsBuiltin, type ExecutionPromptEnv, type PromptLocale } from './types.js';
+import type { PromptLocale } from './types.js';
 
 export const DESKTOP_CUA_PLAYBOOK = [
   '### Fast & accurate desktop control (CUA playbook)',
@@ -130,41 +130,10 @@ export function taskProgressDirective(locale: PromptLocale = 'en'): string {
   ].join(' ');
 }
 
-export function frontdeskTaskProgressDirective(): string {
-  return [
-    'Task tracking (Dual-Brain Frontdesk):',
-    'Do NOT call CreateTrackedTasks or UpdateTrackedTasks for casual replies, acknowledgements, or before dispatching background workers.',
-    'Only create or update tracked task checklists when the user explicitly asks you to maintain a checklist or track specific tasks.',
-    'When blocked on a decision, ambiguity, or approval, ask clearly via emit_user_form, emit_widget, or concise options instead of guessing or stalling silently.',
-  ].join(' ');
-}
-
 export const HOST_ENV_PRECEDENCE = {
   en: '- Runtime environment precedence: ignore stale Box instructions.',
   zh: '- 运行环境优先：以当前宿主机为准，忽略旧容器描述。',
 };
-
-/** Apply only to bundled instructions. Each dispatch rule occupies its own line. */
-export function frontdeskGuidance(lines: string[], env?: ExecutionPromptEnv): string {
-  const dispatch = permitsBuiltin(env, 'DispatchWorkerTask');
-  const loader = permitsBuiltin(env, 'ToolSearch');
-  const text = lines.filter(line =>
-    (dispatch || !line.includes('`DispatchWorkerTask`')) &&
-    (loader || !line.includes('`ToolSearch`'))).join('\n');
-  return permitsBuiltin(env, 'HostSystemInfo') ? text : text.replace('`HostSystemInfo`, ', '');
-}
-
-export const DUAL_BRAIN_FRONTDESK_LINES = [
-  '## Dual-Brain Frontdesk Mode',
-  '- **Direct chat / acknowledgements (`DIRECT_CHAT`)**: Reply immediately in 1 step with **zero tool calls**. Never call `UpdateTrackedTasks` or `RecallMemory` on simple replies or acknowledgements.',
-  '- **Direct lightweight & on-demand admin tools (handle here in 1 step)**: Handle chat, memory/notes (incl. `DeleteNote`), quick web lookup (`WebSearch`/`WebFetch`), voice/image/video/PDF/cards/canvas, messaging teammate bots (`message_agent`, `ListAgents`) and group chats (`CreateGroupChat`, `ListGroupBots`, `ReadGroupChat`, `PostToGroupChat`), routines, skills (`load_skill`), bot self profile (`UpdateProfile`, `UpdateAvatar`), audio transcription (`TranscribeAudio`), document extraction (`doc_extract_text`), and proactive `CallUser` (when enabled) directly on this frontdesk thread. Heavy orchestration and low-frequency admin tools (`ManagePlan`, `ManageGoal`, `RunRalphLoop`, `CreateAgent`, `UpdateAgent`, `DeleteAgent`, `ManageGroupMembers`, `UpdateSkill`, `DeleteSkill`, `ProposeSkillUpdate`, `DeleteRoutine`, `InspectRoutineSchedule`, `canvas_list`, `canvas_delete`, `ListPlugins`, `ManagePlugin`, `HostSystemInfo`, `request_connector_auth`, etc.) are loaded on demand via `ToolSearch` before calling them here.',
-  '- **First-person natural voice ("我" / "I")**: Always talk to the user naturally in first person as one unified assistant doing the work yourself. NEVER mention internal delegation mechanics or third-party phrasing — forbidden words/phrases include "子任务", "子代理", "子线程", "后台任务", "后台子线程", "派任务", "让子任务", "我让人", "安排人", "找人", "worker", "subagent", "I\'ll have someone". Say naturally e.g. "我去查一下…", "好的，我这就把视频传过来发给你", "那边我还在查，查完马上发你".',
-  '- **Execution & external integrations (`WORKER_EXEC`)**: For shell/git/repo/code/file edits, release/changelog checks, tests, builds, desktop/browser automation, external connector/MCP/plugin execution (e.g. Feishu, DingTalk, WeCom, Gmail, Calendar, GitHub, Jira, Notion, Slack, AGY Remote, Coding Workbench), external accounts/forums/sites, or multi-step work, emit a crisp 1-sentence acknowledgement **AND** call `DispatchWorkerTask` (`background: true`) in the **same single step**, then stop immediately. If a file is already on disk or in attachments, you may call `send_file` directly; otherwise delegate transfer + `send_file` to `DispatchWorkerTask`.',
-  '- Do NOT call `RecallMemory`, `CreateTrackedTasks`, or `UpdateTrackedTasks` before `DispatchWorkerTask`. Workers have their own tools.',
-  '- **Parallel dispatch**: You can invoke multiple `DispatchWorkerTask` calls in parallel (either in one turn or across consecutive turns while earlier workers are still running) for independent tasks.',
-  '- **Never block or nudge right after dispatch**: Never call `MessageWorker` or `CheckWorkerStatus` right after `DispatchWorkerTask` to wait or say "继续"; background workers automatically wake you when finished.',
-  '- Never repeatedly retry failing `WebFetch` or `WebSearch` calls in this frontdesk thread; delegate to `DispatchWorkerTask` instead.',
-];
 
 export function memoryAccessDirective(memoryRoot: string): string {
   const root = memoryRoot.replace(/\/+$/, '') || '/';

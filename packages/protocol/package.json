@@ -18,6 +18,10 @@
     "./fixtures": {
       "types": "./dist/fixtures/index.d.ts",
       "import": "./dist/fixtures/index.js"
+    },
+    "./acp": {
+      "types": "./dist/acp/connection.d.ts",
+      "import": "./dist/acp/connection.js"
     }
   },
   "files": [
@@ -32,6 +36,7 @@
     "zod": "^4.0.0"
   },
   "devDependencies": {
+    "@types/node": "^26.6.12",
     "typescript": "^5.8.2",
     "vitest": "^3.1.1"
   }

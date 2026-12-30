@@ -1,10 +1,14 @@
+import path from 'node:path';
 import type { FetchLike } from '../../kernel/providers/types.js';
 import { fetchWithTransientRetry } from '../../util/fetch-retry.js';
+import { resolveMediaProviderId } from '../media-provider-registry.js';
 import { readVoiceConfig, type ExternalOAuthResolver, type VoiceFileConfig } from './config.js';
 import {
   extractJsonAudioPayload,
   normalizeAudioMimeType,
+  streamRawAudioResponse,
   streamTtsResponseToChunks,
+  validateTtsAudioPayload,
   type VoiceTtsStreamChunk,
 } from './tts-audio.js';
 import {
@@ -15,15 +19,18 @@ import {
 } from './tts-request.js';
 
 const providerStreamFormatCache = new Map<string, TtsStreamFormat>();
+const UNHEALTHY_TTS_COOLDOWN_MS = 45_000;
+const unhealthyTtsUntil = new Map<string, number>();
 
 export function clearTtsStreamFormatCache(): void {
   providerStreamFormatCache.clear();
+  unhealthyTtsUntil.clear();
 }
 
 function getPreferredStreamFormats(params: ResolvedTtsRequestParams): TtsStreamFormat[] {
   if (params.isVolcengine) return ['pcm'];
-  if (params.isElevenLabs) return ['mp3'];
   const cached = providerStreamFormatCache.get(params.providerKey);
+  if (params.isElevenLabs) return cached === 'mp3' ? ['mp3'] : ['pcm', 'mp3'];
   if (params.isOpenRouterTts) {
     const allowed: TtsStreamFormat[] = params.isOpenRouterFish ? ['mp3', 'pcm'] : ['mp3', 'pcm', 'wav'];
     if (cached && allowed.includes(cached)) {
@@ -70,6 +77,8 @@ export async function synthesizeSpeechDirect(
       const json = await resp.json().catch(() => null);
       const extracted = extractJsonAudioPayload(json);
       if (extracted?.kind === 'buffer') {
+        const bufErr = validateTtsAudioPayload(extracted.buffer, extracted.contentType);
+        if (bufErr) return { ok: false, error: bufErr };
         return {
           ok: true,
           buffer: extracted.buffer,
@@ -90,7 +99,8 @@ export async function synthesizeSpeechDirect(
         }
         const dlBuf = Buffer.from(await audioResp.arrayBuffer());
         const dlCt = (audioResp.headers.get('content-type') ?? '').toLowerCase();
-        if (dlBuf.length === 0) return { ok: false, error: 'TTS downloaded audio is empty' };
+        const dlErr = validateTtsAudioPayload(dlBuf, dlCt);
+        if (dlErr) return { ok: false, error: dlErr };
         return {
           ok: true,
           buffer: dlBuf,
@@ -102,11 +112,9 @@ export async function synthesizeSpeechDirect(
       return { ok: false, error: `TTS returned non-audio JSON response: ${JSON.stringify(json ?? {}).slice(0, 160)}` };
     }
     const buf = Buffer.from(await resp.arrayBuffer());
-    if (buf.length === 0) {
-      return { ok: false, error: 'TTS returned empty audio buffer' };
-    }
-    if (rawCt.includes('text/')) {
-      return { ok: false, error: `TTS returned non-audio response (${rawCt}): ${buf.toString('utf8').slice(0, 160)}` };
+    const bufErr = validateTtsAudioPayload(buf, rawCt);
+    if (bufErr) {
+      return { ok: false, error: bufErr };
     }
     const effectiveCt = audioMediaHeader || rawCt;
     const contentType = normalizeAudioMimeType(effectiveCt, 'audio/mpeg');
@@ -128,7 +136,7 @@ export async function* synthesizeSpeechStreamDirect(
     dataDir?: string;
   },
 ): AsyncGenerator<VoiceTtsStreamChunk> {
-  const resolved = await resolveTtsRequestParams(cfg, opts);
+  const resolved = await resolveTtsRequestParams(cfg, { ...opts, stream: true });
   if (!resolved.ok) {
     throw new Error(resolved.error);
   }
@@ -138,7 +146,11 @@ export async function* synthesizeSpeechStreamDirect(
   let resp: Response | null = null;
   let chosenFormat: TtsStreamFormat = formats[0]!;
   let lastError = 'TTS failed';
-  const fallbackStatuses = params.isOpenRouterTts ? [400, 404, 415, 422] : [400, 415, 422];
+  const fallbackStatuses = params.isElevenLabs
+    ? [400, 403, 415, 422]
+    : params.isOpenRouterTts
+      ? [400, 404, 415, 422]
+      : [400, 415, 422];
   const fallbackSampleRate = params.isOpenRouterFish ? 44_100 : undefined;
 
   for (let i = 0; i < formats.length; i++) {
@@ -179,7 +191,7 @@ export async function* synthesizeSpeechStreamDirect(
         signal: params.signal,
         fallbackSampleRate,
         onDetectedMp3: () => {
-          if (!params.isElevenLabs) providerStreamFormatCache.set(params.providerKey, 'mp3');
+          if (chosenFormat !== 'mp3') providerStreamFormatCache.set(params.providerKey, 'mp3');
         },
       });
       return;
@@ -200,7 +212,7 @@ export async function* synthesizeSpeechStreamDirect(
       signal: params.signal,
       fallbackSampleRate,
       onDetectedMp3: () => {
-        if (!params.isElevenLabs) providerStreamFormatCache.set(params.providerKey, 'mp3');
+        if (chosenFormat !== 'mp3') providerStreamFormatCache.set(params.providerKey, 'mp3');
       },
     });
     return;
@@ -210,11 +222,128 @@ export async function* synthesizeSpeechStreamDirect(
     signal: params.signal,
     fallbackSampleRate,
     onDetectedMp3: () => {
-      if (!params.isElevenLabs && chosenFormat !== 'mp3') {
+      if (chosenFormat !== 'mp3') {
         providerStreamFormatCache.set(params.providerKey, 'mp3');
       }
     },
   });
+}
+
+export async function* synthesizeSpeechRawStreamDirect(
+  cfg: VoiceFileConfig,
+  opts: {
+    text: string;
+    voice?: string;
+    speed?: number;
+    signal?: AbortSignal;
+    fetchImpl?: FetchLike;
+    resolveOAuthToken?: ExternalOAuthResolver;
+    dataDir?: string;
+  },
+): AsyncGenerator<{ data: Buffer; contentType: string }> {
+  const resolved = await resolveTtsRequestParams(cfg, { ...opts, stream: true });
+  if (!resolved.ok) {
+    throw new Error(resolved.error);
+  }
+  const params = resolved.params;
+  const { resp, detail } = await fetchTtsWithSmartFallback(params, 'mp3');
+  if (!resp.ok) {
+    throw new Error(detail ? `TTS HTTP ${resp.status}: ${detail}` : `TTS HTTP ${resp.status}`);
+  }
+
+  const rawCt = (resp.headers.get('content-type') ?? '').toLowerCase();
+  if (rawCt.includes('application/json')) {
+    const json = await resp.json().catch(() => null);
+    const extracted = extractJsonAudioPayload(json);
+    if (extracted?.kind === 'buffer') {
+      const err = validateTtsAudioPayload(extracted.buffer, extracted.contentType);
+      if (err) throw new Error(err);
+      yield { data: extracted.buffer, contentType: extracted.contentType };
+      return;
+    }
+    if (extracted?.kind !== 'url') {
+      throw new Error(`TTS returned non-audio JSON response: ${JSON.stringify(json ?? {}).slice(0, 160)}`);
+    }
+    const audioResp = await fetchWithTransientRetry(
+      params.fetchFn,
+      extracted.url,
+      { method: 'GET', signal: params.signal },
+      { delaysMs: [350, 1000], signal: params.signal, retryOn5xx: true },
+    );
+    if (!audioResp.ok) {
+      throw new Error(`Failed to download TTS audio URL (HTTP ${audioResp.status})`);
+    }
+    yield* streamRawAudioResponse(audioResp, { signal: params.signal, fallbackContentType: 'audio/mpeg' });
+    return;
+  }
+
+  yield* streamRawAudioResponse(resp, { signal: params.signal, fallbackContentType: 'audio/mpeg' });
+}
+
+export async function* synthesizeSpeechRawStreamFromConfig(
+  dataDir: string,
+  opts: {
+    text: string;
+    voice?: string;
+    speed?: number;
+    signal?: AbortSignal;
+    fetchImpl?: FetchLike;
+    onError?: (err: string) => void;
+  },
+): AsyncGenerator<{ data: Buffer; contentType: string }> {
+  const cfg = readVoiceConfig(dataDir);
+  if (!cfg || cfg.tts?.enabled === false) {
+    return;
+  }
+  const candidates: Array<NonNullable<VoiceFileConfig['tts']>> = [];
+  if (cfg.tts && cfg.tts.endpoint?.trim()) {
+    candidates.push(cfg.tts);
+  }
+  if (Array.isArray(cfg.ttsFallbacks)) {
+    for (const fb of cfg.ttsFallbacks) {
+      if (fb && fb.enabled !== false && fb.endpoint?.trim()) {
+        candidates.push(fb);
+      }
+    }
+  }
+  if (candidates.length === 0) {
+    return;
+  }
+
+  let lastError = 'TTS failed';
+  for (const ttsEntry of candidates) {
+    const candidateCfg: VoiceFileConfig = {
+      version: cfg.version,
+      enabled: cfg.enabled,
+      tts: ttsEntry,
+      selection: cfg.selection,
+    };
+    let yieldedAny = false;
+    try {
+      for await (const chunk of synthesizeSpeechRawStreamDirect(candidateCfg, { ...opts, dataDir })) {
+        yieldedAny = true;
+        yield chunk;
+      }
+      if (yieldedAny) return;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      if (opts.signal?.aborted) {
+        throw err;
+      }
+      if (yieldedAny) {
+        opts.onError?.(lastError);
+        throw err;
+      }
+    }
+  }
+  if (!opts.signal?.aborted) {
+    opts.onError?.(lastError);
+    if (process.env.VITEST !== 'true') {
+      // eslint-disable-next-line no-console
+      console.error('[rokbot-voice] Raw streaming TTS failed:', lastError);
+    }
+  }
+  throw new Error(lastError);
 }
 
 export async function* synthesizeSpeechStreamFromConfig(
@@ -295,7 +424,7 @@ export async function synthesizeSpeechFromConfigWithResult(
   },
 ): Promise<
   | { ok: true; buffer: Buffer; contentType: string; voice: string; model: string; isFallback: false }
-  | { ok: false; configured: boolean; error: string }
+  | { ok: false; configured: boolean; error: string; status?: number }
 > {
   const cfg = readVoiceConfig(dataDir);
   if (!cfg || cfg.tts?.enabled === false) {
@@ -315,9 +444,46 @@ export async function synthesizeSpeechFromConfigWithResult(
   if (candidates.length === 0) {
     return { ok: false, configured: false, error: 'TTS endpoint is not configured' };
   }
+  const now = Date.now();
+  const resolvedProviderId = (entry: NonNullable<VoiceFileConfig['tts']>) =>
+    /openrouter\.ai/i.test(entry.endpoint || '')
+      ? 'openrouter'
+      : resolveMediaProviderId(entry.provider, entry.endpoint) || 'openai';
+  const entryCooldownKey = (entry: NonNullable<VoiceFileConfig['tts']>) =>
+    `${path.resolve(dataDir)}|${resolvedProviderId(entry)}|${entry.endpoint ?? ''}|${entry.model ?? ''}|${entry.oauthAccountId ?? ''}`;
+  const isAvailabilityFailure = (status: number | undefined) =>
+    status === undefined || status === 408 || status === 429 || status >= 500;
+  const useLiveCooldown = !opts.fetchImpl && candidates.length > 1;
+  let healthyCount = candidates.length;
+  const orderedCandidates = useLiveCooldown
+    ? (() => {
+        const healthy = candidates.filter((entry) => (unhealthyTtsUntil.get(entryCooldownKey(entry)) ?? 0) <= now);
+        const cooled = candidates.filter((entry) => (unhealthyTtsUntil.get(entryCooldownKey(entry)) ?? 0) > now);
+        healthyCount = healthy.length;
+        return healthyCount > 0 ? [...healthy, ...cooled] : candidates;
+      })()
+    : candidates;
   let lastError = 'TTS failed';
+  let lastStatus: number | undefined;
   let lastProviderLabel = '';
-  for (const ttsEntry of candidates) {
+  for (let idx = 0; idx < orderedCandidates.length; idx++) {
+    const rawEntry = orderedCandidates[idx]!;
+    // Apply the short 10s cap only when another healthy candidate follows, when retrying a cooled entry, or when all are cooled with more remaining.
+    // Never shorten the last healthy candidate's configured timeout (e.g. promoted fallback B during A's cooldown).
+    const shouldCapTimeout =
+      !opts.fetchImpl &&
+      (healthyCount > 0
+        ? idx < healthyCount - 1 || idx >= healthyCount
+        : idx < orderedCandidates.length - 1);
+    const ttsEntry = shouldCapTimeout
+      ? {
+          ...rawEntry,
+          timeoutMs:
+            typeof rawEntry.timeoutMs === 'number' && rawEntry.timeoutMs >= 1000
+              ? Math.min(rawEntry.timeoutMs, 10_000)
+              : 10_000,
+        }
+      : rawEntry;
     lastProviderLabel = ttsEntry.provider || ttsEntry.endpoint || '';
     const candidateCfg: VoiceFileConfig = {
       version: cfg.version,
@@ -326,7 +492,9 @@ export async function synthesizeSpeechFromConfigWithResult(
       selection: cfg.selection,
     };
     const result = await synthesizeSpeechDirect(candidateCfg, { ...opts, dataDir });
+    const cKey = entryCooldownKey(rawEntry);
     if (result.ok) {
+      unhealthyTtsUntil.delete(cKey);
       return {
         ok: true,
         buffer: result.buffer,
@@ -336,7 +504,15 @@ export async function synthesizeSpeechFromConfigWithResult(
         isFallback: false,
       };
     }
+    if (useLiveCooldown && !opts.signal?.aborted && isAvailabilityFailure(result.status)) {
+      if (unhealthyTtsUntil.size >= 64) {
+        const oldestKey = unhealthyTtsUntil.keys().next().value;
+        if (oldestKey !== undefined) unhealthyTtsUntil.delete(oldestKey);
+      }
+      unhealthyTtsUntil.set(cKey, Date.now() + UNHEALTHY_TTS_COOLDOWN_MS);
+    }
     lastError = result.error;
+    lastStatus = result.status;
     if (opts.signal?.aborted) break;
   }
   if (!opts.signal?.aborted) {
@@ -346,7 +522,7 @@ export async function synthesizeSpeechFromConfigWithResult(
       console.error('[rokbot-voice] TTS failed:', lastProviderLabel ? `(${lastProviderLabel}) ${lastError}` : lastError);
     }
   }
-  return { ok: false, configured: true, error: lastError };
+  return { ok: false, configured: true, error: lastError, ...(lastStatus !== undefined ? { status: lastStatus } : {}) };
 }
 
 export async function synthesizeSpeechFromConfig(

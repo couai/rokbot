@@ -67,6 +67,32 @@ export function createSupplementalTables(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_subagent_sessions_parent ON subagent_sessions(parent_agent_id, started_at_ms DESC);
     CREATE INDEX IF NOT EXISTS idx_subagent_sessions_conv ON subagent_sessions(conversation_agent_id, started_at_ms DESC);
 
+    CREATE TABLE IF NOT EXISTS acp_runs (
+      id TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL,
+      conversation_agent_id TEXT NOT NULL,
+      owner_user_id TEXT NOT NULL,
+      profile_id TEXT NOT NULL,
+      session_id TEXT,
+      cwd TEXT NOT NULL,
+      prompt TEXT NOT NULL,
+      status TEXT NOT NULL,
+      mode TEXT,
+      model TEXT,
+      stop_reason TEXT,
+      result_text TEXT,
+      thought_text TEXT,
+      plan_json TEXT,
+      tool_calls_json TEXT NOT NULL DEFAULT '[]',
+      usage_json TEXT,
+      error TEXT,
+      started_at_ms INTEGER NOT NULL,
+      ended_at_ms INTEGER,
+      updated_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_acp_runs_agent ON acp_runs(agent_id, started_at_ms DESC);
+    CREATE INDEX IF NOT EXISTS idx_acp_runs_conv ON acp_runs(conversation_agent_id, started_at_ms DESC);
+
     CREATE TABLE IF NOT EXISTS team_tasks (
       id TEXT PRIMARY KEY,
       conversation_agent_id TEXT NOT NULL,

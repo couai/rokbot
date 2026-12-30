@@ -61,13 +61,50 @@ export class GroupTurns {
     if (!meta.explicit && meta.members.length > 0 && !this.deps.isDemoLlmMode()) {
       const gate = await this.deps.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null);
       if (gate && gate.provider.kind !== 'openai-moderation') {
-        const recentEntries = this.deps.db.getTranscriptTail(group.id, undefined, 6).entries;
-        const recentContext = recentEntries
-          .filter((e) => e.kind === 'message' || e.kind === 'send-message')
+        const recentContext = this.deps.db
+          .getTranscriptTail(group.id, undefined, 48)
+          .entries.filter(
+            (e) =>
+              !(e as { branched?: boolean }).branched &&
+              (e.kind === 'message' || e.kind === 'send-message' || e.kind === 'user-attachment'),
+          )
+          .slice(-6)
           .map((e) => {
-            const msg = e as { role?: string; content?: string; message?: { content?: string }; author?: { name?: string } };
-            const who = msg.author?.name || msg.role || 'member';
-            return `${who}: ${(msg.content ?? msg.message?.content ?? '').slice(0, 200)}`;
+            const msg = e as {
+              kind?: string;
+              role?: string;
+              content?: unknown;
+              message?: { content?: unknown };
+              author?: { name?: string };
+              caption?: unknown;
+              file_name?: unknown;
+              file_path?: unknown;
+              mime_type?: unknown;
+              attachments?: unknown;
+            };
+            const who = msg.author?.name || msg.role || (msg.kind === 'user-attachment' ? 'user' : 'member');
+            if (msg.kind === 'user-attachment') {
+              const filePath = typeof msg.file_path === 'string' ? msg.file_path : undefined;
+              const fileName = typeof msg.file_name === 'string' ? msg.file_name : undefined;
+              const mimeType = typeof msg.mime_type === 'string' ? msg.mime_type : undefined;
+              const flatName = fileName || (filePath ? filePath.split(/[/\\]/).pop() : undefined) || mimeType;
+              const nestedArr = Array.isArray(msg.attachments) ? msg.attachments : [];
+              const nestedNames = nestedArr
+                .filter((a): a is { fileName?: unknown; mimeType?: unknown } => Boolean(a && typeof a === 'object'))
+                .map((a) => (typeof a.fileName === 'string' && a.fileName) || (typeof a.mimeType === 'string' && a.mimeType) || 'file')
+                .join(', ');
+              const names = nestedNames || flatName || 'attachment';
+              const cap = typeof msg.caption === 'string' ? msg.caption.trim() : '';
+              const txt = typeof msg.content === 'string' ? msg.content.trim() : '';
+              const body = [cap || txt, `[Attachment: ${names}]`].filter(Boolean).join(' ');
+              return `${who}: ${body.slice(0, 200)}`;
+            }
+            const rawText = typeof msg.content === 'string'
+              ? msg.content
+              : typeof msg.message?.content === 'string'
+                ? msg.message.content
+                : '';
+            return `${who}: ${rawText.slice(0, 200)}`;
           })
           .join('\n');
         const arb = await arbitrateUnmentionedGroupSpeakers(gate.provider, {
@@ -186,14 +223,17 @@ export class GroupTurns {
           agg.cacheRead = (agg.cacheRead ?? 0) + (u.cacheRead ?? 0);
           agg.reasoning = (agg.reasoning ?? 0) + (u.reasoning ?? 0);
 
-          // Every post counts: a member may hand over first and add a remark after it.
-          const texts = batchPosts
-            .filter((post) => post.authorId === speaker.id && !isSilentGroupReply(post.text))
-            .map((post) => post.text);
-          if (texts.length === 0) continue;
-          totalPosts += texts.length;
+          // Every post counts: a member may deliver an attachment or hand over and add a remark.
+          const speakerPosts = batchPosts.filter(
+            (post) => post.authorId === speaker.id && (!isSilentGroupReply(post.text) || Boolean(post.hasAttachments)),
+          );
+          if (speakerPosts.length === 0) continue;
+          totalPosts += speakerPosts.length;
 
-          const followUps = this.deps.groupOrchestrator.extractFollowUpMentions(group, speaker.id, texts.join('\n'), hop);
+          const authoredTexts = speakerPosts.map((post) => post.text).filter((t) => !isSilentGroupReply(t));
+          const followUps = authoredTexts.length > 0
+            ? this.deps.groupOrchestrator.extractFollowUpMentions(group, speaker.id, authoredTexts.join('\n'), hop)
+            : [];
           for (const nextSpeaker of followUps) {
             // A member whose turn in this wave is still to come reads the message there.
             if (notStarted.has(nextSpeaker.id)) continue;

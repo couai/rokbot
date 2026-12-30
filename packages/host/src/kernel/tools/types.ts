@@ -1,10 +1,11 @@
+import type { AcpKernelRunner } from '../acp/runner.js';
+import type { AutomationRunContext } from '../scheduler/types.js';
 import { computeToolFingerprint } from '../engine/tool-journal.js';
 import { CUA_TOOL_PREFIX } from './specs.js';
 import path from 'node:path';
 import type { BoxClientLike, BoxManager } from '../../box/client.js';
 import { CUA_DRIVER_TOOLS } from '../../connectors/catalog.js';
 import type { ConnectorsManager } from '../../connectors/manager.js';
-import type { ExecutionMode } from '@rokbot/protocol';
 import type { HostDatabase } from '../../storage/db.js';
 import type { CuaRelay } from '../cua-relay.js';
 import type { BackgroundJobManager, PersistentShellTracker } from '../engine/background-jobs.js';
@@ -18,6 +19,7 @@ import type { WorkflowResult, WorkflowSpec } from '../engine/workflow-engine.js'
 import type { PromptLocale, PromptRole } from '../prompt-assembler.js';
 import type { FetchLike, ToolSpec } from '../providers/types.js';
 import type { AutomationScheduler } from '../scheduler.js';
+import type { LiveAudioBuffer } from '../../server/voice/live-audio-stream.js';
 import type { ToolExecutionResult } from './result.js';
 
 export type { ToolExecutionResult, VisionImageRef } from './result.js';
@@ -89,7 +91,7 @@ export interface AgentMessageDispatchParams {
   dispatchTurn?: boolean;
   /** Where the sender is working; a group when it takes its turn there. */
   conversationAgentId?: string;
-  /** Run the target bot silently via an internal audit-only channel (no target transcript/unread/push). */
+  /** Run the target bot silently while recording private exchange history (`internal-peer`) without polluting target chat bubbles, LLM context, unread state, or push notifications. */
   internal?: boolean;
   /** Wait for completion (including background workers spawned by the target) and return the final result. */
   awaitResult?: boolean;
@@ -126,6 +128,7 @@ export type SendToUserFn = (params: {
   requestId?: string;
   author?: { id: string; name: string; kind: 'agent' };
   replyTo?: string;
+  isHiddenTurn?: boolean;
 }) => { ok: boolean; entryId?: string; suppressedSilent?: boolean; endTurn?: boolean };
 
 export type RunSubagentFn = (params: {
@@ -163,7 +166,9 @@ export type SpawnBackgroundSubagentFn = (params: {
 
 export interface ToolRunnerHooks {
   scheduler?: AutomationScheduler;
+  acpRunner?: AcpKernelRunner;
   sendToUserFn?: SendToUserFn;
+  isDuplicateHiddenReply?: (agentId: string, text: string) => boolean;
   onTranscriptAppended?: (agentId: string, ownerUserId: string, entry: unknown) => void;
   onTranscriptUpdated?: (agentId: string, ownerUserId: string, entry: unknown) => void;
   isDemoLlmMode?: () => boolean;
@@ -263,7 +268,6 @@ export interface ToolRunnerHooks {
   }) => Promise<Record<string, unknown>>;
   toolSpills?: ToolSpillStore;
   backgroundJobs?: BackgroundJobManager;
-  getExecutionMode?: (agentId: string, userId: string) => ExecutionMode;
   shellSessions?: PersistentShellTracker;
   planMode?: PlanModeManager;
   workingState?: WorkingStateProjector;
@@ -429,10 +433,14 @@ export interface ToolExecOpts {
   excludedTools?: ReadonlySet<string>;
   requestId?: string;
   author?: { id: string; name: string; kind: 'agent' };
+  isHiddenTurn?: boolean;
   hostApproved?: boolean;
-  frontdeskOnly?: boolean;
   /** Worker runs inside an isolated git worktree where main-workspace synced attachments are absent. */
   isolatedWorktree?: boolean;
+  /** Metadata for the owning routine run when executing under AutomationScheduler (#628). */
+  automationRun?: AutomationRunContext;
+  /** Set after a routine approval card already expired, preventing re-prompt loops (#628). */
+  approvalExpiredFallback?: boolean;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
@@ -445,6 +453,7 @@ export interface ToolRunnerAccess {
   readonly agentMessageFn?: AgentMessageDispatchFn;
   getHooks(): ToolRunnerHooks;
   readonly pendingVoiceSyntheses: Map<string, { promise: Promise<void>; abort: AbortController }>;
+  readonly liveVoiceMemoStreams: Map<string, { buffer: LiveAudioBuffer; cleanupTimer?: ReturnType<typeof setTimeout> }>;
   getToolsForAgent(agentId: string, opts?: { conversationAgentId?: string; userId?: string; modelSupportsVision?: boolean; proactiveTurn?: boolean }): ToolSpec[];
   isCuaToolName(toolName: string): boolean;
   normalizeCuaAction(toolName: string): string;

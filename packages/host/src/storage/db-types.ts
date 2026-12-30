@@ -1,4 +1,4 @@
-import type { AgentMemoryPolicy, AgentExecutionMode, BotAvatarStyle, ExternalMemoryCustomEndpoints, ExternalMemoryMcpTools, ExternalMemoryProviderKind, ExternalMemoryProviderMode, ExternalMemoryScopePolicy, MemoryCategory, MemoryStatus } from '@rokbot/protocol';
+import type { AgentMemoryPolicy, BotAvatarStyle, ExternalMemoryCustomEndpoints, ExternalMemoryMcpTools, ExternalMemoryProviderKind, ExternalMemoryProviderMode, ExternalMemoryScopePolicy, MemoryCategory, MemoryStatus } from '@rokbot/protocol';
 
 export type UserRole = 'admin' | 'member';
 
@@ -176,7 +176,6 @@ export interface AgentRecord {
   isHiddenFromSidebar: boolean;
   origin: string;
   isGroup: boolean;
-  executionMode?: AgentExecutionMode;
   voice: Record<string, unknown>;
   createdAtMs: number;
   updatedAtMs: number;

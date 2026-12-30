@@ -1,4 +1,6 @@
+import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { HostDatabase } from '../../storage/db.js';
+import { isInternalPeerEntry } from '../../storage/db-helpers.js';
 import type { SubagentRuntime } from '../engine/index.js';
 import { stripThinkTagBlocks } from '../providers/think-tag-filter.js';
 import type { TurnLifecycle } from '../turn-lifecycle.js';
@@ -25,7 +27,7 @@ export function getLatestVisibleNonVoiceReplyPreview(deps: StatusDeps, agentId: 
         const cleaned = stripThinkTagBlocks(raw).replace(/\s+/g, ' ').trim();
         if (cleaned) return cleaned.slice(0, maxChars);
       } else if (e.kind === 'message' && e.role === 'assistant') {
-        if (e.channel === 'voice' || e.voiceCallId) continue;
+        if (e.channel === 'voice' || e.voiceCallId || e.fromAgent || e.toAgent || isInternalPeerEntry(e as TolerantTranscriptEntry)) continue;
         const raw = typeof e.content === 'string' ? e.content : '';
         const cleaned = stripThinkTagBlocks(raw).replace(/\s+/g, ' ').trim();
         if (cleaned) return cleaned.slice(0, maxChars);

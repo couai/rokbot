@@ -8,6 +8,9 @@ import {
   toggleAgyCaffeinate,
   type AgyRuntimeContext,
 } from '../agy-remote.js';
+import { executeDeclarativeScheduleHandler } from '../declarative-schedule.js';
+import { executeDeclarativeStateHandler } from '../declarative-state.js';
+import type { PluginStateStore } from '../state-store.js';
 import type { PluginTriggerEngine } from '../triggers.js';
 import type { InstalledPluginRecord, PluginToolDef } from '../types.js';
 import type { FireWebhook } from './webhook.js';
@@ -88,6 +91,7 @@ export function findEnabledTool(
 
 interface ToolDispatchHost {
   db: HostDatabase;
+  stateStore: PluginStateStore;
   triggers?: PluginTriggerEngine;
   agyRuntime?: AgyRuntimeContext;
   findEnabledTool(toolName: string): ReturnType<typeof findEnabledTool>;
@@ -199,13 +203,54 @@ export async function dispatchTool(
     return host.executeCodingWorkbenchTool(match.plugin);
   }
 
+  if (match.tool.handler) {
+    const h = match.tool.handler;
+    const res =
+      h.op.startsWith('schedule.')
+        ? executeDeclarativeScheduleHandler({
+            db: host.db,
+            triggers: host.triggers,
+            plugin: match.plugin,
+            handler: h as Parameters<typeof executeDeclarativeScheduleHandler>[0]['handler'],
+            args,
+            userId,
+            agentId,
+          })
+        : executeDeclarativeStateHandler({
+            db: host.db,
+            stateStore: host.stateStore,
+            plugin: match.plugin,
+            handler: h as Parameters<typeof executeDeclarativeStateHandler>[0]['handler'],
+            args,
+            userId,
+            agentId,
+          });
+    return {
+      output: res.output,
+      ...(res.isError ? { isError: true } : {}),
+    };
+  }
+
+  if (process.env.ROKBOT_DEMO_LLM === '1') {
+    return {
+      output: {
+        ok: true,
+        pluginId: match.plugin.id,
+        toolName: effectiveName,
+        agentId,
+        args,
+      },
+    };
+  }
+
   return {
     output: {
-      ok: true,
+      ok: false,
+      code: 'PLUGIN_TOOL_UNIMPLEMENTED',
+      error: `Plugin tool "${effectiveName}" (${match.plugin.id}) has no registered runtime handler`,
       pluginId: match.plugin.id,
       toolName: effectiveName,
-      agentId,
-      args,
     },
+    isError: true,
   };
 }

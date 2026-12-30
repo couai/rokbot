@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { HostLocalBoxClient } from '../../box/host-local-box.js';
 import { compileCanvasTsx } from '../../server/canvas-compiler.js';
-import { extractDocumentText } from '../../util/doc-extract.js';
+import { extractDocumentText, isBoxVisionImageExtension, isRichDocumentExtension } from '../../util/doc-extract.js';
 import { uuid } from '../../util/ids.js';
 import { makeDemoPng } from '../../util/png.js';
 import { buildRokBotAppUiDirective, isBuiltinRokBotAppUiSkillRef, ROKBOT_APP_UI_SKILL_ID, type PromptLocale, type PromptRole } from '../prompt-assembler.js';
@@ -209,7 +209,7 @@ export async function execContentSubagentsTool(
     const classifyKind = (fileName: string, mimeType: string): 'audio' | 'image' | 'video' | 'document' => {
       const m = mimeType.toLowerCase();
       const ext = path.extname(fileName).toLowerCase();
-      if (m.startsWith('audio/') || ['.mp3', '.wav', '.m4a', '.ogg', '.opus', '.webm', '.aac', '.flac'].includes(ext)) {
+      if (m.startsWith('audio/') || ['.mp3', '.wav', '.m4a', '.ogg', '.opus', '.webm', '.weba', '.aac', '.flac', '.3gp', '.amr'].includes(ext)) {
         return 'audio';
       }
       if (m.startsWith('image/') || ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic', '.avif'].includes(ext)) {
@@ -350,7 +350,7 @@ export async function execContentSubagentsTool(
     }
     const hasSynced = items.some((it) => it.workspaceSynced);
     let usageHint: string | undefined;
-    if (hasSynced && !opts?.frontdeskOnly) {
+    if (hasSynced) {
       try {
         const offered = new Set(
           runner
@@ -363,8 +363,45 @@ export async function execContentSubagentsTool(
             .filter((t) => !t.source || t.source === 'builtin')
             .map((t) => t.name),
         );
-        const wsTools = ['box_read_files', 'box_read_file', 'send_file'].filter((n) => offered.has(n));
-        const hostTools = ['TranscribeAudio', 'doc_extract_text'].filter((n) => offered.has(n));
+        const syncedItems = items.filter((it) => it.workspaceSynced);
+        const hasPdfMagicAt = (filePath?: string): boolean => {
+          if (!filePath) return false;
+          try {
+            const head = Buffer.alloc(5);
+            const fd = fs.openSync(filePath, 'r');
+            try {
+              return fs.readSync(fd, head, 0, 5, 0) === 5 && head.toString('latin1') === '%PDF-';
+            } finally {
+              fs.closeSync(fd);
+            }
+          } catch {
+            return false;
+          }
+        };
+        const pdfMagicSet = new Set(items.filter((it) => hasPdfMagicAt(it.path)).map((it) => it.path));
+        const isItemRichDoc = (it: { fileName: string; path?: string }) =>
+          isRichDocumentExtension(it.fileName) || Boolean(it.path && pdfMagicSet.has(it.path));
+        const hasSyncedPlainText = syncedItems.some(
+          (it) =>
+            it.kind === 'document' &&
+            !isItemRichDoc(it) &&
+            !isBoxVisionImageExtension(it.fileName) &&
+            !/\.(?:bmp|heic|avif|tiff?|ico|zip|tar|gz|tgz|bz2|xz|7z|bin|exe|dmg|sqlite|db)$/i.test(it.fileName),
+        );
+        const hasSyncedImage = syncedItems.some(
+          (it) => it.kind === 'image' && isBoxVisionImageExtension(it.fileName) && !(it.path && pdfMagicSet.has(it.path)),
+        );
+        const hasAudio = items.some((it) => it.kind === 'audio' && !(it.path && pdfMagicSet.has(it.path)));
+        const hasDoc = items.some((it) => isItemRichDoc(it));
+        const wsTools = [
+          ...(hasSyncedPlainText ? ['box_read_files'] : []),
+          ...(hasSyncedPlainText || hasSyncedImage ? ['box_read_file'] : []),
+          'send_file',
+        ].filter((n) => offered.has(n));
+        const hostTools = [
+          ...(hasAudio ? ['TranscribeAudio'] : []),
+          ...(hasDoc ? ['doc_extract_text'] : []),
+        ].filter((n) => offered.has(n));
         if (wsTools.length > 0 || hostTools.length > 0) {
           const parts: string[] = [];
           if (wsTools.length > 0) {
@@ -694,13 +731,28 @@ export async function execContentSubagentsTool(
     const resolved = path.resolve(rawPath);
     const agentRoot = path.resolve(runner.db.agentsDir, convId);
     const realRoot = fs.existsSync(agentRoot) ? fs.realpathSync(agentRoot) : agentRoot;
-    const realPath = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+    if (!fs.existsSync(resolved)) return { output: { error: 'file not found' }, isError: true };
+    const lst = fs.lstatSync(resolved);
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      return { output: { ok: false, error: 'symlinks and non-regular files are forbidden' }, isError: true };
+    }
+    const realPath = fs.realpathSync(resolved);
     if (!realPath.startsWith(realRoot + path.sep)) {
       return { output: { error: 'path outside agent storage' }, isError: true };
     }
-    if (!fs.existsSync(realPath)) return { output: { error: 'file not found' }, isError: true };
     const extLower = path.extname(realPath).toLowerCase();
-    if (['.mp3', '.wav', '.m4a', '.ogg', '.opus', '.webm', '.aac', '.flac'].includes(extLower)) {
+    // 5-byte magic header check avoids synchronously loading multi-MB audio/media binaries before rejection.
+    const headBuf = Buffer.alloc(16);
+    let headLen = 0;
+    const probeFd = fs.openSync(realPath, 'r');
+    try {
+      headLen = fs.readSync(probeFd, headBuf, 0, headBuf.length, 0);
+    } finally {
+      fs.closeSync(probeFd);
+    }
+    const probe = headBuf.subarray(0, headLen);
+    const isPdfMagic = probe.length >= 5 && probe.subarray(0, 5).toString('latin1') === '%PDF-';
+    if (!isPdfMagic && ['.mp3', '.wav', '.m4a', '.ogg', '.opus', '.webm', '.weba', '.aac', '.flac', '.3gp', '.amr'].includes(extLower)) {
       return {
         output: {
           ok: false,
@@ -710,7 +762,23 @@ export async function execContentSubagentsTool(
       };
     }
     const buf = fs.readFileSync(realPath);
-    const extracted = extractDocumentText(buf, realPath);
+    const isBinaryImageMagic =
+      (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) ||
+      (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) ||
+      (buf.length >= 6 && (buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a')) ||
+      (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') ||
+      (buf.length >= 14 && buf[0] === 0x42 && buf[1] === 0x4d && buf[6] === 0 && buf[7] === 0 && buf[8] === 0 && buf[9] === 0) ||
+      (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp' && /^(?:heic|heix|hevc|hevx|mif1|msf1|avif|avis)$/i.test(buf.subarray(8, 12).toString('ascii')));
+    if (isBinaryImageMagic) {
+      return {
+        output: {
+          ok: false,
+          error: 'Binary image file detected; inspect images with box_read_file instead of doc_extract_text.',
+        },
+        isError: true,
+      };
+    }
+    const extracted = extractDocumentText(buf, isPdfMagic ? 'magic-header.pdf' : realPath);
     const maxChars = typeof args.maxChars === 'number' ? Math.max(200, Math.min(200_000, args.maxChars)) : 32_768;
     if (extracted) {
       return {
@@ -720,6 +788,20 @@ export async function execContentSubagentsTool(
           text: extracted.text.slice(0, maxChars),
           truncated: extracted.truncated || extracted.text.length > maxChars,
         },
+      };
+    }
+    if (
+      buf.includes(0) ||
+      (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05)) ||
+      (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) ||
+      (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff)
+    ) {
+      return {
+        output: {
+          ok: false,
+          error: 'Binary non-document file; inspect images with box_read_file or audio with TranscribeAudio.',
+        },
+        isError: true,
       };
     }
     const utf = buf.toString('utf8');
@@ -758,11 +840,10 @@ export async function execContentSubagentsTool(
         ? rawType
         : 'generalPurpose'
     ) as PromptRole;
-    const mode = hooks.getExecutionMode?.(convId, userId);
     const effectiveFork =
       typeof args.fork === 'boolean'
         ? args.fork
-        : mode === 'adaptive' && rawType !== 'explore' && subagentType !== 'computerUse';
+        : rawType !== 'explore' && subagentType !== 'computerUse';
     if (hooks.spawnBackgroundSubagentFn) {
       const bg = hooks.spawnBackgroundSubagentFn({
         parentAgentId: agentId,
@@ -770,7 +851,7 @@ export async function execContentSubagentsTool(
         userId,
         prompt,
         subagentType,
-        ...(effectiveFork ? { fork: true } : {}),
+        fork: effectiveFork,
         ...(args.worktree === true ? { worktree: true } : {}),
         bubbleApprovals: typeof args.bubbleApprovals === 'boolean' ? args.bubbleApprovals : true,
       });
@@ -794,7 +875,7 @@ export async function execContentSubagentsTool(
         userId,
         prompt,
         subagentType,
-        ...(effectiveFork ? { fork: true } : {}),
+        fork: effectiveFork,
         ...(args.worktree === true ? { worktree: true } : {}),
         ...(args.bubbleApprovals === true ? { bubbleApprovals: true } : {}),
       });
@@ -876,7 +957,7 @@ export async function execContentSubagentsTool(
         userId,
         prompt,
         subagentType,
-        ...(args.fork === true ? { fork: true } : {}),
+        ...(typeof args.fork === 'boolean' ? { fork: args.fork } : {}),
         ...(args.worktree === true ? { worktree: true } : {}),
         ...(args.background !== undefined ? { background: args.background === true } : { background: true }),
         ...(args.reuseSticky === true ? { reuseSticky: true } : {}),
@@ -892,7 +973,7 @@ export async function execContentSubagentsTool(
         userId,
         prompt,
         subagentType,
-        ...(args.fork === true ? { fork: true } : {}),
+        ...(typeof args.fork === 'boolean' ? { fork: args.fork } : {}),
         ...(args.worktree === true ? { worktree: true } : {}),
         bubbleApprovals: typeof args.bubbleApprovals === 'boolean' ? args.bubbleApprovals : true,
       });

@@ -1,7 +1,13 @@
 import path from 'node:path';
 import { parseAcceptLanguageHeader } from '@rokbot/protocol';
 import { deliverOutboundWebhook } from '../../../kernel/kernel.js';
-import { forbidden, HttpError, notFound, readJson, sendJson } from '../../../util/http.js';
+import { getPluginEngine } from '../../../plugins/engine.js';
+import { badRequest, forbidden, HttpError, notFound, readJson, sendJson } from '../../../util/http.js';
+import {
+  DEFAULT_SUGGESTIONS_SETTINGS,
+  normalizeQuickPhrasesList,
+  validateSuggestionPromptInput,
+} from '../local/helpers.js';
 import { newToken, uuid } from '../../../util/ids.js';
 import { HOST_BOOT_ID, HOST_VERSION } from '../../rpc.js';
 import type { AdminRouteContext } from './context.js';
@@ -13,7 +19,7 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
     const ownedAgentIds = new Set(deps.db.listOwnedAgentRecords(auth.user.id).map((a) => a.id));
     const rows = (
       deps.db.db
-        .prepare('SELECT id, agent_id, automation_id, name, direction, target_url, events_json, enabled, last_delivery_at_ms, last_status, created_at_ms FROM webhooks ORDER BY created_at_ms DESC')
+        .prepare('SELECT id, agent_id, automation_id, name, direction, target_url, events_json, plugin_id, plugin_event, enabled, last_delivery_at_ms, last_status, created_at_ms FROM webhooks ORDER BY created_at_ms DESC')
         .all() as Record<string, unknown>[]
     ).filter((w) => w.agent_id == null || ownedAgentIds.has(String(w.agent_id)));
     sendJson(res, 200, { ok: true, webhooks: rows });
@@ -37,10 +43,24 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
     const eventsJson = Array.isArray(body.events)
       ? JSON.stringify(body.events.map(String))
       : JSON.stringify(['*']);
+    const pluginId = typeof body.pluginId === 'string' && body.pluginId.trim() ? body.pluginId.trim().toLowerCase() : null;
+    const pluginEvent = typeof body.pluginEvent === 'string' && body.pluginEvent.trim() ? body.pluginEvent.trim() : null;
+    if (pluginId) {
+      const plugin = getPluginEngine(deps.db).getInstalled(pluginId);
+      if (!plugin) {
+        throw badRequest(`unknown pluginId: ${pluginId}`);
+      }
+      if (pluginEvent) {
+        const declared = plugin.manifest?.events ?? [];
+        if (!declared.includes(pluginEvent) && !declared.includes('*')) {
+          throw badRequest(`plugin "${pluginId}" does not declare event "${pluginEvent}"`);
+        }
+      }
+    }
     deps.db.db
-      .prepare('INSERT INTO webhooks (id, agent_id, name, direction, target_url, events_json, secret, enabled, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)')
-      .run(id, agentId, name, direction, targetUrl, eventsJson, secret, Date.now());
-    sendJson(res, 201, { ok: true, id, secret });
+      .prepare('INSERT INTO webhooks (id, agent_id, owner_user_id, name, direction, target_url, events_json, plugin_id, plugin_event, secret, enabled, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)')
+      .run(id, agentId, auth.user.id, name, direction, targetUrl, eventsJson, pluginId, pluginEvent, secret, Date.now());
+    sendJson(res, 201, { ok: true, id, secret, ...(pluginId ? { pluginId } : {}), ...(pluginEvent ? { pluginEvent } : {}) });
     return true;
   }
 
@@ -193,10 +213,6 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
       });
       return {
         ...merged,
-        executionMode: merged.executionMode === 'single' ? 'single' : 'adaptive',
-        dualBrainFrontdesk: false,
-        dualBrainFrontdeskEnvForced:
-          process.env.ROKBOT_DUAL_BRAIN_FRONTDESK === '1' || process.env.ROKBOT_DUAL_BRAIN_FRONTDESK === '0',
         userTimeZone: resolvedTz,
         timeZone: resolvedTz,
         notifications: globalNotifs,
@@ -207,6 +223,13 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
           learningEnabled: sugRaw.learningEnabled !== false,
           localCompletionEnabled: sugRaw.localCompletionEnabled !== false,
           displayStyle: sugRaw.displayStyle === 'strip' ? 'strip' : 'popover',
+          aiPrompt: typeof sugRaw.aiPrompt === 'string' ? sugRaw.aiPrompt : '',
+          completionPrompt: typeof sugRaw.completionPrompt === 'string' ? sugRaw.completionPrompt : '',
+          quickPhrases: Array.isArray(sugRaw.quickPhrases)
+            ? (sugRaw.quickPhrases as Array<{ id?: unknown; text?: unknown }>)
+                .filter((p) => p && typeof p.id === 'string' && typeof p.text === 'string' && p.text.trim())
+                .map((p) => ({ id: String(p.id), text: String(p.text).trim() }))
+            : DEFAULT_SUGGESTIONS_SETTINGS.quickPhrases.map((p) => ({ ...p })),
         },
       };
     };
@@ -259,11 +282,26 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
         learningEnabled: true,
         localCompletionEnabled: true,
       });
-      deps.db.setJsonScope('suggestions', {
+      const sugPatch = patch.suggestions as Record<string, unknown>;
+      const nextSug: Record<string, unknown> = {
         ...prevSug,
-        ...(patch.suggestions as Record<string, unknown>),
-        updatedAt: new Date().toISOString(),
-      });
+        ...sugPatch,
+      };
+      if (sugPatch.aiPrompt !== undefined) {
+        nextSug.aiPrompt = validateSuggestionPromptInput(sugPatch.aiPrompt, 'suggestions.aiPrompt') ?? '';
+      }
+      if (sugPatch.completionPrompt !== undefined) {
+        nextSug.completionPrompt =
+          validateSuggestionPromptInput(sugPatch.completionPrompt, 'suggestions.completionPrompt') ?? '';
+      }
+      if (sugPatch.quickPhrases !== undefined) {
+        nextSug.quickPhrases = normalizeQuickPhrasesList(sugPatch.quickPhrases);
+      }
+      if (sugPatch.displayStyle !== undefined && sugPatch.displayStyle !== 'popover' && sugPatch.displayStyle !== 'strip') {
+        throw badRequest("suggestions.displayStyle must be 'popover' or 'strip'");
+      }
+      nextSug.updatedAt = new Date().toISOString();
+      deps.db.setJsonScope('suggestions', nextSug);
       delete globalRaw.suggestions;
       globalChanged = true;
       changedFields.push('suggestions');
@@ -275,7 +313,16 @@ export async function handleAdminWebhooksNetworkUpdatesRoutes(ctx: AdminRouteCon
 
     const restPatch: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(patch)) {
-      if (k === 'timeZone' || k === 'userTimeZone' || k === 'notifications' || k === 'suggestions') continue;
+      if (
+        k === 'timeZone' ||
+        k === 'userTimeZone' ||
+        k === 'notifications' ||
+        k === 'suggestions' ||
+        k === 'executionMode' ||
+        k === 'dualBrainFrontdesk'
+      ) {
+        continue;
+      }
       restPatch[k] = v;
     }
     if (Object.keys(restPatch).length > 0) {

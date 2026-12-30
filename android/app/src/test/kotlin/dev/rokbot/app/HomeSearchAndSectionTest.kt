@@ -254,6 +254,49 @@ class HomeSearchAndSectionTest {
         assertEquals(listOf("bot-2", "bot-3"), unpinnedMixed.map { it.id })
         val groupedMixed = TranscriptNormalizer.groupAgents(unpinnedMixed, emptyList())
         assertEquals(2, computeHomeVisibleCount(pinnedMixed.size, groupedMixed))
+
+        // Regression test (#627): default official flat mode & explicit bot-groups mode pass empty grouped buckets
+        val emptyGrouped = GroupedAgents(emptyList(), emptyList(), emptyList(), emptyList())
+        assertEquals(
+            2,
+            computeHomeVisibleCount(
+                pinnedCount = 0,
+                grouped = emptyGrouped,
+                isStatusGroupedMode = false,
+                hasExplicitBotGroups = false,
+                flatCount = 2
+            )
+        )
+        assertEquals(
+            3,
+            computeHomeVisibleCount(
+                pinnedCount = 0,
+                grouped = emptyGrouped,
+                isStatusGroupedMode = false,
+                hasExplicitBotGroups = true,
+                botSectionAgentCount = 3
+            )
+        )
+        assertEquals(
+            0,
+            computeHomeVisibleCount(
+                pinnedCount = 0,
+                grouped = emptyGrouped,
+                isStatusGroupedMode = false,
+                hasExplicitBotGroups = false,
+                flatCount = 0
+            )
+        )
+        assertEquals(
+            0,
+            computeHomeVisibleCount(
+                pinnedCount = 0,
+                grouped = emptyGrouped,
+                isStatusGroupedMode = false,
+                hasExplicitBotGroups = true,
+                botSectionAgentCount = 0
+            )
+        )
     }
 
     @Test

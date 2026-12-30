@@ -17,12 +17,18 @@ import {
   fetchWorkbenchHealth,
   type CodingWorkbenchRuntimeContext,
 } from '../coding-workbench-remote.js';
+import { executeDeclarativeScheduleHandler } from '../declarative-schedule.js';
+import { executeDeclarativeStateHandler } from '../declarative-state.js';
+import type { PluginStateStore } from '../state-store.js';
+import type { PluginTriggerEngine } from '../triggers.js';
 import type { InstalledPluginRecord, PluginActionResult } from '../types.js';
 import { safeJsonParse } from './records.js';
 import type { FireWebhook } from './webhook.js';
 
 interface ActionHost {
   db: HostDatabase;
+  stateStore: PluginStateStore;
+  triggers?: PluginTriggerEngine;
   bus?: EventBus;
   mcpStore?: McpStore;
   agyRuntime?: AgyRuntimeContext;
@@ -43,7 +49,7 @@ export async function executeAction(
     payload?: Record<string, unknown>;
   },
 ): Promise<PluginActionResult> {
-  const agentId = input.agentId?.trim() || 'main';
+  const agentId = input.agentId?.trim() || '';
   const userId = input.userId?.trim() || undefined;
   const payload = input.payload ?? {};
   const machineId = typeof payload.machineId === 'string' && payload.machineId.trim() ? payload.machineId.trim() : null;
@@ -338,7 +344,7 @@ export async function executeAction(
     }
 
     const markdown = lines.join('\n');
-    const fileName = `${agentId.replace(/[^a-zA-Z0-9_-]/g, '_')}-transcript.md`;
+    const fileName = `${exportAgentId.replace(/[^a-zA-Z0-9_-]/g, '_')}-transcript.md`;
     return {
       ok: true,
       toast: { zh: 'Markdown 对话导出已生成', en: 'Markdown transcript export ready' },
@@ -347,7 +353,7 @@ export async function executeAction(
         title: { zh: `${botName} 导出预览`, en: `${botName} Export` },
         content: markdown,
       },
-      data: { agentId, fileName, messageCount: exportedCount, markdown },
+      data: { agentId: exportAgentId, fileName, messageCount: exportedCount, markdown },
     };
   }
 
@@ -423,11 +429,75 @@ export async function executeAction(
     };
   }
 
+  // Declarative manifest actions (Phase 1C: state.* or openPanel)
+  const declaredAction = actionId
+    ? (plugin.manifest?.actions ?? []).find((a) => a.id === actionId)
+    : undefined;
+  if (declaredAction) {
+    const hasPanelUrl = Boolean(
+      plugin.manifest?.ui?.panelHtml || plugin.manifest?.ui?.entry,
+    );
+    if (declaredAction.handler) {
+      const h = declaredAction.handler;
+      const res =
+        h.op.startsWith('schedule.')
+          ? executeDeclarativeScheduleHandler({
+              db: host.db,
+              triggers: host.triggers,
+              plugin,
+              handler: h as Parameters<typeof executeDeclarativeScheduleHandler>[0]['handler'],
+              args: payload,
+              userId,
+              agentId,
+            })
+          : executeDeclarativeStateHandler({
+              db: host.db,
+              stateStore: host.stateStore,
+              plugin,
+              handler: h as Parameters<typeof executeDeclarativeStateHandler>[0]['handler'],
+              args: payload,
+              userId,
+              agentId,
+            });
+      return {
+        ok: !res.isError,
+        ...(res.code ? { code: res.code } : {}),
+        ...(declaredAction.openPanel && hasPanelUrl
+          ? { openPanelUrl: `/plugin-ui/${encodeURIComponent(pluginId)}/` }
+          : {}),
+        data: res.output,
+      };
+    }
+    if (declaredAction.openPanel && hasPanelUrl) {
+      return {
+        ok: true,
+        openPanelUrl: `/plugin-ui/${encodeURIComponent(pluginId)}/`,
+        data: { pluginId, actionId, agentId },
+      };
+    }
+  }
+
   // Custom / generic plugin action fallback
   const slotMatch = (plugin.manifest?.ui?.slots ?? []).find(
     (s) => (input.slotId && s.id === input.slotId) || (actionId && s.actionId === actionId),
   );
-  const hasPanel = Boolean(plugin.manifest?.ui?.panelHtml);
+  const hasPanel = Boolean(plugin.manifest?.ui?.panelHtml || plugin.manifest?.ui?.entry);
+  if (!slotMatch?.widget && !hasPanel) {
+    return {
+      ok: false,
+      code: 'PLUGIN_ACTION_UNHANDLED',
+      toast: {
+        zh: `${plugin.nameI18n.zh} 动作暂无可用处理器`,
+        en: `No handler available for ${plugin.nameI18n.en} action`,
+      },
+      data: {
+        pluginId,
+        actionId: actionId || slotMatch?.actionId || 'default',
+        agentId,
+        payload,
+      },
+    };
+  }
   return {
     ok: true,
     toast: {

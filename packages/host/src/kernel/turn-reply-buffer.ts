@@ -27,9 +27,12 @@ export interface ReplyBufferDeps {
 export interface ReplyOptions extends ToolInteraction {
   streamingRepliesEnabled: boolean;
   isOnboarding?: boolean;
+  isHiddenTurn?: boolean;
   isSilenceAllowedTurn: boolean;
   delivery: TurnDelivery;
   verifyingReply: boolean;
+  hasRecentVisibleReply?: () => boolean;
+  isDuplicateHiddenReply?: (text: string) => boolean;
 }
 
 export function createReplyBuffer(
@@ -43,7 +46,10 @@ export function createReplyBuffer(
   const agentId = conversation.id;
   const audience = { ownerUserId: conversation.ownerUserId, agentId };
   // Verification can replay a previously delivered completion verbatim. Never flash it over SSE.
-  const suppressLive = options.verifyingReply || (delivery.explicitDeliveries > 0 && !delivery.workAfterDelivery);
+  const suppressLive =
+    options.verifyingReply ||
+    (Boolean(options.isHiddenTurn) && Boolean(options.hasRecentVisibleReply?.())) ||
+    (delivery.explicitDeliveries > 0 && !delivery.workAfterDelivery);
   let firstTokenMs: number | null = null;
   let markedComposing = false;
   let lastSseAtMs = 0;
@@ -176,7 +182,8 @@ export function createReplyBuffer(
     if (
       !hasVisibleText(draft.text) ||
       isSilentSentinelText(draft.text, { afterSend, silenceAllowed: options.isSilenceAllowedTurn }) ||
-      delivery.alreadyDelivered(draft.text)
+      delivery.alreadyDelivered(draft.text) ||
+      (options.isHiddenTurn && Boolean(options.isDuplicateHiddenReply?.(draft.text)))
     ) {
       return;
     }

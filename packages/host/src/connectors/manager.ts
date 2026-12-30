@@ -17,8 +17,9 @@ import type { HostDatabase } from '../storage/db.js';
 import type { DnsLookupFn } from '../util/ssrf.js';
 import { HttpError } from '../util/http.js';
 import { uuid } from '../util/ids.js';
-import { CONNECTOR_CATALOG, CUA_DRIVER_CATALOG_ITEM, findCatalogItem, type CatalogEntry } from './catalog.js';
+import { CONNECTOR_CATALOG, CUA_DRIVER_CATALOG_ITEM, findCatalogItem, type CatalogEntry, type DeclarativeHttpActionDef } from './catalog.js';
 import type { ComposioGatewayManager } from './composio.js';
+import { validateDeclarativeHttpActions } from './http-actions.js';
 import { executeLocalMcpTool, getLocalMcpTools, isLocalMcpId } from './local-mcp.js';
 import { executeDeclarativeHttpAction, executeNativeConnectorTool } from './native-executors.js';
 import type { AccountTokenRefresher } from './account-token.js';
@@ -306,7 +307,9 @@ export class ConnectorsManager {
     const cfg = safeJson<Record<string, unknown>>(r.config_json, {});
     const auth = unsealSecretObject(this.db.dataDir, r.auth_json);
     const hasHeaders = Boolean(Object.keys(auth.headers ?? cfg.headers ?? {}).length);
-    if (isHttpMcp(String(r.kind))) delete cfg.headers;
+    if (isHttpMcp(String(r.kind)) || String(r.kind) === 'http-api' || String(r.kind) === 'app') {
+      delete cfg.headers;
+    }
     const ownerUserId = r.owner_user_id ? String(r.owner_user_id) : null;
     const accounts = viewer
       ? this.listAccountsForUser(id, viewer.viewerUserId, viewer.viewerRole)
@@ -362,6 +365,7 @@ export class ConnectorsManager {
     config?: Record<string, unknown>;
     auth?: Record<string, unknown>;
     headers?: Record<string, string>;
+    httpActions?: Record<string, DeclarativeHttpActionDef>;
     tools?: ConnectorToolDef[];
     disabledTools?: string[];
     ownerUserId?: string | null;
@@ -407,6 +411,7 @@ export class ConnectorsManager {
         config: input.config,
         auth: input.auth,
         headers: input.headers,
+        httpActions: input.httpActions,
         tools: input.tools,
         ...(input.disabledTools !== undefined ? { disabledTools: input.disabledTools } : {}),
       });
@@ -422,12 +427,33 @@ export class ConnectorsManager {
       ...(input.config ?? {}),
       ...(input.disabledTools !== undefined ? { disabledTools: input.disabledTools } : {}),
     };
-    const auth = isHttpMcp(kind) ? prepareHttpMcpAuth(config, input) : { ...input.auth };
+    const rawHttpActions = input.httpActions ?? config.httpActions;
+    const validatedHttpActions =
+      rawHttpActions !== undefined
+        ? validateDeclarativeHttpActions(rawHttpActions, { fieldPrefix: `connector.${id}.httpActions` })
+        : undefined;
+    if (validatedHttpActions !== undefined) {
+      config.httpActions = validatedHttpActions;
+    }
+    const shouldSealHttpAuth = isHttpMcp(kind) || kind === 'http-api' || kind === 'app' || Boolean(validatedHttpActions);
+    const auth = shouldSealHttpAuth ? prepareHttpMcpAuth(config, input) : { ...input.auth };
+    const synthesizedActionTools: ConnectorToolDef[] = validatedHttpActions
+      ? Object.entries(validatedHttpActions).map(([toolName, act]) => ({
+          name: toolName,
+          connectorId: id,
+          description: `Declarative ${act.method} HTTP action`,
+          readOnlyHint: act.method === 'GET',
+          enabled: true,
+          inputSchema: { type: 'object', properties: {} },
+        }))
+      : [];
     const defaultTools: ConnectorToolDef[] = normalizeConnectorTools(
       input.tools ??
         (isLocalMcpId(catalogId ?? id)
           ? getLocalMcpTools(catalogId ?? id)
-          : catItem?.defaultTools ?? []),
+          : catItem?.defaultTools && catItem.defaultTools.length > 0
+            ? catItem.defaultTools
+            : synthesizedActionTools),
       id,
     );
 
@@ -487,6 +513,7 @@ export class ConnectorsManager {
       config?: Record<string, unknown>;
       auth?: Record<string, unknown>;
       headers?: Record<string, string>;
+      httpActions?: Record<string, DeclarativeHttpActionDef>;
       tools?: ConnectorToolDef[];
       customInstructions?: string;
       disabledTools?: string[];
@@ -506,11 +533,39 @@ export class ConnectorsManager {
       ...(patch.customInstructions !== undefined ? { customInstructions: patch.customInstructions } : {}),
       ...(patch.disabledTools !== undefined ? { disabledTools: patch.disabledTools } : {}),
     };
+    const patchHttpActionsRaw = patch.httpActions ?? patch.config?.httpActions;
+    const validatedPatchHttpActions =
+      patchHttpActionsRaw !== undefined
+        ? validateDeclarativeHttpActions(patchHttpActionsRaw, { fieldPrefix: `connector.${id}.httpActions` })
+        : undefined;
+    if (validatedPatchHttpActions !== undefined) {
+      nextCfg.httpActions = validatedPatchHttpActions;
+    }
     const now = Date.now();
     const nextKind = patch.kind !== undefined ? patch.kind : String(cur.kind);
-    const nextAuth = isHttpMcp(nextKind)
+    const shouldSealHttpAuth =
+      isHttpMcp(nextKind) || nextKind === 'http-api' || nextKind === 'app' || Boolean(nextCfg.httpActions);
+    const nextAuth = shouldSealHttpAuth
       ? prepareHttpMcpAuth(nextCfg, patch, curAuth)
       : { ...curAuth, ...patch.auth };
+    const resolvedToolsJson =
+      patch.tools !== undefined
+        ? JSON.stringify(normalizeConnectorTools(patch.tools, id))
+        : validatedPatchHttpActions !== undefined && safeJson<ConnectorToolDef[]>(cur.tools_json, []).length === 0
+          ? JSON.stringify(
+              normalizeConnectorTools(
+                Object.entries(validatedPatchHttpActions).map(([toolName, act]) => ({
+                  name: toolName,
+                  connectorId: id,
+                  description: `Declarative ${act.method} HTTP action`,
+                  readOnlyHint: act.method === 'GET',
+                  enabled: true,
+                  inputSchema: { type: 'object', properties: {} },
+                })),
+                id,
+              ),
+            )
+          : String(cur.tools_json ?? '[]');
     const nextOwner = cur.owner_user_id ? String(cur.owner_user_id) : null;
     const rawShared =
       patch.sharedWithMembers !== undefined ? Boolean(patch.sharedWithMembers) : Boolean(cur.shared_with_members);
@@ -540,9 +595,7 @@ export class ConnectorsManager {
         patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : Number(cur.enabled),
         JSON.stringify(nextCfg),
         sealSecretObject(this.db.dataDir, nextAuth),
-        patch.tools !== undefined
-          ? JSON.stringify(normalizeConnectorTools(patch.tools, id))
-          : String(cur.tools_json ?? '[]'),
+        resolvedToolsJson,
         nextShared,
         now,
         id,
@@ -904,6 +957,53 @@ export class ConnectorsManager {
     if (!scoped.ok) return scoped.result;
     const { activeAcct, creds, token, isDemo } = scoped;
 
+    // 1c. Declarative HTTP actions (instance config.httpActions OR catalog/plugin httpActions)
+    // Checked BEFORE isHttpMcp(kind) so custom/http-api/app connectors with httpActions execute
+    // declaratively instead of being intercepted by MCP JSON-RPC.
+    const instanceHttpActions =
+      conn.config?.httpActions && typeof conn.config.httpActions === 'object' && !Array.isArray(conn.config.httpActions)
+        ? (conn.config.httpActions as Record<string, DeclarativeHttpActionDef>)
+        : undefined;
+    const httpAction = instanceHttpActions?.[toolName] ?? catEntry?.httpActions?.[toolName];
+    if (!isDemo && httpAction) {
+      try {
+        const isAdminGlobalPrivate = meta.ownerUserId === null && !meta.sharedWithMembers;
+        const canUseConnectorAuth =
+          !caller?.userId || callerRole === 'admin' || meta.ownerUserId === caller.userId || (meta.ownerUserId === null && meta.sharedWithMembers);
+        const connRow = canUseConnectorAuth
+          ? (this.db.db.prepare('SELECT auth_json FROM connectors WHERE id = ?').get(conn.id) as { auth_json?: unknown } | undefined)
+          : undefined;
+        const connAuth = connRow?.auth_json ? unsealSecretObject(this.db.dataDir, connRow.auth_json) : {};
+        const fallbackToken =
+          (typeof connAuth.bearerToken === 'string' && connAuth.bearerToken) ||
+          (typeof connAuth.accessToken === 'string' && connAuth.accessToken) ||
+          (typeof connAuth.token === 'string' && connAuth.token) ||
+          (typeof connAuth.apiKey === 'string' && connAuth.apiKey) ||
+          '';
+        const effectiveToken = token || fallbackToken;
+        const memberSuppliedBaseUrl = typeof creds.baseUrl === 'string' && creds.baseUrl.trim() ? creds.baseUrl.trim() : '';
+        const templateConfig: Record<string, unknown> = {
+          ...(conn.url ? { baseUrl: conn.url } : {}),
+          ...conn.config,
+          ...(memberSuppliedBaseUrl ? { baseUrl: memberSuppliedBaseUrl } : {}),
+        };
+        delete templateConfig.httpActions;
+        const allowLanForAdminGlobal = isAdminGlobalPrivate && !memberSuppliedBaseUrl;
+        return await executeDeclarativeHttpAction({
+          action: httpAction,
+          args,
+          config: templateConfig,
+          token: effectiveToken,
+          fetchImpl: this.fetchImpl,
+          lookupFn: this.lookupFn,
+          allowLocalhost: allowLanForAdminGlobal,
+          allowPrivateNetworks: allowLanForAdminGlobal,
+        });
+      } catch (err) {
+        return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
+      }
+    }
+
     // 2. Direct custom/remote HTTP/SSE MCP
     if (conn.url && isHttpMcp(conn.kind)) {
       try {
@@ -986,25 +1086,7 @@ export class ConnectorsManager {
       }
     }
 
-    // 5. Declarative plugin HTTP actions
-    const httpAction = catEntry?.httpActions?.[toolName];
-    if (!isDemo && httpAction) {
-      try {
-        return await executeDeclarativeHttpAction({
-          action: httpAction,
-          args,
-          config: conn.config,
-          token,
-          fetchImpl: this.fetchImpl,
-          lookupFn: this.lookupFn,
-          allowLocalhost: false,
-        });
-      } catch (err) {
-        return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
-      }
-    }
-
-    // 6. Native real API executors (Feishu/Lark, Telegram, GitHub, Slack, Notion)
+    // 5. Native real API executors (Feishu/Lark, Telegram, GitHub, Slack, Notion)
     if (!isDemo) {
       try {
         const nativeRes = await executeNativeConnectorTool({

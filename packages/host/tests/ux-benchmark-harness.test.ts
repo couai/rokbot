@@ -401,12 +401,10 @@ describe('UX benchmark validators, scorer, A/B comparator & mock prefix tracker'
       cleanups.push(() => fs.rmSync(caseWs, { recursive: true, force: true }));
       const agentId = await client.createAgent({
         name: `Smoke-${spec.id}`,
-        executionMode: 'adaptive',
         workspaceDir: caseWs,
       });
       const ctx = {
         tier: 'deterministic' as const,
-        mode: 'adaptive' as const,
         agentId,
         workspaceDir: caseWs,
         dataDir: dir,
@@ -439,7 +437,6 @@ describe('UX benchmark validators, scorer, A/B comparator & mock prefix tracker'
           client.createAgent({
             name: o.name,
             instructions: o.instructions,
-            executionMode: 'adaptive',
             workspaceDir: o.workspaceDir ?? caseWs,
           }),
         sendPromptToAgent: (

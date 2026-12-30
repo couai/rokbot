@@ -43,8 +43,9 @@ export interface LoadedConnectorPack {
   error?: string;
 }
 
+import { validateDeclarativeHttpActions } from './http-actions.js';
+
 const VALID_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
-const VALID_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
 
 function toCatalogEntry(
   raw: PluginConnectorDef,
@@ -75,25 +76,7 @@ function toCatalogEntry(
 
   let httpActions: Record<string, DeclarativeHttpActionDef> | undefined;
   if (raw.httpActions && typeof raw.httpActions === 'object') {
-    httpActions = {};
-    for (const [k, act] of Object.entries(raw.httpActions)) {
-      if (!act || typeof act !== 'object') continue;
-      const m = String(act.method ?? 'GET').toUpperCase();
-      if (!VALID_HTTP_METHODS.has(m)) throw badRequest(`Invalid httpAction method: ${m}`);
-      if (!act.urlTemplate || !/^https?:\/\//i.test(act.urlTemplate)) {
-        throw badRequest(`Invalid httpAction urlTemplate for ${k}`);
-      }
-      httpActions[k] = {
-        method: m as DeclarativeHttpActionDef['method'],
-        urlTemplate: act.urlTemplate,
-        ...(act.headers ? { headers: act.headers } : {}),
-        ...(act.queryParams ? { queryParams: act.queryParams } : {}),
-        ...(act.bodyTemplate !== undefined ? { bodyTemplate: act.bodyTemplate } : {}),
-        ...(act.authPlacement ? { authPlacement: act.authPlacement } : {}),
-        ...(act.authHeaderName ? { authHeaderName: act.authHeaderName } : {}),
-        ...(act.authPrefix !== undefined ? { authPrefix: act.authPrefix } : {}),
-      };
-    }
+    httpActions = validateDeclarativeHttpActions(raw.httpActions, { fieldPrefix: `connector.${id}.httpActions` });
   }
 
   return {

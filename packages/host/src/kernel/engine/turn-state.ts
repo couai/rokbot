@@ -172,27 +172,6 @@ export const DEFERRED_TOOL_EMPTY_RESPONSE_NUDGE_PROMPT =
   '<system_reminder>No reply or tool call arrived. Reply directly or use the offered tools. ' +
   'Use `ToolSearch` only for a needed tool in the on-demand catalog.</system_reminder>';
 
-/**
- * Dual-brain frontdesk empty-response recovery prompt. Strict gateways that silently strip
- * unoffered tool_calls return an empty body; explicitly restate the frontdesk tool boundary
- * and route terminal/file/desktop/browser/system tasks through DispatchWorkerTask.
- */
-export function createFrontdeskEmptyResponseNudgePrompt(offeredToolNames: readonly string[]): string {
-  const unique = [...new Set(offeredToolNames.filter((n) => typeof n === 'string' && n.trim()))].sort();
-  const preview =
-    unique.length > 0
-      ? unique.slice(0, 40).join(', ') + (unique.length > 40 ? `, ... (${unique.length} total)` : '')
-      : '(none)';
-  return (
-    '<system_reminder>Your previous step produced no visible reply and no valid tool call ' +
-    '(you may have tried a tool that is not offered in dual-brain frontdesk mode and got filtered by the gateway). ' +
-    `Only call tools from the currently available list: ${preview}. ` +
-    'For terminal, shell, file/code, desktop, browser, or system investigation tasks, in the SAME reply write one brief natural first-person opening sentence ' +
-    'and call `DispatchWorkerTask` with `background: true`. ' +
-    'If no tool is needed, reply directly to the user with a concise answer.</system_reminder>'
-  );
-}
-
 export function createStepBudgetWarningReminder(remainingSteps: number, maxSteps: number): string {
   const remaining = Math.max(1, Math.floor(remainingSteps));
   return (

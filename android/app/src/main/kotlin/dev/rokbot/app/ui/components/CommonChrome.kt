@@ -334,6 +334,10 @@ private val avatarDataUriByteCache = object : android.util.LruCache<String, Byte
     override fun sizeOf(key: String, value: ByteArray): Int = value.size
 }
 
+internal fun clearAvatarDataUriByteCache() {
+    synchronized(avatarDataUriByteCache) { avatarDataUriByteCache.evictAll() }
+}
+
 internal fun avatarDataMemKey(source: String): String {
     return "avatar_mem:${source.length}:${fastStringFingerprint(source)}"
 }

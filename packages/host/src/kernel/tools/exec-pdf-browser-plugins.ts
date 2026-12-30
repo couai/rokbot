@@ -434,5 +434,31 @@ export async function execPdfBrowserPluginsTool(
     });
   }
 
+  const targetRole: 'admin' | 'member' = runner.db.getUserById(userId)?.role === 'admin' ? 'admin' : 'member';
+  const desktopPluginTool = runner.cuaRelay?.findOnlinePluginTool(toolName, userId, targetRole);
+  if (desktopPluginTool && desktopPluginTool.computerId && runner.cuaRelay) {
+    const res = await runner.cuaRelay.dispatchPluginCommand(
+      desktopPluginTool.computerId,
+      {
+        pluginId: desktopPluginTool.pluginId,
+        command: 'tool',
+        tool: desktopPluginTool.name,
+        input: args,
+      },
+      opts?.timeoutMs ?? 30_000,
+      {
+        userId,
+        role: targetRole,
+        agentId,
+        conversationAgentId: convId,
+        signal: opts?.signal,
+      },
+    );
+    return {
+      output: res.ok ? (res.data ?? { ok: true }) : { ok: false, error: res.error ?? 'Desktop plugin command failed' },
+      ...(res.ok ? {} : { isError: true }),
+    };
+  }
+
   return null;
 }

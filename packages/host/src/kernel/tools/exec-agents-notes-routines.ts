@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { extractSendMessageRelayText, type SendMessageRelayAttachment } from '../../storage/repos/transcript.js';
 import { uuid } from '../../util/ids.js';
 import { isBuiltinRokBotAppUiSkillRef, ROKBOT_APP_UI_SKILL_ID } from '../prompt-assembler.js';
 import { isValidCron } from '../scheduler.js';
@@ -278,23 +279,21 @@ export async function execAgentsNotesRoutinesTool(
       return { output: { error: `Group not found or inaccessible: ${groupId}` }, isError: true };
     }
     const limit = typeof args.limit === 'number' ? Math.max(1, Math.min(50, Math.floor(args.limit))) : 20;
-    const tail = runner.db.getTranscriptTail(groupId, undefined, limit * 3).entries;
-    const messages = tail
-      .filter((e) => e.kind === 'message' || e.kind === 'send-message')
-      .slice(-limit)
+    const messages = runner.db
+      .getActiveChatMessagesTail(groupId, limit)
       .map((e) => {
         const rec = e as {
           id?: string;
           role?: string;
           content?: string;
           author?: { id?: string; name?: string };
-          message?: { content?: string; text?: string };
+          message?: { content?: string; text?: string; attachments?: SendMessageRelayAttachment[] };
           timestampMs?: number;
         };
         const content =
           e.kind === 'message'
             ? String(rec.content ?? '')
-            : String(rec.message?.content ?? rec.message?.text ?? '');
+            : extractSendMessageRelayText(rec);
         const sender =
           rec.author?.name ??
           (e.kind === 'message' && rec.role === 'user' ? 'User' : groupRec.name);
@@ -500,6 +499,19 @@ export async function execAgentsNotesRoutinesTool(
       Intl.DateTimeFormat().resolvedOptions().timeZone ||
       undefined;
     const timeZone = triggerType === 'cron' ? (explicitTimeZone ?? defaultTimeZone) : explicitTimeZone;
+    let unattendedPolicy: 'ask' | 'allow-read-only' | 'skip' | undefined;
+    if (args.unattendedPolicy !== undefined) {
+      if (args.unattendedPolicy === 'allow-all') {
+        return {
+          output: { error: 'unattendedPolicy="allow-all" must be explicitly configured by an admin via UI/API, not by a Bot' },
+          isError: true,
+        };
+      }
+      if (args.unattendedPolicy !== 'ask' && args.unattendedPolicy !== 'allow-read-only' && args.unattendedPolicy !== 'skip') {
+        return { output: { error: 'unattendedPolicy must be ask, allow-read-only, or skip' }, isError: true };
+      }
+      unattendedPolicy = args.unattendedPolicy;
+    }
     if (triggerType === 'cron' && (!cron || !isValidCron(cron))) {
       return { output: { error: 'invalid cron expression' }, isError: true };
     }
@@ -512,6 +524,7 @@ export async function execAgentsNotesRoutinesTool(
         triggerType,
         cron,
         timeZone,
+        unattendedPolicy,
         prompt,
         enabled: args.enabled !== false,
       });
@@ -531,6 +544,19 @@ export async function execAgentsNotesRoutinesTool(
     const cron = typeof args.cron === 'string' ? args.cron : undefined;
     const timeZone =
       typeof args.timeZone === 'string' && args.timeZone.trim() ? args.timeZone.trim() : undefined;
+    let unattendedPolicy: 'ask' | 'allow-read-only' | 'skip' | undefined;
+    if (args.unattendedPolicy !== undefined) {
+      if (args.unattendedPolicy === 'allow-all') {
+        return {
+          output: { error: 'unattendedPolicy="allow-all" must be explicitly configured by an admin via UI/API, not by a Bot' },
+          isError: true,
+        };
+      }
+      if (args.unattendedPolicy !== 'ask' && args.unattendedPolicy !== 'allow-read-only' && args.unattendedPolicy !== 'skip') {
+        return { output: { error: 'unattendedPolicy must be ask, allow-read-only, or skip' }, isError: true };
+      }
+      unattendedPolicy = args.unattendedPolicy;
+    }
     if (triggerType !== 'webhook' && cron && !isValidCron(cron)) {
       return { output: { error: 'invalid cron expression' }, isError: true };
     }
@@ -539,6 +565,7 @@ export async function execAgentsNotesRoutinesTool(
       triggerType,
       cron,
       timeZone,
+      unattendedPolicy,
       prompt: typeof args.prompt === 'string' ? args.prompt : undefined,
       enabled: typeof args.enabled === 'boolean' ? args.enabled : undefined,
     });

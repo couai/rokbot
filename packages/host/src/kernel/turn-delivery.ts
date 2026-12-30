@@ -2,6 +2,8 @@ import { BackgroundJobReports } from './background-completion.js';
 import { createStepBudgetWarningReminder, type TurnStateHandle } from './engine/index.js';
 import { stripThinkTagBlocks } from './providers/think-tag-filter.js';
 import type { ChatMessage, ToolCall } from './providers/types.js';
+import type { HostDatabase } from '../storage/db.js';
+import { stripInvisibleChars } from '../util/silent-reply.js';
 import type { ToolExecutionResult } from './tools.js';
 import type { TurnLifecycle } from './turn-lifecycle.js';
 import type { TurnOptions } from './turn-options.js';
@@ -36,12 +38,6 @@ const LONG_TASK_TOOL_NAMES = new Set([
 
 const EXPLICIT_MESSAGE_DELIVERY_TOOLS = new Set([
   'SendToUser',
-]);
-
-const FRONTDESK_ASYNC_DISPATCH_TOOLS = new Set([
-  'DispatchWorkerTask',
-  'MessageWorker',
-  'CancelWorker',
 ]);
 
 const NON_SUBSTANTIVE_BOOKKEEPING_TOOLS = new Set([
@@ -106,6 +102,36 @@ export function stripVoiceProsodyTagsForDedupe(text: string): string {
   return normalizeDeliveredTextForDedupe(text.replace(VOICE_PROSODY_TAG_RE, ' '));
 }
 
+export const HIDDEN_REPLY_DEDUPE_WINDOW_MS = 60_000;
+
+/** Normalize a bot reply for short-window hidden-turn duplicate suppression. */
+export function normalizeReplyTextForRecentDedupe(text: string): string {
+  const stripped = stripVoiceProsodyTagsForDedupe(
+    stripVoiceEchoWrapper(stripInvisibleChars(stripThinkTagBlocks(String(text ?? '')))),
+  )
+    .replace(/\.{2,}|…+/g, '…')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  if (!stripped) return '';
+  const withoutTrailingPunct = stripped.replace(/[.。!！…~～\s]+$/, '').trim();
+  return withoutTrailingPunct || stripped;
+}
+
+export function isDuplicateOfRecentBotReply(
+  db: HostDatabase,
+  agentId: string,
+  text: string,
+  minTimestampMs = 0,
+  windowMs = HIDDEN_REPLY_DEDUPE_WINDOW_MS,
+): boolean {
+  const candidate = normalizeReplyTextForRecentDedupe(text);
+  if (!candidate) return false;
+  const sinceMs = Math.max(Date.now() - Math.max(1_000, windowMs), minTimestampMs);
+  const recent = db.getRecentVisibleBotReplyTexts(agentId, sinceMs);
+  return recent.some((entry) => normalizeReplyTextForRecentDedupe(entry.text) === candidate);
+}
+
 export function isLongTaskToolName(toolName: string): boolean {
   return (
     LONG_TASK_TOOL_NAMES.has(toolName) ||
@@ -141,6 +167,7 @@ export class TurnDelivery {
     private readonly turns: TurnLifecycle,
     private readonly convId: string,
     private readonly isSilenceAllowedTurn: boolean,
+    private readonly onJobReported?: (jobId: string) => void,
   ) {}
 
   get hasVoiceReply(): boolean { return this.voiceTranscripts.length > 0; }
@@ -156,17 +183,17 @@ export class TurnDelivery {
   }
 
   recordToolResult(tc: ToolCall, execRes: ToolExecutionResult): void {
-    const suppressedSendToUser =
-      tc.name === 'SendToUser' &&
-      Boolean(
-        execRes.output &&
-          typeof execRes.output === 'object' &&
-          !Array.isArray(execRes.output) &&
-          (execRes.output as Record<string, unknown>).suppressedSilent === true,
-      );
+    const outRec =
+      execRes.output && typeof execRes.output === 'object' && !Array.isArray(execRes.output)
+        ? (execRes.output as Record<string, unknown>)
+        : undefined;
+    const suppressedSendToUser = tc.name === 'SendToUser' && outRec?.suppressedSilent === true;
+    const suppressedSendVoiceNote =
+      (tc.name === 'SendVoiceNote' || tc.name === 'send_voice_note') && outRec?.suppressedSilent === true;
     if (
       !execRes.isError &&
       !suppressedSendToUser &&
+      !suppressedSendVoiceNote &&
       (tc.name === 'SendToUser' ||
         tc.name === 'SendVoiceNote' ||
         tc.name === 'send_voice_note' ||
@@ -202,12 +229,17 @@ export class TurnDelivery {
     for (const tc of toolCalls) {
       const ok = toolOutcomeOkById.get(tc.id) === true;
       if (ok && tc.name === 'ReadBackgroundJob' && !this.isSilenceAllowedTurn) {
-        this.jobReports ??= new BackgroundJobReports(this.turns, this.convId);
+        this.jobReports ??= new BackgroundJobReports(this.turns, this.convId, this.onJobReported);
         this.jobReports.observeRead(toolOutcomeRawById.get(tc.id), step);
       }
       if (ok && (tc.name === 'SendVoiceNote' || tc.name === 'send_voice_note')) {
-        const spoken = normalizeDeliveredTextForDedupe(String(tc.arguments.text ?? ''));
-        if (spoken) this.voiceTranscripts.push(spoken);
+        const outRec = toolOutcomeRawById.get(tc.id);
+        if (outRec?.suppressedSilent === true) {
+          this.endAfterBatch = true;
+        } else {
+          const spoken = normalizeDeliveredTextForDedupe(String(tc.arguments.text ?? ''));
+          if (spoken) this.voiceTranscripts.push(spoken);
+        }
       }
       if (ok && EXPLICIT_MESSAGE_DELIVERY_TOOLS.has(tc.name)) {
         this.explicitDeliveries += 1;
@@ -234,27 +266,6 @@ export class TurnDelivery {
         this.endAfterBatch = false;
       }
     }
-  }
-
-  canFinishFrontdesk(toolCalls: ToolCall[], { toolOutcomeOkById, toolOutcomeRawById }: ToolReceipts, textAccum: string): boolean {
-    const hasAsyncDispatchInBatch = toolCalls.some((tc) => {
-      if (toolOutcomeOkById.get(tc.id) !== true) return false;
-      const out = toolOutcomeRawById.get(tc.id);
-      if (tc.name === 'DispatchWorkerTask') return out?.status === 'running';
-      if (tc.name === 'MessageWorker') {
-        return out?.background === true || (out?.mode === 'steered' && out?.outcome === undefined);
-      }
-      return false;
-    });
-    const allToolsFrontdeskFinalizable = toolCalls.every(
-      (tc) =>
-        toolOutcomeOkById.get(tc.id) === true &&
-        (FRONTDESK_ASYNC_DISPATCH_TOOLS.has(tc.name) ||
-          EXPLICIT_MESSAGE_DELIVERY_TOOLS.has(tc.name) ||
-          NON_SUBSTANTIVE_BOOKKEEPING_TOOLS.has(tc.name)),
-    );
-    const userAlreadySawVisibleReply = textAccum.trim().length > 0 || this.explicitDeliveries > 0;
-    return hasAsyncDispatchInBatch && allToolsFrontdeskFinalizable && userAlreadySawVisibleReply;
   }
 
   alreadyDelivered(textAccum: string): boolean {
@@ -284,7 +295,10 @@ export class TurnDelivery {
 
     // These optional nudges would explicitly contradict a constrained reply.
     // Approval, verification, recovery and step-budget notices still apply.
-    const exactReply = /\b(?:(?:reply|answer|respond|return|output)\s+(?:with\s+)?(?:only|exactly)|(?:json|csv|xml)\s+only|no progress updates)\b|仅(?:需)?(?:回复|输出|返回)|只(?:需)?(?:回复|输出|返回)|不要(?:汇报|播报)进度/i.test(userPrompt);
+    const exactReply =
+      /\b(?:(?:reply|answer|respond|return|output)\s+(?:with\s+|as\s+)?(?:only|exactly)|only\s+(?:reply|answer|respond|return|output)\s+(?:with|in|as|(?:(?:a|the)\s+)?(?:(?:valid|raw|pure|strict|single)\s+)*(?:json|csv|xml)\b)|(?:json|csv|xml)(?:\s+(?:object|array))?(?:,\s*|\s+)(?:only|and\s+nothing\s+else)|no progress updates)\b|\b(?:return|output|reply|answer|respond)\b[^\n.]{0,40}\b(?:json|csv|xml)(?:\s+(?:object|array))?(?:,\s*|\s+)(?:only|and\s+nothing\s+else)\b|仅(?:需)?(?:回复|输出|返回)|只(?:需)?(?:回复|输出|返回)|不要(?:汇报|播报)进度/i.test(
+        userPrompt,
+      );
     // Gentle mid-turn progress nudge for slow or long-running tool chains with nothing user-visible yet.
     if (
       !exactReply &&
@@ -294,7 +308,7 @@ export class TurnDelivery {
       !turnOpts?.hiddenPrompt &&
       turnOpts?.role !== 'automation' &&
       !isDemoLlmMode() &&
-      (Date.now() - this.turnStartMs >= 1500 ||
+      (Date.now() - this.turnStartMs >= 6_000 ||
         turnState.stepIndex >= 1 ||
         // A fast foreground shell command has already completed. Keep the
         // user's question last unless time or another step warrants a nudge.

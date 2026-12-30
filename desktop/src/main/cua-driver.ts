@@ -2913,6 +2913,11 @@ export class CuaHostRelay {
     }
   }
 
+  async refreshPluginCatalog(): Promise<void> {
+    await this.registerNow().catch(() => undefined);
+    this.refreshLegacyCatalog();
+  }
+
   private stopLegacyBridge(): void {
     if (this.legacyBridge) {
       this.legacyBridge.stop();
@@ -3025,6 +3030,29 @@ export class CuaHostRelay {
       ? (await this.permissionStore.getPermission()) === 'never'
       : false;
     const cuaEnabled = !permissionNever && status.enabled;
+    let pluginTools: Array<Record<string, unknown>> = [];
+    if (this.pluginHost && !permissionNever) {
+      try {
+        await this.pluginHost.reload?.();
+      } catch {
+        // non-fatal plugin reload error
+      }
+      const listed = this.pluginHost.listPublic?.() ?? [];
+      for (const p of listed) {
+        const pluginName = typeof p.name === 'string' ? p.name : p.name?.en ?? p.name?.zh ?? p.id;
+        for (const t of p.tools ?? []) {
+          pluginTools.push({
+            pluginId: p.id,
+            pluginName,
+            name: t.name,
+            namespacedName: t.namespacedName,
+            description: t.description,
+            inputSchema: t.inputSchema,
+            readOnlyHint: t.readOnlyHint === true,
+          });
+        }
+      }
+    }
     const res = await this.hostBridge.request({
       method: 'POST',
       path: '/local/computers/register',
@@ -3042,6 +3070,7 @@ export class CuaHostRelay {
         permissions: status.permissions,
         capabilities: status.capabilities,
         tools: [...CUA_TOOL_NAMES],
+        pluginTools,
         ...(meta
           ? {
               appVersion: meta.appVersion,
@@ -3126,6 +3155,10 @@ export class CuaHostRelay {
       const cmds = Array.isArray(body?.commands) ? body.commands : [];
       for (const item of cmds) {
         const action = String(item.action ?? item.tool ?? item.command ?? '');
+        if (action === 'plugin_command' && this.pluginHost) {
+          await this.executePolledPluginCommand(item);
+          continue;
+        }
         if (action === 'cua_emergency_stop' || action === 'cua_reset_emergency_stop') {
           const commandId = String(item.requestId ?? item.commandId ?? item.id ?? '');
           const args = item.args && typeof item.args === 'object' ? (item.args as Record<string, unknown>) : {};
@@ -3179,6 +3212,10 @@ export class CuaHostRelay {
     for (const item of queue) {
       const commandId = String(item.requestId ?? item.commandId ?? item.id ?? '');
       const action = String(item.action ?? item.tool ?? item.command ?? '');
+      if (action === 'plugin_command' && this.pluginHost) {
+        await this.executePolledPluginCommand(item);
+        continue;
+      }
       const args =
         item.args && typeof item.args === 'object'
           ? (item.args as Record<string, unknown>)
@@ -3235,6 +3272,49 @@ export class CuaHostRelay {
     }
 
     return queue.length;
+  }
+
+  private async executePolledPluginCommand(item: Record<string, unknown>): Promise<void> {
+    const commandId = String(item.requestId ?? item.commandId ?? item.id ?? '');
+    const args =
+      item.args && typeof item.args === 'object'
+        ? (item.args as Record<string, unknown>)
+        : {};
+    const pluginId = String(args.pluginId ?? '').trim();
+    const cmd = String(args.command ?? 'tool').trim();
+    try {
+      if (!this.pluginHost) throw new Error('Desktop PluginHost unavailable');
+      if (!pluginId) throw new Error('pluginId is required');
+      const data =
+        cmd === 'action'
+          ? await this.pluginHost.runAction(pluginId, String(args.actionId ?? args.action ?? ''), args.payload ?? args)
+          : await this.pluginHost.callTool(pluginId, String(args.tool ?? args.name ?? ''), args.input ?? args.args ?? {});
+      await this.hostBridge.request({
+        method: 'POST',
+        path: `/local/computers/${encodeURIComponent(this.machineId)}/cua/result`,
+        body: {
+          requestId: commandId,
+          commandId,
+          ok: true,
+          action: 'plugin_command',
+          result: { data },
+        },
+      });
+    } catch (err) {
+      await this.hostBridge
+        .request({
+          method: 'POST',
+          path: `/local/computers/${encodeURIComponent(this.machineId)}/cua/result`,
+          body: {
+            requestId: commandId,
+            commandId,
+            ok: false,
+            action: 'plugin_command',
+            error: err instanceof Error ? err.message : String(err),
+          },
+        })
+        .catch(() => undefined);
+    }
   }
 
   private scheduleNext(delayMs: number): void {

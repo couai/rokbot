@@ -185,7 +185,12 @@ export async function executeCodingWorkbenchTool(
         {
           projectId: String(args.projectId ?? ''),
           title: typeof args.title === 'string' ? args.title : undefined,
-          engine: args.engine === 'claude' ? 'claude' : (cfg.defaultEngine === 'claude' ? 'claude' : 'codex'),
+          engine:
+            args.engine === 'claude' || args.engine === 'agy' || args.engine === 'acp' || args.engine === 'codex'
+              ? args.engine
+              : cfg.defaultEngine === 'claude' || cfg.defaultEngine === 'agy' || cfg.defaultEngine === 'acp'
+                ? cfg.defaultEngine
+                : 'codex',
           model: typeof args.model === 'string' ? args.model : undefined,
           effort: typeof args.effort === 'string' ? args.effort : undefined,
           permissionMode: typeof args.permissionMode === 'string' ? args.permissionMode : (typeof cfg.defaultPermissionMode === 'string' ? cfg.defaultPermissionMode : 'acceptEdits'),

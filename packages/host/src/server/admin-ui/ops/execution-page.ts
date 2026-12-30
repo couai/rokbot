@@ -154,7 +154,8 @@ export const ADMIN_UI_OPS_EXECUTION_PAGE_JS = `
       api('/users').catch(function () { return { users: [] }; }),
       api('/diagnostics').catch(function () { return null; }),
       api('/computers').catch(function () { return localApi('/computers').catch(function () { return { computers: [] }; }); }),
-      api('/vnc/viewer').catch(function () { return { viewers: [] }; })
+      api('/vnc/viewer').catch(function () { return { viewers: [] }; }),
+      api('/acp/agents').catch(function () { return { agents: [], presets: [] }; })
     ]);
     state.boxConfig = res[0] || null;
     if (res[1]) {
@@ -166,6 +167,8 @@ export const ADMIN_UI_OPS_EXECUTION_PAGE_JS = `
     if (res[4]) state.diagnostics = res[4];
     state.computers = (res[5] && res[5].computers) || [];
     state.vncViewers = (res[6] && (res[6].viewers || res[6].sessions)) || [];
+    state.acpAgents = (res[7] && res[7].agents) || [];
+    state.acpPresets = (res[7] && res[7].presets) || [];
     if (!state.execBoxDraft) {
       state.execBoxDraft = opsBuildBoxDraft(state.boxConfig, state.diagnostics);
     }
@@ -599,6 +602,55 @@ export const ADMIN_UI_OPS_EXECUTION_PAGE_JS = `
       '<div class="table-wrap" style="margin-bottom:16px"><table><thead><tr><th>' + t('节点名称', 'Machine') + '</th><th>' + t('平台', 'Platform') + '</th><th>' + t('连接状态', 'Status') + '</th><th>CUA</th><th>' + t('显示器', 'Displays') + '</th><th></th></tr></thead><tbody>' + (cuaRows || '<tr><td colspan="6" style="color:var(--text-muted)">' + t('暂无已注册桌面 CUA 节点', 'No Desktop CUA nodes registered') + '</td></tr>') + '</tbody></table></div>' +
       '<div style="font-size:12px;font-weight:600;color:var(--text-secondary);margin-bottom:8px">' + t('活跃 VNC 会话', 'Active VNC Sessions') + ' (' + (state.vncViewers || []).length + ')</div>' +
       '<div class="table-wrap"><table><thead><tr><th>Bot</th><th>' + t('槽位', 'Slot') + '</th><th>' + t('用户', 'User') + '</th><th>' + t('来源 IP', 'Remote IP') + '</th><th>' + t('连接时间', 'Connected At') + '</th><th></th></tr></thead><tbody>' + (vncRows || '<tr><td colspan="6" style="color:var(--text-muted)">' + t('当前无活跃 VNC 会话', 'No active VNC viewer sessions') + '</td></tr>') + '</tbody></table></div>' +
+      '</div>' +
+
+      '<div class="card" id="acpAgentsCard" style="margin-top:18px">' +
+      '<div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px">' +
+      '<div><div style="font-size:15px;font-weight:600">' + t('外部 ACP Agent', 'External ACP Agents') + ' <span class="badge" style="margin-left:6px">' + (state.acpAgents || []).length + '</span></div>' +
+      '<div style="font-size:12.5px;color:var(--text-secondary)">' + t('配置可供 Bot 通过内核 acp_* 工具直接调用的外部 Coding Agent（启用后工具自动可见）', 'Configure external ACP coding agents exposed to Bots via kernel acp_* tools') + '</div></div>' +
+      '<div class="row" style="gap:6px;flex-wrap:wrap">' +
+      ((state.acpPresets || []).map(function (p) {
+        return '<button type="button" class="btn btn-secondary btn-xs" data-acp-preset="' + esc(p.id) + '">+ ' + esc(p.name) + '</button>';
+      }).join('')) +
+      '</div>' +
+      '</div>' +
+      '<div class="table-wrap" style="margin-bottom:14px"><table><thead><tr><th>ID</th><th>' + t('名称', 'Name') + '</th><th>' + t('命令', 'Command') + '</th><th>' + t('沙箱', 'Sandbox') + '</th><th>' + t('状态', 'Status') + '</th><th></th></tr></thead><tbody>' +
+      ((state.acpAgents || []).length > 0
+        ? (state.acpAgents || []).map(function (ag) {
+            return '<tr>' +
+              '<td class="mono">' + esc(ag.id) + '</td>' +
+              '<td>' + esc(ag.name) + '</td>' +
+              '<td class="mono" style="font-size:12px">' + esc(ag.command + ((ag.args && ag.args.length) ? (' ' + ag.args.join(' ')) : '')) + '</td>' +
+              '<td><span class="badge">' + esc(ag.sandbox || 'workspace-write') + '</span></td>' +
+              '<td>' + (ag.enabled ? '<span class="badge badge-success">' + t('已启用', 'Enabled') + '</span>' : '<span class="badge">' + t('已禁用', 'Disabled') + '</span>') + '</td>' +
+              '<td style="text-align:right;white-space:nowrap">' +
+              '<button type="button" class="btn btn-secondary btn-xs" data-acp-probe="' + esc(ag.id) + '">' + t('探测', 'Probe') + '</button> ' +
+              '<button type="button" class="btn btn-secondary btn-xs" data-acp-toggle="' + esc(ag.id) + '">' + (ag.enabled ? t('禁用', 'Disable') : t('启用', 'Enable')) + '</button> ' +
+              '<button type="button" class="btn btn-secondary btn-xs" style="color:var(--danger)" data-acp-del="' + esc(ag.id) + '">' + t('删除', 'Delete') + '</button>' +
+              '</td></tr>';
+          }).join('')
+        : '<tr><td colspan="6" style="color:var(--text-muted)">' + t('尚未配置外部 ACP Agent；点击上方预设或使用下方表单添加', 'No external ACP agents configured yet') + '</td></tr>') +
+      '</tbody></table></div>' +
+      '<form id="acpAgentForm" style="border-top:1px solid var(--border-subtle);padding-top:12px">' +
+      '<div class="grid-3">' +
+      '<div class="field-group"><label class="field-label">ID</label><input class="input mono" id="acpFormId" placeholder="claude-code" required /></div>' +
+      '<div class="field-group"><label class="field-label">' + t('显示名称', 'Display Name') + '</label><input class="input" id="acpFormName" placeholder="Claude Code (ACP)" required /></div>' +
+      '<div class="field-group"><label class="field-label">' + t('沙箱模式', 'Sandbox Mode') + '</label><select class="select" id="acpFormSandbox"><option value="workspace-write">workspace-write</option><option value="read-only">read-only</option><option value="none">none</option></select></div>' +
+      '</div>' +
+      '<div class="grid-3">' +
+      '<div class="field-group"><label class="field-label">' + t('可执行命令', 'Command') + '</label><input class="input mono" id="acpFormCommand" placeholder="claude-agent-acp" required /></div>' +
+      '<div class="field-group"><label class="field-label">' + t('参数（空格分隔）', 'Args (space-separated)') + '</label><input class="input mono" id="acpFormArgs" placeholder="--experimental-acp" /></div>' +
+      '<div class="field-group"><label class="field-label">' + t('访问范围', 'Access Scope') + '</label><select class="select" id="acpFormAccessScope"><option value="admin">' + t('仅管理员 (默认)', 'Admin only (default)') + '</option><option value="all">' + t('所有成员', 'All users') + '</option></select></div>' +
+      '</div>' +
+      '<div class="grid-2">' +
+      '<div class="field-group"><label class="field-label">' + t('额外只读目录（逗号分隔，如 ~/.claude）', 'Extra Read Paths (comma-separated)') + '</label><input class="input mono" id="acpFormExtraRead" placeholder="~/.claude" /></div>' +
+      '<div class="field-group"><label class="field-label">' + t('连接池空闲 TTL (ms，0 关闭)', 'Idle Pool TTL (ms, 0 disables)') + '</label><input class="input mono" id="acpFormIdleTtl" type="number" min="0" placeholder="300000" /></div>' +
+      '</div>' +
+      '<div class="row" style="justify-content:space-between;align-items:center">' +
+      '<span id="acpProbeStatus" style="font-size:12px;color:var(--text-secondary)"></span>' +
+      '<button type="submit" class="btn btn-sm">' + t('保存 ACP Agent', 'Save ACP Agent') + '</button>' +
+      '</div>' +
+      '</form>' +
       '</div>' +
       '</section>'
     );

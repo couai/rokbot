@@ -248,26 +248,14 @@ export function updateAgent({ deps, method, args, auth, slim }: RpcCall): unknow
     if (profile.avatarShape !== undefined) patch.avatarShape = str(profile, 'avatarShape', `${method}.profile`, { min: 1, max: 40 });
     if (profile.avatarColor !== undefined) patch.avatarColor = str(profile, 'avatarColor', `${method}.profile`, { min: 1, max: 40 });
     if (profile.avatarStyle !== undefined) patch.avatarStyle = normalizeAvatarStyle(str(profile, 'avatarStyle', `${method}.profile`));
-    if (profile.executionMode !== undefined) {
-      const em = str(profile, 'executionMode', `${method}.profile`);
-      if (em !== 'inherit' && em !== 'adaptive' && em !== 'single' && em !== 'frontdesk') {
-        throw badRequest(`${method}.profile.executionMode: must be inherit, adaptive, or single`);
-      }
-      patch.executionMode = em === 'frontdesk' ? 'adaptive' : em;
-    }
+    // Silently ignore stale `executionMode` from legacy callers.
   } else if (args.avatarStyle === undefined && args.executionMode === undefined) {
     throw badRequest(`${method}: args.profile: must be object`);
   }
   if (args.avatarStyle !== undefined) {
     patch.avatarStyle = normalizeAvatarStyle(str(args, 'avatarStyle', method));
   }
-  if (args.executionMode !== undefined) {
-    const em = str(args, 'executionMode', method);
-    if (em !== 'inherit' && em !== 'adaptive' && em !== 'single' && em !== 'frontdesk') {
-      throw badRequest(`${method}: args.executionMode: must be inherit, adaptive, or single`);
-    }
-    patch.executionMode = em === 'frontdesk' ? 'adaptive' : em;
-  }
+  // Silently ignore stale top-level `args.executionMode` from legacy callers.
   const updated = deps.db.updateAgentFields(id, patch)!;
   const summary = deps.db.toAgentSummary(updated, slim);
   deps.bus.publish(

@@ -1086,6 +1086,16 @@ export class HostHttpClient {
     });
   }
 
+  prefetchSuggestions(
+    body: Omit<SuggestionsRequest, 'prefetch'>,
+    options?: RequestOptions,
+  ): Promise<{ accepted: boolean; cached?: boolean; agentId?: string; requestId?: string }> {
+    return this.request('POST', '/local/suggestions', {
+      ...options,
+      body: { ...body, prefetch: true },
+    });
+  }
+
   getInlineCompletion(
     body: { agentId: string; text: string; locale?: string },
     options?: RequestOptions,

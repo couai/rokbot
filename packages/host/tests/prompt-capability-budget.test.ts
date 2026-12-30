@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHostServer } from '../src/server/app.js';
-import { adaptBasePromptForExecutionEnv, type AssemblePromptParams } from '../src/kernel/prompt-assembler.js';
+import { adaptBasePromptForExecutionEnv, splitCrossTaskPrompt, type AssemblePromptParams } from '../src/kernel/prompt-assembler.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -34,7 +34,7 @@ describe('capability-aware system prompt', () => {
     const { assemble } = fixture();
     const catalog = '## Additional tools\nReadNote';
     for (const mode of [
-      { locale: 'zh' }, { dualBrainFrontdesk: true },
+      { locale: 'zh' },
       { role: 'computerUse', locale: 'en' }, { role: 'computerUse', locale: 'zh' },
     ] as const) {
       const scoped = (boxWorkspaceRoot: string) => assemble({
@@ -105,15 +105,10 @@ describe('capability-aware system prompt', () => {
     const names = ['HostSystemInfo', 'DispatchWorkerTask', 'ToolSearch'];
     const permittedTools = names.map(name => ({ name, source: 'connector' as const }));
     const extraRuntimeSections = [{ key: 'deferred_tools', content: 'Load via ToolSearch' }];
-    for (const mode of [{ locale: 'en' }, { locale: 'zh' }, { dualBrainFrontdesk: true }] as const) {
+    for (const mode of [{ locale: 'en' }, { locale: 'zh' }] as const) {
       const { prompt } = assemble({ ...mode, permittedTools, extraRuntimeSections });
       for (const name of names) expect(prompt).not.toContain(name);
     }
-    const frontdesk = assemble({ dualBrainFrontdesk: true, permittedTools: names.map(name => ({ name })) });
-    for (const name of names) expect(frontdesk.prompt).toContain(name);
-    const noDiagnostics = assemble({ dualBrainFrontdesk: true, permittedTools: [{ name: 'ToolSearch' }] });
-    expect(noDiagnostics.prompt).toContain('ToolSearch');
-    expect(noDiagnostics.prompt).not.toMatch(/HostSystemInfo|DispatchWorkerTask/);
   });
 
   it('does not reintroduce disabled diagnostics while adapting legacy no-Box guidance', () => {
@@ -269,5 +264,45 @@ describe('capability-aware system prompt', () => {
     });
     expect(smallPrompt).toContain('## 8. Files & media');
     expect(smallPrompt).toContain('## 9. Cards & apps');
+  });
+
+  it('P2 #18-#20: deep-clones PromptSettingsStore cache/previous, aligns ZH parent kickoff, aligns edit receipt wording, and keeps coding static prompt within KV cohort bounds', () => {
+    const { server, speaker, assemble } = fixture();
+
+    // P2 #18: mutating returned previous revision cannot corrupt cached PromptSettingsStore
+    server.kernel.prompts.settingsStore.save('parent', { content: 'Custom V1\nApproval\nAPI key\nrokbot-app-ui' });
+    server.kernel.prompts.settingsStore.save('parent', { content: 'Custom V2\nApproval\nAPI key\nrokbot-app-ui' });
+    const firstGet = server.kernel.prompts.settingsStore.get('parent');
+    expect(firstGet.previous?.content).toBe('Custom V1\nApproval\nAPI key\nrokbot-app-ui');
+    if (firstGet.previous) firstGet.previous.content = 'MUTATED';
+    const secondGet = server.kernel.prompts.settingsStore.get('parent');
+    expect(secondGet.previous?.content).toBe('Custom V1\nApproval\nAPI key\nrokbot-app-ui');
+
+    // Restore original for P2 #19 & #20 checks
+    server.kernel.prompts.settingsStore.save('parent', { restore: 'original' });
+
+    // P2 #19: ZH parent skips pre-tool prose when exact-output or JSON-only is requested
+    const zhCoding = assemble({ locale: 'zh', permittedTools: [{ name: 'box_read_file' }, { name: 'box_edit_file' }] });
+    expect(zhCoding.prompt).toContain('若要求仅输出精确格式或 JSON，则跳过调工具前的开场白');
+    expect(zhCoding.prompt).not.toContain('即便最终要求仅输出 JSON/精确格式');
+
+    // P2 #20: shell-disabled edit receipt does not claim sha256 is always in model-visible receipt, and gates box_apply_edits on permission
+    const enRestricted = assemble({ locale: 'en', permittedTools: [{ name: 'box_read_file' }, { name: 'box_edit_file' }] });
+    expect(enRestricted.prompt).toContain('compact ok confirmation; skip post-edit rereads');
+    expect(enRestricted.prompt).not.toContain('box_apply_edits');
+    expect(enRestricted.prompt).not.toContain('ok+sha256');
+    const enCoding = assemble({ locale: 'en', permittedTools: [{ name: 'box_read_file' }, { name: 'box_edit_file' }, { name: 'box_apply_edits' }] });
+    expect(enCoding.prompt).toContain('compact ok confirmation (box_apply_edits verifies writes cleanly on disk)');
+    expect(enCoding.prompt).not.toContain('ok+sha256');
+    const zhCodingFull = assemble({ locale: 'zh', permittedTools: [{ name: 'box_read_file' }, { name: 'box_edit_file' }, { name: 'box_apply_edits' }] });
+    expect(zhCodingFull.prompt).toContain('edits 返回 `ok` 确认（`box_apply_edits` 已校验落盘）');
+    expect(zhCodingFull.prompt).not.toContain('`ok`+`sha256`');
+
+    // Static coding system prompt bytes stay within KV cohort threshold (>= 8,150 B and <= 9,500 B)
+    const hostTools = server.kernel.tools.getToolsForAgent(speaker.id, { userId: speaker.ownerUserId });
+    const fullEnStatic = splitCrossTaskPrompt(assemble({ locale: 'en', permittedTools: hostTools }), { boxMode: 'host' }).staticPrompt;
+    const staticEnBytes = Buffer.byteLength(fullEnStatic, 'utf8');
+    expect(staticEnBytes).toBeGreaterThanOrEqual(8_150);
+    expect(staticEnBytes).toBeLessThanOrEqual(9_500);
   });
 });

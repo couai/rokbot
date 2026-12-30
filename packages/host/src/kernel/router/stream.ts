@@ -299,7 +299,26 @@ export async function* streamWithFallback(
                   })
                 : (retryDelays[transientRetries] ?? 500);
               transientRetries += 1;
-              await sleepAbortable(delayMs, req.signal);
+              let retryNotified = false;
+              if (delayMs >= 400 && !req.signal?.aborted) {
+                try {
+                  req.onRetryDelay?.({ attempt: transientRetries, delayMs, status });
+                  retryNotified = true;
+                } catch {
+                  // progress notifications must never block retry backoff
+                }
+              }
+              try {
+                await sleepAbortable(delayMs, req.signal);
+              } finally {
+                if (retryNotified) {
+                  try {
+                    req.onRetrySettled?.();
+                  } catch {
+                    // cleanup errors must never mask retry recovery or abort errors
+                  }
+                }
+              }
               if (!req.signal?.aborted) {
                 continue attemptLoop;
               }

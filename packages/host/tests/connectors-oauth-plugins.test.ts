@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createHostServer, type HostServer } from '../src/server/app.js';
 import type { FetchLike } from '../src/kernel/providers/types.js';
 import { getPluginEngine } from '../src/plugins/engine.js';
+import { validatePluginManifest } from '../src/plugins/types.js';
+import { executeDeclarativeHttpAction } from '../src/connectors/native-executors.js';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -694,5 +696,133 @@ describe('Connectors OAuth 2.1 DCR, Composio Gateway, Native Executors, Plugin H
     expect(res.renderedCard?.cardType).toBe('connector-auth');
     expect(res.renderedCard?.data.connectorId).toBe('google-calendar');
     expect(res.renderedCard?.data.status).toBe('auth-required');
+  });
+
+  it('supports leading {{config.baseUrl}} and {{args.*}} in declarative httpActions urlTemplate with SSRF safety (#629)', async () => {
+    const requestedUrls: string[] = [];
+    const mockFetch: FetchLike = async (input) => {
+      requestedUrls.push(typeof input === 'string' ? input : input.toString());
+      return jsonResponse([{ number: 1, title: 'Demo issue' }]);
+    };
+
+    // 1. validatePluginManifest accepts leading {{config.baseUrl}} and rejects leading {{args.url}}
+    const validManifest = validatePluginManifest({
+      id: 'gitea-pack',
+      name: { zh: 'Gitea', en: 'Gitea' },
+      description: { zh: '自托管 Git', en: 'Self-hosted Git' },
+      version: '1.0.0',
+      author: 'Test',
+      category: 'productivity',
+      icon: 'git-branch',
+      permissions: ['connectors'],
+      connectors: [
+        {
+          id: 'gitea-custom',
+          name: 'Gitea',
+          category: 'dev',
+          authType: 'bearer',
+          defaultTools: [{ name: 'gitea_list_issues', description: 'List issues', readOnlyHint: true }],
+          httpActions: {
+            gitea_list_issues: {
+              method: 'GET',
+              urlTemplate: '{{config.baseUrl}}/api/v1/repos/{{args.owner}}/{{args.repo}}/issues',
+              queryParams: { state: '{{args.state}}' },
+              authPlacement: 'header',
+              authHeaderName: 'Authorization',
+              authPrefix: 'token ',
+            },
+          },
+        },
+      ],
+    });
+    expect(validManifest.connectors?.[0]?.httpActions?.gitea_list_issues?.urlTemplate).toBe(
+      '{{config.baseUrl}}/api/v1/repos/{{args.owner}}/{{args.repo}}/issues',
+    );
+
+    expect(() =>
+      validatePluginManifest({
+        id: 'bad-pack',
+        name: { zh: 'Bad', en: 'Bad' },
+        description: { zh: 'Bad', en: 'Bad' },
+        version: '1.0.0',
+        author: 'Test',
+        category: 'productivity',
+        icon: 'puzzle',
+        permissions: ['connectors'],
+        connectors: [
+          {
+            id: 'bad-conn',
+            name: 'Bad',
+            category: 'dev',
+            authType: 'bearer',
+            defaultTools: [{ name: 'bad_fetch', description: 'Bad fetch' }],
+            httpActions: {
+              bad_fetch: { method: 'GET', urlTemplate: '{{args.url}}/issues' },
+            },
+          },
+        ],
+      }),
+    ).toThrow(/urlTemplate/);
+
+    // 2. Plugin registry also accepts {{config.baseUrl}} and rejects {{args.url}}
+    const { server, adminToken } = await bootServer(mockFetch);
+    const badRes = await fetch(`${server.url}/local/connectors/plugins`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pack: {
+          id: 'bad-reg-pack',
+          name: 'Bad Reg',
+          version: '1.0.0',
+          connectors: [
+            {
+              id: 'bad-reg',
+              name: 'Bad Reg',
+              category: 'dev',
+              authType: 'bearer',
+              httpActions: { bad_act: { method: 'GET', urlTemplate: '{{args.url}}/api' } },
+            },
+          ],
+        },
+      }),
+    });
+    expect(badRes.status).toBe(400);
+
+    // 3. Execution normalizes trailing slash on config.baseUrl and URL-encodes {{args.*}} segments
+    const action = validManifest.connectors![0]!.httpActions!.gitea_list_issues!;
+    const okRes = await executeDeclarativeHttpAction({
+      action,
+      args: { owner: 'my org', repo: 'foo/bar', state: 'open' },
+      config: { baseUrl: 'https://gitea.example.com/' },
+      token: 'gt-tok',
+      fetchImpl: mockFetch,
+      lookupFn: PUBLIC_DNS_LOOKUP,
+    });
+    expect(okRes.isError).toBeFalsy();
+    expect(requestedUrls[0]).toBe(
+      'https://gitea.example.com/api/v1/repos/my%20org/foo%2Fbar/issues?state=open',
+    );
+
+    // 4. Non-http(s) and loopback/private baseUrl are rejected cleanly
+    const ftpRes = await executeDeclarativeHttpAction({
+      action,
+      args: { owner: 'org', repo: 'repo' },
+      config: { baseUrl: 'ftp://gitea.example.com' },
+      token: 'gt-tok',
+      fetchImpl: mockFetch,
+      lookupFn: PUBLIC_DNS_LOOKUP,
+    });
+    expect(ftpRes.isError).toBe(true);
+
+    const loopbackRes = await executeDeclarativeHttpAction({
+      action,
+      args: { owner: 'org', repo: 'repo' },
+      config: { baseUrl: 'http://127.0.0.1:3000' },
+      token: 'gt-tok',
+      fetchImpl: mockFetch,
+      lookupFn: async () => [{ address: '127.0.0.1' }],
+    });
+    expect(loopbackRes.isError).toBe(true);
+    expect(requestedUrls).toHaveLength(1);
   });
 });

@@ -17,6 +17,20 @@ import { humanizeProgressText, resolveCommandAwareToolLabel } from '@/components
 import { useChatStore } from '@/stores/chat-store';
 import { api } from '@/transport/api-client';
 
+export interface TaskCapsuleWorkerPreview {
+  id: string;
+  title: string;
+  activity?: string;
+  model?: string;
+  steps?: number;
+  startedAtMs?: number;
+  kind?: 'subagent' | 'job' | 'acp';
+  acpProfileId?: string;
+  acpMode?: string;
+  acpPlan?: Array<{ content: string; status?: string; priority?: string }>;
+  acpRecentTools?: Array<{ title: string; kind?: string; status?: string }>;
+}
+
 export interface TaskCapsuleProgress {
   title?: string;
   summary?: string;
@@ -46,6 +60,7 @@ export interface TaskCapsuleProgress {
     detail?: string;
     startedAtMs?: number;
   };
+  workersPreview?: TaskCapsuleWorkerPreview[];
 }
 
 export interface TaskCapsuleAgentLike {
@@ -222,6 +237,7 @@ export const TaskCapsule: React.FC<TaskCapsuleProps> = ({
   const runningJobsList = (projection?.backgroundJobs ?? []).filter(
     (j) => j.status === 'running',
   );
+  const acpWorkersList = (ap?.workersPreview ?? []).filter((w) => w.kind === 'acp');
 
   const runAction = async (key: string, fn: () => Promise<unknown>) => {
     setActionBusy(key);
@@ -458,6 +474,105 @@ export const TaskCapsule: React.FC<TaskCapsuleProps> = ({
             </div>
           )}
 
+          {/* ACP Agents Live Progress */}
+          {acpWorkersList.length > 0 && (
+            <div data-testid="capsule-acp-section" className="space-y-2">
+              <div className="text-[10.5px] font-semibold text-[var(--rok-text-muted)]">
+                {bi('ACP 代理', 'ACP Agents', lang)}
+              </div>
+              {acpWorkersList.map((w) => {
+                const elapsed = formatStepElapsed(w.startedAtMs, nowMs);
+                return (
+                  <div
+                    key={w.id}
+                    className="rounded-xl border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)]/70 p-2.5 space-y-1.5 text-[11px]"
+                  >
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--rok-blue-accent)]/15 text-[var(--rok-blue-accent)] text-[9.5px] font-semibold shrink-0">
+                          ACP
+                        </span>
+                        <span className="font-semibold text-[var(--rok-text-primary)] truncate">
+                          {w.acpProfileId || w.title}
+                        </span>
+                        {w.acpMode && (
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] text-[9.5px] font-mono shrink-0">
+                            {w.acpMode}
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[10px] text-[var(--rok-text-muted)] font-mono shrink-0">
+                        {typeof w.steps === 'number' && w.steps > 0 ? `#${w.steps}` : ''}
+                        {typeof w.steps === 'number' && w.steps > 0 && elapsed ? ' · ' : ''}
+                        {elapsed}
+                      </span>
+                    </div>
+                    {w.acpPlan && w.acpPlan.length > 0 && (
+                      <div className="space-y-0.5 pt-0.5">
+                        {w.acpPlan.map((item, idx) => {
+                          const s = (item.status ?? '').toLowerCase();
+                          const isDone = s === 'completed' || s === 'done';
+                          const isActive = s === 'in_progress' || s === 'active' || s === 'running';
+                          return (
+                            <div
+                              key={`${w.id}-plan-${idx}`}
+                              className="flex items-start gap-1.5 text-[10.5px] text-[var(--rok-text-secondary)]"
+                            >
+                              {isDone ? (
+                                <CheckCircle2 className="w-3 h-3 text-[var(--rok-success)] shrink-0 mt-0.5" />
+                              ) : isActive ? (
+                                <Loader2 className="w-3 h-3 animate-spin text-[var(--rok-blue-accent)] shrink-0 mt-0.5" />
+                              ) : (
+                                <span className="w-3 h-3 inline-flex items-center justify-center shrink-0 mt-0.5 text-[var(--rok-text-muted)]">
+                                  ○
+                                </span>
+                              )}
+                              <span className={`min-w-0 break-words ${isDone ? 'line-through opacity-75' : ''}`}>
+                                {item.content}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {w.acpRecentTools && w.acpRecentTools.length > 0 && (
+                      <div className="space-y-0.5 pt-1 border-t border-[var(--rok-border-subtle)]/70">
+                        {w.acpRecentTools.map((tc, idx) => (
+                          <div
+                            key={`${w.id}-tool-${idx}`}
+                            className="flex items-center justify-between gap-2 text-[10px] text-[var(--rok-text-muted)]"
+                          >
+                            <span className="truncate font-mono">{tc.title}</span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {tc.kind && (
+                                <span className="px-1 py-0.2 rounded bg-[var(--rok-bg-surface-2)] text-[9.5px]">
+                                  {tc.kind}
+                                </span>
+                              )}
+                              {tc.status && (
+                                <span
+                                  className={`px-1 py-0.2 rounded text-[9.5px] ${
+                                    tc.status === 'completed'
+                                      ? 'bg-[var(--rok-success)]/15 text-[var(--rok-success)]'
+                                      : tc.status === 'failed' || tc.status === 'error'
+                                        ? 'bg-[var(--rok-danger)]/15 text-[var(--rok-danger)]'
+                                        : 'bg-[var(--rok-blue-accent)]/12 text-[var(--rok-blue-accent)]'
+                                  }`}
+                                >
+                                  {tc.status}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {/* Background Jobs & Subagents */}
           {(runningJobsList.length > 0 || runningSubagentsList.length > 0) && (
             <div data-testid="capsule-workers-section" className="space-y-1.5">
@@ -507,6 +622,7 @@ export const TaskCapsule: React.FC<TaskCapsuleProps> = ({
           {!ap?.liveStep &&
             !planStatus &&
             !goalStatus &&
+            acpWorkersList.length === 0 &&
             runningJobsList.length === 0 &&
             runningSubagentsList.length === 0 && (
               <p className="text-[12px] text-[var(--rok-text-secondary)] m-0">

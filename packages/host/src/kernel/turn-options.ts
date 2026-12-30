@@ -1,4 +1,5 @@
 import type { PromptRole } from './prompt-assembler.js';
+import type { AutomationRunContext } from './scheduler/types.js';
 
 /** A group relay that made way for a newer turn: who is still addressed, and what it has spent. */
 export interface GroupRelay {
@@ -17,6 +18,10 @@ export interface TurnOptions {
   isOnboarding?: boolean;
   /** Marks unsolicited background/proactive wakes that must enforce opt-in CallUser settings. */
   proactiveTurn?: boolean;
+  /** Metadata for the owning routine run when this turn runs under AutomationScheduler. */
+  automationRun?: AutomationRunContext;
+  /** Set on continuation turns after a routine approval card already expired, preventing re-prompt loops. */
+  approvalExpiredFallback?: boolean;
   pendingWorkKey?: string;
   resumeAttempts?: number;
   /** In a group: the members this turn is for, instead of those its prompt mentions. */

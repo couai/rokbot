@@ -44,10 +44,16 @@ export {
   synthesizeSpeechDirect,
   synthesizeSpeechFromConfig,
   synthesizeSpeechFromConfigWithResult,
+  synthesizeSpeechRawStreamDirect,
+  synthesizeSpeechRawStreamFromConfig,
   synthesizeSpeechStreamDirect,
   synthesizeSpeechStreamFromConfig,
 } from './external-services/tts.js';
-export { streamTtsResponseToChunks, type VoiceTtsStreamChunk } from './external-services/tts-audio.js';
+export {
+  streamRawAudioResponse,
+  streamTtsResponseToChunks,
+  type VoiceTtsStreamChunk,
+} from './external-services/tts-audio.js';
 export type { TtsStreamFormat } from './external-services/tts-request.js';
 export { runWebFetch } from './external-services/web-fetch.js';
 export { runWebSearch, runWebSearchDirect } from './external-services/web-search.js';

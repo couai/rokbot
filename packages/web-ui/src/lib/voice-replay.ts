@@ -72,6 +72,28 @@ export function getActiveVoiceReplayKey(): string | null {
   return activePlayback?.turnKey ?? null;
 }
 
+function isLegacyReplayStreamError(err: unknown): boolean {
+  const status =
+    err instanceof TransportError
+      ? err.status
+      : typeof (err as { status?: unknown })?.status === 'number'
+        ? (err as { status: number }).status
+        : undefined;
+  if (status !== 404 && status !== 405 && status !== 501) return false;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const body = (err as { body?: { code?: unknown; error?: unknown } })?.body;
+  const bodyCode = typeof body?.code === 'string' ? body.code : '';
+  const bodyErr = typeof body?.error === 'string' ? body.error : '';
+  if (
+    bodyCode === 'cache_expired' ||
+    /cache_expired|audio cache expired/i.test(msg) ||
+    /cache_expired|audio cache expired/i.test(bodyErr)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Single-active-player coordinator for VoiceCallReceiptCard turn replay buttons.
  * Starting any turn stops and revokes the previous active turn immediately.
@@ -109,25 +131,52 @@ export async function toggleVoiceTurnReplay(params: {
   onUpdate({ state: 'loading' });
 
   try {
-    const res = await api.replayVoiceTurn({
-      agentId,
-      speaker,
-      text,
-      ...(voice ? { voice } : {}),
-      ...(callId ? { callId } : {}),
-    });
+    let audioUrl = '';
+    let shouldRevoke = false;
 
-    // If superseded while loading, ignore
-    if (!activePlayback || activePlayback.token !== token) return;
-
-    const b64 = res?.audioBase64 || res?.audio || '';
-    if (!b64) {
-      throw new TransportError('Empty audio payload', 404);
+    try {
+      const streamRes = await api.createVoiceReplayStream({
+        agentId,
+        speaker,
+        text,
+        ...(voice ? { voice } : {}),
+        ...(callId ? { callId } : {}),
+      });
+      if (!activePlayback || activePlayback.token !== token) return;
+      if (streamRes?.streamUrl) {
+        audioUrl = api.transport.assetUrl(streamRes.streamUrl);
+      }
+    } catch (streamErr) {
+      if (!activePlayback || activePlayback.token !== token) return;
+      if (!isLegacyReplayStreamError(streamErr)) {
+        throw streamErr;
+      }
     }
-    const { url, revoke } = base64ToBlobUrl(b64, res.mimeType || 'audio/wav');
-    const audio = new Audio(url);
+
+    if (!audioUrl) {
+      const res = await api.replayVoiceTurn({
+        agentId,
+        speaker,
+        text,
+        ...(voice ? { voice } : {}),
+        ...(callId ? { callId } : {}),
+      });
+
+      // If superseded while loading, ignore
+      if (!activePlayback || activePlayback.token !== token) return;
+
+      const b64 = res?.audioBase64 || res?.audio || '';
+      if (!b64) {
+        throw new TransportError('Empty audio payload', 404);
+      }
+      const resolved = base64ToBlobUrl(b64, res.mimeType || 'audio/wav');
+      audioUrl = resolved.url;
+      shouldRevoke = resolved.revoke;
+    }
+
+    const audio = new Audio(audioUrl);
     entry.audio = audio;
-    entry.objectUrl = revoke ? url : null;
+    entry.objectUrl = shouldRevoke ? audioUrl : null;
 
     audio.onended = () => {
       if (activePlayback?.token === token) {

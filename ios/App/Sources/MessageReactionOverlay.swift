@@ -209,6 +209,11 @@ private struct ReactionPillPressStyle: ButtonStyle {
 // MARK: - Long-press floating overlay (`MessageLiftMenu`, mirrors `r7-android-chat-longpress.png` 1:1)
 
 struct MessageOverlayActions {
+    var canViewImage: Bool = false
+    var canPlayVideo: Bool = false
+    var canCopyImage: Bool = false
+    var canSaveMedia: Bool = false
+    var canShareMedia: Bool = false
     var canReply: Bool
     var canMarkUnread: Bool
     var canBranchThread: Bool
@@ -224,6 +229,11 @@ struct MessageOverlayActions {
     var canDelete: Bool
     var canReact: Bool
 
+    var onViewImage: () -> Void = {}
+    var onPlayVideo: () -> Void = {}
+    var onCopyImage: () -> Void = {}
+    var onSaveMedia: () -> Void = {}
+    var onShareMedia: () -> Void = {}
     let onReact: (String) -> Void
     let onReply: () -> Void
     let onMarkUnread: () -> Void
@@ -288,6 +298,23 @@ struct MessageActionOverlay<Preview: View>: View {
 
     private var groupedRows: [[ActionRow]] {
         var all: [ActionRow] = []
+
+        // Group -1: Media-specific actions (shown only when long-pressing an image or video)
+        if actions.canViewImage {
+            all.append(.init(id: "view_image", icon: "arrow.up.left.and.arrow.down.right", title: L10n.t("查看大图", "View image"), group: -1, run: actions.onViewImage))
+        }
+        if actions.canPlayVideo {
+            all.append(.init(id: "play_video", icon: "play.fill", title: L10n.t("播放视频", "Play video"), group: -1, run: actions.onPlayVideo))
+        }
+        if actions.canCopyImage {
+            all.append(.init(id: "copy_image", icon: "doc.on.doc", title: L10n.t("复制图片", "Copy image"), group: -1, run: actions.onCopyImage))
+        }
+        if actions.canSaveMedia {
+            all.append(.init(id: "save_media", icon: "arrow.down.to.line", title: L10n.t("保存到相册", "Save to Photos"), group: -1, run: actions.onSaveMedia))
+        }
+        if actions.canShareMedia {
+            all.append(.init(id: "share_media", icon: "square.and.arrow.up", title: L10n.t("分享", "Share"), group: -1, run: actions.onShareMedia))
+        }
 
         // Group 0: Reply / Mark as unread / Branch thread
         if actions.canReply {

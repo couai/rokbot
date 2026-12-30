@@ -12,6 +12,7 @@ import { ThinkTagSplitter } from '../../src/kernel/providers/think-tag-filter.js
 import type { HostServer } from '../../src/server/app.js';
 import { hasVisibleSseDelta, PrefixContinuityTracker, startMockLlmServer, type MockLlmServerHandle } from '../mock-llm-server.js';
 import type { TranscriptEntryLike, WireRequestRecord } from '../types.js';
+import { hitRate } from './report.js';
 import type { HostRunner } from './runner.js';
 import type { ApiFormat, PhaseTimings, RunnerOptions, ToolDelta, TurnInput, TurnResult, Workspace } from './types.js';
 import { count, reasoningCount } from './usage.js';
@@ -145,6 +146,7 @@ export function parseRokbotTurn({
   const messages = new Map<string, string>();
   const calls = new Set<string>();
   let firstProgressMs: number | null = null;
+  let firstToolMs: number | null = null;
   let ttftMs: number | null = null;
   let end: TranscriptEntryLike | undefined;
   for (const { atMs, channel, payload } of events) {
@@ -154,7 +156,10 @@ export function parseRokbotTurn({
     const id = e.id ?? String(transcript.length);
     const ms = Math.max(0, atMs - startedAtMs);
     if (e.kind === 'turn-ended') end = e;
-    if (e.kind === 'tool-call') calls.add(e.toolCallId ?? e.toolCall?.id ?? id);
+    if (e.kind === 'tool-call') {
+      calls.add(e.toolCallId ?? e.toolCall?.id ?? id);
+      firstToolMs ??= ms;
+    }
     if (['tool-call', 'tool-progress', 'tool-result', 'worker-progress', 'reasoning'].includes(e.kind ?? '')) {
       firstProgressMs ??= ms;
     }
@@ -192,6 +197,17 @@ export function parseRokbotTurn({
       ? successful.reduce((total, r) => total + r[field]!, 0) : null;
   const reasoningTokens = successful.some(r => r.providerReasoningTokens != null)
     ? sum('providerReasoningTokens') : reasoningCount(usage) ?? count(usage?.reasoning);
+  const step0 = successful[0];
+  const step0InputTokens = step0?.providerPromptTokens ?? null;
+  const step0CachedTokens = step0?.providerCachedTokens ?? null;
+  const step0CacheWriteTokens = step0?.providerWriteTokens ?? null;
+  const step0CacheHitPct = hitRate(step0InputTokens, step0CachedTokens);
+  const followupSteps = successful.slice(1);
+  const followupInputTokens = followupSteps.length && followupSteps.every(r => r.providerPromptTokens != null)
+    ? followupSteps.reduce((total, r) => total + r.providerPromptTokens!, 0) : null;
+  const followupCachedTokens = followupSteps.length && followupSteps.every(r => r.providerCachedTokens != null)
+    ? followupSteps.reduce((total, r) => total + r.providerCachedTokens!, 0) : null;
+  const followupCacheHitPct = hitRate(followupInputTokens, followupCachedTokens);
   return {
     status: timedOut ? 'TIMEOUT' : ok ? 'PASS' : denied ? 'UNAVAILABLE' : 'FAIL',
     reason: timedOut ? timeoutReason : ok ? undefined : denied ? 'PROVIDER_AUTH' :
@@ -200,7 +216,7 @@ export function parseRokbotTurn({
     model: first?.model,
     apiFormat: apiFormat ?? (first ? first.path?.endsWith('/messages') ? 'anthropic' : 'openai' : null),
     elapsedMs: Math.max(0, endedAtMs - startedAtMs), firstProgressMs, ttftMs,
-    phase, connectStartMs, headersReceivedMs, cliInitMs: null, firstEventMs, firstVisibleTextMs,
+    phase, connectStartMs, headersReceivedMs, cliInitMs: null, firstEventMs, firstToolMs, firstVisibleTextMs,
     toolCalls: calls.size, steps: wire?.length ?? null,
     duplicates: normalized.length - new Set(normalized).size,
     inputTokens: sum('providerPromptTokens') ?? (measured ? count(usage?.input) : null),
@@ -208,6 +224,8 @@ export function parseRokbotTurn({
     reasoningTokens,
     cachedTokens: sum('providerCachedTokens') ?? count(usage?.cached) ?? (scripted && measured ? 0 : null),
     cacheWriteTokens: sum('providerWriteTokens'),
+    step0InputTokens, step0CachedTokens, step0CacheWriteTokens, step0CacheHitPct,
+    followupInputTokens, followupCachedTokens, followupCacheHitPct,
     costUsd: sum('providerCostUsd'),
     systemBytes: first?.systemUtf8Bytes ?? null,
     toolBytes: first?.toolsUtf8Bytes ?? null, toolCount: first?.toolsCount ?? null,
@@ -348,6 +366,17 @@ function bindWorkspace(workspace: Workspace, agentId: string, root: string): () 
   }
 }
 
+export const BENCH_ALLOWED_FILE_TOOLS = {
+  box_grep: 'allow', box_glob: 'allow', box_list_files: 'allow',
+  box_read_files: 'allow', box_apply_edits: 'allow',
+  box_read_file: 'allow', box_write_file: 'allow', box_apply_patch: 'allow',
+  box_edit_file: 'allow', box_mkdir: 'allow', box_exec: 'deny', await_shell: 'deny',
+  // Explicitly deny cross-bot / history-lookup builtins on shared single-host runs.
+  message_agent: 'deny', ListAgents: 'deny', CreateGroupChat: 'deny', ListGroupBots: 'deny',
+  ReadGroupChat: 'deny', PostToGroupChat: 'deny', ManageGroupMembers: 'deny',
+  search_transcripts: 'deny',
+} as const;
+
 export async function createRokbotRunner(
   workspace: Workspace, options: RunnerOptions,
   getProviderKey: (name: string) => string | undefined = name => process.env[name],
@@ -470,15 +499,8 @@ export async function createRokbotRunner(
       model = profile.model;
       await request('/api/setBotModelRoute', { agentId, profileId: profile.id }, signal);
     }
-    const executionMode = options.executionMode === 'adaptive' ? 'adaptive' : 'single';
-    await request('/api/updateAgent', { id: agentId, executionMode }, signal);
     await request('/api/agents.toolPermissions.set', {
-      agentId, defaultLevel: 'deny', tools: {
-        box_grep: 'allow', box_glob: 'allow', box_list_files: 'allow',
-        box_read_files: 'allow', box_apply_edits: 'allow',
-        box_read_file: 'allow', box_write_file: 'allow', box_apply_patch: 'allow',
-        box_edit_file: 'allow', box_mkdir: 'allow', box_exec: 'deny', await_shell: 'deny',
-      },
+      agentId, defaultLevel: 'deny', tools: BENCH_ALLOWED_FILE_TOOLS,
     }, signal);
   }
 
@@ -583,17 +605,6 @@ export async function createRokbotRunner(
 }
 
 type ActiveTurn = ProviderTimings & { startedAtMs: number; observations: Promise<void>[]; signal: AbortSignal };
-
-const BENCH_ALLOWED_FILE_TOOLS = {
-  box_grep: 'allow', box_glob: 'allow', box_list_files: 'allow',
-  box_read_files: 'allow', box_apply_edits: 'allow',
-  box_read_file: 'allow', box_write_file: 'allow', box_apply_patch: 'allow',
-  box_edit_file: 'allow', box_mkdir: 'allow', box_exec: 'deny', await_shell: 'deny',
-  // Explicitly deny cross-bot / history-lookup builtins on shared single-host runs.
-  message_agent: 'deny', ListAgents: 'deny', CreateGroupChat: 'deny', ListGroupBots: 'deny',
-  ReadGroupChat: 'deny', PostToGroupChat: 'deny', ManageGroupMembers: 'deny',
-  search_transcripts: 'deny',
-} as const;
 
 export interface SharedRokbotHost {
   createRunner(workspace: Workspace, options: RunnerOptions): Promise<HostRunner>;
@@ -755,13 +766,11 @@ export async function createSharedRokbotHost(
       return await response.json() as T;
     };
 
-    const executionMode = options.executionMode === 'adaptive' ? 'adaptive' : 'single';
     const provisionAgent = async (signal: AbortSignal): Promise<string> => {
       const created = await request<{ agent: { id: string } }>('/api/createAgent', {
         name: 'Benchmark', isIntroductionSuppressed: true, isKickstartRequested: false,
       }, signal);
       const id = created.agent.id;
-      await request('/api/updateAgent', { id, executionMode }, signal);
       await request('/api/agents.toolPermissions.set', {
         agentId: id, defaultLevel: 'deny', tools: BENCH_ALLOWED_FILE_TOOLS,
       }, signal);

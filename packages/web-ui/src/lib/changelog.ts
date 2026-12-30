@@ -19,6 +19,35 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.3.8',
+    date: '2026-12-30',
+    highlightsZh: [
+      '插件平台 v3 权限与清单统一（#635、#636）：Desktop 插件 SDK 同步支持 `apiVersion: 3`、主机字符串权限与对象权限互转、保留 `tools[].readOnlyHint` 与 `settingsSchema` 互操作，并强化插件工具审批、多租户 `agentId` 鉴权与实时触发器权限校验。',
+      '自动化无人值守审批策略、KV 缓存加固与同级交流隔离（#638、#640、#641、#631）：配套 Host 服务端上线自动化 `unattendedPolicy`（支持只读放行/跳过/超时自动收敛）、确定性工具目录与摘要缓存、实时语音与媒体稳定性加固，以及内部同级协作历史可见性与目标会话隔离。',
+    ],
+    highlightsEn: [
+      'Plugin Platform v3 Permissions & Manifest Unification (#635, #636): Desktop Plugin SDK now supports `apiVersion: 3` with Host scope/object permission normalization, preserves `tools[].readOnlyHint` and `settingsSchema`, and aligns with Host tool approval routing, multi-tenant `agentId` authorization, and live trigger permission checks.',
+      'Unattended Automation Policies, KV Cache Hardening & Internal-Peer Isolation (#638, #640, #641, #631): Pairs with Host upgrades introducing automation `unattendedPolicy` and bounded approval TTLs, immutable tool-catalog/digest caching, hardened voice/media handling, and isolated internal-peer exchange history.',
+    ],
+    items: [
+      {
+        zh: '插件平台 v3：Desktop 插件 SDK 新增 `apiVersion: 3` 支持与 Host/Desktop 权限双向规范化，保留 `readOnlyHint` 与 `settingsSchema`（#636）。',
+        en: 'Plugin Platform v3: Desktop Plugin SDK adds `apiVersion: 3` support with Host/Desktop permission normalization, preserving `readOnlyHint` and `settingsSchema` (#636).',
+        platforms: ['desktop'],
+      },
+      {
+        zh: '插件工具审批、多租户 `agentId` 鉴权与触发器实时权限校验（#635、#636），以及自动化无人值守审批策略与 KV 缓存/语音媒体可靠性加固（#638、#640、#641）。',
+        en: 'Plugin tool approval routing, multi-tenant `agentId` authorization, and live trigger permission enforcement (#635, #636), paired with unattended automation policies and KV cache/voice/media hardening (#638, #640, #641).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '内部同级协作历史记录与目标会话隔离验证对齐（#631）。',
+        en: 'Internal-peer exchange history visibility and target-session isolation alignment (#631).',
+        platforms: ['desktop', 'web'],
+      },
+    ],
+  },
+  {
     version: '0.3.7',
     date: '2026-12-30',
     highlightsZh: [

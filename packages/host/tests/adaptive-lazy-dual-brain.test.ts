@@ -26,7 +26,6 @@ import {
 } from '../src/kernel/engine/micro-compaction.js';
 import { ToolSpillStore } from '../src/kernel/engine/tool-spill.js';
 import type { ChatMessage, ToolSpec } from '../src/kernel/providers/types.js';
-import { resolveEffectiveExecutionMode } from '../src/storage/db.js';
 import { createHostServer, type HostServer } from '../src/server/app.js';
 
 const servers: HostServer[] = [];
@@ -34,7 +33,6 @@ const mockServers: Array<{ close: () => Promise<void> }> = [];
 const tmpDirs: string[] = [];
 
 afterEach(async () => {
-  delete process.env.ROKBOT_DUAL_BRAIN_FRONTDESK;
   vi.restoreAllMocks();
   await Promise.allSettled(servers.splice(0).map((s) => s.stop()));
   await Promise.allSettled(mockServers.splice(0).map((m) => m.close()));
@@ -177,51 +175,9 @@ function writeSseToolCall(
   res.end();
 }
 
-describe('RokBot Harness v4: Adaptive Lazy Dual-Brain', () => {
-  describe('1. Two-mode execution resolution (adaptive | single), per-bot override & legacy migration', () => {
-    it('keeps only adaptive and single, silently migrates legacy frontdesk/dualBrainFrontdesk to adaptive, and honors env flags', () => {
-      expect(resolveEffectiveExecutionMode({})).toBe('adaptive');
-      expect(resolveEffectiveExecutionMode({ dualBrainFrontdesk: true })).toBe('adaptive');
-      expect(resolveEffectiveExecutionMode({ executionMode: 'single', dualBrainFrontdesk: true })).toBe('single');
-      expect(resolveEffectiveExecutionMode({ executionMode: 'adaptive' }, { executionMode: 'inherit' })).toBe('adaptive');
-      expect(resolveEffectiveExecutionMode({ executionMode: 'adaptive' }, { executionMode: 'frontdesk' as never })).toBe('adaptive');
-      expect(resolveEffectiveExecutionMode({ executionMode: 'frontdesk' as never }, { executionMode: 'single' })).toBe('single');
-
-      process.env.ROKBOT_DUAL_BRAIN_FRONTDESK = '1';
-      expect(resolveEffectiveExecutionMode({ executionMode: 'single' }, { executionMode: 'single' })).toBe('adaptive');
-
-      process.env.ROKBOT_DUAL_BRAIN_FRONTDESK = '0';
-      expect(resolveEffectiveExecutionMode({ executionMode: 'adaptive' }, { executionMode: 'adaptive' })).toBe('single');
-    });
-
-    it('persists executionMode per agent, retires isDualBrainFrontdeskEnabled, and exposes mode in inspectContext()', () => {
-      const { server, admin } = createServerAndAdmin();
-      const bot = server.db.listAllAgentRecords()[0]!;
-
-      expect(server.kernel.resolveAgentExecutionMode(admin.id, bot.id)).toBe('adaptive');
-      expect(server.kernel.isDualBrainFrontdeskEnabled(admin.id, bot.id)).toBe(false);
-      expect(server.kernel.inspectContext(bot.id, false).executionMode).toBe('adaptive');
-
-      // Legacy 'frontdesk' silently normalizes to 'adaptive'
-      server.db.updateAgentFields(bot.id, { executionMode: 'frontdesk' as never });
-      expect(server.db.getAgentRecord(bot.id)?.executionMode).toBe('adaptive');
-      expect(server.kernel.resolveAgentExecutionMode(admin.id, bot.id)).toBe('adaptive');
-      expect(server.kernel.isDualBrainFrontdeskEnabled(admin.id, bot.id)).toBe(false);
-      expect(server.kernel.inspectContext(bot.id, false).executionMode).toBe('adaptive');
-
-      server.db.updateAgentFields(bot.id, { executionMode: 'single' });
-      expect(server.kernel.resolveAgentExecutionMode(admin.id, bot.id)).toBe('single');
-      expect(server.kernel.isDualBrainFrontdeskEnabled(admin.id, bot.id)).toBe(false);
-
-      server.db.updateAgentFields(bot.id, { executionMode: 'inherit' });
-      server.db.setHostSettings(admin.id, 'admin', { dualBrainFrontdesk: true });
-      expect(server.kernel.resolveAgentExecutionMode(admin.id, bot.id)).toBe('adaptive');
-      expect(server.kernel.isDualBrainFrontdeskEnabled(admin.id, bot.id)).toBe(false);
-    });
-  });
-
-  describe('2. Invariant 1 — Zero-Tax Fast Path', () => {
-    it('makes identical single-loop LLM call count in adaptive vs single mode with full tools offered', async () => {
+describe('RokBot Harness v4: Unified Adaptive Engine', () => {
+  describe('1. Invariant 1 — Zero-Tax Fast Path', () => {
+    it('makes a single-loop LLM call for simple prompts with full tools offered', async () => {
       const mock = await startMockOpenAi((_body, _idx, res) => {
         writeSseText(res, '你好！有什么可以帮你？');
       });
@@ -241,23 +197,12 @@ describe('RokBot Harness v4: Adaptive Lazy Dual-Brain', () => {
       );
       const bot = server.db.listAllAgentRecords()[0]!;
 
-      // adaptive turn
-      server.db.updateAgentFields(bot.id, { executionMode: 'adaptive' });
       server.kernel.sendPrompt({ agentId: bot.id, userId: admin.id, clientNonce: 'fast-adaptive', prompt: '你好' });
       await server.kernel.drainAgent(bot.id);
       const adaptiveCalls = mock.calls.length;
       const adaptiveToolCount = mock.calls[0]?.tools?.length ?? 0;
 
-      // single turn
-      server.db.updateAgentFields(bot.id, { executionMode: 'single' });
-      server.kernel.sendPrompt({ agentId: bot.id, userId: admin.id, clientNonce: 'fast-single', prompt: '你好' });
-      await server.kernel.drainAgent(bot.id);
-      const singleCalls = mock.calls.length - adaptiveCalls;
-      const singleToolCount = mock.calls[1]?.tools?.length ?? 0;
-
       expect(adaptiveCalls).toBe(1);
-      expect(singleCalls).toBe(1);
-      expect(adaptiveToolCount).toBe(singleToolCount);
       expect(adaptiveToolCount).toBeGreaterThan(0);
     });
   });
@@ -341,7 +286,6 @@ describe('RokBot Harness v4: Adaptive Lazy Dual-Brain', () => {
         null,
       );
       const bot = server.db.listAllAgentRecords()[0]!;
-      server.db.updateAgentFields(bot.id, { executionMode: 'adaptive' });
 
       // Warm parent prefix cache
       server.kernel.sendPrompt({ agentId: bot.id, userId: admin.id, clientNonce: 'warm-1', prompt: 'Hello parent' });
@@ -423,7 +367,6 @@ describe('RokBot Harness v4: Adaptive Lazy Dual-Brain', () => {
         null,
       );
       const bot = server.db.listAllAgentRecords()[0]!;
-      server.db.updateAgentFields(bot.id, { executionMode: 'adaptive' });
 
       server.kernel.sendPrompt({
         agentId: bot.id,
@@ -442,7 +385,7 @@ describe('RokBot Harness v4: Adaptive Lazy Dual-Brain', () => {
       expect(replies.some((t) => t.includes('我先去统计仓库的代码量'))).toBe(false);
     });
 
-    it('launches parallel worker for busy-turn NEW_TASK in adaptive mode and queues serially in single mode', async () => {
+    it('launches parallel forked worker for busy-turn NEW_TASK', async () => {
       const mock = await startMockOpenAi((_body, _idx, res) => {
         writeSseDelayedText(res, 'Task completed.', 250);
       });
@@ -463,8 +406,6 @@ describe('RokBot Harness v4: Adaptive Lazy Dual-Brain', () => {
       const bot = server.db.listAllAgentRecords()[0]!;
       const dispatchSpy = vi.spyOn(server.kernel, 'dispatchWorkerTask');
 
-      // Adaptive mode -> parallel dispatchWorkerTask
-      server.db.updateAgentFields(bot.id, { executionMode: 'adaptive' });
       server.kernel.sendPrompt({ agentId: bot.id, userId: admin.id, clientNonce: 'busy-1', prompt: 'Running task 1' });
       await new Promise((r) => setTimeout(r, 30));
       server.kernel.sendPrompt({
@@ -480,20 +421,6 @@ describe('RokBot Harness v4: Adaptive Lazy Dual-Brain', () => {
       });
       await server.kernel.drainAgent(bot.id);
       await new Promise((r) => setTimeout(r, 300));
-
-      // Single mode -> serial enqueueTurn (no dispatchWorkerTask)
-      dispatchSpy.mockClear();
-      server.db.updateAgentFields(bot.id, { executionMode: 'single' });
-      server.kernel.sendPrompt({ agentId: bot.id, userId: admin.id, clientNonce: 'busy-3', prompt: 'Running task 2' });
-      await new Promise((r) => setTimeout(r, 30));
-      server.kernel.sendPrompt({
-        agentId: bot.id,
-        userId: admin.id,
-        clientNonce: 'busy-4',
-        prompt: '另外帮我查一下明天的天气',
-      });
-      expect(dispatchSpy).not.toHaveBeenCalled();
-      await server.kernel.drainAgent(bot.id);
     });
   });
 
@@ -669,7 +596,6 @@ describe('RokBot Harness v4: Adaptive Lazy Dual-Brain', () => {
         null,
       );
       const bot = server.db.listAllAgentRecords()[0]!;
-      server.db.updateAgentFields(bot.id, { executionMode: 'adaptive' });
       vi.spyOn(server.kernel, 'runHiddenTurn').mockResolvedValue(undefined as never);
 
       const runningJob = server.kernel.backgroundJobs.startJob({
@@ -788,6 +714,60 @@ describe('RokBot Harness v4: Adaptive Lazy Dual-Brain', () => {
       const jevRes = await server.router.testProfile({ profileId: 'prof-jev' });
       expect(seenPaths.some((p) => p.includes('/v1/systemone'))).toBe(true);
       expect(jevRes.statusCode === 200 || jevRes.ok === true).toBe(true);
+    });
+  });
+
+  describe('9. P2 #7 — box_grep filesOnly NUL-delimited (--null), BusyBox fallback & truncation safety', () => {
+    it('uses --null, splits on NUL, discards incomplete trailing record on truncated output, and falls back when --null is unsupported', async () => {
+      const { server, admin } = createServerAndAdmin();
+      const bot = server.db.listAllAgentRecords()[0]!;
+      const execCalls: string[][] = [];
+      const mockClient = {
+        exec: vi.fn(async ({ cmd }: { cmd: string[] }) => {
+          execCalls.push(cmd);
+          if (cmd.includes('--null') && execCalls.length === 1) {
+            return {
+              exitCode: 0,
+              stdout: 'dir/file with spaces.ts\0dir/second.ts\0dir/incomplete_trun',
+              stderr: '',
+              truncated: true,
+            };
+          }
+          if (cmd.includes('--null')) {
+            return { exitCode: 2, stdout: '', stderr: 'grep: unrecognized option: --null' };
+          }
+          return { exitCode: 0, stdout: 'dir/fallback.ts\n', stderr: '', truncated: false };
+        }),
+      };
+      vi.spyOn(server.boxManager, 'getClientForAgent').mockReturnValue(mockClient as never);
+
+      const resNull = await server.kernel.tools.execute(bot.id, admin.id, 'box_grep', {
+        pattern: 'hello',
+        path: '/workspace',
+        filesOnly: true,
+      });
+      expect(resNull.isError).toBeFalsy();
+      expect(execCalls[0]).toContain('--null');
+      expect(resNull.output).toMatchObject({
+        ok: true,
+        matches: ['dir/file with spaces.ts', 'dir/second.ts'],
+        truncated: true,
+      });
+
+      const resFallback = await server.kernel.tools.execute(bot.id, admin.id, 'box_grep', {
+        pattern: 'hello',
+        path: '/workspace',
+        filesOnly: true,
+      });
+      expect(resFallback.isError).toBeFalsy();
+      expect(execCalls[1]).toContain('--null');
+      expect(execCalls[2]).not.toContain('--null');
+      expect(execCalls[2]).toContain('-rlE');
+      expect(resFallback.output).toMatchObject({
+        ok: true,
+        matches: ['dir/fallback.ts'],
+        truncated: false,
+      });
     });
   });
 });

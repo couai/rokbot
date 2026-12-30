@@ -942,7 +942,6 @@ export const ADMIN_STYLES_BOXES_UPDATES = `
     margin-left: 0 !important;
   }
   #systemPromptsCard .input,
-  #dualBrainFrontdeskCard .input,
   #adaptiveRoutingCard .input,
   #adaptiveRoutingCard .rok-select {
     min-width: 0 !important;

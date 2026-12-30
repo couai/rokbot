@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { BOT_AVATAR_STYLE_IDS, type AgentExecutionMode, type BotAvatarStyle, type ExecutionMode, type HostSettings, type LocalToolPermission, type TolerantTranscriptEntry } from '@rokbot/protocol';
+import { BOT_AVATAR_STYLE_IDS, type BotAvatarStyle, type HostSettings, type LocalToolPermission, type TolerantTranscriptEntry } from '@rokbot/protocol';
 import { stripThinkTagBlocks } from '../kernel/providers/think-tag-filter.js';
 import { hasVisibleText, stripInvisibleChars } from '../util/silent-reply.js';
 import { badRequest } from '../util/http.js';
@@ -15,8 +15,6 @@ export const DEFAULT_HOST_SETTINGS: HostSettings = {
   autoReviewInstructions: { isEnabled: false, allowInstructions: [], blockInstructions: [] },
   localToolPermission: 'ask',
   highRiskCommandApprovalEnabled: true,
-  executionMode: 'adaptive',
-  dualBrainFrontdesk: false,
   webauthnProxyEnabled: true,
   pinnedAgentIds: [],
   sidebarSections: [],
@@ -51,30 +49,6 @@ export const USER_SCOPED_SETTING_KEYS = new Set<string>([
 ]);
 
 export const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
-export function normalizeExecutionMode(raw: unknown): ExecutionMode | undefined {
-  if (raw === 'single') return 'single';
-  if (raw === 'adaptive' || raw === 'frontdesk') return 'adaptive';
-  return undefined;
-}
-
-export function normalizeAgentExecutionMode(raw: unknown): AgentExecutionMode {
-  if (raw === 'inherit') return 'inherit';
-  if (raw === 'single') return 'single';
-  if (raw === 'adaptive' || raw === 'frontdesk') return 'adaptive';
-  return 'inherit';
-}
-
-export function resolveEffectiveExecutionMode(
-  hostSettings: Pick<HostSettings, 'executionMode' | 'dualBrainFrontdesk'>,
-  agent?: Pick<AgentRecord, 'executionMode'> | null,
-): ExecutionMode {
-  if (process.env.ROKBOT_DUAL_BRAIN_FRONTDESK === '0') return 'single';
-  if (process.env.ROKBOT_DUAL_BRAIN_FRONTDESK === '1') return 'adaptive';
-  const agentMode = normalizeAgentExecutionMode(agent?.executionMode);
-  if (agentMode !== 'inherit') return agentMode;
-  return normalizeExecutionMode(hostSettings.executionMode) ?? 'adaptive';
-}
 
 export function isLocalToolPermission(value: unknown): value is LocalToolPermission {
   return value === 'always' || value === 'ask' || value === 'never';
@@ -114,12 +88,20 @@ export function resolveLocalToolPermission(
   return isLocalToolPermission(settings.localToolPermission) ? settings.localToolPermission : 'ask';
 }
 
+export const INTERNAL_PEER_CHANNEL = 'internal-peer';
+
+export function isInternalPeerEntry(entry: TolerantTranscriptEntry | null | undefined): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  return (entry as { channel?: unknown }).channel === INTERNAL_PEER_CHANNEL;
+}
+
 export const OFF_CHAT_PREFIXES = ['voice:', 'meeting:', 'meeting-request:'];
 
 export function isChatEntry(entry: TolerantTranscriptEntry): boolean {
   if (!entry || typeof entry !== 'object') return false;
   if ((entry as { branched?: boolean }).branched === true) return false;
   if (entry.kind === 'message') {
+    if (isInternalPeerEntry(entry)) return false;
     const ch = (entry as { channel?: string }).channel;
     if (typeof ch === 'string' && OFF_CHAT_PREFIXES.some((p) => ch.startsWith(p))) return false;
     return true;
@@ -173,6 +155,7 @@ export function extractBotReplyPreview(entry: TolerantTranscriptEntry): string |
     return hasVisibleText(text) ? text.slice(0, 200) : null;
   }
   if (entry.kind === 'message') {
+    if (isInternalPeerEntry(entry)) return null;
     const role = (entry as { role?: string }).role;
     if (role === 'user' || role === 'system') return null;
     if ((entry as { toAgent?: unknown }).toAgent != null) return null;
@@ -204,6 +187,47 @@ export function extractBotReplyPreview(entry: TolerantTranscriptEntry): string |
   return null;
 }
 
+/** Full-length visible text of a finalized bot reply for recent duplicate suppression. */
+export function extractVisibleBotReplyText(entry: TolerantTranscriptEntry): string | null {
+  if (!entry || typeof entry !== 'object') return null;
+  if ((entry as { branched?: boolean }).branched === true) return null;
+  if (entry.kind === 'send-message') {
+    if ((entry as { streaming?: boolean }).streaming === true) return null;
+    const msg = (entry as { message?: Record<string, unknown> }).message ?? {};
+    const msgType = typeof msg.type === 'string' ? msg.type : '';
+    if (
+      APPROVAL_SEND_MESSAGE_TYPES.has(msgType) ||
+      msgType === 'voice-call-receipt' ||
+      msgType === 'widget' ||
+      msgType === 'form'
+    ) {
+      return null;
+    }
+    const ch = (typeof msg.channel === 'string' ? msg.channel : undefined) ?? (entry as { channel?: string }).channel;
+    if (isOffChatChannel(ch)) return null;
+    const atts = Array.isArray(msg.attachments) ? (msg.attachments as Record<string, unknown>[]) : [];
+    const rawContent = stripThinkTagBlocks(String(msg.content ?? msg.text ?? msg.title ?? '')).trim();
+    if (hasVisibleText(rawContent)) return rawContent;
+    const caption = nonEmptyTrimmedString(msg.caption);
+    if (caption) return caption;
+    for (const att of atts) {
+      const tr = nonEmptyTrimmedString(att?.transcript);
+      if (tr) return tr;
+    }
+    return null;
+  }
+  if (entry.kind === 'message') {
+    const role = (entry as { role?: string }).role;
+    if (role !== 'assistant') return null;
+    if ((entry as { toAgent?: unknown }).toAgent != null) return null;
+    if ((entry as { fromAgent?: unknown }).fromAgent != null) return null;
+    if (isOffChatChannel((entry as { channel?: string }).channel)) return null;
+    const text = stripThinkTagBlocks(String((entry as { content?: string }).content ?? '')).trim();
+    return hasVisibleText(text) ? text : null;
+  }
+  return null;
+}
+
 export function isVisibleBotChatEntry(entry: TolerantTranscriptEntry): boolean {
   if (!entry || typeof entry !== 'object') return false;
   if ((entry as { branched?: boolean }).branched === true) return false;
@@ -226,6 +250,7 @@ export function isVisibleBotChatEntry(entry: TolerantTranscriptEntry): boolean {
     return hasVisibleText(stripThinkTagBlocks(String(msg.content ?? msg.text ?? msg.title ?? '')));
   }
   if (entry.kind === 'message') {
+    if (isInternalPeerEntry(entry)) return false;
     const role = (entry as { role?: string }).role;
     if (role === 'user' || role === 'system') return false;
     if ((entry as { toAgent?: unknown }).toAgent != null) return false;

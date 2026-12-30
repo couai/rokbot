@@ -318,12 +318,24 @@ fun QrScannerDialog(
         scope.launch {
             val decoded = withContext(Dispatchers.IO) {
                 runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        val bmp = BitmapFactory.decodeStream(stream) ?: return@use null
+                    val cr = context.contentResolver
+                    val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    cr.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, boundsOpts)
+                    }
+                    if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return@runCatching null
+                    var sampleSize = 1
+                    val maxDim = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
+                    while (maxDim / (sampleSize * 2) >= 1600) {
+                        sampleSize *= 2
+                    }
+                    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                    cr.openInputStream(uri)?.use { stream ->
+                        val bmp = BitmapFactory.decodeStream(stream, null, decodeOpts) ?: return@use null
                         try {
                             QrCodeDecoder.decodeBitmap(bmp)
                         } finally {
-                            bmp.recycle()
+                            if (!bmp.isRecycled) bmp.recycle()
                         }
                     }
                 }.getOrNull()

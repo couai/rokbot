@@ -22,13 +22,21 @@ import {
 import type { PromptRole } from './prompt-assembler.js';
 import type { ToolCall } from './providers/types.js';
 import { formatFormSubmissionPrompt, formatWidgetSelectionPrompt } from './widget-selection.js';
-import { APPROVAL_CARD_TTL_MS, type ApprovalCheck, type ToolRunner, type ToolExecutionResult } from './tools.js';
+import { APPROVAL_CARD_TTL_MS, computeAutomationApprovalExpiresAtMs, type ApprovalCheck, type ToolRunner, type ToolExecutionResult } from './tools.js';
+import type { AutomationRunContext } from './scheduler/types.js';
 import type { PendingWorkLedger } from './turn-continuity.js';
 import type { VoiceActivity } from './worker-activity.js';
 import type { WebhookDispatcher } from './webhooks.js';
 import { journaledToolResult, type ToolResultPublisher } from './tool-results.js';
 
 export type SubagentApprovalDecision = 'allow' | 'allow-once' | 'always' | 'deny' | 'expire' | 'abort';
+
+export interface AutomationApprovalOutcome {
+  decision: string;
+  toolName?: string;
+  entryId?: string;
+  atMs: number;
+}
 
 interface StoredApproval {
   toolCallId?: string;
@@ -43,6 +51,7 @@ interface StoredApproval {
   parkedBatch?: unknown;
   subagentApproval?: { subagentId?: string; subagentType?: string; background?: boolean } | true;
   workerApproval?: boolean;
+  automationRun?: AutomationRunContext;
 }
 
 function approvalContainerKey(msgType: string) {
@@ -66,8 +75,27 @@ interface ApprovalCoordinatorDeps {
   toolJournal: ToolExecutionJournal;
   approvalExpiry: ApprovalExpirySweeper;
   syncActiveProgress: (agentId: string, opts?: { publish?: boolean }) => void;
-  runHiddenTurn: (agentId: string, userId: string, prompt: string, opts: { role: PromptRole; groupSpeakerIds: string[] }) => Promise<void>;
-  runFollowUpTurn: (agentId: string, userId: string, prompt: string) => void;
+  runHiddenTurn: (
+    agentId: string,
+    userId: string,
+    prompt: string,
+    opts: {
+      role: PromptRole;
+      groupSpeakerIds?: string[];
+      automationRun?: AutomationRunContext;
+      approvalExpiredFallback?: boolean;
+    },
+  ) => Promise<void>;
+  runFollowUpTurn: (
+    agentId: string,
+    userId: string,
+    prompt: string,
+    opts?: {
+      role?: PromptRole;
+      automationRun?: AutomationRunContext;
+      approvalExpiredFallback?: boolean;
+    },
+  ) => void;
   resumeAfterCard: (agent: AgentRecord, card: TolerantTranscriptEntry, prompt: string) => void;
   webhooks: WebhookDispatcher;
   results: ToolResultPublisher;
@@ -84,6 +112,12 @@ export class ApprovalCoordinator {
       resolve: (decision: SubagentApprovalDecision) => void;
     }
   >();
+  private readonly automationApprovalWaiters = new Map<string, Set<(outcome: AutomationApprovalOutcome) => void>>();
+  private readonly automationApprovalOutcomes = new Map<string, AutomationApprovalOutcome>();
+  private readonly pendingElicitations = new Map<
+    string,
+    (resolution: { status: 'submitted'; values: Record<string, unknown> } | { status: 'dismissed' } | { status: 'cancelled' }) => void
+  >();
   private onMcpQuestionResolution:
     | ((askId: string, resolution: { status: 'answered' | 'dismissed'; values?: Record<string, unknown> }) => void)
     | null = null;
@@ -96,6 +130,90 @@ export class ApprovalCoordinator {
       | null,
   ): void {
     this.onMcpQuestionResolution = handler;
+  }
+
+  private notifyAutomationApprovalSettled(
+    runId: string,
+    outcome: Omit<AutomationApprovalOutcome, 'atMs'>,
+  ): void {
+    const now = Date.now();
+    if (this.automationApprovalOutcomes.size > 200) {
+      for (const [id, entry] of this.automationApprovalOutcomes) {
+        if (now - entry.atMs > 10 * 60_000) this.automationApprovalOutcomes.delete(id);
+      }
+    }
+    const recorded: AutomationApprovalOutcome = { ...outcome, atMs: now };
+    this.automationApprovalOutcomes.set(runId, recorded);
+    const waiters = this.automationApprovalWaiters.get(runId);
+    if (!waiters || waiters.size === 0) return;
+    this.automationApprovalWaiters.delete(runId);
+    for (const resolve of waiters) {
+      resolve(recorded);
+    }
+  }
+
+  private listPendingApprovalRowsForAutomationRun(runId: string): Array<{ agent_id: string; entry_id: string }> {
+    if (!runId || !this.deps.db.db.open) return [];
+    const pattern = `%"runId":${JSON.stringify(runId)}%`;
+    const rows = this.deps.db.db
+      .prepare("SELECT agent_id, entry_id, tool_args_json FROM approvals WHERE status = 'pending' AND tool_args_json LIKE ?")
+      .all(pattern) as Array<{ agent_id: string; entry_id: string; tool_args_json?: string }>;
+    const matched: Array<{ agent_id: string; entry_id: string }> = [];
+    for (const row of rows) {
+      if (!row.tool_args_json) continue;
+      try {
+        const parsed = JSON.parse(row.tool_args_json) as StoredApproval;
+        if (parsed?.automationRun?.runId === runId) {
+          matched.push({ agent_id: row.agent_id, entry_id: row.entry_id });
+        }
+      } catch {
+        // ignore malformed JSON rows
+      }
+    }
+    return matched;
+  }
+
+  hasPendingApprovalsForAutomationRun(runId: string): boolean {
+    return this.listPendingApprovalRowsForAutomationRun(runId).length > 0;
+  }
+
+  waitForAutomationApprovalSettlement(runId: string): Promise<AutomationApprovalOutcome> {
+    if (!this.hasPendingApprovalsForAutomationRun(runId)) {
+      const existing = this.automationApprovalOutcomes.get(runId);
+      return Promise.resolve(existing ?? { decision: 'unknown', atMs: Date.now() });
+    }
+    return new Promise<AutomationApprovalOutcome>((resolve) => {
+      let set = this.automationApprovalWaiters.get(runId);
+      if (!set) {
+        set = new Set();
+        this.automationApprovalWaiters.set(runId, set);
+      }
+      set.add(resolve);
+      // Re-check synchronously after registration to close any race.
+      if (!this.hasPendingApprovalsForAutomationRun(runId)) {
+        set.delete(resolve);
+        if (set.size === 0) this.automationApprovalWaiters.delete(runId);
+        const existing = this.automationApprovalOutcomes.get(runId);
+        resolve(existing ?? { decision: 'unknown', atMs: Date.now() });
+      }
+    });
+  }
+
+  consumeAutomationApprovalOutcome(runId: string): AutomationApprovalOutcome | undefined {
+    const existing = this.automationApprovalOutcomes.get(runId);
+    if (existing) this.automationApprovalOutcomes.delete(runId);
+    return existing;
+  }
+
+  expirePendingApprovalsForAutomationRun(runId: string, reason = 'Routine run timed out'): number {
+    const rows = this.listPendingApprovalRowsForAutomationRun(runId);
+    for (const row of rows) {
+      this.cancelPendingSubagentApproval(row.agent_id, row.entry_id, reason);
+    }
+    if (rows.length > 0 || this.automationApprovalWaiters.has(runId)) {
+      this.notifyAutomationApprovalSettled(runId, { decision: 'abort' });
+    }
+    return rows.length;
   }
 
   /* --------------------------- Card Resolutions -------------------------- */
@@ -160,6 +278,7 @@ export class ApprovalCoordinator {
     regeneratedFromEntryId?: string;
     parkedBatch?: ParkedToolBatch | null;
     subagentApproval?: { subagentId: string; subagentType: PromptRole; background: boolean };
+    automationRun?: AutomationRunContext;
     suppressVoiceNotice?: boolean;
   }): { cardId: string; approvalTargetId: string; expiresAtMs: number } {
     const { conv, speaker, tc, review } = params;
@@ -175,10 +294,18 @@ export class ApprovalCoordinator {
       : conv;
     const now = params.now ?? Date.now();
     const cardId = params.cardId ?? `apr-${uuid().slice(0, 12)}`;
-    const expiresAtMs = params.expiresAtMs ?? now + APPROVAL_CARD_TTL_MS;
+    const automationRun = params.automationRun;
+    const clampedExpiry = computeAutomationApprovalExpiresAtMs(now, automationRun);
+    const expiresAtMs =
+      params.expiresAtMs !== undefined
+        ? (automationRun ? Math.min(params.expiresAtMs, clampedExpiry) : params.expiresAtMs)
+        : clampedExpiry;
     const reason = review.reason ?? String(tc.arguments.reason ?? '');
     const rawSubtitle = String(tc.arguments.subtitle ?? 'Requires approval');
-    const scopedSubtitle = routeToMemberDm ? `[群聊「${conv.name}」] ${rawSubtitle}` : rawSubtitle;
+    const routinePrefix = automationRun ? `[Routine: ${automationRun.automationName}] ` : '';
+    const scopedSubtitle = `${routinePrefix}${routeToMemberDm ? `[群聊「${conv.name}」] ` : ''}${rawSubtitle}`;
+    const rawTitle = String(tc.arguments.title ?? `Approve ${tc.name}`);
+    const scopedTitle = `${routinePrefix}${rawTitle}`;
 
     const cardEntry = this.deps.db.appendTranscriptEntry(approvalTargetId, {
       kind: 'send-message',
@@ -191,17 +318,24 @@ export class ApprovalCoordinator {
       ...(params.author && !routeToMemberDm ? { author: params.author } : {}),
       message: {
         type: review.approvalType,
-        title: String(tc.arguments.title ?? `Approve ${tc.name}`),
+        title: scopedTitle,
         [containerKey]: {
           requestId: tc.id,
           toolName: String(tc.arguments.toolName ?? tc.name),
-          title: String(tc.arguments.title ?? `Approve ${tc.name}`),
+          title: scopedTitle,
           subtitle: scopedSubtitle,
           command: String(tc.arguments.command ?? JSON.stringify(tc.arguments)),
           reason,
           status: 'pending',
           expiresAtMs,
           ...(routeToMemberDm ? { groupRoomId: conv.id, groupRoomName: conv.name } : {}),
+          ...(automationRun
+            ? {
+                automationId: automationRun.automationId,
+                automationName: automationRun.automationName,
+                automationRunId: automationRun.runId,
+              }
+            : {}),
           ...(review.blockedEffect ? { blockedEffect: review.blockedEffect } : {}),
           ...(review.actionDescription ? { actionDescription: review.actionDescription } : {}),
           ...(review.proposedAllowRule ? { proposedAllowRule: review.proposedAllowRule } : {}),
@@ -242,6 +376,7 @@ export class ApprovalCoordinator {
           ...(routeToMemberDm ? { groupRoomId: conv.id, groupRoomName: conv.name } : {}),
           ...(parkedBatch ? { parkedBatch: serializeParkedBatch(parkedBatch) } : {}),
           ...(params.subagentApproval ? { subagentApproval: params.subagentApproval } : {}),
+          ...(automationRun ? { automationRun } : {}),
         }),
         expiresAtMs,
         now,
@@ -303,12 +438,19 @@ export class ApprovalCoordinator {
       expiresAtMs,
       timestampMs: now,
       ...(routeToMemberDm ? { groupRoomId: conv.id, groupRoomName: conv.name } : {}),
+      ...(automationRun
+        ? {
+            automationId: automationRun.automationId,
+            automationName: automationRun.automationName,
+            automationRunId: automationRun.runId,
+          }
+        : {}),
     });
     const aprAct = this.deps.db.createActivityItem({
       userId: approvalTargetRec.ownerUserId,
       agentId: approvalTargetId,
       kind: 'approval-needed',
-      title: String(tc.arguments.title ?? `Approval needed: ${tc.name}`),
+      title: `${routinePrefix}${String(tc.arguments.title ?? `Approval needed: ${tc.name}`)}`,
       body: reason || tc.name,
       payload: {
         entryId: cardId,
@@ -316,6 +458,13 @@ export class ApprovalCoordinator {
         approvalType: review.approvalType,
         toolName: tc.name,
         ...(routeToMemberDm ? { groupRoomId: conv.id } : {}),
+        ...(automationRun
+          ? {
+              automationId: automationRun.automationId,
+              automationName: automationRun.automationName,
+              automationRunId: automationRun.runId,
+            }
+          : {}),
       },
     });
     this.deps.bus.publish(
@@ -325,7 +474,7 @@ export class ApprovalCoordinator {
     );
     const aprNotifId = uuid();
     const aprCreatedAt = new Date(now).toISOString();
-    const aprTitle = String(tc.arguments.title ?? `${approvalTargetRec.name}: Approval needed`);
+    const aprTitle = `${routinePrefix}${String(tc.arguments.title ?? `${approvalTargetRec.name}: Approval needed`)}`;
     const aprBody = reason || tc.name;
     const aprDeepLink = `rokbot-local://agent/${approvalTargetId}`;
     const hostNotifSettingsAppr = this.deps.db.getHostSettings(approvalTargetRec.ownerUserId) as {
@@ -641,14 +790,32 @@ export class ApprovalCoordinator {
     }
     this.deps.syncActiveProgress(params.agentId, { publish: true });
 
-    const discardBatch = () => { this.deps.pendingBatches.consume(params.agentId, params.entryId); };
-    if (expired || !agent) return discardBatch();
+    const discardBatch = () => {
+      this.deps.pendingBatches.consume(params.agentId, params.entryId);
+      if (stored?.automationRun) {
+        this.notifyAutomationApprovalSettled(stored.automationRun.runId, {
+          decision: expired ? 'expire' : 'abort',
+          toolName: stored.toolName ?? aprRow?.tool_name,
+          entryId: params.entryId,
+        });
+      }
+    };
+    if (!agent || (expired && !stored?.automationRun)) return discardBatch();
 
     // The original turn ended when the card was parked. Its continuation needs a
     // fresh cancellation fence, while the journal retains the original action ID.
     const toolName = stored?.toolName ?? aprRow?.tool_name ?? (typeof box.toolName === 'string' ? box.toolName : undefined);
-    return this.deps.turns.enqueue(stored?.groupRoomId ?? params.agentId, (turn) =>
-      this.resumeApproval(turn, params, stored, box, toolName, oneShotPathGrant), discardBatch);
+    const effectiveParams = expired ? { ...params, decision: 'expire' as const } : params;
+    const queued = this.deps.turns.enqueue(stored?.groupRoomId ?? params.agentId, (turn) =>
+      this.resumeApproval(turn, effectiveParams, stored, box, toolName, oneShotPathGrant), discardBatch);
+    if (stored?.automationRun) {
+      this.notifyAutomationApprovalSettled(stored.automationRun.runId, {
+        decision: effectiveParams.decision,
+        toolName,
+        entryId: params.entryId,
+      });
+    }
+    return queued;
   }
 
   private async runWithOneShotPathAccess<T>(agentId: string, folder: string, fn: () => Promise<T>): Promise<T> {
@@ -678,14 +845,21 @@ export class ApprovalCoordinator {
     nextParked: ParkedToolBatch | null;
     groupRoomId?: string;
     groupRoomName?: string;
+    automationRun?: AutomationRunContext;
   }): void {
-    const { agent, requestId, journalTurnId, speakerId, userId, toolCallId, toolName, args, review, nextParked, groupRoomId, groupRoomName } = params;
+    const {
+      agent, requestId, journalTurnId, speakerId, userId, toolCallId, toolName,
+      args, review, nextParked, groupRoomId, groupRoomName, automationRun,
+    } = params;
     const agentId = agent.id;
     const nextNow = Date.now();
-    const nextExpiresAtMs = nextNow + APPROVAL_CARD_TTL_MS;
+    const nextExpiresAtMs = computeAutomationApprovalExpiresAtMs(nextNow, automationRun);
     const nextCardId = `apr-${uuid().slice(0, 12)}`;
     const nextType = review.approvalType;
     const nextKey = nextType === 'local-tool-permission' || nextType === 'connector-grant' ? 'ask' : 'approval';
+    const routinePrefix = automationRun ? `[Routine: ${automationRun.automationName}] ` : '';
+    const nextTitle = `${routinePrefix}${String(args.title ?? `Approve ${toolName}`)}`;
+    const nextSubtitle = `${routinePrefix}${String(args.subtitle ?? 'Requires approval')}`;
     if (nextParked) {
       this.deps.pendingBatches.park(agentId, nextCardId, nextParked);
     }
@@ -696,17 +870,24 @@ export class ApprovalCoordinator {
       requestId,
       message: {
         type: nextType,
-        title: String(args.title ?? `Approve ${toolName}`),
+        title: nextTitle,
         [nextKey]: {
           requestId: toolCallId,
           toolName: String(args.toolName ?? toolName),
-          title: String(args.title ?? `Approve ${toolName}`),
-          subtitle: String(args.subtitle ?? 'Requires approval'),
+          title: nextTitle,
+          subtitle: nextSubtitle,
           command: String(args.command ?? JSON.stringify(args)),
           reason: review.reason ?? String(args.reason ?? ''),
           status: 'pending',
           expiresAtMs: nextExpiresAtMs,
           ...(groupRoomId ? { groupRoomId, groupRoomName } : {}),
+          ...(automationRun
+            ? {
+                automationId: automationRun.automationId,
+                automationName: automationRun.automationName,
+                automationRunId: automationRun.runId,
+              }
+            : {}),
         },
       },
       timestampMs: nextNow,
@@ -733,6 +914,7 @@ export class ApprovalCoordinator {
           speakerId,
           ...(groupRoomId ? { groupRoomId, groupRoomName } : {}),
           ...(nextParked ? { parkedBatch: serializeParkedBatch(nextParked) } : {}),
+          ...(automationRun ? { automationRun } : {}),
         }),
         nextExpiresAtMs,
         nextNow,
@@ -786,106 +968,134 @@ export class ApprovalCoordinator {
     stored: StoredApproval | null, box: Record<string, unknown>, realToolName?: string,
     oneShotPathGrant: { agentId: string; folder: string } | null = null,
   ): Promise<void> {
-    const agent = this.deps.db.getAgentRecord(params.agentId);
-    const tcId = stored?.toolCallId ?? `tc-${uuid().slice(0, 8)}`;
-    const tcArgs = stored?.arguments ?? {};
-    const reqId = stored?.requestId ?? `req-${uuid().slice(0, 12)}`;
-    const journalTurnId = stored?.journalTurnId ?? reqId;
-    const userId = stored?.userId ?? agent?.ownerUserId ?? '';
-    const speakerId = stored?.speakerId ?? params.agentId;
-    const parkedBatch: ParkedToolBatch | null =
-      this.deps.pendingBatches.consume(params.agentId, params.entryId) ?? parseParkedBatch(stored?.parkedBatch);
+    try {
+      const agent = this.deps.db.getAgentRecord(params.agentId);
+      const tcId = stored?.toolCallId ?? `tc-${uuid().slice(0, 8)}`;
+      const tcArgs = stored?.arguments ?? {};
+      const reqId = stored?.requestId ?? `req-${uuid().slice(0, 12)}`;
+      const journalTurnId = stored?.journalTurnId ?? reqId;
+      const userId = stored?.userId ?? agent?.ownerUserId ?? '';
+      const speakerId = stored?.speakerId ?? params.agentId;
+      const parkedBatch: ParkedToolBatch | null =
+        this.deps.pendingBatches.consume(params.agentId, params.entryId) ?? parseParkedBatch(stored?.parkedBatch);
 
-    if (!agent || this.deps.pendingWorkLedger.shuttingDown) return;
-    const { agentId } = params;
-    const { signal } = turn;
-    const scope = { ownerUserId: agent.ownerUserId, agentId };
-    const executeApproved = async (
-      actor: string, user: string, requestId: string, toolCallId: string,
-      toolName: string, args: Record<string, unknown>, readOnly = false,
-    ): Promise<ToolExecutionResult | undefined> => {
-      const entry = this.deps.db.appendTranscriptEntry(agentId, {
-        kind: 'tool-call', id: `tc-${uuid().slice(0, 12)}`, toolCallId, name: toolName,
-        input: args, status: 'running', requestId, timestampMs: Date.now(),
-      });
-      this.deps.bus.publish('transcript', { type: 'appended', agentId, entry }, scope);
-      const execute = () => this.deps.tools.execute(actor, user, toolName, args, {
-        conversationAgentId: agentId, requestId, hostApproved: true, signal,
-      });
-      let result: ToolExecutionResult;
-      try {
-        result = await turn.waitForTools(signal, () => readOnly ? execute() : journaledToolResult(
-          this.deps.toolJournal.run({
-            conversationId: stored?.groupRoomId ?? agentId, turnId: journalTurnId,
-            toolCallId, toolName, args, signal, execute,
-          }),
-        ));
-      } catch (err) {
-        result = { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
-      }
-      if (signal.aborted) {
-        this.deps.results.closeInterruptedCall(agentId, agent.ownerUserId, requestId, toolCallId, entry);
-        return;
-      }
-      const done = this.deps.db.updateTranscriptEntry(agentId, { ...entry, status: result.isError ? 'error' : 'done' });
-      const receipt = this.deps.db.appendTranscriptEntry(agentId, {
-        kind: 'tool-result', id: `tr-${uuid().slice(0, 12)}`, toolCallId,
-        output: result.output as Record<string, unknown>, isError: Boolean(result.isError),
-        requestId, timestampMs: Date.now(),
-      });
-      this.deps.bus.publish('transcript', { type: 'updated', agentId, entry: done }, scope);
-      this.deps.bus.publish('transcript', { type: 'appended', agentId, entry: receipt }, scope);
-      await this.deps.results.publishToolArtifacts(agentId, agent.ownerUserId, requestId, result, undefined, signal);
-      return result;
-    };
-
-    let shouldResumeTurn = false;
-    let approvedToolSummary = '';
-
-    if (params.decision === 'allow' || params.decision === 'allow-once' || params.decision === 'always') {
-      if (realToolName && realToolName !== 'request_approval') {
-        if (!oneShotPathGrant) {
-          const pathReview = pathAccessApprovalReview(this.deps, speakerId, userId, realToolName, tcArgs);
-          if (pathReview?.required) {
-            this.parkApprovalCard({
-              agent,
-              requestId: reqId,
-              journalTurnId,
-              speakerId,
-              userId,
-              toolCallId: tcId,
-              toolName: realToolName,
-              args: tcArgs,
-              review: pathReview,
-              nextParked: parkedBatch && parkedBatch.remainingCalls.length > 0 ? parkedBatch : null,
-              groupRoomId: stored?.groupRoomId,
-              groupRoomName: stored?.groupRoomName,
-            });
-            return;
-          }
-        }
-        const execRes = oneShotPathGrant
-          ? await this.runWithOneShotPathAccess(oneShotPathGrant.agentId, oneShotPathGrant.folder, () =>
-              executeApproved(speakerId, userId, reqId, tcId, realToolName, tcArgs),
-            )
-          : await executeApproved(speakerId, userId, reqId, tcId, realToolName, tcArgs);
-        if (!execRes || signal.aborted) return;
+      if (!agent || this.deps.pendingWorkLedger.shuttingDown) return;
+      const { agentId } = params;
+      const { signal } = turn;
+      const scope = { ownerUserId: agent.ownerUserId, agentId };
+      const executeApproved = async (
+        actor: string, user: string, requestId: string, toolCallId: string,
+        toolName: string, args: Record<string, unknown>, readOnly = false,
+      ): Promise<ToolExecutionResult | undefined> => {
+        const entry = this.deps.db.appendTranscriptEntry(agentId, {
+          kind: 'tool-call', id: `tc-${uuid().slice(0, 12)}`, toolCallId, name: toolName,
+          input: args, status: 'running', requestId, timestampMs: Date.now(),
+        });
+        this.deps.bus.publish('transcript', { type: 'appended', agentId, entry }, scope);
+        const execute = () => this.deps.tools.execute(actor, user, toolName, args, {
+          conversationAgentId: agentId, requestId, hostApproved: true, signal,
+        });
+        let result: ToolExecutionResult;
         try {
-          const rawOut = typeof execRes.output === 'string' ? execRes.output : JSON.stringify(execRes.output ?? {});
-          approvedToolSummary = rawOut.length > 1500 ? `${rawOut.slice(0, 1500)}...[truncated]` : rawOut;
-        } catch {
-          approvedToolSummary = '';
+          result = await turn.waitForTools(signal, () => readOnly ? execute() : journaledToolResult(
+            this.deps.toolJournal.run({
+              conversationId: stored?.groupRoomId ?? agentId, turnId: journalTurnId,
+              toolCallId, toolName, args, signal, execute,
+            }),
+          ));
+        } catch (err) {
+          result = { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
         }
+        if (signal.aborted) {
+          this.deps.results.closeInterruptedCall(agentId, agent.ownerUserId, requestId, toolCallId, entry);
+          return;
+        }
+        const done = this.deps.db.updateTranscriptEntry(agentId, { ...entry, status: result.isError ? 'error' : 'done' });
+        const receipt = this.deps.db.appendTranscriptEntry(agentId, {
+          kind: 'tool-result', id: `tr-${uuid().slice(0, 12)}`, toolCallId,
+          output: result.output as Record<string, unknown>, isError: Boolean(result.isError),
+          requestId, timestampMs: Date.now(),
+        });
+        this.deps.bus.publish('transcript', { type: 'updated', agentId, entry: done }, scope);
+        this.deps.bus.publish('transcript', { type: 'appended', agentId, entry: receipt }, scope);
+        await this.deps.results.publishToolArtifacts(agentId, agent.ownerUserId, requestId, result, undefined, signal);
+        return result;
+      };
 
-      } else {
-        const actionName = String(box.toolName ?? 'box_exec');
+      let shouldResumeTurn = false;
+      let approvedToolSummary = '';
+
+      if (params.decision === 'allow' || params.decision === 'allow-once' || params.decision === 'always') {
+        if (realToolName && realToolName !== 'request_approval') {
+          if (!oneShotPathGrant) {
+            const pathReview = pathAccessApprovalReview(this.deps, speakerId, userId, realToolName, tcArgs);
+            if (pathReview?.required) {
+              this.parkApprovalCard({
+                agent,
+                requestId: reqId,
+                journalTurnId,
+                speakerId,
+                userId,
+                toolCallId: tcId,
+                toolName: realToolName,
+                args: tcArgs,
+                review: pathReview,
+                nextParked: parkedBatch && parkedBatch.remainingCalls.length > 0 ? parkedBatch : null,
+                groupRoomId: stored?.groupRoomId,
+                groupRoomName: stored?.groupRoomName,
+                automationRun: stored?.automationRun,
+              });
+              return;
+            }
+          }
+          const execRes = oneShotPathGrant
+            ? await this.runWithOneShotPathAccess(oneShotPathGrant.agentId, oneShotPathGrant.folder, () =>
+                executeApproved(speakerId, userId, reqId, tcId, realToolName, tcArgs),
+              )
+            : await executeApproved(speakerId, userId, reqId, tcId, realToolName, tcArgs);
+          if (!execRes || signal.aborted) return;
+          try {
+            const rawOut = typeof execRes.output === 'string' ? execRes.output : JSON.stringify(execRes.output ?? {});
+            approvedToolSummary = rawOut.length > 1500 ? `${rawOut.slice(0, 1500)}...[truncated]` : rawOut;
+          } catch {
+            approvedToolSummary = '';
+          }
+
+        } else {
+          const actionName = String(box.toolName ?? 'box_exec');
+          const tcEntry = this.deps.db.appendTranscriptEntry(params.agentId, {
+            kind: 'tool-call',
+            id: `tc-${uuid().slice(0, 12)}`,
+            toolCallId: tcId,
+            name: actionName,
+            input: { command: box.command },
+            status: 'done',
+            requestId: reqId,
+            timestampMs: Date.now(),
+          });
+          this.deps.bus.publish('transcript', { type: 'appended', agentId: params.agentId, entry: tcEntry }, { ownerUserId: agent.ownerUserId, agentId: params.agentId });
+          const trEntry = this.deps.db.appendTranscriptEntry(params.agentId, {
+            kind: 'tool-result',
+            id: `tr-${uuid().slice(0, 12)}`,
+            toolCallId: tcId,
+            output: { approved: true, decision: params.decision, command: box.command ?? null },
+            isError: false,
+            requestId: reqId,
+            timestampMs: Date.now(),
+          });
+          this.deps.bus.publish('transcript', { type: 'appended', agentId: params.agentId, entry: trEntry }, { ownerUserId: agent.ownerUserId, agentId: params.agentId });
+        }
+        shouldResumeTurn = true;
+      } else if (params.decision === 'deny' || params.decision === 'expire') {
+        const isExpire = params.decision === 'expire';
+        const deniedToolName = realToolName || String(box.toolName ?? 'tool');
         const tcEntry = this.deps.db.appendTranscriptEntry(params.agentId, {
           kind: 'tool-call',
           id: `tc-${uuid().slice(0, 12)}`,
           toolCallId: tcId,
-          name: actionName,
-          input: { command: box.command },
-          status: 'done',
+          name: deniedToolName,
+          input: tcArgs,
+          status: 'error',
           requestId: reqId,
           timestampMs: Date.now(),
         });
@@ -894,142 +1104,260 @@ export class ApprovalCoordinator {
           kind: 'tool-result',
           id: `tr-${uuid().slice(0, 12)}`,
           toolCallId: tcId,
-          output: { approved: true, decision: params.decision, command: box.command ?? null },
-          isError: false,
+          output: isExpire
+            ? { error: 'Approval request timed out without user response', expired: true, decision: 'expire' }
+            : { error: 'User denied approval', denied: true, decision: 'deny' },
+          isError: true,
           requestId: reqId,
           timestampMs: Date.now(),
         });
         this.deps.bus.publish('transcript', { type: 'appended', agentId: params.agentId, entry: trEntry }, { ownerUserId: agent.ownerUserId, agentId: params.agentId });
-      }
-      shouldResumeTurn = true;
-    } else if (params.decision === 'deny') {
-      const deniedToolName = realToolName || String(box.toolName ?? 'tool');
-      const tcEntry = this.deps.db.appendTranscriptEntry(params.agentId, {
-        kind: 'tool-call',
-        id: `tc-${uuid().slice(0, 12)}`,
-        toolCallId: tcId,
-        name: deniedToolName,
-        input: tcArgs,
-        status: 'error',
-        requestId: reqId,
-        timestampMs: Date.now(),
-      });
-      this.deps.bus.publish('transcript', { type: 'appended', agentId: params.agentId, entry: tcEntry }, { ownerUserId: agent.ownerUserId, agentId: params.agentId });
-      const trEntry = this.deps.db.appendTranscriptEntry(params.agentId, {
-        kind: 'tool-result',
-        id: `tr-${uuid().slice(0, 12)}`,
-        toolCallId: tcId,
-        output: { error: 'User denied approval', denied: true, decision: 'deny' },
-        isError: true,
-        requestId: reqId,
-        timestampMs: Date.now(),
-      });
-      this.deps.bus.publish('transcript', { type: 'appended', agentId: params.agentId, entry: trEntry }, { ownerUserId: agent.ownerUserId, agentId: params.agentId });
-      shouldResumeTurn = true;
-    }
-
-    if (
-      shouldResumeTurn &&
-      params.decision !== 'deny' &&
-      parkedBatch &&
-      parkedBatch.remainingCalls.length > 0
-    ) {
-      // Execute any remaining sibling tool calls from the paused assistant turn in strict order.
-      for (let idx = 0; idx < parkedBatch.remainingCalls.length; idx++) {
-        if (signal.aborted) return;
-        const sibling = parkedBatch.remainingCalls[idx]!;
-        const siblingReview = await this.reviewParkedCall(parkedBatch, sibling, signal);
-        if (signal.aborted) return;
-        if (siblingReview.blocked) {
-          const tcEntry = this.deps.db.appendTranscriptEntry(params.agentId, {
-            kind: 'tool-call',
-            id: `tc-${uuid().slice(0, 12)}`,
-            toolCallId: sibling.toolCallId,
-            name: sibling.outerToolName,
-            input: sibling.arguments,
-            status: 'error',
-            requestId: parkedBatch.requestId,
-            timestampMs: Date.now(),
-          });
-          const trEntry = this.deps.db.appendTranscriptEntry(params.agentId, {
-            kind: 'tool-result',
-            id: `tr-${uuid().slice(0, 12)}`,
-            toolCallId: sibling.toolCallId,
-            output: { error: siblingReview.reason ?? 'Blocked' },
-            isError: true,
-            requestId: parkedBatch.requestId,
-            timestampMs: Date.now(),
-          });
-          this.deps.bus.publish('transcript', { type: 'appended', agentId: params.agentId, entry: tcEntry }, { ownerUserId: agent.ownerUserId, agentId: params.agentId });
-          this.deps.bus.publish('transcript', { type: 'appended', agentId: params.agentId, entry: trEntry }, { ownerUserId: agent.ownerUserId, agentId: params.agentId });
-          continue;
+        if (isExpire && parkedBatch && parkedBatch.remainingCalls.length > 0) {
+          for (const sibling of parkedBatch.remainingCalls) {
+            const sibTc = this.deps.db.appendTranscriptEntry(params.agentId, {
+              kind: 'tool-call',
+              id: `tc-${uuid().slice(0, 12)}`,
+              toolCallId: sibling.toolCallId,
+              name: sibling.outerToolName,
+              input: sibling.arguments,
+              status: 'error',
+              requestId: parkedBatch.requestId,
+              timestampMs: Date.now(),
+            });
+            const sibTr = this.deps.db.appendTranscriptEntry(params.agentId, {
+              kind: 'tool-result',
+              id: `tr-${uuid().slice(0, 12)}`,
+              toolCallId: sibling.toolCallId,
+              output: { error: 'Skipped because preceding approval request timed out', expired: true, decision: 'expire' },
+              isError: true,
+              requestId: parkedBatch.requestId,
+              timestampMs: Date.now(),
+            });
+            this.deps.bus.publish('transcript', { type: 'appended', agentId: params.agentId, entry: sibTc }, { ownerUserId: agent.ownerUserId, agentId: params.agentId });
+            this.deps.bus.publish('transcript', { type: 'appended', agentId: params.agentId, entry: sibTr }, { ownerUserId: agent.ownerUserId, agentId: params.agentId });
+          }
         }
-        if (siblingReview.required) {
-          const rest = parkedBatch.remainingCalls.slice(idx + 1).map((c) => ({
-            id: c.toolCallId,
-            name: c.outerToolName,
-            arguments: c.arguments,
-          }));
-          const nextParked =
-            rest.length > 0
-              ? buildPendingToolBatch({
-                  requestId: parkedBatch.requestId,
-                  speakerId: parkedBatch.speakerId,
-                  userId: parkedBatch.userId,
-                  pausedToolCallId: sibling.toolCallId,
-                  remainingToolCalls: rest,
-                  startIndex: sibling.index + 1,
-                })
-              : null;
-          this.parkApprovalCard({
-            agent,
-            requestId: parkedBatch.requestId,
-            journalTurnId,
-            speakerId: parkedBatch.speakerId,
+        shouldResumeTurn = true;
+      }
+
+      if (
+        shouldResumeTurn &&
+        params.decision !== 'deny' &&
+        params.decision !== 'expire' &&
+        parkedBatch &&
+        parkedBatch.remainingCalls.length > 0
+      ) {
+        // Execute any remaining sibling tool calls from the paused assistant turn in strict order.
+        for (let idx = 0; idx < parkedBatch.remainingCalls.length; idx++) {
+          if (signal.aborted) return;
+          const sibling = parkedBatch.remainingCalls[idx]!;
+          const siblingReview = await this.reviewParkedCall(parkedBatch, sibling, signal);
+          if (signal.aborted) return;
+          if (siblingReview.blocked) {
+            const tcEntry = this.deps.db.appendTranscriptEntry(params.agentId, {
+              kind: 'tool-call',
+              id: `tc-${uuid().slice(0, 12)}`,
+              toolCallId: sibling.toolCallId,
+              name: sibling.outerToolName,
+              input: sibling.arguments,
+              status: 'error',
+              requestId: parkedBatch.requestId,
+              timestampMs: Date.now(),
+            });
+            const trEntry = this.deps.db.appendTranscriptEntry(params.agentId, {
+              kind: 'tool-result',
+              id: `tr-${uuid().slice(0, 12)}`,
+              toolCallId: sibling.toolCallId,
+              output: { error: siblingReview.reason ?? 'Blocked' },
+              isError: true,
+              requestId: parkedBatch.requestId,
+              timestampMs: Date.now(),
+            });
+            this.deps.bus.publish('transcript', { type: 'appended', agentId: params.agentId, entry: tcEntry }, { ownerUserId: agent.ownerUserId, agentId: params.agentId });
+            this.deps.bus.publish('transcript', { type: 'appended', agentId: params.agentId, entry: trEntry }, { ownerUserId: agent.ownerUserId, agentId: params.agentId });
+            continue;
+          }
+          if (siblingReview.required) {
+            const rest = parkedBatch.remainingCalls.slice(idx + 1).map((c) => ({
+              id: c.toolCallId,
+              name: c.outerToolName,
+              arguments: c.arguments,
+            }));
+            const nextParked =
+              rest.length > 0
+                ? buildPendingToolBatch({
+                    requestId: parkedBatch.requestId,
+                    speakerId: parkedBatch.speakerId,
+                    userId: parkedBatch.userId,
+                    pausedToolCallId: sibling.toolCallId,
+                    remainingToolCalls: rest,
+                    startIndex: sibling.index + 1,
+                  })
+                : null;
+            this.parkApprovalCard({
+              agent,
+              requestId: parkedBatch.requestId,
+              journalTurnId,
+              speakerId: parkedBatch.speakerId,
+              userId: parkedBatch.userId,
+              toolCallId: sibling.toolCallId,
+              toolName: sibling.outerToolName,
+              args: sibling.arguments,
+              review: siblingReview,
+              nextParked,
+              groupRoomId: stored?.groupRoomId,
+              groupRoomName: stored?.groupRoomName,
+              automationRun: stored?.automationRun,
+            });
+            shouldResumeTurn = false;
+            break;
+          }
+
+          const readOnly = this.deps.tools.isReadOnlyTool(parkedBatch.speakerId, sibling.outerToolName, sibling.arguments, {
             userId: parkedBatch.userId,
-            toolCallId: sibling.toolCallId,
-            toolName: sibling.outerToolName,
-            args: sibling.arguments,
-            review: siblingReview,
-            nextParked,
-            groupRoomId: stored?.groupRoomId,
-            groupRoomName: stored?.groupRoomName,
           });
-          shouldResumeTurn = false;
-          break;
+          await executeApproved(
+            parkedBatch.speakerId, parkedBatch.userId, parkedBatch.requestId,
+            sibling.toolCallId, sibling.outerToolName, sibling.arguments, readOnly,
+          );
         }
+      }
 
-        const readOnly = this.deps.tools.isReadOnlyTool(parkedBatch.speakerId, sibling.outerToolName, sibling.arguments, {
-          userId: parkedBatch.userId,
-        });
-        await executeApproved(
-          parkedBatch.speakerId, parkedBatch.userId, parkedBatch.requestId,
-          sibling.toolCallId, sibling.outerToolName, sibling.arguments, readOnly,
+      if (!signal.aborted) {
+        const latestAgent = this.deps.db.getAgentRecord(params.agentId) ?? agent;
+        this.deps.bus.publish(
+          'agent-upserted',
+          { activeAgentId: params.agentId, agent: this.deps.db.toAgentSummary(latestAgent, false) },
+          { ownerUserId: latestAgent.ownerUserId, agentId: params.agentId },
         );
+        if (shouldResumeTurn && !signal.aborted) {
+          const originGroupId = stored?.groupRoomId;
+          const originGroup = originGroupId ? this.deps.db.getAgentRecord(originGroupId) : null;
+          const memberRec = this.deps.db.getAgentRecord(speakerId);
+          // The group has its own queue: a busy 1:1 chat does not hold the work back.
+          if (originGroup && originGroup.isGroup && memberRec) {
+            const decisionLabel =
+              params.decision === 'expire'
+                ? 'expired without response'
+                : params.decision === 'deny'
+                  ? 'denied'
+                  : 'approved';
+            const outClause = approvedToolSummary ? `\n\nTool output summary:\n${approvedToolSummary}` : '';
+            const resumeHint = `[Group room resume after 1:1 approval] Your pending action (${realToolName ?? 'tool'}) was ${decisionLabel} by the user in your 1:1 DM.${outClause}\n\nContinue and post the outcome directly in this group chat "${originGroup.name}".`;
+            void this.deps.runHiddenTurn(originGroup.id, userId, resumeHint, {
+              role: stored?.automationRun ? 'automation' : 'parent',
+              groupSpeakerIds: [speakerId],
+              ...(stored?.automationRun ? { automationRun: stored.automationRun } : {}),
+              ...(params.decision === 'expire' ? { approvalExpiredFallback: true } : {}),
+            });
+          } else if (stored?.automationRun) {
+            const toolLabel = realToolName || String(box.toolName ?? 'tool');
+            if (params.decision === 'expire') {
+              const resumePrompt = `[Routine "${stored.automationRun.automationName}" approval expired] Your pending tool call (${toolLabel}) timed out without user response and was not executed. Do not request approval again for this run; summarize the situation briefly or reply concisely.`;
+              void this.deps.runHiddenTurn(params.agentId, userId, resumePrompt, {
+                role: 'automation',
+                automationRun: stored.automationRun,
+                approvalExpiredFallback: true,
+              });
+            } else if (params.decision === 'deny') {
+              const resumePrompt = `[Routine "${stored.automationRun.automationName}" approval denied] Your pending tool call (${toolLabel}) was denied by the user and was not executed. Wrap up this routine run accordingly.`;
+              void this.deps.runHiddenTurn(params.agentId, userId, resumePrompt, {
+                role: 'automation',
+                automationRun: stored.automationRun,
+              });
+            } else {
+              const outClause = approvedToolSummary ? `\n\nTool output summary:\n${approvedToolSummary}` : '';
+              const resumePrompt = `[Routine "${stored.automationRun.automationName}" approval granted] Your pending tool call (${toolLabel}) was approved and executed.${outClause}\n\nContinue and finish this routine run.`;
+              void this.deps.runHiddenTurn(params.agentId, userId, resumePrompt, {
+                role: 'automation',
+                automationRun: stored.automationRun,
+              });
+            }
+          } else {
+            this.deps.runFollowUpTurn(params.agentId, userId, '');
+          }
+        }
+      }
+    } finally {
+      if (stored?.automationRun) {
+        this.notifyAutomationApprovalSettled(stored.automationRun.runId, {
+          decision: params.decision,
+          toolName: realToolName,
+          entryId: params.entryId,
+        });
       }
     }
+  }
 
-    if (!signal.aborted) {
-      const latestAgent = this.deps.db.getAgentRecord(params.agentId) ?? agent;
+  emitElicitationForm(params: {
+    conv: AgentRecord;
+    requestId: string;
+    title: string;
+    description: string;
+    fields: Array<{ name: string; label: string; type?: string; required?: boolean; options?: string[] }>;
+    url?: string;
+  }): { entryId: string; targetAgentId: string } {
+    const entryId = `elic-${uuid().slice(0, 12)}`;
+    const now = Date.now();
+    const targetAgentId = params.conv.id;
+    const entry = this.deps.db.appendTranscriptEntry(targetAgentId, {
+      kind: 'send-message',
+      id: entryId,
+      streaming: false,
+      requestId: params.requestId,
+      message: {
+        type: 'user-form',
+        title: params.title,
+        form: {
+          title: params.title,
+          description: params.description,
+          ...(params.url ? { url: params.url } : {}),
+          fields: params.fields,
+        },
+        acpElicitation: true,
+      },
+      timestampMs: now,
+    });
+    this.deps.bus.publish(
+      'transcript',
+      { type: 'appended', agentId: targetAgentId, entry },
+      { ownerUserId: params.conv.ownerUserId, agentId: targetAgentId },
+    );
+    const updated = this.deps.db.updateAgentFields(targetAgentId, {
+      awaitingUserResponse: { kind: 'user-form', entryId },
+    });
+    if (updated) {
       this.deps.bus.publish(
         'agent-upserted',
-        { activeAgentId: params.agentId, agent: this.deps.db.toAgentSummary(latestAgent, false) },
-        { ownerUserId: latestAgent.ownerUserId, agentId: params.agentId },
+        { activeAgentId: targetAgentId, agent: this.deps.db.toAgentSummary(updated, false) },
+        { ownerUserId: updated.ownerUserId, agentId: targetAgentId },
       );
-      if (shouldResumeTurn && !signal.aborted) {
-        const originGroupId = stored?.groupRoomId;
-        const originGroup = originGroupId ? this.deps.db.getAgentRecord(originGroupId) : null;
-        const memberRec = this.deps.db.getAgentRecord(speakerId);
-        // The group has its own queue: a busy 1:1 chat does not hold the work back.
-        if (originGroup && originGroup.isGroup && memberRec) {
-          const decisionLabel = params.decision === 'deny' ? 'denied' : 'approved';
-          const outClause = approvedToolSummary ? `\n\nTool output summary:\n${approvedToolSummary}` : '';
-          const resumeHint = `[Group room resume after 1:1 approval] Your pending action (${realToolName ?? 'tool'}) was ${decisionLabel} by the user in your 1:1 DM.${outClause}\n\nContinue and post the outcome directly in this group chat "${originGroup.name}".`;
-          void this.deps.runHiddenTurn(originGroup.id, userId, resumeHint, { role: 'parent', groupSpeakerIds: [speakerId] });
-        } else {
-          this.deps.runFollowUpTurn(params.agentId, userId, '');
-        }
+    }
+    return { entryId, targetAgentId };
+  }
+
+  async waitForElicitationResponse(
+    agentId: string,
+    entryId: string,
+    signal: AbortSignal,
+  ): Promise<{ status: 'submitted'; values: Record<string, unknown> } | { status: 'dismissed' } | { status: 'cancelled' }> {
+    const key = this.subagentApprovalWaiterKey(agentId, entryId);
+    const onAbort = () => {
+      const waiter = this.pendingElicitations.get(key);
+      if (waiter) {
+        this.pendingElicitations.delete(key);
+        waiter({ status: 'cancelled' });
       }
+    };
+    try {
+      return await new Promise((resolve) => {
+        this.pendingElicitations.set(key, resolve);
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (signal.aborted) onAbort();
+      });
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+      this.pendingElicitations.delete(key);
     }
   }
 
@@ -1059,6 +1387,14 @@ export class ApprovalCoordinator {
       if (typeof mcpAskId === 'string' && mcpAskId.trim()) {
         if (!wasDismissed && !wasResponded) {
           this.onMcpQuestionResolution?.(mcpAskId.trim(), { status: 'answered', values });
+        }
+        return;
+      }
+      const elicWaiter = this.pendingElicitations.get(this.subagentApprovalWaiterKey(agentId, entryId));
+      if (elicWaiter) {
+        this.pendingElicitations.delete(this.subagentApprovalWaiterKey(agentId, entryId));
+        if (!wasDismissed && !wasResponded) {
+          elicWaiter({ status: 'submitted', values });
         }
         return;
       }
@@ -1099,6 +1435,14 @@ export class ApprovalCoordinator {
       if (typeof mcpAskId === 'string' && mcpAskId.trim()) {
         if (!wasDismissed && !wasResponded) {
           this.onMcpQuestionResolution?.(mcpAskId.trim(), { status: 'dismissed' });
+        }
+        return;
+      }
+      const elicWaiter = this.pendingElicitations.get(this.subagentApprovalWaiterKey(agentId, entryId));
+      if (elicWaiter) {
+        this.pendingElicitations.delete(this.subagentApprovalWaiterKey(agentId, entryId));
+        if (!wasDismissed && !wasResponded) {
+          elicWaiter({ status: 'dismissed' });
         }
         return;
       }
@@ -1168,6 +1512,14 @@ export class ApprovalCoordinator {
       if (typeof mcpAskId === 'string' && mcpAskId.trim()) {
         if (!wasDismissed && !wasResponded) {
           this.onMcpQuestionResolution?.(mcpAskId.trim(), { status: 'dismissed' });
+        }
+        return;
+      }
+      const elicWaiter = this.pendingElicitations.get(this.subagentApprovalWaiterKey(agentId, entryId));
+      if (elicWaiter) {
+        this.pendingElicitations.delete(this.subagentApprovalWaiterKey(agentId, entryId));
+        if (!wasDismissed && !wasResponded) {
+          elicWaiter({ status: 'dismissed' });
         }
         return;
       }

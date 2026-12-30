@@ -2540,7 +2540,8 @@ fun AccountProfileSubpage(
                 pendingCropUri = null
                 launchPhotoPicker()
             },
-            onConfirm = { pngBase64, _ ->
+            onConfirm = { pngBase64, previewBitmap ->
+                if (!previewBitmap.isRecycled) previewBitmap.recycle()
                 pendingCropUri = null
                 uploadingAvatar = true
                 val dataUrl = "data:image/png;base64,$pngBase64"

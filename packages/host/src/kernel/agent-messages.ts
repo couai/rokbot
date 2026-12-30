@@ -1,9 +1,11 @@
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { EventBus } from '../events/bus.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
+import { INTERNAL_PEER_CHANNEL, isInternalPeerEntry } from '../storage/db-helpers.js';
 import { uuid } from '../util/ids.js';
 import type { BackgroundJobManager, SubagentRuntime } from './engine/index.js';
 import { groupRelayNotice } from './group-orchestrator.js';
+import { stripThinkTagBlocks } from './providers/think-tag-filter.js';
 import type {
   AgentMessageDispatchFn,
   AgentMessageDispatchParams,
@@ -122,6 +124,34 @@ export class AgentMessages {
     this.recentInternalDispatches.set(`${senderId}\0${targetId}\0${text}`, now);
   }
 
+  private recordInternalExchangeEntry(
+    agent: AgentRecord,
+    fields: {
+      content: string;
+      fromAgent?: { id: string; name: string; kind: 'agent' };
+      toAgent?: { id: string; name: string; kind: 'agent' };
+      timestampMs: number;
+    },
+  ): TolerantTranscriptEntry {
+    const entry = this.deps.db.appendTranscriptEntry(agent.id, {
+      kind: 'message',
+      id: `msg-${uuid().slice(0, 12)}`,
+      role: 'assistant',
+      content: fields.content,
+      ...(fields.fromAgent ? { fromAgent: fields.fromAgent } : {}),
+      ...(fields.toAgent ? { toAgent: fields.toAgent } : {}),
+      channel: INTERNAL_PEER_CHANNEL,
+      isStreaming: false,
+      timestampMs: fields.timestampMs,
+    });
+    this.deps.bus.publish(
+      'transcript',
+      { type: 'appended', agentId: agent.id, entry },
+      { ownerUserId: agent.ownerUserId, agentId: agent.id },
+    );
+    return entry;
+  }
+
   appendGroupPost(
     group: AgentRecord,
     author: { id: string; name: string },
@@ -166,7 +196,7 @@ export class AgentMessages {
     let checkedOutbound = false;
     for (let i = recentEntries.length - 1; i >= 0 && (!checkedIncoming || !checkedOutbound); i--) {
       const entry = recentEntries[i];
-      if (!entry || entry.kind !== 'message') continue;
+      if (!entry || entry.kind !== 'message' || isInternalPeerEntry(entry)) continue;
       const entryTs = typeof entry.timestampMs === 'number' ? entry.timestampMs : 0;
       const entryContent =
         typeof (entry as { content?: unknown }).content === 'string'
@@ -314,6 +344,8 @@ export class AgentMessages {
     const room = params.conversationAgentId ? this.deps.db.getAgentRecord(params.conversationAgentId) : null;
     const callerConvId = room ? room.id : sender.id;
     const shouldAwait = params.awaitResult !== false;
+    const senderGen = this.getGeneration(sender.id);
+    const targetGen = this.getGeneration(target.id);
 
     const handle = this.deps.executeSubagentLoop({
       // Caller owns lifecycle (await/steer/stop/interrupt); target executes via peerDelegation.targetAgentId.
@@ -346,6 +378,63 @@ export class AgentMessages {
     // Record duplicate suppression key only after admission succeeds so rejected calls can retry.
     this.recordInternalDispatch(sender.id, target.id, text, now);
 
+    // Record private exchange history on sender and target only (never on a group room),
+    // without touching unread counts, lastActivityAtMs, agent-upserted, or activity-inbox.
+    const fromAgent = { id: sender.id, name: sender.name, kind: 'agent' as const };
+    const toAgent = { id: target.id, name: target.name, kind: 'agent' as const };
+    const senderEntry = this.recordInternalExchangeEntry(sender, {
+      content: text,
+      toAgent,
+      timestampMs: now,
+    });
+    const recipientEntry = this.recordInternalExchangeEntry(target, {
+      content: text,
+      fromAgent,
+      timestampMs: now,
+    });
+
+    let replyRecorded = false;
+    const recordReplyOnce = (settled: Awaited<typeof handle.promise>) => {
+      if (replyRecorded) return;
+      replyRecorded = true;
+      if (this.stopped || this.deps.subagents?.getSubagent(handle.record.id)?.status === 'aborted') {
+        return;
+      }
+      const rawBody = settled.ok ? (settled.result ?? '') : (settled.error || settled.result || '');
+      const replyText = stripThinkTagBlocks(rawBody).trim();
+      if (!replyText) return;
+      const settledAt = Date.now();
+      try {
+        if (this.getGeneration(sender.id) === senderGen) {
+          const latestSender = this.deps.db.getAgentRecord(sender.id);
+          if (latestSender) {
+            this.recordInternalExchangeEntry(latestSender, {
+              content: replyText,
+              fromAgent: toAgent,
+              timestampMs: settledAt,
+            });
+          }
+        }
+        if (this.getGeneration(target.id) === targetGen) {
+          const latestTarget = this.deps.db.getAgentRecord(target.id);
+          if (latestTarget) {
+            this.recordInternalExchangeEntry(latestTarget, {
+              content: replyText,
+              toAgent: fromAgent,
+              timestampMs: settledAt,
+            });
+          }
+        }
+      } catch {
+        // best-effort exchange persistence during shutdown/closed DB
+      }
+    };
+    void handle.promise.then((settled) => {
+      recordReplyOnce(settled);
+    }).catch(() => {
+      // non-fatal late settlement error
+    });
+
     if (!shouldAwait) {
       return {
         ok: true,
@@ -354,6 +443,8 @@ export class AgentMessages {
         dispatched: true,
         fromAgentId: sender.id,
         toAgentId: target.id,
+        senderEntryId: senderEntry.id,
+        recipientEntryId: recipientEntry.id,
         subagentId: handle.record.id,
         note: 'Dispatched internally in background. Do NOT poll — the final result will be delivered automatically when finished.',
       };
@@ -367,6 +458,8 @@ export class AgentMessages {
         dispatched: true,
         fromAgentId: sender.id,
         toAgentId: target.id,
+        senderEntryId: senderEntry.id,
+        recipientEntryId: recipientEntry.id,
         subagentId: handle.record.id,
         note: 'Wait aborted; target bot continues in background and the final result will be delivered automatically when finished.',
       };
@@ -417,6 +510,7 @@ export class AgentMessages {
     }
 
     if (raced !== TIMEOUT && raced !== ABORTED) {
+      recordReplyOnce(raced);
       return {
         ok: raced.ok,
         status: raced.ok ? 'completed' : 'error',
@@ -424,6 +518,8 @@ export class AgentMessages {
         dispatched: true,
         fromAgentId: sender.id,
         toAgentId: target.id,
+        senderEntryId: senderEntry.id,
+        recipientEntryId: recipientEntry.id,
         subagentId: handle.record.id,
         result: raced.result,
         ...(raced.error ? { error: raced.error } : {}),
@@ -437,6 +533,7 @@ export class AgentMessages {
       } else if (!skippedReleasedOnAbort && !this.stopped && this.getGeneration(callerConvId) === callerGen) {
         // settle() consumed backgroundWakeSkip on the same tick before onAbort ran; deliver once.
         const settled = await handle.promise;
+        recordReplyOnce(settled);
         if (settled.result || settled.error) {
           const groupSpeakerIds = room?.isGroup ? [sender.id] : undefined;
           const statusVerb = settled.ok ? 'finished' : 'failed';
@@ -469,12 +566,15 @@ export class AgentMessages {
         dispatched: true,
         fromAgentId: sender.id,
         toAgentId: target.id,
+        senderEntryId: senderEntry.id,
+        recipientEntryId: recipientEntry.id,
         subagentId: handle.record.id,
         note: 'Target bot is still working in background. Do NOT poll — end your turn or continue other work; the final result will be delivered automatically when finished.',
       };
     }
 
     const settled = await handle.promise;
+    recordReplyOnce(settled);
     return {
       ok: settled.ok,
       status: settled.ok ? 'completed' : 'error',
@@ -482,6 +582,8 @@ export class AgentMessages {
       dispatched: true,
       fromAgentId: sender.id,
       toAgentId: target.id,
+      senderEntryId: senderEntry.id,
+      recipientEntryId: recipientEntry.id,
       subagentId: handle.record.id,
       result: settled.result,
       ...(settled.error ? { error: settled.error } : {}),
@@ -755,7 +857,7 @@ export class AgentMessages {
     const senderEntries = this.deps.db.getTranscriptTail(senderId, undefined, 50).entries;
     let explicitReply: string | null = null;
     for (const entry of senderEntries) {
-      if ((typeof entry.id === 'string' && senderBeforeIds.has(entry.id)) || entry.kind !== 'message') continue;
+      if ((typeof entry.id === 'string' && senderBeforeIds.has(entry.id)) || entry.kind !== 'message' || isInternalPeerEntry(entry)) continue;
       const msg = entry as { fromAgent?: { id?: string }; content?: unknown; timestampMs?: number };
       if (msg.fromAgent?.id !== targetId || typeof msg.content !== 'string') continue;
       const text = msg.content.trim();
@@ -776,6 +878,7 @@ export class AgentMessages {
     let bestText: string | null = null;
     let bestError: string | null = null;
     for (const entry of slice) {
+      if (isInternalPeerEntry(entry)) continue;
       if (entry.kind === 'message') {
         const msg = entry as { fromAgent?: unknown; timestampMs?: number };
         if (msg.fromAgent) {

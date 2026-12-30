@@ -430,8 +430,6 @@ describe('Phase E: Original Host Parity, Prompt Assembler, Silent Tool Approval 
     expect(firstBotIdx).toBeGreaterThan(lastCohortIdx);
     expect(firstConvIdx).toBeGreaterThan(firstBotIdx);
 
-    // Disable dualBrainFrontdesk so this legacy single-brain parity test asserts frontdesk Task tool presence.
-    server.db.setHostSettings(userId, 'admin', { dualBrainFrontdesk: false });
     // Run real turn and verify prompt content & excluded demo tools
     const client = new HostHttpClient({ baseUrl: server.url, token });
     await client.sendPrompt({ agentId: 'main', clientNonce: uuid(), prompt: 'Hi there' });

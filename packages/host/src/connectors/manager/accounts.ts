@@ -12,6 +12,7 @@ export type AddAccountInput = {
   token?: string;
   refreshToken?: string;
   apiKey?: string;
+  baseUrl?: string;
   appId?: string;
   appSecret?: string;
   appKey?: string;
@@ -40,7 +41,7 @@ export type AccountCredentialsPatch = {
 };
 
 const HTTP_ACCOUNT_STRING_FIELDS = [
-  'label', 'email', 'subject', 'accessToken', 'token', 'refreshToken', 'apiKey',
+  'label', 'email', 'subject', 'accessToken', 'token', 'refreshToken', 'apiKey', 'baseUrl',
   'appId', 'appSecret', 'appKey', 'corpId', 'agentId', 'corpSecret', 'webhookUrl', 'region', 'connectionString',
 ] as const;
 const MANAGED_CREDENTIAL_KEYS = new Set([
@@ -135,7 +136,17 @@ export function buildSanitizedAddAccountInput(
     input.authProvider = provider as AddAccountInput['authProvider'];
   }
   for (const key of HTTP_ACCOUNT_STRING_FIELDS) {
-    if (typeof body[key] === 'string') input[key] = body[key];
+    if (typeof body[key] === 'string') {
+      if (key === 'baseUrl') {
+        const trimmedUrl = body[key].trim();
+        if (trimmedUrl && !/^https?:\/\//i.test(trimmedUrl)) {
+          throw badRequest('baseUrl must start with http:// or https://');
+        }
+        input.baseUrl = trimmedUrl;
+      } else {
+        input[key] = body[key];
+      }
+    }
   }
   if (typeof body.demo === 'boolean') input.demo = body.demo;
   if (typeof body.setDefault === 'boolean') input.setDefault = body.setDefault;
@@ -248,6 +259,7 @@ export class ConnectorAccounts {
       ...(effectiveAccessToken ? { accessToken: effectiveAccessToken } : {}),
       ...(input.refreshToken ? { refreshToken: input.refreshToken } : {}),
       ...(effectiveApiKey ? { apiKey: effectiveApiKey } : {}),
+      ...(input.baseUrl && String(input.baseUrl).trim() ? { baseUrl: String(input.baseUrl).trim() } : {}),
       ...(effectiveAppId ? { appId: effectiveAppId } : {}),
       ...(effectiveAppSecret ? { appSecret: effectiveAppSecret } : {}),
       ...(effectiveAppKey ? { appKey: effectiveAppKey } : {}),

@@ -3,6 +3,7 @@ import type { EventBus } from '../events/bus.js';
 import type { ToolExecutionResult } from '../kernel/tools/result.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, forbidden, notFound } from '../util/http.js';
+import { normalizePluginPermissions } from './types.js';
 
 const SCOPE_KEY = 'plugin_triggers';
 const MAX_TRIGGERS = 500;
@@ -14,6 +15,17 @@ const PLUGIN_ID_RE = /^(\*|[a-z0-9][a-z0-9_-]{0,63})$/i;
 const AGENT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 export type TriggerAction = 'wake' | 'notify' | 'both';
+
+export interface InstalledPluginPermissionSnapshot {
+  id: string;
+  enabled: boolean;
+  thirdParty: boolean;
+  source?: string;
+  permissions?: unknown;
+  events?: string[];
+}
+
+export type PluginLookupFn = (pluginId: string) => InstalledPluginPermissionSnapshot | null;
 
 export interface PluginTriggerRecord {
   id: string;
@@ -189,13 +201,15 @@ export class PluginTriggerEngine {
   private readonly now: () => number;
   private bus?: EventBus;
   private wakeBotFn?: WakeBotFn;
+  private pluginLookup?: PluginLookupFn;
 
   constructor(
     private readonly db: HostDatabase,
-    opts: { bus?: EventBus; wakeBot?: WakeBotFn; now?: () => number } = {},
+    opts: { bus?: EventBus; wakeBot?: WakeBotFn; pluginLookup?: PluginLookupFn; now?: () => number } = {},
   ) {
     this.bus = opts.bus;
     this.wakeBotFn = opts.wakeBot;
+    this.pluginLookup = opts.pluginLookup;
     this.now = opts.now ?? (() => Date.now());
   }
 
@@ -205,6 +219,10 @@ export class PluginTriggerEngine {
 
   setWakeBot(fn: WakeBotFn): void {
     this.wakeBotFn = fn;
+  }
+
+  setPluginLookup(fn: PluginLookupFn): void {
+    this.pluginLookup = fn;
   }
 
   onChange(listener: (affectedAgentIds: string[]) => void): () => void {
@@ -277,15 +295,35 @@ export class PluginTriggerEngine {
   }
 
   private canPluginWakeBot(pluginId: string): boolean {
-    const meta = this.pluginMeta.get(pluginId);
+    const cleanId = clampString(pluginId, 64).toLowerCase();
+    const installed = this.pluginLookup?.(cleanId) ?? null;
+    const meta = this.pluginMeta.get(cleanId);
+    if (installed) {
+      if (!installed.enabled) return false;
+      if (!installed.thirdParty && (installed.source === 'builtin' || meta?.builtin === true)) {
+        return true;
+      }
+      const perms = normalizePluginPermissions(installed.permissions);
+      return perms.botWake || meta?.permissions?.botWake === true;
+    }
     if (!meta) return false;
     if (meta.builtin === true) return true;
     return meta.permissions?.botWake === true;
   }
 
   private canPluginNotify(pluginId: string): boolean {
-    const meta = this.pluginMeta.get(pluginId);
-    if (!meta) return true;
+    const cleanId = clampString(pluginId, 64).toLowerCase();
+    const installed = this.pluginLookup?.(cleanId) ?? null;
+    const meta = this.pluginMeta.get(cleanId);
+    if (installed) {
+      if (!installed.enabled) return false;
+      if (!installed.thirdParty && (installed.source === 'builtin' || meta?.builtin === true)) {
+        return true;
+      }
+      const perms = normalizePluginPermissions(installed.permissions);
+      return perms.notifications || meta?.permissions?.notifications === true;
+    }
+    if (!meta) return false;
     if (meta.builtin === true) return true;
     if (meta.permissions && Object.hasOwn(meta.permissions, 'notifications')) {
       return meta.permissions.notifications === true;
@@ -597,6 +635,7 @@ export class PluginTriggerEngine {
     evt: { pluginId: string; event: string; data: Record<string, unknown> },
     enriched: PluginTriggerEnrichedContext,
     defaultAgentByPlugin: Record<string, string>,
+    opts: { isManualTest?: boolean } = {},
   ): Promise<{ triggerId: string; ok: boolean; results: Record<string, unknown> }> {
     const vars: Record<string, unknown> = {
       pluginId: evt.pluginId,
@@ -621,7 +660,10 @@ export class PluginTriggerEngine {
     const agentId = trigger.agentId || defaultAgentByPlugin[evt.pluginId] || '';
 
     if (trigger.action === 'wake' || trigger.action === 'both') {
-      if (!agentId) {
+      if (!opts.isManualTest && !this.canPluginWakeBot(evt.pluginId)) {
+        results.wake = { ok: false, reason: 'permission_denied' };
+        ok = false;
+      } else if (!agentId) {
         results.wake = { ok: false, reason: 'no_target_agent' };
         ok = false;
       } else if (!this.wakeBotFn) {
@@ -641,19 +683,24 @@ export class PluginTriggerEngine {
       }
     }
     if (trigger.action === 'notify' || trigger.action === 'both') {
-      const convId =
-        (enriched.conversationId && enriched.conversationId.trim()) ||
-        (typeof evt.data.conversationId === 'string' ? evt.data.conversationId.trim() : '');
-      const deepLink = convId
-        ? `rokbot://plugins/${encodeURIComponent(evt.pluginId)}?c=${encodeURIComponent(convId)}`
-        : `rokbot://plugins/${encodeURIComponent(evt.pluginId)}`;
-      this.publishNotification([trigger.ownerUserId], {
-        pluginId: evt.pluginId,
-        title: clampString(title, 160),
-        body: clampString(body, 2000),
-        deepLink,
-      });
-      results.notify = { ok: true };
+      if (!opts.isManualTest && !this.canPluginNotify(evt.pluginId)) {
+        results.notify = { ok: false, reason: 'permission_denied' };
+        ok = false;
+      } else {
+        const convId =
+          (enriched.conversationId && enriched.conversationId.trim()) ||
+          (typeof evt.data.conversationId === 'string' ? evt.data.conversationId.trim() : '');
+        const deepLink = convId
+          ? `rokbot://plugins/${encodeURIComponent(evt.pluginId)}?c=${encodeURIComponent(convId)}`
+          : `rokbot://plugins/${encodeURIComponent(evt.pluginId)}`;
+        this.publishNotification([trigger.ownerUserId], {
+          pluginId: evt.pluginId,
+          title: clampString(title, 160),
+          body: clampString(body, 2000),
+          deepLink,
+        });
+        results.notify = { ok: true };
+      }
     }
 
     // Re-read the store after async wake/notify so concurrent trigger CRUD during runHiddenTurn is preserved.
@@ -840,6 +887,7 @@ export class PluginTriggerEngine {
         promptContext: `触发器 ${trigger.name} (${trigger.pluginId}:${trigger.events.join(',')}) 手动测试。`,
       },
       store.defaultAgentByPlugin,
+      { isManualTest: true },
     );
   }
 

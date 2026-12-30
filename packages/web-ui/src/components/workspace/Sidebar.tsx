@@ -55,6 +55,7 @@ import {
 } from '@/lib/i18n';
 import { isAdminAccount } from '@/lib/permissions';
 import { focusInputElement, requestComposerFocus } from '@/lib/desktop-focus';
+import { prefetchAgentSuggestions } from '@/lib/suggestions-cache';
 import { humanizeProgressText } from '@/components/chat/BotActivityRow';
 import {
   buildOfficialBotSections,
@@ -899,12 +900,17 @@ const SidebarInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) 
   const [menuClosing, setMenuClosing] = useState(false);
   const menuCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hoverPrefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hoverSuggestionPrefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     return () => {
       if (hoverPrefetchTimerRef.current) {
         clearTimeout(hoverPrefetchTimerRef.current);
         hoverPrefetchTimerRef.current = null;
+      }
+      if (hoverSuggestionPrefetchTimerRef.current) {
+        clearTimeout(hoverSuggestionPrefetchTimerRef.current);
+        hoverSuggestionPrefetchTimerRef.current = null;
       }
     };
   }, []);
@@ -915,11 +921,28 @@ const SidebarInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) 
         clearTimeout(hoverPrefetchTimerRef.current);
         hoverPrefetchTimerRef.current = null;
       }
+      if (hoverSuggestionPrefetchTimerRef.current) {
+        clearTimeout(hoverSuggestionPrefetchTimerRef.current);
+        hoverSuggestionPrefetchTimerRef.current = null;
+      }
       if (!agentId || agentId === selectedAgentId) return;
       hoverPrefetchTimerRef.current = setTimeout(() => {
         hoverPrefetchTimerRef.current = null;
         void useChatStore.getState().prefetchChat(agentId);
       }, 90);
+      hoverSuggestionPrefetchTimerRef.current = setTimeout(() => {
+        hoverSuggestionPrefetchTimerRef.current = null;
+        const target = useRosterStore.getState().agents.find((a) => a.id === agentId);
+        if (!target || target.isRunning || target.isComposingMessage) return;
+        const activitySig = target.lastMessageAt ?? target.updatedAt ?? '';
+        if (!activitySig) return;
+        prefetchAgentSuggestions({
+          agentId,
+          activitySig,
+          lang: useSessionStore.getState().lang,
+          isBusy: Boolean(target.isRunning || target.isComposingMessage),
+        });
+      }, 320);
     },
     [selectedAgentId],
   );
@@ -929,12 +952,27 @@ const SidebarInner: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) 
       clearTimeout(hoverPrefetchTimerRef.current);
       hoverPrefetchTimerRef.current = null;
     }
+    if (hoverSuggestionPrefetchTimerRef.current) {
+      clearTimeout(hoverSuggestionPrefetchTimerRef.current);
+      hoverSuggestionPrefetchTimerRef.current = null;
+    }
   }, []);
 
   const eagerPrefetchOnPress = useCallback((target: AgentSummary) => {
     cancelHoverPrefetch();
     useChatStore.getState().primeFromCache(target.id, target);
     void useChatStore.getState().prefetchChat(target.id);
+    if (!target.isRunning && !target.isComposingMessage) {
+      const activitySig = target.lastMessageAt ?? target.updatedAt ?? '';
+      if (activitySig) {
+        prefetchAgentSuggestions({
+          agentId: target.id,
+          activitySig,
+          lang: useSessionStore.getState().lang,
+          isBusy: false,
+        });
+      }
+    }
   }, [cancelHoverPrefetch]);
   const contextMenuRef = useRef<HTMLDivElement>(null);
   const contextMenuTriggerRef = useRef<HTMLElement | null>(null);

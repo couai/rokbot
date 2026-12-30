@@ -176,15 +176,6 @@ export const AgentSummarySchema = z.object({
   origin: nullToDefault(z.string(), 'user'),
   isMain: z.preprocess((v) => (typeof v === 'boolean' ? v : undefined), z.boolean().optional()),
   isGroup: tolerantBool(false).default(false),
-  executionMode: z.preprocess(
-    (v) =>
-      v === 'inherit' || v === 'adaptive' || v === 'single'
-        ? v
-        : v === 'frontdesk'
-          ? 'adaptive'
-          : undefined,
-    z.enum(['inherit', 'adaptive', 'single']).optional(),
-  ),
   memberIds: z.preprocess(
     (v) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []),
     z.array(z.string()),
@@ -239,11 +230,6 @@ export function parseTolerantAgentSummary(raw: unknown): AgentSummary | null {
     ...(typeof rec.notificationsEnabled === 'boolean' ? { notificationsEnabled: rec.notificationsEnabled } : {}),
     ...(typeof rec.notifyOnUpdatesEnabled === 'boolean' ? { notifyOnUpdatesEnabled: rec.notifyOnUpdatesEnabled } : {}),
     ...(typeof rec.isGroup === 'boolean' ? { isGroup: rec.isGroup } : {}),
-    ...(rec.executionMode === 'inherit' || rec.executionMode === 'adaptive' || rec.executionMode === 'single'
-      ? { executionMode: rec.executionMode }
-      : rec.executionMode === 'frontdesk'
-        ? { executionMode: 'adaptive' }
-        : {}),
     ...(typeof rec.isMain === 'boolean' ? { isMain: rec.isMain } : {}),
     ...(typeof rec.ownerUserId === 'string' ? { ownerUserId: rec.ownerUserId } : {}),
     ...(typeof rec.ownerUsername === 'string' ? { ownerUsername: rec.ownerUsername } : {}),
@@ -253,12 +239,6 @@ export function parseTolerantAgentSummary(raw: unknown): AgentSummary | null {
   const recovered = AgentSummarySchema.safeParse(fallbackObj);
   return recovered.success ? recovered.data : null;
 }
-
-export const ExecutionModeSchema = z.enum(['adaptive', 'single']);
-export type ExecutionMode = z.infer<typeof ExecutionModeSchema>;
-
-export const AgentExecutionModeSchema = z.enum(['inherit', 'adaptive', 'single']);
-export type AgentExecutionMode = z.infer<typeof AgentExecutionModeSchema>;
 
 export const AutoReviewInstructionsSchema = z.object({
   isEnabled: z.boolean(),
@@ -300,8 +280,6 @@ export const HostSettingsSchema = z.object({
   localToolPermission: LocalToolPermissionSchema.optional(),
   localToolPermissionByMachineId: z.record(z.string(), LocalToolPermissionSchema).optional(),
   highRiskCommandApprovalEnabled: z.boolean().optional(),
-  executionMode: ExecutionModeSchema.optional(),
-  dualBrainFrontdesk: z.boolean().optional(),
   webauthnProxyEnabled: z.boolean().optional(),
   pinnedAgentIds: z.array(z.string()).optional(),
   sidebarSections: z.array(SidebarSectionSchema).optional(),

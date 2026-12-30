@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { api } from '@/transport';
+import { api, TransportError } from '@/transport';
 
 export type TtsPlaybackStatus = 'idle' | 'loading' | 'playing' | 'paused';
 
@@ -24,12 +24,23 @@ function cleanupAudio(): void {
       activeAudio.onerror = null;
       activeAudio.onpause = null;
       activeAudio.onplay = null;
+      activeAudio.onplaying = null;
       activeAudio.pause();
     } catch {
       // ignore
     }
     activeAudio = null;
   }
+}
+
+function isLegacyRouteError(err: unknown): boolean {
+  const status =
+    err instanceof TransportError
+      ? err.status
+      : typeof (err as { status?: unknown })?.status === 'number'
+        ? (err as { status: number }).status
+        : undefined;
+  return status === 404 || status === 405 || status === 501;
 }
 
 export const useTtsStore = create<TtsState>((set, get) => ({
@@ -54,10 +65,32 @@ export const useTtsStore = create<TtsState>((set, get) => ({
     });
 
     try {
-      const res = await api.synthesizeSpeech(cleaned, agentId);
-      if (reqId !== activeRequestId) return;
-      const audio = new Audio(`data:${res.mimeType || 'audio/mpeg'};base64,${res.audio}`);
+      let audioSrc = '';
+      try {
+        const streamRes = await api.createSpeechStream(cleaned, agentId);
+        if (reqId !== activeRequestId) return;
+        if (streamRes?.streamUrl) {
+          audioSrc = api.transport.assetUrl(streamRes.streamUrl);
+        }
+      } catch (streamErr) {
+        if (reqId !== activeRequestId) return;
+        if (!isLegacyRouteError(streamErr)) {
+          throw streamErr;
+        }
+      }
+
+      if (!audioSrc) {
+        const res = await api.synthesizeSpeech(cleaned, agentId);
+        if (reqId !== activeRequestId) return;
+        audioSrc = `data:${res.mimeType || 'audio/mpeg'};base64,${res.audio}`;
+      }
+
+      const audio = new Audio(audioSrc);
       activeAudio = audio;
+      audio.onplaying = () => {
+        if (reqId !== activeRequestId) return;
+        set({ status: 'playing' });
+      };
       audio.onended = () => {
         if (reqId !== activeRequestId) return;
         cleanupAudio();
@@ -68,8 +101,11 @@ export const useTtsStore = create<TtsState>((set, get) => ({
         cleanupAudio();
         set({ status: 'idle', agentId: null, entryId: null, preview: '', error: 'Playback failed' });
       };
-      set({ status: 'playing' });
       await audio.play();
+      if (reqId !== activeRequestId) return;
+      if (get().status === 'loading') {
+        set({ status: 'playing' });
+      }
     } catch (err) {
       if (reqId !== activeRequestId) return;
       cleanupAudio();

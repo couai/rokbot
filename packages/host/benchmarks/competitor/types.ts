@@ -56,11 +56,12 @@ export interface RunnerOptions {
   rokbotUrl?: string;
   rokbotToken?: string;
   singleHost?: boolean;
-  executionMode?: 'adaptive' | 'single';
   providerBaseUrl?: string;
   providerKeyEnv?: string;
   apiFormat?: ApiFormat;
 }
+
+export type ScheduleMode = 'interleaved' | 'runner-first';
 
 export interface TurnInput {
   workspace: Workspace;
@@ -96,8 +97,19 @@ export interface PhaseTimings {
   headersReceivedMs: number | null;
   cliInitMs: number | null;
   firstEventMs: number | null;
+  firstToolMs?: number | null;
   firstVisibleTextMs: number | null;
   phase: 'connect' | 'headers' | 'stream' | 'first_text' | 'done' | 'timeout';
+}
+
+export interface KvBreakdown {
+  step0InputTokens?: number | null;
+  step0CachedTokens?: number | null;
+  step0CacheWriteTokens?: number | null;
+  step0CacheHitPct?: number | null;
+  followupInputTokens?: number | null;
+  followupCachedTokens?: number | null;
+  followupCacheHitPct?: number | null;
 }
 
 // Follow-up requests are numbered from one within each turn.
@@ -114,7 +126,7 @@ export interface ToolDelta {
 }
 
 // Raw text and session identifiers are deliberately excluded from persisted metrics.
-export interface TurnResult extends Metrics, PhaseTimings {
+export interface TurnResult extends Metrics, PhaseTimings, KvBreakdown {
   apiFormat?: ApiFormat | null;
   toolDeltas?: ToolDelta[];
   text: string;
@@ -127,7 +139,7 @@ export interface TurnResult extends Metrics, PhaseTimings {
 
 export type UsageCounters = Pick<Metrics, 'inputTokens' | 'cachedTokens' | 'cacheWriteTokens' | 'outputTokens' | 'reasoningTokens'>;
 
-export interface ScoredTurn extends Metrics, PhaseTimings {
+export interface ScoredTurn extends Metrics, PhaseTimings, KvBreakdown {
   model?: string;
   apiFormat?: ApiFormat | null;
   toolDeltas?: ToolDelta[];
@@ -154,4 +166,65 @@ export interface TaskResult {
   reason?: string;
   sessionContinued?: boolean;
   turns: ScoredTurn[];
+}
+
+export interface WarmupRunnerResult {
+  runner: Runner;
+  status: Status | 'SKIPPED';
+  elapsedMs: number;
+  reason?: string;
+}
+
+export interface WarmupMetadata {
+  enabled: boolean;
+  skipped?: boolean;
+  reason?: string;
+  elapsedMs: number;
+  runners: WarmupRunnerResult[];
+}
+
+export interface DistributionStats {
+  n: number;
+  p50: number;
+  iqr: number;
+  min: number;
+  max: number;
+}
+
+export interface MultiRunMetricDistributions {
+  elapsedMs: DistributionStats | null;
+  ttftMs: DistributionStats | null;
+  firstToolMs: DistributionStats | null;
+  firstVisibleTextMs: DistributionStats | null;
+  inputTokens: DistributionStats | null;
+  cachedTokens: DistributionStats | null;
+  step0CacheHitPct: DistributionStats | null;
+  fkvCacheHitPct: DistributionStats | null;
+  cacheHitPct: DistributionStats | null;
+  refCostUsd: DistributionStats | null;
+}
+
+export interface PerTaskAggregate extends MultiRunMetricDistributions {
+  runner: Runner;
+  name: string;
+  task: TaskId;
+  passed: number;
+  runs: number;
+  passConsistencyPct: number;
+}
+
+export interface PerRunnerAggregate extends MultiRunMetricDistributions {
+  runner: Runner;
+  name: string;
+  passedRuns: number;
+  runs: number;
+  passedTasks: number;
+  totalTasks: number;
+  passConsistencyPct: number;
+}
+
+export interface MultiRunAggregates {
+  runs: number;
+  perRunner: PerRunnerAggregate[];
+  perTask: PerTaskAggregate[];
 }

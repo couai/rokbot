@@ -45,7 +45,7 @@ flowchart TB
 
 ### 3. `@rokbot/host`
 - **HTTP / SSE / WebSocket 服务**：提供 `/local/*`、`/api/*`、`/aiserver.v1.RokBotService/*`、`/events` SSE 与 `/local/voice/realtime` 实时语音通道。
-- **存储层**：SQLite 数据库 + 每 Bot 磁盘记忆（`profile.md` + `log/*.md`）与附件存储。
+- **存储层**：SQLite 数据库 + 每 Bot 磁盘记忆（`agents/<id>/memory/profile.md`，同步至 SQLite `memory_items` / `agent_memory` 并支持 FTS5 检索；旧版 `log/*.md` 仅在迁移时读取合并）与附件存储。
 - **模型路由**：支持多 Provider、API Key 与 OAuth 凭证、Bot 专属路由热生效与完整用量账本。
 - **插件引擎**：内置 `agy-remote` 等官方插件，支持外部插件市场、UI Ticket 鉴权与隔离命令转发。
 

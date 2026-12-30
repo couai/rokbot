@@ -5,7 +5,7 @@ import path from 'node:path';
 const KEY_CACHE = new Map<string, Buffer>();
 
 export function resolveVaultMasterKey(dataDir: string): Buffer {
-  const envKey = process.env.ROKBOT_VAULT_KEY?.trim();
+  const envKey = process.env.ROKBOT_VAULT_KEY?.trim() || process.env.ROKBOT_VAULT_MASTER_KEY?.trim();
   if (envKey) {
     if (/^[0-9a-f]{64}$/i.test(envKey)) {
       return Buffer.from(envKey, 'hex');

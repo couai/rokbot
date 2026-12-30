@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Metrics, ScoredTurn, TaskResult } from './types.js';
+import type {
+  DistributionStats, Metrics, MultiRunAggregates, MultiRunMetricDistributions,
+  PerRunnerAggregate, PerTaskAggregate, ScoredTurn, TaskResult, WarmupMetadata,
+} from './types.js';
 
 export function hitRate(input: number | null, cached: number | null): number | null {
   return input && cached != null ? 100 * cached / input : null;
@@ -66,6 +69,31 @@ function sumKnown(values: (number | null | undefined)[]) {
   return values.reduce<number>((a, b) => a + b!, 0);
 }
 
+function sumKvPairs(items: Array<{ input: number | null | undefined; cached: number | null | undefined; writes?: number | null | undefined }>) {
+  const withInput = items.filter(i => i.input != null);
+  if (!withInput.length) return { input: null, cached: null, writes: null, hitPct: null };
+  const input = withInput.reduce((a, i) => a + i.input!, 0);
+  const cached = withInput.every(i => i.cached != null) ? withInput.reduce((a, i) => a + i.cached!, 0) : null;
+  const writes = withInput.every(i => i.writes != null) ? withInput.reduce((a, i) => a + i.writes!, 0) : null;
+  return { input, cached, writes, hitPct: hitRate(input, cached) };
+}
+
+function taskFollowupKv(turns: ScoredTurn[]) {
+  if (turns.slice(1).some(t => t.followupInputTokens == null)) {
+    return { input: null, cached: null, hitPct: null };
+  }
+  const kv = sumKvPairs(turns.map(t => ({ input: t.followupInputTokens, cached: t.followupCachedTokens })));
+  return { input: kv.input, cached: kv.cached, hitPct: kv.hitPct };
+}
+
+function groupFollowupKv(group: TaskResult[]) {
+  if (group.some(r => r.turns.slice(1).some(t => t.followupInputTokens == null))) {
+    return { input: null, cached: null, hitPct: null };
+  }
+  const kv = sumKvPairs(group.flatMap(r => r.turns.map(t => ({ input: t.followupInputTokens, cached: t.followupCachedTokens }))));
+  return { input: kv.input, cached: kv.cached, hitPct: kv.hitPct };
+}
+
 function totals(turns: ScoredTurn[]) {
   const sum = (key: keyof Metrics) => sumKnown(turns.map(t => t[key]));
   const inputTokens = sum('inputTokens');
@@ -107,6 +135,12 @@ export function aggregate(rows: TaskResult[]) {
     const { runner, backend, model } = group[0]!;
     const usage = totals(group.flatMap(r => r.turns));
     const refCostUsd = sumKnown(group.flatMap(r => r.turns.map(t => referenceCost(t.model ?? r.model, t, r.runner))));
+    const step0 = sumKvPairs(group.map(r => ({
+      input: r.turns[0]?.step0InputTokens,
+      cached: r.turns[0]?.step0CachedTokens,
+      writes: r.turns[0]?.step0CacheWriteTokens,
+    })));
+    const fkv = groupFollowupKv(group);
     return {
       runner, backend, model,
       name: label(group[0]!), apiFormat: apiFormat(group[0]!), endpointOrigin: group[0]!.endpointOrigin,
@@ -115,7 +149,17 @@ export function aggregate(rows: TaskResult[]) {
       timeouts: group.filter(r => r.status === 'TIMEOUT').length,
       unavailable: group.filter(r => r.status === 'UNAVAILABLE').length,
       meanFirstProgressMs: mean(group.map(r => r.turns[0]?.firstProgressMs)),
+      meanFirstEventMs: mean(group.map(r => r.turns[0]?.firstEventMs)),
+      meanFirstToolMs: mean(group.map(r => r.turns[0]?.firstToolMs)),
+      meanFirstVisibleTextMs: mean(group.map(r => r.turns[0]?.firstVisibleTextMs)),
       meanTtftMs: mean(group.map(r => r.turns[0]?.ttftMs)),
+      step0InputTokens: step0.input,
+      step0CachedTokens: step0.cached,
+      step0CacheWriteTokens: step0.writes,
+      step0CacheHitPct: step0.hitPct,
+      followupInputTokens: fkv.input,
+      followupCachedTokens: fkv.cached,
+      fkvCacheHitPct: fkv.hitPct,
       ...usage,
       costPerPassUsd: passed > 0 && usage.costUsd != null ? usage.costUsd / passed : null,
       refCostUsd,
@@ -134,28 +178,279 @@ function modelParity(rows: TaskResult[]) {
   ) ? 'MATCH' as const : 'MISMATCH' as const;
 }
 
-export function buildReport(rows: TaskResult[], generatedAt = new Date().toISOString()) {
-  const results = rows.map(row => ({
-    ...row, apiFormat: apiFormat(row), ...totals(row.turns),
-    refCostUsd: sumKnown(row.turns.map(t => referenceCost(t.model ?? row.model, t, row.runner))),
-    firstProgressMs: row.turns[0]?.firstProgressMs ?? null,
-    ttftMs: row.turns[0]?.ttftMs ?? null,
-    followupCacheHitPct: row.turns[1]?.cacheHitPct ?? null,
-  }));
-  const winners = [...new Set(rows.map(r => r.task))].map(task => {
+function scoreResults(rows: TaskResult[]) {
+  return rows.map(row => {
+    const fkv = taskFollowupKv(row.turns);
+    return {
+      ...row, apiFormat: apiFormat(row), ...totals(row.turns),
+      refCostUsd: sumKnown(row.turns.map(t => referenceCost(t.model ?? row.model, t, row.runner))),
+      firstProgressMs: row.turns[0]?.firstProgressMs ?? null,
+      firstEventMs: row.turns[0]?.firstEventMs ?? null,
+      firstToolMs: row.turns[0]?.firstToolMs ?? null,
+      firstVisibleTextMs: row.turns[0]?.firstVisibleTextMs ?? null,
+      ttftMs: row.turns[0]?.ttftMs ?? null,
+      step0InputTokens: row.turns[0]?.step0InputTokens ?? null,
+      step0CachedTokens: row.turns[0]?.step0CachedTokens ?? null,
+      step0CacheWriteTokens: row.turns[0]?.step0CacheWriteTokens ?? null,
+      step0CacheHitPct: row.turns[0]?.step0CacheHitPct ?? null,
+      followupInputTokens: fkv.input,
+      followupCachedTokens: fkv.cached,
+      fkvCacheHitPct: fkv.hitPct,
+      followupCacheHitPct: row.turns[1]?.cacheHitPct ?? null,
+    };
+  });
+}
+
+function computeWinners(results: ReturnType<typeof scoreResults>) {
+  return [...new Set(results.map(r => r.task))].map(task => {
     const passed = results.filter(r => r.task === task && r.status === 'PASS');
     const best = (key: 'elapsedMs' | 'inputTokens' | 'cacheHitPct', choose: typeof Math.min) => {
       const values = passed.map(r => r[key]).filter(n => n != null);
       if (!values.length) return null;
       const value = choose(...values);
-      return { runners: passed.filter(r => r[key] === value).map(r => r.runner), value };
+      return { runners: [...new Set(passed.filter(r => r[key] === value).map(r => r.runner))], value };
     };
     return {
       task, fastest: best('elapsedMs', Math.min), lowestInput: best('inputTokens', Math.min),
       highestKvHit: best('cacheHitPct', Math.max),
     };
   });
-  return { generatedAt, parity: modelParity(rows), summary: aggregate(rows), winners, results };
+}
+
+function percentile(sorted: number[], p: number): number {
+  if (sorted.length === 1) return sorted[0]!;
+  const idx = (sorted.length - 1) * p;
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  const frac = idx - lo;
+  return sorted[lo]! * (1 - frac) + sorted[hi]! * frac;
+}
+
+export function distribution(values: (number | null | undefined)[]): DistributionStats | null {
+  const sorted = values.filter((v): v is number => v != null && Number.isFinite(v)).sort((a, b) => a - b);
+  if (!sorted.length) return null;
+  const p25 = percentile(sorted, 0.25);
+  const p50 = percentile(sorted, 0.5);
+  const p75 = percentile(sorted, 0.75);
+  return { n: sorted.length, p50, iqr: p75 - p25, min: sorted[0]!, max: sorted[sorted.length - 1]! };
+}
+
+function computeDistributions(samples: {
+  elapsedMs: (number | null | undefined)[];
+  ttftMs: (number | null | undefined)[];
+  firstToolMs: (number | null | undefined)[];
+  firstVisibleTextMs: (number | null | undefined)[];
+  inputTokens: (number | null | undefined)[];
+  cachedTokens: (number | null | undefined)[];
+  step0CacheHitPct: (number | null | undefined)[];
+  fkvCacheHitPct: (number | null | undefined)[];
+  cacheHitPct: (number | null | undefined)[];
+  refCostUsd: (number | null | undefined)[];
+}): MultiRunMetricDistributions {
+  return {
+    elapsedMs: distribution(samples.elapsedMs),
+    ttftMs: distribution(samples.ttftMs),
+    firstToolMs: distribution(samples.firstToolMs),
+    firstVisibleTextMs: distribution(samples.firstVisibleTextMs),
+    inputTokens: distribution(samples.inputTokens),
+    cachedTokens: distribution(samples.cachedTokens),
+    step0CacheHitPct: distribution(samples.step0CacheHitPct),
+    fkvCacheHitPct: distribution(samples.fkvCacheHitPct),
+    cacheHitPct: distribution(samples.cacheHitPct),
+    refCostUsd: distribution(samples.refCostUsd),
+  };
+}
+
+interface RunEntry {
+  run: number;
+  parity: ReturnType<typeof modelParity>;
+  summary: ReturnType<typeof aggregate>;
+  results: ReturnType<typeof scoreResults>;
+}
+
+function runnerIdentityKey(row: Pick<TaskResult, 'runner' | 'backend'>): string {
+  return JSON.stringify([row.runner, row.backend ?? null]);
+}
+
+function summarizeSweepRows(group: TaskResult[]) {
+  const resolved = group.find(r => r.model && r.model !== 'configured-default') ?? group[0]!;
+  const passed = group.filter(r => r.status === 'PASS').length;
+  const usage = totals(group.flatMap(r => r.turns));
+  const refCostUsd = sumKnown(group.flatMap(r => r.turns.map(t => referenceCost(t.model ?? resolved.model, t, resolved.runner))));
+  const step0 = sumKvPairs(group.map(r => ({
+    input: r.turns[0]?.step0InputTokens,
+    cached: r.turns[0]?.step0CachedTokens,
+    writes: r.turns[0]?.step0CacheWriteTokens,
+  })));
+  const fkv = groupFollowupKv(group);
+  return {
+    runner: resolved.runner,
+    backend: resolved.backend,
+    model: resolved.model,
+    name: label(resolved),
+    apiFormat: apiFormat(resolved),
+    endpointOrigin: resolved.endpointOrigin,
+    passed,
+    tasks: group.length,
+    passRatePct: 100 * passed / group.length,
+    failed: group.filter(r => r.status === 'FAIL').length,
+    timeouts: group.filter(r => r.status === 'TIMEOUT').length,
+    unavailable: group.filter(r => r.status === 'UNAVAILABLE').length,
+    meanFirstProgressMs: mean(group.map(r => r.turns[0]?.firstProgressMs)),
+    meanFirstEventMs: mean(group.map(r => r.turns[0]?.firstEventMs)),
+    meanFirstToolMs: mean(group.map(r => r.turns[0]?.firstToolMs)),
+    meanFirstVisibleTextMs: mean(group.map(r => r.turns[0]?.firstVisibleTextMs)),
+    meanTtftMs: mean(group.map(r => r.turns[0]?.ttftMs)),
+    step0InputTokens: step0.input,
+    step0CachedTokens: step0.cached,
+    step0CacheWriteTokens: step0.writes,
+    step0CacheHitPct: step0.hitPct,
+    followupInputTokens: fkv.input,
+    followupCachedTokens: fkv.cached,
+    fkvCacheHitPct: fkv.hitPct,
+    ...usage,
+    costPerPassUsd: passed > 0 && usage.costUsd != null ? usage.costUsd / passed : null,
+    refCostUsd,
+    refCostPerPassUsd: passed > 0 && refCostUsd != null ? refCostUsd / passed : null,
+  };
+}
+
+function pickPreferredRowLabel(rows: TaskResult[]): string {
+  const resolved = rows.find(r => r.model && r.model !== 'configured-default') ?? rows[0]!;
+  return label(resolved);
+}
+
+function computeMultiRunAggregates(runs: RunEntry[]): MultiRunAggregates {
+  const runnerKeys: string[] = [];
+  const runnerSeen = new Set<string>();
+  const taskMeta = new Map<string, { runner: TaskResult['runner']; backend: string; task: TaskResult['task'] }>();
+  for (const sweep of runs) {
+    for (const row of sweep.results) {
+      const rKey = runnerIdentityKey(row);
+      if (!runnerSeen.has(rKey)) {
+        runnerSeen.add(rKey);
+        runnerKeys.push(rKey);
+      }
+      const tKey = JSON.stringify([row.runner, row.backend ?? null, row.task]);
+      if (!taskMeta.has(tKey)) {
+        taskMeta.set(tKey, { runner: row.runner, backend: row.backend, task: row.task });
+      }
+    }
+  }
+
+  const perRunner: PerRunnerAggregate[] = runnerKeys.map(rKey => {
+    const allRunnerRows: TaskResult[] = [];
+    const matchedSummaries = runs.map(sweep => {
+      const rowsInSweep = sweep.results.filter(row => runnerIdentityKey(row) === rKey);
+      if (rowsInSweep.length === 0) return null;
+      allRunnerRows.push(...rowsInSweep);
+      return summarizeSweepRows(rowsInSweep);
+    }).filter((s): s is ReturnType<typeof summarizeSweepRows> => s != null);
+    const passedRuns = matchedSummaries.filter(s => s.passed === s.tasks).length;
+    const passedTasks = matchedSummaries.reduce((acc, s) => acc + s.passed, 0);
+    const totalTasks = matchedSummaries.reduce((acc, s) => acc + s.tasks, 0);
+    return {
+      runner: matchedSummaries[0]!.runner,
+      name: pickPreferredRowLabel(allRunnerRows),
+      passedRuns,
+      runs: runs.length,
+      passedTasks,
+      totalTasks,
+      passConsistencyPct: totalTasks > 0 ? 100 * passedTasks / totalTasks : 0,
+      ...computeDistributions({
+        elapsedMs: matchedSummaries.map(s => s.elapsedMs),
+        ttftMs: matchedSummaries.map(s => s.meanTtftMs),
+        firstToolMs: matchedSummaries.map(s => s.meanFirstToolMs),
+        firstVisibleTextMs: matchedSummaries.map(s => s.meanFirstVisibleTextMs),
+        inputTokens: matchedSummaries.map(s => s.inputTokens),
+        cachedTokens: matchedSummaries.map(s => s.cachedTokens),
+        step0CacheHitPct: matchedSummaries.map(s => s.step0CacheHitPct),
+        fkvCacheHitPct: matchedSummaries.map(s => s.fkvCacheHitPct),
+        cacheHitPct: matchedSummaries.map(s => s.cacheHitPct),
+        refCostUsd: matchedSummaries.map(s => s.refCostUsd),
+      }),
+    };
+  });
+  const perTask: PerTaskAggregate[] = [...taskMeta.values()].map(meta => {
+    const matched = runs
+      .map(sweep => sweep.results.find(row => row.runner === meta.runner && row.backend === meta.backend && row.task === meta.task))
+      .filter((row): row is RunEntry['results'][number] => row != null);
+    const passed = matched.filter(row => row.status === 'PASS').length;
+    return {
+      runner: meta.runner,
+      name: pickPreferredRowLabel(matched),
+      task: meta.task,
+      passed,
+      runs: matched.length || runs.length,
+      passConsistencyPct: 100 * passed / (matched.length || runs.length),
+      ...computeDistributions({
+        elapsedMs: matched.map(row => row.elapsedMs),
+        ttftMs: matched.map(row => row.ttftMs),
+        firstToolMs: matched.map(row => row.firstToolMs),
+        firstVisibleTextMs: matched.map(row => row.firstVisibleTextMs),
+        inputTokens: matched.map(row => row.inputTokens),
+        cachedTokens: matched.map(row => row.cachedTokens),
+        step0CacheHitPct: matched.map(row => row.step0CacheHitPct),
+        fkvCacheHitPct: matched.map(row => row.fkvCacheHitPct),
+        cacheHitPct: matched.map(row => row.cacheHitPct),
+        refCostUsd: matched.map(row => row.refCostUsd),
+      }),
+    };
+  });
+  return { runs: runs.length, perRunner, perTask };
+}
+
+export interface CompetitorReport {
+  generatedAt: string;
+  warmup?: WarmupMetadata;
+  parity: ReturnType<typeof modelParity>;
+  summary: ReturnType<typeof aggregate>;
+  winners: ReturnType<typeof computeWinners>;
+  results: ReturnType<typeof scoreResults>;
+  runs?: RunEntry[];
+  aggregates?: MultiRunAggregates;
+}
+
+export function buildReport(
+  rowsOrRuns: TaskResult[] | TaskResult[][],
+  generatedAt = new Date().toISOString(),
+  meta?: { warmup?: WarmupMetadata },
+): CompetitorReport {
+  const isMulti = rowsOrRuns.length > 0 && Array.isArray(rowsOrRuns[0]);
+  const runSets = isMulti ? rowsOrRuns as TaskResult[][] : [rowsOrRuns as TaskResult[]];
+  if (runSets.length <= 1) {
+    const rows = runSets[0] ?? [];
+    const results = scoreResults(rows);
+    const winners = computeWinners(results);
+    return {
+      generatedAt,
+      ...(meta?.warmup ? { warmup: meta.warmup } : {}),
+      parity: modelParity(rows),
+      summary: aggregate(rows),
+      winners,
+      results,
+    };
+  }
+  const allRows = runSets.flat();
+  const runs: RunEntry[] = runSets.map((set, idx) => ({
+    run: idx + 1,
+    parity: modelParity(set),
+    summary: aggregate(set),
+    results: scoreResults(set),
+  }));
+  const results = runs[0]!.results;
+  const winners = computeWinners(results);
+  const aggregates = computeMultiRunAggregates(runs);
+  return {
+    generatedAt,
+    ...(meta?.warmup ? { warmup: meta.warmup } : {}),
+    parity: modelParity(allRows),
+    summary: aggregate(allRows),
+    winners,
+    results,
+    runs,
+    aggregates,
+  };
 }
 
 type Report = ReturnType<typeof buildReport>;
@@ -208,7 +503,49 @@ export function markdown(report: Report) {
       results.flatMap(r => r.turns.map((t, i) => [r.task, label(r), String(i + 1), t.phase,
         num(t.connectStartMs), num(t.headersReceivedMs), num(t.cliInitMs), num(t.firstEventMs),
         num(t.firstVisibleTextMs), t.reason ?? '—']))),
+    '## Cache & Latency Breakdown',
+    'Cold Step-0 isolates request 0 of turn 0; Warm fkv pools intra-turn follow-up steps (1..N) and resumed turns (>= 1). Timings are turn-1 offsets from turn start.',
+    table(['Runner / backend / model / effort', 'API format', 'Step-0 In', 'Step-0 Cached', 'Step-0 Writes', 'Step-0 KV',
+      'Warm fkv In', 'Warm fkv Cached', 'Warm fkv KV', 'First event ms', 'First tool ms', 'First text ms', 'Chat TTFT ms'],
+      summary.map(s => [s.name, s.apiFormat ?? '—', num(s.step0InputTokens), num(s.step0CachedTokens), num(s.step0CacheWriteTokens),
+        pct(s.step0CacheHitPct), num(s.followupInputTokens), num(s.followupCachedTokens), pct(s.fkvCacheHitPct),
+        num(s.meanFirstEventMs), num(s.meanFirstToolMs), num(s.meanFirstVisibleTextMs), num(s.meanTtftMs)])),
+    table(['Task', 'Runner / backend / model / effort', 'Step-0 In', 'Step-0 Cached', 'Step-0 KV',
+      'Warm fkv In', 'Warm fkv Cached', 'Warm fkv KV', 'First event ms', 'First tool ms', 'First text ms', 'Chat TTFT ms'],
+      results.map(r => [r.task, label(r), num(r.step0InputTokens), num(r.step0CachedTokens), pct(r.step0CacheHitPct),
+        num(r.followupInputTokens), num(r.followupCachedTokens), pct(r.fkvCacheHitPct),
+        num(r.firstEventMs), num(r.firstToolMs), num(r.firstVisibleTextMs), num(r.ttftMs)])),
   ];
+  const dist = (s: DistributionStats | null | undefined, digits = 0, suffix = '') =>
+    s ? `${num(s.p50, digits)}${suffix} (IQR ${num(s.iqr, digits)}${suffix}; ${num(s.min, digits)}–${num(s.max, digits)}${suffix})` : '—';
+  if (report.aggregates) {
+    lines.push('## Multi-run variance',
+      `Aggregated across ${report.aggregates.runs} sweeps. Cells show \`p50 (IQR; min–max)\`.`,
+      table(['Runner / backend / model / effort', 'Tasks passed', 'Full runs', 'Wall ms', 'TTFT ms', 'First tool ms', 'First text ms',
+        'Input', 'Cached', 'Step-0 KV', 'Warm fkv KV', 'KV hit', 'Ref. USD'],
+        report.aggregates.perRunner.map(r => [
+          r.name, `${r.passedTasks}/${r.totalTasks} (${pct(r.passConsistencyPct)})`, `${r.passedRuns}/${r.runs}`,
+          dist(r.elapsedMs), dist(r.ttftMs), dist(r.firstToolMs), dist(r.firstVisibleTextMs),
+          dist(r.inputTokens), dist(r.cachedTokens), dist(r.step0CacheHitPct, 2, '%'), dist(r.fkvCacheHitPct, 2, '%'),
+          dist(r.cacheHitPct, 2, '%'), dist(r.refCostUsd, 6),
+        ])),
+      table(['Task', 'Runner / backend / model / effort', 'Pass/Runs', 'Wall ms', 'TTFT ms', 'First tool ms', 'First text ms',
+        'Input', 'Cached', 'Step-0 KV', 'Warm fkv KV', 'KV hit', 'Ref. USD'],
+        report.aggregates.perTask.map(t => [
+          t.task, t.name, `${t.passed}/${t.runs} (${pct(t.passConsistencyPct)})`,
+          dist(t.elapsedMs), dist(t.ttftMs), dist(t.firstToolMs), dist(t.firstVisibleTextMs),
+          dist(t.inputTokens), dist(t.cachedTokens), dist(t.step0CacheHitPct, 2, '%'), dist(t.fkvCacheHitPct, 2, '%'),
+          dist(t.cacheHitPct, 2, '%'), dist(t.refCostUsd, 6),
+        ])));
+  }
+  if (report.warmup?.enabled) {
+    const w = report.warmup;
+    lines.push('## Pre-flight Warmup',
+      w.skipped
+        ? `Warmup skipped (${w.reason ?? 'disabled'}); zero external requests were sent.`
+        : table(['Runner', 'Status', 'Elapsed ms', 'Reason'],
+          w.runners.map(r => [r.runner, r.status, num(r.elapsedMs), r.reason ?? '—'])));
+  }
   const followups = results.filter(r => r.task === 'multi-turn-followup' || r.task === 'deep-multi-turn-kv-4turn');
   if (followups.length) {
     lines.push('## Follow-up', table(['Task', 'Runner', 'API format', 'Same session', 'Turn', 'Status', 'Reason', 'Input', 'Cached', 'KV hit', 'Output', 'Reasoning tokens', 'Est. USD'],

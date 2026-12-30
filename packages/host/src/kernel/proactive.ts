@@ -1,4 +1,5 @@
 import type { HostDatabase } from '../storage/db.js';
+import { isInternalPeerEntry } from '../storage/db-helpers.js';
 import type { DecisionProvider } from './providers/decision.js';
 
 /**
@@ -710,7 +711,7 @@ export class ProactiveEngine {
 
       const tail = this.db.getTranscriptTail(agentId, undefined, 8).entries;
       const recentTranscript = tail
-        .filter((e) => e.kind === 'message' || e.kind === 'send-message')
+        .filter((e) => (e.kind === 'message' || e.kind === 'send-message') && !isInternalPeerEntry(e))
         .map((e) => {
           const msg = e as { role?: string; content?: string; message?: { content?: string } };
           return `${msg.role ?? 'assistant'}: ${msg.content ?? msg.message?.content ?? ''}`;

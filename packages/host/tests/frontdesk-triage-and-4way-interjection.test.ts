@@ -4,7 +4,6 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   classifyRunningTurnInterjection,
-  classifyTurnDispatchLane,
   classifyVoiceScreenIntent,
   classifyWorkerToolDomain,
   filterToolsForWorkerDomain,
@@ -95,20 +94,7 @@ describe('Frontdesk triage, optional JEV routing, and 4-way interjection', () =>
     expect(fallback.source).toBe('fallback');
   });
 
-  it('classifies turn dispatch lanes and filters worker tools by domain safely', async () => {
-    expect(
-      (await classifyTurnDispatchLane({ promptText: '晚安', hasRecentStickyWorker: false })).lane,
-    ).toBe('DIRECT_CHAT');
-    expect(
-      (await classifyTurnDispatchLane({ promptText: '帮我查一下最新天气', hasRecentStickyWorker: false })).lane,
-    ).toBe('FAST_READ');
-    expect(
-      (await classifyTurnDispatchLane({ promptText: '帮我重构 auth 模块并跑测试', hasRecentStickyWorker: false })).lane,
-    ).toBe('WORKER_EXEC');
-    expect(
-      (await classifyTurnDispatchLane({ promptText: '继续把刚才那个测试也补上', hasRecentStickyWorker: true })).lane,
-    ).toBe('CONTINUE_WORKER');
-
+  it('filters worker tools by domain safely', async () => {
     expect(await classifyWorkerToolDomain({ promptText: '打开桌面应用并截屏点击按钮' })).toBe('DESKTOP_CUA');
     expect(await classifyWorkerToolDomain({ promptText: '修复 TypeScript 编译报错并运行 vitest' })).toBe('CODE_WORKSPACE');
 

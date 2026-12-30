@@ -353,7 +353,7 @@ async function parallelTenants(ctx: BenchCaseContext) {
         const secret = `FILE_${randomUUID()}`;
         fs.writeFileSync(file, secret, 'utf8');
         const id = await owner.createAgent({
-          name: `Tenant-${tenant}-Bot-${bot}`, workspaceDir, executionMode: ctx.mode,
+          name: `Tenant-${tenant}-Bot-${bot}`, workspaceDir,
         });
         const config = await json<{ effectiveWorkspaceRoot: string }>(
           await owner.fetchLocal(`/admin/api/bots/${id}/box`),

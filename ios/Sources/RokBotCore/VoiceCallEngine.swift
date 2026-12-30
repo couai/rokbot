@@ -2093,6 +2093,10 @@ public final class AudioHelper {
     private var recorder: AVAudioRecorder?
     private var player: AVAudioPlayer?
     private var playerDelegate: TTSPlayerDelegateBridge?
+    private var streamPlayer: AVPlayer?
+    private var streamEndObserver: NSObjectProtocol?
+    private var streamFailObserver: NSObjectProtocol?
+    private var onStreamFinished: (@MainActor () -> Void)?
     private var tempFileURL: URL?
     private var meterTask: Task<Void, Never>?
     private var recordingStartedAt: Date?
@@ -2294,7 +2298,7 @@ public final class AudioHelper {
     }
 
     public func playAudioData(_ data: Data, label: String? = nil) throws {
-        player?.stop()
+        stopPlayback()
         let p = try AVAudioPlayer(data: data)
         let bridge = TTSPlayerDelegateBridge()
         bridge.onFinished = { [weak self] in
@@ -2314,7 +2318,61 @@ public final class AudioHelper {
         isPlayingTTS = true
     }
 
+    public func playStreamURL(
+        _ url: URL,
+        headers: [String: String] = [:],
+        label: String? = nil,
+        onFinished: (@MainActor () -> Void)? = nil
+    ) {
+        stopPlayback()
+#if os(iOS) && !targetEnvironment(simulator)
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        try? session.setActive(true)
+#endif
+        let options: [String: Any] = headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
+        let asset = AVURLAsset(url: url, options: options)
+        let item = AVPlayerItem(asset: asset)
+        let p = AVPlayer(playerItem: item)
+        let finishHandler: @MainActor () -> Void = { [weak self] in
+            guard let self, self.streamPlayer === p else { return }
+            let cb = self.onStreamFinished
+            self.stopPlayback()
+            cb?()
+        }
+        streamEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                finishHandler()
+            }
+        }
+        streamFailObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                finishHandler()
+            }
+        }
+        streamPlayer = p
+        onStreamFinished = onFinished
+        ttsLabel = label
+        isTTSPaused = false
+        isPlayingTTS = true
+        p.playImmediately(atRate: 1.0)
+    }
+
     public func pauseTTS() {
+        if let streamPlayer, isPlayingTTS {
+            streamPlayer.pause()
+            isPlayingTTS = false
+            isTTSPaused = true
+            return
+        }
         guard let player, player.isPlaying else { return }
         player.pause()
         isPlayingTTS = false
@@ -2322,6 +2380,12 @@ public final class AudioHelper {
     }
 
     public func resumeTTS() {
+        if let streamPlayer, isTTSPaused {
+            streamPlayer.playImmediately(atRate: 1.0)
+            isPlayingTTS = true
+            isTTSPaused = false
+            return
+        }
         guard let player, isTTSPaused else { return }
         player.play()
         isPlayingTTS = true
@@ -2329,6 +2393,17 @@ public final class AudioHelper {
     }
 
     public func stopPlayback() {
+        if let obs = streamEndObserver {
+            NotificationCenter.default.removeObserver(obs)
+            streamEndObserver = nil
+        }
+        if let obs = streamFailObserver {
+            NotificationCenter.default.removeObserver(obs)
+            streamFailObserver = nil
+        }
+        streamPlayer?.pause()
+        streamPlayer = nil
+        onStreamFinished = nil
         player?.delegate = nil
         player?.stop()
         player = nil

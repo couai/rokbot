@@ -40,7 +40,6 @@ import type {
   BenchSuite,
   BenchTier,
   CaseExecutionResult,
-  ExecutionModeOpt,
   HostBenchmarkReport,
   JudgeConfig,
   SseTurnMetrics,
@@ -262,7 +261,6 @@ function wrapModelConfigWithProxy(
 async function executeSingleCaseRun(params: {
   spec: BenchCaseSpec;
   tier: BenchTier;
-  mode: ExecutionModeOpt;
   client: HostBenchClient;
   spawned: SpawnedHostHandle | null;
   cliPath: string | null;
@@ -298,7 +296,6 @@ async function executeSingleCaseRun(params: {
   const {
     spec,
     tier,
-    mode,
     client,
     spawned,
     dataDir,
@@ -326,7 +323,6 @@ async function executeSingleCaseRun(params: {
     const agentId = await client.createAgent({
       name: `Bench-${spec.id}`,
       instructions: spec.agentInstructions ?? '',
-      executionMode: mode,
       workspaceDir: wsDir,
     });
 
@@ -348,7 +344,6 @@ async function executeSingleCaseRun(params: {
       client,
       cliPath: params.cliPath,
       tier,
-      mode,
       agentId,
       workspaceDir: wsDir,
       dataDir,
@@ -395,7 +390,6 @@ async function executeSingleCaseRun(params: {
         const peerId = await client.createAgent({
           name: peerOpts.name,
           instructions: peerOpts.instructions ?? '',
-          executionMode: mode,
           workspaceDir: peerOpts.workspaceDir ?? wsDir,
         });
         await client.setBotToolPermissions(peerId, {
@@ -709,7 +703,6 @@ export interface RunHostBenchmarkOptions {
   target: string;
   tier: BenchTier;
   suite: BenchSuite;
-  mode: ExecutionModeOpt;
   runs?: number;
   filter?: string;
   modelConfig?: ModelRoutingConfig;
@@ -754,7 +747,7 @@ export async function runHostBenchmark(opts: RunHostBenchmarkOptions): Promise<H
   const tempRootWs = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-bench-allowed-'));
 
   try {
-    opts.onProgress?.(`Preparing target host: ${opts.target} (${opts.mode})...`);
+    opts.onProgress?.(`Preparing target host: ${opts.target}...`);
     prepared = await prepareHostBinary(opts.target, opts.repoRoot, { noBuild: opts.noBuild });
 
     let modelConfig: ModelRoutingConfig;
@@ -822,7 +815,6 @@ export async function runHostBenchmark(opts: RunHostBenchmarkOptions): Promise<H
         const res = await executeSingleCaseRun({
           spec,
           tier: opts.tier,
-          mode: opts.mode,
           client,
           spawned,
           cliPath: prepared.cliPath ?? null,
@@ -923,7 +915,7 @@ export async function runHostBenchmark(opts: RunHostBenchmarkOptions): Promise<H
         ref: prepared.ref,
         ...(prepared.commitSha ? { commitSha: prepared.commitSha } : {}),
         ...(prepared.url ? { url: prepared.url } : {}),
-        mode: opts.mode,
+        mode: 'adaptive',
       },
       scorecard,
       wireSummary: summarizeContinuity(caseResults),
@@ -946,8 +938,6 @@ export async function runHostBenchmark(opts: RunHostBenchmarkOptions): Promise<H
 export interface CompareHostsOptions {
   base: string;
   head: string;
-  baseMode: ExecutionModeOpt;
-  headMode: ExecutionModeOpt;
   tier: BenchTier;
   suite: BenchSuite;
   runs?: number;
@@ -965,7 +955,6 @@ export async function compareHosts(opts: CompareHostsOptions): Promise<AbBenchma
     target: opts.base,
     tier: opts.tier,
     suite: opts.suite,
-    mode: opts.baseMode,
     runs: opts.runs,
     filter: opts.filter,
     modelConfig: opts.modelConfig,
@@ -978,7 +967,6 @@ export async function compareHosts(opts: CompareHostsOptions): Promise<AbBenchma
     target: opts.head,
     tier: opts.tier,
     suite: opts.suite,
-    mode: opts.headMode,
     runs: opts.runs,
     filter: opts.filter,
     modelConfig: opts.modelConfig,

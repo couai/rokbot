@@ -1,0 +1,99 @@
+{
+  "id": "agent-notes",
+  "apiVersion": 3,
+  "name": {
+    "zh": "Bot 便签",
+    "en": "Agent Notes"
+  },
+  "description": {
+    "zh": "零服务端代码的声明式插件示例：基于 plugin_state 持久化每个 Bot 的私有便签。",
+    "en": "Zero-code declarative plugin example storing per-Bot notes in isolated plugin_state."
+  },
+  "version": "1.0.0",
+  "author": "RokBot",
+  "category": "productivity",
+  "icon": "sticky-note",
+  "permissions": ["state:read", "state:write"],
+  "ui": {
+    "entry": "ui/index.html",
+    "title": {
+      "zh": "Bot 便签",
+      "en": "Agent Notes"
+    },
+    "slots": [
+      {
+        "id": "agent-notes-btn",
+        "slot": "chat.composer.actions",
+        "kind": "button",
+        "title": {
+          "zh": "便签",
+          "en": "Notes"
+        },
+        "actionId": "open-notes",
+        "icon": "sparkles"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "id": "open-notes",
+      "title": {
+        "zh": "打开 Bot 便签",
+        "en": "Open Agent Notes"
+      },
+      "openPanel": true
+    }
+  ],
+  "tools": [
+    {
+      "name": "notes_list",
+      "description": "List saved notes for the current Bot.",
+      "readOnlyHint": true,
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "handler": {
+        "op": "state.get",
+        "key": "notes",
+        "scope": "agent"
+      }
+    },
+    {
+      "name": "notes_add",
+      "description": "Append a note to the current Bot's persistent notes list.",
+      "readOnlyHint": false,
+      "parameters": {
+        "type": "object",
+        "required": ["text"],
+        "properties": {
+          "text": { "type": "string", "description": "Note content" },
+          "tag": { "type": "string", "description": "Optional short tag" }
+        }
+      },
+      "handler": {
+        "op": "state.append",
+        "key": "notes",
+        "scope": "agent",
+        "maxItems": 200
+      }
+    },
+    {
+      "name": "notes_remove",
+      "description": "Remove a note by id or index from the current Bot's notes list.",
+      "readOnlyHint": false,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "description": "Note id" },
+          "index": { "type": "number", "description": "Zero-based index" }
+        }
+      },
+      "handler": {
+        "op": "state.remove_item",
+        "key": "notes",
+        "scope": "agent"
+      }
+    }
+  ]
+}

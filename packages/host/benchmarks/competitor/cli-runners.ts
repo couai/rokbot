@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { containsSensitiveCredential } from '../../src/kernel/engine/memory-guard.js';
 import { canonicalJsonStringify } from '../../src/kernel/providers/canonical-json.js';
+import { hitRate } from './report.js';
 import type { Runner, TurnInput, TurnResult, UsageCounters } from './types.js';
 import { count, reasoningCount } from './usage.js';
 
@@ -56,6 +57,18 @@ function addStep(result: TurnResult, cli: 'omp' | 'opencode', u: Json, cost: unk
     const value = counters[key];
     result[key] = previous == null || value == null ? null : previous + value;
   }
+  if (result.steps === 0) {
+    result.step0InputTokens = counters.inputTokens;
+    result.step0CachedTokens = counters.cachedTokens;
+    result.step0CacheWriteTokens = counters.cacheWriteTokens;
+    result.step0CacheHitPct = hitRate(counters.inputTokens, counters.cachedTokens);
+  } else {
+    const prevIn = result.steps === 1 ? 0 : result.followupInputTokens;
+    const prevCached = result.steps === 1 ? 0 : result.followupCachedTokens;
+    result.followupInputTokens = prevIn == null || counters.inputTokens == null ? null : prevIn + counters.inputTokens;
+    result.followupCachedTokens = prevCached == null || counters.cachedTokens == null ? null : prevCached + counters.cachedTokens;
+    result.followupCacheHitPct = hitRate(result.followupInputTokens, result.followupCachedTokens);
+  }
   const amount = number(cost);
   if (amount) result.costUsd = (result.costUsd ?? 0) + amount;
   result.steps = (result.steps ?? 0) + 1;
@@ -78,9 +91,11 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
     elapsedMs: capture.elapsedMs ?? 0, firstProgressMs: null, toolCalls: 0,
     // The process boundary hides the CLI's actual network connection and headers.
     phase: 'connect', connectStartMs: null, headersReceivedMs: null, cliInitMs: null,
-    firstEventMs: null, firstVisibleTextMs: null,
+    firstEventMs: null, firstToolMs: null, firstVisibleTextMs: null,
     duplicates: 0, steps: cli === 'omp' || cli === 'opencode' ? 0 : null, costUsd: null,
     inputTokens: null, cachedTokens: null, cacheWriteTokens: null, outputTokens: null, reasoningTokens: null,
+    step0InputTokens: null, step0CachedTokens: null, step0CacheWriteTokens: null, step0CacheHitPct: null,
+    followupInputTokens: null, followupCachedTokens: null, followupCacheHitPct: null,
   };
   const seenIds = new Set<string>();
   const signatures = new Set<string>();
@@ -90,7 +105,8 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
   let completed = false;
   let terminalUsage: Json | undefined;
   let errors = capture.stderr ?? '';
-  function tool(id: unknown, name: unknown, args: unknown) {
+  function tool(id: unknown, name: unknown, args: unknown, ms: number | null) {
+    result.firstToolMs ??= ms;
     // The same call can appear in item.started, item.updated and item.completed.
     if (typeof id === 'string') {
       if (seenIds.has(id)) return;
@@ -138,7 +154,7 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
       progress();
       if (item.type === 'agent_message' && typeof item.text === 'string') result.text = item.text;
       if (codexTools.has(item.type)) {
-        tool(item.id, item.tool ?? item.type, item.command ?? item.arguments ?? item.changes ?? item.query);
+        tool(item.id, item.tool ?? item.type, item.command ?? item.arguments ?? item.changes ?? item.query, ms);
       }
     } else if (cli === 'claude') {
       if (event.type === 'system' && event.subtype === 'init') {
@@ -151,7 +167,10 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
         if (stream.type === 'message_start') modelEvent();
         if (stream.type === 'content_block_start' || stream.type === 'content_block_delta') {
           const block = record(stream.content_block ?? stream.delta);
-          if (block.type === 'tool_use' || block.type === 'input_json_delta') partialTool = true;
+          if (block.type === 'tool_use' || block.type === 'input_json_delta') {
+            partialTool = true;
+            result.firstToolMs ??= ms;
+          }
           modelEvent(block.type === 'text' || block.type === 'text_delta' ? block.text : undefined);
           progress();
         }
@@ -168,7 +187,7 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
             modelEvent(block.text);
             result.text = block.text;
           }
-          if (block.type === 'tool_use') tool(block.id, block.name, block.input);
+          if (block.type === 'tool_use') tool(block.id, block.name, block.input, ms);
         }
       }
       if (event.type === 'result') {
@@ -195,7 +214,10 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
       const text: string[] = [];
       const delta = record(event.assistantMessageEvent);
       if (delta.type === 'text_delta' || delta.type === 'thinking_delta' || delta.type === 'toolcall_delta') {
-        if (delta.type === 'toolcall_delta') partialTool = true;
+        if (delta.type === 'toolcall_delta') {
+          partialTool = true;
+          result.firstToolMs ??= ms;
+        }
         modelEvent(delta.type === 'text_delta' ? delta.delta : undefined);
         progress();
       }
@@ -206,7 +228,8 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
         progress();
         if (block.type === 'toolCall') {
           partialTool = true;
-          if (end) tool(block.id, block.name, block.arguments);
+          result.firstToolMs ??= ms;
+          if (end) tool(block.id, block.name, block.arguments, ms);
         }
         if (end && block.type === 'text' && typeof block.text === 'string') text.push(block.text);
       }
@@ -224,7 +247,7 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
       if (event.type === 'tool_use' || event.type === 'text') {
         modelEvent(event.type === 'text' ? part.text : undefined);
         progress();
-        if (event.type === 'tool_use') tool(part.callID ?? part.id, part.tool, record(part.state).input);
+        if (event.type === 'tool_use') tool(part.callID ?? part.id, part.tool, record(part.state).input, ms);
         else if (typeof part.text === 'string' && part.text.trim()) result.text = part.text;
       }
       if (event.type === 'step_finish') {
@@ -239,6 +262,19 @@ export function parseCli(cli: Cli, stdout: string, capture: Capture = {}): TurnR
   if (terminalUsage && (cli === 'claude' || cli === 'codex')) Object.assign(result, usage(cli, terminalUsage));
   if (assistantUsage.size) {
     const snapshots = Array.from(assistantUsage.values(), u => usage('claude', u));
+    const first = snapshots[0]!;
+    result.step0InputTokens = first.inputTokens;
+    result.step0CachedTokens = first.cachedTokens;
+    result.step0CacheWriteTokens = first.cacheWriteTokens;
+    result.step0CacheHitPct = hitRate(first.inputTokens, first.cachedTokens);
+    if (snapshots.length > 1) {
+      const rest = snapshots.slice(1);
+      result.followupInputTokens = rest.every(u => u.inputTokens !== null)
+        ? rest.reduce((n, u) => n + u.inputTokens!, 0) : null;
+      result.followupCachedTokens = rest.every(u => u.cachedTokens !== null)
+        ? rest.reduce((n, u) => n + u.cachedTokens!, 0) : null;
+      result.followupCacheHitPct = hitRate(result.followupInputTokens, result.followupCachedTokens);
+    }
     for (const key of ['inputTokens', 'cachedTokens', 'cacheWriteTokens', 'outputTokens', 'reasoningTokens'] as const) {
       if (result[key] == null && snapshots.every(u => u[key] !== null)) {
         result[key] = snapshots.reduce((n, u) => n + u[key]!, 0);

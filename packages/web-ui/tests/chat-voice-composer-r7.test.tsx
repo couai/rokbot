@@ -220,6 +220,7 @@ describe('VoiceCallReceiptCard replay & VoiceCallOverlay alignment', () => {
     }
     (globalThis as unknown as { Audio: unknown }).Audio = FakeAudio;
 
+    vi.spyOn(api, 'createVoiceReplayStream').mockRejectedValue(new TransportError('Not Found', 404));
     const replaySpy = vi
       .spyOn(api, 'replayVoiceTurn')
       .mockResolvedValueOnce({

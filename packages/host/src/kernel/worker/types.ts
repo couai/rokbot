@@ -37,7 +37,6 @@ export interface WorkerLoopDeps {
   workingState: WorkingStateProjector;
   autoReviewCache: Map<string, AutoReviewCacheEntry>;
   isDemoLlmMode: () => boolean;
-  isDualBrainFrontdeskEnabled: (userId: string, agentId?: string) => boolean;
   getSentPrefixState: (key: string) => SentPrefixState | null;
   resolvePromptBoxEnv: ResolvePromptBoxEnv;
   syncActiveProgress: (agentId: string, opts?: { publish?: boolean }) => void;

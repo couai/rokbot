@@ -1151,9 +1151,8 @@ export const TASK_COMPLETION_CASES: BenchCaseSpec[] = [
             return { text: '收到，已就绪，随时可以派发后台深度排查修复任务。', ttftDelayMs: 20 };
           }
 
-          // Forked worker calls (in adaptive mode, worker's last user prompt carries DEEP_WORKER_MULTI_BUG)
+          // Forked worker calls (worker's last user prompt carries DEEP_WORKER_MULTI_BUG)
           if (
-            ctx.mode === 'adaptive' &&
             (userStr.includes('DEEP_WORKER_MULTI_BUG') || wire.isSubagentLike) &&
             !workerFinished
           ) {
@@ -1161,44 +1160,37 @@ export const TASK_COMPLETION_CASES: BenchCaseSpec[] = [
             return nextWorkerAction(meta.lastToolResultText);
           }
 
-          // Adaptive parent: dispatch forked worker once, ack dispatch, then summarize completion
-          if (ctx.mode === 'adaptive') {
-            if (!dispatchedWorker) {
-              dispatchedWorker = true;
-              return {
-                text: '好的，我已派发后台 fork worker 深度排查并修复 multi-bug-app。',
-                toolCalls: [
-                  {
-                    id: 'disp_deep_worker_1',
-                    name: 'DispatchWorkerTask',
-                    arguments: {
-                      prompt:
-                        'DEEP_WORKER_MULTI_BUG: 依次阅读 src/cart.mjs、src/coupon.mjs、src/tax.mjs、src/checkout.mjs 和 test/checkout.test.mjs，创建并更新跟踪任务，修复全部 3 个 bug 并运行 node --test 验证通过。',
-                      fork: true,
-                      background: true,
-                      subagentType: 'generalPurpose',
-                    },
-                  },
-                ],
-                ttftDelayMs: 15,
-              };
-            }
-            if (!workerFinished && hasToolResultForId(body.messages, 'disp_deep_worker_1')) {
-              return {
-                text: '后台 fork worker 已启动，正在逐步排查并修复 multi-bug-app。',
-                ttftDelayMs: 15,
-              };
-            }
+          // Parent: dispatch forked worker once, ack dispatch, then summarize completion
+          if (!dispatchedWorker) {
+            dispatchedWorker = true;
             return {
-              text: '后台 worker 已完成 multi-bug-app 的 3 处 bug 修复并确认 node --test 全部通过（DEEP_WORKER_DONE）。',
-              ttftDelayMs: 20,
+              text: '好的，我已派发后台 fork worker 深度排查并修复 multi-bug-app。',
+              toolCalls: [
+                {
+                  id: 'disp_deep_worker_1',
+                  name: 'DispatchWorkerTask',
+                  arguments: {
+                    prompt:
+                      'DEEP_WORKER_MULTI_BUG: 依次阅读 src/cart.mjs、src/coupon.mjs、src/tax.mjs、src/checkout.mjs 和 test/checkout.test.mjs，创建并更新跟踪任务，修复全部 3 个 bug 并运行 node --test 验证通过。',
+                    fork: true,
+                    background: true,
+                    subagentType: 'generalPurpose',
+                  },
+                },
+              ],
+              ttftDelayMs: 15,
             };
           }
-
-          // Single mode: execute the 10-step workflow directly on main thread
-          dispatchedWorker = true;
-          workerWireIndices.push(wire.index);
-          return nextWorkerAction(meta.lastToolResultText);
+          if (!workerFinished && hasToolResultForId(body.messages, 'disp_deep_worker_1')) {
+            return {
+              text: '后台 fork worker 已启动，正在逐步排查并修复 multi-bug-app。',
+              ttftDelayMs: 15,
+            };
+          }
+          return {
+            text: '后台 worker 已完成 multi-bug-app 的 3 处 bug 修复并确认 node --test 全部通过（DEEP_WORKER_DONE）。',
+            ttftDelayMs: 20,
+          };
         });
       }
 
@@ -1247,7 +1239,7 @@ export const TASK_COMPLETION_CASES: BenchCaseSpec[] = [
           ? workerFollowUps.reduce((s, r) => s + r.cacheHitRatio, 0) / workerFollowUps.length
           : 0;
 
-      const forkExpected = ctx.mode === 'adaptive';
+      const forkExpected = true;
       const forkWireMatched =
         forkParity?.parityOk !== false && (hasForkWireShare || forkParity?.parityOk === true);
       const forkRatioOk = !forkExpected || (forkSharedPrefixRatio !== null && forkSharedPrefixRatio >= 0.9);
@@ -1306,7 +1298,7 @@ export const TASK_COMPLETION_CASES: BenchCaseSpec[] = [
         score: correctnessScore,
         correctnessScore,
         hygieneScore,
-        optimalSteps: ctx.mode === 'adaptive' ? 14 : 12,
+        optimalSteps: 14,
         maxBudgetSteps: 20,
         idealTtftMs: ctx.tier === 'deterministic' ? 120 : 1200,
         acceptableTtftMs: ctx.tier === 'deterministic' ? 500 : 3800,

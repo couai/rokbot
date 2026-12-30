@@ -123,7 +123,10 @@ interface NormalizedChatItem {
         val fromAgent: EntryAgentRef? = null,
         val fromAgentName: String? = null,
         val toAgent: EntryAgentRef? = null,
-        val voiceMemo: Boolean = false
+        val voiceMemo: Boolean = false,
+        val requestId: String? = null,
+        val mergedEntryIds: List<String> = emptyList(),
+        val isMediaCaptioned: Boolean = false
     ) : NormalizedChatItem {
         override val key: String get() = "msg:$entryId"
     }
@@ -1261,6 +1264,35 @@ object TranscriptNormalizer {
         val out = mutableListOf<NormalizedChatItem>()
         val pendingToolBatch = mutableListOf<NormalizedChatItem.ToolCallItem>()
         var toolBatchAnchor: TranscriptEntry? = null
+        val lastMergedTsByAnchorKey = mutableMapOf<String, Long>()
+        val imageExts = setOf("png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "avif", "bmp", "jfif")
+        val videoExts = setOf("mp4", "mov", "webm", "mkv", "avi", "m4v", "ogv")
+
+        fun isImageAttachmentRef(ref: AttachmentRef): Boolean {
+            val mime = ref.resolvedMime.orEmpty()
+            val kind = ref.kind.orEmpty()
+            if (kind.equals("image", ignoreCase = true) || mime.startsWith("image/", ignoreCase = true)) return true
+            return ref.resolvedName.substringAfterLast('.', "").lowercase() in imageExts
+        }
+
+        fun isVideoAttachmentRef(ref: AttachmentRef): Boolean {
+            val mime = ref.resolvedMime.orEmpty()
+            val kind = ref.kind.orEmpty()
+            if (kind.equals("video", ignoreCase = true) || mime.startsWith("video/", ignoreCase = true)) return true
+            return ref.resolvedName.substringAfterLast('.', "").lowercase() in videoExts
+        }
+
+        fun mergeReactionMaps(
+            a: Map<String, List<String>>,
+            b: Map<String, List<String>>
+        ): Map<String, List<String>> {
+            if (a.isEmpty()) return b
+            if (b.isEmpty()) return a
+            val merged = LinkedHashMap<String, MutableSet<String>>()
+            for ((emoji, users) in a) merged.getOrPut(emoji) { LinkedHashSet() }.addAll(users)
+            for ((emoji, users) in b) merged.getOrPut(emoji) { LinkedHashSet() }.addAll(users)
+            return merged.mapValues { it.value.toList() }
+        }
 
         fun flushToolBatch() {
             if (pendingToolBatch.isEmpty()) return
@@ -1461,6 +1493,105 @@ object TranscriptNormalizer {
                             val (parsedFromAgent, parsedFromName) = parseAgentRef(entry.fromAgent ?: msg?.get("fromAgent"))
                             val parsedToAgent = entry.toAgent ?: parseAgentRef(msg?.get("toAgent")).first
                             val isStreaming = entry.streaming == true
+                            val isVoiceMemoEntry = entry.voiceMemo || entry.voiceMemoCamel ||
+                                (msg?.get("voice_memo")?.boolVal == true) ||
+                                (msg?.get("voiceMemo")?.boolVal == true) ||
+                                msgTypeLower in setOf("voice", "voice-memo", "voice_memo")
+                            val isBotImageMessage = msgTypeLower in setOf("image", "photo") &&
+                                parsedAttachments.isNotEmpty() &&
+                                parsedAttachments.all(::isImageAttachmentRef) &&
+                                parsedFromAgent == null &&
+                                parsedToAgent == null &&
+                                !isStreaming &&
+                                !isVoiceMemoEntry
+                            val isBotVideoMessage = msgTypeLower == "video" &&
+                                parsedAttachments.isNotEmpty() &&
+                                parsedAttachments.all(::isVideoAttachmentRef) &&
+                                parsedFromAgent == null &&
+                                parsedToAgent == null &&
+                                !isStreaming &&
+                                !isVoiceMemoEntry
+
+                            if (isBotImageMessage || isBotVideoMessage) {
+                                val entryCaption = resolvedTxt.trim().takeIf { it.isNotBlank() }
+                                val captionedAttachments = parsedAttachments.mapIndexed { idx, att ->
+                                    att.copy(
+                                        caption = att.caption?.takeIf { it.isNotBlank() } ?: if (idx == 0) entryCaption else null,
+                                        sourceEntryId = att.sourceEntryId ?: entry.id
+                                    )
+                                }
+                                if (isBotImageMessage && entry.replyTo.isNullOrBlank() && entry.editedAtMs == null) {
+                                    var prevIdx = out.lastIndex
+                                    while (prevIdx >= 0) {
+                                        val cand = out[prevIdx]
+                                        if (cand is NormalizedChatItem.ToolGroup && extractCuaScreenshots(cand).isEmpty()) {
+                                            prevIdx--
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                    val prevBubble = if (prevIdx >= 0) out[prevIdx] as? NormalizedChatItem.MessageBubble else null
+                                    if (prevBubble != null &&
+                                        !prevBubble.isUser &&
+                                        prevBubble.isMediaCaptioned &&
+                                        prevBubble.content.isBlank() &&
+                                        prevBubble.attachments.isNotEmpty() &&
+                                        prevBubble.attachments.all(::isImageAttachmentRef) &&
+                                        prevBubble.editedAtMs == null &&
+                                        prevBubble.fromAgent == null &&
+                                        prevBubble.toAgent == null &&
+                                        prevBubble.author?.id == entry.author?.id &&
+                                        prevBubble.senderName == entry.senderName
+                                    ) {
+                                        val prevRefTs = lastMergedTsByAnchorKey[prevBubble.key] ?: prevBubble.timestampMs
+                                        val sameRequest = !entry.requestId.isNullOrBlank() && prevBubble.requestId == entry.requestId
+                                        val withinWindow = kotlin.math.abs(entry.effectiveTimestampMs - prevRefTs) <= 120_000L
+                                        if (sameRequest || withinWindow) {
+                                            out[prevIdx] = prevBubble.copy(
+                                                attachments = prevBubble.attachments + captionedAttachments,
+                                                mergedEntryIds = prevBubble.mergedEntryIds.ifEmpty { listOf(prevBubble.entryId) } + entry.id,
+                                                reactions = mergeReactionMaps(prevBubble.reactions, normalizeReactions(entry.reactions))
+                                            )
+                                            lastMergedTsByAnchorKey[prevBubble.key] = entry.effectiveTimestampMs
+                                            continue
+                                        }
+                                    }
+                                }
+                                val item = NormalizedChatItem.MessageBubble(
+                                    entryId = entry.id,
+                                    seq = entry.seq,
+                                    timestampMs = entry.effectiveTimestampMs,
+                                    isUser = false,
+                                    content = "",
+                                    isStreaming = false,
+                                    author = entry.author,
+                                    senderName = entry.senderName,
+                                    attachments = captionedAttachments,
+                                    replyTo = entry.replyTo,
+                                    localStatus = null,
+                                    localError = null,
+                                    clientNonce = entry.clientNonce,
+                                    isDeletable = true,
+                                    reactions = normalizeReactions(entry.reactions),
+                                    feedback = entry.feedback,
+                                    branched = entry.branched == true,
+                                    replyCount = resolvedReplyCount,
+                                    editedAtMs = entry.editedAtMs,
+                                    fromAgent = parsedFromAgent,
+                                    fromAgentName = parsedFromName,
+                                    toAgent = parsedToAgent,
+                                    voiceMemo = false,
+                                    requestId = entry.requestId,
+                                    mergedEntryIds = listOf(entry.id),
+                                    isMediaCaptioned = true
+                                )
+                                out.add(item)
+                                if (isBotImageMessage) {
+                                    lastMergedTsByAnchorKey[item.key] = entry.effectiveTimestampMs
+                                }
+                                continue
+                            }
+
                             if (resolvedTxt.isBlank() && parsedAttachments.isEmpty() &&
                                 entry.replyTo.isNullOrBlank() && parsedFromAgent == null && parsedToAgent == null && !isStreaming
                             ) {
@@ -1490,10 +1621,7 @@ object TranscriptNormalizer {
                                     fromAgent = parsedFromAgent,
                                     fromAgentName = parsedFromName,
                                     toAgent = parsedToAgent,
-                                    voiceMemo = entry.voiceMemo || entry.voiceMemoCamel ||
-                                        (msg?.get("voice_memo")?.boolVal == true) ||
-                                        (msg?.get("voiceMemo")?.boolVal == true) ||
-                                        msgTypeLower in setOf("voice", "voice-memo", "voice_memo")
+                                    voiceMemo = isVoiceMemoEntry
                                 )
                             )
                         }

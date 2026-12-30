@@ -455,7 +455,12 @@ describe('Connector & MCP tool name sanitization, deduplication, and round-trip 
     expect(pluginSpec!.name).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
 
     const res = await server.kernel.tools.execute('main', userId, pluginSpec!.name, { foo: 'bar' });
-    expect(res.isError).toBeFalsy();
-    expect(res.output).toMatchObject({ ok: true, pluginId: 'legacy-plugin', toolName: legacyLongPluginTool });
+    expect(res.isError).toBe(true);
+    expect(res.output).toMatchObject({
+      ok: false,
+      code: 'PLUGIN_TOOL_UNIMPLEMENTED',
+      pluginId: 'legacy-plugin',
+      toolName: legacyLongPluginTool,
+    });
   });
 });

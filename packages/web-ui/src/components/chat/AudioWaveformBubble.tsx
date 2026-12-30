@@ -737,6 +737,7 @@ export const audioPlaybackCoordinator = new AudioPlaybackCoordinator();
 
 export interface AudioWaveformBubbleProps {
   src: string;
+  liveStreamUrl?: string;
   name: string;
   isUser?: boolean;
   durationMs?: number;
@@ -756,6 +757,7 @@ export interface AudioWaveformBubbleProps {
 
 export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   src,
+  liveStreamUrl,
   name,
   isUser = false,
   durationMs,
@@ -827,10 +829,18 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   speedRef.current = speed;
   const hadSelectionOnDownRef = useRef(false);
   const pointerDownSeenRef = useRef(false);
+  const [pinnedLiveSrc, setPinnedLiveSrc] = useState<string | null>(null);
+  const retriedFinalizedSrcRef = useRef(false);
+  const shouldReplayFinalizedRef = useRef(false);
   const transcriptRef = useRef(transcript);
   transcriptRef.current = transcript;
-  const srcRef = useRef(src);
-  srcRef.current = src;
+  const isSynthesisFailed = Boolean(voiceMemo && !src && audioStatus === 'failed');
+  const isSynthesizing = Boolean(voiceMemo && !src && audioStatus === 'synthesizing');
+  const isAudioPending = Boolean(voiceMemo && !src && !liveStreamUrl && !isSynthesisFailed);
+  const hasLiveStream = Boolean(voiceMemo && !src && liveStreamUrl && !isSynthesisFailed);
+  const effectiveSrc = pinnedLiveSrc || src || (!isSynthesisFailed ? liveStreamUrl || '' : '');
+  const srcRef = useRef(effectiveSrc);
+  srcRef.current = effectiveSrc;
   const onRequestTranscriptRef = useRef(onRequestTranscript);
   onRequestTranscriptRef.current = onRequestTranscript;
   const lastCacheKeyRef = useRef(resolvedCacheKey);
@@ -905,13 +915,20 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
       : (transcript?.trim() ?? '');
   transcriptRef.current = resolvedTranscript || transcript;
 
-  const isSynthesisFailed = Boolean(voiceMemo && !src && audioStatus === 'failed');
-  const isAudioPending = Boolean(voiceMemo && !src && !isSynthesisFailed);
-  const isSynthesizing = Boolean(isAudioPending && audioStatus === 'synthesizing');
   const isAudioPendingRef = useRef(isAudioPending);
   isAudioPendingRef.current = isAudioPending;
   const isSynthesisFailedRef = useRef(isSynthesisFailed);
   isSynthesisFailedRef.current = isSynthesisFailed;
+  const hasLiveStreamRef = useRef(hasLiveStream);
+  hasLiveStreamRef.current = hasLiveStream;
+  const liveStreamUrlRef = useRef(liveStreamUrl);
+  liveStreamUrlRef.current = liveStreamUrl;
+  const pinnedLiveSrcRef = useRef(pinnedLiveSrc);
+  pinnedLiveSrcRef.current = pinnedLiveSrc;
+  const playingRef = useRef(playing);
+  playingRef.current = playing;
+  const audioBufferingRef = useRef(audioBuffering);
+  audioBufferingRef.current = audioBuffering;
   const waitingForAudioRef = useRef(waitingForAudio);
   waitingForAudioRef.current = waitingForAudio;
   const sawPendingAudioRef = useRef(isAudioPending);
@@ -989,6 +1006,9 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
     if (isSynthesisFailedRef.current) {
       return;
     }
+    if (hasLiveStreamRef.current && liveStreamUrlRef.current) {
+      setPinnedLiveSrc(liveStreamUrlRef.current);
+    }
     const el = audioRef.current;
     if (!el || !curSrc) return;
     setHasInteracted(true);
@@ -1011,7 +1031,25 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
     playAttemptSeqRef.current += 1;
     setAudioBuffering(false);
     setAudioError(false);
-  }, [src]);
+    if (shouldReplayFinalizedRef.current && effectiveSrc && effectiveSrc === src) {
+      shouldReplayFinalizedRef.current = false;
+      const el = audioRef.current;
+      if (el) {
+        audioPlaybackCoordinator.activate(instanceId);
+        playAudioElement(el);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveSrc]);
+
+  useEffect(() => {
+    if (src) {
+      retriedFinalizedSrcRef.current = false;
+      if (pinnedLiveSrc && !playing && !audioBuffering && !shouldReplayFinalizedRef.current) {
+        setPinnedLiveSrc(null);
+      }
+    }
+  }, [src, pinnedLiveSrc, playing, audioBuffering]);
 
   useEffect(() => {
     if (isSynthesisFailed && resolvedTranscript && !autoExpandedFailedRef.current) {
@@ -1033,6 +1071,26 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   }, [durationMs]);
 
   useEffect(() => {
+    if (!hasLiveStream || !liveStreamUrl) return;
+    if (isUser || suppressedAutoPlayRef.current || pinnedLiveSrc || playing || audioBuffering || hasInteracted) {
+      return;
+    }
+    if (!audioPlaybackCoordinator.claimAutoPlayIfIdle(instanceId)) {
+      return;
+    }
+    const el = audioRef.current;
+    if (!el) {
+      audioPlaybackCoordinator.deactivate(instanceId);
+      return;
+    }
+    setPinnedLiveSrc(liveStreamUrl);
+    setAudioError(false);
+    setSynthesisRetryError(null);
+    setHasInteracted(true);
+    playAudioElement(el, { ignoreNotAllowed: true, clearWaiting: true });
+  }, [hasLiveStream, liveStreamUrl, isUser, pinnedLiveSrc, playing, audioBuffering, hasInteracted, instanceId, playAudioElement]);
+
+  useEffect(() => {
     if (isAudioPending) {
       sawPendingAudioRef.current = true;
       return;
@@ -1040,6 +1098,7 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
     if (isSynthesisFailed) {
       sawPendingAudioRef.current = false;
       suppressedAutoPlayRef.current = false;
+      setPinnedLiveSrc(null);
       if (waitingForAudio) {
         setWaitingForAudio(false);
         audioPlaybackCoordinator.deactivate(instanceId);
@@ -1047,6 +1106,11 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
       return;
     }
     if (!src) return;
+    if (pinnedLiveSrcRef.current && (playingRef.current || audioBufferingRef.current)) {
+      // Do not cut off an actively playing live stream when finalized src arrives.
+      sawPendingAudioRef.current = false;
+      return;
+    }
 
     const wasPending = sawPendingAudioRef.current;
     sawPendingAudioRef.current = false;
@@ -1096,7 +1160,7 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   ]);
 
   const resolvedBars = useMemo(() => resampleWaveformBars(peaks, 44), [peaks]);
-  const canPlay = Boolean(src || isAudioPending || (isSynthesisFailed && onRetrySynthesis));
+  const canPlay = Boolean(effectiveSrc || isAudioPending || (isSynthesisFailed && onRetrySynthesis));
   const effectivePlaying = playing;
   const estimatedFallbackSec = useMemo(
     () => estimateSpokenDurationMs(resolvedTranscript) / 1000,
@@ -1109,6 +1173,7 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
     setRetryingSynthesis(true);
     setSynthesisRetryError(null);
     setAudioError(false);
+    setPinnedLiveSrc(null);
     if (autoPlayAfter) {
       suppressedAutoPlayRef.current = false;
       setHasInteracted(true);
@@ -1147,10 +1212,14 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
       return;
     }
     const el = audioRef.current;
-    if (!el || !src) return;
+    if (!el || !effectiveSrc) return;
     setAudioError(false);
     setHasInteracted(true);
     if (el.paused && !audioBuffering) {
+      if (hasLiveStream && liveStreamUrl && !pinnedLiveSrc) {
+        suppressedAutoPlayRef.current = false;
+        setPinnedLiveSrc(liveStreamUrl);
+      }
       audioPlaybackCoordinator.activate(instanceId);
       playAudioElement(el);
     } else {
@@ -1164,9 +1233,14 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
 
   const retryAudioLoad = () => {
     const el = audioRef.current;
-    if (!el || !src) return;
+    if (!el || !effectiveSrc) return;
     setAudioError(false);
     setHasInteracted(true);
+    if (pinnedLiveSrc && src) {
+      setPinnedLiveSrc(null);
+      shouldReplayFinalizedRef.current = true;
+      return;
+    }
     audioPlaybackCoordinator.activate(instanceId);
     el.load();
     playAudioElement(el);
@@ -1181,7 +1255,15 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   const seekByRatio = (ratio: number) => {
     const clamped = Math.min(1, Math.max(0, ratio));
     const el = audioRef.current;
-    if (!el || !src) return;
+    if (!el || !effectiveSrc) return;
+    if (pinnedLiveSrc && src) {
+      pendingSeekRatioRef.current = clamped;
+      setPinnedLiveSrc(null);
+      if (effectiveDuration > 0) {
+        setCurrentTime(clamped * effectiveDuration);
+      }
+      return;
+    }
     const total = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
     if (total > 0) {
       const target = Math.min(total, Math.max(0, clamped * total));
@@ -1222,9 +1304,18 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
       return;
     }
     const el = audioRef.current;
-    if (!el || !src) return;
+    if (!el || !effectiveSrc) return;
     setAudioError(false);
     setHasInteracted(true);
+    if (pinnedLiveSrc && src) {
+      pendingSeekRatioRef.current = clamped;
+      shouldReplayFinalizedRef.current = true;
+      setPinnedLiveSrc(null);
+      if (effectiveDuration > 0) {
+        setCurrentTime(clamped * effectiveDuration);
+      }
+      return;
+    }
     const total = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
     if (total > 0) {
       const target = Math.min(total, Math.max(0, clamped * total));
@@ -1288,13 +1379,14 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
   if (voiceMemo) {
     const remainingSec =
       effectiveDuration > 0 ? Math.max(0, effectiveDuration - displayTimeSec) : 0;
-    const countdownText = isSynthesizing
-      ? bi('合成中…', 'Generating…', lang)
-      : isAudioPending
-        ? bi('加载中…', 'Loading…', lang)
-        : isSynthesisFailed
-          ? '--:--'
-          : formatMediaClock(remainingSec);
+    const countdownText =
+      isSynthesizing && !playing && !audioBuffering && currentTime <= 0
+        ? bi('合成中…', 'Generating…', lang)
+        : isAudioPending
+          ? bi('加载中…', 'Loading…', lang)
+          : isSynthesisFailed
+            ? '--:--'
+            : formatMediaClock(remainingSec);
     const speedHighlighted = speed > 1;
     const showAutoAdvanceChip =
       effectivePlaying ||
@@ -1312,11 +1404,17 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
         data-waiting-for-audio={waitingForAudio || audioBuffering ? 'true' : undefined}
         className="flex flex-col gap-1 min-w-[260px] max-w-[360px]"
       >
-        {src && (
+        {effectiveSrc && (
           <audio
             ref={audioRef}
-            src={src}
-            preload={hasInteracted || effectivePlaying || effectiveDuration <= 0 ? 'metadata' : 'none'}
+            src={effectiveSrc}
+            preload={
+              hasLiveStream && !pinnedLiveSrc && !hasInteracted
+                ? 'none'
+                : hasInteracted || effectivePlaying || (!hasLiveStream && effectiveDuration <= 0)
+                  ? 'metadata'
+                  : 'none'
+            }
             onLoadedMetadata={(e) => {
               const d = e.currentTarget.duration;
               if (Number.isFinite(d) && d > 0) {
@@ -1360,6 +1458,12 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
               playAttemptSeqRef.current += 1;
               setAudioBuffering(false);
               setPlaying(false);
+              if (pinnedLiveSrc && src && !retriedFinalizedSrcRef.current) {
+                retriedFinalizedSrcRef.current = true;
+                shouldReplayFinalizedRef.current = true;
+                setPinnedLiveSrc(null);
+                return;
+              }
               setAudioError(true);
               pendingSeekRatioRef.current = null;
               audioPlaybackCoordinator.deactivate(instanceId);
@@ -1370,6 +1474,9 @@ export const AudioWaveformBubble: React.FC<AudioWaveformBubbleProps> = ({
               setPlaying(false);
               setCurrentTime(0);
               pendingSeekRatioRef.current = null;
+              if (pinnedLiveSrc) {
+                setPinnedLiveSrc(null);
+              }
               audioPlaybackCoordinator.onPlaybackEnded(instanceId);
             }}
           />

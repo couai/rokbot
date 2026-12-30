@@ -104,6 +104,44 @@ export class VoiceReplay {
     return null;
   }
 
+  resolveCachedTurnAudioFile(
+    agentId: string,
+    speaker: 'user' | 'assistant',
+    text: string,
+  ): { filePath: string; mimeType: 'audio/mpeg' | 'audio/wav'; size: number; durationMs: number } | null {
+    for (const ext of ['mp3', 'wav'] as const) {
+      const filePath = this.turnCachePath(agentId, speaker, text, ext);
+      if (!fs.existsSync(filePath)) continue;
+      try {
+        const stat = fs.statSync(filePath);
+        if (Date.now() - stat.mtimeMs > VOICE_CACHE_TTL_MS) {
+          fs.unlinkSync(filePath);
+          continue;
+        }
+        const buf = fs.readFileSync(filePath);
+        if (ext === 'mp3' && isValidMp3Buffer(buf)) {
+          return {
+            filePath,
+            mimeType: 'audio/mpeg',
+            size: stat.size,
+            durationMs: estimateMp3DurationMs(buf, text),
+          };
+        }
+        if (ext === 'wav' && isValidWavBuffer(buf)) {
+          return {
+            filePath,
+            mimeType: 'audio/wav',
+            size: stat.size,
+            durationMs: estimateWavDurationMs(buf),
+          };
+        }
+      } catch {
+        // try next format
+      }
+    }
+    return null;
+  }
+
   readCachedTurnWav(agentId: string, speaker: 'user' | 'assistant', text: string): Buffer | null {
     const filePath = this.turnCachePath(agentId, speaker, text, 'wav');
     if (!fs.existsSync(filePath)) return null;

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import zlib from 'node:zlib';
-import { main, cliVersion } from '../src/main.mjs';
+import { main, cliVersion, INIT_HELP } from '../src/main.mjs';
 import { renderDockerCompose } from '../src/lib/state.mjs';
 import { renderTerminalQr, encodeQrMatrix } from '../src/lib/qr.mjs';
 import { displayWidth, truncateWidth } from '../src/tui/engine.mjs';
@@ -43,6 +43,37 @@ test('CLI version, help, and init --dry-run work cleanly', async () => {
     assert.equal(parsed.mode, 'native');
   } finally {
     process.stdout.write = origOut;
+  }
+});
+
+test('CLI subcommand --help / -h and help <cmd> exit cleanly without side effects', async () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-cli-help-'));
+  const nonExistentHome = path.join(tmpBase, 'should-not-exist');
+  const origOut = process.stdout.write.bind(process.stdout);
+  let buf = '';
+  process.stdout.write = (chunk) => { buf += String(chunk); return true; };
+  try {
+    for (const args of [
+      ['init', '--help', '--home', nonExistentHome],
+      ['init', '-h', '--home', nonExistentHome],
+      ['help', 'init'],
+    ]) {
+      buf = '';
+      assert.equal(await main(args), 0);
+      assert.equal(buf.trim(), INIT_HELP.trim());
+      assert.equal(fs.existsSync(nonExistentHome), false);
+      assert.equal(fs.existsSync(path.join(nonExistentHome, '.env')), false);
+      assert.equal(fs.existsSync(path.join(nonExistentHome, 'rokbot.json')), false);
+    }
+    for (const sub of ['up', 'down', 'restart', 'status']) {
+      buf = '';
+      assert.equal(await main([sub, '--help', '--home', nonExistentHome]), 0);
+      assert.match(buf, new RegExp(`rokbot ${sub}`));
+      assert.equal(fs.existsSync(nonExistentHome), false);
+    }
+  } finally {
+    process.stdout.write = origOut;
+    fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
 
@@ -345,6 +376,54 @@ rl.once('line', () => {
     assert.equal(stateStatus.error, 'Tailcat relay unavailable');
     assert.equal(publicStatus.state, 'error');
     assert.equal(publicStatus.error, 'Tailcat relay unavailable');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('probeTailcatLink attaches relay fallback hint on helper error or early exit', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-cli-probe-hint-'));
+  try {
+    const errBin = path.join(tmpRoot, 'mock-probe-err.mjs');
+    fs.writeFileSync(
+      errBin,
+      `#!/usr/bin/env node
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.once('line', () => {
+  process.stdout.write(JSON.stringify({ error: 'Connection reset by peer' }) + '\\n');
+  setTimeout(() => process.exit(1), 50);
+});
+`,
+      { mode: 0o755 },
+    );
+    fs.chmodSync(errBin, 0o755);
+
+    await assert.rejects(
+      () => probeTailcatLink({ binaryPath: errBin, link: MOCK_LINK, timeoutMs: 2_000 }),
+      (err) => {
+        const msg = String(err?.message || '');
+        assert.match(msg, /Connection reset by peer/);
+        assert.match(msg, /tc304a\.ipn\.dev/);
+        assert.match(msg, /rokbot tailcat config --relay/);
+        return true;
+      },
+    );
+
+    const exitBin = path.join(tmpRoot, 'mock-probe-exit.mjs');
+    fs.writeFileSync(exitBin, `#!/usr/bin/env node\nprocess.exit(2);\n`, { mode: 0o755 });
+    fs.chmodSync(exitBin, 0o755);
+
+    await assert.rejects(
+      () => probeTailcatLink({ binaryPath: exitBin, link: MOCK_LINK, timeoutMs: 2_000 }),
+      (err) => {
+        const msg = String(err?.message || '');
+        assert.match(msg, /提前退出/);
+        assert.match(msg, /tc304a\.ipn\.dev/);
+        assert.match(msg, /rokbot tailcat config --relay/);
+        return true;
+      },
+    );
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

@@ -2841,6 +2841,51 @@ class HostApiService(
             }
         }
 
+    suspend fun resolveAuthenticatedStreamSpec(rawUrl: String): StreamRequestSpec? {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return null
+        val base = resolveGatewayUrl()?.trimEnd('/')
+        val token = tokenProvider?.invoke() ?: Storage.getToken(context)
+        val fullUrl = when {
+            trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            base.isNullOrBlank() -> return null
+            trimmed.startsWith("/") -> "$base$trimmed"
+            else -> "$base/$trimmed"
+        }
+        val headers = if (!token.isNullOrBlank() && base != null && fullUrl.startsWith(base, ignoreCase = true)) {
+            mapOf("Authorization" to "Bearer $token")
+        } else {
+            emptyMap()
+        }
+        return StreamRequestSpec(fullUrl, headers)
+    }
+
+    suspend fun createSpeechStreamSpec(
+        text: String,
+        voiceId: String? = null,
+        agentId: String? = null
+    ): StreamRequestSpec? = withContext(Dispatchers.IO) {
+        try {
+            val resp: AudioStreamTicketResponse = postJson(
+                "/local/audio/speech/stream",
+                buildJsonObject {
+                    put("text", text)
+                    if (!voiceId.isNullOrBlank()) put("voiceId", voiceId)
+                    if (!agentId.isNullOrBlank()) put("agentId", agentId)
+                },
+                timeoutSeconds = 30L
+            )
+            if (resp.streamUrl.isBlank()) return@withContext null
+            resolveAuthenticatedStreamSpec(resp.streamUrl)
+        } catch (e: HostHttpException) {
+            if (e.statusCode == 404 || e.statusCode == 405 || e.statusCode == 501) {
+                null
+            } else {
+                throw e
+            }
+        }
+    }
+
     suspend fun createVoiceSession(
         agentId: String,
         voiceId: String? = null,
@@ -2939,6 +2984,50 @@ class HostApiService(
                 }
             }
         }, timeoutSeconds = 60L)
+    }
+
+    suspend fun createVoiceReplayStreamSpec(
+        agentId: String,
+        speaker: String,
+        text: String,
+        voiceId: String? = null,
+        speed: Float? = null,
+        callId: String? = null
+    ): Pair<StreamRequestSpec, AudioStreamTicketResponse>? = withContext(Dispatchers.IO) {
+        val cleanVoiceId = voiceId?.trim()?.takeIf { it.isNotEmpty() }
+        try {
+            val resp: AudioStreamTicketResponse = postJson(
+                "/local/voice/replay/stream",
+                buildJsonObject {
+                    put("agentId", agentId)
+                    put("speaker", speaker)
+                    put("text", text.trim())
+                    if (!callId.isNullOrBlank()) put("callId", callId)
+                    if (cleanVoiceId != null || speed != null) {
+                        putJsonObject("voice") {
+                            if (cleanVoiceId != null) put("id", cleanVoiceId)
+                            if (speed != null) put("speed", speed)
+                        }
+                    }
+                },
+                timeoutSeconds = 60L
+            )
+            if (resp.streamUrl.isBlank()) return@withContext null
+            val spec = resolveAuthenticatedStreamSpec(resp.streamUrl) ?: return@withContext null
+            spec to resp
+        } catch (e: HostHttpException) {
+            val msg = e.message.orEmpty()
+            val isCacheExpired = e.statusCode == 404 &&
+                (msg.contains("cache_expired", ignoreCase = true) || msg.contains("expired", ignoreCase = true))
+            if (isCacheExpired && speaker.equals("user", ignoreCase = true)) {
+                throw e
+            }
+            if (e.statusCode == 404 || e.statusCode == 405 || e.statusCode == 501) {
+                null
+            } else {
+                throw e
+            }
+        }
     }
 
     suspend fun retryVoiceMemo(agentId: String, entryId: String): Boolean {

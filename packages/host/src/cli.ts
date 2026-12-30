@@ -16,6 +16,7 @@ import {
   type LegacyConflictStrategy,
 } from './server/legacy-migrate.js';
 import { newToken } from './util/ids.js';
+import { writePidFileIfConfigured } from './util/pid-file.js';
 
 function parseArgs(argv: string[]) {
   const envAdminPassword = process.env.ROKBOT_ADMIN_PASSWORD;
@@ -390,6 +391,7 @@ async function main() {
             cwd: process.cwd(),
             env: { ...process.env, ROKBOT_HANDOFF_WAIT_PID: String(process.pid) },
           });
+          if (child.pid) writePidFileIfConfigured(child.pid);
           child.unref();
         } catch (err) {
           console.error('[rokbot-host] Failed to spawn Host process on restart:', err);
@@ -434,6 +436,7 @@ async function main() {
   }
 
   await server.start(true);
+  writePidFileIfConfigured(process.pid);
   installModelRejectionGuard();
 
   const adminUser = server.db.getFirstAdminUser();

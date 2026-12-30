@@ -170,10 +170,13 @@ public struct AttachmentRef: Sendable, Hashable, Codable, Identifiable {
     public var sizeBytes: Int?
     public var dataUrl: String?
     public var transcript: String?
+    public var caption: String?
+    public var sourceEntryId: String?
     public var durationMs: Double?
     public var peaks: [Double]?
     public var audioStatus: String?
     public var audioError: String?
+    public var liveStreamUrl: String?
 
     public init(
         kind: String,
@@ -185,10 +188,13 @@ public struct AttachmentRef: Sendable, Hashable, Codable, Identifiable {
         sizeBytes: Int? = nil,
         dataUrl: String? = nil,
         transcript: String? = nil,
+        caption: String? = nil,
+        sourceEntryId: String? = nil,
         durationMs: Double? = nil,
         peaks: [Double]? = nil,
         audioStatus: String? = nil,
-        audioError: String? = nil
+        audioError: String? = nil,
+        liveStreamUrl: String? = nil
     ) {
         self.kind = kind
         self.path = path
@@ -199,10 +205,13 @@ public struct AttachmentRef: Sendable, Hashable, Codable, Identifiable {
         self.sizeBytes = sizeBytes
         self.dataUrl = dataUrl
         self.transcript = transcript
+        self.caption = caption
+        self.sourceEntryId = sourceEntryId
         self.durationMs = durationMs
         self.peaks = peaks
         self.audioStatus = audioStatus
         self.audioError = audioError
+        self.liveStreamUrl = liveStreamUrl
     }
 }
 
@@ -247,6 +256,8 @@ public struct TranscriptEntry: Sendable, Hashable, Identifiable, Codable {
     public var toolOutput: String?
     public var toolIsError: Bool
     public var attachments: [AttachmentRef]
+    public var messageType: String?
+    public var mergedEntryIds: [String]?
 
     // Normalised views
     public var approval: NormalisedApproval?
@@ -310,6 +321,8 @@ public struct TranscriptEntry: Sendable, Hashable, Identifiable, Codable {
         self.toolOutput = nil
         self.toolIsError = false
         self.attachments = attachments
+        self.messageType = nil
+        self.mergedEntryIds = nil
         self.approval = nil
         self.form = nil
         self.routineSuggestion = nil
@@ -627,6 +640,8 @@ public enum TranscriptNormaliser {
         case "send-message":
             let msg = json["message"] ?? .object([:])
             let msgType = msg["type"]?.string ?? "text"
+            let msgTypeLower = msgType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            entry.messageType = msgTypeLower
             entry.channel = msg["channel"]?.text ?? json["channel"]?.text
             entry.fromAgent = json["fromAgent"]?["id"]?.text ?? json["fromAgent"]?.text ?? msg["fromAgent"]?["id"]?.text ?? msg["fromAgent"]?.text
             entry.toAgent = json["toAgent"]?["id"]?.text ?? json["toAgent"]?.text ?? msg["toAgent"]?["id"]?.text ?? msg["toAgent"]?.text
@@ -668,13 +683,42 @@ public enum TranscriptNormaliser {
                 )
             } else {
                 let rawText = msg["content"]?.string ?? msg["text"]?.string ?? msg["caption"]?.string ?? ""
+                let resolvedText: String
                 if let rt = msg["richText"] ?? json["richText"], !rt.isNull {
                     let parsed = ProseMirrorRichTextParser.toMarkdown(rt)
-                    entry.content = parsed.isEmpty ? rawText : parsed
+                    resolvedText = parsed.isEmpty ? rawText : parsed
                 } else if let pm = ProseMirrorRichTextParser.parseIfJSON(rawText) {
-                    entry.content = pm
+                    resolvedText = pm
                 } else {
-                    entry.content = rawText
+                    resolvedText = rawText
+                }
+
+                let isAllImages = !entry.attachments.isEmpty && entry.attachments.allSatisfy {
+                    inferAttachmentKind(mime: $0.mimeType, filename: $0.name) == "image" || $0.kind.lowercased() == "image"
+                }
+                let isAllVideos = !entry.attachments.isEmpty && entry.attachments.allSatisfy {
+                    inferAttachmentKind(mime: $0.mimeType, filename: $0.name) == "video" || $0.kind.lowercased() == "video"
+                }
+                let isCaptionedMedia = !entry.isStreaming
+                    && entry.fromAgent == nil
+                    && entry.toAgent == nil
+                    && !entry.voiceMemo
+                    && (((msgTypeLower == "image" || msgTypeLower == "photo") && isAllImages)
+                        || (msgTypeLower == "video" && isAllVideos))
+
+                if isCaptionedMedia {
+                    let captionText = resolvedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    entry.attachments = entry.attachments.enumerated().map { idx, att in
+                        var copy = att
+                        copy.sourceEntryId = copy.sourceEntryId ?? entry.id
+                        if !captionText.isEmpty && (copy.caption?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) && idx == 0 {
+                            copy.caption = captionText
+                        }
+                        return copy
+                    }
+                    entry.content = nil
+                } else {
+                    entry.content = resolvedText
                 }
             }
 
@@ -1117,10 +1161,12 @@ public enum TranscriptNormaliser {
                         sizeBytes: item["sizeBytes"]?.int,
                         dataUrl: item["dataUrl"]?.text,
                         transcript: item["transcript"]?.text ?? item["transcription"]?.text,
+                        caption: item["caption"]?.text,
                         durationMs: item["durationMs"]?.double ?? item["duration_ms"]?.double,
                         peaks: item["peaks"]?.array?.compactMap(\.double),
                         audioStatus: item["audioStatus"]?.text ?? item["audio_status"]?.text,
-                        audioError: item["audioError"]?.text ?? item["audio_error"]?.text
+                        audioError: item["audioError"]?.text ?? item["audio_error"]?.text,
+                        liveStreamUrl: item["liveStreamUrl"]?.text ?? item["live_stream_url"]?.text
                     ))
                 }
             }
@@ -1144,6 +1190,91 @@ public enum TranscriptNormaliser {
         case "md", "markdown": return "markdown"
         default: return "file"
         }
+    }
+
+    public static func isMergeableImageEntry(_ entry: TranscriptEntry) -> Bool {
+        guard entry.editedAtMs == nil, !entry.isStreaming, !entry.voiceMemo else { return false }
+        guard entry.fromAgent == nil, entry.toAgent == nil else { return false }
+        guard !entry.attachments.isEmpty else { return false }
+        let allImages = entry.attachments.allSatisfy {
+            let k = $0.kind.lowercased()
+            return k == "image" || inferAttachmentKind(mime: $0.mimeType, filename: $0.name) == "image"
+        }
+        guard allImages else { return false }
+        if entry.kind == "user-attachment" {
+            return true
+        }
+        if entry.kind == "send-message" {
+            let textEmpty = (entry.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let mt = (entry.messageType ?? "").lowercased()
+            return textEmpty && (mt.isEmpty || mt == "image" || mt == "photo")
+        }
+        return false
+    }
+
+    public static func canMergeImageEntries(
+        _ anchor: TranscriptEntry,
+        _ next: TranscriptEntry,
+        lastTimestampMs: Double? = nil
+    ) -> Bool {
+        guard isMergeableImageEntry(anchor), isMergeableImageEntry(next) else { return false }
+        guard anchor.kind == next.kind else { return false }
+        if let replyTo = next.replyTo, !replyTo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        let refTs = lastTimestampMs ?? anchor.timestampMs
+        if anchor.kind == "user-attachment" {
+            let prevBatch = anchor.batchId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let nextBatch = next.batchId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !prevBatch.isEmpty && !nextBatch.isEmpty {
+                return prevBatch == nextBatch
+            }
+            if prevBatch.isEmpty && nextBatch.isEmpty {
+                return abs(next.timestampMs - refTs) <= 60_000
+            }
+            return false
+        }
+        guard anchor.author?.id == next.author?.id, anchor.senderName == next.senderName else {
+            return false
+        }
+        let anchorReq = anchor.requestId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let nextReq = next.requestId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !anchorReq.isEmpty && !nextReq.isEmpty && anchorReq == nextReq {
+            return true
+        }
+        return abs(next.timestampMs - refTs) <= 120_000
+    }
+
+    public static func mergedImageEntry(_ prev: TranscriptEntry, appending next: TranscriptEntry) -> TranscriptEntry {
+        var merged = prev
+        let prevAtts = prev.attachments.map { att -> AttachmentRef in
+            var copy = att
+            copy.sourceEntryId = copy.sourceEntryId ?? prev.id
+            return copy
+        }
+        let nextAtts = next.attachments.map { att -> AttachmentRef in
+            var copy = att
+            copy.sourceEntryId = copy.sourceEntryId ?? next.id
+            return copy
+        }
+        merged.attachments = prevAtts + nextAtts
+        merged.mergedEntryIds = (prev.mergedEntryIds ?? [prev.id]) + [next.id]
+        return merged
+    }
+
+    public static func mergeConsecutiveImageEntries(_ entries: [TranscriptEntry]) -> [TranscriptEntry] {
+        var out: [TranscriptEntry] = []
+        var lastMergedTs: Double? = nil
+        for entry in entries {
+            if let prev = out.last, canMergeImageEntries(prev, entry, lastTimestampMs: lastMergedTs ?? prev.timestampMs) {
+                out[out.count - 1] = mergedImageEntry(prev, appending: entry)
+                lastMergedTs = entry.timestampMs
+            } else {
+                out.append(entry)
+                lastMergedTs = isMergeableImageEntry(entry) ? entry.timestampMs : nil
+            }
+        }
+        return out
     }
 }
 

@@ -65,7 +65,7 @@ export async function runTurn(
   }
   if (turnOpts?.isOnboarding) {
     if (!deps.onboardingInFlight.has(agentId)) return;
-    if (deps.db.getTranscriptTail(agentId, undefined, 1).entries.length > 0) {
+    if (deps.db.hasVisibleConversationEntries(agentId)) {
       deps.onboardingInFlight.delete(agentId);
       return;
     }

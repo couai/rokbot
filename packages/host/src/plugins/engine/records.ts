@@ -22,6 +22,19 @@ export function defaultConfigFromSchema(manifest: PluginManifest): Record<string
   return out;
 }
 
+function isCompleteManifestPayload(raw: Record<string, unknown> | null | undefined): boolean {
+  if (!raw || typeof raw.id !== 'string' || raw.id.trim().length === 0) return false;
+  return (
+    raw.name != null ||
+    (typeof raw.version === 'string' && raw.version.trim().length > 0) ||
+    Boolean(raw.ui) ||
+    (Array.isArray(raw.tools) && raw.tools.length > 0) ||
+    (Array.isArray(raw.permissions) && raw.permissions.length > 0) ||
+    (Array.isArray(raw.deepLinks) && raw.deepLinks.length > 0) ||
+    Boolean(raw.promptInstructions)
+  );
+}
+
 export function mapPluginRow(row: Record<string, unknown>): InstalledPluginRecord {
   const id = String(row.id);
   const catalogManifest = BUILTIN_PLUGIN_MAP.get(id) ?? null;
@@ -37,6 +50,9 @@ export function mapPluginRow(row: Record<string, unknown>): InstalledPluginRecor
           ? 'builtin'
           : 'marketplace';
 
+  const rawManifestComplete = isCompleteManifestPayload(rawManifest);
+  const isBrokenBuiltinShell = Boolean(catalogManifest && source !== 'custom' && !rawManifestComplete);
+
   const rawVersion =
     rawManifest && typeof rawManifest.version === 'string' ? rawManifest.version.trim() : '';
   const useOfficialCatalogManifest =
@@ -44,11 +60,12 @@ export function mapPluginRow(row: Record<string, unknown>): InstalledPluginRecor
     !row.third_party &&
     Boolean(catalogManifest) &&
     (!rawVersion || compareSemver(rawVersion, catalogManifest!.version) <= 0);
-  const manifest: PluginManifest | null = useOfficialCatalogManifest
-    ? catalogManifest
-    : rawManifest && typeof rawManifest.id === 'string'
-      ? (rawManifest as unknown as PluginManifest)
-      : catalogManifest;
+  const manifest: PluginManifest | null =
+    useOfficialCatalogManifest || isBrokenBuiltinShell
+      ? catalogManifest
+      : rawManifest && typeof rawManifest.id === 'string'
+        ? (rawManifest as unknown as PluginManifest)
+        : catalogManifest;
 
   const rawConfig = safeJsonParse<Record<string, unknown>>(row.config_json, {});
   const config = manifest ? { ...defaultConfigFromSchema(manifest), ...rawConfig } : rawConfig;
@@ -62,7 +79,13 @@ export function mapPluginRow(row: Record<string, unknown>): InstalledPluginRecor
   const permissions = manifest?.permissions ?? capabilities;
   const hasUi =
     Boolean(row.has_ui) ||
-    Boolean(manifest?.ui?.panelHtml || manifest?.ui?.slots?.length || (manifest?.ui?.themeTokens && Object.keys(manifest.ui.themeTokens).length > 0));
+    Boolean(
+      manifest?.ui?.panelHtml ||
+        manifest?.ui?.entry ||
+        manifest?.ui?.workbenchTabs?.length ||
+        manifest?.ui?.slots?.length ||
+        (manifest?.ui?.themeTokens && Object.keys(manifest.ui.themeTokens).length > 0),
+    );
 
   return {
     id,
@@ -72,17 +95,21 @@ export function mapPluginRow(row: Record<string, unknown>): InstalledPluginRecor
     descriptionI18n,
     icon: String(row.icon ?? manifest?.icon ?? 'puzzle'),
     category: String(row.category ?? manifest?.category ?? 'general'),
-    version: String(row.version ?? manifest?.version ?? '1.0.0'),
+    version: String(
+      (isBrokenBuiltinShell || useOfficialCatalogManifest) && catalogManifest
+        ? catalogManifest.version
+        : (row.version ?? manifest?.version ?? '1.0.0'),
+    ),
     author: manifest?.author ?? (id === 'cua-driver' ? 'RokBot Official' : 'Community'),
     experimental: Boolean(row.experimental),
-    thirdParty: Boolean(row.third_party),
+    thirdParty: isBrokenBuiltinShell ? false : Boolean(row.third_party),
     removable: row.removable !== undefined ? Boolean(row.removable) : id !== 'cua-driver',
     enabled: Boolean(row.enabled),
     available: row.available !== undefined ? Boolean(row.available) : true,
     running: Boolean(row.running ?? row.enabled),
     hasUi,
     source,
-    overridingBuiltin: Boolean(manifest && BUILTIN_PLUGIN_MAP.has(id) && source !== 'builtin' && row.third_party),
+    overridingBuiltin: Boolean(!isBrokenBuiltinShell && manifest && BUILTIN_PLUGIN_MAP.has(id) && source !== 'builtin' && row.third_party),
     ...(manifest?.events ? { events: manifest.events } : {}),
     ...(manifest?.promptInstructions ? { promptInstructions: manifest.promptInstructions } : {}),
     capabilities,

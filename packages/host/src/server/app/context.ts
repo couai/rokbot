@@ -4,6 +4,7 @@ import type { FetchLike } from '../../kernel/providers/types.js';
 import type { RokBotMcpServer } from '../../mcp/server.js';
 import type { getPluginEngine } from '../../plugins/engine.js';
 import type { PluginProxyRegistry } from '../../plugins/proxy-registry.js';
+import type { PluginTriggerEngine } from '../../plugins/triggers.js';
 import type { RateLimiter } from '../../util/rate-limit.js';
 import type { AdminDeps, LocalDeps } from '../route-deps.js';
 import type { VncProxy } from '../vnc.js';
@@ -26,6 +27,7 @@ export interface HttpServices extends RouteServices {
   readonly port: number;
   readonly vnc: VncProxy;
   readonly mcp: RokBotMcpServer;
+  readonly pluginTriggers: PluginTriggerEngine;
   readonly pluginProxyRegistry: PluginProxyRegistry<PluginProxyContext>;
 }
 

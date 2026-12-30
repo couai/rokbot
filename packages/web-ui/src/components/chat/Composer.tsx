@@ -43,6 +43,11 @@ import {
   isDesktopFocusEnvironment,
 } from '@/lib/desktop-focus';
 import { EMOJI_CATALOG } from '@/lib/reactions';
+import {
+  clearClientSuggestionsCache,
+  getClientSuggestionsCache,
+  setClientSuggestionsCache,
+} from '@/lib/suggestions-cache';
 import { extractDroppedFiles, hasDraggedFiles, markFileDropHandled } from '@/lib/file-drop';
 import { generateNonce, useChatStore } from '@/stores/chat-store';
 import { TeachRecorderPanel } from './TeachRecorderPanel';
@@ -802,6 +807,7 @@ export const Composer: React.FC<ComposerProps> = ({
   // Load suggestions on chat open / settled message / quote change, honoring persisted dismiss timestamp per (hostId, agentId)
   const quoteSignature = draft.quote ? `${draft.quote.entryId}|${draft.quote.excerpt}` : '';
   const suggestionFetchKey = `${agent.id}|${settledEntrySignature}|${quoteSignature}|${lang}`;
+  const clientCacheKey = `${hostId ?? 'default'}|${suggestionFetchKey}`;
   const quotePayload = useMemo(
     () => (draft.quote ? [{ id: draft.quote.entryId, text: draft.quote.excerpt }] : undefined),
     [draft.quote?.entryId, draft.quote?.excerpt],
@@ -809,7 +815,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const fetchSuggestions = useCallback(
     (
-      opts: { background?: boolean; refresh?: boolean; excludeSuggestions?: string[] },
+      opts: { background?: boolean; refresh?: boolean; allowStale?: boolean; excludeSuggestions?: string[] },
       cancelledRef: { current: boolean },
     ) => {
       if (!opts.refresh && inFlightSuggestionKeyRef.current === suggestionFetchKey) {
@@ -818,6 +824,8 @@ export const Composer: React.FC<ComposerProps> = ({
       const reqSeq = ++suggestionsReqSeqRef.current;
       const targetAgentId = agent.id;
       const activeKey = suggestionFetchKey;
+      const activeCacheKey = clientCacheKey;
+      const canAllowStale = Boolean(opts.allowStale && !opts.refresh && !quotePayload?.length);
       inFlightSuggestionKeyRef.current = activeKey;
       if (opts.refresh) {
         setSuggestionsRefreshing(true);
@@ -830,6 +838,7 @@ export const Composer: React.FC<ComposerProps> = ({
           ...(lastEntryId ? { lastEntryId } : {}),
           locale: lang,
           ...(quotePayload ? { quotes: quotePayload } : {}),
+          ...(canAllowStale ? { allowStale: true } : {}),
           ...(opts.refresh ? { refresh: true } : {}),
           ...(opts.excludeSuggestions && opts.excludeSuggestions.length > 0
             ? { excludeSuggestions: opts.excludeSuggestions }
@@ -853,8 +862,42 @@ export const Composer: React.FC<ComposerProps> = ({
           }
           const chips = buildSuggestionChips(res, getRecentSentSet(targetAgentId));
           setSuggestions(chips);
+          if (!res.stale && res.source === 'model') {
+            setClientSuggestionsCache(activeCacheKey, res);
+          }
           if (opts.refresh) setRemovedSuggestionTexts([]);
           if (chips.length > 0) setSuggestionsSuppressed(false);
+          if (res.stale && res.refreshing) {
+            setSuggestionsRefreshing(true);
+            void api
+              .getSuggestions({
+                agentId: targetAgentId,
+                ...(lastEntryId ? { lastEntryId } : {}),
+                locale: lang,
+              })
+              .then((fresh) => {
+                if (
+                  cancelledRef.current ||
+                  suggestionsReqSeqRef.current !== reqSeq ||
+                  currentAgentRef.current !== targetAgentId
+                ) {
+                  return;
+                }
+                if (fresh.agentId && fresh.agentId !== targetAgentId) return;
+                suggestionsSourceRef.current = fresh.source ?? '';
+                setCompletionCandidates(Array.isArray(fresh.completionCandidates) ? fresh.completionCandidates : []);
+                if (fresh.source === 'model') {
+                  setClientSuggestionsCache(activeCacheKey, fresh);
+                }
+                setSuggestions(buildSuggestionChips(fresh, getRecentSentSet(targetAgentId)));
+              })
+              .catch(() => undefined)
+              .finally(() => {
+                if (!cancelledRef.current && suggestionsReqSeqRef.current === reqSeq) {
+                  setSuggestionsRefreshing(false);
+                }
+              });
+          }
         })
         .catch(() => {
           if (!cancelledRef.current && suggestionsReqSeqRef.current === reqSeq && !opts.background && !opts.refresh) {
@@ -871,18 +914,35 @@ export const Composer: React.FC<ComposerProps> = ({
           }
         });
     },
-    [agent.id, lastEntryId, lang, quotePayload, setSuggestionsDisplayStyle, suggestionFetchKey],
+    [agent.id, clientCacheKey, lastEntryId, lang, quotePayload, setSuggestionsDisplayStyle, suggestionFetchKey],
   );
 
-  // Clear stale suggestions immediately when switching Bot
+  // Clear stale suggestions immediately when switching Bot (and restore client cache if exact key matches)
   useEffect(() => {
-    setSuggestions([]);
-    setCompletionCandidates([]);
+    const cached = getClientSuggestionsCache(clientCacheKey);
+    if (cached && cached.agentId === agent.id) {
+      setSuggestions(buildSuggestionChips(cached, getRecentSentSet(agent.id)));
+      setCompletionCandidates(Array.isArray(cached.completionCandidates) ? cached.completionCandidates : []);
+      suggestionsSourceRef.current = cached.source ?? 'model';
+    } else {
+      setSuggestions([]);
+      setCompletionCandidates([]);
+      suggestionsSourceRef.current = '';
+    }
     setRemovedSuggestionTexts([]);
     setFilledUndoState(null);
     setActiveSuggestionIndex(-1);
-    suggestionsSourceRef.current = '';
-  }, [agent.id]);
+  }, [agent.id, clientCacheKey]);
+
+  // Clear inline completion & client suggestion caches immediately when suggestion prompts/settings change
+  useEffect(() => {
+    const onSettingsChanged = () => {
+      inlineCompletionCache.clear();
+      clearClientSuggestionsCache();
+    };
+    window.addEventListener('rokbot:suggestions-settings-changed', onSettingsChanged);
+    return () => window.removeEventListener('rokbot:suggestions-settings-changed', onSettingsChanged);
+  }, []);
 
   useEffect(() => {
     setSuggestionsSuppressed(false);
@@ -896,12 +956,20 @@ export const Composer: React.FC<ComposerProps> = ({
 
     if (lastEntryStreaming) return;
 
+    const cached = getClientSuggestionsCache(clientCacheKey);
+    if (cached && cached.agentId === agent.id && !quoteSignature) {
+      setSuggestions(buildSuggestionChips(cached, getRecentSentSet(agent.id)));
+      setCompletionCandidates(Array.isArray(cached.completionCandidates) ? cached.completionCandidates : []);
+      suggestionsSourceRef.current = cached.source ?? 'model';
+      return;
+    }
+
     const cancelledRef = { current: false };
-    fetchSuggestions({ background: stillDismissed }, cancelledRef);
+    fetchSuggestions({ background: stillDismissed, allowStale: !quoteSignature }, cancelledRef);
     return () => {
       cancelledRef.current = true;
     };
-  }, [agent.id, hostId, settledEntrySignature, quoteSignature, lastEntryTs, lastEntryStreaming, fetchSuggestions]);
+  }, [agent.id, clientCacheKey, hostId, settledEntrySignature, quoteSignature, lastEntryTs, lastEntryStreaming, fetchSuggestions]);
 
   // Refresh suggestions after a Bot turn finishes (with full payload, never wiping with 202)
   useEffect(() => {
@@ -1731,7 +1799,7 @@ export const Composer: React.FC<ComposerProps> = ({
       mentionCandidates.length === 0 &&
       slashCandidates.length === 0 &&
       emojiCandidates.length === 0 &&
-      ((draft.text.trim().length === 0 && suggestionsShimmerVisible && activeSuggestions.length === 0) ||
+      ((draft.text.trim().length === 0 && suggestionsRefreshing && activeSuggestions.length === 0) ||
         localMatchedSuggestions.length > 0));
 
   const fillSuggestionIntoDraft = useCallback(

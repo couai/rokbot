@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getPluginEngine } from '../../plugins/engine.js';
 import { handlePluginRoutes } from '../../plugins/routes.js';
-import { badRequest, HttpError, isHttpsRequest, notFound, resolveAllowedCorsOrigin, sendJson } from '../../util/http.js';
+import { badRequest, forbidden, HttpError, isHttpsRequest, notFound, resolveAllowedCorsOrigin, sendJson } from '../../util/http.js';
 import { handleAdminApi } from '../admin-routes.js';
 import { handlePublicFederationIncoming } from '../federation.js';
 import { handlePublicMigrationInbox } from '../migrate.js';
@@ -10,7 +10,13 @@ import { handleAuthRoutes, optionalDeviceAuth } from './auth.js';
 import type { HttpContext, HttpServices, RequestContext } from './context.js';
 import { handleDeviceRoutes } from './device-routes.js';
 import { handleInviteRoutes } from './invites.js';
-import { serveAvatar, serveTicketedMedia } from './media.js';
+import {
+  serveAvatar,
+  serveStreamTicket,
+  serveTicketedMedia,
+  serveVoiceMemoStream,
+  verifyMemoStreamTicket,
+} from './media.js';
 import { handleOAuthCallback } from './oauth-callback.js';
 import { handlePublicShares } from './shared-content.js';
 import { handleAdminUi, resolveWebDistDir, serveWebUi } from './static-assets.js';
@@ -104,6 +110,7 @@ export async function handleRequest(http: HttpContext, req: IncomingMessage, res
         bus: services.bus,
         router: services.router,
         kernel: services.kernel,
+        acpRegistry: services.kernel.acpRegistry,
         modelOAuth: services.modelOAuth,
         oauthQuota: services.oauthQuota,
         providerPlugins: services.providerPlugins,
@@ -224,6 +231,40 @@ export async function handleRequest(http: HttpContext, req: IncomingMessage, res
       const streamTicket = url.searchParams.get('ticket');
       if (streamTicket) {
         await serveTicketedMedia(ctx, streamTicket);
+        return;
+      }
+    }
+
+    if (pathname === '/local/voice/memo/stream' && (method === 'GET' || method === 'HEAD')) {
+      const memoTicket = url.searchParams.get('ticket');
+      if (memoTicket) {
+        if (req.headers['sec-fetch-site'] === 'cross-site') {
+          throw forbidden('cross-site media access forbidden');
+        }
+        const agentId = url.searchParams.get('agentId') ?? '';
+        const entryId = url.searchParams.get('entryId') ?? '';
+        const expStr = url.searchParams.get('exp') ?? '0';
+        if (!verifyMemoStreamTicket(services.db, agentId, entryId, expStr, memoTicket)) {
+          throw forbidden('invalid or expired voice memo stream ticket');
+        }
+        await serveVoiceMemoStream(req, res, {
+          agentId,
+          entryId,
+          kernel: services.kernel,
+          db: services.db,
+          attachments: services.attachments,
+        });
+        return;
+      }
+    }
+
+    if (
+      (pathname === '/local/audio/speech/stream' || pathname === '/local/voice/replay/stream') &&
+      (method === 'GET' || method === 'HEAD')
+    ) {
+      const streamTicket = url.searchParams.get('ticket');
+      if (streamTicket) {
+        await serveStreamTicket(req, res, services.voice, streamTicket);
         return;
       }
     }

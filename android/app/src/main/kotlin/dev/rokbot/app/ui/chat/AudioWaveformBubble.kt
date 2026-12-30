@@ -440,6 +440,12 @@ fun VoiceMemoPellet(
     )
 }
 
+private data class BubbleStreamSpec(
+    val uri: Uri,
+    val headers: Map<String, String>,
+    val isLive: Boolean
+)
+
 @Composable
 fun AudioWaveformBubble(
     ref: AttachmentRef,
@@ -464,6 +470,7 @@ fun AudioWaveformBubble(
     val hasAudioSource = !ref.resolvedPath.isNullOrBlank()
     val isSynthesizing = !hasAudioSource && ref.resolvedAudioStatus == "synthesizing"
     val isSynthesisFailed = !hasAudioSource && ref.resolvedAudioStatus == "failed"
+    val hasLiveStream = !hasAudioSource && isSynthesizing && !ref.resolvedLiveStreamUrl.isNullOrBlank()
     val stableBubbleKey = remember(entryId, ref.resolvedName, transcript) {
         entryId?.takeIf { it.isNotBlank() } ?: transcript?.take(64) ?: ref.resolvedName
     }
@@ -482,9 +489,10 @@ fun AudioWaveformBubble(
         if (explicit > 0L) explicit else estimateSpokenDurationMs(transcript)
     }
 
-    var streamSpec by remember(ref.resolvedPath, transcript) { mutableStateOf<Pair<Uri, Map<String, String>>?>(null) }
-    var loading by remember(ref.resolvedPath, transcript) { mutableStateOf(false) }
-    var loadError by remember(ref.resolvedPath, transcript) { mutableStateOf<String?>(null) }
+    var streamSpec by remember(stableBubbleKey) { mutableStateOf<BubbleStreamSpec?>(null) }
+    var loading by remember(stableBubbleKey) { mutableStateOf(false) }
+    var loadError by remember(stableBubbleKey) { mutableStateOf<String?>(null) }
+    var retriedFinalizedAfterLiveError by remember(stableBubbleKey) { mutableStateOf(false) }
     var waitingForSynthesis by remember(stableBubbleKey) { mutableStateOf(false) }
     var sawSynthesizing by remember(stableBubbleKey) { mutableStateOf(isSynthesizing) }
     var suppressedAutoPlay by remember(stableBubbleKey) { mutableStateOf(false) }
@@ -492,11 +500,17 @@ fun AudioWaveformBubble(
     var autoExpandedForFailure by remember(stableBubbleKey) { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(false) }
     var positionMs by remember { mutableLongStateOf(0L) }
-    var durationMs by remember(ref.resolvedPath, estimatedFallbackMs) {
+    var durationMs by remember(stableBubbleKey) {
         mutableLongStateOf(estimatedFallbackMs.coerceAtLeast(0L))
     }
     var speed by remember { mutableFloatStateOf(1f) }
     var playerInstance by remember { mutableStateOf<ExoPlayer?>(null) }
+    LaunchedEffect(estimatedFallbackMs) {
+        val playerDur = playerInstance?.duration ?: 0L
+        if (estimatedFallbackMs > 0L && playerDur <= 0L && (durationMs <= 0L || (!isPlaying && streamSpec?.isLive != true))) {
+            durationMs = estimatedFallbackMs
+        }
+    }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
     var inlineTranscriptOpen by remember { mutableStateOf(false) }
@@ -569,6 +583,8 @@ fun AudioWaveformBubble(
     val latestPlayerInstance by rememberUpdatedState(playerInstance)
     val latestLoading by rememberUpdatedState(loading)
     val latestIsSynthesizing by rememberUpdatedState(isSynthesizing)
+    val latestHasLiveStream by rememberUpdatedState(hasLiveStream)
+    val latestStreamSpec by rememberUpdatedState(streamSpec)
     val latestIsSynthesisFailed by rememberUpdatedState(isSynthesisFailed)
     val latestWaitingForSynthesis by rememberUpdatedState(waitingForSynthesis)
     val latestRef by rememberUpdatedState(ref)
@@ -577,6 +593,7 @@ fun AudioWaveformBubble(
         val targetEntryId = entryId?.takeIf { it.isNotBlank() } ?: return
         loadError = null
         suppressedAutoPlay = false
+        retriedFinalizedAfterLiveError = false
         waitingForSynthesis = true
         AudioBubbleCoordinator.activate(memoKey)
         scope.launch {
@@ -590,11 +607,35 @@ fun AudioWaveformBubble(
         }
     }
 
-    suspend fun loadOrSynthesizeAudio() {
-        if (latestIsSynthesizing) {
+    suspend fun loadOrSynthesizeAudio(forceFinalized: Boolean = false) {
+        if (latestIsSynthesizing && !forceFinalized) {
+            val liveUrl = latestRef.resolvedLiveStreamUrl
+            if (liveUrl.isNullOrBlank()) {
+                loadError = null
+                waitingForSynthesis = true
+                AudioBubbleCoordinator.activate(memoKey)
+                return
+            }
+            loading = true
             loadError = null
-            waitingForSynthesis = true
-            AudioBubbleCoordinator.activate(memoKey)
+            try {
+                val spec = withContext(Dispatchers.IO) {
+                    repository.api.resolveAuthenticatedStreamSpec(liveUrl)
+                }
+                if (spec == null) {
+                    waitingForSynthesis = true
+                } else {
+                    streamSpec = BubbleStreamSpec(
+                        uri = Uri.parse(spec.url),
+                        headers = spec.headers,
+                        isLive = true
+                    )
+                }
+            } catch (e: Throwable) {
+                loadError = e.message?.takeIf { it.isNotBlank() } ?: if (isZh) "语音播放失败" else "Playback failed"
+            } finally {
+                loading = false
+            }
             return
         }
         if (latestIsSynthesisFailed) {
@@ -609,8 +650,10 @@ fun AudioWaveformBubble(
         loading = true
         loadError = null
         try {
-            val resolved = if (!latestRef.resolvedPath.isNullOrBlank()) {
-                resolvePlaybackSpec(context, latestRef, agentId, repository)
+            val resolved: BubbleStreamSpec? = if (!latestRef.resolvedPath.isNullOrBlank()) {
+                resolvePlaybackSpec(context, latestRef, agentId, repository)?.let { pair ->
+                    BubbleStreamSpec(pair.first, pair.second, isLive = false)
+                }
             } else {
                 val txt = transcript?.trim().orEmpty()
                 if (txt.isEmpty()) null
@@ -629,7 +672,7 @@ fun AudioWaveformBubble(
                                 writeBytes(bytes)
                             }
                         }
-                        Uri.fromFile(cachedFile) to emptyMap()
+                        BubbleStreamSpec(Uri.fromFile(cachedFile), emptyMap(), isLive = false)
                     }
                 }
             }
@@ -648,7 +691,7 @@ fun AudioWaveformBubble(
     fun startOrResumePlayback() {
         endDispatchedForPlay = false
         AudioBubbleCoordinator.activate(memoKey)
-        if (latestIsSynthesizing) {
+        if (latestIsSynthesizing && !latestHasLiveStream) {
             loadError = null
             waitingForSynthesis = true
             return
@@ -683,6 +726,17 @@ fun AudioWaveformBubble(
         val effectiveDur = (latestPlayerInstance?.duration?.takeIf { it > 0L } ?: durationMs).coerceAtLeast(0L)
         if (effectiveDur > 0L) {
             positionMs = (clamped * effectiveDur).toLong().coerceIn(0L, effectiveDur)
+        }
+        if (latestStreamSpec?.isLive == true) {
+            if (!latestRef.resolvedPath.isNullOrBlank()) {
+                pendingSeekFractionRef.value = clamped
+                streamSpec = null
+                AudioBubbleCoordinator.activate(memoKey)
+                scope.launch { loadOrSynthesizeAudio(forceFinalized = true) }
+            } else {
+                pendingSeekBeforeReady = clamped
+            }
+            return
         }
         if (latestIsSynthesizing) {
             pendingSeekBeforeReady = clamped
@@ -738,9 +792,23 @@ fun AudioWaveformBubble(
         }
     }
 
-    LaunchedEffect(hasAudioSource, ref.resolvedPath, isSynthesizing, isSynthesisFailed, waitingForSynthesis) {
+    LaunchedEffect(
+        hasAudioSource,
+        ref.resolvedPath,
+        isSynthesizing,
+        hasLiveStream,
+        ref.resolvedLiveStreamUrl,
+        isSynthesisFailed,
+        waitingForSynthesis
+    ) {
         if (isSynthesizing) {
             sawSynthesizing = true
+            if (hasLiveStream && !isUser && streamSpec == null && !loading && !suppressedAutoPlay && AudioBubbleCoordinator.claimAutoPlayIfIdle(memoKey)) {
+                loadOrSynthesizeAudio()
+                if (streamSpec == null) {
+                    AudioBubbleCoordinator.pauseActive(memoKey)
+                }
+            }
             return@LaunchedEffect
         }
         if (isSynthesisFailed) {
@@ -749,6 +817,24 @@ fun AudioWaveformBubble(
             return@LaunchedEffect
         }
         if (!hasAudioSource) return@LaunchedEffect
+
+        if (streamSpec?.isLive == true) {
+            sawSynthesizing = false
+            suppressedAutoPlay = false
+            waitingForSynthesis = false
+            if (isPlaying) {
+                return@LaunchedEffect
+            }
+            streamSpec = null
+            val queuedSeek = pendingSeekBeforeReady
+            if (queuedSeek != null) {
+                pendingSeekFractionRef.value = queuedSeek
+                pendingSeekBeforeReady = null
+                AudioBubbleCoordinator.activate(memoKey)
+                loadOrSynthesizeAudio(forceFinalized = true)
+            }
+            return@LaunchedEffect
+        }
 
         val wasSynthesizing = sawSynthesizing
         sawSynthesizing = false
@@ -773,7 +859,7 @@ fun AudioWaveformBubble(
                 AudioBubbleCoordinator.activate(memoKey)
             }
             try {
-                loadOrSynthesizeAudio()
+                loadOrSynthesizeAudio(forceFinalized = true)
                 if (streamSpec == null) {
                     AudioBubbleCoordinator.pauseActive(memoKey)
                 }
@@ -812,7 +898,12 @@ fun AudioWaveformBubble(
             onDispose {}
         } else {
             AudioBubbleCoordinator.activate(memoKey)
-            val player = createStreamingExoPlayer(context, spec.first, spec.second).apply {
+            val player = createStreamingExoPlayer(
+                context = context,
+                uri = spec.uri,
+                headers = spec.headers,
+                useCache = !spec.isLive
+            ).apply {
                 setPlaybackSpeed(speed)
                 playWhenReady = true
             }
@@ -846,13 +937,22 @@ fun AudioWaveformBubble(
                             endDispatchedForPlay = true
                             AudioBubbleCoordinator.onPlaybackEnded(memoKey)
                         }
+                        if (spec.isLive) {
+                            streamSpec = null
+                        }
                     }
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
                     isPlaying = false
                     pendingSeekFractionRef.value = null
-                    loadError = error.message ?: "Playback error"
+                    if (spec.isLive && !latestRef.resolvedPath.isNullOrBlank() && !retriedFinalizedAfterLiveError) {
+                        retriedFinalizedAfterLiveError = true
+                        streamSpec = null
+                        scope.launch { loadOrSynthesizeAudio(forceFinalized = true) }
+                    } else {
+                        loadError = error.message ?: "Playback error"
+                    }
                 }
             }
             player.addListener(listener)
@@ -941,7 +1041,7 @@ fun AudioWaveformBubble(
                                 suppressedAutoPlay = true
                                 waitingForSynthesis = false
                                 AudioBubbleCoordinator.pauseActive(memoKey)
-                            } else if (isSynthesizing) {
+                            } else if (isSynthesizing && !hasLiveStream) {
                                 loadError = null
                                 suppressedAutoPlay = false
                                 waitingForSynthesis = true
@@ -980,6 +1080,7 @@ fun AudioWaveformBubble(
                 val scrubActivatePx = with(density) { 6.dp.toPx() }
                 val verticalFailPx = with(density) { 10.dp.toPx() }
                 val tapTravelPx = with(density) { 10.dp.toPx() }
+                val showSynthesizingPlaceholder = isSynthesizing && !isPlaying && positionMs <= 0L
 
                 Box(
                     modifier = Modifier
@@ -1043,7 +1144,7 @@ fun AudioWaveformBubble(
                 ) {
                     val activeBarColor = colors.textPrimary
                     val inactiveBarColor = colors.textPrimary.copy(alpha = 0.35f)
-                    val synthBarAlpha = if (isSynthesizing) {
+                    val synthBarAlpha = if (showSynthesizingPlaceholder) {
                         val pulseTransition = rememberInfiniteTransition(label = "voice_synth_pulse")
                         val alpha by pulseTransition.animateFloat(
                             initialValue = 0.28f,
@@ -1085,7 +1186,7 @@ fun AudioWaveformBubble(
                                         val x = i * step
                                         val y = (totalH - barH) * 0.5f
                                         val barFrac = (i + 0.5f) / bars.size.toFloat()
-                                        val color = if (isSynthesizing) {
+                                        val color = if (showSynthesizingPlaceholder) {
                                             colors.textPrimary.copy(alpha = synthBarAlpha)
                                         } else if (barFrac <= displayProgress) {
                                             activeBarColor
@@ -1107,9 +1208,10 @@ fun AudioWaveformBubble(
                 // Vertical VoiceMemoSpeedStack: 38.dp borderless quaternaryFill chip + 1.dp gap + footnote-1sp tertiary countdown
                 val remainingMs = if (durationMs > 0L) (durationMs - displayPosMs).coerceAtLeast(0L) else 0L
                 val timeLabel = when {
-                    isSynthesizing -> tr("合成中…", "Generating…")
+                    showSynthesizingPlaceholder -> tr("合成中…", "Generating…")
                     isSynthesisFailed -> "--:--"
-                    else -> formatDurationSeconds(remainingMs)
+                    durationMs > 0L -> formatDurationSeconds(remainingMs)
+                    else -> formatDurationSeconds(displayPosMs)
                 }
                 val speedHighlighted = speed > 1f
                 val speedBg by animateColorAsState(
@@ -1152,9 +1254,9 @@ fun AudioWaveformBubble(
                     Text(
                         text = timeLabel,
                         color = sand.textTertiary,
-                        fontSize = if (isSynthesizing) 10.5.sp else 12.sp,
+                        fontSize = if (showSynthesizingPlaceholder) 10.5.sp else 12.sp,
                         fontWeight = FontWeight.Normal,
-                        style = if (isSynthesizing) TextStyle.Default else TextStyle(fontFeatureSettings = "tnum"),
+                        style = if (showSynthesizingPlaceholder) TextStyle.Default else TextStyle(fontFeatureSettings = "tnum"),
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Clip

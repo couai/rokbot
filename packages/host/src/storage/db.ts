@@ -19,9 +19,6 @@ export * from './db-types.js';
 export {
   DEFAULT_HOST_SETTINGS,
   USER_SCOPED_SETTING_KEYS,
-  normalizeExecutionMode,
-  normalizeAgentExecutionMode,
-  resolveEffectiveExecutionMode,
   isLocalToolPermission,
   isValidMachinePermissionKey,
   sanitizeLocalToolPermissionMap,

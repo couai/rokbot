@@ -50,7 +50,9 @@ export interface ActiveAgentCall {
   startedAt: number;
   ws: WebSocket;
   voice: NormalizedVoicePreference;
+  liveTurns?: VoiceCallTurnRecord[];
   sidecar?: VoiceSidecarState;
+  onDisplaced?: () => void;
   onTransferred?: (toAgentId: string) => void;
   onEndRequested?: (params: { reason?: string; farewell?: string }) => void;
   onMainThreadNotice?: (notice: {

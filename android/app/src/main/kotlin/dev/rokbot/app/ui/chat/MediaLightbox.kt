@@ -1458,7 +1458,7 @@ fun MediaLightboxDialog(
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Normal,
                             textAlign = TextAlign.Center,
-                            maxLines = 2,
+                            maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(start = 24.dp, end = 24.dp, bottom = 10.dp)
                         )

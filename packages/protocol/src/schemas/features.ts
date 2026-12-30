@@ -307,6 +307,7 @@ export const AutomationSummarySchema = z.object({
   triggerDescription: z.string().optional(),
   eventTrigger: z.record(z.string(), z.unknown()).optional(),
   deliveryTarget: z.string().optional(),
+  unattendedPolicy: z.enum(['ask', 'allow-read-only', 'allow-all', 'skip']).optional(),
   lastRunAt: z.number().nullable().optional(),
   nextRunAt: z.number().nullable().optional(),
   lastRunAtMs: z.number().nullable().optional(),
@@ -516,8 +517,19 @@ export const VoiceReplayResponseSchema = z.object({
   mimeType: z.string(),
   source: z.enum(['cache', 'tts']).optional(),
   durationMs: z.number().nonnegative().optional(),
+  streamUrl: z.string().optional(),
 }).passthrough();
 export type VoiceReplayResponse = z.infer<typeof VoiceReplayResponseSchema>;
+
+export const AudioStreamTicketResponseSchema = z.object({
+  ok: z.boolean().optional(),
+  streamUrl: z.string().min(1),
+  mimeType: z.string().optional(),
+  source: z.enum(['cache', 'tts']).optional(),
+  durationMs: z.number().nonnegative().optional(),
+  expiresAtMs: z.number().nonnegative().optional(),
+}).passthrough();
+export type AudioStreamTicketResponse = z.infer<typeof AudioStreamTicketResponseSchema>;
 
 export const VoiceCallRecordSchema = z.object({
   id: z.string().min(1),
@@ -793,6 +805,12 @@ export const SuggestionsSettingsSchema = z.object({
   learningEnabled: z.boolean(),
   localCompletionEnabled: z.boolean(),
   displayStyle: SuggestionsDisplayStyleSchema.optional(),
+  aiPrompt: z.string().optional(),
+  completionPrompt: z.string().optional(),
+  tenantAiPrompt: z.string().optional(),
+  tenantCompletionPrompt: z.string().optional(),
+  effectiveAiPrompt: z.string().optional(),
+  effectiveCompletionPrompt: z.string().optional(),
   quickPhrases: z.array(QuickPhraseSchema),
   updatedAt: z.string().nullable(),
 });
@@ -818,6 +836,8 @@ export const SuggestionsResponseSchema = z.object({
   items: z.array(SuggestionItemSchema),
   source: z.string(),
   cached: z.boolean(),
+  stale: z.boolean().optional(),
+  refreshing: z.boolean().optional(),
   lang: z.string(),
   agentId: z.string(),
   requestId: z.string(),
@@ -843,6 +863,7 @@ export const SuggestionsRequestSchema = z.object({
   locale: z.string().optional(),
   requestId: z.string().optional(),
   prefetch: z.boolean().optional(),
+  allowStale: z.boolean().optional(),
   refresh: z.boolean().optional(),
   force: z.boolean().optional(),
   excludeSuggestions: z.array(z.string()).optional(),

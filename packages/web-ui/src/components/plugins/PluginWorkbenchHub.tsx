@@ -13,6 +13,7 @@ import {
 import { RokBotSelect } from '@/components/common/RokBotSelect';
 import { bi, type Lang } from '@/lib/i18n';
 import { selectEffectiveTheme, useSessionStore } from '@/stores/session-store';
+import { useRosterStore } from '@/stores/roster-store';
 import { useUiStore } from '@/stores/ui-store';
 import { getDesktopBridge, isMacDesktopFrameless, isWindowsDesktopOverlay } from '@/transport/desktop-bridge';
 import {
@@ -23,6 +24,7 @@ import {
   type PluginWorkbenchTabItem,
 } from '@/transport';
 import { resolvePluginPanelUrl, usePluginRuntime } from './PluginSlotRenderer';
+import { usePluginIframeBridge } from './usePluginIframeBridge';
 
 function tI18n(text: I18nText | string | undefined, lang: Lang): string {
   if (!text) return '';
@@ -127,6 +129,7 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
   reloadNonce,
 }) => {
   const openSettings = useUiStore((s) => s.openSettings);
+  const selectedAgentId = useRosterStore((s) => s.selectedAgentId);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const lastLoadedTargetRef = useRef<string>('');
   const [resolvedUrl, setResolvedUrl] = useState<string>('');
@@ -138,6 +141,14 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
   langRef.current = lang;
 
   const pluginId = tab.pluginId;
+  usePluginIframeBridge({
+    iframeRef,
+    pluginId,
+    agentId: selectedAgentId,
+    theme: effectiveTheme,
+    lang,
+    enabled: Boolean(pluginId && resolvedUrl),
+  });
   const basePath = getTabBasePath(tab);
   const queryKey = useMemo(() => JSON.stringify(query ?? null), [query]);
   const targetKey = `${pluginId}|${basePath}|${machineId ?? ''}|${conversationId ?? ''}|${projectId ?? ''}|${subPath ?? ''}|${queryKey}|${navNonce ?? 0}|${reloadNonce}`;

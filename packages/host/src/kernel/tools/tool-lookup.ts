@@ -4,9 +4,9 @@ import { HOST_LOCAL_COMPUTER_ID } from '../../box/host-cua-driver.js';
 import { getHostGuiCapabilityRevision } from '../../box/host-os-drivers.js';
 import { disambiguateToolName, isValidToolFunctionName, sanitizeConnectorToolName } from '../../connectors/tool-names.js';
 import { getPluginEngine } from '../../plugins/engine.js';
+import { hasEnabledAcpAgentsForCaller } from '../acp/registry.js';
 import { observeToolPolicyRevision, prepareToolCallerLookup } from '../../storage/tool-policy-revision.js';
 import { COMPUTER_DRIVER_TOOL_NAME, COMPUTER_DRIVER_TOOL_SPEC, NATIVE_COMPUTER_TOOLS } from '../computer-tools.js';
-import { hasFileOnlyWorkspace } from '../engine/deferred-tools.js';
 import { isOasisAvailable } from '../oasis-browser.js';
 import { isCallUserPermitted } from '../proactive.js';
 import { snapshotToolCatalog } from '../providers/canonical-json.js';
@@ -21,6 +21,7 @@ import { DEMO_ONLY_TOOL_NAMES, type ToolRunnerAccess } from './types.js';
 type LookupOptions = { conversationAgentId?: string; userId?: string; modelSupportsVision?: boolean; proactiveTurn?: boolean };
 
 const OASIS_TOOL_NAMES = new Set(['oasis_browse', 'oasis_act', 'oasis_print_pdf', 'oasis_render_png']);
+const ACP_TOOL_NAMES = new Set(['acp_list_agents', 'acp_run', 'acp_send', 'acp_status', 'acp_cancel']);
 
 function listingCapabilities(
   runner: ToolRunnerAccess, agentId: string, opts?: LookupOptions, caller = prepareToolCallerLookup(runner.db.db),
@@ -36,6 +37,7 @@ function listingCapabilities(
     hasDriver: computerEnabled && relay.hasCapability('trycua-driver', targetUserId, targetRole),
     excludeDemo: process.env.ROKBOT_DEMO_LLM === '0' || runner.getHooks().isDemoLlmMode?.() === false,
     oasisEnabled: isOasisAvailable(),
+    acpEnabled: hasEnabledAcpAgentsForCaller(runner.db, { role: targetRole, agentId }),
   } as const;
 }
 
@@ -96,7 +98,7 @@ export function getToolsForAgent(runner: ToolRunnerAccess, agentId: string, opts
 function resolveToolListing(
   runner: ToolRunnerAccess, agentId: string, opts: LookupOptions | undefined, live: ReturnType<typeof listingCapabilities>,
 ): ToolSpec[] {
-  const { targetUserId, targetRole, computerEnabled, hasDriver, excludeDemo, oasisEnabled } = live;
+  const { targetUserId, targetRole, computerEnabled, hasDriver, excludeDemo, oasisEnabled, acpEnabled } = live;
   const convId = opts?.conversationAgentId ?? agentId;
   const convForCallCheck = runner.db.getAgentRecord(convId);
   const boxAgentId = convId !== agentId && Boolean(convForCallCheck?.isGroup) ? agentId : convId;
@@ -126,6 +128,7 @@ function resolveToolListing(
     .filter((s) => !(!caps.hasGui && BOX_GUI_TOOLS.has(s.name)))
     .filter((s) => !(!caps.hasVnc && BOX_VNC_TOOLS.has(s.name)))
     .filter((s) => oasisEnabled || !OASIS_TOOL_NAMES.has(s.name))
+    .filter((s) => acpEnabled || !ACP_TOOL_NAMES.has(s.name))
     .filter((s) => s.name !== 'CallUser' || allowCallUser)
     .filter((s) => botPerms?.tools[s.name] !== 'deny')
     .filter((s) => {
@@ -222,7 +225,12 @@ function resolveToolListing(
     const exposedName = isValidToolFunctionName(tool.name)
       ? tool.name
       : sanitizeConnectorToolName(tool.name);
-    if (botPerms?.tools[exposedName] === 'deny' || botPerms?.tools[tool.name] === 'deny') {
+    const explicitToolPerm =
+      botPerms?.tools[exposedName] ??
+      botPerms?.tools[`plugin:${pluginId}__${tool.name}`] ??
+      botPerms?.tools[tool.name];
+    const effectivePerm = explicitToolPerm ?? botPerms?.connectors[`plugin:${pluginId}`];
+    if (effectivePerm === 'deny') {
       continue;
     }
     if (!seen.has(exposedName)) {
@@ -240,13 +248,25 @@ function resolveToolListing(
     }
   }
 
-  // Single-mode file work has ordinary subagents and no command surface.
-  // Don't advertise sticky dispatch or Host diagnostics as substitutes. Keep
-  // explicit grants and external tools, and use the same listing for search.
-  if (caps.boxMode === 'host' && convForCallCheck?.id === agentId && !convForCallCheck.isGroup &&
-      targetUserId && hasFileOnlyWorkspace(specs) && runner.getHooks().getExecutionMode?.(agentId, targetUserId) === 'single') {
-    return specs.filter(t => (t.name !== 'DispatchWorkerTask' && t.name !== 'HostSystemInfo') ||
-      (t.source && t.source !== 'builtin') || botPerms?.tools[t.name] != null);
+  // Desktop-hosted plugins registered over CuaRelay (strictly owner-scoped)
+  const desktopPluginTools = runner.cuaRelay?.listOnlinePluginTools(targetUserId, targetRole) ?? [];
+  for (const dt of desktopPluginTools) {
+    const pluginScopeId = `plugin:${dt.pluginId}`;
+    const explicitToolPerm =
+      botPerms?.tools[dt.namespacedName] ??
+      botPerms?.tools[`${pluginScopeId}__${dt.name}`] ??
+      botPerms?.tools[dt.name];
+    const effectivePerm = explicitToolPerm ?? botPerms?.connectors[pluginScopeId];
+    if (effectivePerm === 'deny') continue;
+    if (!seen.has(dt.namespacedName)) {
+      specs.push({
+        name: dt.namespacedName,
+        description: `[desktop:${dt.computerLabel ?? dt.computerId} / plugin:${dt.pluginId}] ${dt.description || dt.name}`,
+        parameters: dt.inputSchema ?? { type: 'object', properties: {} },
+        source: 'plugin',
+      });
+      seen.add(dt.namespacedName);
+    }
   }
   return specs;
 }
@@ -261,6 +281,13 @@ type CachedListing = {
 // Each scope may also hold a full external schema catalog. Limit retention
 // independently of the number of bots, callers, or historical conversations.
 export const TOOL_LOOKUP_CACHE_LIMIT = 8;
+
+const immutableCatalogByCopy = new WeakMap<readonly ToolSpec[], readonly ToolSpec[]>();
+
+/** Resolve the immutable cached catalog reference backing a slice returned by `ToolLookupCache.get()`. */
+export function unwrapImmutableToolCatalog(tools: readonly ToolSpec[]): readonly ToolSpec[] {
+  return immutableCatalogByCopy.get(tools) ?? tools;
+}
 
 /** One current catalog per caller/conversation/vision scope, owned by one host. */
 export class ToolLookupCache {
@@ -293,14 +320,14 @@ export class ToolLookupCache {
       this.readRevision(), runner.boxManager.getPublicConfig(), getHostGuiCapabilityRevision(),
       process.env.DISPLAY, process.env.WAYLAND_DISPLAY, process.env.ROKBOT_DEFERRED_TOOLS,
       runner.connectors?.pluginRegistry.getRevision(), triggers?.hasRegisteredEvents(),
+      runner.cuaRelay?.getPluginToolsRevision(),
     ]);
     if (this.policyRevision !== policyRevision) {
       this.entries.clear();
       this.policyRevision = policyRevision;
     }
-    // The cached value is the full permitted catalog. Static default sets are
-    // partitioned afterwards. Only live activation varies per conversation.
-    const revision = JSON.stringify([live, activated && [...activated].sort()]);
+    // `resolveToolListing` depends only on live capabilities (`live`), never on conversation `activated` overrides.
+    const revision = JSON.stringify(live);
     let entry = this.entries.get(scope);
     if (entry?.revision !== revision) {
       const tools = snapshotToolCatalog(resolveToolListing(runner, agentId, opts, live));
@@ -310,6 +337,8 @@ export class ToolLookupCache {
     this.entries.set(scope, entry);
     if (this.entries.size > TOOL_LOOKUP_CACHE_LIMIT) this.entries.delete(this.entries.keys().next().value!);
     // Workers can append and reorder their own tool list after ToolSearch.
-    return entry.tools.slice();
+    const copy = entry.tools.slice();
+    immutableCatalogByCopy.set(copy, entry.tools);
+    return copy;
   }
 }

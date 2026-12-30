@@ -368,6 +368,12 @@ private enum TrailingComposerMode: Equatable {
     case dictation
 }
 
+struct FullscreenVideoPresentation: Identifiable {
+    let id = UUID()
+    let att: AttachmentRef
+    let agentId: String
+}
+
 @MainActor
 @Observable
 private final class ChatPresentationState {
@@ -390,6 +396,7 @@ private final class ChatPresentationState {
     var isOpeningVNC = false
     var showContextSheet = false
     var lightboxSession: LightboxSessionState? = nil
+    var fullscreenVideo: FullscreenVideoPresentation? = nil
     var exchangePeerAgentId: IdentifiableString? = nil
     var showMicDeniedAlert = false
     var fullScreenReaderEntry: TranscriptEntry? = nil
@@ -410,7 +417,10 @@ private final class ChatUIState {
     var isPinnedToBottom: Bool = true
     var forceScrollTrigger: Int = 0
     var overlayEntryId: String? = nil
+    var overlayTarget: ChatLongPressTarget? = nil
+    var overlaySourceFrame: CGRect? = nil
     var liftedHiddenEntryId: String? = nil
+    var liftedHiddenTargetKey: String? = nil
     var pasteboardHasImages: Bool = false
     var autoJumpedUnreadId: String? = nil
     var userScrolledSinceOpen: Bool = false
@@ -544,9 +554,13 @@ private final class TranscriptRowActionHandler {
 
     func longPress(entryId: String) {
         guard let c = controller else { return }
+        let target = ChatLongPressTarget.text(entryId: entryId)
         c.ui.holdOverlayDragPoint = nil
-        c.ui.liftedHiddenEntryId = entryId
+        c.ui.overlaySourceFrame = c.ui.rowFrameRegistry.frames[entryId]
+        c.ui.liftedHiddenEntryId = nil
+        c.ui.liftedHiddenTargetKey = target.targetKey
         withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
+            c.ui.overlayTarget = target
             c.ui.overlayEntryId = entryId
         }
     }
@@ -612,8 +626,8 @@ private final class TranscriptRowActionHandler {
         Task { await c.openComputerVNC(interactive: true) }
     }
 
-    func openImage(entryId: String, attachment: AttachmentRef, tappedImage: UIImage) {
-        controller?.openImageLightbox(entryId: entryId, attachment: attachment, tappedImage: tappedImage)
+    func openImage(entryId: String, attachment: AttachmentRef, tappedImage: UIImage, cardAttachments: [AttachmentRef]? = nil) {
+        controller?.openImageLightbox(entryId: entryId, attachment: attachment, tappedImage: tappedImage, cardAttachments: cardAttachments)
     }
 
     func copyUrlToast() {
@@ -1185,6 +1199,7 @@ private final class ChatScreenController {
     func buildRenderItems(from entries: [TranscriptEntry]) -> [TranscriptRenderItem] {
         var out: [TranscriptRenderItem] = []
         var seenCuaCallIds = Set<String>()
+        var lastMergedImageTs: Double? = nil
         var i = 0
         while i < entries.count {
             let current = entries[i]
@@ -1192,6 +1207,7 @@ private final class ChatScreenController {
                 let mediaAtts = cuaAttachments(for: current, seenCallIds: &seenCuaCallIds)
                 if !mediaAtts.isEmpty {
                     out.append(.cuaMedia(id: "cua-\(current.id)", entry: current, attachments: mediaAtts))
+                    lastMergedImageTs = nil
                 }
                 i += 1
             } else if current.kind == "approval", current.approval?.status == .pending {
@@ -1205,9 +1221,17 @@ private final class ChatScreenController {
                 } else {
                     out.append(.single(current))
                 }
+                lastMergedImageTs = nil
                 i = j
             } else {
-                out.append(.single(current))
+                if case .single(let prev) = out.last,
+                   TranscriptNormaliser.canMergeImageEntries(prev, current, lastTimestampMs: lastMergedImageTs ?? prev.timestampMs) {
+                    out[out.count - 1] = .single(TranscriptNormaliser.mergedImageEntry(prev, appending: current))
+                    lastMergedImageTs = current.timestampMs
+                } else {
+                    out.append(.single(current))
+                    lastMergedImageTs = TranscriptNormaliser.isMergeableImageEntry(current) ? current.timestampMs : nil
+                }
                 i += 1
             }
         }
@@ -1224,8 +1248,12 @@ private final class ChatScreenController {
         if let form = entry.form {
             return form.prompt
         }
+        let captions = entry.attachments.compactMap { $0.caption?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         if !entry.attachments.isEmpty && (entry.content ?? "").isEmpty {
-            return entry.attachments.map(\.name).joined(separator: " ")
+            return (captions + entry.attachments.map(\.name)).joined(separator: "\n")
+        }
+        if !captions.isEmpty {
+            return ([entry.content ?? ""] + captions).joined(separator: "\n")
         }
         return entry.content ?? ""
     }
@@ -1302,7 +1330,7 @@ private final class ChatScreenController {
         for item in renderItems {
             switch item {
             case .single(let e):
-                if e.id == entryId { return e.id }
+                if e.id == entryId || e.mergedEntryIds?.contains(entryId) == true { return e.id }
             case .cuaMedia(let id, let e, _):
                 if e.id == entryId { return id }
             case .approvalStack(_, let list):
@@ -1477,17 +1505,18 @@ private final class ChatScreenController {
         var collected: [LightboxImageItem] = []
         var initialIdx = 0
         for att in scopeAtts {
-            let itemId = "\(entryId):\(att.id)"
+            let itemId = "\(att.sourceEntryId ?? entryId):\(att.id)"
             let isTapped = (att.id == attachment.id)
             if isTapped {
                 initialIdx = collected.count
             }
+            let captionText = att.caption?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             collected.append(
                 LightboxImageItem(
                     id: itemId,
-                    entryId: entryId,
+                    entryId: att.sourceEntryId ?? entryId,
                     attachment: att,
-                    displayName: LightboxImageItem.cleanDisplayName(from: att.name),
+                    displayName: captionText.isEmpty ? LightboxImageItem.cleanDisplayName(from: att.name) : captionText,
                     initialImage: isTapped
                         ? tappedImage
                         : ChatAttachmentImageCache.shared.bestImage(agentId: agentId, attachment: att)
@@ -2261,6 +2290,16 @@ private struct ChatSecondaryPresentationsHostView: View {
                 )
                 .presentationBackground(.clear)
             }
+            .fullScreenCover(item: $presentations.fullscreenVideo) { videoItem in
+                FullscreenVideoPlayerView(
+                    att: videoItem.att,
+                    agentId: videoItem.agentId,
+                    http: session.http,
+                    initialSpec: nil,
+                    onDismiss: { presentations.fullscreenVideo = nil }
+                )
+                .presentationBackground(.clear)
+            }
     }
 }
 
@@ -2557,12 +2596,15 @@ private struct ChatTranscriptScrollView: View {
                                 ui.timestampPeekOffset = nextOffset
                             }
                         },
-                        onLongPress: { entryId, frame in
-                            ui.rowFrameRegistry.frames[entryId] = frame
+                        onLongPress: { target, frame in
+                            ui.rowFrameRegistry.frames[target.entryId] = frame
+                            ui.overlaySourceFrame = frame
                             ui.holdOverlayDragPoint = nil
-                            ui.liftedHiddenEntryId = entryId
+                            ui.liftedHiddenEntryId = nil
+                            ui.liftedHiddenTargetKey = target.targetKey
                             withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
-                                ui.overlayEntryId = entryId
+                                ui.overlayTarget = target
+                                ui.overlayEntryId = target.entryId
                             }
                         },
                         onHoldDragChanged: { pt in
@@ -2805,10 +2847,13 @@ private struct ChatCuaMediaRowView: View {
                 AttachmentBubbleList(
                     attachments: cuaAtts,
                     agentId: controller.agentId,
+                    entryId: cuaEntry.id,
                     isUser: false,
+                    isMediaOnlyEntry: true,
                     http: controller.session.http,
                     palette: p,
                     gestureCoordinator: ui.gestureCoordinator,
+                    liftedHiddenTargetKey: ui.liftedHiddenTargetKey,
                     onMediaDragActive: { active in
                         ui.isMediaDragActive = active
                     },
@@ -2904,6 +2949,7 @@ private struct ChatSingleTranscriptRowView: View {
             http: controller.session.http,
             myReactorId: vm.myReactorId,
             isHighlighted: ui.highlightedEntryId == entry.id,
+            liftedHiddenTargetKey: ui.liftedHiddenTargetKey,
             actions: controller.rowActions
         )
     }
@@ -3974,13 +4020,15 @@ private struct ChatTaskProgressCardView: View {
 
 private struct ChatMessageOverlayHostView: View {
     let controller: ChatScreenController
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        let ui = controller.ui
         let vm = controller.vm
+        let ui = controller.ui
         let presentations = controller.presentations
         let session = controller.session
-        if let id = ui.overlayEntryId, let entry = vm.entry(withId: id) {
+        if let overlayTarget = ui.overlayTarget ?? ui.overlayEntryId.map({ ChatLongPressTarget.text(entryId: $0) }),
+           let entry = vm.entry(withId: overlayTarget.entryId) {
             let text = entry.content?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let deletable = TranscriptNormaliser.isDeletable(entry)
             let isUser = entry.role == "user" || entry.kind == "user-attachment"
@@ -3992,113 +4040,385 @@ private struct ChatMessageOverlayHostView: View {
             let quotedEntry = entry.replyTo.flatMap { vm.entry(withId: $0) }
             let knownBots = session.home.agents.filter { !$0.isHiddenFromSidebar }
 
-            MessageActionOverlay(
-                entry: entry,
-                myReactorId: vm.myReactorId,
-                actions: MessageOverlayActions(
-                    canReply: deletable && !failed && !pending,
-                    canMarkUnread: entry.localSendStatus == nil,
-                    canBranchThread: entry.localSendStatus == nil && deletable && controller.agent?.isGroup != true,
-                    canCopy: !text.isEmpty,
-                    canSelectText: !text.isEmpty,
-                    canOpenFullScreen: !text.isEmpty,
-                    canReadAloud: !isUser && !text.isEmpty,
-                    canEdit: isUser && !text.isEmpty && entry.localSendStatus == nil,
-                    canRegenerate: !isUser && entry.localSendStatus == nil && deletable,
-                    canResend: failed,
-                    canCancelSend: failed || pending,
-                    canSelect: deletable && !failed && !pending,
-                    canDelete: deletable && !failed && !pending,
-                    canReact: entry.localSendStatus == nil,
-                    onReact: { emoji in Task { await vm.toggleReaction(entryId: entry.id, emoji: emoji) } },
-                    onReply: {
-                        vm.quoteEntry(entry)
-                        ui.composerFocused = true
-                    },
-                    onMarkUnread: {
-                        Task { await vm.markAsUnread(from: entry) }
-                    },
-                    onBranchThread: {
-                        Task {
-                            if let branched = await vm.branchConversation(toEntryId: entry.id) {
-                                session.openAgent(branched.id)
-                            }
-                        }
-                    },
-                    onCopy: {
-                        UIPasteboard.general.string = entry.content ?? ""
-                        session.showToast(L10n.t("已复制", "Copied"))
-                    },
-                    onSelectText: {
-                        presentations.selectTextContent = entry.content ?? ""
-                    },
-                    onOpenFullScreen: {
-                        presentations.fullScreenReaderEntry = entry
-                    },
-                    onReadAloud: { Task { await vm.readAloud(entry.content ?? "") } },
-                    onEdit: {
-                        ui.editingEntry = entry
-                        vm.composerText = entry.content ?? ""
-                        ui.composerFocused = true
-                    },
-                    onRegenerate: {
-                        Task { _ = await vm.regenerateMessage(entryId: entry.id) }
-                    },
-                    onResend: { Task { await vm.retryFailedEntry(entry) } },
-                    onCancelSend: { Task { await vm.cancelFailedEntry(entry) } },
-                    onSelect: { vm.enterMultiSelect(initialId: entry.id) },
-                    onDelete: {
-                        presentations.singleDeleteCandidate = entry
-                    }
-                ),
-                sourceFrame: ui.rowFrameRegistry.frames[entry.id],
-                holdDragLocation: ui.holdOverlayDragPoint,
-                holdEndedNonce: ui.holdOverlayEndedNonce,
-                onDismiss: {
-                    ui.holdOverlayDragPoint = nil
-                    ui.overlayEntryId = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                        if ui.overlayEntryId == nil {
-                            ui.liftedHiddenEntryId = nil
-                        }
+            let dismissOverlay = {
+                ui.holdOverlayDragPoint = nil
+                ui.overlayTarget = nil
+                ui.overlayEntryId = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    if ui.overlayEntryId == nil && ui.overlayTarget == nil {
+                        ui.liftedHiddenEntryId = nil
+                        ui.liftedHiddenTargetKey = nil
                     }
                 }
-            ) {
-                TranscriptRowView(
-                    data: TranscriptRowPayload(
-                        entry: entry,
-                        agent: controller.agent,
-                        authorAgent: speakerAgent,
-                        quotedEntry: quotedEntry,
-                        knownBots: knownBots,
-                        knownBotsHash: ChatScreenController.computeKnownBotsHash(knownBots),
-                        globalStyle: session.globalAvatarStyle,
-                        isGroup: isGroup,
-                        isFirstInRun: true,
-                        isLastInRun: true,
-                        showGroupAuthor: isGroup && entry.role != "user",
-                        toolResult: entry.toolCallId.flatMap { vm.toolResultsByCallId[$0] },
-                        pendingApprovalsCount: 0,
-                        isResolvingApproval: false,
-                        approvalError: nil,
-                        isMultiSelect: false,
-                        isSelected: false,
-                        timestampPeekOffset: 0,
-                        findQuery: "",
-                        isActiveFindEntry: false,
-                        activeFindOccurrence: 0,
-                        animateEntrance: false,
-                        vm: vm,
-                        http: session.http,
-                        myReactorId: vm.myReactorId,
-                        isHighlighted: false,
-                        actions: .noop
-                    )
-                )
-                .allowsHitTesting(false)
             }
-            .transition(.opacity)
-            .zIndex(50)
+
+            if case .media(_, let mediaAtt, let isMediaOnly) = overlayTarget {
+                let isVideo = attachmentKindResolved(mediaAtt) == "video"
+                let mediaLabel = mediaAtt.name
+                let mediaQuotePrefix = isVideo ? L10n.t("[视频]", "[Video]") : L10n.t("[图片]", "[Image]")
+
+                MessageActionOverlay(
+                    entry: entry,
+                    myReactorId: vm.myReactorId,
+                    actions: MessageOverlayActions(
+                        canViewImage: !isVideo,
+                        canPlayVideo: isVideo,
+                        canCopyImage: !isVideo,
+                        canSaveMedia: true,
+                        canShareMedia: true,
+                        canReply: deletable && !failed && !pending,
+                        canMarkUnread: false,
+                        canBranchThread: false,
+                        canCopy: false,
+                        canSelectText: false,
+                        canOpenFullScreen: false,
+                        canReadAloud: false,
+                        canEdit: false,
+                        canRegenerate: false,
+                        canResend: false,
+                        canCancelSend: false,
+                        canSelect: deletable && !failed && !pending,
+                        canDelete: isMediaOnly && deletable && !failed && !pending,
+                        canReact: isMediaOnly && entry.localSendStatus == nil,
+                        onViewImage: {
+                            Task {
+                                let loaded = await loadLightboxAttachmentImage(att: mediaAtt, agentId: controller.agentId, http: session.http)
+                                if let img = loaded ?? ChatAttachmentImageCache.shared.bestImage(agentId: controller.agentId, attachment: mediaAtt) {
+                                    let mergedCardAtts: [AttachmentRef] = {
+                                        for item in controller.buildRenderItems(from: vm.visibleEntries) {
+                                            if case .single(let e) = item,
+                                               e.id == entry.id || e.mergedEntryIds?.contains(entry.id) == true {
+                                                return e.attachments
+                                            }
+                                        }
+                                        return entry.attachments
+                                    }()
+                                    controller.openImageLightbox(entryId: entry.id, attachment: mediaAtt, tappedImage: img, cardAttachments: mergedCardAtts)
+                                }
+                            }
+                        },
+                        onPlayVideo: {
+                            presentations.fullscreenVideo = FullscreenVideoPresentation(att: mediaAtt, agentId: controller.agentId)
+                        },
+                        onCopyImage: {
+                            Task {
+                                if let img = await loadLightboxAttachmentImage(att: mediaAtt, agentId: controller.agentId, http: session.http)
+                                    ?? ChatAttachmentImageCache.shared.bestImage(agentId: controller.agentId, attachment: mediaAtt) {
+                                    UIPasteboard.general.image = img
+                                    RokBotHaptics.confirm()
+                                    session.showToast(L10n.t("已复制图片", "Image copied"))
+                                } else {
+                                    RokBotHaptics.reject()
+                                    session.showToast(L10n.t("复制图片失败", "Failed to copy image"))
+                                }
+                            }
+                        },
+                        onSaveMedia: {
+                            Task {
+                                if isVideo {
+                                    guard let spec = await resolveAttachmentStreamRequest(att: mediaAtt, agentId: controller.agentId, http: session.http, download: true) else {
+                                        session.showToast(L10n.t("无法下载视频", "Unable to download video"))
+                                        return
+                                    }
+                                    var req = URLRequest(url: spec.url)
+                                    spec.headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
+                                    guard let (data, _) = try? await URLSession.shared.data(for: req), !data.isEmpty else {
+                                        session.showToast(L10n.t("保存失败", "Failed to save"))
+                                        return
+                                    }
+                                    let safeName = mediaAtt.name.replacingOccurrences(of: "/", with: "_")
+                                    let dest = FileManager.default.temporaryDirectory.appendingPathComponent("vid_\(abs((mediaAtt.path ?? safeName).hashValue))_\(safeName)")
+                                    try? data.write(to: dest)
+                                    let auth = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+                                    guard auth == .authorized || auth == .limited else {
+                                        session.showToast(L10n.t("请允许访问相册", "Photos permission required"))
+                                        return
+                                    }
+                                    do {
+                                        try await PHPhotoLibrary.shared().performChanges {
+                                            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: dest)
+                                        }
+                                        RokBotHaptics.confirm()
+                                        session.showToast(L10n.t("已保存到相册", "Saved to Photos"))
+                                    } catch {
+                                        RokBotHaptics.reject()
+                                        session.showToast(L10n.t("保存失败", "Failed to save"))
+                                    }
+                                } else {
+                                    guard let img = await loadLightboxAttachmentImage(att: mediaAtt, agentId: controller.agentId, http: session.http)
+                                        ?? ChatAttachmentImageCache.shared.bestImage(agentId: controller.agentId, attachment: mediaAtt) else {
+                                        session.showToast(L10n.t("保存失败", "Failed to save"))
+                                        return
+                                    }
+                                    let auth = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+                                    guard auth == .authorized || auth == .limited else {
+                                        session.showToast(L10n.t("请允许访问相册", "Photos permission required"))
+                                        return
+                                    }
+                                    do {
+                                        try await PHPhotoLibrary.shared().performChanges {
+                                            PHAssetChangeRequest.creationRequestForAsset(from: img)
+                                        }
+                                        RokBotHaptics.confirm()
+                                        session.showToast(L10n.t("已保存到相册", "Saved to Photos"))
+                                    } catch {
+                                        RokBotHaptics.reject()
+                                        session.showToast(L10n.t("保存失败", "Failed to save"))
+                                    }
+                                }
+                            }
+                        },
+                        onShareMedia: {
+                            Task {
+                                var items: [Any] = []
+                                if isVideo {
+                                    if let spec = await resolveAttachmentStreamRequest(att: mediaAtt, agentId: controller.agentId, http: session.http, download: true) {
+                                        var req = URLRequest(url: spec.url)
+                                        spec.headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
+                                        if let (data, _) = try? await URLSession.shared.data(for: req), !data.isEmpty {
+                                            let safeName = mediaAtt.name.replacingOccurrences(of: "/", with: "_")
+                                            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("share_\(abs((mediaAtt.path ?? safeName).hashValue))_\(safeName)")
+                                            try? data.write(to: dest)
+                                            items.append(dest)
+                                        }
+                                    }
+                                } else if let img = await loadLightboxAttachmentImage(att: mediaAtt, agentId: controller.agentId, http: session.http)
+                                    ?? ChatAttachmentImageCache.shared.bestImage(agentId: controller.agentId, attachment: mediaAtt) {
+                                    items.append(img)
+                                }
+                                guard !items.isEmpty else {
+                                    session.showToast(L10n.t("无法准备分享内容", "Unable to share"))
+                                    return
+                                }
+                                let av = UIActivityViewController(activityItems: items, applicationActivities: nil)
+                                if let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene,
+                                   let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController {
+                                    var top = root
+                                    while let presented = top.presentedViewController { top = presented }
+                                    top.present(av, animated: true)
+                                }
+                            }
+                        },
+                        onReact: { emoji in Task { await vm.toggleReaction(entryId: entry.id, emoji: emoji) } },
+                        onReply: {
+                            vm.quote = DraftQuote(entryId: entry.id, excerpt: "\(mediaQuotePrefix) \(mediaLabel)")
+                            ui.composerFocused = true
+                        },
+                        onMarkUnread: {},
+                        onBranchThread: {},
+                        onCopy: {},
+                        onSelectText: {},
+                        onOpenFullScreen: {},
+                        onReadAloud: {},
+                        onEdit: {},
+                        onRegenerate: {},
+                        onResend: {},
+                        onCancelSend: {},
+                        onSelect: { vm.enterMultiSelect(initialId: entry.id) },
+                        onDelete: {
+                            presentations.singleDeleteCandidate = entry
+                        }
+                    ),
+                    sourceFrame: ui.overlaySourceFrame ?? ui.rowFrameRegistry.frames[entry.id],
+                    holdDragLocation: ui.holdOverlayDragPoint,
+                    holdEndedNonce: ui.holdOverlayEndedNonce,
+                    onDismiss: dismissOverlay
+                ) {
+                    Group {
+                        if isVideo {
+                            let cacheKey = "\(controller.agentId)|\(mediaAtt.path ?? mediaAtt.id)|\(mediaAtt.name)"
+                            let thumb = VideoThumbnailCache.shared.memoryImage(for: cacheKey)
+                            let ratio: CGFloat = {
+                                if let w = mediaAtt.width, let h = mediaAtt.height, w > 0, h > 0 {
+                                    return min(1.85, max(0.55, CGFloat(w) / CGFloat(h)))
+                                }
+                                if let known = VideoThumbnailCache.shared.aspectRatio(for: cacheKey), known > 0 {
+                                    return min(1.85, max(0.55, known))
+                                }
+                                return 16.0 / 9.0
+                            }()
+                            VideoPosterCardBody(
+                                thumbnail: thumb,
+                                durationSeconds: mediaAtt.durationMs.map { $0 / 1000.0 },
+                                aspectRatio: ratio,
+                                palette: RokBotPalette.forScheme(scheme)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        } else {
+                            RemoteAttachmentImage(
+                                att: mediaAtt,
+                                agentId: controller.agentId,
+                                http: session.http,
+                                palette: RokBotPalette.forScheme(scheme),
+                                onOpenImage: { _ in }
+                            )
+                        }
+                    }
+                    .allowsHitTesting(false)
+                }
+                .transition(.opacity)
+                .zIndex(50)
+            } else if case .caption(_, let captionText) = overlayTarget {
+                MessageActionOverlay(
+                    entry: entry,
+                    myReactorId: vm.myReactorId,
+                    actions: MessageOverlayActions(
+                        canReply: deletable && !failed && !pending,
+                        canMarkUnread: false,
+                        canBranchThread: false,
+                        canCopy: !captionText.isEmpty,
+                        canSelectText: !captionText.isEmpty,
+                        canOpenFullScreen: false,
+                        canReadAloud: !isUser && !captionText.isEmpty,
+                        canEdit: false,
+                        canRegenerate: false,
+                        canResend: false,
+                        canCancelSend: false,
+                        canSelect: deletable && !failed && !pending,
+                        canDelete: deletable && !failed && !pending,
+                        canReact: entry.localSendStatus == nil,
+                        onReact: { emoji in Task { await vm.toggleReaction(entryId: entry.id, emoji: emoji) } },
+                        onReply: {
+                            vm.quote = DraftQuote(entryId: entry.id, excerpt: String(captionText.prefix(140)))
+                            ui.composerFocused = true
+                        },
+                        onMarkUnread: {},
+                        onBranchThread: {},
+                        onCopy: {
+                            UIPasteboard.general.string = captionText
+                            session.showToast(L10n.t("已复制", "Copied"))
+                        },
+                        onSelectText: {
+                            presentations.selectTextContent = captionText
+                        },
+                        onOpenFullScreen: {},
+                        onReadAloud: { Task { await vm.readAloud(captionText) } },
+                        onEdit: {},
+                        onRegenerate: {},
+                        onResend: {},
+                        onCancelSend: {},
+                        onSelect: { vm.enterMultiSelect(initialId: entry.id) },
+                        onDelete: {
+                            presentations.singleDeleteCandidate = entry
+                        }
+                    ),
+                    sourceFrame: ui.overlaySourceFrame ?? ui.rowFrameRegistry.frames[entry.id],
+                    holdDragLocation: ui.holdOverlayDragPoint,
+                    holdEndedNonce: ui.holdOverlayEndedNonce,
+                    onDismiss: dismissOverlay
+                ) {
+                    MediaCaptionBelowView(
+                        text: captionText,
+                        entryId: entry.id,
+                        isUser: isUser,
+                        palette: RokBotPalette.forScheme(scheme)
+                    )
+                    .allowsHitTesting(false)
+                }
+                .transition(.opacity)
+                .zIndex(50)
+            } else {
+                MessageActionOverlay(
+                    entry: entry,
+                    myReactorId: vm.myReactorId,
+                    actions: MessageOverlayActions(
+                        canReply: deletable && !failed && !pending,
+                        canMarkUnread: entry.localSendStatus == nil,
+                        canBranchThread: entry.localSendStatus == nil && deletable && controller.agent?.isGroup != true,
+                        canCopy: !text.isEmpty,
+                        canSelectText: !text.isEmpty,
+                        canOpenFullScreen: !text.isEmpty,
+                        canReadAloud: !isUser && !text.isEmpty,
+                        canEdit: isUser && !text.isEmpty && entry.localSendStatus == nil,
+                        canRegenerate: !isUser && entry.localSendStatus == nil && deletable,
+                        canResend: failed,
+                        canCancelSend: failed || pending,
+                        canSelect: deletable && !failed && !pending,
+                        canDelete: deletable && !failed && !pending,
+                        canReact: entry.localSendStatus == nil,
+                        onReact: { emoji in Task { await vm.toggleReaction(entryId: entry.id, emoji: emoji) } },
+                        onReply: {
+                            vm.quoteEntry(entry)
+                            ui.composerFocused = true
+                        },
+                        onMarkUnread: {
+                            Task { await vm.markAsUnread(from: entry) }
+                        },
+                        onBranchThread: {
+                            Task {
+                                if let branched = await vm.branchConversation(toEntryId: entry.id) {
+                                    session.openAgent(branched.id)
+                                }
+                            }
+                        },
+                        onCopy: {
+                            UIPasteboard.general.string = entry.content ?? ""
+                            session.showToast(L10n.t("已复制", "Copied"))
+                        },
+                        onSelectText: {
+                            presentations.selectTextContent = entry.content ?? ""
+                        },
+                        onOpenFullScreen: {
+                            presentations.fullScreenReaderEntry = entry
+                        },
+                        onReadAloud: { Task { await vm.readAloud(entry.content ?? "") } },
+                        onEdit: {
+                            ui.editingEntry = entry
+                            vm.composerText = entry.content ?? ""
+                            ui.composerFocused = true
+                        },
+                        onRegenerate: {
+                            Task { _ = await vm.regenerateMessage(entryId: entry.id) }
+                        },
+                        onResend: { Task { await vm.retryFailedEntry(entry) } },
+                        onCancelSend: { Task { await vm.cancelFailedEntry(entry) } },
+                        onSelect: { vm.enterMultiSelect(initialId: entry.id) },
+                        onDelete: {
+                            presentations.singleDeleteCandidate = entry
+                        }
+                    ),
+                    sourceFrame: ui.overlaySourceFrame ?? ui.rowFrameRegistry.frames[entry.id],
+                    holdDragLocation: ui.holdOverlayDragPoint,
+                    holdEndedNonce: ui.holdOverlayEndedNonce,
+                    onDismiss: dismissOverlay
+                ) {
+                    TranscriptRowView(
+                        data: TranscriptRowPayload(
+                            entry: entry,
+                            agent: controller.agent,
+                            authorAgent: speakerAgent,
+                            quotedEntry: quotedEntry,
+                            knownBots: knownBots,
+                            knownBotsHash: ChatScreenController.computeKnownBotsHash(knownBots),
+                            globalStyle: session.globalAvatarStyle,
+                            isGroup: isGroup,
+                            isFirstInRun: true,
+                            isLastInRun: true,
+                            showGroupAuthor: isGroup && entry.role != "user",
+                            toolResult: entry.toolCallId.flatMap { vm.toolResultsByCallId[$0] },
+                            pendingApprovalsCount: 0,
+                            isResolvingApproval: false,
+                            approvalError: nil,
+                            isMultiSelect: false,
+                            isSelected: false,
+                            timestampPeekOffset: 0,
+                            findQuery: "",
+                            isActiveFindEntry: false,
+                            activeFindOccurrence: 0,
+                            animateEntrance: false,
+                            vm: vm,
+                            http: session.http,
+                            myReactorId: vm.myReactorId,
+                            isHighlighted: false,
+                            hideMediaInPreview: true,
+                            actions: .noop
+                        )
+                    )
+                    .allowsHitTesting(false)
+                }
+                .transition(.opacity)
+                .zIndex(50)
+            }
         }
     }
 }
@@ -7140,6 +7460,8 @@ private final class TranscriptRowPayload: @unchecked Sendable {
     let http: RokBotHTTPClient
     let myReactorId: String
     let isHighlighted: Bool
+    let liftedHiddenTargetKey: String?
+    let hideMediaInPreview: Bool
     let actions: TranscriptRowActionHandler
 
     init(
@@ -7171,6 +7493,8 @@ private final class TranscriptRowPayload: @unchecked Sendable {
         http: RokBotHTTPClient,
         myReactorId: String,
         isHighlighted: Bool,
+        liftedHiddenTargetKey: String? = nil,
+        hideMediaInPreview: Bool = false,
         actions: TranscriptRowActionHandler
     ) {
         self.entry = entry
@@ -7203,6 +7527,8 @@ private final class TranscriptRowPayload: @unchecked Sendable {
         self.http = http
         self.myReactorId = myReactorId
         self.isHighlighted = isHighlighted
+        self.liftedHiddenTargetKey = liftedHiddenTargetKey
+        self.hideMediaInPreview = hideMediaInPreview
         self.actions = actions
     }
 }
@@ -7283,6 +7609,8 @@ private struct TranscriptRowView: View, Equatable {
             && lhs.data.animateEntrance == rhs.data.animateEntrance
             && lhs.data.myReactorId == rhs.data.myReactorId
             && lhs.data.isHighlighted == rhs.data.isHighlighted
+            && lhs.data.liftedHiddenTargetKey == rhs.data.liftedHiddenTargetKey
+            && lhs.data.hideMediaInPreview == rhs.data.hideMediaInPreview
             && entryEquals(lhs.data.entry, rhs.data.entry)
             && agentsEqual(lhs.data, rhs.data)
             && optEntriesEqual(lhs.data, rhs.data)
@@ -7588,6 +7916,10 @@ private struct TranscriptRowContentView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
             case "user-attachment":
+                let allUserImagesOrVideos = entry.attachments.allSatisfy {
+                    let k = attachmentKindResolved($0)
+                    return k == "image" || k == "video"
+                }
                 HStack {
                     Spacer(minLength: 44)
                     AttachmentBubbleList(
@@ -7596,13 +7928,15 @@ private struct TranscriptRowContentView: View {
                         entryId: entry.id,
                         isUser: true,
                         isVoiceMemoMessage: entry.voiceMemo,
+                        isMediaOnlyEntry: allUserImagesOrVideos && !entry.voiceMemo,
                         http: http,
                         palette: p,
                         fallbackTranscript: entry.voiceMemo ? entry.content : nil,
                         onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil,
                         gestureCoordinator: gestureCoordinator,
+                        liftedHiddenTargetKey: data.liftedHiddenTargetKey,
                         onMediaDragActive: { active in actions.mediaDragActive(active) },
-                        onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
+                        onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img, cardAttachments: entry.attachments) }
                     )
                 }
             default:
@@ -7815,6 +8149,10 @@ private struct TranscriptRowContentView: View {
         let mdAccent = botTint.enabled ? botTint.strong : p.blueAccent
         let imageAtts = entry.attachments.filter { attachmentKindResolved($0) == "image" }
         let nonImageAtts = entry.attachments.filter { attachmentKindResolved($0) != "image" }
+        let nonVideoAtts = nonImageAtts.filter { attachmentKindResolved($0) != "video" }
+        let hasTextBubble = entry.voiceMemo || !text.isEmpty
+        let textTargetKey = "text:\(entry.id)"
+        let isTextHidden = data.liftedHiddenTargetKey == textTargetKey
 
         if isUser {
             HStack {
@@ -7827,6 +8165,7 @@ private struct TranscriptRowContentView: View {
                     if entry.voiceMemo {
                         let audioAtt = nonImageAtts.first(where: { attachmentKindResolved($0) == "audio" })
                         let otherAtts = nonImageAtts.filter { attachmentKindResolved($0) != "audio" }
+                        let otherFiltered = data.hideMediaInPreview ? otherAtts.filter { attachmentKindResolved($0) != "video" } : otherAtts
                         VoiceMemoPellet(
                             att: audioAtt,
                             agentId: vm.agentId,
@@ -7837,29 +8176,38 @@ private struct TranscriptRowContentView: View {
                             fallbackTranscript: text,
                             onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil
                         )
-                        if !otherAtts.isEmpty {
+                        if !otherFiltered.isEmpty {
                             AttachmentBubbleList(
-                                attachments: otherAtts,
+                                attachments: otherFiltered,
                                 agentId: vm.agentId,
+                                entryId: entry.id,
                                 isUser: true,
                                 isVoiceMemoMessage: false,
+                                isMediaOnlyEntry: !hasTextBubble,
                                 http: http,
                                 palette: p,
                                 onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil,
+                                gestureCoordinator: gestureCoordinator,
+                                liftedHiddenTargetKey: data.liftedHiddenTargetKey,
                                 onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
                             )
                         }
                     } else {
-                        if !nonImageAtts.isEmpty {
+                        let shownNonImageAtts = data.hideMediaInPreview ? nonVideoAtts : nonImageAtts
+                        if !shownNonImageAtts.isEmpty {
                             AttachmentBubbleList(
-                                attachments: nonImageAtts,
+                                attachments: shownNonImageAtts,
                                 agentId: vm.agentId,
+                                entryId: entry.id,
                                 isUser: true,
                                 isVoiceMemoMessage: false,
+                                isMediaOnlyEntry: !hasTextBubble,
                                 http: http,
                                 palette: p,
                                 fallbackTranscript: nil,
                                 onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil,
+                                gestureCoordinator: gestureCoordinator,
+                                liftedHiddenTargetKey: data.liftedHiddenTargetKey,
                                 onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
                             )
                         }
@@ -7870,18 +8218,32 @@ private struct TranscriptRowContentView: View {
                                 .padding(.vertical, 10)
                                 .background(userBg)
                                 .clipShape(userBubbleShape)
+                                .background {
+                                    if let gestureCoordinator, isMessageLike, !data.hideMediaInPreview {
+                                        ChatLongPressTargetAnchorView(
+                                            coordinator: gestureCoordinator,
+                                            target: .text(entryId: entry.id),
+                                            priority: 0
+                                        )
+                                    }
+                                }
+                                .opacity(isTextHidden ? 0 : 1)
                         }
                     }
 
-                    if !imageAtts.isEmpty {
+                    if !data.hideMediaInPreview && !imageAtts.isEmpty {
                         AttachmentBubbleList(
                             attachments: imageAtts,
                             agentId: vm.agentId,
+                            entryId: entry.id,
                             isUser: true,
+                            isMediaOnlyEntry: !hasTextBubble,
                             http: http,
                             palette: p,
+                            gestureCoordinator: gestureCoordinator,
+                            liftedHiddenTargetKey: data.liftedHiddenTargetKey,
                             onMediaDragActive: { active in actions.mediaDragActive(active) },
-                            onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
+                            onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img, cardAttachments: imageAtts) }
                         )
                         .padding(.top, text.isEmpty ? 0 : 2)
                     }
@@ -7948,6 +8310,7 @@ private struct TranscriptRowContentView: View {
                     if entry.voiceMemo {
                         let audioAtt = nonImageAtts.first(where: { attachmentKindResolved($0) == "audio" })
                         let otherAtts = nonImageAtts.filter { attachmentKindResolved($0) != "audio" }
+                        let otherFiltered = data.hideMediaInPreview ? otherAtts.filter { attachmentKindResolved($0) != "video" } : otherAtts
                         VoiceMemoPellet(
                             att: audioAtt,
                             agentId: vm.agentId,
@@ -7958,43 +8321,70 @@ private struct TranscriptRowContentView: View {
                             fallbackTranscript: text,
                             onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil
                         )
-                        if !otherAtts.isEmpty {
+                        if !otherFiltered.isEmpty {
                             AttachmentBubbleList(
-                                attachments: otherAtts,
+                                attachments: otherFiltered,
                                 agentId: vm.agentId,
+                                entryId: entry.id,
                                 isUser: false,
                                 isVoiceMemoMessage: false,
+                                isMediaOnlyEntry: !hasTextBubble,
                                 http: http,
                                 palette: p,
                                 onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil,
+                                gestureCoordinator: gestureCoordinator,
+                                liftedHiddenTargetKey: data.liftedHiddenTargetKey,
                                 onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
                             )
                         }
                     } else {
-                        if !nonImageAtts.isEmpty {
+                        let shownNonImageAtts = data.hideMediaInPreview ? nonVideoAtts : nonImageAtts
+                        if !shownNonImageAtts.isEmpty {
                             AttachmentBubbleList(
-                                attachments: nonImageAtts,
+                                attachments: shownNonImageAtts,
                                 agentId: vm.agentId,
+                                entryId: entry.id,
                                 isUser: false,
                                 isVoiceMemoMessage: false,
+                                isMediaOnlyEntry: !hasTextBubble,
                                 http: http,
                                 palette: p,
                                 fallbackTranscript: nil,
                                 onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil,
+                                gestureCoordinator: gestureCoordinator,
+                                liftedHiddenTargetKey: data.liftedHiddenTargetKey,
                                 onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
                             )
                         }
-                        assistantProseAndTables(text: text, mdAccent: resolvedAuthorTint?.strong ?? p.blueAccent)
+                        if !text.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                assistantProseAndTables(text: text, mdAccent: resolvedAuthorTint?.strong ?? p.blueAccent)
+                            }
+                            .background {
+                                if let gestureCoordinator, isMessageLike, !data.hideMediaInPreview {
+                                    ChatLongPressTargetAnchorView(
+                                        coordinator: gestureCoordinator,
+                                        target: .text(entryId: entry.id),
+                                        priority: 0
+                                    )
+                                }
+                            }
+                            .opacity(isTextHidden ? 0 : 1)
+                        }
                     }
-                    if !imageAtts.isEmpty {
+                    if !data.hideMediaInPreview && !imageAtts.isEmpty {
                         AttachmentBubbleList(
                             attachments: imageAtts,
                             agentId: vm.agentId,
+                            entryId: entry.id,
                             isUser: false,
+                            isMediaOnlyEntry: !hasTextBubble,
                             http: http,
                             palette: p,
+                            gestureCoordinator: gestureCoordinator,
+                            liftedHiddenTargetKey: data.liftedHiddenTargetKey,
                             onMediaDragActive: { active in actions.mediaDragActive(active) },
-                            onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
+                            onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img, cardAttachments: imageAtts) }
                         )
                         .padding(.top, 2)
                     }
@@ -8012,6 +8402,7 @@ private struct TranscriptRowContentView: View {
                     if entry.voiceMemo {
                         let audioAtt = nonImageAtts.first(where: { attachmentKindResolved($0) == "audio" })
                         let otherAtts = nonImageAtts.filter { attachmentKindResolved($0) != "audio" }
+                        let otherFiltered = data.hideMediaInPreview ? otherAtts.filter { attachmentKindResolved($0) != "video" } : otherAtts
                         VoiceMemoPellet(
                             att: audioAtt,
                             agentId: vm.agentId,
@@ -8022,43 +8413,70 @@ private struct TranscriptRowContentView: View {
                             fallbackTranscript: text,
                             onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil
                         )
-                        if !otherAtts.isEmpty {
+                        if !otherFiltered.isEmpty {
                             AttachmentBubbleList(
-                                attachments: otherAtts,
+                                attachments: otherFiltered,
                                 agentId: vm.agentId,
+                                entryId: entry.id,
                                 isUser: false,
                                 isVoiceMemoMessage: false,
+                                isMediaOnlyEntry: !hasTextBubble,
                                 http: http,
                                 palette: p,
                                 onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil,
+                                gestureCoordinator: gestureCoordinator,
+                                liftedHiddenTargetKey: data.liftedHiddenTargetKey,
                                 onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
                             )
                         }
                     } else {
-                        if !nonImageAtts.isEmpty {
+                        let shownNonImageAtts = data.hideMediaInPreview ? nonVideoAtts : nonImageAtts
+                        if !shownNonImageAtts.isEmpty {
                             AttachmentBubbleList(
-                                attachments: nonImageAtts,
+                                attachments: shownNonImageAtts,
                                 agentId: vm.agentId,
+                                entryId: entry.id,
                                 isUser: false,
                                 isVoiceMemoMessage: false,
+                                isMediaOnlyEntry: !hasTextBubble,
                                 http: http,
                                 palette: p,
                                 fallbackTranscript: nil,
                                 onLongPress: isMessageLike ? { actions.longPress(entryId: entry.id) } : nil,
+                                gestureCoordinator: gestureCoordinator,
+                                liftedHiddenTargetKey: data.liftedHiddenTargetKey,
                                 onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
                             )
                         }
-                        assistantProseAndTables(text: text, mdAccent: mdAccent)
+                        if !text.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                assistantProseAndTables(text: text, mdAccent: mdAccent)
+                            }
+                            .background {
+                                if let gestureCoordinator, isMessageLike, !data.hideMediaInPreview {
+                                    ChatLongPressTargetAnchorView(
+                                        coordinator: gestureCoordinator,
+                                        target: .text(entryId: entry.id),
+                                        priority: 0
+                                    )
+                                }
+                            }
+                            .opacity(isTextHidden ? 0 : 1)
+                        }
                     }
-                    if !imageAtts.isEmpty {
+                    if !data.hideMediaInPreview && !imageAtts.isEmpty {
                         AttachmentBubbleList(
                             attachments: imageAtts,
                             agentId: vm.agentId,
+                            entryId: entry.id,
                             isUser: false,
+                            isMediaOnlyEntry: !hasTextBubble,
                             http: http,
                             palette: p,
+                            gestureCoordinator: gestureCoordinator,
+                            liftedHiddenTargetKey: data.liftedHiddenTargetKey,
                             onMediaDragActive: { active in actions.mediaDragActive(active) },
-                            onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img) }
+                            onOpenImage: { att, img in actions.openImage(entryId: entry.id, attachment: att, tappedImage: img, cardAttachments: imageAtts) }
                         )
                         .padding(.top, 2)
                     }
@@ -11564,7 +11982,8 @@ private struct ZoomableLightboxView: View {
                             Text(shownName)
                                 .font(.system(size: 14.5, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.92))
-                                .lineLimit(1)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(3)
                                 .padding(.horizontal, 24)
 
                             if isBatchSaving && !isSelectingMultiple, let progress = batchProgressText {
@@ -12305,18 +12724,54 @@ private func loadLightboxAttachmentImage(
     return ChatAttachmentImageCache.shared.bestImage(agentId: agentId, attachment: att)
 }
 
+private struct MediaCaptionBelowView: View {
+    let text: String
+    let entryId: String
+    let isUser: Bool
+    let palette: RokBotPalette
+    var gestureCoordinator: ChatGestureCoordinator? = nil
+    var liftedHiddenTargetKey: String? = nil
+
+    var body: some View {
+        let target = ChatLongPressTarget.caption(entryId: entryId, text: text)
+        let isHidden = liftedHiddenTargetKey == target.targetKey
+        Text(text)
+            .font(.system(size: 13))
+            .foregroundStyle(palette.textSecondary)
+            .multilineTextAlignment(isUser ? .trailing : .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .background(palette.bgSurface2)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .frame(maxWidth: 260, alignment: isUser ? .trailing : .leading)
+            .background {
+                if let gestureCoordinator {
+                    ChatLongPressTargetAnchorView(
+                        coordinator: gestureCoordinator,
+                        target: target,
+                        priority: 0
+                    )
+                }
+            }
+            .opacity(isHidden ? 0 : 1)
+    }
+}
+
 private struct AttachmentBubbleList: View {
     let attachments: [AttachmentRef]
     let agentId: String
     var entryId: String? = nil
     let isUser: Bool
     var isVoiceMemoMessage: Bool = false
+    var isMediaOnlyEntry: Bool = false
     let http: RokBotHTTPClient
     let palette: RokBotPalette
     private var p: RokBotPalette { palette }
     var fallbackTranscript: String? = nil
     var onLongPress: (() -> Void)? = nil
     var gestureCoordinator: ChatGestureCoordinator? = nil
+    var liftedHiddenTargetKey: String? = nil
     var onMediaDragActive: ((Bool) -> Void)? = nil
     let onOpenImage: (AttachmentRef, UIImage) -> Void
 
@@ -12328,7 +12783,32 @@ private struct AttachmentBubbleList: View {
             ForEach(nonImageAtts) { att in
                 let kind = attachmentKindResolved(att)
                 if kind == "video" {
-                    VideoAttachmentBubbleView(att: att, agentId: agentId, isUser: isUser, http: http, palette: p)
+                    let attEntryId = att.sourceEntryId ?? entryId
+                    VStack(alignment: isUser ? .trailing : .leading, spacing: 6) {
+                        VideoAttachmentBubbleView(
+                            att: att,
+                            agentId: agentId,
+                            entryId: attEntryId,
+                            isUser: isUser,
+                            isMediaOnlyEntry: isMediaOnlyEntry,
+                            http: http,
+                            palette: p,
+                            gestureCoordinator: gestureCoordinator,
+                            liftedHiddenTargetKey: liftedHiddenTargetKey
+                        )
+                        if let cap = att.caption?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !cap.isEmpty,
+                           let capEntryId = attEntryId {
+                            MediaCaptionBelowView(
+                                text: cap,
+                                entryId: capEntryId,
+                                isUser: isUser,
+                                palette: p,
+                                gestureCoordinator: gestureCoordinator,
+                                liftedHiddenTargetKey: liftedHiddenTargetKey
+                            )
+                        }
+                    }
                 } else if kind == "audio" && isVoiceMemoMessage {
                     VoiceMemoPellet(
                         att: att,
@@ -12353,26 +12833,57 @@ private struct AttachmentBubbleList: View {
             }
 
             if imageAtts.count == 1, let single = imageAtts.first {
-                RemoteAttachmentImage(att: single, agentId: agentId, http: http, palette: p) { img in
-                    onOpenImage(single, img)
+                let singleEntryId = single.sourceEntryId ?? entryId
+                VStack(alignment: isUser ? .trailing : .leading, spacing: 6) {
+                    RemoteAttachmentImage(
+                        att: single,
+                        agentId: agentId,
+                        entryId: singleEntryId,
+                        isMediaOnlyEntry: isMediaOnlyEntry,
+                        http: http,
+                        palette: p,
+                        gestureCoordinator: gestureCoordinator,
+                        liftedHiddenTargetKey: liftedHiddenTargetKey
+                    ) { img in
+                        onOpenImage(single, img)
+                    }
+                    if let cap = single.caption?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !cap.isEmpty,
+                       let capEntryId = singleEntryId {
+                        MediaCaptionBelowView(
+                            text: cap,
+                            entryId: capEntryId,
+                            isUser: isUser,
+                            palette: p,
+                            gestureCoordinator: gestureCoordinator,
+                            liftedHiddenTargetKey: liftedHiddenTargetKey
+                        )
+                    }
                 }
             } else if imageAtts.count == 2 {
                 ImagePairPile(
                     attachments: imageAtts,
                     agentId: agentId,
+                    entryId: entryId,
                     isUser: isUser,
+                    isMediaOnlyEntry: isMediaOnlyEntry,
                     http: http,
                     palette: p,
+                    gestureCoordinator: gestureCoordinator,
+                    liftedHiddenTargetKey: liftedHiddenTargetKey,
                     onOpenImage: onOpenImage
                 )
             } else if imageAtts.count >= 3 {
                 ImageFanPile(
                     attachments: imageAtts,
                     agentId: agentId,
+                    entryId: entryId,
                     isUser: isUser,
+                    isMediaOnlyEntry: isMediaOnlyEntry,
                     http: http,
                     palette: p,
                     gestureCoordinator: gestureCoordinator,
+                    liftedHiddenTargetKey: liftedHiddenTargetKey,
                     onMediaDragActive: onMediaDragActive,
                     onOpenImage: onOpenImage
                 )
@@ -12384,26 +12895,57 @@ private struct AttachmentBubbleList: View {
 private struct ImagePairPile: View {
     let attachments: [AttachmentRef]
     let agentId: String
+    var entryId: String? = nil
     let isUser: Bool
+    var isMediaOnlyEntry: Bool = false
     let http: RokBotHTTPClient
     let palette: RokBotPalette
+    var gestureCoordinator: ChatGestureCoordinator? = nil
+    var liftedHiddenTargetKey: String? = nil
     let onOpenImage: (AttachmentRef, UIImage) -> Void
 
     var body: some View {
-        HStack(spacing: 6) {
-            ForEach(Array(attachments.prefix(2))) { att in
-                RemoteAttachmentImage(
-                    att: att,
-                    agentId: agentId,
-                    http: http,
-                    palette: palette,
-                    maxSize: 132
-                ) { img in
-                    onOpenImage(att, img)
+        let pair = Array(attachments.prefix(2))
+        let c0 = pair.indices.contains(0) ? (pair[0].caption?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") : ""
+        let c1 = pair.indices.contains(1) ? (pair[1].caption?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") : ""
+        let mergedCaption: (text: String, entryId: String?)? = {
+            if c0.isEmpty && c1.isEmpty { return nil }
+            if !c0.isEmpty && c1.isEmpty { return (c0, pair[0].sourceEntryId ?? entryId) }
+            if c0.isEmpty && !c1.isEmpty { return (c1, pair[1].sourceEntryId ?? entryId) }
+            if c0 == c1 { return (c0, pair[0].sourceEntryId ?? entryId) }
+            return ("1 · \(c0)\n2 · \(c1)", pair[0].sourceEntryId ?? entryId)
+        }()
+
+        VStack(alignment: isUser ? .trailing : .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                ForEach(pair) { att in
+                    RemoteAttachmentImage(
+                        att: att,
+                        agentId: agentId,
+                        entryId: att.sourceEntryId ?? entryId,
+                        isMediaOnlyEntry: isMediaOnlyEntry,
+                        http: http,
+                        palette: palette,
+                        maxSize: 132,
+                        gestureCoordinator: gestureCoordinator,
+                        liftedHiddenTargetKey: liftedHiddenTargetKey
+                    ) { img in
+                        onOpenImage(att, img)
+                    }
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(palette.borderSubtle, lineWidth: 0.75)
+                    )
                 }
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(palette.borderSubtle, lineWidth: 0.75)
+            }
+            if let info = mergedCaption, let capEntryId = info.entryId {
+                MediaCaptionBelowView(
+                    text: info.text,
+                    entryId: capEntryId,
+                    isUser: isUser,
+                    palette: palette,
+                    gestureCoordinator: gestureCoordinator,
+                    liftedHiddenTargetKey: liftedHiddenTargetKey
                 )
             }
         }
@@ -12413,10 +12955,13 @@ private struct ImagePairPile: View {
 private struct ImageFanPile: View {
     let attachments: [AttachmentRef]
     let agentId: String
+    var entryId: String? = nil
     let isUser: Bool
+    var isMediaOnlyEntry: Bool = false
     let http: RokBotHTTPClient
     let palette: RokBotPalette
     var gestureCoordinator: ChatGestureCoordinator? = nil
+    var liftedHiddenTargetKey: String? = nil
     var onMediaDragActive: ((Bool) -> Void)? = nil
     let onOpenImage: (AttachmentRef, UIImage) -> Void
 
@@ -12434,101 +12979,121 @@ private struct ImageFanPile: View {
         let count = attachments.count
         let visibleDepth = min(3, count)
         let lean: CGFloat = isUser ? -1.0 : 1.0
+        let activeAtt = count > 0 ? attachments[frontIndex % count] : nil
+        let activeCaption = activeAtt?.caption?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
-        ZStack(alignment: .topTrailing) {
-            ZStack {
-                ForEach((0..<visibleDepth).reversed(), id: \.self) { slot in
-                    let idx = (frontIndex + slot) % count
-                    let att = attachments[idx]
-                    let isTop = (slot == 0)
-                    let angle: Double = isTop ? Double(dragX / 24.0) : (Double(lean) * Double(slot) * 5.0)
-                    let shiftX: CGFloat = isTop ? dragX : (lean * CGFloat(slot) * 16.0)
-                    let shiftY: CGFloat = CGFloat(slot) * 10.0
-
-                    RemoteAttachmentImage(
-                        att: att,
-                        agentId: agentId,
-                        http: http,
-                        palette: palette,
-                        maxSize: 540,
-                        fixedSize: CGSize(width: 200, height: 280)
-                    ) { img in
-                        if isTop {
-                            onOpenImage(att, img)
-                        } else {
-                            RokBotHaptics.tick()
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
-                                frontIndex = idx
-                            }
-                        }
-                    }
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(palette.bgPaper, lineWidth: 2)
-                    )
-                    .shadow(color: Color.black.opacity(0.16), radius: 10, y: 4)
-                    .scaleEffect(1.0 - CGFloat(slot) * 0.035)
-                    .rotationEffect(.degrees(angle))
-                    .offset(x: shiftX, y: shiftY)
-                    .zIndex(Double(visibleDepth - slot))
-                }
-            }
-            .frame(width: 200, height: 280)
-            .overlay {
-                HorizontalMediaSwipeOverlay(
-                    coordinator: gestureCoordinator,
-                    onDragChanged: { tx in
-                        onMediaDragActive?(true)
-                        dragX = tx * 0.85
-                    },
-                    onDragEnded: { tx, vx in
-                        onMediaDragActive?(false)
-                        if abs(tx) > 42 || abs(vx) > 260 {
-                            RokBotHaptics.tick()
-                            let step = tx < 0 ? 1 : (count - 1)
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
-                                frontIndex = (frontIndex + step) % count
-                                dragX = 0
-                            }
-                        } else {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
-                                dragX = 0
-                            }
-                        }
-                    },
-                    onTapAt: { _ in
-                        let idx = frontIndex % count
+        VStack(alignment: isUser ? .trailing : .leading, spacing: 6) {
+            ZStack(alignment: .topTrailing) {
+                ZStack {
+                    ForEach((0..<visibleDepth).reversed(), id: \.self) { slot in
+                        let idx = (frontIndex + slot) % count
                         let att = attachments[idx]
-                        if let cached = ChatAttachmentImageCache.shared.bestImage(agentId: agentId, attachment: att) {
-                            onOpenImage(att, cached)
-                        } else {
-                            showStackGrid = true
-                        }
-                    }
-                )
-            }
+                        let isTop = (slot == 0)
+                        let angle: Double = isTop ? Double(dragX / 24.0) : (Double(lean) * Double(slot) * 5.0)
+                        let shiftX: CGFloat = isTop ? dragX : (lean * CGFloat(slot) * 16.0)
+                        let shiftY: CGFloat = CGFloat(slot) * 10.0
 
-            Button {
-                RokBotHaptics.lightClick()
-                showStackGrid = true
-            } label: {
-                Text("\((frontIndex % count) + 1) / \(count)")
-                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.68))
-                    .clipShape(Capsule())
+                        RemoteAttachmentImage(
+                            att: att,
+                            agentId: agentId,
+                            entryId: isTop ? (att.sourceEntryId ?? entryId) : nil,
+                            isMediaOnlyEntry: isMediaOnlyEntry,
+                            http: http,
+                            palette: palette,
+                            maxSize: 540,
+                            fixedSize: CGSize(width: 200, height: 280),
+                            gestureCoordinator: isTop ? gestureCoordinator : nil,
+                            liftedHiddenTargetKey: isTop ? liftedHiddenTargetKey : nil
+                        ) { img in
+                            if isTop {
+                                onOpenImage(att, img)
+                            } else {
+                                RokBotHaptics.tick()
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+                                    frontIndex = idx
+                                }
+                            }
+                        }
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(palette.bgPaper, lineWidth: 2)
+                        )
+                        .shadow(color: Color.black.opacity(0.16), radius: 10, y: 4)
+                        .scaleEffect(1.0 - CGFloat(slot) * 0.035)
+                        .rotationEffect(.degrees(angle))
+                        .offset(x: shiftX, y: shiftY)
+                        .zIndex(Double(visibleDepth - slot))
+                    }
+                }
+                .frame(width: 200, height: 280)
+                .overlay {
+                    HorizontalMediaSwipeOverlay(
+                        coordinator: gestureCoordinator,
+                        onDragChanged: { tx in
+                            onMediaDragActive?(true)
+                            dragX = tx * 0.85
+                        },
+                        onDragEnded: { tx, vx in
+                            onMediaDragActive?(false)
+                            if abs(tx) > 42 || abs(vx) > 260 {
+                                RokBotHaptics.tick()
+                                let step = tx < 0 ? 1 : (count - 1)
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+                                    frontIndex = (frontIndex + step) % count
+                                    dragX = 0
+                                }
+                            } else {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                                    dragX = 0
+                                }
+                            }
+                        },
+                        onTapAt: { _ in
+                            let idx = frontIndex % count
+                            let att = attachments[idx]
+                            if let cached = ChatAttachmentImageCache.shared.bestImage(agentId: agentId, attachment: att) {
+                                onOpenImage(att, cached)
+                            } else {
+                                showStackGrid = true
+                            }
+                        }
+                    )
+                }
+
+                Button {
+                    RokBotHaptics.lightClick()
+                    showStackGrid = true
+                } label: {
+                    Text("\((frontIndex % count) + 1) / \(count)")
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.68))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(10)
+                .zIndex(10)
+                .accessibilityLabel(L10n.t("查看全部 \(count) 张图片", "View all \(count) images"))
             }
-            .buttonStyle(.plain)
-            .padding(10)
-            .zIndex(10)
-            .accessibilityLabel(L10n.t("查看全部 \(count) 张图片", "View all \(count) images"))
+            .padding(.horizontal, 20)
+            .padding(.top, 8)
+            .padding(.bottom, 24)
+
+            if !activeCaption.isEmpty, let capEntryId = activeAtt?.sourceEntryId ?? entryId {
+                MediaCaptionBelowView(
+                    text: activeCaption,
+                    entryId: capEntryId,
+                    isUser: isUser,
+                    palette: palette,
+                    gestureCoordinator: gestureCoordinator,
+                    liftedHiddenTargetKey: liftedHiddenTargetKey
+                )
+                .padding(.horizontal, 20)
+            }
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 8)
-        .padding(.bottom, 24)
         .sheet(isPresented: $showStackGrid) {
             ImageStackGridScreen(
                 attachments: attachments,
@@ -12556,18 +13121,29 @@ private struct ImageStackGridScreen: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        let hasAnyCaption = attachments.contains { !($0.caption?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
         NavigationStack {
             ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 8)], spacing: 8) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 8)], spacing: 10) {
                     ForEach(attachments) { att in
-                        RemoteAttachmentImage(
-                            att: att,
-                            agentId: agentId,
-                            http: http,
-                            palette: palette,
-                            fixedSize: CGSize(width: 120, height: 120)
-                        ) { img in
-                            onSelectImage(att, img)
+                        let cap = att.caption?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        VStack(alignment: .leading, spacing: 4) {
+                            RemoteAttachmentImage(
+                                att: att,
+                                agentId: agentId,
+                                http: http,
+                                palette: palette,
+                                fixedSize: CGSize(width: 120, height: 120)
+                            ) { img in
+                                onSelectImage(att, img)
+                            }
+                            if hasAnyCaption && !cap.isEmpty {
+                                Text(cap)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(palette.textSecondary)
+                                    .lineLimit(2)
+                                    .frame(width: 120, alignment: .leading)
+                            }
                         }
                     }
                 }
@@ -12690,9 +13266,13 @@ private extension EnvironmentValues {
 private struct VideoAttachmentBubbleView: View {
     let att: AttachmentRef
     let agentId: String
+    var entryId: String? = nil
     let isUser: Bool
+    var isMediaOnlyEntry: Bool = false
     let http: RokBotHTTPClient
     let palette: RokBotPalette
+    var gestureCoordinator: ChatGestureCoordinator? = nil
+    var liftedHiddenTargetKey: String? = nil
 
     @Environment(\.rokBotListScrolling) private var isListScrolling
     @State private var thumbnail: UIImage?
@@ -12702,6 +13282,10 @@ private struct VideoAttachmentBubbleView: View {
 
     private var cacheKey: String {
         "\(agentId)|\(att.path ?? att.id)|\(att.name)"
+    }
+
+    private var mediaTargetKey: String? {
+        entryId.map { ChatLongPressTarget.media(entryId: $0, attachment: att, isMediaOnlyEntry: isMediaOnlyEntry).targetKey }
     }
 
     private var aspectRatio: CGFloat {
@@ -12733,40 +13317,16 @@ private struct VideoAttachmentBubbleView: View {
         .buttonStyle(VideoPlayButtonStyle())
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(palette.border, lineWidth: 1))
-        .contextMenu {
-            Button {
-                RokBotHaptics.lightClick()
-                showFullscreen = true
-            } label: {
-                Label(L10n.t("播放视频", "Play video"), systemImage: "play.fill")
-            }
-            Button {
-                RokBotHaptics.lightClick()
-                Task {
-                    var resolvedSpec = streamSpec
-                    if resolvedSpec == nil {
-                        resolvedSpec = await resolveAttachmentStreamRequest(att: att, agentId: agentId, http: http, download: true)
-                    }
-                    if let spec = resolvedSpec {
-                        var req = URLRequest(url: spec.url)
-                        spec.headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
-                        if let (data, _) = try? await URLSession.shared.data(for: req), !data.isEmpty {
-                            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("vid_\(MediaDiskCache.sha256Hex(cacheKey).prefix(12)).mp4")
-                            try? data.write(to: dest)
-                            let av = UIActivityViewController(activityItems: [dest], applicationActivities: nil)
-                            if let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene,
-                               let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController {
-                                var top = root
-                                while let p = top.presentedViewController { top = p }
-                                top.present(av, animated: true)
-                            }
-                        }
-                    }
-                }
-            } label: {
-                Label(L10n.t("下载或分享", "Download / Share"), systemImage: "arrow.down.circle")
+        .background {
+            if let gestureCoordinator, let entryId {
+                ChatLongPressTargetAnchorView(
+                    coordinator: gestureCoordinator,
+                    target: .media(entryId: entryId, attachment: att, isMediaOnlyEntry: isMediaOnlyEntry),
+                    priority: 1
+                )
             }
         }
+        .opacity(mediaTargetKey != nil && liftedHiddenTargetKey == mediaTargetKey ? 0 : 1)
         .task(id: cacheKey) {
             let memThumb = VideoThumbnailCache.shared.memoryImage(for: cacheKey)
             let knownDuration = durationSeconds ?? att.durationMs.map { $0 / 1000.0 }
@@ -13725,12 +14285,20 @@ private final class ChatAttachmentImageCache: @unchecked Sendable {
 private struct RemoteAttachmentImage: View {
     let att: AttachmentRef
     let agentId: String
+    var entryId: String? = nil
+    var isMediaOnlyEntry: Bool = false
     let http: RokBotHTTPClient
     let palette: RokBotPalette
     var maxSize: CGFloat? = nil
     var fixedSize: CGSize? = nil
+    var gestureCoordinator: ChatGestureCoordinator? = nil
+    var liftedHiddenTargetKey: String? = nil
     private var p: RokBotPalette { palette }
     let onOpenImage: (UIImage) -> Void
+
+    private var mediaTargetKey: String? {
+        entryId.map { ChatLongPressTarget.media(entryId: $0, attachment: att, isMediaOnlyEntry: isMediaOnlyEntry).targetKey }
+    }
 
     @Environment(\.rokBotListScrolling) private var isListScrolling
     @State private var image: UIImage?
@@ -13804,6 +14372,16 @@ private struct RemoteAttachmentImage: View {
                     .frame(width: box.width, height: box.height)
             }
         }
+        .background {
+            if let gestureCoordinator, let entryId {
+                ChatLongPressTargetAnchorView(
+                    coordinator: gestureCoordinator,
+                    target: .media(entryId: entryId, attachment: att, isMediaOnlyEntry: isMediaOnlyEntry),
+                    priority: 1
+                )
+            }
+        }
+        .opacity(mediaTargetKey != nil && liftedHiddenTargetKey == mediaTargetKey ? 0 : 1)
         .task(id: "\(att.path ?? att.name)|\(retryNonce)") {
             loadFailed = false
             let key = cacheKey

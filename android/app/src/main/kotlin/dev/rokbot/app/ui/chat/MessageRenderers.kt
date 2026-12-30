@@ -79,8 +79,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -90,8 +93,10 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -311,6 +316,97 @@ fun extractCanvasLinkRefs(raw: String, maxCount: Int = 2): List<CanvasLinkRef> {
     return out
 }
 
+internal data class RegisteredMediaTarget(
+    val key: String,
+    val ref: AttachmentRef,
+    val coords: LayoutCoordinates,
+    val isMediaOnlyEntry: Boolean
+)
+
+internal data class RegisteredCaptionTarget(
+    val key: String,
+    val entryId: String,
+    val text: String,
+    val coords: LayoutCoordinates
+)
+
+internal val LocalMediaTargetRegistry = compositionLocalOf<MutableMap<String, RegisteredMediaTarget>?> { null }
+internal val LocalCaptionTargetRegistry = compositionLocalOf<MutableMap<String, RegisteredCaptionTarget>?> { null }
+internal val LocalLiftedMediaKey = compositionLocalOf<String?> { null }
+
+internal fun mediaTargetKeyFor(entryId: String?, ref: AttachmentRef, index: Int): String =
+    "${ref.sourceEntryId ?: entryId.orEmpty()}|${ref.resolvedPath ?: ref.resolvedName}|$index"
+
+internal fun captionTargetKeyFor(entryId: String?, suffix: String): String =
+    "caption|${entryId.orEmpty()}|$suffix"
+
+@Composable
+internal fun LiftedCaptionPreview(
+    text: String,
+    isUser: Boolean
+) {
+    val colors = RokBotPalette
+    Box(
+        modifier = Modifier
+            .widthIn(max = 260.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.bgSurface2)
+            .padding(horizontal = 11.dp, vertical = 7.dp)
+    ) {
+        Text(
+            text = text,
+            color = colors.textSecondary,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+            textAlign = if (isUser) TextAlign.End else TextAlign.Start
+        )
+    }
+}
+
+@Composable
+private fun MediaCaptionBelowCard(
+    text: String,
+    sourceEntryId: String?,
+    targetKey: String,
+    isUser: Boolean,
+    maxWidthDp: Dp = 260.dp
+) {
+    val colors = RokBotPalette
+    val captionRegistry = LocalCaptionTargetRegistry.current
+    val liftedKey = LocalLiftedMediaKey.current
+    if (captionRegistry != null) {
+        DisposableEffect(targetKey, captionRegistry) {
+            onDispose { captionRegistry.remove(targetKey) }
+        }
+    }
+    Box(
+        modifier = Modifier
+            .widthIn(max = maxWidthDp)
+            .graphicsLayer { alpha = if (liftedKey == targetKey) 0f else 1f }
+            .onGloballyPositioned { coords ->
+                if (captionRegistry != null && coords.isAttached && !sourceEntryId.isNullOrBlank()) {
+                    captionRegistry[targetKey] = RegisteredCaptionTarget(
+                        key = targetKey,
+                        entryId = sourceEntryId,
+                        text = text,
+                        coords = coords
+                    )
+                }
+            }
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.bgSurface2)
+            .padding(horizontal = 11.dp, vertical = 7.dp)
+    ) {
+        Text(
+            text = text,
+            color = colors.textSecondary,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+            textAlign = if (isUser) TextAlign.End else TextAlign.Start
+        )
+    }
+}
+
 @Composable
 fun MessageBubbleView(
     item: NormalizedChatItem.MessageBubble,
@@ -338,7 +434,9 @@ fun MessageBubbleView(
     showLinkPreviews: Boolean = true,
     attributionPeersOverride: List<AgentCommPeer>? = null,
     suppressAttribution: Boolean = false,
-    isLiftPreview: Boolean = false
+    isLiftPreview: Boolean = false,
+    hideMediaInPreview: Boolean = false,
+    isTextLifted: Boolean = false
 ) {
     val colors = RokBotPalette
     val sand = RokBotSandTokens
@@ -554,15 +652,21 @@ fun MessageBubbleView(
                             }
                         }
 
+                val shownNonImageAttachments = remember(nonImageAttachments, hideMediaInPreview) {
+                    if (hideMediaInPreview) nonImageAttachments.filterNot { isVideoAttachment(it) }
+                    else nonImageAttachments
+                }
+                val isMediaOnlyEntry = !hasTextBubble && !isTextOnlyVoiceMemo
+
                         // Non-image attachments (files, audio, video) outside above text bubble
-                        if (nonImageAttachments.isNotEmpty()) {
+                        if (shownNonImageAttachments.isNotEmpty()) {
                             Box(
                                 modifier = (if (!hasTextBubble && imageAttachments.isEmpty()) bubbleModifier else Modifier)
                                     .widthIn(max = bubbleMaxWidth)
                                     .then(if (sendingAlpha < 1f) Modifier.alpha(sendingAlpha) else Modifier)
                             ) {
                                 AttachmentListSection(
-                                    attachments = nonImageAttachments,
+                                    attachments = shownNonImageAttachments,
                                     agentId = agentId,
                                     gatewayUrl = gatewayUrl,
                                     repository = repository,
@@ -571,6 +675,7 @@ fun MessageBubbleView(
                                     entryId = item.entryId,
                                     isUser = item.isUser,
                                     isVoiceMemo = item.voiceMemo,
+                                    isMediaOnlyEntry = isMediaOnlyEntry,
                                     transcriptOverride = item.content.takeIf { it.isNotBlank() },
                                     onOpenVoiceMemoTranscript = onOpenVoiceMemoTranscript
                                 )
@@ -585,6 +690,7 @@ fun MessageBubbleView(
                                 Box(
                                     modifier = bubbleModifier
                                         .widthIn(max = bubbleMaxWidth)
+                                        .then(if (isTextLifted) Modifier.graphicsLayer { alpha = 0f } else Modifier)
                                         .then(if (sendingAlpha < 1f) Modifier.alpha(sendingAlpha) else Modifier)
                                         .background(bubbleColor, bubbleShape)
                                 ) {
@@ -651,6 +757,7 @@ fun MessageBubbleView(
                                                     Box(
                                                         modifier = (if (segIdx == 0) bubbleModifier else Modifier)
                                                             .widthIn(max = bubbleMaxWidth)
+                                                            .then(if (isTextLifted) Modifier.graphicsLayer { alpha = 0f } else Modifier)
                                                             .then(if (sendingAlpha < 1f) Modifier.alpha(sendingAlpha) else Modifier)
                                                             .background(bubbleColor, bubbleShape)
                                                     ) {
@@ -699,8 +806,8 @@ fun MessageBubbleView(
                         }
 
                         // AfterBubbleImages OUTSIDE below bubble (6.dp gap)
-                        if (imageAttachments.isNotEmpty()) {
-                            if (hasTextBubble || nonImageAttachments.isNotEmpty()) {
+                        if (!hideMediaInPreview && imageAttachments.isNotEmpty()) {
+                            if (hasTextBubble || shownNonImageAttachments.isNotEmpty()) {
                                 Spacer(Modifier.height(8.dp))
                             }
                             Box(
@@ -715,7 +822,8 @@ fun MessageBubbleView(
                                     repository = repository,
                                     onOpenImage = onOpenImage,
                                     onOpenImageGallery = onOpenImageGallery,
-                                    entryId = item.entryId
+                                    entryId = item.entryId,
+                                    isMediaOnlyEntry = isMediaOnlyEntry
                                 )
                             }
                         }
@@ -1464,6 +1572,7 @@ fun UserAttachmentTileView(
                 onOpenImageGallery = onOpenImageGallery,
                 entryId = item.entryId,
                 isVoiceMemo = item.voiceMemo,
+                isMediaOnlyEntry = !item.voiceMemo && allRefs.all { isImageAttachment(it) || isVideoAttachment(it) },
                 transcriptOverride = item.transcript,
                 onOpenVoiceMemoTranscript = onOpenVoiceMemoTranscript
             )
@@ -1538,6 +1647,7 @@ private fun AttachmentListSection(
     entryId: String? = null,
     isUser: Boolean = false,
     isVoiceMemo: Boolean = false,
+    isMediaOnlyEntry: Boolean = false,
     transcriptOverride: String? = null,
     onOpenVoiceMemoTranscript: ((AttachmentRef, String?) -> Unit)? = null
 ) {
@@ -1563,9 +1673,10 @@ private fun AttachmentListSection(
             MediaLightboxItem(
                 source = fullResSource,
                 name = refItem.resolvedName,
+                caption = refItem.caption,
                 mimeType = refItem.resolvedMime ?: "image/png",
                 headers = cachedPair?.second ?: emptyMap(),
-                attachmentKey = makeAttachmentLightboxKey(entryId, refItem, idx),
+                attachmentKey = makeAttachmentLightboxKey(refItem.sourceEntryId ?: entryId, refItem, idx),
                 rawPath = refItem.resolvedPath,
                 lazyResolver = {
                     resolveAttachmentImageSource(refItem, agentId, repository, context = context)
@@ -1618,34 +1729,54 @@ private fun AttachmentListSection(
                     val (wDp, hDp) = computeSingleImageSizeDp(explicitRatio ?: naturalRatio)
                     val targetMaxPx = ((maxOf(wDp, hDp) * 2.2f).toInt()).coerceIn(240, 560)
                     val singleMod = Modifier.size(width = wDp.dp, height = hDp.dp)
-                    AttachmentImageCard(
-                        ref = img,
-                        agentId = agentId,
-                        repository = repository,
-                        targetMaxPx = targetMaxPx,
-                        onResolved = { src, headers -> resolvedMap[0] = src to headers },
-                        onIntrinsicAspectRatio = { r ->
-                            if (explicitRatio == null && r.isFinite() && r > 0f) {
-                                if (aspectKey != null) putCachedImageAspectRatio(aspectKey, r)
-                                if (naturalRatio == null || kotlin.math.abs(naturalRatio!! - r) > 0.02f) {
-                                    if (!scrollSignal.isScrolling) {
-                                        naturalRatio = r
-                                    } else {
-                                        pendingRatio = r
+                    val singleEntryId = img.sourceEntryId ?: entryId
+                    val singleCaption = img.caption?.trim()?.takeIf { it.isNotBlank() }
+                    Column(
+                        horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        AttachmentImageCard(
+                            ref = img,
+                            agentId = agentId,
+                            repository = repository,
+                            targetMaxPx = targetMaxPx,
+                            mediaTargetKey = mediaTargetKeyFor(singleEntryId, img, 0),
+                            isMediaOnlyEntry = isMediaOnlyEntry,
+                            onResolved = { src, headers -> resolvedMap[0] = src to headers },
+                            onIntrinsicAspectRatio = { r ->
+                                if (explicitRatio == null && r.isFinite() && r > 0f) {
+                                    if (aspectKey != null) putCachedImageAspectRatio(aspectKey, r)
+                                    if (naturalRatio == null || kotlin.math.abs(naturalRatio!! - r) > 0.02f) {
+                                        if (!scrollSignal.isScrolling) {
+                                            naturalRatio = r
+                                        } else {
+                                            pendingRatio = r
+                                        }
                                     }
                                 }
-                            }
-                        },
-                        onOpenImage = { resolvedSrc ->
-                            openGalleryAt(imageRefs, resolvedMap, 0, resolvedSrc)
-                        },
-                        modifier = singleMod
-                    )
+                            },
+                            onOpenImage = { resolvedSrc ->
+                                openGalleryAt(imageRefs, resolvedMap, 0, resolvedSrc)
+                            },
+                            modifier = singleMod
+                        )
+                        if (singleCaption != null) {
+                            MediaCaptionBelowCard(
+                                text = singleCaption,
+                                sourceEntryId = singleEntryId,
+                                targetKey = captionTargetKeyFor(singleEntryId, "img-0"),
+                                isUser = isUser
+                            )
+                        }
+                    }
                 }
                 2 -> {
                     ImagePairPile(
                         imageRefs = imageRefs,
                         agentId = agentId,
+                        entryId = entryId,
+                        isUser = isUser,
+                        isMediaOnlyEntry = isMediaOnlyEntry,
                         repository = repository,
                         resolvedMap = resolvedMap,
                         onOpenAt = { idx, src -> openGalleryAt(imageRefs, resolvedMap, idx, src) }
@@ -1655,6 +1786,9 @@ private fun AttachmentListSection(
                     ImageFanPile(
                         imageRefs = imageRefs,
                         agentId = agentId,
+                        entryId = entryId,
+                        isUser = isUser,
+                        isMediaOnlyEntry = isMediaOnlyEntry,
                         repository = repository,
                         resolvedMap = resolvedMap,
                         onOpenAt = { idx, src -> openGalleryAt(imageRefs, resolvedMap, idx, src) }
@@ -1663,7 +1797,7 @@ private fun AttachmentListSection(
             }
         }
 
-        otherRefs.forEach { ref ->
+        otherRefs.forEachIndexed { idx, ref ->
             when {
                 isAudioAttachment(ref) && isVoiceMemo -> {
                     val resolvedTranscript = ref.transcript?.takeIf { it.isNotBlank() }
@@ -1683,11 +1817,28 @@ private fun AttachmentListSection(
                     )
                 }
                 isVideoAttachment(ref) -> {
-                    StreamingVideoAttachmentCard(
-                        ref = ref,
-                        agentId = agentId,
-                        repository = repository
-                    )
+                    val vidEntryId = ref.sourceEntryId ?: entryId
+                    val vidCaption = ref.caption?.trim()?.takeIf { it.isNotBlank() }
+                    Column(
+                        horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        StreamingVideoAttachmentCard(
+                            ref = ref,
+                            agentId = agentId,
+                            repository = repository,
+                            mediaTargetKey = mediaTargetKeyFor(vidEntryId, ref, 100 + idx),
+                            isMediaOnlyEntry = isMediaOnlyEntry
+                        )
+                        if (vidCaption != null) {
+                            MediaCaptionBelowCard(
+                                text = vidCaption,
+                                sourceEntryId = vidEntryId,
+                                targetKey = captionTargetKeyFor(vidEntryId, "vid-$idx"),
+                                isUser = isUser
+                            )
+                        }
+                    }
                 }
                 else -> {
                     FileAttachmentCardView(
@@ -1888,25 +2039,55 @@ private fun AttachmentActionSheetRow(
 private fun ImagePairPile(
     imageRefs: List<AttachmentRef>,
     agentId: String,
+    entryId: String? = null,
+    isUser: Boolean = false,
+    isMediaOnlyEntry: Boolean = false,
     repository: ChatRepository,
     resolvedMap: MutableMap<Int, Pair<String, Map<String, String>>>,
     onOpenAt: (Int, String) -> Unit
 ) {
-    Row(
-        modifier = Modifier.widthIn(max = 272.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    val pair = imageRefs.take(2)
+    val c0 = pair.getOrNull(0)?.caption?.trim().orEmpty()
+    val c1 = pair.getOrNull(1)?.caption?.trim().orEmpty()
+    val mergedCaption: Pair<String, String?>? = when {
+        c0.isEmpty() && c1.isEmpty() -> null
+        c0.isNotEmpty() && c1.isEmpty() -> c0 to (pair.getOrNull(0)?.sourceEntryId ?: entryId)
+        c0.isEmpty() && c1.isNotEmpty() -> c1 to (pair.getOrNull(1)?.sourceEntryId ?: entryId)
+        c0 == c1 -> c0 to (pair.getOrNull(0)?.sourceEntryId ?: entryId)
+        else -> "1 · $c0\n2 · $c1" to (pair.getOrNull(0)?.sourceEntryId ?: entryId)
+    }
+
+    Column(
+        horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        imageRefs.take(2).forEachIndexed { idx, img ->
-            AttachmentImageCard(
-                ref = img,
-                agentId = agentId,
-                repository = repository,
-                targetMaxPx = 360,
-                onResolved = { src, headers -> resolvedMap[idx] = src to headers },
-                onOpenImage = { resolvedSrc -> onOpenAt(idx, resolvedSrc) },
-                modifier = Modifier
-                    .weight(1f)
-                    .height(168.dp)
+        Row(
+            modifier = Modifier.widthIn(max = 272.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            pair.forEachIndexed { idx, img ->
+                AttachmentImageCard(
+                    ref = img,
+                    agentId = agentId,
+                    repository = repository,
+                    targetMaxPx = 360,
+                    mediaTargetKey = mediaTargetKeyFor(img.sourceEntryId ?: entryId, img, idx),
+                    isMediaOnlyEntry = isMediaOnlyEntry,
+                    onResolved = { src, headers -> resolvedMap[idx] = src to headers },
+                    onOpenImage = { resolvedSrc -> onOpenAt(idx, resolvedSrc) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(168.dp)
+                )
+            }
+        }
+        if (mergedCaption != null) {
+            MediaCaptionBelowCard(
+                text = mergedCaption.first,
+                sourceEntryId = mergedCaption.second,
+                targetKey = captionTargetKeyFor(mergedCaption.second, "pair"),
+                isUser = isUser,
+                maxWidthDp = 272.dp
             )
         }
     }
@@ -1921,6 +2102,9 @@ private fun ImagePairPile(
 private fun ImageFanPile(
     imageRefs: List<AttachmentRef>,
     agentId: String,
+    entryId: String? = null,
+    isUser: Boolean = false,
+    isMediaOnlyEntry: Boolean = false,
     repository: ChatRepository,
     resolvedMap: MutableMap<Int, Pair<String, Map<String, String>>>,
     onOpenAt: (Int, String) -> Unit
@@ -1941,6 +2125,13 @@ private fun ImageFanPile(
     DisposableEffect(Unit) {
         onDispose { tableDragLock?.value = false }
     }
+    val safeFrontIdx = frontIndex.coerceIn(0, (imageRefs.size - 1).coerceAtLeast(0))
+    val activeRef = imageRefs.getOrNull(safeFrontIdx)
+    val activeCaption = activeRef?.caption?.trim()?.takeIf { it.isNotBlank() }
+
+    Column(
+        horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
+    ) {
     Box(
         modifier = Modifier
             .size(width = 248.dp, height = 292.dp)
@@ -2031,6 +2222,8 @@ private fun ImageFanPile(
                 agentId = agentId,
                 repository = repository,
                 targetMaxPx = 480,
+                mediaTargetKey = if (slot == 0) mediaTargetKeyFor(ref.sourceEntryId ?: entryId, ref, itemIdx) else null,
+                isMediaOnlyEntry = isMediaOnlyEntry,
                 onResolved = { src, headers -> resolvedMap[itemIdx] = src to headers },
                 onOpenImage = { resolvedSrc -> onOpenAt(itemIdx, resolvedSrc) },
                 modifier = Modifier
@@ -2074,6 +2267,18 @@ private fun ImageFanPile(
                 )
             }
         }
+    }
+
+    if (activeCaption != null) {
+        Spacer(Modifier.height(14.dp))
+        MediaCaptionBelowCard(
+            text = activeCaption,
+            sourceEntryId = activeRef?.sourceEntryId ?: entryId,
+            targetKey = captionTargetKeyFor(activeRef?.sourceEntryId ?: entryId, "fan-$safeFrontIdx"),
+            isUser = isUser,
+            maxWidthDp = 248.dp
+        )
+    }
     }
 
     if (showStackGrid) {
@@ -2133,6 +2338,9 @@ private fun ImageStackGridScreen(
                     )
                 }
                 HorizontalDivider(thickness = RokBotSize.divider, color = colors.borderSubtle)
+                val hasAnyCaption = remember(imageRefs) {
+                    imageRefs.any { !it.caption.isNullOrBlank() }
+                }
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
                     contentPadding = PaddingValues(10.dp),
@@ -2141,20 +2349,51 @@ private fun ImageStackGridScreen(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     itemsIndexed(imageRefs) { idx, ref ->
-                        AttachmentImageCard(
-                            ref = ref,
-                            agentId = agentId,
-                            repository = repository,
-                            targetMaxPx = 320,
-                            onResolved = { src, headers -> resolvedMap[idx] = src to headers },
-                            onOpenImage = {
-                                haptics.tick()
-                                onSelectIndex(idx)
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(1f)
-                        )
+                        val cap = ref.caption?.trim()?.takeIf { it.isNotBlank() }
+                        if (!hasAnyCaption) {
+                            AttachmentImageCard(
+                                ref = ref,
+                                agentId = agentId,
+                                repository = repository,
+                                targetMaxPx = 320,
+                                onResolved = { src, headers -> resolvedMap[idx] = src to headers },
+                                onOpenImage = {
+                                    haptics.tick()
+                                    onSelectIndex(idx)
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(1f)
+                            )
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                AttachmentImageCard(
+                                    ref = ref,
+                                    agentId = agentId,
+                                    repository = repository,
+                                    targetMaxPx = 320,
+                                    onResolved = { src, headers -> resolvedMap[idx] = src to headers },
+                                    onOpenImage = {
+                                        haptics.tick()
+                                        onSelectIndex(idx)
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(1f)
+                                )
+                                if (cap != null) {
+                                    Text(
+                                        text = cap,
+                                        color = colors.textSecondary,
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 15.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 2.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2706,6 +2945,8 @@ private fun AttachmentImageCard(
     agentId: String,
     repository: ChatRepository,
     targetMaxPx: Int = 540,
+    mediaTargetKey: String? = null,
+    isMediaOnlyEntry: Boolean = false,
     onResolved: (String, Map<String, String>) -> Unit = { _, _ -> },
     onIntrinsicAspectRatio: ((Float) -> Unit)? = null,
     onOpenImage: (String) -> Unit,
@@ -2714,6 +2955,13 @@ private fun AttachmentImageCard(
     val context = LocalContext.current
     val haptics = rememberRokBotHaptics()
     val scrollSignal = LocalChatScrollSignal.current
+    val mediaRegistry = LocalMediaTargetRegistry.current
+    val liftedMediaKey = LocalLiftedMediaKey.current
+    if (mediaTargetKey != null && mediaRegistry != null) {
+        DisposableEffect(mediaTargetKey, mediaRegistry) {
+            onDispose { mediaRegistry.remove(mediaTargetKey) }
+        }
+    }
     val hostStorageKey = remember(repository) { repository.api.currentHostStorageKey() }
     val rawPathKey = remember(hostStorageKey, agentId, ref.resolvedPath, ref.dataUrl) {
         ref.dataUrl?.let { "data:${it.length}:${fastStringFingerprint(it)}" } ?: "$hostStorageKey|$agentId|${ref.resolvedPath.orEmpty()}"
@@ -2812,6 +3060,23 @@ private fun AttachmentImageCard(
 
     Box(
         modifier = modifier
+            .then(
+                if (mediaTargetKey != null && mediaRegistry != null) {
+                    Modifier.onPlaced { coords ->
+                        mediaRegistry[mediaTargetKey] = RegisteredMediaTarget(
+                            key = mediaTargetKey,
+                            ref = ref,
+                            coords = coords,
+                            isMediaOnlyEntry = isMediaOnlyEntry
+                        )
+                    }
+                } else {
+                    Modifier
+                }
+            )
+            .graphicsLayer {
+                alpha = if (mediaTargetKey != null && liftedMediaKey == mediaTargetKey) 0f else 1f
+            }
             .clip(imageShape)
             .background(colors.bgSurface2)
             .clickable(enabled = resolvedSource != null || unavailable) {
@@ -2900,7 +3165,8 @@ internal fun createStreamingExoPlayer(
     uri: Uri,
     headers: Map<String, String>,
     customCacheKey: String? = null,
-    apiService: HostApiService? = null
+    apiService: HostApiService? = null,
+    useCache: Boolean = true
 ): ExoPlayer {
     val scheme = uri.scheme.orEmpty().lowercase()
     val mediaItem = MediaItem.Builder()
@@ -2918,12 +3184,16 @@ internal fun createStreamingExoPlayer(
                 .apply {
                     if (headers.isNotEmpty()) setDefaultRequestProperties(headers)
                 }
-            val dataSourceFactory = runCatching {
-                CacheDataSource.Factory()
-                    .setCache(MediaDiskCache.getVideoCache(context))
-                    .setUpstreamDataSourceFactory(httpFactory)
-                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-            }.getOrElse { httpFactory }
+            val dataSourceFactory = if (useCache) {
+                runCatching {
+                    CacheDataSource.Factory()
+                        .setCache(MediaDiskCache.getVideoCache(context))
+                        .setUpstreamDataSourceFactory(httpFactory)
+                        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                }.getOrElse { httpFactory }
+            } else {
+                httpFactory
+            }
             ExoPlayer.Builder(context)
                 .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
                 .build()
@@ -2972,7 +3242,13 @@ private fun formatAttachmentBytes(bytes: Long): String {
     return String.format("%.1f MB", mb)
 }
 
-private val videoPosterMemoryCache = object : LruCache<String, Bitmap>(64) {}
+private val videoPosterMemoryCache = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
+    override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
+}
+
+internal fun clearVideoPosterMemoryCache() {
+    videoPosterMemoryCache.evictAll()
+}
 
 private suspend fun loadVideoPosterThumbnail(
     context: Context,
@@ -3104,7 +3380,7 @@ internal suspend fun resolvePlaybackSpec(
     return null
 }
 
-private suspend fun exportAttachmentToMediaStoreOrShare(
+internal suspend fun exportAttachmentToMediaStoreOrShare(
     context: Context,
     ref: AttachmentRef,
     agentId: String,
@@ -3263,7 +3539,9 @@ internal fun inferMimeFromExtension(name: String): String {
 private fun StreamingVideoAttachmentCard(
     ref: AttachmentRef,
     agentId: String,
-    repository: ChatRepository
+    repository: ChatRepository,
+    mediaTargetKey: String? = null,
+    isMediaOnlyEntry: Boolean = false
 ) {
     val context = LocalContext.current
     val colors = RokBotPalette
@@ -3271,6 +3549,13 @@ private fun StreamingVideoAttachmentCard(
     val haptics = rememberRokBotHaptics()
     val scope = rememberCoroutineScope()
     val scrollSignal = LocalChatScrollSignal.current
+    val mediaRegistry = LocalMediaTargetRegistry.current
+    val liftedMediaKey = LocalLiftedMediaKey.current
+    if (mediaTargetKey != null && mediaRegistry != null) {
+        DisposableEffect(mediaTargetKey, mediaRegistry) {
+            onDispose { mediaRegistry.remove(mediaTargetKey) }
+        }
+    }
     val hostStorageKey = remember(repository) { repository.api.currentHostStorageKey() }
     val stablePosterKey = remember(hostStorageKey, agentId, ref.resolvedPath) {
         ref.resolvedPath?.takeIf { it.isNotBlank() }?.let {
@@ -3291,7 +3576,6 @@ private fun StreamingVideoAttachmentCard(
     }
     var lightboxItem by remember(ref.resolvedPath) { mutableStateOf<MediaLightboxItem?>(null) }
     var loading by remember(ref.resolvedPath) { mutableStateOf(false) }
-    var showVideoMenu by remember { mutableStateOf(false) }
 
     fun launchVideoPlayback() {
         if (loading) return
@@ -3311,6 +3595,7 @@ private fun StreamingVideoAttachmentCard(
                 lightboxItem = MediaLightboxItem(
                     source = spec.first.toString(),
                     name = ref.resolvedName,
+                    caption = ref.caption,
                     mimeType = ref.resolvedMime ?: inferMimeFromExtension(ref.resolvedName),
                     headers = spec.second,
                     isVideo = true,
@@ -3402,19 +3687,32 @@ private fun StreamingVideoAttachmentCard(
             .widthIn(max = 280.dp)
             .heightIn(max = 360.dp)
             .aspectRatio(aspectRatio, matchHeightConstraintsFirst = false)
+            .then(
+                if (mediaTargetKey != null && mediaRegistry != null) {
+                    Modifier.onPlaced { coords ->
+                        mediaRegistry[mediaTargetKey] = RegisteredMediaTarget(
+                            key = mediaTargetKey,
+                            ref = ref,
+                            coords = coords,
+                            isMediaOnlyEntry = isMediaOnlyEntry
+                        )
+                    }
+                } else {
+                    Modifier
+                }
+            )
+            .graphicsLayer {
+                alpha = if (mediaTargetKey != null && liftedMediaKey == mediaTargetKey) 0f else 1f
+            }
             .clip(RoundedCornerShape(16.dp))
             .background(Color.Black)
-            .combinedClickable(
+            .clickable(
                 interactionSource = interactionSource,
                 indication = null,
                 onClick = {
-                    if (loading) return@combinedClickable
+                    if (loading) return@clickable
                     haptics.tick()
                     launchVideoPlayback()
-                },
-                onLongClick = {
-                    haptics.lightClick()
-                    showVideoMenu = true
                 }
             ),
         contentAlignment = Alignment.Center
@@ -3492,87 +3790,118 @@ private fun StreamingVideoAttachmentCard(
             onDismiss = { lightboxItem = null }
         )
     }
+}
 
-    if (showVideoMenu) {
-        ModalBottomSheet(
-            onDismissRequest = { showVideoMenu = false },
-            containerColor = colors.bgHeader,
-            shape = SquircleSheetShape()
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = ref.resolvedName,
-                    color = colors.textPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.MiddleEllipsis,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
-                )
-                HorizontalDivider(thickness = RokBotSize.divider, color = colors.borderSubtle)
-                Spacer(Modifier.height(2.dp))
-                AttachmentActionSheetRow(
-                    icon = Icons.Rounded.PlayArrow,
-                    label = tr("播放视频", "Play video"),
-                    onClick = {
-                        haptics.tick()
-                        showVideoMenu = false
-                        launchVideoPlayback()
-                    }
-                )
-                AttachmentActionSheetRow(
-                    icon = Icons.Rounded.Download,
-                    label = tr("保存到相册", "Save to gallery"),
-                    onClick = {
-                        haptics.confirm()
-                        showVideoMenu = false
-                        scope.launch {
-                            val ok = exportAttachmentToMediaStoreOrShare(context, ref, agentId, repository, saveToGallery = true)
-                            Toast.makeText(
-                                context,
-                                if (ok) {
-                                    if (isZh) "已保存到相册" else "Saved to gallery"
-                                } else {
-                                    if (isZh) "保存失败" else "Save failed"
-                                },
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    }
-                )
-                AttachmentActionSheetRow(
-                    icon = Icons.Rounded.Share,
-                    label = tr("分享视频", "Share video"),
-                    onClick = {
-                        haptics.tick()
-                        showVideoMenu = false
-                        scope.launch {
-                            val ok = exportAttachmentToMediaStoreOrShare(context, ref, agentId, repository, saveToGallery = false)
-                            if (!ok) {
-                                Toast.makeText(context, if (isZh) "无法分享此视频" else "Unable to share video", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }
-                )
-                AttachmentActionSheetRow(
-                    icon = Icons.Rounded.ContentCopy,
-                    label = tr("复制文件名", "Copy filename"),
-                    onClick = {
-                        haptics.confirm()
-                        showVideoMenu = false
-                        copyToClipboard(context, ref.resolvedName)
-                        Toast.makeText(context, if (isZh) "已复制文件名" else "Filename copied", Toast.LENGTH_SHORT).show()
-                    }
-                )
-                Spacer(Modifier.height(10.dp))
+@Composable
+internal fun LiftedMediaPreview(
+    ref: AttachmentRef,
+    agentId: String,
+    repository: ChatRepository
+) {
+    val context = LocalContext.current
+    val isVideo = isVideoAttachment(ref)
+    if (isVideo) {
+        val hostStorageKey = remember(repository) { repository.api.currentHostStorageKey() }
+        val stablePosterKey = remember(hostStorageKey, agentId, ref.resolvedPath) {
+            ref.resolvedPath?.takeIf { it.isNotBlank() }?.let {
+                MediaDiskCache.stableMediaCacheKey(hostStorageKey, agentId, it, "poster")
+            }.orEmpty()
+        }
+        var posterBitmap by remember(stablePosterKey) {
+            val mem = if (stablePosterKey.isNotEmpty()) videoPosterMemoryCache.get(stablePosterKey)?.asImageBitmap() else null
+            mutableStateOf(mem)
+        }
+        LaunchedEffect(ref.resolvedPath, agentId) {
+            if (posterBitmap == null) {
+                posterBitmap = loadVideoPosterThumbnail(context, ref, agentId, repository)
             }
         }
+        val ratio = remember(ref.width, ref.height, posterBitmap) {
+            val w = ref.width
+            val h = ref.height
+            when {
+                w != null && h != null && w > 0 && h > 0 -> (w.toFloat() / h.toFloat()).coerceIn(0.55f, 2.4f)
+                posterBitmap != null && posterBitmap!!.width > 0 && posterBitmap!!.height > 0 ->
+                    (posterBitmap!!.width.toFloat() / posterBitmap!!.height.toFloat()).coerceIn(0.55f, 2.4f)
+                else -> 1.4f
+            }
+        }
+        Box(
+            modifier = Modifier
+                .widthIn(max = 280.dp)
+                .heightIn(max = 360.dp)
+                .aspectRatio(ratio, matchHeightConstraintsFirst = false)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color.Black),
+            contentAlignment = Alignment.Center
+        ) {
+            posterBitmap?.let { poster ->
+                Image(
+                    bitmap = poster,
+                    contentDescription = ref.resolvedName,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(30.dp)
+                )
+            }
+            val durMs = ref.resolvedDurationMs ?: 0L
+            if (durMs > 0L) {
+                Surface(
+                    shape = RoundedCornerShape(RokBotRadius.pill),
+                    color = Color.Black.copy(alpha = 0.45f),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(6.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(10.dp)
+                        )
+                        Text(
+                            text = formatDurationSeconds(durMs),
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            style = TextStyle(fontFeatureSettings = "tnum")
+                        )
+                    }
+                }
+            }
+        }
+    } else {
+        val explicitRatio = if (ref.width != null && ref.height != null && ref.width > 0 && ref.height > 0) {
+            ref.width.toFloat() / ref.height.toFloat()
+        } else null
+        val (wDp, hDp) = computeSingleImageSizeDp(explicitRatio)
+        AttachmentImageCard(
+            ref = ref,
+            agentId = agentId,
+            repository = repository,
+            targetMaxPx = 540,
+            onOpenImage = {},
+            modifier = Modifier.size(width = wDp.dp, height = hDp.dp)
+        )
     }
 }
 
@@ -4617,7 +4946,7 @@ private fun isAudioAttachment(ref: AttachmentRef): Boolean {
         name.endsWith(".ogg") || name.endsWith(".aac") || name.endsWith(".flac") || name.endsWith(".opus")
 }
 
-private fun isVideoAttachment(ref: AttachmentRef): Boolean {
+internal fun isVideoAttachment(ref: AttachmentRef): Boolean {
     if (ref.kind == "video") return true
     val mime = ref.resolvedMime?.lowercase().orEmpty()
     if (mime.startsWith("video/")) return true

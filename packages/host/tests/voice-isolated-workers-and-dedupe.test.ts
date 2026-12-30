@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { PENDING_WORK_SCOPE, type PendingWorkEntry } from '../src/kernel/turn-continuity.js';
 import { createHostServer, type HostServer } from '../src/server/app.js';
 import { dedupeVoiceStepContinuation } from '../src/kernel/voice-tools.js';
 
@@ -11,6 +12,7 @@ const mockServers: Array<{ close: () => Promise<void> }> = [];
 const tmpDirs: string[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.allSettled(servers.splice(0).map((s) => s.stop()));
   await Promise.allSettled(mockServers.splice(0).map((m) => m.close()));
   for (const dir of tmpDirs.splice(0)) {
@@ -424,6 +426,286 @@ describe('isolated voice workers, non-blocking execution, and zero stutter', () 
     ]) {
       const src = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
       expect(src).toContain('UTF8Encoding($false)');
+    }
+  });
+});
+
+describe('voice background subagent PendingWorkLedger disarm', () => {
+  function configureVoiceAndWorkerModels(server: HostServer, mockUrl: string) {
+    server.db.saveModelConfig(
+      {
+        version: 1,
+        providers: [{ id: 'p-mock', name: 'Mock', apiFormat: 'openai', baseUrl: mockUrl, apiKey: 'sk-test' }],
+        profiles: [
+          { id: 'prof-primary', name: 'Primary', providerId: 'p-mock', model: 'gpt-4o' },
+          { id: 'prof-voice', name: 'VoiceFast', providerId: 'p-mock', model: 'voice-fast-chat' },
+        ],
+        defaultRoute: { profileId: 'prof-primary', effort: 'default', fallbacks: [] },
+        botRoutes: {},
+        botVoiceRoutes: {},
+        scenarioRoutes: { voiceCall: { profileId: 'prof-voice', effort: 'default' } },
+      },
+      'ok',
+      null,
+    );
+  }
+
+  function readPersistedPending(server: HostServer): PendingWorkEntry[] {
+    const saved = server.db.getJsonScope<{ pending?: PendingWorkEntry[] }>(PENDING_WORK_SCOPE, { pending: [] });
+    return Array.isArray(saved.pending) ? saved.pending : [];
+  }
+
+  it('disarms voice background subagent on done without calling syncActiveProgress or triggering watchdog stalls', async () => {
+    let releaseWorker!: () => void;
+    const workerGate = new Promise<void>((resolve) => {
+      releaseWorker = resolve;
+    });
+    const mock = await startMockOpenAi(async (body, _idx, res) => {
+      if (body.model === 'voice-fast-chat') {
+        writeSseTextAndToolCall(res, '好，我帮你查一下。', {
+          id: 'call_rv_done',
+          name: 'RunVoiceTask',
+          arguments: { task: '查一下服务器状态', includeLiveScreen: false },
+        });
+        return;
+      }
+      await workerGate;
+      writeSseReply(res, '服务器状态正常。');
+    });
+
+    const { server, admin } = createServerAndAdmin();
+    configureVoiceAndWorkerModels(server, mock.url);
+
+    try {
+      const res = await server.kernel.streamVoiceTurn('main', admin.id, '帮我查一下服务器状态', () => {});
+      expect(res.ok).toBe(true);
+      expect(res.dispatchedVoiceTask).toBe(true);
+      const workerId = res.voiceWorkerId!;
+      expect(workerId).toBeTruthy();
+
+      expect(server.kernel.pendingWorkLedger.listLiveWork('main').some((w) => w.workId === workerId)).toBe(true);
+
+      const disarmSpy = vi.spyOn(server.kernel.pendingWorkLedger, 'disarmSubagent');
+      const syncSpy = vi.spyOn(server.kernel, 'syncActiveProgress');
+
+      releaseWorker();
+      const outcome = await server.kernel.awaitSubagent(workerId, 5_000);
+      expect(outcome?.status).toBe('done');
+
+      expect(disarmSpy).toHaveBeenCalledWith('main', workerId);
+      expect(syncSpy).not.toHaveBeenCalled();
+      expect(server.kernel.pendingWorkLedger.listLiveWork('main').some((w) => w.workId === workerId)).toBe(false);
+      expect(readPersistedPending(server).some((w) => w.workId === workerId)).toBe(false);
+
+      // Watchdog tick past the 15-minute stall threshold must not emit false stall alerts.
+      const noticed = server.kernel.backgroundWatchdog.tick(Date.now() + 20 * 60_000);
+      expect(noticed).toBe(0);
+      expect(server.db.listActivityInbox(admin.id).some((item) => item.kind === 'subagent-stalled')).toBe(false);
+    } finally {
+      releaseWorker();
+    }
+  });
+
+  it('disarms voice background subagent on error without calling syncActiveProgress', async () => {
+    let releaseWorker!: () => void;
+    const workerGate = new Promise<void>((resolve) => {
+      releaseWorker = resolve;
+    });
+    const mock = await startMockOpenAi(async (body, _idx, res) => {
+      if (body.model === 'voice-fast-chat') {
+        writeSseTextAndToolCall(res, '好，我帮你看一下。', {
+          id: 'call_rv_err',
+          name: 'RunVoiceTask',
+          arguments: { task: '触发一个失败任务', includeLiveScreen: false },
+        });
+        return;
+      }
+      await workerGate;
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'bad worker request', type: 'invalid_request_error' } }));
+    });
+
+    const { server, admin } = createServerAndAdmin();
+    configureVoiceAndWorkerModels(server, mock.url);
+
+    try {
+      const res = await server.kernel.streamVoiceTurn('main', admin.id, '帮我跑个任务', () => {});
+      expect(res.ok).toBe(true);
+      const workerId = res.voiceWorkerId!;
+      expect(workerId).toBeTruthy();
+      expect(server.kernel.pendingWorkLedger.listLiveWork('main').some((w) => w.workId === workerId)).toBe(true);
+
+      const disarmSpy = vi.spyOn(server.kernel.pendingWorkLedger, 'disarmSubagent');
+      const syncSpy = vi.spyOn(server.kernel, 'syncActiveProgress');
+
+      releaseWorker();
+      const outcome = await server.kernel.awaitSubagent(workerId, 5_000);
+      expect(outcome?.status).toBe('error');
+
+      expect(disarmSpy).toHaveBeenCalledWith('main', workerId);
+      expect(syncSpy).not.toHaveBeenCalled();
+      expect(server.kernel.pendingWorkLedger.listLiveWork('main').some((w) => w.workId === workerId)).toBe(false);
+      expect(readPersistedPending(server).some((w) => w.workId === workerId)).toBe(false);
+      expect(server.kernel.backgroundWatchdog.tick(Date.now() + 20 * 60_000)).toBe(0);
+    } finally {
+      releaseWorker();
+    }
+  });
+
+  it('disarms voice background subagent on abort without calling syncActiveProgress', async () => {
+    let releaseWorker!: () => void;
+    const workerGate = new Promise<void>((resolve) => {
+      releaseWorker = resolve;
+    });
+    const mock = await startMockOpenAi(async (body, _idx, res) => {
+      if (body.model === 'voice-fast-chat') {
+        writeSseTextAndToolCall(res, '好，我这就开始。', {
+          id: 'call_rv_abort',
+          name: 'RunVoiceTask',
+          arguments: { task: '持续检查日志', includeLiveScreen: false },
+        });
+        return;
+      }
+      await workerGate;
+      if (!res.writableEnded) {
+        writeSseReply(res, 'late response');
+      }
+    });
+
+    const { server, admin } = createServerAndAdmin();
+    configureVoiceAndWorkerModels(server, mock.url);
+
+    try {
+      const res = await server.kernel.streamVoiceTurn('main', admin.id, '帮我查日志', () => {});
+      expect(res.ok).toBe(true);
+      const workerId = res.voiceWorkerId!;
+      expect(workerId).toBeTruthy();
+      expect(server.kernel.pendingWorkLedger.listLiveWork('main').some((w) => w.workId === workerId)).toBe(true);
+
+      const disarmSpy = vi.spyOn(server.kernel.pendingWorkLedger, 'disarmSubagent');
+      const syncSpy = vi.spyOn(server.kernel, 'syncActiveProgress');
+
+      expect(server.kernel.subagents.abortSubagent(workerId, 'caller cancelled', 'main')).toBe(true);
+      const outcome = await server.kernel.awaitSubagent(workerId, 5_000);
+      expect(outcome?.status).toBe('aborted');
+
+      expect(disarmSpy).toHaveBeenCalledWith('main', workerId);
+      expect(syncSpy).not.toHaveBeenCalled();
+      expect(server.kernel.pendingWorkLedger.listLiveWork('main').some((w) => w.workId === workerId)).toBe(false);
+      expect(readPersistedPending(server).some((w) => w.workId === workerId)).toBe(false);
+      expect(server.kernel.backgroundWatchdog.tick(Date.now() + 20 * 60_000)).toBe(0);
+    } finally {
+      releaseWorker();
+    }
+  });
+
+  it('preserves shuttingDown disarm semantics for voice subagents (retains aborted, disarms done)', async () => {
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    let voiceCallCount = 0;
+    const mock = await startMockOpenAi(async (body, _idx, res) => {
+      if (body.model === 'voice-fast-chat') {
+        const idx = ++voiceCallCount;
+        writeSseTextAndToolCall(res, '好的。', {
+          id: `call_rv_sd_${idx}`,
+          name: 'RunVoiceTask',
+          arguments: { task: idx === 1 ? 'shutdown-abort-task' : 'shutdown-done-task', includeLiveScreen: false },
+        });
+        return;
+      }
+      const joined = body.messages.map((m) => String(m.content)).join('\n');
+      await (joined.includes('shutdown-abort-task') ? firstGate : secondGate);
+      if (!res.writableEnded) {
+        writeSseReply(res, '完成。');
+      }
+    });
+
+    const { server, admin } = createServerAndAdmin();
+    configureVoiceAndWorkerModels(server, mock.url);
+
+    try {
+      const first = await server.kernel.streamVoiceTurn('main', admin.id, '任务一', () => {});
+      const firstId = first.voiceWorkerId!;
+      const second = await server.kernel.streamVoiceTurn('main', admin.id, '任务二', () => {});
+      const secondId = second.voiceWorkerId!;
+
+      expect(server.kernel.pendingWorkLedger.listLiveWork('main').some((w) => w.workId === firstId)).toBe(true);
+      expect(server.kernel.pendingWorkLedger.listLiveWork('main').some((w) => w.workId === secondId)).toBe(true);
+
+      const disarmSpy = vi.spyOn(server.kernel.pendingWorkLedger, 'disarmSubagent');
+      const syncSpy = vi.spyOn(server.kernel, 'syncActiveProgress');
+
+      server.kernel.pendingWorkLedger.shuttingDown = true;
+
+      // Aborted during shutdown must stay in the ledger for restart recovery.
+      expect(server.kernel.subagents.abortSubagent(firstId, 'Host shutting down', 'main')).toBe(true);
+      const firstOutcome = await server.kernel.awaitSubagent(firstId, 5_000);
+      expect(firstOutcome?.status).toBe('aborted');
+      expect(disarmSpy).not.toHaveBeenCalledWith('main', firstId);
+      expect(server.kernel.pendingWorkLedger.listLiveWork('main').some((w) => w.workId === firstId)).toBe(true);
+
+      // Completed (done) during shutdown must still disarm.
+      releaseSecond();
+      const secondOutcome = await server.kernel.awaitSubagent(secondId, 5_000);
+      expect(secondOutcome?.status).toBe('done');
+      expect(disarmSpy).toHaveBeenCalledWith('main', secondId);
+      expect(server.kernel.pendingWorkLedger.listLiveWork('main').some((w) => w.workId === secondId)).toBe(false);
+      expect(syncSpy).not.toHaveBeenCalled();
+    } finally {
+      releaseFirst();
+      releaseSecond();
+    }
+  });
+
+  it('keeps non-voice background subagent disarm and syncActiveProgress behavior unchanged', async () => {
+    let releaseWorker!: () => void;
+    const workerGate = new Promise<void>((resolve) => {
+      releaseWorker = resolve;
+    });
+    const mock = await startMockOpenAi(async (body, _idx, res) => {
+      const joined = body.messages.map((m) => String(m.content)).join('\n');
+      if (joined.includes('[A background task just completed]')) {
+        writeSseReply(res, '已收到后台结果。');
+        return;
+      }
+      await workerGate;
+      writeSseReply(res, '普通后台任务完成。');
+    });
+
+    const { server, admin } = createServerAndAdmin();
+    configureVoiceAndWorkerModels(server, mock.url);
+
+    try {
+      const bg = server.kernel.spawnBackgroundSubagent({
+        parentAgentId: 'main',
+        conversationAgentId: 'main',
+        userId: admin.id,
+        prompt: '执行普通后台分析',
+        subagentType: 'generalPurpose',
+        wakeParent: false,
+      });
+      expect(bg.ok).toBe(true);
+      const workerId = bg.subagentId!;
+      expect(server.kernel.pendingWorkLedger.listLiveWork('main').some((w) => w.workId === workerId)).toBe(true);
+
+      const disarmSpy = vi.spyOn(server.kernel.pendingWorkLedger, 'disarmSubagent');
+      const syncSpy = vi.spyOn(server.kernel, 'syncActiveProgress');
+
+      releaseWorker();
+      const outcome = await server.kernel.awaitSubagent(workerId, 5_000);
+      expect(outcome?.status).toBe('done');
+
+      expect(disarmSpy).toHaveBeenCalledWith('main', workerId);
+      expect(syncSpy).toHaveBeenCalledWith('main', { publish: true });
+      expect(server.kernel.pendingWorkLedger.listLiveWork('main').some((w) => w.workId === workerId)).toBe(false);
+    } finally {
+      releaseWorker();
     }
   });
 });

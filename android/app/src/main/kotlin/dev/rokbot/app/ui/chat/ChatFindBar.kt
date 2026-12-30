@@ -131,7 +131,14 @@ fun buildChatFindMatches(
 }
 
 private fun extractSearchableText(item: NormalizedChatItem): String = when (item) {
-    is NormalizedChatItem.MessageBubble -> item.content
+    is NormalizedChatItem.MessageBubble -> {
+        val captions = item.attachments.mapNotNull { it.caption?.trim()?.takeIf { c -> c.isNotEmpty() } }
+        when {
+            captions.isEmpty() -> item.content
+            item.content.isBlank() -> captions.joinToString("\n")
+            else -> (listOf(item.content) + captions).joinToString("\n")
+        }
+    }
     is NormalizedChatItem.ReasoningCard -> item.text
     is NormalizedChatItem.ApprovalCard -> listOfNotNull(item.title, item.subtitle, item.detail).joinToString("\n")
     is NormalizedChatItem.FormCard -> item.prompt

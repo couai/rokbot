@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
+import dev.rokbot.app.data.model.AttachmentRef
 import dev.rokbot.app.ui.components.LocalBackSwipeLock
 import dev.rokbot.app.ui.components.LocalBotTint
 import dev.rokbot.app.ui.components.RokBotHaptics
@@ -251,7 +252,13 @@ data class LongPressTarget(
     val bubbleShape: RoundedCornerShape = RoundedCornerShape(20.dp),
     val isSameRunAsPrev: Boolean = false,
     val isSameRunAsNext: Boolean = false,
-    val applyOuterShadow: Boolean = true
+    val applyOuterShadow: Boolean = true,
+    val mediaAttachment: AttachmentRef? = null,
+    val mediaTargetKey: String? = null,
+    val isMediaOnlyEntry: Boolean = false,
+    val captionText: String? = null,
+    val captionTargetKey: String? = null,
+    val captionSourceEntryId: String? = null
 )
 
 data class OverlayAction(
@@ -1116,6 +1123,11 @@ private fun EmojiGridPickerSheet(
 
 /** Standard grouped overlay actions (matching ref-06 grouping + RokBot Round 7 action matrix). */
 object OverlayActions {
+    // Group -1: Media-specific actions (shown only when long-pressing an image or video)
+    val ViewImage = OverlayAction("view_image", "查看大图", "View image", Icons.Rounded.OpenInFull, group = -1)
+    val PlayVideo = OverlayAction("play_video", "播放视频", "Play video", Icons.Rounded.PlayArrow, group = -1)
+    val ShareMedia = OverlayAction("share_media", "分享", "Share", Icons.Rounded.Share, group = 1)
+
     // Group 0: Reply & Threading / Unread / Copy table
     val Reply = OverlayAction("reply", "引用回复", "Reply", Icons.AutoMirrored.Rounded.Reply, group = 0)
     val MarkUnread = OverlayAction("mark_unread", "标为未读", "Mark as unread", Icons.Rounded.MarkChatUnread, group = 0)

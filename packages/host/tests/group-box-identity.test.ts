@@ -286,8 +286,6 @@ it('scopes group worker working-state writes and Ralph prompt reads per speaker'
     subagents: {} as never,
     workerResourceLock: {} as never,
     workingState: kernel.workingState,
-    isDualBrainFrontdeskEnabled: () => false,
-    resolveAgentExecutionMode: () => 'single',
     syncActiveProgress: () => {},
     turnAttachments: {} as never,
     executeSubagentLoop: (p) => {

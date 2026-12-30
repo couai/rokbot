@@ -73,6 +73,7 @@ const FALLBACK_CATALOG: ConnectorCatalogItem[] = [
   { id: 'telegram', name: 'Telegram', description: 'Bot 频道消息推送与交互', category: 'comm', transport: 'oauth', authType: 'bearer', official: true },
   { id: 'feishu', name: '飞书 / Lark', description: '飞书群消息、文档与审批流', category: 'comm', transport: 'oauth', authType: 'oauth', official: true },
   { id: 'github', name: 'GitHub', description: '仓库 Issues、PR 审查与 Actions', category: 'dev', transport: 'oauth', authType: 'oauth', official: true },
+  { id: 'gitea', name: 'Gitea / Forgejo', description: '自托管 Gitea / Forgejo 仓库、Issues 与 PR', category: 'dev', transport: 'http', authType: 'api-key', connectionMode: 'token', official: true },
   { id: 'linear', name: 'Linear', description: '研发需求追踪与周期看板', category: 'dev', transport: 'oauth', authType: 'oauth', official: true },
   { id: 'jira', name: 'Jira', description: '敏捷工单状态同步与检索', category: 'dev', transport: 'oauth', authType: 'oauth', official: true },
   { id: 'sentry', name: 'Sentry', description: '线上错误堆栈追踪与告警诊断', category: 'dev', transport: 'oauth', authType: 'bearer', official: true },
@@ -164,8 +165,9 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
   const [customHeaders, setCustomHeaders] = useState('');
   const [customEditorMode, setCustomEditorMode] = useState<'form' | 'json'>('form');
   const [customName, setCustomName] = useState('');
-  const [customKind, setCustomKind] = useState<'mcp-http' | 'mcp-stdio'>('mcp-http');
+  const [customKind, setCustomKind] = useState<'mcp-http' | 'http-api' | 'mcp-stdio'>('mcp-http');
   const [customUrl, setCustomUrl] = useState('');
+  const [customHttpActions, setCustomHttpActions] = useState('');
   const [customCmd, setCustomCmd] = useState('');
   const [customArgs, setCustomArgs] = useState('');
   const [customEnvJson, setCustomEnvJson] = useState('{}');
@@ -355,7 +357,7 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
       await api.installConnector({
         catalogId: item.id,
         name: item.name,
-        kind: item.transport === 'stdio' ? 'mcp-stdio' : item.authType === 'oauth' ? 'oauth' : 'mcp-http',
+        kind: (item as ConnectorCatalogItem & { kind?: string }).kind || (item.transport === 'stdio' ? 'mcp-stdio' : item.authType === 'oauth' ? 'oauth' : 'mcp-http'),
         category: item.category,
         url: item.endpointUrl,
         command: item.command,
@@ -564,9 +566,11 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
     setEditingMcpId(conn?.id);
     setCustomName(conn?.name ?? '');
     setCustomUrl(conn?.url ?? '');
-    setCustomKind('mcp-http');
+    setCustomKind(conn?.kind === 'http-api' ? 'http-api' : 'mcp-http');
     setCustomAuth({});
     setCustomHeaders('');
+    const existingActions = (conn?.config as Record<string, unknown> | undefined)?.httpActions;
+    setCustomHttpActions(existingActions && typeof existingActions === 'object' ? JSON.stringify(existingActions, null, 2) : '');
     setCustomCmd('');
     setCustomArgs('');
     setCustomEnvJson('{}');
@@ -579,11 +583,12 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
     name: customName.trim(),
     kind: customKind,
     ...(!editingMcpId ? { category: 'custom', enabled: true } : {}),
-    ...(customKind === 'mcp-http'
+    ...(customKind === 'mcp-http' || customKind === 'http-api'
       ? {
           url: customUrl.trim(),
           ...(Object.keys(customAuth).length ? { auth: customAuth } : {}),
           ...(customHeaders.trim() ? { headers: JSON.parse(customHeaders) } : {}),
+          ...(customHttpActions.trim() ? { httpActions: JSON.parse(customHttpActions) } : {}),
         }
       : {
           command: customCmd.trim(),
@@ -597,7 +602,7 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
       try {
         setCustomJsonText(JSON.stringify(customFormDocument(), null, 2));
       } catch {
-        pushToast(bi('请求头 JSON 无效', 'Invalid headers JSON', lang), 'warning');
+        pushToast(bi('请求头或 HTTP 动作 JSON 无效', 'Invalid headers or HTTP actions JSON', lang), 'warning');
         return;
       }
     } else if (nextMode === 'form' && customEditorMode === 'json') {
@@ -606,8 +611,9 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
         const { auth, headers } = customMcpCredentials(parsed);
         setCustomAuth(auth ?? {});
         setCustomHeaders(headers ? JSON.stringify(headers, null, 2) : '');
+        setCustomHttpActions(parsed.httpActions && typeof parsed.httpActions === 'object' ? JSON.stringify(parsed.httpActions, null, 2) : '');
         if (typeof parsed.name === 'string') setCustomName(parsed.name);
-        if (!editingMcpId && (parsed.kind === 'mcp-stdio' || parsed.kind === 'mcp-http')) setCustomKind(parsed.kind);
+        if (!editingMcpId && (parsed.kind === 'mcp-stdio' || parsed.kind === 'mcp-http' || parsed.kind === 'http-api')) setCustomKind(parsed.kind);
         if (typeof parsed.url === 'string') setCustomUrl(parsed.url);
         if (typeof parsed.command === 'string') setCustomCmd(parsed.command);
         if (Array.isArray(parsed.args)) setCustomArgs(parsed.args.map(String).join(' '));
@@ -628,19 +634,23 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
         pushToast(bi('请填写名称', 'Name is required', lang), 'warning');
         return;
       }
-      const kind = editingMcpId ? 'mcp-http' : String(doc.kind || 'mcp-http');
+      const kind = editingMcpId ? (customKind === 'http-api' ? 'http-api' : 'mcp-http') : String(doc.kind || 'mcp-http');
+      const isHttpKind = kind === 'mcp-http' || kind === 'http-api';
       const fields = {
         name: doc.name.trim(),
         ...(typeof doc.url === 'string' ? { url: doc.url.trim() } : {}),
-        ...(kind === 'mcp-http'
-          ? customMcpCredentials(doc)
+        ...(isHttpKind
+          ? {
+              ...customMcpCredentials(doc),
+              ...(doc.httpActions && typeof doc.httpActions === 'object' ? { httpActions: doc.httpActions } : {}),
+            }
           : {
               ...(typeof doc.command === 'string' ? { command: doc.command } : {}),
               ...(doc.env || doc.args ? { config: { env: doc.env, args: doc.args } } : {}),
             }),
       };
-      if (kind === 'mcp-http' && !fields.url) {
-        pushToast(bi('请填写 MCP 服务地址', 'MCP endpoint URL is required', lang), 'warning');
+      if (isHttpKind && !fields.url) {
+        pushToast(bi('请填写服务地址', 'Endpoint URL is required', lang), 'warning');
         return;
       }
       if (editingMcpId) await api.updateConnector(editingMcpId, fields);
@@ -648,7 +658,7 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
       resetCustomEditor();
       await loadAll();
       pushToast(editingMcpId ? bi('连接器已保存，请测试连接', 'Connector saved. Test the connection.', lang)
-        : bi('已添加自定义 MCP', 'Custom MCP added', lang), 'success');
+        : bi('已添加自定义连接器', 'Custom connector added', lang), 'success');
     } catch (err) {
       pushToast(err instanceof SyntaxError ? bi('MCP 配置 JSON 无效', 'Invalid MCP configuration JSON', lang)
         : err instanceof Error ? err.message : 'Save failed', 'danger');
@@ -978,15 +988,19 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
                         isAdmin
                           ? [
                               { value: 'mcp-http', label: 'HTTP / SSE MCP' },
+                              { value: 'http-api', label: bi('声明式 REST (HTTP Actions)', 'Declarative REST (HTTP Actions)', lang) },
                               { value: 'mcp-stdio', label: 'Local Stdio MCP' },
                             ]
-                          : [{ value: 'mcp-http', label: 'HTTP / SSE MCP' }]
+                          : [
+                              { value: 'mcp-http', label: 'HTTP / SSE MCP' },
+                              { value: 'http-api', label: bi('声明式 REST (HTTP Actions)', 'Declarative REST (HTTP Actions)', lang) },
+                            ]
                       }
-                      onChange={(val) => setCustomKind(val as 'mcp-http' | 'mcp-stdio')}
+                      onChange={(val) => setCustomKind(val as 'mcp-http' | 'http-api' | 'mcp-stdio')}
                       className="h-9"
                     />
                   </div>
-                  {customKind === 'mcp-http' ? (
+                  {customKind === 'mcp-http' || customKind === 'http-api' ? (
                     <>
                       <input
                         type="url"
@@ -994,7 +1008,7 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
                         data-testid="custom-mcp-url-input"
                         value={customUrl}
                         onChange={(e) => setCustomUrl(e.target.value)}
-                        placeholder="https://mcp.example.com/sse"
+                        placeholder={customKind === 'http-api' ? 'https://gitea.example.com' : 'https://mcp.example.com/sse'}
                         className="w-full h-9 px-3 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-sm outline-none"
                       />
                       <input
@@ -1003,7 +1017,7 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
                         data-testid="custom-mcp-token-input"
                         value={String(customAuth.bearerToken ?? '')}
                         onChange={(e) => setCustomAuth({ ...customAuth, bearerToken: e.target.value.trim() || undefined })}
-                        placeholder={bi('Bearer Token（可选）', 'Bearer token (optional)', lang)}
+                        placeholder={bi('Bearer Token / API Key（可选）', 'Bearer token / API key (optional)', lang)}
                         className="w-full h-9 px-3 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-sm outline-none"
                       />
                       <textarea
@@ -1014,6 +1028,16 @@ export const ConnectorsCenterContent: React.FC<ConnectorsCenterContentProps> = (
                         placeholder={bi('请求头（JSON，可选）', 'Headers (JSON, optional)', lang)}
                         className="w-full p-3 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-xs font-mono outline-none"
                       />
+                      {customKind === 'http-api' && (
+                        <textarea
+                          rows={4}
+                          data-testid="custom-http-actions-input"
+                          value={customHttpActions}
+                          onChange={(e) => setCustomHttpActions(e.target.value)}
+                          placeholder={'{\n  "list_items": { "method": "GET", "urlTemplate": "{{config.baseUrl}}/api/v1/items", "fields": ["id", "title"] }\n}'}
+                          className="w-full p-3 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-xs font-mono outline-none"
+                        />
+                      )}
                       {editingMcpId && <p className="text-xs text-[var(--rok-text-muted)]">
                         {bi('凭据和请求头留空时保留原值。', 'Leave credentials and headers blank to keep them.', lang)}
                       </p>}

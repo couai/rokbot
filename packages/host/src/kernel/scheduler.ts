@@ -7,10 +7,13 @@ export {
   verifyWebhookBearer,
   verifyWebhookHmac,
 } from './scheduler/webhook-headers.js';
+export { AUTOMATION_UNATTENDED_POLICIES, normalizeUnattendedPolicy } from './scheduler/types.js';
 export type {
+  AutomationRunContext,
   AutomationSummaryRecord,
   AutomationTriggerFn,
   AutomationTriggerPayloadContext,
   AutomationTriggerType,
+  AutomationUnattendedPolicy,
   AutomationWebhookCredentialResult,
 } from './scheduler/types.js';

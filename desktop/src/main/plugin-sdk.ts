@@ -4,7 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const PLUGIN_API_VERSION = 1;
-export const SUPPORTED_PLUGIN_API_VERSIONS = new Set([1, 2]);
+export const SUPPORTED_PLUGIN_API_VERSIONS = new Set([1, 2, 3]);
 export const TOOL_NAMESPACE_PREFIX = 'plg_';
 export const RESERVED_PLUGIN_IDS = new Set(['__host__', 'system', 'core', 'marketplace']);
 
@@ -63,7 +63,7 @@ export interface PluginActionDef {
 
 export interface PluginManifestV1 {
   id: string;
-  apiVersion: 1 | 2;
+  apiVersion: 1 | 2 | 3;
   version: string;
   name: string | Record<string, string>;
   description: string | Record<string, string>;
@@ -83,6 +83,8 @@ export interface PluginManifestV1 {
     shell: boolean;
     botWake?: boolean;
     notifications?: boolean;
+    state?: boolean | 'read' | 'write';
+    schedules?: boolean | 'read' | 'write';
   };
   events?: string[];
   promptInstructions?: string | Record<string, string>;
@@ -100,6 +102,7 @@ export interface PluginToolDef {
   namespacedName: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  readOnlyHint?: boolean;
   run?: (input: unknown, ctx?: unknown) => Promise<unknown> | unknown;
 }
 
@@ -202,37 +205,66 @@ export function validatePluginManifest(raw: unknown): PluginManifestV1 {
       : ['darwin', 'win32', 'linux'];
   if (platforms.length === 0) throw new Error('manifest.platforms contains no supported OS');
 
-  const rawPerms = (r.permissions && typeof r.permissions === 'object' ? r.permissions : {}) as Record<string, unknown>;
-  const network: string[] = [];
-  if (Array.isArray(rawPerms.network)) {
-    for (const item of rawPerms.network.slice(0, 30)) {
-      if (typeof item !== 'string' || !item.trim()) continue;
-      const trimmed = item.trim();
-      const lower = trimmed.toLowerCase();
-      if (NETWORK_SCOPE_SET.has(lower)) {
-        if (!network.includes(lower)) network.push(lower);
-        continue;
+  let permissions: PluginManifestV1['permissions'];
+  if (Array.isArray(r.permissions)) {
+    const scopes = new Set(
+      r.permissions
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim()),
+    );
+    const filesystem: PluginManifestV1['permissions']['filesystem'] = scopes.has('filesystem:read-daemon')
+      ? 'read-daemon'
+      : scopes.has('filesystem:profile')
+        ? 'profile'
+        : scopes.has('filesystem:workspace')
+          ? 'workspace'
+          : 'none';
+    permissions = {
+      network: [],
+      filesystem,
+      shell: scopes.has('shell:exec'),
+      ...(scopes.has('bot:wake') ? { botWake: true } : {}),
+      ...(scopes.has('notifications') ? { notifications: true } : {}),
+      ...(scopes.has('state:write') ? { state: 'write' as const } : scopes.has('state:read') ? { state: 'read' as const } : {}),
+    };
+  } else {
+    const rawPerms = (r.permissions && typeof r.permissions === 'object' ? r.permissions : {}) as Record<string, unknown>;
+    const network: string[] = [];
+    if (Array.isArray(rawPerms.network)) {
+      for (const item of rawPerms.network.slice(0, 30)) {
+        if (typeof item !== 'string' || !item.trim()) continue;
+        const trimmed = item.trim();
+        const lower = trimmed.toLowerCase();
+        if (NETWORK_SCOPE_SET.has(lower)) {
+          if (!network.includes(lower)) network.push(lower);
+          continue;
+        }
+        const u = new URL(trimmed);
+        const isLoopbackHttp =
+          u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]');
+        if (u.protocol !== 'https:' && !isLoopbackHttp) {
+          throw new Error('Plugin network permission must use https:, loopback http:, or scope (local/loopback/lan/tailcat)');
+        }
+        if (!network.includes(u.origin)) network.push(u.origin);
       }
-      const u = new URL(trimmed);
-      const isLoopbackHttp =
-        u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]');
-      if (u.protocol !== 'https:' && !isLoopbackHttp) {
-        throw new Error('Plugin network permission must use https:, loopback http:, or scope (local/loopback/lan/tailcat)');
-      }
-      if (!network.includes(u.origin)) network.push(u.origin);
     }
+    const fsPerm: PluginManifestV1['permissions']['filesystem'] =
+      rawPerms.filesystem === 'workspace' || rawPerms.filesystem === 'profile' || rawPerms.filesystem === 'read-daemon'
+        ? rawPerms.filesystem
+        : 'none';
+    permissions = {
+      network,
+      filesystem: fsPerm,
+      shell: rawPerms.shell === true,
+      ...(rawPerms.botWake === true ? { botWake: true } : {}),
+      ...(rawPerms.notifications === true ? { notifications: true } : {}),
+      ...((rawPerms.state === true || rawPerms.state === 'write' || rawPerms.storage === true || rawPerms.storage === 'write')
+        ? { state: 'write' as const }
+        : (rawPerms.state === 'read' || rawPerms.storage === 'read')
+          ? { state: 'read' as const }
+          : {}),
+    };
   }
-  const fsPerm: PluginManifestV1['permissions']['filesystem'] =
-    rawPerms.filesystem === 'workspace' || rawPerms.filesystem === 'profile' || rawPerms.filesystem === 'read-daemon'
-      ? rawPerms.filesystem
-      : 'none';
-  const permissions: PluginManifestV1['permissions'] = {
-    network,
-    filesystem: fsPerm,
-    shell: rawPerms.shell === true,
-    ...(rawPerms.botWake === true ? { botWake: true } : {}),
-    ...(rawPerms.notifications === true ? { notifications: true } : {}),
-  };
 
   let events: string[] | undefined;
   if (Array.isArray(r.events)) {
@@ -466,6 +498,7 @@ export class PluginHost {
               toolObj.inputSchema && typeof toolObj.inputSchema === 'object'
                 ? (toolObj.inputSchema as Record<string, unknown>)
                 : { type: 'object', properties: {} },
+            ...(typeof toolObj.readOnlyHint === 'boolean' ? { readOnlyHint: toolObj.readOnlyHint } : {}),
             run: typeof toolObj.run === 'function' ? (toolObj.run as PluginToolDef['run']) : undefined,
           };
           tools.push(def);
@@ -760,7 +793,7 @@ export class PluginHost {
     name: string | Record<string, string>;
     description: string | Record<string, string>;
     slot: string;
-    tools: Array<{ name: string; namespacedName: string; description: string; inputSchema: Record<string, unknown> }>;
+    tools: Array<{ name: string; namespacedName: string; description: string; inputSchema: Record<string, unknown>; readOnlyHint?: boolean }>;
     actions: PluginActionDef[];
   }> {
     return Array.from(this.loaded.values()).map((p) => ({
@@ -774,6 +807,7 @@ export class PluginHost {
         namespacedName: t.namespacedName,
         description: t.description,
         inputSchema: t.inputSchema,
+        ...(t.readOnlyHint === true ? { readOnlyHint: true } : {}),
       })),
       actions: p.manifest.actions ?? [],
     }));

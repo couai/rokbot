@@ -1023,7 +1023,6 @@ export class RokBotApi {
       avatarStyle?: BotAvatarStyleId;
       voiceId?: string;
       voiceSpeed?: number;
-      executionMode?: 'inherit' | 'adaptive' | 'single';
     },
   ): Promise<AgentSummary> {
     return this.transport.rpc('updateAgent', { id, profile });
@@ -3155,6 +3154,83 @@ export class RokBotApi {
     return r.data;
   }
 
+  async getPluginState(
+    pluginId: string,
+    key: string,
+    opts?: { scope?: 'user' | 'agent'; agentId?: string },
+  ): Promise<{ ok: boolean; found: boolean; key: string; scope: 'user' | 'agent'; agentId: string | null; value: unknown; updatedAtMs?: number }> {
+    const qs = new URLSearchParams();
+    qs.set('key', key);
+    if (opts?.scope) qs.set('scope', opts.scope);
+    if (opts?.agentId) qs.set('agentId', opts.agentId);
+    const r = await this.transport.request<{
+      ok: boolean;
+      found: boolean;
+      key: string;
+      scope: 'user' | 'agent';
+      agentId: string | null;
+      value: unknown;
+      updatedAtMs?: number;
+    }>({ method: 'GET', path: `/local/plugins/${encodeURIComponent(pluginId)}/state?${qs.toString()}` });
+    return r.data;
+  }
+
+  async listPluginState(
+    pluginId: string,
+    opts?: { scope?: 'user' | 'agent'; agentId?: string; prefix?: string; limit?: number },
+  ): Promise<{ ok: boolean; scope: 'user' | 'agent'; agentId: string | null; entries: Array<{ key: string; value: unknown; scope: 'user' | 'agent'; agentId: string | null; byteSize: number; updatedAtMs: number }> }> {
+    const qs = new URLSearchParams();
+    if (opts?.scope) qs.set('scope', opts.scope);
+    if (opts?.agentId) qs.set('agentId', opts.agentId);
+    if (opts?.prefix) qs.set('prefix', opts.prefix);
+    if (opts?.limit !== undefined) qs.set('limit', String(opts.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const r = await this.transport.request<{
+      ok: boolean;
+      scope: 'user' | 'agent';
+      agentId: string | null;
+      entries: Array<{ key: string; value: unknown; scope: 'user' | 'agent'; agentId: string | null; byteSize: number; updatedAtMs: number }>;
+    }>({ method: 'GET', path: `/local/plugins/${encodeURIComponent(pluginId)}/state${suffix}` });
+    return r.data;
+  }
+
+  async setPluginState(
+    pluginId: string,
+    key: string,
+    value: unknown,
+    opts?: { scope?: 'user' | 'agent'; agentId?: string },
+  ): Promise<{ ok: boolean; entry: { key: string; value: unknown; scope: 'user' | 'agent'; agentId: string | null; byteSize: number; updatedAtMs: number } }> {
+    const r = await this.transport.request<{
+      ok: boolean;
+      entry: { key: string; value: unknown; scope: 'user' | 'agent'; agentId: string | null; byteSize: number; updatedAtMs: number };
+    }>({
+      method: 'PUT',
+      path: `/local/plugins/${encodeURIComponent(pluginId)}/state/${encodeURIComponent(key)}`,
+      body: {
+        value,
+        ...(opts?.scope ? { scope: opts.scope } : {}),
+        ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+      },
+    });
+    return r.data;
+  }
+
+  async deletePluginState(
+    pluginId: string,
+    key: string,
+    opts?: { scope?: 'user' | 'agent'; agentId?: string },
+  ): Promise<{ ok: boolean; deleted: boolean; key: string; scope: 'user' | 'agent'; agentId: string | null }> {
+    const qs = new URLSearchParams();
+    if (opts?.scope) qs.set('scope', opts.scope);
+    if (opts?.agentId) qs.set('agentId', opts.agentId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const r = await this.transport.request<{ ok: boolean; deleted: boolean; key: string; scope: 'user' | 'agent'; agentId: string | null }>({
+      method: 'DELETE',
+      path: `/local/plugins/${encodeURIComponent(pluginId)}/state/${encodeURIComponent(key)}${suffix}`,
+    });
+    return r.data;
+  }
+
   async listAgyMachines(): Promise<AgyMachineInfo[]> {
     try {
       const r = await this.transport.request<{ ok: boolean; machines?: AgyMachineInfo[] }>({
@@ -4578,6 +4654,30 @@ export class RokBotApi {
     return r.data;
   }
 
+  async createSpeechStream(
+    text: string,
+    agentId?: string,
+    voiceId?: string,
+    speed?: number,
+  ): Promise<{ ok?: boolean; streamUrl: string; mimeType?: string; expiresAtMs?: number }> {
+    const r = await this.transport.request<{
+      ok?: boolean;
+      streamUrl: string;
+      mimeType?: string;
+      expiresAtMs?: number;
+    }>({
+      method: 'POST',
+      path: '/local/audio/speech/stream',
+      body: {
+        text,
+        ...(agentId ? { agentId } : {}),
+        ...(voiceId ? { voiceId } : {}),
+        ...(speed !== undefined ? { speed } : {}),
+      },
+    });
+    return r.data;
+  }
+
   async createVoiceSession(
     agentId: string,
     audioProcessing: 'legacy' | 'native-aec-v1' = 'legacy',
@@ -4661,6 +4761,36 @@ export class RokBotApi {
     const r = await this.transport.request<VoiceReplayResponse>({
       method: 'POST',
       path: '/local/voice/replay',
+      body,
+      timeoutMs: 60_000,
+    });
+    return r.data;
+  }
+
+  async createVoiceReplayStream(body: {
+    agentId: string;
+    speaker: 'user' | 'assistant';
+    text: string;
+    voice?: VoicePreference;
+    callId?: string;
+  }): Promise<{
+    ok?: boolean;
+    streamUrl: string;
+    mimeType?: string;
+    source?: 'cache' | 'tts';
+    durationMs?: number;
+    expiresAtMs?: number;
+  }> {
+    const r = await this.transport.request<{
+      ok?: boolean;
+      streamUrl: string;
+      mimeType?: string;
+      source?: 'cache' | 'tts';
+      durationMs?: number;
+      expiresAtMs?: number;
+    }>({
+      method: 'POST',
+      path: '/local/voice/replay/stream',
       body,
       timeoutMs: 60_000,
     });

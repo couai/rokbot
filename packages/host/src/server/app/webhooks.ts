@@ -1,4 +1,5 @@
 import { verifyWebhookBearer, verifyWebhookHmac } from '../../kernel/scheduler.js';
+import { getPluginEngine } from '../../plugins/engine.js';
 import { badRequest, HttpError, notFound, readBody, sendJson } from '../../util/http.js';
 import { uuid } from '../../util/ids.js';
 import type { RequestContext } from './context.js';
@@ -57,6 +58,58 @@ export async function handleInboundWebhook(ctx: RequestContext, webhookId: strin
       sendJson(res, 409, { ok: false, error: 'routine is paused' });
       return;
     }
+  }
+
+  if (row.plugin_id) {
+    const pluginId = String(row.plugin_id).trim().toLowerCase();
+    const plugin = getPluginEngine(services.db).getInstalled(pluginId);
+    const nowHook = Date.now();
+    if (!plugin || !plugin.enabled) {
+      services.db.db
+        .prepare(
+          `INSERT INTO webhook_deliveries (id, webhook_id, automation_id, status_code, ok, source_ip, signature_valid, error, payload_json, received_at_ms)
+           VALUES (?, ?, ?, 409, 0, ?, 1, 'plugin not found or disabled', ?, ?)`,
+        )
+        .run(uuid(), webhookId, null, req.socket.remoteAddress ?? null, boundedRaw.slice(0, 4096), nowHook);
+      sendJson(res, 409, { ok: false, error: `plugin not found or disabled: ${pluginId}` });
+      return;
+    }
+    const eventName =
+      (row.plugin_event ? String(row.plugin_event).trim() : '') ||
+      (typeof parsed.event === 'string' ? parsed.event.trim() : '');
+    const declaredEvents = plugin.manifest?.events ?? [];
+    if (!eventName || (!declaredEvents.includes(eventName) && !declaredEvents.includes('*'))) {
+      services.db.db
+        .prepare(
+          `INSERT INTO webhook_deliveries (id, webhook_id, automation_id, status_code, ok, source_ip, signature_valid, error, payload_json, received_at_ms)
+           VALUES (?, ?, ?, 403, 0, ?, 1, 'plugin event not declared', ?, ?)`,
+        )
+        .run(uuid(), webhookId, null, req.socket.remoteAddress ?? null, boundedRaw.slice(0, 4096), nowHook);
+      sendJson(res, 403, { ok: false, error: `event "${eventName}" is not declared in plugin "${pluginId}" manifest.events` });
+      return;
+    }
+    const hookOwnerId = row.owner_user_id
+      ? String(row.owner_user_id)
+      : row.agent_id
+        ? services.db.getAgentRecord(String(row.agent_id))?.ownerUserId
+        : services.db.getFirstAdminUser()?.id;
+    const out = await services.pluginTriggers.handleEvent({
+      pluginId,
+      event: eventName,
+      ownerUserId: hookOwnerId,
+      data: row.agent_id ? { ...parsed, agentId: String(row.agent_id) } : parsed,
+    });
+    services.db.db
+      .prepare('UPDATE webhooks SET last_delivery_at_ms = ?, last_status = 200 WHERE id = ?')
+      .run(nowHook, webhookId);
+    services.db.db
+      .prepare(
+        `INSERT INTO webhook_deliveries (id, webhook_id, automation_id, status_code, ok, source_ip, signature_valid, payload_json, received_at_ms)
+         VALUES (?, ?, ?, 200, 1, ?, 1, ?, ?)`,
+      )
+      .run(uuid(), webhookId, null, req.socket.remoteAddress ?? null, boundedRaw.slice(0, 4096), nowHook);
+    sendJson(res, 200, { ...out, triggered: true, pluginId, event: eventName });
+    return;
   }
 
   let dispatchedAgentId: string | null = null;

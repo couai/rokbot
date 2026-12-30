@@ -56,6 +56,107 @@ function parseToolExecOutput(output: unknown): {
   };
 }
 
+interface ParsedAcpRunSummary {
+  profileId?: string;
+  status?: string;
+  mode?: string;
+  stopReason?: string;
+  model?: string;
+  plan?: Array<{ content: string; status?: string; priority?: string }>;
+  toolCalls?: Array<{
+    toolCallId?: string;
+    title?: string;
+    name?: string;
+    kind?: string;
+    status?: string;
+    locations?: Array<{ path: string; line?: number }>;
+  }>;
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+    cachedTokens?: number;
+    costUsd?: number;
+    currency?: string;
+  };
+}
+
+const ACP_RUN_TOOL_NAMES = new Set(['acp_run', 'acp_send', 'acp_status']);
+
+function parseAcpRunOutput(toolName: string, output: unknown): ParsedAcpRunSummary | null {
+  if (!ACP_RUN_TOOL_NAMES.has(toolName)) return null;
+  let obj: Record<string, unknown> | null = null;
+  if (output && typeof output === 'object' && !Array.isArray(output)) {
+    obj = output as Record<string, unknown>;
+  } else if (typeof output === 'string') {
+    const t = output.trim();
+    if (t.startsWith('{') && t.endsWith('}') && t.includes('"run"')) {
+      try {
+        const parsed = JSON.parse(t);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          obj = parsed as Record<string, unknown>;
+        }
+      } catch {
+        return null;
+      }
+    }
+  }
+  const run = obj?.run;
+  if (!run || typeof run !== 'object' || Array.isArray(run)) return null;
+  const r = run as Record<string, unknown>;
+  const plan = Array.isArray(r.plan)
+    ? r.plan
+        .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object' && typeof (p as Record<string, unknown>).content === 'string'))
+        .map((p) => ({
+          content: String(p.content),
+          ...(typeof p.status === 'string' ? { status: p.status } : {}),
+          ...(typeof p.priority === 'string' ? { priority: p.priority } : {}),
+        }))
+    : undefined;
+  const toolCalls = Array.isArray(r.toolCalls)
+    ? r.toolCalls
+        .filter((tc): tc is Record<string, unknown> => Boolean(tc && typeof tc === 'object'))
+        .map((tc) => ({
+          ...(typeof tc.toolCallId === 'string' ? { toolCallId: tc.toolCallId } : {}),
+          ...(typeof tc.title === 'string' ? { title: tc.title } : {}),
+          ...(typeof tc.name === 'string' ? { name: tc.name } : {}),
+          ...(typeof tc.kind === 'string' ? { kind: tc.kind } : {}),
+          ...(typeof tc.status === 'string' ? { status: tc.status } : {}),
+          ...(Array.isArray(tc.locations)
+            ? {
+                locations: tc.locations
+                  .filter((l): l is Record<string, unknown> => Boolean(l && typeof l === 'object' && typeof (l as Record<string, unknown>).path === 'string'))
+                  .map((l) => ({
+                    path: String(l.path),
+                    ...(typeof l.line === 'number' ? { line: l.line } : {}),
+                  })),
+              }
+            : {}),
+        }))
+    : undefined;
+  const rawUsage = r.usage && typeof r.usage === 'object' && !Array.isArray(r.usage)
+    ? (r.usage as Record<string, unknown>)
+    : null;
+  const usage = rawUsage
+    ? {
+        ...(typeof rawUsage.inputTokens === 'number' ? { inputTokens: rawUsage.inputTokens } : {}),
+        ...(typeof rawUsage.outputTokens === 'number' ? { outputTokens: rawUsage.outputTokens } : {}),
+        ...(typeof rawUsage.cachedTokens === 'number' ? { cachedTokens: rawUsage.cachedTokens } : {}),
+        ...(typeof rawUsage.costUsd === 'number' ? { costUsd: rawUsage.costUsd } : {}),
+        ...(typeof rawUsage.currency === 'string' ? { currency: rawUsage.currency } : {}),
+      }
+    : undefined;
+  return {
+    ...(typeof r.profileId === 'string' ? { profileId: r.profileId } : {}),
+    ...(typeof r.status === 'string' ? { status: r.status } : {}),
+    ...(typeof r.mode === 'string' ? { mode: r.mode } : {}),
+    ...(typeof r.stopReason === 'string' ? { stopReason: r.stopReason } : {}),
+    ...(typeof r.model === 'string' ? { model: r.model } : {}),
+    ...(plan && plan.length > 0 ? { plan } : {}),
+    ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
+    ...(usage && Object.keys(usage).length > 0 ? { usage } : {}),
+  };
+}
+
 export const ToolDetailDrawer: React.FC<ToolDetailDrawerProps> = ({
   toolCall,
   toolResult,
@@ -80,6 +181,7 @@ export const ToolDetailDrawer: React.FC<ToolDetailDrawerProps> = ({
       : JSON.stringify(toolResult.output ?? toolResult.error ?? '', null, 2)
     : '';
   const parsedExec = toolResult ? parseToolExecOutput(toolResult.output) : null;
+  const parsedAcpRun = toolResult ? parseAcpRunOutput(name, toolResult.output) : null;
 
   const copyText = async (key: 'input' | 'cmd' | 'output', text: string) => {
     try {
@@ -168,7 +270,159 @@ export const ToolDetailDrawer: React.FC<ToolDetailDrawerProps> = ({
           </div>
 
           {toolResult && (
-            <div>
+            <div className="space-y-4">
+              {parsedAcpRun && (
+                <div
+                  data-testid="tool-drawer-acp-summary"
+                  className="rounded-[12px] border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)]/60 p-3 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="px-1.5 py-0.5 rounded-full bg-[var(--rok-blue-accent)]/15 text-[var(--rok-blue-accent)] font-semibold">
+                      ACP
+                    </span>
+                    {parsedAcpRun.profileId && (
+                      <span className="px-2 py-0.5 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] font-medium text-[var(--rok-text-primary)]">
+                        {parsedAcpRun.profileId}
+                      </span>
+                    )}
+                    {parsedAcpRun.status && (
+                      <span
+                        className={`px-2 py-0.5 rounded-full font-medium ${
+                          parsedAcpRun.status === 'completed'
+                            ? 'bg-[var(--rok-success)]/15 text-[var(--rok-success)]'
+                            : parsedAcpRun.status === 'failed'
+                              ? 'bg-[var(--rok-danger)]/15 text-[var(--rok-danger)]'
+                              : 'bg-[var(--rok-blue-accent)]/12 text-[var(--rok-blue-accent)]'
+                        }`}
+                      >
+                        {parsedAcpRun.status}
+                      </span>
+                    )}
+                    {parsedAcpRun.mode && (
+                      <span className="px-2 py-0.5 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] font-mono text-[var(--rok-text-secondary)]">
+                        {parsedAcpRun.mode}
+                      </span>
+                    )}
+                    {parsedAcpRun.stopReason && (
+                      <span className="px-2 py-0.5 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] font-mono text-[var(--rok-text-muted)]">
+                        {parsedAcpRun.stopReason}
+                      </span>
+                    )}
+                    {parsedAcpRun.model && (
+                      <span className="px-2 py-0.5 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] font-mono text-[var(--rok-text-muted)]">
+                        {parsedAcpRun.model}
+                      </span>
+                    )}
+                  </div>
+
+                  {parsedAcpRun.plan && parsedAcpRun.plan.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-bold text-[var(--rok-text-secondary)] uppercase">
+                        {bi('计划', 'Plan', lang)}
+                      </div>
+                      <div className="space-y-1">
+                        {parsedAcpRun.plan.map((item, idx) => {
+                          const s = (item.status ?? '').toLowerCase();
+                          const isDone = s === 'completed' || s === 'done';
+                          const isActive = s === 'in_progress' || s === 'active' || s === 'running';
+                          return (
+                            <div
+                              key={`acp-plan-${idx}`}
+                              className="flex items-start gap-1.5 text-[12px] text-[var(--rok-text-primary)]"
+                            >
+                              {isDone ? (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-[var(--rok-success)] shrink-0 mt-0.5" />
+                              ) : isActive ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--rok-blue-accent)] shrink-0 mt-0.5" />
+                              ) : (
+                                <span className="w-3.5 h-3.5 inline-flex items-center justify-center shrink-0 mt-0.5 text-[var(--rok-text-muted)]">
+                                  ○
+                                </span>
+                              )}
+                              <span className={isDone ? 'line-through opacity-75' : ''}>{item.content}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {parsedAcpRun.toolCalls && parsedAcpRun.toolCalls.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-bold text-[var(--rok-text-secondary)] uppercase">
+                        {bi('工具调用', 'Tool Calls', lang)}
+                      </div>
+                      <div className="space-y-1.5">
+                        {parsedAcpRun.toolCalls.map((tc, idx) => (
+                          <div
+                            key={tc.toolCallId ?? `acp-tc-${idx}`}
+                            className="rounded-lg bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] px-2.5 py-1.5 text-[11.5px] space-y-0.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-[var(--rok-text-primary)] truncate">
+                                {tc.title || tc.name || tc.toolCallId || 'Tool call'}
+                              </span>
+                              <div className="flex items-center gap-1 shrink-0 text-[10px]">
+                                {tc.kind && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)]">
+                                    {tc.kind}
+                                  </span>
+                                )}
+                                {tc.status && (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded ${
+                                      tc.status === 'completed'
+                                        ? 'bg-[var(--rok-success)]/15 text-[var(--rok-success)]'
+                                        : tc.status === 'failed' || tc.status === 'error'
+                                          ? 'bg-[var(--rok-danger)]/15 text-[var(--rok-danger)]'
+                                          : 'bg-[var(--rok-blue-accent)]/12 text-[var(--rok-blue-accent)]'
+                                    }`}
+                                  >
+                                    {tc.status}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            {tc.locations && tc.locations.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 text-[10.5px] font-mono text-[var(--rok-text-muted)]">
+                                {tc.locations.map((loc, li) => (
+                                  <span key={`loc-${li}`}>
+                                    {loc.path}
+                                    {typeof loc.line === 'number' ? `:${loc.line}` : ''}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {parsedAcpRun.usage && (
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-2 border-t border-[var(--rok-border-subtle)] text-[11px] font-mono text-[var(--rok-text-secondary)]">
+                      {parsedAcpRun.usage.inputTokens !== undefined && (
+                        <span>in {parsedAcpRun.usage.inputTokens}</span>
+                      )}
+                      {parsedAcpRun.usage.outputTokens !== undefined && (
+                        <span>out {parsedAcpRun.usage.outputTokens}</span>
+                      )}
+                      {parsedAcpRun.usage.cachedTokens !== undefined && (
+                        <span>cached {parsedAcpRun.usage.cachedTokens}</span>
+                      )}
+                      {parsedAcpRun.usage.costUsd !== undefined && (
+                        <span className="font-semibold text-[var(--rok-text-primary)]">
+                          ${parsedAcpRun.usage.costUsd.toFixed(4)}
+                          {parsedAcpRun.usage.currency && parsedAcpRun.usage.currency !== 'USD'
+                            ? ` ${parsedAcpRun.usage.currency}`
+                            : ''}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+              <div>
               <div className="flex items-center justify-between mb-1.5">
                 <div className="flex items-center gap-2">
                   <span className="text-[12px] font-bold text-[var(--rok-text-secondary)] uppercase">
@@ -231,6 +485,7 @@ export const ToolDetailDrawer: React.FC<ToolDetailDrawerProps> = ({
                   {outputText}
                 </pre>
               )}
+              </div>
             </div>
           )}
         </div>

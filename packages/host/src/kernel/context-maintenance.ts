@@ -1,4 +1,4 @@
-import type { ExecutionMode, TolerantTranscriptEntry } from '@rokbot/protocol';
+import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { EventBus } from '../events/bus.js';
 import type { HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
@@ -52,7 +52,6 @@ interface ContextMaintenanceDeps {
   resolvePromptBoxEnv: ResolvePromptBoxEnv;
   invalidateSentPrefixState: (agentId: string) => void;
   interruptAgentRun: (agentId: string) => void;
-  resolveAgentExecutionMode: (userId: string, agentId?: string) => ExecutionMode;
   history: ChatHistory;
   summaries: SummaryStreams;
   delegation: WorkerDelegation;
@@ -581,7 +580,6 @@ export class ContextMaintenance {
       legacyToolBloat,
       stickyWorkerId,
       workers,
-      executionMode: agent ? this.deps.resolveAgentExecutionMode(agent.ownerUserId, agentId) : 'adaptive',
       lastForkParity: this.deps.observations.lastForkParityByAgent.get(agentId) ?? null,
       microCompaction: this.deps.observations.lastMicroCompactionByAgent.get(agentId) ?? null,
       ...(opts?.workerId ? { selectedWorkerId: opts.workerId } : {}),

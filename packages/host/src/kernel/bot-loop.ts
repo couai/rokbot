@@ -1,22 +1,17 @@
 import type { AgentRecord } from '../storage/db.js';
 import type { ChatHistory } from './chat-history.js';
 import { contextReminder, isContextReminder, stablePrefixMessageDigest } from './context-planner.js';
-import { classifyTurnDispatchLane } from './engine/index.js';
 import type { Usage } from './providers/types.js';
 import { formatReplyToContext } from './reply-context.js';
 import type { TurnAttachments } from './turn-attachments.js';
 import { finishBotTurn } from './turn-completion.js';
-import { applyDispatchHint } from './turn-dispatch-hint.js';
 import type { TurnGeneration } from './turn-lifecycle.js';
 import type { TurnOptions } from './turn-options.js';
 import { runTurnSteps } from './turn-steps.js';
-import type { WorkerDelegation } from './worker-delegation.js';
 
 type BotLoopDeps = Parameters<typeof runTurnSteps>[0] & Parameters<typeof finishBotTurn>[0] & {
   syncTurnAttachmentsToBox: TurnAttachments['syncTurnAttachmentsToBox'];
   buildChatHistory: ChatHistory['buildChatHistory'];
-  isDualBrainFrontdeskEnabled: (userId: string, agentId: string) => boolean;
-  getRecentStickyWorker: WorkerDelegation['getRecentStickyWorker'];
 };
 
 /** Build one speaker's history and pin the route before entering the model/tool loop. */
@@ -123,35 +118,13 @@ export async function runBotLoop(
     }
   }
   const routeSnapshot = deps.router.snapshotRoute(speaker.id, scenario);
-  const dualBrainEnabled =
-    deps.isDualBrainFrontdeskEnabled(userId, convId) &&
-    !isGroup &&
-    !turnOpts?.isOnboarding &&
-    turnOpts?.role !== 'automation';
-  if (dualBrainEnabled && !isHiddenTurn) {
-    const sticky = deps.getRecentStickyWorker(convId);
-    const laneGate =
-      !deps.isDemoLlmMode() && deps.db.getModelConfigRow().config.scenarioRoutes?.decisionGate?.profileId
-        ? await deps.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null)
-        : null;
-    const laneCls = await classifyTurnDispatchLane({
-      promptText: lastUserPromptText,
-      hasRecentStickyWorker: Boolean(sticky),
-      recentWorkerSummary: sticky?.summary,
-      decisionProvider: laneGate?.provider ?? null,
-      timeoutMs: 450,
-      signal,
-    });
-    turn.assertLive();
-    applyDispatchHint(deps.db, convId, messages, laneCls.lane, sticky);
-  }
 
   const { loopBrokeEarly, sentState, agg } = await runTurnSteps(deps, {
     conversation, speaker, userId, requestId, isGroup, author, regeneratedFromEntryId, turn, turnOpts,
     messages, scenario, prefixCacheScenario: shareParentPrefixForAutomation ? undefined : scenario,
     shareParentPrefixForAutomation,
     ephemeralTailHash,
-    routeSnapshot, dualBrainEnabled, lastUserPromptText, isHiddenTurn, isSilenceAllowedTurn,
+    routeSnapshot, lastUserPromptText, isHiddenTurn, isSilenceAllowedTurn,
   });
 
   finishBotTurn(deps, {

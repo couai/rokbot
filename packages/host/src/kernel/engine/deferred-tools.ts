@@ -1,4 +1,3 @@
-import type { ExecutionMode } from '@rokbot/protocol';
 import { sanitizeConnectorToolName } from '../../connectors/tool-names.js';
 import type { ToolSpec } from '../providers/types.js';
 
@@ -9,8 +8,7 @@ import type { ToolSpec } from '../providers/types.js';
  * - The core set is the default for large catalogs. Stable conversation settings
  *   can defer more schemas without changing permissions or direct calls.
  * - In large catalogs, forms, document rendering, advanced patch/shell
- *   options and worker controls load on demand. Frontdesk has a separate allowlist
- *   (including DispatchWorkerTask). Direct permitted calls never activate schemas.
+ *   options and worker controls load on demand. Direct permitted calls never activate schemas.
  * - Heavy visual/GUI/browser tools (`computer_*`, `box_gui_action`, `box_screenshot`,
  *   `box_request_takeover`, `box_browser_*`, `oasis_*`) are deferred on the main thread
  *   (and pre-activated for `computerUse` / `browserUse` specialist workers) to keep per-turn
@@ -205,7 +203,6 @@ export interface DeferredPartitionOptions {
   threshold?: number;
   hideHeavyTools?: boolean;
   managedShell?: boolean;
-  executionMode?: ExecutionMode;
   memoryEnabled?: boolean;
   isGroup?: boolean;
 }
@@ -238,18 +235,15 @@ export function partitionDeferredTools(
   }
 
   const aboveThreshold = allTools.length > threshold;
-  // Keep Task for foreground work and one background entry point per mode.
-  // Adaptive dispatch supports sticky workers. Single mode uses ordinary subagents.
-  const deferredLauncher = opts.executionMode === 'single' ? 'DispatchWorkerTask'
-    : opts.executionMode === 'adaptive' ? 'spawn_subagent' : undefined;
+  // Keep Task and DispatchWorkerTask active, deferring spawn_subagent.
+  const deferredLauncher = 'spawn_subagent';
   // Host shells can auto-promote a long-running command. Offer its read-only
   // result consumer alongside the producer, just as we do for spilled output.
   const offerJobReader = opts.managedShell && allTools.some(t => t.name === 'box_exec' && builtin(t));
   // Base this on stable Host capabilities, never the wording of the latest
-  // prompt. Keep direct calls and explicit discovery available in both modes.
+  // prompt. Keep direct calls and explicit discovery available.
   const hasToolSearch = allTools.some(t => t.name === 'ToolSearch' && builtin(t));
   const restrictedWorkspace = aboveThreshold && hasToolSearch && opts.managedShell &&
-    (opts.executionMode === 'single' || opts.executionMode === 'adaptive') &&
     opts.isGroup === false && hasFileOnlyWorkspace(allTools);
   const activeTools: ToolSpec[] = [];
   const additions = new Map<string, ToolSpec>();
@@ -262,8 +256,10 @@ export function partitionDeferredTools(
       (opts.memoryEnabled === false && MEMORY_TOOLS.test(tool.name)) ||
       tool.name === deferredLauncher ||
       (restrictedWorkspace && WORKSPACE_ON_DEMAND.has(tool.name)) ||
-      (aboveThreshold && opts.isGroup === false &&
-        (GROUP_TOOLS.test(tool.name) || DIRECT_CHAT_ON_DEMAND.has(tool.name)))
+      (opts.isGroup === false && (
+        (hasToolSearch && GROUP_TOOLS.test(tool.name)) ||
+        (aboveThreshold && (GROUP_TOOLS.test(tool.name) || DIRECT_CHAT_ON_DEMAND.has(tool.name)))
+      ))
     );
     if ((offerJobReader && tool.name === 'ReadBackgroundJob' && builtin(tool)) ||
         (!onDemand && !isAlwaysDeferred(tool.name) && (!aboveThreshold || CORE_ALWAYS_ON_TOOLS.has(tool.name)))) {
@@ -298,6 +294,7 @@ const BUILTIN_GROUP_PATTERNS: ReadonlyArray<{ group: string; pattern: RegExp }> 
   { group: 'Desktop / CUA', pattern: /^computer_/ },
   { group: 'Box GUI & Browser', pattern: /^(?:box_(?:screenshot|gui_action|request_takeover|browser_)|Copy(?:To|From)Box$)/ },
   { group: 'Oasis Browser', pattern: /^oasis_/ },
+  { group: 'External ACP Agents', pattern: /^acp_/ },
   { group: 'Canvas', pattern: /^canvas_/ },
   { group: 'Forms & Rendering', pattern: /^(?:emit_(?:widget|user_form)|render_(?:card|pdf)|ReactToMessage)$/ },
   { group: 'Media & Documents', pattern: /^(?:GenerateImage|GenerateVideo|SendVoiceNote|TranscribeAudio|ListAttachments|doc_extract_text)$/ },
@@ -330,6 +327,7 @@ const BUILTIN_GROUP_ORDER = BUILTIN_GROUP_PATTERNS.map((p) => p.group);
 const BUILTIN_KEYWORD_GROUP_BOOSTS: ReadonlyArray<{ groups: readonly string[]; pattern: RegExp }> = [
   { groups: ['Desktop / CUA', 'Box GUI & Browser'], pattern: /^(?:desktop|cua|gui|screen|screenshot|window|click|mouse|keyboard)$/ },
   { groups: ['Box GUI & Browser', 'Oasis Browser'], pattern: /^(?:browser|cdp|tab|tabs|oasis|webpage)$/ },
+  { groups: ['External ACP Agents'], pattern: /^(?:acp|claude|codex|gemini|opencode|agy|external)$/ },
   { groups: ['Canvas'], pattern: /^(?:canvas|dashboard)$/ },
   { groups: ['Forms & Rendering'], pattern: /^(?:widget|form|forms|rendering)$/ },
   { groups: ['Files & Shell'], pattern: /^(?:shell|rollback|patch)$/ },

@@ -114,5 +114,109 @@ export async function serveTicketedMedia(ctx: RequestContext, streamTicket: stri
     disposition: download ? 'attachment' : 'inline',
     cacheControl: 'private, max-age=86400, immutable',
     etag: serveEtag,
+    allowCrossSite: true,
+  });
+}
+
+export function verifyMemoStreamTicket(
+  db: RequestContext['services']['db'],
+  agentId: string,
+  entryId: string,
+  expStr: string,
+  ticket: string,
+): boolean {
+  const exp = Number(expStr);
+  if (!agentId || !entryId || !ticket || !Number.isFinite(exp) || exp <= Date.now()) {
+    return false;
+  }
+  const secret = db.getJsonScope<{ key?: string }>('audio_ticket_secret', {}).key ?? '';
+  const expected = secret
+    ? createHmac('sha256', secret).update(`memo|${agentId}|${entryId}|${expStr}`).digest('hex')
+    : '';
+  const gotBuf = Buffer.from(ticket, 'utf8');
+  const expBuf = Buffer.from(expected, 'utf8');
+  return Boolean(expected) && gotBuf.length === expBuf.length && timingSafeEqual(gotBuf, expBuf);
+}
+
+export async function serveVoiceMemoStream(
+  req: RequestContext['req'],
+  res: RequestContext['res'],
+  deps: {
+    agentId: string;
+    entryId: string;
+    kernel: RequestContext['services']['kernel'];
+    db: RequestContext['services']['db'];
+    attachments: RequestContext['services']['attachments'];
+  },
+): Promise<void> {
+  if (!deps.agentId || !deps.entryId) {
+    throw badRequest('agentId and entryId are required');
+  }
+  const liveBuf = deps.kernel.tools.getLiveVoiceMemoStream(deps.agentId, deps.entryId);
+  if (liveBuf) {
+    const { pipeLiveAudioBufferToResponse } = await import('../voice/live-audio-stream.js');
+    await pipeLiveAudioBufferToResponse(req, res, liveBuf, {
+      cacheControl: 'private, max-age=86400, immutable',
+      fileName: `${deps.entryId}.mp3`,
+    });
+    return;
+  }
+
+  const entry = deps.db.getTranscriptEntry(deps.agentId, deps.entryId) as Record<string, unknown> | null;
+  const msgObj =
+    entry?.message && typeof entry.message === 'object' && !Array.isArray(entry.message)
+      ? (entry.message as Record<string, unknown>)
+      : null;
+  const rawAtts = Array.isArray(msgObj?.attachments) ? (msgObj.attachments as Record<string, unknown>[]) : [];
+  const audioAtt = rawAtts.find((a) => a && typeof a === 'object' && a.kind === 'audio') ?? rawAtts[0];
+  const rawPath = typeof audioAtt?.path === 'string' ? audioAtt.path.trim() : '';
+  if (!rawPath) {
+    throw notFound('voice memo audio not available');
+  }
+  const file = deps.attachments.resolveAttachmentFile(deps.agentId, rawPath);
+  const st = fs.statSync(file.absPath);
+  serveRangeFile(req, res, {
+    absPath: file.absPath,
+    size: file.size,
+    contentType: file.contentType,
+    name: file.name,
+    disposition: 'inline',
+    cacheControl: 'private, max-age=86400, immutable',
+    etag: computeFileEtag(file.absPath, file.size, st.mtimeMs),
+  });
+}
+
+export async function serveStreamTicket(
+  req: RequestContext['req'],
+  res: RequestContext['res'],
+  voice: RequestContext['services']['voice'],
+  ticket: string,
+): Promise<void> {
+  if (req.headers['sec-fetch-site'] === 'cross-site') {
+    throw forbidden('cross-site media access forbidden');
+  }
+  const entry = voice.getStreamTicket(ticket);
+  if (!entry) {
+    throw forbidden('invalid or expired audio stream ticket');
+  }
+  if (entry.kind === 'file') {
+    if (!fs.existsSync(entry.absPath)) {
+      throw notFound('cached audio file not found');
+    }
+    const st = fs.statSync(entry.absPath);
+    serveRangeFile(req, res, {
+      absPath: entry.absPath,
+      size: st.size,
+      contentType: entry.contentType,
+      name: entry.fileName,
+      disposition: 'inline',
+      cacheControl: 'private, max-age=300',
+      etag: computeFileEtag(entry.absPath, st.size, st.mtimeMs),
+    });
+    return;
+  }
+  const { pipeLiveAudioBufferToResponse } = await import('../voice/live-audio-stream.js');
+  await pipeLiveAudioBufferToResponse(req, res, entry.buffer, {
+    cacheControl: 'private, max-age=300',
   });
 }

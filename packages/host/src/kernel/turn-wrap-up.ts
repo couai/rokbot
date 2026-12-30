@@ -44,6 +44,8 @@ export async function runMaxStepsWrapUp(deps: WrapUpDeps, params: {
   regeneratedFromEntryId?: string;
   maxSteps: number;
   isSilenceAllowedTurn?: boolean;
+  isHiddenTurn?: boolean;
+  isDuplicateHiddenReply?: (text: string) => boolean;
 }): Promise<{ usage: Usage; text: string; suppressedSilent?: boolean }> {
   const { speaker, conversation, userId, requestId, messages, signal, streamingRepliesEnabled, author } = params;
   const convId = conversation.id;
@@ -328,8 +330,15 @@ export async function runMaxStepsWrapUp(deps: WrapUpDeps, params: {
     }, usage.cacheRead);
 
     const silentOpts = { silenceAllowed: params.isSilenceAllowedTurn };
-    const shouldSuppressWrapUp = !hasVisibleText(textAccum) || isSilentSentinelText(textAccum, silentOpts);
-    const explicitSilentWrapUp = isExplicitSilentReply(textAccum, silentOpts);
+    const duplicateHiddenWrapUp =
+      Boolean(params.isHiddenTurn) &&
+      hasVisibleText(textAccum) &&
+      Boolean(params.isDuplicateHiddenReply?.(textAccum));
+    const shouldSuppressWrapUp =
+      !hasVisibleText(textAccum) ||
+      duplicateHiddenWrapUp ||
+      isSilentSentinelText(textAccum, silentOpts);
+    const explicitSilentWrapUp = duplicateHiddenWrapUp || isExplicitSilentReply(textAccum, silentOpts);
     const content = shouldSuppressWrapUp ? '' : stripLeadingBlankOrInvisible(textAccum).trim();
     if (shouldSuppressWrapUp && textEntryId && deps.isAgentAlive(convId)) {
       deps.db.deleteTranscriptEntries(convId, [textEntryId]);

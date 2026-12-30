@@ -3,25 +3,565 @@ import type { FetchLike } from '../kernel/providers/types.js';
 import { fetchWithTransientRetry } from '../util/fetch-retry.js';
 import {
   readVoiceConfig,
+  streamRawAudioResponse,
   streamTtsResponseToChunks,
   synthesizeSpeechFromConfig,
+  synthesizeSpeechRawStreamFromConfig,
   synthesizeSpeechStreamFromConfig,
   type VoiceTtsStreamChunk,
 } from './external-services.js';
+import { validateTtsAudioPayload } from './external-services/tts-audio.js';
 
 export const SAMPLE_RATE = 24_000;
 
+function nextParenQuoteAfter(positions: readonly number[], minExclusive: number): number {
+  let lo = 0;
+  let hi = positions.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (positions[mid]! <= minExclusive) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < positions.length ? positions[lo]! : -1;
+}
+
+function isValidOptionalMarkdownTitle(rest: string): boolean {
+  if (!rest) return true;
+  const open = rest[0]!;
+  if (open === '(') {
+    let depth = 0;
+    for (let i = 0; i < rest.length; i++) {
+      const ch = rest[i]!;
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth === 0) return i === rest.length - 1;
+      }
+    }
+    return false;
+  }
+  if (open === '"' || open === "'") {
+    for (let i = 1; i < rest.length; i++) {
+      const ch = rest[i]!;
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === open) return i === rest.length - 1;
+    }
+    return false;
+  }
+  return false;
+}
+
+function buildNextUnescapedCharTable(text: string, targetChar: string): Int32Array {
+  const n = text.length;
+  const table = new Int32Array(n).fill(-1);
+  let last = -1;
+  for (let i = n - 1; i >= 0; i--) {
+    if (text[i] === targetChar) {
+      let bs = 0;
+      let k = i - 1;
+      while (k >= 0 && text[k] === '\\') {
+        bs++;
+        k--;
+      }
+      if (bs % 2 === 0) last = i;
+    }
+    table[i] = last;
+  }
+  return table;
+}
+
+/** Replace Markdown `[label](url-or-path)` links in strict O(N log N) time without backtracking. */
+function stripMarkdownLinksLinear(text: string, depth = 0): string {
+  const n = text.length;
+  // Single O(N) pass to precompute matching closing `]` for every `[` (unmatched `[` gets -1).
+  const closeBrackets = new Int32Array(n).fill(-1);
+  if (text.includes('[')) {
+    const stack: number[] = [];
+    for (let bi = 0; bi < n; bi++) {
+      const ch = text[bi]!;
+      if (ch === '\\') {
+        bi++;
+        continue;
+      }
+      if (ch === '[') {
+        stack.push(bi);
+      } else if (ch === ']' && stack.length > 0) {
+        closeBrackets[stack.pop()!] = bi;
+      }
+    }
+  }
+  // Precompute suffix `)` counts and plain `(...)` matches in O(N) so trailing quotes or unmatched `[x](` runs never scan quadratically.
+  const closeParens = new Int32Array(n).fill(-1);
+  const suffixCloseParens = new Int32Array(n + 1);
+  const parenQuotePositions: number[] = [];
+  if (text.includes('](')) {
+    const lastCloseParenIdx = text.lastIndexOf(')');
+    const pStack: number[] = [];
+    for (let pi = 0; pi < n; pi++) {
+      const ch = text[pi]!;
+      if (ch === '\\') {
+        pi++;
+        continue;
+      }
+      if ((ch === '"' || ch === "'") && pi < lastCloseParenIdx && pStack.length > 0 && pi > 0 && /\s/.test(text[pi - 1]!)) {
+        parenQuotePositions.push(pi);
+      } else if (ch === '(') {
+        pStack.push(pi);
+      } else if (ch === ')' && pStack.length > 0) {
+        closeParens[pStack.pop()!] = pi;
+      }
+    }
+    for (let si = n - 1; si >= 0; si--) {
+      suffixCloseParens[si] = suffixCloseParens[si + 1]! + (text[si] === ')' ? 1 : 0);
+    }
+  }
+  const hasAngleLinks = text.includes('](') && text.includes('<');
+  const nextUnescapedGt = hasAngleLinks ? buildNextUnescapedCharTable(text, '>') : null;
+  const nextUnescapedDQuote = hasAngleLinks && text.includes('"') ? buildNextUnescapedCharTable(text, '"') : null;
+  const nextUnescapedSQuote = hasAngleLinks && text.includes("'") ? buildNextUnescapedCharTable(text, "'") : null;
+  const chunks: string[] = [];
+  let plainStart = 0;
+  let i = 0;
+  const noMoreCloseParenAfter = n;
+  while (i < n) {
+    const isImageStart = text[i] === '!' && i + 1 < n && text[i + 1] === '[';
+    const bracketPos = isImageStart ? i + 1 : text[i] === '[' ? i : -1;
+    if (bracketPos >= 0) {
+      const closeBracket = closeBrackets[bracketPos]!;
+      if (closeBracket >= bracketPos + 1 && closeBracket + 1 < n && text[closeBracket + 1] === '(') {
+        let p = closeBracket + 2;
+        const limit = n;
+        while (p < limit && (text[p] === ' ' || text[p] === '\t')) p++;
+        let target: string | null = null;
+        let usedAngleOrTitle = false;
+        if (p < limit && text[p] === '<' && nextUnescapedGt) {
+          const gt = p + 1 < limit ? nextUnescapedGt[p + 1]! : -1;
+          if (gt >= 0 && gt < limit && text[gt] === '>' && suffixCloseParens[gt]! > 0) {
+            usedAngleOrTitle = true;
+            let afterGt = gt + 1;
+            while (afterGt < limit && (text[afterGt] === ' ' || text[afterGt] === '\t' || text[afterGt] === '\r' || text[afterGt] === '\n')) {
+              afterGt++;
+            }
+            let resolvedEnd = -1;
+            if (afterGt < limit && text[afterGt] === ')') {
+              resolvedEnd = afterGt + 1;
+            } else if (afterGt > gt + 1 && afterGt < limit) {
+              const titleCh = text[afterGt]!;
+              let titleEnd = -1;
+              if (titleCh === '(') {
+                titleEnd = closeParens[afterGt]!;
+              } else if (titleCh === '"' && nextUnescapedDQuote) {
+                titleEnd = afterGt + 1 < limit ? nextUnescapedDQuote[afterGt + 1]! : -1;
+              } else if (titleCh === "'" && nextUnescapedSQuote) {
+                titleEnd = afterGt + 1 < limit ? nextUnescapedSQuote[afterGt + 1]! : -1;
+              }
+              if (titleEnd >= 0) {
+                let afterTitle = titleEnd + 1;
+                while (afterTitle < limit && (text[afterTitle] === ' ' || text[afterTitle] === '\t' || text[afterTitle] === '\r' || text[afterTitle] === '\n')) {
+                  afterTitle++;
+                }
+                if (afterTitle < limit && text[afterTitle] === ')') {
+                  resolvedEnd = afterTitle + 1;
+                }
+              }
+            }
+            if (resolvedEnd >= 0) {
+              target = text.slice(p + 1, gt).trim();
+              p = resolvedEnd;
+            }
+          }
+        }
+        if (target === null && p < noMoreCloseParenAfter) {
+          const foundQuote = nextParenQuoteAfter(parenQuotePositions, closeBracket + 1);
+          const nextQuoteIdx = foundQuote >= 0 ? foundQuote : n;
+          const fastClose = closeParens[closeBracket + 1]!;
+          if (fastClose >= closeBracket + 2 && nextQuoteIdx > fastClose) {
+            const rawTarget = text.slice(closeBracket + 2, fastClose).trim();
+            if (rawTarget.startsWith('<') && rawTarget.endsWith('>') && rawTarget.length >= 2) {
+              usedAngleOrTitle = true;
+              target = rawTarget.slice(1, -1).trim();
+            } else {
+              const firstWs = rawTarget.search(/\s/);
+              if (firstWs >= 0 && !isValidOptionalMarkdownTitle(rawTarget.slice(firstWs).trimStart())) {
+                target = null;
+              } else {
+                target = rawTarget;
+              }
+            }
+            p = fastClose + 1;
+          } else if (fastClose === -1 && (nextQuoteIdx === n || suffixCloseParens[closeBracket + 2]! === 0)) {
+            target = null;
+          } else {
+            p = closeBracket + 2;
+            let depthParen = 1;
+            let esc = false;
+            let quote: string | null = null;
+            let inParenTitle = false;
+            let titleClosed = false;
+            while (p < limit && depthParen > 0) {
+              if (depthParen > suffixCloseParens[p]!) break;
+              const ch = text[p]!;
+              if (esc) {
+                esc = false;
+                p++;
+                continue;
+              }
+              if (ch === '\\') {
+                esc = true;
+                p++;
+                continue;
+              }
+              if (quote) {
+                usedAngleOrTitle = true;
+                if (ch === quote) {
+                  quote = null;
+                  if (depthParen === 1) titleClosed = true;
+                }
+                p++;
+                continue;
+              }
+              if (titleClosed) {
+                if (ch === ')') {
+                  depthParen--;
+                  p++;
+                  break;
+                }
+                if (!/\s/.test(ch)) {
+                  break;
+                }
+                p++;
+                continue;
+              }
+              if ((ch === '"' || ch === "'") && p > closeBracket + 2 && /\s/.test(text[p - 1]!)) {
+                quote = ch;
+              } else if (ch === '(') {
+                if (depthParen === 1 && p > closeBracket + 2 && /\s/.test(text[p - 1]!)) {
+                  inParenTitle = true;
+                }
+                depthParen++;
+              } else if (ch === ')') {
+                depthParen--;
+                if (inParenTitle && depthParen === 1) {
+                  inParenTitle = false;
+                  titleClosed = true;
+                }
+              }
+              p++;
+            }
+            if (depthParen === 0) {
+              const rawTarget = text.slice(closeBracket + 2, p - 1).trim();
+              if (rawTarget.startsWith('<') && rawTarget.endsWith('>') && rawTarget.length >= 2) {
+                usedAngleOrTitle = true;
+                target = rawTarget.slice(1, -1).trim();
+              } else {
+                const firstWs = rawTarget.search(/\s/);
+                if (firstWs >= 0 && !isValidOptionalMarkdownTitle(rawTarget.slice(firstWs).trimStart())) {
+                  target = null;
+                } else {
+                  target = rawTarget;
+                }
+              }
+            }
+          }
+        }
+        if (target !== null) {
+          const targetToken = target.split(/\s+/, 1)[0] ?? target;
+          const looksLikeUrlOrPathTarget =
+            isImageStart ||
+            usedAngleOrTitle ||
+            /^(?:https?:|mailto:|tel:|file:|rokbot:|\/|\.\.?\/|#)/i.test(targetToken) ||
+            /^(?:readme|changelog|license|notice|install|contributing|authors|makefile|dockerfile)(?:[?#]\S*)?(?:\s+(?:\((?:\\.|[^()\\])*\)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))?$/i.test(target) ||
+            /[/@]/.test(targetToken) ||
+            /\.(?:html?|md|txt|pdf|docx?|xlsx?|pptx?|png|jpe?g|webp|gif|svg|heic|avif|bmp|tiff?|ico|mp3|wav|ogg|opus|m4a|aac|flac|weba|webm|mp4|mov|mkv|avi|m4v|mpe?g|ogv|3gp|amr|zip|tar|gz|tgz|bz2|xz|7z|rar|json|ts|js|py|go|rs|java|kt|swift|sh|yaml|yml|csv|xml|exe|dmg|apk|ipa|com|org|net|io|dev|app|ai|cn|me|co|uk)(?:[?#]|$)/i.test(targetToken);
+          if (looksLikeUrlOrPathTarget) {
+            const rawLabel = text.slice(bracketPos + 1, closeBracket);
+            const label = depth < 4 && (rawLabel.includes('](') || (rawLabel.includes('[') && rawLabel.includes(']')))
+              ? stripMarkdownLinksLinear(rawLabel, depth + 1)
+              : rawLabel;
+            if (i > plainStart) chunks.push(text.slice(plainStart, i));
+            if (label) chunks.push(label);
+            plainStart = p;
+            i = p;
+            continue;
+          }
+        }
+      }
+    }
+    i++;
+  }
+  if (plainStart === 0) return text;
+  if (plainStart < n) chunks.push(text.slice(plainStart));
+  return chunks.join('');
+}
+
+const LEFT_UNDERSCORE_DELIM_RE = /[\s([{"'.,!?;:\u3000-\u303f\uff00-\uffef\u4e00-\u9fff“”‘’]/;
+const RIGHT_UNDERSCORE_DELIM_RE = /[\s)\]}"'.,!?;:\u3000-\u303f\uff00-\uffef\u4e00-\u9fff“”‘’]/;
+const MENTION_STOP_RE = /[\s)\]}"'.,!?;:\u3000-\u303f\uff00-\uffef“”‘’]/;
+
+function stripPairedUnderscoreMarker(text: string, markerLen: 1 | 2): string {
+  const n = text.length;
+  let openIdx = -1;
+  let inAtHandle = false;
+  let out = '';
+  let copiedUpTo = 0;
+  let i = 0;
+  while (i < n) {
+    const ch = text[i]!;
+    if (ch === '\n' || ch === '\r') {
+      openIdx = -1;
+      inAtHandle = false;
+      i++;
+      continue;
+    }
+    if (ch === '@') {
+      inAtHandle = true;
+      i++;
+      continue;
+    }
+    if (inAtHandle && MENTION_STOP_RE.test(ch)) {
+      inAtHandle = false;
+    }
+    if (ch !== '_') {
+      i++;
+      continue;
+    }
+    let runEnd = i + 1;
+    while (runEnd < n && text[runEnd] === '_') runEnd++;
+    // Do not strip underscores belonging to an un-wrapped `@handle_with_underscores` (e.g. `@研发_测试_组`), unless immediately opening a new wrapped `@mention`.
+    if (inAtHandle && openIdx === -1 && text[runEnd] !== '@') {
+      i = runEnd;
+      continue;
+    }
+    const canCloseWrappedAtMention = (closeAtEnd: number, nextAfter: string): boolean => {
+      if (!inAtHandle) return true;
+      // Inside a wrapped `@handle` (`_@研发_测试_组_`, `_@QA_测试_组_`), keep internal underscores until the end of the mention or the next `@` wrapper.
+      for (let scan = closeAtEnd; scan < n; scan++) {
+        const sc = text[scan]!;
+        if (sc === '@' || MENTION_STOP_RE.test(sc)) break;
+        if (sc === '_') {
+          if (scan + 1 < n && text[scan + 1] === '@') break;
+          return false;
+        }
+      }
+      return nextAfter === '' || RIGHT_UNDERSCORE_DELIM_RE.test(nextAfter);
+    };
+    const runLen = runEnd - i;
+    const before = i > 0 ? text[i - 1]! : '';
+    const after = runEnd < n ? text[runEnd]! : '';
+    if (runLen !== markerLen) {
+      // Handle triple+ underscore runs (`___@QA_Bot___` = outer `2` + inner `1`) as opening or closing delimiters
+      if (openIdx === -1 && runLen > markerLen && (before === '' || LEFT_UNDERSCORE_DELIM_RE.test(before)) && after !== '' && !/\s/.test(after)) {
+        openIdx = i;
+        i += markerLen;
+        continue;
+      }
+      if (openIdx !== -1 && runLen > markerLen) {
+        const closeStart = runEnd - markerLen;
+        const closeBefore = text[closeStart - 1] ?? '';
+        if (
+          closeStart > openIdx + markerLen &&
+          !/\s/.test(closeBefore) &&
+          (after === '' || RIGHT_UNDERSCORE_DELIM_RE.test(after)) &&
+          canCloseWrappedAtMention(runEnd, after)
+        ) {
+          out += text.slice(copiedUpTo, openIdx);
+          out += text.slice(openIdx + markerLen, closeStart);
+          copiedUpTo = runEnd;
+          openIdx = -1;
+          if (inAtHandle) inAtHandle = false;
+        }
+      }
+      i = runEnd;
+      continue;
+    }
+    if (
+      openIdx !== -1 &&
+      i > openIdx + markerLen &&
+      !/\s/.test(before) &&
+      (after === '' || RIGHT_UNDERSCORE_DELIM_RE.test(after)) &&
+      canCloseWrappedAtMention(runEnd, after)
+    ) {
+      out += text.slice(copiedUpTo, openIdx);
+      out += text.slice(openIdx + markerLen, i);
+      copiedUpTo = runEnd;
+      openIdx = -1;
+      if (inAtHandle) inAtHandle = false;
+      i = runEnd;
+      continue;
+    }
+    if (
+      openIdx === -1 &&
+      (before === '' || LEFT_UNDERSCORE_DELIM_RE.test(before)) &&
+      after !== '' &&
+      !/\s/.test(after)
+    ) {
+      openIdx = i;
+    }
+    i = runEnd;
+  }
+  if (copiedUpTo === 0) return text;
+  return out + text.slice(copiedUpTo);
+}
+
+function findEarliestProseCommaInUrl(rawUrl: string): number {
+  const queryIdx = rawUrl.indexOf('?');
+  const hashIdx = rawUrl.indexOf('#');
+  const urlMetaCut = Math.min(
+    queryIdx >= 0 ? queryIdx : rawUrl.length,
+    hashIdx >= 0 ? hashIdx : rawUrl.length,
+  );
+  // Any `?query` or `#fragment` content inside `rawUrl` belongs to the URL (unless a lone `?` ends sentence)
+  if (urlMetaCut < rawUrl.length - 1) return -1;
+  let end = rawUrl.length;
+  while (end > 0 && '.,;:!?)]'.includes(rawUrl[end - 1]!)) end--;
+  if (urlMetaCut < rawUrl.length && end > urlMetaCut) return -1;
+
+  // Walk commas strictly right-to-left once: O(rawUrl.length) worst case
+  let earliest = -1;
+  let pos = end;
+  while (pos > 0) {
+    const commaIdx = rawUrl.lastIndexOf(',', pos - 1);
+    if (commaIdx < 0) break;
+    let tokStart = commaIdx + 1;
+    let tokEnd = pos;
+    while (tokStart < tokEnd && (rawUrl[tokStart] === '*' || rawUrl[tokStart] === '_' || rawUrl[tokStart] === '`')) tokStart++;
+    while (tokEnd > tokStart && (rawUrl[tokEnd - 1] === '*' || rawUrl[tokEnd - 1] === '_' || rawUrl[tokEnd - 1] === '`')) tokEnd--;
+    if (tokStart >= tokEnd || rawUrl[tokStart] !== '@') break;
+    let valid = tokEnd > tokStart + 1;
+    for (let k = tokStart + 1; k < tokEnd; k++) {
+      const ch = rawUrl[k]!;
+      const code = ch.charCodeAt(0);
+      const isOk =
+        (code >= 48 && code <= 57) ||
+        (code >= 65 && code <= 90) ||
+        (code >= 97 && code <= 122) ||
+        ch === '_' ||
+        ch === '.' ||
+        ch === '-' ||
+        (code >= 0x4e00 && code <= 0x9fff);
+      if (!isOk) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid) break;
+    earliest = commaIdx;
+    pos = commaIdx;
+  }
+  return earliest;
+}
+
+const IDN_LABEL_CHAR_RE = /^[A-Za-z0-9\u00c0-\u024f\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af-]$/;
+const APOSTROPHE_CONT_RE = /^[A-Za-z0-9\u00c0-\u024f]$/;
+const PATH_EM_DASH_CONT_RE = /^[A-Za-z0-9\u00c0-\u024f\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af/_~.%?&=+!*-]$/;
+const BARE_URL_SCAN_RE =
+  /https?:\/\/[^\s<>"`\u201c\u201d\u2018\u2026\u3000\u3001\u3002\uff01\uff08\uff09\uff0c\uff1a\uff1b\uff1f\uff3b\uff3d\u300c\u300d\u300e\u300f\u300a\u300b\u3010\u3011]+/gi;
+
+function splitBareUrlAndTrailingProse(rawUrl: string): { urlPart: string; trailingProse: string } {
+  const schemeSep = rawUrl.indexOf('://');
+  const schemeEnd = schemeSep >= 0 ? schemeSep + 3 : 0;
+  let firstPathSep = rawUrl.length;
+  for (let i = schemeEnd; i < rawUrl.length; i++) {
+    const ch = rawUrl[i]!;
+    if (ch === '/' || ch === '?' || ch === '#') {
+      firstPathSep = i;
+      break;
+    }
+  }
+  // Identify host span inside authority (preserve em-dash only when inside an IDN label before `.tld`).
+  let hostStart = schemeEnd;
+  for (let i = schemeEnd; i < firstPathSep; i++) {
+    const ch = rawUrl[i]!;
+    if (ch === '@') {
+      hostStart = i + 1;
+    } else if (ch === '\u2014' || ch === '\u2019') {
+      break;
+    }
+  }
+  let hostSpanEnd = firstPathSep;
+  for (let i = hostStart; i < firstPathSep; i++) {
+    const ch = rawUrl[i]!;
+    if (ch !== '.' && ch !== '\u2014' && !IDN_LABEL_CHAR_RE.test(ch)) {
+      hostSpanEnd = i;
+      break;
+    }
+  }
+  let lastDotBeforeEnd = -1;
+  for (let i = hostSpanEnd - 1; i > hostStart; i--) {
+    if (rawUrl[i] === '.' && i + 1 < hostSpanEnd && IDN_LABEL_CHAR_RE.test(rawUrl[i + 1]!)) {
+      lastDotBeforeEnd = i;
+      break;
+    }
+  }
+
+  let cut = rawUrl.length;
+  for (let i = schemeEnd; i < rawUrl.length; i++) {
+    const ch = rawUrl[i]!;
+    if (ch === '\u2019') {
+      if (i + 1 >= rawUrl.length || !APOSTROPHE_CONT_RE.test(rawUrl[i + 1]!)) {
+        cut = i;
+        break;
+      }
+    } else if (ch === '\u2014') {
+      if (i < firstPathSep) {
+        if (
+          i < hostStart ||
+          i >= lastDotBeforeEnd ||
+          i + 1 >= hostSpanEnd ||
+          !IDN_LABEL_CHAR_RE.test(rawUrl[i + 1]!)
+        ) {
+          cut = i;
+          break;
+        }
+      } else if (i + 1 >= rawUrl.length || !PATH_EM_DASH_CONT_RE.test(rawUrl[i + 1]!)) {
+        cut = i;
+        break;
+      }
+    }
+  }
+  return {
+    urlPart: rawUrl.slice(0, cut),
+    trailingProse: rawUrl.slice(cut),
+  };
+}
+
+function normalizeSpeechText(text: string, opts?: { preserveMentionUnderscores?: boolean }): string {
+  const withoutLinks = stripMarkdownLinksLinear(text.replace(/```[\s\S]*?```/g, ' '));
+  const withoutMarkup = withoutLinks
+    .replace(/<https?:\/\/[^><\s]+>/gi, '')
+    // Only stop bare URLs at whitespace, quotes/brackets, or CJK sentence punctuation; keep apostrophe/em-dash continuations inside IDN hostnames and path/query/fragment segments while preserving prose attached immediately after a bare authority.
+    .replace(BARE_URL_SCAN_RE, (rawMatch) => {
+      const { urlPart, trailingProse } = splitBareUrlAndTrailingProse(rawMatch);
+      if (!urlPart || urlPart.length <= 8) return rawMatch;
+      const commaIdx = findEarliestProseCommaInUrl(urlPart);
+      return `${commaIdx >= 0 ? urlPart.slice(commaIdx) : ''}${trailingProse}`;
+    })
+    .replace(/(^|\n)[ \t]{0,3}#{1,6}[ \t]+/g, '$1')
+    .replace(/(^|\n)[ \t]*>[ \t]?/g, '$1');
+  const cleanedMarks = opts?.preserveMentionUnderscores
+    ? stripPairedUnderscoreMarker(
+        stripPairedUnderscoreMarker(withoutMarkup.replace(/[*~`]+/g, ''), 2),
+        1,
+      )
+    : withoutMarkup.replace(/[*_~`]+/g, '');
+  return cleanedMarks.replace(/\s+/g, ' ').trim();
+}
+
 /** Strip markdown formatting and raw URLs so TTS reads crisp spoken text. */
 export function stripMarkdownForSpeech(text: string): string {
-  return text
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '$1')
-    .replace(/https?:\/\/\S+/g, '')
-    .replace(/(^|\n)\s{0,3}#{1,6}\s+/g, '$1')
-    .replace(/(^|\n)\s*>\s?/g, '$1')
-    .replace(/[*_~`]+/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return normalizeSpeechText(text);
+}
+
+/** Normalize markdown/URLs for voice-note routing while preserving underscored @mentions. */
+export function extractSpeechRoutingText(text: string): string {
+  return normalizeSpeechText(text, { preserveMentionUnderscores: true });
 }
 
 export interface NormalizedVoicePreference {
@@ -371,7 +911,8 @@ export async function synthesizeSpeechAudio(opts: {
       if (resp.ok) {
         const buf = Buffer.from(await resp.arrayBuffer());
         const rawCt = (resp.headers.get('content-type') ?? '').toLowerCase();
-        if (buf.length > 0 && !rawCt.includes('application/json') && !rawCt.includes('text/')) {
+        const payloadErr = validateTtsAudioPayload(buf, rawCt);
+        if (!payloadErr) {
           const contentType = rawCt.includes('wav')
             ? 'audio/wav'
             : rawCt.includes('audio/')
@@ -379,11 +920,15 @@ export async function synthesizeSpeechAudio(opts: {
               : 'audio/mpeg';
           return { buffer: buf, contentType, isFallback: false };
         }
+        opts.onError?.(payloadErr);
+      } else {
+        opts.onError?.(`TTS HTTP ${resp.status}`);
       }
-    } catch {
+    } catch (err) {
       if (opts.signal?.aborted) {
         return { buffer: Buffer.alloc(0), contentType: 'audio/wav', isFallback: true };
       }
+      opts.onError?.(err instanceof Error ? err.message : String(err));
       // Fall through to deterministic local WAV synthesis when rokbot-tts is unreachable
     }
   }
@@ -508,6 +1053,108 @@ export async function* synthesizeSpeechStreamAudio(opts: {
 
   if (opts.allowDemoFallback) {
     yield { kind: 'pcm', data: synthesizeDemoWav(inputText, { voiceId: resolvedVoice, speed: resolvedSpeed }).pcm };
+    return;
+  }
+  opts.onError?.('TTS provider is unavailable');
+}
+
+/**
+ * Stream raw validated audio chunks (typically `audio/mpeg` or `audio/wav`) directly from the
+ * configured TTS provider or `ROKBOT_TTS_URL` without buffering the whole audio clip in memory.
+ */
+export async function* synthesizeSpeechRawStreamAudio(opts: {
+  text: string;
+  voice?: string;
+  speed?: number;
+  signal?: AbortSignal;
+  dataDir?: string;
+  fetchImpl?: FetchLike;
+  allowDemoFallback?: boolean;
+  onError?: (err: string) => void;
+}): AsyncGenerator<{ data: Buffer; contentType: string }> {
+  const inputText = opts.text.trim() || ' ';
+  const resolvedVoice = resolveTtsVoiceId(opts.voice, inputText);
+  const resolvedSpeed =
+    typeof opts.speed === 'number' && Number.isFinite(opts.speed)
+      ? Math.round(Math.max(0.5, Math.min(2.0, opts.speed)) * 100) / 100
+      : 1.0;
+
+  if (opts.signal?.aborted) return;
+
+  if (hasConfiguredVoiceTts(opts.dataDir)) {
+    try {
+      let yieldedAny = false;
+      for await (const chunk of synthesizeSpeechRawStreamFromConfig(opts.dataDir!, {
+        text: inputText,
+        voice: opts.voice,
+        speed: resolvedSpeed,
+        signal: opts.signal,
+        fetchImpl: opts.fetchImpl,
+        onError: opts.onError,
+      })) {
+        yieldedAny = true;
+        yield chunk;
+      }
+      if (!yieldedAny && !opts.signal?.aborted) {
+        opts.onError?.('Configured TTS returned no audio');
+      }
+      return;
+    } catch (err) {
+      if (opts.signal?.aborted) return;
+      opts.onError?.(err instanceof Error ? err.message : String(err));
+      return;
+    }
+  }
+
+  const ttsUrl = resolveTtsEndpointUrl();
+  if (ttsUrl) {
+    if (opts.signal?.aborted) return;
+    const fetchFn: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+    const apiKey = process.env.ROKBOT_TTS_API_KEY?.trim();
+    const timeoutSig = AbortSignal.timeout(25_000);
+    const signal = opts.signal ? AbortSignal.any([timeoutSig, opts.signal]) : timeoutSig;
+    let lastError = '';
+    try {
+      const resp = await fetchWithTransientRetry(
+        fetchFn,
+        ttsUrl,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+          },
+          body: JSON.stringify({
+            model: 'tts-1',
+            input: inputText,
+            voice: resolvedVoice,
+            speed: resolvedSpeed,
+            response_format: 'mp3',
+          }),
+          signal,
+        },
+        { delaysMs: [350], signal },
+      );
+      if (resp.ok) {
+        yield* streamRawAudioResponse(resp, { signal, fallbackContentType: 'audio/mpeg' });
+        return;
+      }
+      lastError = `TTS HTTP ${resp.status}`;
+      await resp.body?.cancel().catch(() => {});
+    } catch (err) {
+      if (opts.signal?.aborted) return;
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+    if (opts.allowDemoFallback) {
+      yield { data: synthesizeDemoWav(inputText, { voiceId: resolvedVoice, speed: resolvedSpeed }).wav, contentType: 'audio/wav' };
+      return;
+    }
+    if (lastError) opts.onError?.(lastError);
+    return;
+  }
+
+  if (opts.allowDemoFallback) {
+    yield { data: synthesizeDemoWav(inputText, { voiceId: resolvedVoice, speed: resolvedSpeed }).wav, contentType: 'audio/wav' };
     return;
   }
   opts.onError?.('TTS provider is unavailable');

@@ -185,6 +185,7 @@ export class BackgroundJobManager {
       ? { ...params.baseEnv, ...(params.env ?? {}) }
       : { ...process.env, ...(params.env ?? {}) };
     delete childEnv.ROKBOT_VAULT_KEY;
+    delete childEnv.ROKBOT_VAULT_MASTER_KEY;
     delete childEnv.ROKBOT_ADMIN_PASSWORD;
     delete childEnv.ROKBOT_BOOTSTRAP_TOKEN;
     const proc = spawn(spawnCmd, spawnArgs, {
@@ -333,6 +334,7 @@ export class BackgroundJobManager {
       ? { ...params.baseEnv, ...(params.env ?? {}) }
       : { ...process.env, ...(params.env ?? {}) };
     delete childEnv.ROKBOT_VAULT_KEY;
+    delete childEnv.ROKBOT_VAULT_MASTER_KEY;
     delete childEnv.ROKBOT_ADMIN_PASSWORD;
     delete childEnv.ROKBOT_BOOTSTRAP_TOKEN;
 

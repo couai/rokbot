@@ -5,13 +5,15 @@ import type { BoxManager } from '../box/client.js';
 import { mimeForFilename } from '../server/attachments.js';
 import type { HostDatabase } from '../storage/db.js';
 import { computeBoxAttachmentPath } from './attachment-paths.js';
-import { deferContextImages, MAX_CONTEXT_IMAGES, type ContextImageReference } from './engine/image-context.js';
+import { isRichDocumentExtension } from '../util/doc-extract.js';
+import { deferContextImages, getDeferredContextImages, MAX_CONTEXT_IMAGES, type ContextImageReference } from './engine/image-context.js';
 import { TOOL_SCREENSHOT_OBSERVATION_PREFIX } from './engine/index.js';
 import type { ChatMessage } from './providers/types.js';
 import type { ToolExecutionResult } from './tools.js';
 
 export interface AttachmentReader {
   readImageDataUrl(rawPath: string, enforceImageMime?: boolean): { dataUrl: string };
+  prewarmHeicFiles?(rawPaths: readonly string[], expectedAgentId?: string): Promise<void>;
   readText(agentId: string, rawPath: string, maxBytes?: number): { text: string; truncated: boolean };
   resolveAttachmentFile(agentId: string, rawPath: string): {
     absPath: string;
@@ -41,8 +43,12 @@ export interface VisionFrame {
 const MAX_PROMPT_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_PROMPT_IMAGES_PER_TURN = MAX_CONTEXT_IMAGES;
 const MAX_PROMPT_TEXT_EXCERPT_BYTES = 32 * 1024;
+const MAX_PROMPT_TOTAL_EXCERPT_BYTES = 48 * 1024;
+const MAX_PROMPT_RICH_DOC_READS = 16;
 
 const MULTIMODAL_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const isConvertibleHeicMime = (mime: string): boolean =>
+  process.platform === 'darwin' && (mime === 'image/heic' || mime === 'image/heif');
 const TEXT_ATTACHMENT_EXTS = new Set([
   '.txt',
   '.md',
@@ -231,7 +237,7 @@ export class TurnAttachments {
   private resolveUserAttachments(
     conversationAgentId: string,
     refs: RawAttachmentRef[],
-    opts?: { skipImageLoad?: boolean; imageRefs?: ContextImageReference[] },
+    opts?: { skipImageLoad?: boolean; skipExcerpts?: boolean; imageRefs?: ContextImageReference[]; excerptBudget?: { bytes: number; docReads: number } },
   ): {
     notes: string[];
     images: { mimeType: string; base64: string }[];
@@ -239,6 +245,7 @@ export class TurnAttachments {
     const notes: string[] = [];
     const images: { mimeType: string; base64: string }[] = [];
     const seenPaths = new Set<string>();
+    const excerptBudget = opts?.excerptBudget ?? { bytes: MAX_PROMPT_TOTAL_EXCERPT_BYTES, docReads: MAX_PROMPT_RICH_DOC_READS };
 
     for (const ref of refs) {
       const rawPath = ref.path.trim();
@@ -282,8 +289,25 @@ export class TurnAttachments {
           : undefined) ?? resolvedAbsPath;
 
       const ext = path.extname(resolvedName || resolvedAbsPath).toLowerCase();
+      let isRichDoc = isRichDocumentExtension(ext) || isRichDocumentExtension(resolvedAbsPath);
+      if (!isRichDoc && attachmentResolved && (!opts?.skipExcerpts || MULTIMODAL_IMAGE_MIMES.has(resolvedMime))) {
+        try {
+          const head = Buffer.alloc(5);
+          const fd = fs.openSync(resolvedAbsPath, 'r');
+          try {
+            if (fs.readSync(fd, head, 0, 5, 0) === 5 && head.toString('latin1') === '%PDF-') {
+              isRichDoc = true;
+            }
+          } finally {
+            fs.closeSync(fd);
+          }
+        } catch {
+          // ignore unreadable probe
+        }
+      }
       const isSupportedImage =
-        MULTIMODAL_IMAGE_MIMES.has(resolvedMime) &&
+        !isRichDoc &&
+        (MULTIMODAL_IMAGE_MIMES.has(resolvedMime) || isConvertibleHeicMime(resolvedMime)) &&
         resolvedSize <= MAX_PROMPT_IMAGE_BYTES &&
         (opts?.imageRefs?.length ?? images.length) < MAX_PROMPT_IMAGES_PER_TURN;
 
@@ -319,25 +343,36 @@ export class TurnAttachments {
         }
       }
 
-      const isOfficeDoc = ext === '.docx' || ext === '.xlsx' || ext === '.pptx';
       const isTextLike =
         TEXT_ATTACHMENT_EXTS.has(ext) ||
         resolvedMime.startsWith('text/') ||
         resolvedMime === 'application/json' ||
-        isOfficeDoc;
+        isRichDoc;
 
-      if (isTextLike && this.deps.attachments) {
+      if (!opts?.skipExcerpts && isTextLike && this.deps.attachments && excerptBudget.bytes > 0 && (!isRichDoc || excerptBudget.docReads > 0)) {
+        const excerptLimit = Math.min(MAX_PROMPT_TEXT_EXCERPT_BYTES, excerptBudget.bytes);
+        if (isRichDoc) excerptBudget.docReads = Math.max(0, excerptBudget.docReads - 1);
         try {
           const { text, truncated } = this.deps.attachments.readText(
             conversationAgentId,
             resolvedAbsPath,
-            MAX_PROMPT_TEXT_EXCERPT_BYTES,
+            excerptLimit,
           );
-          if (text.trim().length > 0 || !isOfficeDoc) {
+          if (text.trim().length > 0 || !isRichDoc) {
+            excerptBudget.bytes = Math.max(0, excerptBudget.bytes - Buffer.byteLength(text, 'utf8'));
             const displayMime = resolvedMime === 'application/octet-stream' ? 'text/plain' : resolvedMime;
             const header = `[Attached file: "${resolvedName}" (${displayMime}, ${resolvedSize} bytes, path: "${promptPath}")]`;
             const body = `\`\`\`\n${text}\n\`\`\``;
-            notes.push(truncated ? `${header}\n${body}\n[truncated at 32 KiB]` : `${header}\n${body}`);
+            const truncNote = truncated
+              ? isRichDoc
+                ? excerptLimit < MAX_PROMPT_TEXT_EXCERPT_BYTES
+                  ? `[truncated at prompt excerpt budget; call ${promptPath !== resolvedAbsPath ? 'ListAttachments for the host path then ' : ''}doc_extract_text]`
+                  : `[truncated at 32 KiB; call ${promptPath !== resolvedAbsPath ? 'ListAttachments for the host path then ' : ''}doc_extract_text]`
+                : excerptLimit < MAX_PROMPT_TEXT_EXCERPT_BYTES
+                  ? '[truncated at prompt excerpt budget]'
+                  : '[truncated at 32 KiB]'
+              : '';
+            notes.push(truncNote ? `${header}\n${body}\n${truncNote}` : `${header}\n${body}`);
             continue;
           }
         } catch {
@@ -358,7 +393,7 @@ export class TurnAttachments {
     conversationAgentId: string,
     text: string,
     refs: RawAttachmentRef[],
-    opts?: { skipImageLoad?: boolean; deferImageReads?: boolean },
+    opts?: { skipImageLoad?: boolean; deferImageReads?: boolean; excerptBudget?: { bytes: number; docReads: number } },
   ): ChatMessage {
     if (refs.length === 0) {
       return { role: 'user', content: text };
@@ -523,8 +558,40 @@ export class TurnAttachments {
       }
     }
     if (refs.length === 0) return [];
-    const { images } = this.resolveUserAttachments(conversationAgentId, refs);
+    const { images } = this.resolveUserAttachments(conversationAgentId, refs, { skipExcerpts: true });
     return images.slice(-2);
+  }
+
+  async prewarmHeicForMessages(messages: readonly ChatMessage[]): Promise<void> {
+    if (!this.deps.attachments?.prewarmHeicFiles || process.platform !== 'darwin') return;
+    const paths: string[] = [];
+    for (const m of messages) {
+      if (m.role !== 'user') continue;
+      const refs = getDeferredContextImages(m);
+      if (!refs) continue;
+      for (const ref of refs) {
+        if (isConvertibleHeicMime(ref.mimeType)) paths.push(ref.path);
+      }
+    }
+    if (paths.length > 0) {
+      await this.deps.attachments.prewarmHeicFiles(paths);
+    }
+  }
+
+  async prewarmHeicForToolResult(execRes: ToolExecutionResult): Promise<void> {
+    if (!this.deps.attachments?.prewarmHeicFiles || process.platform !== 'darwin') return;
+    const paths: string[] = [];
+    if (Array.isArray(execRes.visionAttachments)) {
+      for (const ref of execRes.visionAttachments) {
+        if (ref?.path && isConvertibleHeicMime(ref.mimeType)) paths.push(ref.path);
+      }
+    }
+    if (execRes.imageAttachment && execRes.skipImageVisionFeedback !== true && isConvertibleHeicMime(execRes.imageAttachment.mimeType)) {
+      paths.push(execRes.imageAttachment.path);
+    }
+    if (paths.length > 0) {
+      await this.deps.attachments.prewarmHeicFiles(paths);
+    }
   }
 
   collectVisionFrames(execRes: ToolExecutionResult): VisionFrame[] {
@@ -596,7 +663,7 @@ export class TurnAttachments {
     if (!this.deps.attachments) return null;
     let mime = (imageAttachment.mimeType || '').toLowerCase();
     if (mime === 'image/jpg') mime = 'image/jpeg';
-    if (!MULTIMODAL_IMAGE_MIMES.has(mime)) return null;
+    if (!MULTIMODAL_IMAGE_MIMES.has(mime) && !isConvertibleHeicMime(mime)) return null;
     if (typeof imageAttachment.sizeBytes === 'number' && imageAttachment.sizeBytes > MAX_PROMPT_IMAGE_BYTES) {
       return null;
     }

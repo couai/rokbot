@@ -2085,10 +2085,22 @@ private final class VoiceReplayController: NSObject, ObservableObject, AVAudioPl
     @Published var activeState: VoiceTurnReplayState = .idle
     @Published var errorTurnIdx: Int = -1
     @Published var playingFullCall: Bool = false
-    @Published var playbackSpeed: Double = 1.0
+    @Published var playbackSpeed: Double = 1.0 {
+        didSet {
+            if let p = player, p.isPlaying {
+                p.rate = Float(playbackSpeed)
+            }
+            if let sp = streamPlayer, activeState == .playing {
+                sp.rate = Float(playbackSpeed)
+            }
+        }
+    }
 
     private var requestSeq: Int = 0
     private var player: AVAudioPlayer?
+    private var streamPlayer: AVPlayer?
+    private var streamEndObserver: NSObjectProtocol?
+    private var streamFailObserver: NSObjectProtocol?
     private var playTask: Task<Void, Never>?
     private var currentTurns: [VoiceCallTurn] = []
     private var currentAgentId: String = ""
@@ -2097,16 +2109,60 @@ private final class VoiceReplayController: NSObject, ObservableObject, AVAudioPl
     private var currentVoiceId: String?
     private var currentSpeed: Double?
 
+    private func clearStreamPlayer() {
+        if let obs = streamEndObserver {
+            NotificationCenter.default.removeObserver(obs)
+            streamEndObserver = nil
+        }
+        if let obs = streamFailObserver {
+            NotificationCenter.default.removeObserver(obs)
+            streamFailObserver = nil
+        }
+        streamPlayer?.pause()
+        streamPlayer = nil
+    }
+
     func stop(resetFullCall: Bool = true) {
         requestSeq += 1
         playTask?.cancel()
         playTask = nil
+        clearStreamPlayer()
         player?.delegate = nil
         player?.stop()
         player = nil
         activeTurnIdx = -1
         activeState = .idle
         if resetFullCall {
+            playingFullCall = false
+        }
+    }
+
+    private func advanceAfterTurnFinished(finishedIdx: Int, seq: Int) {
+        guard requestSeq == seq else { return }
+        if playingFullCall,
+           let session = currentSession,
+           finishedIdx >= 0,
+           finishedIdx + 1 < currentTurns.count {
+            let nextReceipt = VoiceCallReceipt(
+                entryId: currentCallId ?? "",
+                callId: currentCallId ?? "",
+                durationMs: 0,
+                startedAtMs: 0,
+                endedAtMs: 0,
+                turns: currentTurns
+            )
+            playTurn(
+                idx: finishedIdx + 1,
+                sequential: true,
+                agentId: currentAgentId,
+                receipt: nextReceipt,
+                session: session,
+                voiceId: currentVoiceId,
+                speed: currentSpeed
+            )
+        } else {
+            activeTurnIdx = -1
+            activeState = .idle
             playingFullCall = false
         }
     }
@@ -2158,13 +2214,76 @@ private final class VoiceReplayController: NSObject, ObservableObject, AVAudioPl
             guard let self else { return }
             do {
                 let speaker = turn.speaker.lowercased() == "user" ? "user" : "assistant"
+                let callIdOpt = receipt.callId.isEmpty ? nil : receipt.callId
+                if let stream = try await session.http.createVoiceReplayStream(
+                    agentId: agentId,
+                    speaker: speaker,
+                    text: trimmed,
+                    voiceId: voiceId,
+                    speed: speed,
+                    callId: callIdOpt
+                ) {
+                    guard !Task.isCancelled, self.requestSeq == seq else { return }
+#if os(iOS) && !targetEnvironment(simulator)
+                    let avSession = AVAudioSession.sharedInstance()
+                    try? avSession.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+                    try? avSession.setActive(true)
+#endif
+                    let item = AVPlayerItem(url: stream.url)
+                    let avPlayer = AVPlayer(playerItem: item)
+                    self.streamEndObserver = NotificationCenter.default.addObserver(
+                        forName: .AVPlayerItemDidPlayToEndTime,
+                        object: item,
+                        queue: .main
+                    ) { [weak self] _ in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.requestSeq == seq, self.streamPlayer === avPlayer else { return }
+                            self.clearStreamPlayer()
+                            self.advanceAfterTurnFinished(finishedIdx: idx, seq: seq)
+                        }
+                    }
+                    self.streamFailObserver = NotificationCenter.default.addObserver(
+                        forName: .AVPlayerItemFailedToPlayToEndTime,
+                        object: item,
+                        queue: .main
+                    ) { [weak self] _ in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.requestSeq == seq, self.streamPlayer === avPlayer else { return }
+                            self.clearStreamPlayer()
+                            self.errorTurnIdx = idx
+                            self.activeTurnIdx = -1
+                            self.activeState = .idle
+                            RokBotHaptics.reject()
+                            session.showToast(L10n.t("语音回放失败", "Replay playback failed"))
+                            if self.playingFullCall && idx + 1 < receipt.turns.count {
+                                try? await Task.sleep(nanoseconds: 350_000_000)
+                                if self.requestSeq == seq && self.playingFullCall {
+                                    self.playTurn(idx: idx + 1, sequential: true, agentId: agentId, receipt: receipt, session: session, voiceId: voiceId, speed: speed)
+                                }
+                            } else {
+                                self.playingFullCall = false
+                            }
+                            Task { @MainActor [weak self] in
+                                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                                if self?.errorTurnIdx == idx {
+                                    self?.errorTurnIdx = -1
+                                }
+                            }
+                        }
+                    }
+                    self.streamPlayer = avPlayer
+                    self.activeState = .playing
+                    avPlayer.playImmediately(atRate: Float(self.playbackSpeed))
+                    return
+                }
+
                 let resp = try await session.http.replayVoiceTurn(
                     agentId: agentId,
                     speaker: speaker,
                     text: trimmed,
                     voiceId: voiceId,
                     speed: speed,
-                    callId: receipt.callId.isEmpty ? nil : receipt.callId
+                    callId: callIdOpt
                 )
                 guard !Task.isCancelled, self.requestSeq == seq else { return }
                 var audioData: Data? = resp.resolvedAudioBase64.flatMap { Data(base64Encoded: $0) }
@@ -2245,32 +2364,7 @@ private final class VoiceReplayController: NSObject, ObservableObject, AVAudioPl
             guard let self, let currentPlayer = self.player, ObjectIdentifier(currentPlayer) == playerID else { return }
             let finishedIdx = self.activeTurnIdx
             self.player = nil
-            if self.playingFullCall,
-               let session = self.currentSession,
-               finishedIdx >= 0,
-               finishedIdx + 1 < self.currentTurns.count {
-                let nextReceipt = VoiceCallReceipt(
-                    entryId: self.currentCallId ?? "",
-                    callId: self.currentCallId ?? "",
-                    durationMs: 0,
-                    startedAtMs: 0,
-                    endedAtMs: 0,
-                    turns: self.currentTurns
-                )
-                self.playTurn(
-                    idx: finishedIdx + 1,
-                    sequential: true,
-                    agentId: self.currentAgentId,
-                    receipt: nextReceipt,
-                    session: session,
-                    voiceId: self.currentVoiceId,
-                    speed: self.currentSpeed
-                )
-            } else {
-                self.activeTurnIdx = -1
-                self.activeState = .idle
-                self.playingFullCall = false
-            }
+            self.advanceAfterTurnFinished(finishedIdx: finishedIdx, seq: self.requestSeq)
         }
     }
 

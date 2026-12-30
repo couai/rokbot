@@ -58,7 +58,6 @@ export interface AssemblePromptParams extends ExecutionPromptEnv {
   userId: string;
   isGroup?: boolean;
   voiceCallMode?: boolean;
-  dualBrainFrontdesk?: boolean;
   proactiveCallEnabled?: boolean;
   sessionCallEnabled?: boolean;
   publicUrl?: string;

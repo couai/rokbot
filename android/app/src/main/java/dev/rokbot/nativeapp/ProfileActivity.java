@@ -4,6 +4,8 @@ import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Matrix;
+import android.media.ExifInterface;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -211,36 +213,127 @@ public class ProfileActivity extends Activity {
         if (requestCode == REQ_PICK_AVATAR && resultCode == RESULT_OK && data != null && data.getData() != null) {
             Uri uri = data.getData();
             new Thread(() -> {
-                try (InputStream is = getContentResolver().openInputStream(uri)) {
-                    Bitmap orig = BitmapFactory.decodeStream(is);
-                    if (orig == null) return;
-                    int side = Math.min(orig.getWidth(), orig.getHeight());
-                    if (side <= 0) {
-                        orig.recycle();
+                Bitmap orig = null;
+                Bitmap oriented = null;
+                Bitmap cropped = null;
+                Bitmap scaled = null;
+                try {
+                    int orientation = ExifInterface.ORIENTATION_NORMAL;
+                    try (InputStream exifIn = getContentResolver().openInputStream(uri)) {
+                        if (exifIn != null) {
+                            orientation = new ExifInterface(exifIn).getAttributeInt(
+                                    ExifInterface.TAG_ORIENTATION,
+                                    ExifInterface.ORIENTATION_NORMAL
+                            );
+                        }
+                    } catch (Throwable ignored) {}
+
+                    BitmapFactory.Options boundsOpts = new BitmapFactory.Options();
+                    boundsOpts.inJustDecodeBounds = true;
+                    try (InputStream boundsIn = getContentResolver().openInputStream(uri)) {
+                        if (boundsIn == null) return;
+                        BitmapFactory.decodeStream(boundsIn, null, boundsOpts);
+                    }
+                    if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) {
+                        mMain.post(() -> Toast.makeText(
+                                this,
+                                Localize.t(this, "无法读取此图片", "Couldn't read this photo"),
+                                Toast.LENGTH_SHORT
+                        ).show());
                         return;
                     }
-                    int x = Math.max(0, (orig.getWidth() - side) / 2);
-                    int y = Math.max(0, (orig.getHeight() - side) / 2);
-                    Bitmap cropped = (orig.getWidth() == orig.getHeight())
+
+                    int sampleSize = 1;
+                    int maxDim = Math.max(boundsOpts.outWidth, boundsOpts.outHeight);
+                    while (maxDim / (sampleSize * 2) >= 512) {
+                        sampleSize *= 2;
+                    }
+                    for (int attempt = 0; attempt < 2 && orig == null; attempt++) {
+                        BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
+                        decodeOpts.inSampleSize = sampleSize;
+                        decodeOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                        try (InputStream decodeIn = getContentResolver().openInputStream(uri)) {
+                            if (decodeIn == null) return;
+                            orig = BitmapFactory.decodeStream(decodeIn, null, decodeOpts);
+                        } catch (OutOfMemoryError oom) {
+                            if (attempt == 1) throw oom;
+                            sampleSize *= 2;
+                        }
+                    }
+                    if (orig == null) return;
+
+                    Matrix matrix = exifOrientationMatrix(orientation);
+                    oriented = (matrix == null)
                             ? orig
-                            : Bitmap.createBitmap(orig, x, y, side, side);
-                    Bitmap scaled = (side == 256)
+                            : Bitmap.createBitmap(orig, 0, 0, orig.getWidth(), orig.getHeight(), matrix, true);
+                    if (oriented != orig && !orig.isRecycled()) {
+                        orig.recycle();
+                        orig = null;
+                    }
+
+                    int side = Math.min(oriented.getWidth(), oriented.getHeight());
+                    if (side <= 0) return;
+                    int x = Math.max(0, (oriented.getWidth() - side) / 2);
+                    int y = Math.max(0, (oriented.getHeight() - side) / 2);
+                    cropped = (oriented.getWidth() == oriented.getHeight())
+                            ? oriented
+                            : Bitmap.createBitmap(oriented, x, y, side, side);
+                    if (cropped != oriented && !oriented.isRecycled()) {
+                        oriented.recycle();
+                        oriented = null;
+                    }
+
+                    scaled = (side == 256)
                             ? cropped
                             : Bitmap.createScaledBitmap(cropped, 256, 256, true);
+                    if (scaled != cropped && !cropped.isRecycled()) {
+                        cropped.recycle();
+                        cropped = null;
+                    }
+
                     ByteArrayOutputStream baos = new ByteArrayOutputStream();
                     scaled.compress(Bitmap.CompressFormat.JPEG, 85, baos);
-                    if (scaled != cropped && scaled != orig) scaled.recycle();
-                    if (cropped != orig) cropped.recycle();
-                    orig.recycle();
                     mAvatarDataUrl = "data:image/jpeg;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
                     String rawKey = Storage.getDeviceId(this);
                     final String finalColorKey = (rawKey == null || rawKey.trim().isEmpty()) ? "user" : rawKey;
                     String rawLabel = mNameInput.getText().toString().trim();
                     final String finalLabel = rawLabel.isEmpty() ? "RokBot User" : rawLabel;
+                    final String avatarDataUrl = mAvatarDataUrl;
                     mMain.post(() -> mAvatar.setImageBitmap(
-                            UiChrome.decodeCircleAvatar(finalLabel, mAvatarDataUrl, UiChrome.dp(this, 84), finalColorKey)));
-                } catch (Throwable ignored) {}
+                            UiChrome.decodeCircleAvatar(finalLabel, avatarDataUrl, UiChrome.dp(this, 84), finalColorKey)));
+                } catch (OutOfMemoryError oom) {
+                    mMain.post(() -> Toast.makeText(
+                            this,
+                            Localize.t(this, "图片过大，内存不足，请换一张较小的图片", "Image is too large to process. Please choose a smaller photo."),
+                            Toast.LENGTH_LONG
+                    ).show());
+                } catch (Throwable t) {
+                    mMain.post(() -> Toast.makeText(
+                            this,
+                            Localize.t(this, "处理头像失败: ", "Failed to process avatar: ") + t.getMessage(),
+                            Toast.LENGTH_SHORT
+                    ).show());
+                } finally {
+                    if (scaled != null && !scaled.isRecycled()) scaled.recycle();
+                    if (cropped != null && cropped != scaled && !cropped.isRecycled()) cropped.recycle();
+                    if (oriented != null && oriented != cropped && oriented != scaled && !oriented.isRecycled()) oriented.recycle();
+                    if (orig != null && orig != oriented && orig != cropped && orig != scaled && !orig.isRecycled()) orig.recycle();
+                }
             }).start();
+        }
+    }
+
+    private static Matrix exifOrientationMatrix(int orientation) {
+        Matrix m = new Matrix();
+        switch (orientation) {
+            case ExifInterface.ORIENTATION_ROTATE_90: m.postRotate(90f); return m;
+            case ExifInterface.ORIENTATION_ROTATE_180: m.postRotate(180f); return m;
+            case ExifInterface.ORIENTATION_ROTATE_270: m.postRotate(270f); return m;
+            case ExifInterface.ORIENTATION_FLIP_HORIZONTAL: m.postScale(-1f, 1f); return m;
+            case ExifInterface.ORIENTATION_FLIP_VERTICAL: m.postScale(1f, -1f); return m;
+            case ExifInterface.ORIENTATION_TRANSPOSE: m.postRotate(90f); m.postScale(-1f, 1f); return m;
+            case ExifInterface.ORIENTATION_TRANSVERSE: m.postRotate(270f); m.postScale(-1f, 1f); return m;
+            default: return null;
         }
     }
 

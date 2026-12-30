@@ -16,7 +16,11 @@ export const transcriptMethods = {
     return transcript.getLatestVisibleBotReplyAfterSeq(this, agentId, afterSeq);
   },
 
-  listBotPostsAfterSeq(agentId: string, afterSeq: number): Array<{ authorId: string | null; text: string }> {
+  getRecentVisibleBotReplyTexts(agentId: string, sinceMs: number, limit = 80): Array<{ text: string; timestampMs: number }> {
+    return transcript.getRecentVisibleBotReplyTexts(this, agentId, sinceMs, limit);
+  },
+
+  listBotPostsAfterSeq(agentId: string, afterSeq: number): Array<{ authorId: string | null; text: string; hasAttachments?: boolean }> {
     return transcript.listBotPostsAfterSeq(this, agentId, afterSeq);
   },
 
@@ -34,6 +38,14 @@ export const transcriptMethods = {
 
   getTranscriptTail(agentId: string, beforeSeq?: number, limit = 500): { entries: TolerantTranscriptEntry[]; nextBeforeSeq?: number } {
     return transcript.getTranscriptTail(this, agentId, beforeSeq, limit);
+  },
+
+  hasVisibleConversationEntries(agentId: string): boolean {
+    return transcript.hasVisibleConversationEntries(this, agentId);
+  },
+
+  getActiveChatMessagesTail(agentId: string, limit = 20): TolerantTranscriptEntry[] {
+    return transcript.getActiveChatMessagesTail(this, agentId, limit);
   },
 
   getPromptBaseline(cacheKey: string): {

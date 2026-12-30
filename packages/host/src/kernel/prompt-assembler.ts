@@ -17,7 +17,7 @@ export {
 } from './prompt/app-ui.js';
 export {
   CUA_DRIVER_BACKGROUND_PLAYBOOK, CUA_DRIVER_BACKGROUND_PLAYBOOK_ZH,
-  DESKTOP_CUA_PLAYBOOK, DESKTOP_CUA_PLAYBOOK_ZH, frontdeskTaskProgressDirective,
+  DESKTOP_CUA_PLAYBOOK, DESKTOP_CUA_PLAYBOOK_ZH,
   GROUP_CHAT_RULES_SECTION, GROUP_CHAT_RULES_SECTION_ZH, LOCAL_MODEL_IDENTITY_PROMPT_LINE,
   LOCAL_MODEL_IDENTITY_PROMPT_LINE_ZH, memoryAccessDirective, MODEL_SETTINGS_LOCATION,
   modelIdentityDirective, taskProgressDirective, VOICE_CALL_DIRECTIVE,
@@ -26,7 +26,6 @@ export { adaptBasePromptForExecutionEnv } from './prompt/execution-env.js';
 export {
   buildAutomationTailReminder,
   buildBasePromptForRole,
-  buildDualBrainFrontdeskBasePrompt,
 } from './prompt/role-templates.js';
 export { formatLocalDate, formatLocalTimestamp } from './prompt/runtime-context.js';
 export { formatRuntimeContextDeltaReminder, hashPromptSections, RUNTIME_CONTEXT_SECTION_KEYS } from './prompt/sections.js';

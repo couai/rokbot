@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { FRONTDESK_SLIM_TOOLS, WorkerResourceLock } from '../src/kernel/engine/index.js';
+import { WorkerResourceLock } from '../src/kernel/engine/index.js';
 import { ModelRouter } from '../src/kernel/router.js';
 import { ADMIN_UI_PAGES_CAPABILITIES_JS } from '../src/server/admin-ui-pages-capabilities.js';
 import { HostServer } from '../src/server/app.js';
@@ -33,10 +33,9 @@ afterEach(async () => {
   for (const p of cleanupPaths.splice(0)) {
     fs.rmSync(p, { recursive: true, force: true });
   }
-  delete process.env.ROKBOT_DUAL_BRAIN_FRONTDESK;
 });
 
-describe('Worker adaptive routing, resource locks, and dual-brain frontdesk', () => {
+describe('Worker adaptive routing, resource locks, and runtime-context coalescing', () => {
   it('routes workers via resolveWorkerAdaptiveRouteSnapshot while keeping main route pinned and protecting computerUse', async () => {
     const db = new HostDatabase(makeTempDir('rokbot-worker-ar-'));
     dbs.push(db);
@@ -136,33 +135,6 @@ describe('Worker adaptive routing, resource locks, and dual-brain frontdesk', ()
     lock.release('w1');
     expect(lock.getHolder('desktop-gui')).toBeUndefined();
     expect(lock.acquire('desktop-gui', 'w2')).toEqual({ acquired: true });
-  });
-
-  it('retires global dualBrainFrontdesk mode and normalizes legacy flags/env to adaptive or single', () => {
-    const server = new HostServer({ dataDir: makeTempDir('rokbot-db-mode-'), forceDemo: true });
-    servers.push(server);
-    expect(server.kernel.isDualBrainFrontdeskEnabled('owner')).toBe(false);
-    expect(server.kernel.resolveAgentExecutionMode('owner')).toBe('adaptive');
-    process.env.ROKBOT_DUAL_BRAIN_FRONTDESK = '1';
-    expect(server.kernel.isDualBrainFrontdeskEnabled('owner')).toBe(false);
-    expect(server.kernel.resolveAgentExecutionMode('owner')).toBe('adaptive');
-    process.env.ROKBOT_DUAL_BRAIN_FRONTDESK = '0';
-    expect(server.kernel.isDualBrainFrontdeskEnabled('owner')).toBe(false);
-    expect(server.kernel.resolveAgentExecutionMode('owner')).toBe('single');
-    delete process.env.ROKBOT_DUAL_BRAIN_FRONTDESK;
-    server.db.setHostSettings('owner', 'admin', { dualBrainFrontdesk: true });
-    expect(server.kernel.isDualBrainFrontdeskEnabled('owner')).toBe(false);
-    expect(server.kernel.resolveAgentExecutionMode('owner')).toBe('adaptive');
-    server.db.setHostSettings('owner', 'admin', { executionMode: 'single' });
-    expect(server.kernel.resolveAgentExecutionMode('owner')).toBe('single');
-    server.db.setHostSettings('owner', 'admin', { dualBrainFrontdesk: false });
-    expect(server.kernel.isDualBrainFrontdeskEnabled('owner')).toBe(false);
-    expect(FRONTDESK_SLIM_TOOLS.has('DispatchWorkerTask')).toBe(true);
-    expect(FRONTDESK_SLIM_TOOLS.has('CheckWorkerStatus')).toBe(true);
-    expect(FRONTDESK_SLIM_TOOLS.has('MessageWorker')).toBe(true);
-    expect(FRONTDESK_SLIM_TOOLS.has('CancelWorker')).toBe(true);
-    expect(FRONTDESK_SLIM_TOOLS.has('message_agent')).toBe(true);
-    expect(FRONTDESK_SLIM_TOOLS.has('box_exec')).toBe(false);
   });
 
   it('updates Admin UI adaptiveRoutingCard copy while preserving card and control IDs', () => {

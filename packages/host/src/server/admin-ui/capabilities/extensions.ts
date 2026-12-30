@@ -76,6 +76,9 @@ export const ADMIN_UI_CAP_EXTENSIONS_JS = `
       var enabled = inst ? Boolean(inst.enabled) : false;
       var disabledTools = (inst && inst.disabledTools) || [];
       var tools = (inst && inst.tools && inst.tools.length > 0) ? inst.tools : (item.tools || []);
+      var hasHttpActs = Boolean(inst && inst.config && inst.config.httpActions && Object.keys(inst.config.httpActions).length > 0);
+      var isNativeExec = ['feishu', 'telegram', 'github', 'slack', 'notion', 'gitea'].indexOf(item.id) >= 0;
+      var hasNoExecutorWarning = Boolean(inst && tools.length > 0 && !hasHttpActs && !isNativeExec && !item.mcpEndpointUrl && !inst.url && inst.kind !== 'stdio' && inst.kind !== 'mcp-stdio' && inst.kind !== 'oauth');
       var statusBadge = inst
         ? (inst.status === 'auth-required'
             ? '<span class="badge">' + esc(t('需要授权', 'Auth required')) + '</span>'
@@ -83,6 +86,9 @@ export const ADMIN_UI_CAP_EXTENSIONS_JS = `
             ? '<span class="badge badge-success">' + esc(t('已启用', 'Active')) + '</span>'
             : '<span class="badge">' + esc(t('已安装', 'Installed')) + '</span>')
         : '<span class="badge">' + esc(item.transport || 'mcp') + '</span>';
+      if (hasNoExecutorWarning) {
+        statusBadge += ' <span class="badge" style="background:rgba(245,158,11,0.16);color:#b45309;border-color:rgba(245,158,11,0.35)" title="' + esc(t('此工具需要配置 HTTP 动作、Remote MCP 或 Composio 才能执行', 'Requires HTTP actions, Remote MCP, or Composio to execute')) + '">' + esc(t('无执行器', 'No executor')) + '</span>';
+      }
 
       var chipsHtml = tools.map(function (tl) {
         var tName = typeof tl === 'string' ? tl : tl.name;
@@ -405,7 +411,7 @@ export const ADMIN_UI_CAP_EXTENSIONS_JS = `
         var enabled = this.checked;
         var cat = (state.connectorCatalog || []).find(function (c) { return c.id === cid; }) || { id: cid, name: cid, kind: 'mcp-http' };
         try {
-          await api('/connectors', { method: 'POST', body: JSON.stringify({ id: cid, catalogId: cid, name: cat.name, kind: cat.transport === 'stdio' ? 'mcp-stdio' : (cat.transport || 'mcp-http'), category: cat.category || 'custom', enabled: enabled }) });
+          await api('/connectors', { method: 'POST', body: JSON.stringify({ id: cid, catalogId: cid, name: cat.name, kind: cat.kind || (cat.transport === 'stdio' ? 'mcp-stdio' : (cat.transport || 'mcp-http')), category: cat.category || 'custom', enabled: enabled }) });
           toast((enabled ? t('已启用 ', 'Enabled ') : t('已停用 ', 'Disabled ')) + cat.name, 'success');
           await loadConnectors();
           render();
@@ -992,7 +998,7 @@ export const ADMIN_UI_CAP_EXTENSIONS_JS = `
   function openConnectorConfigModal(cid) {
     var cat = (state.connectorCatalog || []).find(function (c) { return c.id === cid; }) || { id: cid, name: cid, transport: 'http', authType: 'api-key' };
     var inst = (state.connectors || []).find(function (c) { return c.id === cid || c.catalogId === cid; });
-    if (inst && (!inst.catalogId || inst.category === 'custom') && (inst.kind === 'mcp-http' || inst.kind === 'mcp-sse')) {
+    if (inst && (!inst.catalogId || inst.category === 'custom') && (inst.kind === 'mcp-http' || inst.kind === 'mcp-sse' || inst.kind === 'http-api')) {
       openCustomMcpModal(inst);
       return;
     }
@@ -1013,6 +1019,8 @@ export const ADMIN_UI_CAP_EXTENSIONS_JS = `
         var urlEl = document.getElementById('ccUrl');
         var token = document.getElementById('ccToken').value.trim();
         var accLabel = document.getElementById('ccAccLabel').value.trim();
+        var urlVal = urlEl ? urlEl.value.trim() : (rootEl ? rootEl.value.trim() : '');
+        var cfgObj = rootEl ? { rootDir: rootEl.value.trim() } : (urlVal ? { baseUrl: urlVal } : {});
         try {
           await api('/connectors', {
             method: 'POST',
@@ -1020,17 +1028,17 @@ export const ADMIN_UI_CAP_EXTENSIONS_JS = `
               id: cid,
               catalogId: cid,
               name: document.getElementById('ccName').value.trim(),
-              kind: cat.transport === 'stdio' ? 'mcp-stdio' : (cat.transport || 'oauth'),
+              kind: cat.kind || (cat.transport === 'stdio' ? 'mcp-stdio' : (cat.transport || 'oauth')),
               category: cat.category || 'custom',
               enabled: true,
-              url: urlEl ? urlEl.value.trim() : (rootEl ? rootEl.value.trim() : ''),
-              config: rootEl ? { rootDir: rootEl.value.trim() } : {}
+              url: urlVal,
+              config: cfgObj
             })
           });
           if (accLabel || token) {
             await api('/connectors/' + encodeURIComponent(cid) + '/accounts', {
               method: 'POST',
-              body: JSON.stringify({ label: accLabel || 'default', token: token || 'demo-oauth-token' })
+              body: JSON.stringify({ label: accLabel || 'default', token: token || 'demo-oauth-token', ...(urlVal ? { baseUrl: urlVal } : {}) })
             }).catch(function () {});
           }
           close();
@@ -1043,22 +1051,25 @@ export const ADMIN_UI_CAP_EXTENSIONS_JS = `
   }
 
   function openCustomMcpModal(inst) {
+    var existingActions = inst && inst.config && inst.config.httpActions ? JSON.stringify(inst.config.httpActions, null, 2) : '';
     var body =
       '<form id="customMcpForm">' +
-      '<div class="field-group"><label class="field-label">' + esc(t('MCP 服务名称', 'Server Name')) + '</label><input class="input" id="cmName" placeholder="My Internal MCP" required /></div>' +
-      '<div class="field-group"><label class="field-label">' + esc(t('传输方式', 'Transport')) + '</label><select class="select" id="cmKind"><option value="mcp-http">HTTP / Streamable HTTP</option><option value="mcp-sse">SSE</option><option value="mcp-stdio">Stdio</option></select></div>' +
-      '<div class="field-group"><label class="field-label">' + esc(t('Endpoint URL 或命令', 'URL or Command')) + '</label><input class="input mono" id="cmUrl" placeholder="http://127.0.0.1:8080/mcp" required /></div>' +
-      '<div class="field-group"><label class="field-label">Bearer Token (' + esc(t('可选', 'Optional')) + ')</label><input class="input" id="cmToken" type="password" /></div>' +
+      '<div class="field-group"><label class="field-label">' + esc(t('连接器名称', 'Connector Name')) + '</label><input class="input" id="cmName" placeholder="My Internal API / MCP" required /></div>' +
+      '<div class="field-group"><label class="field-label">' + esc(t('传输方式', 'Transport')) + '</label><select class="select" id="cmKind"><option value="mcp-http">HTTP / Streamable HTTP (MCP)</option><option value="http-api">Declarative REST (HTTP Actions)</option><option value="mcp-sse">SSE (MCP)</option><option value="mcp-stdio">Stdio (MCP)</option></select></div>' +
+      '<div class="field-group"><label class="field-label">' + esc(t('Endpoint / Base URL 或命令', 'Endpoint / Base URL or Command')) + '</label><input class="input mono" id="cmUrl" placeholder="https://gitea.example.com" required /></div>' +
+      '<div class="field-group"><label class="field-label">Bearer Token / API Key (' + esc(t('可选', 'Optional')) + ')</label><input class="input" id="cmToken" type="password" /></div>' +
       '<div class="field-group"><label class="field-label">' + esc(t('请求头 (JSON，可选)', 'Headers (JSON, optional)')) + '</label><textarea class="textarea mono" id="cmHeaders" placeholder="{&quot;X-API-Key&quot;: &quot;...&quot;}"></textarea></div>' +
+      '<div class="field-group"><label class="field-label">' + esc(t('高级：HTTP 动作 (httpActions JSON，可选)', 'Advanced: HTTP Actions (JSON, optional)')) + '</label><textarea class="textarea mono" id="cmHttpActions" rows="5" placeholder="{&quot;list_items&quot;:{&quot;method&quot;:&quot;GET&quot;,&quot;urlTemplate&quot;:&quot;{{config.baseUrl}}/api/v1/items&quot;,&quot;fields&quot;:[&quot;id&quot;,&quot;title&quot;]}}"></textarea></div>' +
       (inst ? '<p>' + esc(t('凭据和请求头留空时保留原值。更新后请测试连接。', 'Leave credentials and headers blank to keep them. Test the connection after updating.')) + '</p>' : '') +
-      '<div class="row" style="justify-content:flex-end;margin-top:14px"><button type="submit" class="btn">' + esc(inst ? t('保存', 'Save') : t('添加服务', 'Add MCP Server')) + '</button></div>' +
+      '<div class="row" style="justify-content:flex-end;margin-top:14px"><button type="submit" class="btn">' + esc(inst ? t('保存', 'Save') : t('添加连接器', 'Add Connector')) + '</button></div>' +
       '</form>';
-    openModal(inst ? t('配置 MCP', 'Configure MCP') : t('添加自定义 MCP', 'Add Custom MCP'), body, function (close) {
+    openModal(inst ? t('配置连接器', 'Configure Connector') : t('添加自定义连接器 / MCP', 'Add Custom Connector / MCP'), body, function (close) {
       if (inst) {
         document.getElementById('cmName').value = inst.name;
         document.getElementById('cmKind').value = inst.kind;
         document.getElementById('cmKind').disabled = true;
         document.getElementById('cmUrl').value = inst.url || '';
+        document.getElementById('cmHttpActions').value = existingActions;
       }
       document.getElementById('customMcpForm').onsubmit = async function (e) {
         e.preventDefault();
@@ -1066,19 +1077,22 @@ export const ADMIN_UI_CAP_EXTENSIONS_JS = `
         var kind = document.getElementById('cmKind').value;
         var url = document.getElementById('cmUrl').value.trim();
         var token = document.getElementById('cmToken').value.trim();
+        var httpActionsRaw = document.getElementById('cmHttpActions').value.trim();
         try {
-          if (!url) throw new Error(t('请填写 MCP 服务地址或命令', 'MCP endpoint URL or command is required'));
+          if (!url) throw new Error(t('请填写服务地址或命令', 'Endpoint URL or command is required'));
           var payload = { name: name, kind: kind, url: url };
-          if (!inst) Object.assign(payload, { id: 'mcp-' + Date.now().toString(36), category: 'custom', enabled: true });
+          if (!inst) Object.assign(payload, { id: (kind === 'http-api' ? 'http-' : 'mcp-') + Date.now().toString(36), category: 'custom', enabled: true });
           if (token) payload.auth = { bearerToken: token };
           var headers = document.getElementById('cmHeaders').value.trim();
           if (headers && kind !== 'mcp-stdio') payload.headers = JSON.parse(headers);
+          if (httpActionsRaw && kind !== 'mcp-stdio') payload.httpActions = JSON.parse(httpActionsRaw);
+          if (kind === 'http-api') payload.config = { baseUrl: url };
           await api(inst ? '/connectors/' + encodeURIComponent(inst.id) : '/connectors', { method: inst ? 'PATCH' : 'POST', body: JSON.stringify(payload) });
           close();
-          toast(inst ? t('连接器配置已保存', 'Connector saved') : t('自定义 MCP 已添加', 'Custom MCP added'), 'success');
+          toast(inst ? t('连接器配置已保存', 'Connector saved') : t('自定义连接器已添加', 'Custom connector added'), 'success');
           await loadConnectors();
           render();
-        } catch (err) { toast(err instanceof SyntaxError ? t('请求头 JSON 无效', 'Invalid headers JSON') : err.message, 'danger'); }
+        } catch (err) { toast(err instanceof SyntaxError ? t('JSON 格式无效', 'Invalid JSON') : err.message, 'danger'); }
       };
     });
   }

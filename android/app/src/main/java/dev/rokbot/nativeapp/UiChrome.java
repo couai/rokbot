@@ -128,6 +128,7 @@ public final class UiChrome {
         0xFF2563EB, 0xFF7C3AED, 0xFF059669, 0xFFD97706, 0xFFDB2777, 0xFF0891B2, 0xFF4F46E5
     };
 
+    private static final int AVATAR_CACHE_MAX_BYTES = 4 * 1024 * 1024;
     private static volatile LruCache<String, Bitmap> sAvatarCache;
 
     private static LruCache<String, Bitmap> getAvatarCache() {
@@ -136,12 +137,24 @@ public final class UiChrome {
             synchronized (UiChrome.class) {
                 c = sAvatarCache;
                 if (c == null) {
-                    c = new LruCache<>(64);
+                    c = new LruCache<String, Bitmap>(AVATAR_CACHE_MAX_BYTES) {
+                        @Override
+                        protected int sizeOf(String key, Bitmap value) {
+                            return Math.max(1, value.getAllocationByteCount());
+                        }
+                    };
                     sAvatarCache = c;
                 }
             }
         }
         return c;
+    }
+
+    public static void clearAvatarCache() {
+        LruCache<String, Bitmap> c = sAvatarCache;
+        if (c != null) {
+            c.evictAll();
+        }
     }
 
     private UiChrome() {}
@@ -643,15 +656,24 @@ public final class UiChrome {
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
         if (src != null) {
-            int sw = src.getWidth();
-            int sh = src.getHeight();
-            int min = Math.min(sw, sh);
-            int x = Math.max(0, (sw - min) / 2);
-            int y = Math.max(0, (sh - min) / 2);
-            Bitmap cropped = Bitmap.createBitmap(src, x, y, min, min);
-            Bitmap scaled = Bitmap.createScaledBitmap(cropped, px, px, true);
-            paint.setShader(new BitmapShader(scaled, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
-            canvas.drawCircle(px / 2f, px / 2f, px / 2f, paint);
+            Bitmap cropped = null;
+            Bitmap scaled = null;
+            try {
+                int sw = src.getWidth();
+                int sh = src.getHeight();
+                int min = Math.min(sw, sh);
+                int x = Math.max(0, (sw - min) / 2);
+                int y = Math.max(0, (sh - min) / 2);
+                cropped = (sw == sh) ? src : Bitmap.createBitmap(src, x, y, min, min);
+                scaled = (min == px) ? cropped : Bitmap.createScaledBitmap(cropped, px, px, true);
+                paint.setShader(new BitmapShader(scaled, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
+                canvas.drawCircle(px / 2f, px / 2f, px / 2f, paint);
+                paint.setShader(null);
+            } finally {
+                if (scaled != null && scaled != cropped && scaled != src && !scaled.isRecycled()) scaled.recycle();
+                if (cropped != null && cropped != src && !cropped.isRecycled()) cropped.recycle();
+                if (!src.isRecycled()) src.recycle();
+            }
         } else {
             int bgColor = avatarColorForKey(resolvedKey);
             paint.setColor(bgColor);
@@ -677,7 +699,19 @@ public final class UiChrome {
         if (comma <= 0) return null;
         try {
             byte[] raw = Base64.decode(dataUrl.substring(comma + 1), Base64.DEFAULT);
-            return BitmapFactory.decodeByteArray(raw, 0, raw.length);
+            BitmapFactory.Options boundsOpts = new BitmapFactory.Options();
+            boundsOpts.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(raw, 0, raw.length, boundsOpts);
+            if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return null;
+            int sampleSize = 1;
+            int maxDim = Math.max(boundsOpts.outWidth, boundsOpts.outHeight);
+            while (maxDim / (sampleSize * 2) >= 256) {
+                sampleSize *= 2;
+            }
+            BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
+            decodeOpts.inSampleSize = sampleSize;
+            decodeOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            return BitmapFactory.decodeByteArray(raw, 0, raw.length, decodeOpts);
         } catch (Throwable ignored) {
             return null;
         }

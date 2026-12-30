@@ -33,6 +33,10 @@ export interface LiveWorkerSummary {
   model?: string;
   startedAtMs?: number;
   background?: boolean;
+  acpProfileId?: string;
+  acpMode?: string;
+  acpPlan?: Array<{ content: string; status?: string; priority?: string }>;
+  acpRecentTools?: Array<{ title: string; kind?: string; status?: string }>;
 }
 
 export interface ProgressHooks {

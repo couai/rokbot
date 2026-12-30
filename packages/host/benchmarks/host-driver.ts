@@ -10,7 +10,6 @@ import WebSocket from 'ws';
 import type {
   AutoApproveDecision,
   AutoApproveOption,
-  ExecutionModeOpt,
   SseTurnMetrics,
   TranscriptEntryLike,
   VoiceCallResult,
@@ -590,7 +589,6 @@ export class HostBenchClient {
   async createAgent(opts: {
     name: string;
     instructions?: string;
-    executionMode?: ExecutionModeOpt;
     workspaceDir?: string;
   }): Promise<string> {
     const res = await this.rpc<{ agent: { id: string } }>('createAgent', {
@@ -600,13 +598,6 @@ export class HostBenchClient {
       isKickstartRequested: false,
     });
     const agentId = res.agent.id;
-    if (opts.executionMode) {
-      try {
-        await this.rpc('updateAgent', { id: agentId, executionMode: opts.executionMode });
-      } catch {
-        // Older commits may not support executionMode on updateAgent
-      }
-    }
     if (opts.workspaceDir) {
       await this.setBotWorkspaceDir(agentId, opts.workspaceDir);
     }

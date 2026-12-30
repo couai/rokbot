@@ -83,10 +83,14 @@ describe('Bot tools completeness audit fixes', () => {
     }).publishToolArtifacts('main', adminUserId, 'req-vid-1', okRes);
 
     const tail = server.db.getTranscriptTail('main', undefined, 10).entries;
+    const vidTxtEntry = tail.find((e) => e.kind === 'send-message' && e.id?.startsWith('vid-txt-'));
     const vidEntry = tail.find((e) => (e as { message?: { type?: string } }).message?.type === 'video') as
-      | { message: { type: string; attachments: Array<{ kind: string; path: string }> } }
+      | { message: { type: string; content: string; attachments: Array<{ kind: string; path: string; caption?: string }> } }
       | undefined;
+    expect(vidTxtEntry).toBeUndefined();
+    expect(vidEntry?.message.content).toBe('Demo clip');
     expect(vidEntry?.message.attachments[0]?.kind).toBe('video');
+    expect(vidEntry?.message.attachments[0]?.caption).toBe('Demo clip');
 
     const streamRes = await fetch(
       `${server.url}/local/attachments/stream?agentId=main&path=${encodeURIComponent(okRes.videoAttachment!.path)}`,

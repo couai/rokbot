@@ -11,25 +11,6 @@ export const UNBACKED_PROMISE_NUDGE_PROMPT =
   'If you cannot, tell the user plainly what is and is not pending (or start the background task / routine now). ' +
   'If your last message already fully answered them and nothing is actually pending, reply concisely to clarify.';
 
-export function createUnbackedPromiseNudgePrompt(opts?: {
-  dualBrainFrontdesk?: boolean;
-  offeredToolNames?: readonly string[];
-}): string {
-  if (opts?.dualBrainFrontdesk !== true) return UNBACKED_PROMISE_NUDGE_PROMPT;
-  const unique = [...new Set((opts?.offeredToolNames ?? []).filter((n) => typeof n === 'string' && n.trim()))].sort();
-  const preview =
-    unique.length > 0
-      ? unique.slice(0, 80).join(', ') + (unique.length > 80 ? `, ... (${unique.length} total)` : '')
-      : '(none)';
-  return (
-    '<system_reminder>[Follow-up check] Your last message promised the user you would investigate or report back later, ' +
-    'but no background task was started (and never call tools that are not in the current offered list). ' +
-    `Only use offered tools: ${preview}. ` +
-    'Immediately call `DispatchWorkerTask` with `background: true` in this reply to run the work, ' +
-    'or answer directly with what you can already confirm.</system_reminder>'
-  );
-}
-
 const EN_LATER =
   '(?:later|soon|shortly|momentarily|in a (?:moment|minute|sec(?:ond)?|bit|few (?:minutes|moments|seconds))|once|when|after|as soon as|the moment)';
 const EN_FUTURE_I = "(?:i'?ll|i will|i'?m going to|i am going to|i shall|we'?ll|we will)";

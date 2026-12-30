@@ -26,18 +26,21 @@ The Host exposes them over HTTP under `/local/plugins/*` (see [API reference](#8
 ### Important: what hot-plug can and cannot do
 
 - Installing, enabling, disabling, uninstalling and reconfiguring plugin **manifests** is hot — it takes effect immediately (the UI updates without a page reload).
-- A plugin that registers **server-side tools** only really works once the Host process runs a build that contains the handler. If the tool has no handler in the running Host build, calling it returns a stub echo (`{ ok: true, pluginId, toolName, agentId, args }`) instead of doing anything.
-- Therefore: after importing a plugin whose tools have server-side logic, **restart the Host**. Today that means `rokbot restart` from a terminal (or the TUI item "Restart Host") — there is no in-UI restart button yet (see PR "Restart Host button on the admin Plugins page").
+- A plugin that registers **server-side tools** only really works once the Host process runs a build that contains the handler (third-party JS is never dynamically `import()`-ed inside the Host). If the tool has no handler in the running Host build, calling it fails explicitly with `isError: true` and `code: "PLUGIN_TOOL_UNIMPLEMENTED"` (the legacy `{ ok: true, pluginId, toolName, agentId, args }` echo stub only runs when `ROKBOT_DEMO_LLM=1`). Unhandled UI/slash actions return `{ ok: false, code: "PLUGIN_ACTION_UNHANDLED" }`.
+- Therefore: after adding a built-in plugin handler to Host source, **restart the Host**. Today that means `rokbot restart` from a terminal (or the TUI item "Restart Host") — there is no in-UI restart button yet (see PR "Restart Host button on the admin Plugins page").
 
 ---
 
 ## 2. Built-in plugins
 
+Real built-in plugins shipped in `packages/host/src/plugins/catalog.ts`:
+
 - **`agy-remote`** (Antigravity Remote) — proxies the local Antigravity Desktop console (`127.0.0.1:55999` by default, or `ROKBOT_AGY_REMOTE_URL`), injects a path-mount shim, forwards WebSocket, and bridges task-completion events to RokBot notifications.
 - **`coding-workbench`** — remote Coding Workbench (Codex / Claude Code) over the RokBot tunnel.
 - **`markdown-exporter`** — adds a chat header button that exports the transcript as Markdown.
 - **`webhook-automator`** — `plugin_fire_webhook` tool with SSRF protection.
-- **`agent-notes`** — per-Bot private notes (`plugin_notes_add` / `list` / `search` / `get` / `update` / `delete`), stored in Host SQLite (`plugin_agent_notes` table).
+
+> Note: earlier revisions of this guide erroneously listed `agent-notes` as a built-in plugin. It is not currently built in. Declarative `plugin_state` storage for zero-code plugins (including an `agent-notes` example) is planned under Plugin Platform v3 ([#623](https://github.com/hongfaqiu/rokbot/issues/623) Phase 1C).
 
 ---
 
@@ -59,7 +62,7 @@ A plugin is:
      };
    }
    ```
-   Only **built-in** plugins (and the desktop plugin host) execute server-side JS. Third-party bundles are not `import()`-ed inside the Host.
+   **Execution boundary:** only **built-in** plugins (and the Desktop plugin host in `desktop/src/main/plugin-sdk.ts`) execute server-side JS. Third-party bundles are never `import()`-ed inside the Host.
 3. **Optional UI assets** — static files under `ui/`, served by the Host under `/plugin-ui/<id>/...` (or `/local/plugins/<id>/ui`), guarded by a one-time UI ticket.
 4. **Optional `ui.slots`, `ui.workbenchTabs`, `deepLinks`, `slashCommands`, `tools`** declared in the manifest.
 
@@ -67,24 +70,25 @@ A plugin is:
 
 ## 4. Manifest reference
 
-Validated by `validatePluginManifest()` in `packages/host/src/plugins/types.ts`.
+Validated by `validatePluginManifest()` in `packages/host/src/plugins/types.ts` (and harmonized with `desktop/src/main/plugin-sdk.ts`).
 
 | Field | Required | Notes |
 | --- | --- | --- |
 | `id` | ✅ | `^[a-z0-9][a-z0-9_-]{1,63}$`; `cua-driver` is reserved |
-| `apiVersion` | — | `1` or `2` (use `2`) |
+| `apiVersion` | — | `1`, `2`, or `3` (use `3` for new manifests; `1`/`2` remain supported) |
 | `name` | ✅ | `{ "zh": "...", "en": "..." }` or a plain string (duplicated into both) |
 | `description` | — | same i18n shape, ≤ 500 chars |
 | `version` | — | default `1.0.0` |
 | `author` | — | default `Custom Author` |
 | `category` | — | one of `ui`, `productivity`, `development`, `automation`, `ai` |
 | `icon` | — | icon name (`terminal`, `monitor`, `note`, `download`, `webhook`, …) |
-| `permissions` | — | array of strings, e.g. `tools:register`, `ui:slots`, `commands:slash`, `db:read`, `network:outbound`, `bot:wake`, `notifications` |
+| `permissions` | — | Host `string[]` scopes (e.g. `tools:register`, `ui:slots`, `commands:slash`, `db:read`, `network:outbound`, `bot:wake`, `notifications`) **or** Desktop object format (`{ botWake, notifications, network, filesystem, shell }`). Both normalize equivalently on Host and Desktop. |
 | `events` | — | event names the plugin emits (for `plugin_platform_triggers`) |
 | `promptInstructions` | — | extra prompt text injected for Bots when the plugin is enabled |
-| `tools` | — | array of `{ name, description, parameters }` (JSON Schema) |
+| `tools` | — | array of `{ name, description, parameters (or inputSchema), readOnlyHint? }` (JSON Schema). Third-party tools default to approval (`ask`) unless `readOnlyHint: true`. |
 | `slashCommands` | — | `{ command, title, description, actionId?, insertText? }` |
 | `configSchema` | — | array of `{ key, label, type, defaultValue, options?, placeholder? }` |
+| `settingsSchema` | — | Desktop-compatible alias accepted when `configSchema` is omitted (array of config fields or JSON Schema object with `properties`) |
 | `ui` | — | `{ slots, themeTokens, workbenchTabs, deepLinks, panelHtml }` |
 | `deepLinks` | — | see §5 |
 | `proxy` | — | `{ mount, upstream, … }` for proxying an upstream app through the Host |
@@ -95,7 +99,7 @@ Validated by `validatePluginManifest()` in `packages/host/src/plugins/types.ts`.
 ```json
 {
   "id": "custom-greeting",
-  "apiVersion": 2,
+  "apiVersion": 3,
   "name": { "zh": "自定义欢迎扩展", "en": "Custom Greeting" },
   "description": { "zh": "在聊天顶部展示状态横幅", "en": "Adds a custom banner slot in chat" },
   "version": "1.0.0",
@@ -116,36 +120,35 @@ Validated by `validatePluginManifest()` in `packages/host/src/plugins/types.ts`.
 Install it in the admin UI: **Extensions & Tools → Plugins → "+ Import JSON"** (this calls `POST /local/plugins/custom`), or programmatically:
 
 ```bash
-curl -X POST "$HOST/admin/api/plugins" -H 'Content-Type: application/json' -d @manifest.json
+curl -X POST "$HOST/local/plugins/custom" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"manifest": '"$(cat manifest.json)"'}'
 ```
+
+(Or via the admin route with admin cookie + CSRF header: `POST $HOST/admin/api/plugins/custom`.)
 
 …or via a Bot: `ManagePlugin { action: "install", pluginId: "custom-greeting" }`.
 
-### Example: manifest with tools (needs a Host handler)
+### Example: manifest with tools (needs a Host handler or future v3 declarative/worker runtime)
 
 ```json
 {
-  "id": "agent-notes",
-  "apiVersion": 2,
-  "name": "Agent Notes",
-  "description": "Private per-bot notes: add / list / search / get / update / delete.",
+  "id": "my-readonly-tool",
+  "apiVersion": 3,
+  "name": "My Read-Only Tool",
+  "description": "Declares a read-only tool schema.",
   "version": "1.0.0",
   "category": "productivity",
   "icon": "note",
-  "permissions": ["tools:register", "db:read"],
-  "promptInstructions": "When the user asks you to remember something, use plugin_notes_add / plugin_notes_list / plugin_notes_search …",
+  "permissions": ["tools:register"],
   "tools": [
     {
-      "name": "plugin_notes_add",
-      "description": "Save a new note for this bot.",
+      "name": "plugin_my_lookup",
+      "description": "Look up a record.",
+      "readOnlyHint": true,
       "parameters": {
         "type": "object",
-        "required": ["body"],
+        "required": ["query"],
         "properties": {
-          "title": { "type": "string" },
-          "body": { "type": "string" },
-          "tags": { "type": "array", "items": { "type": "string" } },
-          "pinned": { "type": "boolean" }
+          "query": { "type": "string" }
         }
       }
     }
@@ -153,17 +156,17 @@ curl -X POST "$HOST/admin/api/plugins" -H 'Content-Type: application/json' -d @m
 }
 ```
 
-To make the tools actually work, the handler must exist in the Host build:
+To make custom server-side tools execute today, add a handler to the built-in Host source:
 
-- `packages/host/src/plugins/engine/agent-notes-tools.ts` — the handler
-- `packages/host/src/plugins/engine/tool-dispatch.ts` — `if (toolName.startsWith('plugin_notes_')) return host.executeAgentNotesTool(...)`
+- `packages/host/src/plugins/engine/<plugin>-tools.ts` — the handler
+- `packages/host/src/plugins/engine/tool-dispatch.ts` — dispatch branch
 - `packages/host/src/plugins/engine.ts` — wire the dispatcher
 - `packages/host/src/plugins/catalog.ts` — add the manifest to `BUILTIN_PLUGIN_CATALOG`
 - rebuild `packages/host` (`tsc` + `esbuild` bundle → `dist/cli.standalone.mjs`) and **restart the Host**
 
 #### Language / i18n gotcha
 
-`name` and `description` are `I18nText`. The admin console renders the `zh` text first regardless of the interface language — if you only want English, use a plain string (`"name": "Agent Notes"`), the validator copies it into both `zh` and `en`.
+`name` and `description` are `I18nText`. The admin console renders the `zh` text first regardless of the interface language — if you only want English, use a plain string (`"name": "My Read-Only Tool"`), the validator copies it into both `zh` and `en`.
 
 ---
 
@@ -199,6 +202,7 @@ A plugin may declare which relative path prefixes it owns, so clients (Android /
 
 - **One-time UI ticket** — before opening a plugin's embedded web UI the client calls `POST /local/plugins/ui-ticket` and exchanges the short-lived ticket for an HttpOnly session cookie scoped to that plugin.
 - **Origin checks** — the proxy rewrites security headers as needed and rejects non-LAN/loopback insecure upstream addresses.
+- **Trigger permission enforcement** — `PluginTriggerEngine` checks live installed state and normalized permissions from `PluginEngine`: disabled plugins cannot wake Bots or send notifications, and installed third-party plugins fail closed (`permission_denied`) unless they explicitly declare `bot:wake` / `notifications` (or `{ botWake: true }` / `{ notifications: true }`).
 - **Persisted toggles** — enabled state and config live in the Host database and can be switched from the marketplace at any time.
 - **Bundle validation** — hot-plug bundles: at most 40 files, ≤ 2 MB total, SHA-256 verified; absolute paths, `..`, backslashes and NUL bytes are rejected. Files go to `<dataDir>/plugins/<id>/`.
 - **No server-side third-party execution** — the Host never dynamically `import()`s third-party plugin JS.
@@ -226,11 +230,16 @@ A plugin may declare which relative path prefixes it owns, so clients (Android /
 | `POST` | `/local/plugins/marketplace/toggle` | Enable/disable `{ pluginId, enabled }` |
 | `POST` | `/local/plugins/marketplace/uninstall` | Uninstall `{ pluginId }` |
 | `POST` | `/local/plugins/marketplace/reload` | Re-read `rokbot-plugin.json` from disk (manifest only, **not** a Host restart) |
-| `POST` | `/local/plugins/custom` | Create a custom plugin from a manifest (what "Import JSON" does) |
+| `POST` | `/local/plugins/custom` | Create a custom plugin from a manifest (what "Import JSON" does; admin route: `POST /admin/api/plugins/custom`) |
 | `POST` | `/local/plugins/marketplace/registries` | Add/list registries |
 | `POST` | `/local/plugins/marketplace/registries/remove` | Remove a registry |
 | `POST` | `/local/plugins/ui-ticket` | One-time UI ticket for an embedded plugin UI |
 | `PATCH` | `/local/plugins/:id/config` | Update plugin config |
+| `GET` | `/local/plugins/:id/state` | Read/list isolated `plugin_state` (`?scope=user\|agent&agentId=...&key=...&prefix=...`; requires `state:read`/`state:write`) |
+| `PUT` | `/local/plugins/:id/state` / `/:key` | Write isolated `plugin_state` (64 KiB/value, 500 keys & 2 MiB/user/plugin; requires `state:write`) |
+| `DELETE` | `/local/plugins/:id/state/:key` | Delete isolated `plugin_state` (requires `state:write`) |
+
+> **Phase 1C update (#623 / #579):** Isolated `plugin_state`, declarative `state.*` tool/action handlers (`state.get`, `state.list`, `state.set`, `state.delete`, `state.append`, `state.remove_item`), `postMessage` sandboxed iframe bridge (`sandbox="allow-scripts allow-forms"` without `allow-same-origin`), disabled-plugin disk UI 404 guards, and the zero-code `plugins/agent-notes/` example plugin are now available with zero third-party JS executed inside the Host process.
 
 Also available on the admin API (`admin` role + CSRF): `POST /admin/api/host/restart` (graceful Host restart; see the corresponding PR) and `POST /admin/api/updates/apply-host` (download + swap the cloud release, then restart).
 
@@ -238,27 +247,27 @@ Also available on the admin API (`admin` role + CSRF): `POST /admin/api/host/res
 
 ## 9. Writing your own plugin — checklist
 
-1. Pick an `id` (lowercase, `[a-z0-9_-]`, 2–64 chars) and write `rokbot-plugin.json`.
+1. Pick an `id` (lowercase, `[a-z0-9_-]`, 2–64 chars) and write `rokbot-plugin.json` (`apiVersion: 3` recommended).
 2. Decide what the plugin is:
    - **manifest-only** (UI slots / slash commands / deep links) → Import JSON, done, no restart needed;
-   - **needs server-side tools** → add a handler to the Host source, rebuild and restart.
+   - **needs server-side tools** → add a handler to the Host source, rebuild and restart (zero-code declarative `plugin_state` + worker SDK are tracked in #623).
 3. UI? Put static files under `ui/` and point `ui.entry` at `ui/index.html`.
-4. Config? Declare `configSchema`; values arrive in `ctx.config`.
+4. Config? Declare `configSchema` (or Desktop-style `settingsSchema`); values arrive in `ctx.config`.
 5. Add tests:
-   - plugin install / toggle / tool invocation (see `packages/host/tests/agent-notes-plugin.test.ts`, `plugins-platform.test.ts`);
+   - plugin install / toggle / permission enforcement / tool invocation (see `packages/host/tests/plugins-platform.test.ts`, `plugin-v3-phase1b-manifest-permissions.test.ts`);
    - admin UI markup if you add a button (`host-restart-button.test.ts`).
-6. Restart the Host (see §1) and verify:
+6. Restart the Host (see §1) if you added a built-in Host handler, and verify:
    - `ListPlugins` shows the plugin,
    - `GET /local/plugins/runtime` contains its tools/slots,
-   - a Bot can call the tool and gets real data (not the `{ ok: true, pluginId, toolName, args }` stub).
+   - a Bot can call the tool and gets real data (not `PLUGIN_TOOL_UNIMPLEMENTED`).
 
 ---
 
 ## 10. FAQ
 
-**I imported a plugin JSON and the plugin shows up, but its tools return something like `{"ok":true,"pluginId":"...","toolName":"...","args":{...}}`.**
+**I imported a plugin JSON and the plugin shows up, but calling its tools returns `{"ok":false,"code":"PLUGIN_TOOL_UNIMPLEMENTED",...}` with `isError: true`.**
 
-That's the generic echo stub for a plugin tool without a Host-side handler. The running Host build doesn't contain the handler — rebuild the Host with the handler and restart it.
+That means the running Host build has no server-side handler for that tool (third-party JS is not dynamically `import()`-ed in the Host). Rebuild the Host with a built-in handler and restart it, or wait for the declarative/worker runtimes tracked in #623. (In demo mode `ROKBOT_DEMO_LLM=1`, an echo stub is returned instead.)
 
 **Does "Reload" in the marketplace apply new plugin code?**
 
@@ -271,3 +280,20 @@ Not yet — today only `rokbot restart` from a terminal or the TUI menu. See the
 **Why does the plugin name show in Chinese in the admin console?**
 
 `name` / `description` are i18n objects (`{ zh, en }`) and the admin UI picks `zh` first. Use a plain string for a single-language plugin.
+
+## Phase 2: Events, Webhook Routing & Plugin Schedules
+
+- **Event delivery**: `POST /local/plugins/:id/events` (`{ event, agentId?, data? }`), strictly validated against `manifest.events` and `agentId` access control, routed into `PluginTriggerEngine`.
+- **Explicit inbound webhook binding**: admins can bind `pluginId` and optional `pluginEvent` via `POST /admin/api/webhooks`; inbound deliveries validate declared events before dispatching to `PluginTriggerEngine`.
+- **Plugin schedules (`trigger_type='plugin'`)**:
+  - Permissions: `schedules:read` / `schedules:write` (or object shorthand `schedules: 'read' | 'write' | true`), capped at **50** active schedules per plugin per user.
+  - REST routes: `GET / POST /local/plugins/:id/schedules`, `DELETE /local/plugins/:id/schedules/:scheduleId`.
+  - Declarative handlers: `schedule.create`, `schedule.list`, `schedule.cancel` (`schedule.list` defaults to `readOnlyHint: true`; write ops force `false`).
+  - Compatibility: `trigger_type='plugin'` rows are hidden from default Routines lists unless `includePlugin=1` is passed.
+  - Zero-code example: `plugins/rokbot-schedule/rokbot-plugin.json`.
+
+### Desktop `CuaRelay` Plugin Tool Channel
+
+- Desktop clients report loaded `pluginTools` on `POST /local/computers/register` (persisted in `registered_computers.plugin_tools_json`, capped at 128 tools per computer).
+- Host exposes desktop plugin tools strictly to their owning user, defaulting non-read-only tools to `ask` approval (`readOnlyHint: true` defaults to `allow`).
+- Tool calls dispatch `plugin_command` via `CuaRelay.dispatchPluginCommand()` over `/local/computers/:id/cua/pending` and `/cua/result` (works even while CUA screen control is disabled).

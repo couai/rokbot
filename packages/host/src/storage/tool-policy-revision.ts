@@ -25,7 +25,7 @@ export function observeToolPolicyRevision(db: Database.Database): () => string {
   // updateAgentFields writes the entire record, even for progress heartbeats.
   const agentFields = [
     'id', 'owner_user_id', 'is_group', 'role', 'name', 'title', 'description',
-    'instructions', 'execution_mode', 'voice_json',
+    'instructions', 'voice_json',
   ];
   db.exec(`
     CREATE TEMP TABLE IF NOT EXISTS tool_policy_revision (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);

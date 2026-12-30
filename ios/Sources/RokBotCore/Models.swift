@@ -3699,6 +3699,7 @@ public struct VoiceReplayResponse: Sendable, Hashable, Codable {
     public var cache: String?
     public var source: String?
     public var durationMs: Double?
+    public var streamUrl: String?
 
     public var resolvedAudioBase64: String? {
         if let a = audioBase64?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty { return a }
@@ -3713,7 +3714,8 @@ public struct VoiceReplayResponse: Sendable, Hashable, Codable {
         mimeType: String = "audio/wav",
         cache: String? = nil,
         source: String? = nil,
-        durationMs: Double? = nil
+        durationMs: Double? = nil,
+        streamUrl: String? = nil
     ) {
         self.ok = ok
         self.audioBase64 = audioBase64
@@ -3722,6 +3724,7 @@ public struct VoiceReplayResponse: Sendable, Hashable, Codable {
         self.cache = cache
         self.source = source
         self.durationMs = durationMs
+        self.streamUrl = streamUrl
     }
 
     public init(json: JSONValue) {
@@ -3732,12 +3735,13 @@ public struct VoiceReplayResponse: Sendable, Hashable, Codable {
             mimeType: json["mimeType"]?.text ?? "audio/wav",
             cache: json["cache"]?.text,
             source: json["source"]?.text,
-            durationMs: json["durationMs"]?.double
+            durationMs: json["durationMs"]?.double,
+            streamUrl: json["streamUrl"]?.text
         )
     }
 
     enum CodingKeys: String, CodingKey {
-        case ok, audioBase64, audio, mimeType, cache, source, durationMs
+        case ok, audioBase64, audio, mimeType, cache, source, durationMs, streamUrl
     }
 
     public init(from decoder: Decoder) throws {
@@ -3749,7 +3753,60 @@ public struct VoiceReplayResponse: Sendable, Hashable, Codable {
             mimeType: try c.decodeIfPresent(String.self, forKey: .mimeType) ?? "audio/wav",
             cache: try c.decodeIfPresent(String.self, forKey: .cache),
             source: try c.decodeIfPresent(String.self, forKey: .source),
-            durationMs: try c.decodeIfPresent(Double.self, forKey: .durationMs)
+            durationMs: try c.decodeIfPresent(Double.self, forKey: .durationMs),
+            streamUrl: try c.decodeIfPresent(String.self, forKey: .streamUrl)
+        )
+    }
+}
+
+public struct AudioStreamTicketResponse: Sendable, Hashable, Codable {
+    public var ok: Bool
+    public var streamUrl: String
+    public var mimeType: String
+    public var source: String?
+    public var durationMs: Double?
+    public var expiresAtMs: Double?
+
+    public init(
+        ok: Bool = true,
+        streamUrl: String = "",
+        mimeType: String = "audio/mpeg",
+        source: String? = nil,
+        durationMs: Double? = nil,
+        expiresAtMs: Double? = nil
+    ) {
+        self.ok = ok
+        self.streamUrl = streamUrl
+        self.mimeType = mimeType
+        self.source = source
+        self.durationMs = durationMs
+        self.expiresAtMs = expiresAtMs
+    }
+
+    public init(json: JSONValue) {
+        self.init(
+            ok: json["ok"]?.bool ?? true,
+            streamUrl: json["streamUrl"]?.text ?? "",
+            mimeType: json["mimeType"]?.text ?? "audio/mpeg",
+            source: json["source"]?.text,
+            durationMs: json["durationMs"]?.double,
+            expiresAtMs: json["expiresAtMs"]?.double
+        )
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok, streamUrl, mimeType, source, durationMs, expiresAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            ok: try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true,
+            streamUrl: try c.decodeIfPresent(String.self, forKey: .streamUrl) ?? "",
+            mimeType: try c.decodeIfPresent(String.self, forKey: .mimeType) ?? "audio/mpeg",
+            source: try c.decodeIfPresent(String.self, forKey: .source),
+            durationMs: try c.decodeIfPresent(Double.self, forKey: .durationMs),
+            expiresAtMs: try c.decodeIfPresent(Double.self, forKey: .expiresAtMs)
         )
     }
 }

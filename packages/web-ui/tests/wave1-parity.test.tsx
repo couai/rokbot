@@ -12,7 +12,7 @@ import { TranscriptEntryCard, computeDampedLeftPeek } from '@/components/chat/Tr
 import { computeNextPrependedCount } from '@/components/chat/TranscriptList';
 import { RoutinesSubTab } from '@/components/detail/BotDetailSubTabs';
 import { Sidebar } from '@/components/workspace/Sidebar';
-import { isEntryRenderable, useChatStore } from '@/stores/chat-store';
+import { extractTranscriptEntryPreview, isEntryRenderable, useChatStore } from '@/stores/chat-store';
 import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
@@ -377,10 +377,24 @@ describe('Wave 1 Cleanroom Parity', () => {
     // Crucial: must NOT be filtered out by isEntryRenderable!
     expect(isEntryRenderable(fromPeerEntry)).toBe(true);
 
+    // Also verify channel: 'internal-peer' entries render as comm pills and never overwrite sidebar preview.
+    const internalPeerEntry = {
+      id: 'msg-internal-peer',
+      kind: 'message',
+      role: 'assistant',
+      channel: 'internal-peer',
+      content: 'Internal silent delegation text',
+      toAgent: { id: 'bot-qa', name: 'QABot', kind: 'agent' },
+      timestampMs: 5500,
+    } as unknown as TolerantTranscriptEntry;
+    expect(isEntryRenderable(internalPeerEntry)).toBe(true);
+    expect(extractTranscriptEntryPreview(internalPeerEntry)).toBeNull();
+
     const exchangeSpy = vi.spyOn(api, 'getAgentExchange').mockResolvedValue({
       ok: true,
       entries: [
         { id: 'ex-1', kind: 'message', role: 'assistant', content: 'Exchange detail msg', timestampMs: 4500 },
+        internalPeerEntry,
       ],
     });
 
@@ -432,6 +446,7 @@ describe('Wave 1 Cleanroom Parity', () => {
     await waitFor(() => expect(exchangeSpy).toHaveBeenCalledWith('bot-main', 'bot-qa', 50));
     expect(screen.getByTestId('agent-exchange-drawer')).toBeInTheDocument();
     expect(screen.getByText('Exchange detail msg')).toBeInTheDocument();
+    expect(screen.getByText('Internal silent delegation text')).toBeInTheDocument();
     await userEvent.click(screen.getByTestId('agent-exchange-close'));
     await waitFor(() => expect(useUiStore.getState().agentExchangeTarget).toBeNull());
 

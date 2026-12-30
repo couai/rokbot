@@ -7,6 +7,7 @@ import type {
 import { compactUiTreePayload } from '../box/compact-ui-tree.js';
 import { HOST_LOCAL_COMPUTER_ID, type HostCuaExecutionOptions } from '../box/host-cua-driver.js';
 import { CUA_DRIVER_TOOLS } from '../connectors/catalog.js';
+import { isValidToolFunctionName, sanitizeConnectorToolName } from '../connectors/tool-names.js';
 import type { HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
 import { uuid } from '../util/ids.js';
@@ -49,9 +50,22 @@ export interface ComputerUpdateCommand {
   completedAtMs?: number | null;
 }
 
+export interface DesktopPluginToolDescriptor {
+  pluginId: string;
+  pluginName?: string;
+  name: string;
+  namespacedName: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  readOnlyHint?: boolean;
+  computerId?: string;
+  computerLabel?: string;
+}
+
 export interface ExtendedDesktopComputer extends RegisteredDesktopComputer {
   cuaEnabled: boolean;
   tools: typeof CUA_DRIVER_TOOLS;
+  pluginTools?: DesktopPluginToolDescriptor[];
   online: boolean;
   appVersion: string | null;
   updateChannel: string | null;
@@ -65,7 +79,40 @@ export interface ExtendedDesktopComputer extends RegisteredDesktopComputer {
 const COMPUTER_ONLINE_TTL_MS = 95_000;
 const COMPUTER_TOUCH_INTERVAL_MS = 5_000;
 const MAX_TRACKED_COMPUTERS = 1024;
+const MAX_DESKTOP_PLUGIN_TOOLS = 128;
 export const HOST_CUA_APPROVAL_PREFIX = 'rokbot-host-approval:';
+
+function sanitizeDesktopPluginTools(raw: unknown): DesktopPluginToolDescriptor[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DesktopPluginToolDescriptor[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (out.length >= MAX_DESKTOP_PLUGIN_TOOLS) break;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const pluginId = String(obj.pluginId ?? '').trim().toLowerCase().slice(0, 64);
+    const name = String(obj.name ?? '').trim().slice(0, 64);
+    if (!pluginId || !name || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(pluginId)) continue;
+    const rawNs = String(obj.namespacedName ?? `plg_${pluginId}_${name}`).trim().slice(0, 64);
+    const namespacedName = isValidToolFunctionName(rawNs) ? rawNs : sanitizeConnectorToolName(rawNs);
+    if (!namespacedName || seen.has(namespacedName)) continue;
+    seen.add(namespacedName);
+    const inputSchema =
+      obj.inputSchema && typeof obj.inputSchema === 'object' && !Array.isArray(obj.inputSchema)
+        ? (obj.inputSchema as Record<string, unknown>)
+        : { type: 'object', properties: {} };
+    out.push({
+      pluginId,
+      ...(typeof obj.pluginName === 'string' && obj.pluginName.trim() ? { pluginName: obj.pluginName.trim().slice(0, 120) } : {}),
+      name,
+      namespacedName,
+      description: String(obj.description ?? '').trim().slice(0, 400),
+      inputSchema,
+      ...(obj.readOnlyHint === true ? { readOnlyHint: true } : { readOnlyHint: false }),
+    });
+  }
+  return out;
+}
 
 function isValidSemverBasic(v: string | null | undefined): v is string {
   return typeof v === 'string' && /^v?\d+\.\d+/i.test(v.trim());
@@ -103,8 +150,13 @@ export class CuaRelay {
   private readonly waitersByComputer = new Map<string, Set<() => void>>();
   private readonly heartbeats = new Map<string, { writtenAtMs: number; seenAtMs: number }>();
   private hostCuaProvider: HostCuaProvider | null = null;
+  private pluginToolsRevision = 0;
 
   constructor(private readonly db: HostDatabase) {}
+
+  getPluginToolsRevision(): number {
+    return this.pluginToolsRevision;
+  }
 
   private recordHeartbeat(computerId: string, now: number): void {
     this.heartbeats.delete(computerId);
@@ -285,6 +337,7 @@ export class CuaRelay {
       displays?: CuaDisplayInfo[];
       permissions?: CuaPermissionStatus;
       tools?: typeof CUA_DRIVER_TOOLS;
+      pluginTools?: DesktopPluginToolDescriptor[];
       appVersion?: string;
       updateChannel?: string;
       updateState?: string;
@@ -319,6 +372,15 @@ export class CuaRelay {
       canPrompt: true,
     };
     const tools = Array.isArray(input.tools) && input.tools.length > 0 ? input.tools : CUA_DRIVER_TOOLS;
+    const hasPluginToolsField = Object.prototype.hasOwnProperty.call(input, 'pluginTools');
+    const pluginTools = hasPluginToolsField
+      ? sanitizeDesktopPluginTools(input.pluginTools)
+      : (existing?.pluginTools ?? []);
+    const pluginToolsJson = JSON.stringify(pluginTools);
+    const prevPluginToolsJson = JSON.stringify(existing?.pluginTools ?? []);
+    if (!existing || pluginToolsJson !== prevPluginToolsJson) {
+      this.pluginToolsRevision += 1;
+    }
     const appVersion = typeof input.appVersion === 'string' && input.appVersion.trim()
       ? input.appVersion.trim()
       : existing?.appVersion ?? null;
@@ -365,10 +427,10 @@ export class CuaRelay {
       .prepare(
         `INSERT INTO registered_computers (
            id, user_id, label, hostname, platform, arch, connected, cua_enabled, cua_ready,
-           capabilities_json, displays_json, permissions_json, tools_json,
+           capabilities_json, displays_json, permissions_json, tools_json, plugin_tools_json,
            app_version, update_channel, update_state, update_progress, latest_version, update_error, update_updated_at_ms,
            last_seen_at_ms, created_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            user_id = COALESCE(excluded.user_id, registered_computers.user_id),
            label = excluded.label,
@@ -382,6 +444,7 @@ export class CuaRelay {
            displays_json = excluded.displays_json,
            permissions_json = excluded.permissions_json,
            tools_json = excluded.tools_json,
+           plugin_tools_json = excluded.plugin_tools_json,
            app_version = COALESCE(excluded.app_version, registered_computers.app_version),
            update_channel = COALESCE(excluded.update_channel, registered_computers.update_channel),
            update_state = excluded.update_state,
@@ -404,6 +467,7 @@ export class CuaRelay {
         JSON.stringify(displays),
         JSON.stringify(permissions),
         JSON.stringify(tools),
+        pluginToolsJson,
         appVersion,
         updateChannel,
         updateState,
@@ -495,6 +559,7 @@ export class CuaRelay {
         canPrompt: true,
       }),
       tools: safeJson<typeof CUA_DRIVER_TOOLS>(r.tools_json, CUA_DRIVER_TOOLS),
+      pluginTools: sanitizeDesktopPluginTools(safeJson<unknown[]>(r.plugin_tools_json, [])),
       appVersion: r.app_version ? String(r.app_version) : null,
       updateChannel: r.update_channel ? String(r.update_channel) : null,
       updateState: r.update_state ? String(r.update_state) : 'idle',
@@ -897,5 +962,152 @@ export class CuaRelay {
     };
     inflight.resolve(result);
     return { ok: true, matched: true };
+  }
+
+  listOnlinePluginTools(userId?: string, role?: 'admin' | 'member'): DesktopPluginToolDescriptor[] {
+    if (!userId) return [];
+    const computers = this.listComputers(userId, role).filter((c) => c.online);
+    const out: DesktopPluginToolDescriptor[] = [];
+    const seen = new Set<string>();
+    for (const comp of computers) {
+      // Strict owner isolation: members see only their own computers; admins see own or unowned.
+      if (role !== 'admin' && (!comp.userId || comp.userId !== userId)) continue;
+      if (role === 'admin' && comp.userId && comp.userId !== userId) continue;
+      for (const tool of comp.pluginTools ?? []) {
+        if (seen.has(tool.namespacedName)) continue;
+        seen.add(tool.namespacedName);
+        out.push({
+          ...tool,
+          computerId: comp.id,
+          computerLabel: comp.label,
+        });
+      }
+    }
+    return out;
+  }
+
+  findOnlinePluginTool(
+    toolName: string,
+    userId?: string,
+    role?: 'admin' | 'member',
+  ): DesktopPluginToolDescriptor | null {
+    const tools = this.listOnlinePluginTools(userId, role);
+    return (
+      tools.find(
+        (t) =>
+          t.namespacedName === toolName ||
+          t.name === toolName,
+      ) ?? null
+    );
+  }
+
+  async dispatchPluginCommand(
+    computerId: string,
+    payload: {
+      pluginId: string;
+      command: 'tool' | 'action';
+      tool?: string;
+      input?: unknown;
+      actionId?: string;
+      payload?: unknown;
+    },
+    timeoutMs = 30_000,
+    caller: {
+      userId: string;
+      role: 'admin' | 'member';
+      agentId?: string;
+      conversationAgentId?: string;
+      signal?: AbortSignal;
+    },
+  ): Promise<{ ok: boolean; data?: unknown; error?: string; durationMs?: number }> {
+    const target = this.getComputer(computerId);
+    if (!target) {
+      throw new HttpError(404, `computer not found: ${computerId}`);
+    }
+    if (caller.role !== 'admin' && (!target.userId || target.userId !== caller.userId)) {
+      throw new HttpError(403, `Access denied to computer ${target.id}`);
+    }
+    if (caller.role === 'admin' && target.userId && target.userId !== caller.userId) {
+      throw new HttpError(403, `Access denied to computer ${target.id}`);
+    }
+    if (!target.online) {
+      return {
+        ok: false,
+        error: `Desktop computer "${target.label}" (${target.id}) is offline`,
+      };
+    }
+
+    const effectiveTimeout = Math.max(50, Math.min(120_000, timeoutMs));
+    const requestId = `plg-${uuid().slice(0, 12)}`;
+    const now = Date.now();
+    const cmd: PendingCuaCommand = {
+      requestId,
+      computerId: target.id,
+      action: 'plugin_command',
+      args: {
+        pluginId: payload.pluginId,
+        command: payload.command,
+        ...(payload.tool ? { tool: payload.tool } : {}),
+        ...(payload.input !== undefined ? { input: payload.input } : {}),
+        ...(payload.actionId ? { actionId: payload.actionId } : {}),
+        ...(payload.payload !== undefined ? { payload: payload.payload } : {}),
+      },
+      createdAtMs: now,
+      expiresAtMs: now + effectiveTimeout,
+      ...(caller.agentId ? { agentId: caller.agentId } : {}),
+      ...(caller.conversationAgentId ? { conversationAgentId: caller.conversationAgentId } : {}),
+    };
+
+    const res = await new Promise<CuaActionResult>((resolve) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        caller.signal?.removeEventListener('abort', onAbort);
+        this.inflightByRequestId.delete(requestId);
+      };
+      const removeQueued = () => {
+        const q = this.pendingByComputer.get(target.id);
+        if (q) this.pendingByComputer.set(target.id, q.filter((c) => c.requestId !== requestId));
+      };
+      const onAbort = () => {
+        cleanup();
+        removeQueued();
+        resolve({ ok: false, action: 'plugin_command', durationMs: Date.now() - now, error: 'Aborted' });
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        removeQueued();
+        resolve({
+          ok: false,
+          action: 'plugin_command',
+          durationMs: Date.now() - now,
+          error: `Desktop plugin command timed out after ${effectiveTimeout}ms`,
+        });
+      }, effectiveTimeout);
+      timer.unref?.();
+      if (caller.signal?.aborted) {
+        onAbort();
+        return;
+      }
+      caller.signal?.addEventListener('abort', onAbort, { once: true });
+      this.inflightByRequestId.set(requestId, {
+        command: cmd,
+        timer,
+        resolve: (outcome) => {
+          cleanup();
+          resolve(outcome);
+        },
+      });
+      const q = this.pendingByComputer.get(target.id) ?? [];
+      q.push(cmd);
+      this.pendingByComputer.set(target.id, q);
+      this.wakeWaiters(target.id);
+    });
+
+    return {
+      ok: res.ok !== false,
+      ...(res.data !== undefined ? { data: res.data } : {}),
+      ...(res.error ? { error: res.error } : {}),
+      ...(res.durationMs !== undefined ? { durationMs: res.durationMs } : {}),
+    };
   }
 }

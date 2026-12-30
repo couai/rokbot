@@ -65,6 +65,11 @@ import {
 } from '@/lib/media-cache';
 import { useViewportMediaVisible } from '@/lib/viewport-lazy';
 import { loadAttachmentBlobUrlViaChunks } from '@/lib/legacy-media-fallback';
+import {
+  copyImageSrcToClipboard,
+  downloadMediaFromUrl,
+  useMediaTouchLongPress,
+} from '@/lib/media-actions';
 import { useTtsStore } from '@/lib/tts-player';
 import { generateNonce, useChatStore } from '@/stores/chat-store';
 import { useRosterStore } from '@/stores/roster-store';
@@ -96,7 +101,7 @@ import {
   resolveWidgetOptionLabel,
   resolveWidgetOptionValue,
 } from './InteractiveFormCard';
-import { MarkdownContent, splitMarkdownTableSegments } from './MarkdownContent';
+import { MarkdownContent, splitMarkdownBubbleSegments } from './MarkdownContent';
 import { CanvasFeedbackCard, parseCanvasFeedbackPrompt } from './CanvasFeedbackCard';
 import { InboundWebhookCard, parseInboundWebhookPayload } from './InboundWebhookCard';
 import {
@@ -104,6 +109,11 @@ import {
   resolveLegacyAttachmentFallbackText,
   type ExtractedAttachment,
 } from '@/lib/entry-attachments';
+import {
+  extractMediaEntryAttachmentsWithCaptions,
+  isCaptionedMediaSendMessage,
+  mergeReactionsAcrossEntries,
+} from '@/lib/image-gallery-grouping';
 import type { AgentExchangeTarget } from './AgentExchangeDrawer';
 import { renderTextWithBotChips } from './InlineBotChip';
 import { MessagePopover, ReactionPills, type MessagePopoverAction } from './MessagePopover';
@@ -761,7 +771,7 @@ export interface AgentCommGroupItem {
 }
 
 export type RenderRowItem =
-  | { kind: 'entry'; entry: TolerantTranscriptEntry }
+  | { kind: 'entry'; entry: TolerantTranscriptEntry; mergedEntries?: TolerantTranscriptEntry[] }
   | ToolMediaItem
   | AgentCommGroupItem;
 
@@ -954,15 +964,20 @@ const AttachmentImageInner: React.FC<{
   name: string;
   width?: number;
   height?: number;
+  isMenuActive?: boolean;
   onClick: (resolvedSrc: string) => void;
-  onContextMenu?: (e: React.MouseEvent, resolvedSrc: string) => void;
-}> = ({ agentId, path, src, name, width, height, onClick, onContextMenu }) => {
+  onContextMenu?: (pos: { clientX: number; clientY: number }, resolvedSrc: string) => void;
+}> = ({ agentId, path, src, name, width, height, isMenuActive = false, onClick, onContextMenu }) => {
   const lang = useSessionStore((s) => s.lang);
   const containerRef = useRef<HTMLDivElement | HTMLButtonElement | null>(null);
   const onClickRef = useRef(onClick);
   onClickRef.current = onClick;
   const onContextMenuRef = useRef(onContextMenu);
   onContextMenuRef.current = onContextMenu;
+  const latestOpenSrcRef = useRef('');
+  const touchLongPress = useMediaTouchLongPress((x, y) => {
+    onContextMenuRef.current?.({ clientX: x, clientY: y }, latestOpenSrcRef.current);
+  });
   const cacheKey = path ? `${agentId}:${path}` : '';
   const dimKey = cacheKey || src || '';
   const directDataOrBlob = src && /^(?:data:|blob:)/i.test(src) ? src : '';
@@ -1258,6 +1273,7 @@ const AttachmentImageInner: React.FC<{
 
   const openFullSrc =
     preferDesktopStream && dataUrl === thumbStreamUrl && fullStreamUrl ? fullStreamUrl : dataUrl;
+  latestOpenSrcRef.current = openFullSrc;
 
   const handleImageReady = (el: HTMLImageElement) => {
     if (el.naturalWidth > 0 && el.naturalHeight > 0) {
@@ -1278,19 +1294,30 @@ const AttachmentImageInner: React.FC<{
         containerRef.current = el;
       }}
       type="button"
-      onClick={() => onClickRef.current(openFullSrc)}
+      data-media-interactive="true"
+      onClick={() => {
+        if (touchLongPress.consumeSuppressedClick()) return;
+        onClickRef.current(openFullSrc);
+      }}
       onContextMenu={(e) => {
         if (!onContextMenuRef.current) return;
         e.preventDefault();
         e.stopPropagation();
-        onContextMenuRef.current(e, openFullSrc);
+        onContextMenuRef.current({ clientX: e.clientX, clientY: e.clientY }, openFullSrc);
       }}
-      style={placeholderBox ? { width: `min(100%, ${placeholderBox.width}px)` } : undefined}
-      className={
+      onPointerDown={touchLongPress.onPointerDown}
+      onPointerMove={touchLongPress.onPointerMove}
+      onPointerUp={touchLongPress.onPointerUp}
+      onPointerCancel={touchLongPress.onPointerCancel}
+      style={{
+        WebkitTouchCallout: 'none',
+        ...(placeholderBox ? { width: `min(100%, ${placeholderBox.width}px)` } : {}),
+      }}
+      className={`${
         placeholderBox
-          ? 'group/img relative block max-w-[min(100%,300px)] sm:max-w-[min(100%,360px)] min-w-0 rounded-[14px] overflow-hidden border border-[var(--rok-border-subtle)] shadow-xs cursor-zoom-in focus:outline-none bg-white dark:bg-[var(--rok-bg-card)]'
-          : 'group/img relative block w-fit max-w-[min(100%,300px)] sm:max-w-[min(100%,360px)] max-h-[340px] sm:max-h-[380px] min-w-0 rounded-[14px] overflow-hidden border border-[var(--rok-border-subtle)] shadow-xs cursor-zoom-in focus:outline-none bg-white dark:bg-[var(--rok-bg-card)]'
-      }
+          ? 'group/img relative block max-w-[min(100%,300px)] sm:max-w-[min(100%,360px)] min-w-0 rounded-[14px] overflow-hidden border border-[var(--rok-border-subtle)] shadow-xs cursor-zoom-in focus:outline-none bg-white dark:bg-[var(--rok-bg-card)] select-none'
+          : 'group/img relative block w-fit max-w-[min(100%,300px)] sm:max-w-[min(100%,360px)] max-h-[340px] sm:max-h-[380px] min-w-0 rounded-[14px] overflow-hidden border border-[var(--rok-border-subtle)] shadow-xs cursor-zoom-in focus:outline-none bg-white dark:bg-[var(--rok-bg-card)] select-none'
+      } ${isMenuActive ? 'ring-2 ring-[var(--rok-blue-accent)]' : ''}`}
     >
       <div
         className={placeholderBox ? 'relative w-full' : 'relative w-fit max-w-full'}
@@ -1354,7 +1381,8 @@ const AttachmentImage = React.memo(
     prev.src === next.src &&
     prev.name === next.name &&
     prev.width === next.width &&
-    prev.height === next.height,
+    prev.height === next.height &&
+    prev.isMenuActive === next.isMenuActive,
 );
 AttachmentImage.displayName = 'AttachmentImage';
 
@@ -1468,10 +1496,16 @@ const VideoPosterTile: React.FC<{
   name: string;
   agentId?: string;
   path?: string;
+  isMenuActive?: boolean;
   onOpen: () => void;
-  onContextMenu?: (e: React.MouseEvent) => void;
-}> = ({ src, posterUrl, durationMs, name, agentId, path, onOpen, onContextMenu }) => {
+  onContextMenu?: (pos: { clientX: number; clientY: number }) => void;
+}> = ({ src, posterUrl, durationMs, name, agentId, path, isMenuActive = false, onOpen, onContextMenu }) => {
   const tileRef = useRef<HTMLButtonElement | null>(null);
+  const onContextMenuRef = useRef(onContextMenu);
+  onContextMenuRef.current = onContextMenu;
+  const touchLongPress = useMediaTouchLongPress((x, y) => {
+    onContextMenuRef.current?.({ clientX: x, clientY: y });
+  });
   const inViewport = useViewportMediaVisible(tileRef, Boolean(posterUrl), {
     rootMargin: '200px 0px',
     settleMs: 80,
@@ -1507,18 +1541,29 @@ const VideoPosterTile: React.FC<{
       ref={tileRef}
       type="button"
       data-testid="video-attachment-card"
-      onClick={onOpen}
+      data-media-interactive="true"
+      onClick={() => {
+        if (touchLongPress.consumeSuppressedClick()) return;
+        onOpen();
+      }}
       onContextMenu={
         onContextMenu
           ? (e) => {
               e.preventDefault();
               e.stopPropagation();
-              onContextMenu(e);
+              onContextMenu({ clientX: e.clientX, clientY: e.clientY });
             }
           : undefined
       }
+      onPointerDown={touchLongPress.onPointerDown}
+      onPointerMove={touchLongPress.onPointerMove}
+      onPointerUp={touchLongPress.onPointerUp}
+      onPointerCancel={touchLongPress.onPointerCancel}
+      style={{ WebkitTouchCallout: 'none' }}
       aria-label={name}
-      className="group/vid relative rounded-[16px] overflow-hidden border border-[var(--rok-border)] bg-black/95 w-[240px] sm:w-[300px] h-[170px] sm:h-[200px] shadow-xs cursor-pointer block focus:outline-none"
+      className={`group/vid relative rounded-[16px] overflow-hidden border border-[var(--rok-border)] bg-black/95 w-[240px] sm:w-[300px] h-[170px] sm:h-[200px] shadow-xs cursor-pointer block focus:outline-none select-none ${
+        isMenuActive ? 'ring-2 ring-[var(--rok-blue-accent)]' : ''
+      }`}
     >
       {effectivePosterUrl ? (
         <img
@@ -1593,6 +1638,7 @@ const VideoPosterTile: React.FC<{
 interface MessageEntryBubbleProps {
   agentId: string;
   entry: TolerantTranscriptEntry;
+  mergedEntries?: TolerantTranscriptEntry[];
   allEntries?: TolerantTranscriptEntry[];
   allImages?: LightboxImageItem[];
   allImagesRef?: React.RefObject<LightboxImageItem[]>;
@@ -1641,31 +1687,111 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
   const [thinkingOpen, setThinkingOpen] = useState(false);
   const [subagentOpen, setSubagentOpen] = useState(false);
   const [commPeerMenuOpen, setCommPeerMenuOpen] = useState(false);
+  const [toolMediaMenu, setToolMediaMenu] = useState<{
+    x: number;
+    y: number;
+    src: string;
+    name: string;
+    onOpen: () => void;
+  } | null>(null);
+  const pushToast = useUiStore((s) => s.pushToast);
+  const toolMediaLongPressTargetRef = useRef<{ src: string; name: string; onOpen: () => void } | null>(null);
+  const toolMediaLongPress = useMediaTouchLongPress((x, y) => {
+    const t = toolMediaLongPressTargetRef.current;
+    if (!t) return;
+    setToolMediaMenu({ x, y, src: t.src, name: t.name, onOpen: t.onOpen });
+  });
+
+  const renderToolMediaMenu = () =>
+    toolMediaMenu ? (
+      <MediaContextMenu
+        open={Boolean(toolMediaMenu)}
+        x={toolMediaMenu.x}
+        y={toolMediaMenu.y}
+        onClose={() => setToolMediaMenu(null)}
+        testId="chat-media-context-menu"
+        items={[
+          {
+            id: 'open',
+            label: bi('查看大图', 'View image', lang),
+            icon: <Maximize2 className="w-3.5 h-3.5" />,
+            onSelect: toolMediaMenu.onOpen,
+          },
+          {
+            id: 'copy',
+            label: bi('复制图片', 'Copy image', lang),
+            icon: <Copy className="w-3.5 h-3.5" />,
+            onSelect: () => {
+              void copyImageSrcToClipboard(toolMediaMenu.src, lang, pushToast);
+            },
+          },
+          {
+            id: 'save',
+            label: bi('保存图片', 'Save image', lang),
+            icon: <Download className="w-3.5 h-3.5" />,
+            onSelect: () => {
+              void downloadMediaFromUrl(toolMediaMenu.src, toolMediaMenu.name, 'image/png', lang, pushToast);
+            },
+          },
+        ]}
+      />
+    ) : null;
 
   if (item.kind === 'tool-media') {
+    const openToolImg = () => {
+      const gallery = resolveGalleryImages();
+      const matchedIdx = gallery.findIndex(
+        (img) => img.id === `tool-${item.id}` || img.src === item.imageUrl,
+      );
+      if (matchedIdx >= 0) {
+        openLightbox(gallery, matchedIdx);
+      } else {
+        openLightbox(
+          [{ id: `tool-${item.id}`, src: item.imageUrl, name: item.name, agentId }],
+          0,
+        );
+      }
+    };
     return (
       <div className={`my-1.5 ${multiSelectMode ? 'opacity-50' : ''}`}>
         <button
           type="button"
           data-testid={`tool-screenshot-${item.id}`}
+          data-media-interactive="true"
+          style={{ WebkitTouchCallout: 'none' }}
           onClick={() => {
-            const gallery = resolveGalleryImages();
-            const matchedIdx = gallery.findIndex(
-              (img) => img.id === `tool-${item.id}` || img.src === item.imageUrl,
-            );
-            if (matchedIdx >= 0) {
-              openLightbox(gallery, matchedIdx);
-            } else {
-              openLightbox(
-                [{ id: `tool-${item.id}`, src: item.imageUrl, name: item.name, agentId }],
-                0,
-              );
-            }
+            if (toolMediaLongPress.consumeSuppressedClick()) return;
+            openToolImg();
           }}
-          className="block rounded-[14px] overflow-hidden border border-[var(--rok-border)] cursor-zoom-in shadow-xs"
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setToolMediaMenu({
+              x: e.clientX,
+              y: e.clientY,
+              src: item.imageUrl,
+              name: item.name,
+              onOpen: openToolImg,
+            });
+          }}
+          onPointerDown={(e) => {
+            toolMediaLongPressTargetRef.current = {
+              src: item.imageUrl,
+              name: item.name,
+              onOpen: openToolImg,
+            };
+            toolMediaLongPress.onPointerDown(e);
+          }}
+          onPointerMove={toolMediaLongPress.onPointerMove}
+          onPointerUp={toolMediaLongPress.onPointerUp}
+          onPointerCancel={toolMediaLongPress.onPointerCancel}
+          className={`block rounded-[14px] overflow-hidden border border-[var(--rok-border)] cursor-zoom-in shadow-xs select-none ${
+            toolMediaMenu ? 'ring-2 ring-[var(--rok-blue-accent)]' : ''
+          }`}
         >
           <SizedStreamImage src={item.imageUrl} alt={item.name} />
         </button>
+        {renderToolMediaMenu()}
       </div>
     );
   }
@@ -2079,26 +2205,57 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
         ? extractToolScreenshotUrl(entry as ToolResultTranscriptEntry)
         : null;
     if (shotUrl) {
+      const openShot = () => {
+        const gallery = resolveGalleryImages();
+        const matchedIdx = gallery.findIndex(
+          (img) => img.id === `tool-${entry.id}` || img.src === shotUrl,
+        );
+        if (matchedIdx >= 0) {
+          openLightbox(gallery, matchedIdx);
+        } else {
+          openLightbox([{ id: `tool-${entry.id}`, src: shotUrl, name: 'screenshot.png', agentId }], 0);
+        }
+      };
       return (
         <div className="my-1.5">
           <button
             type="button"
             data-testid={`tool-screenshot-${entry.id}`}
+            data-media-interactive="true"
+            style={{ WebkitTouchCallout: 'none' }}
             onClick={() => {
-              const gallery = resolveGalleryImages();
-              const matchedIdx = gallery.findIndex(
-                (img) => img.id === `tool-${entry.id}` || img.src === shotUrl,
-              );
-              if (matchedIdx >= 0) {
-                openLightbox(gallery, matchedIdx);
-              } else {
-                openLightbox([{ id: `tool-${entry.id}`, src: shotUrl, name: 'screenshot.png', agentId }], 0);
-              }
+              if (toolMediaLongPress.consumeSuppressedClick()) return;
+              openShot();
             }}
-            className="block rounded-[14px] overflow-hidden border border-[var(--rok-border)] cursor-zoom-in shadow-xs"
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setToolMediaMenu({
+                x: e.clientX,
+                y: e.clientY,
+                src: shotUrl,
+                name: 'screenshot.png',
+                onOpen: openShot,
+              });
+            }}
+            onPointerDown={(e) => {
+              toolMediaLongPressTargetRef.current = {
+                src: shotUrl,
+                name: 'screenshot.png',
+                onOpen: openShot,
+              };
+              toolMediaLongPress.onPointerDown(e);
+            }}
+            onPointerMove={toolMediaLongPress.onPointerMove}
+            onPointerUp={toolMediaLongPress.onPointerUp}
+            onPointerCancel={toolMediaLongPress.onPointerCancel}
+            className={`block rounded-[14px] overflow-hidden border border-[var(--rok-border)] cursor-zoom-in shadow-xs select-none ${
+              toolMediaMenu ? 'ring-2 ring-[var(--rok-blue-accent)]' : ''
+            }`}
           >
             <SizedStreamImage src={shotUrl} alt="Screenshot" />
           </button>
+          {renderToolMediaMenu()}
         </div>
       );
     }
@@ -2109,6 +2266,7 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
     <MessageEntryBubble
       agentId={agentId}
       entry={entry}
+      mergedEntries={item.mergedEntries}
       allEntries={allEntries}
       allImages={allImages}
       allImagesRef={allImagesRef}
@@ -2228,6 +2386,7 @@ const TurnEndedErrorChip: React.FC<{
 const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
   agentId,
   entry,
+  mergedEntries,
   allEntries,
   allImages,
   allImagesRef,
@@ -2326,13 +2485,19 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
     align: 'start' | 'end';
     reactionsOnly?: boolean;
     selectedText?: string;
+    captionOverride?: { text: string; entryId: string };
   } | null>(null);
   const isContextActive = contextMenu !== null && isContextIdActive;
-  const openContextMenu = (anchor: Rect, align: 'start' | 'end', reactionsOnly = false) => {
-    const selectedText = getSelectionWithin(bubbleContentRef.current)?.text;
+  const openContextMenu = (
+    anchor: Rect,
+    align: 'start' | 'end',
+    reactionsOnly = false,
+    captionOverride?: { text: string; entryId: string },
+  ) => {
+    const selectedText = captionOverride ? undefined : getSelectionWithin(bubbleContentRef.current)?.text;
     setSelectionToolbar(null);
     if (currentEntryId) setActiveContextEntryId(currentEntryId);
-    setContextMenu({ anchor, align, reactionsOnly, selectedText });
+    setContextMenu({ anchor, align, reactionsOnly, selectedText, captionOverride });
   };
   const closeContextMenu = () => {
     setContextMenu(null);
@@ -2384,18 +2549,41 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
     : 'transition-colors duration-150';
   const [mediaMenu, setMediaMenu] = useState<{
     kind: 'image' | 'video';
+    targetKey: string;
     x: number;
     y: number;
     name: string;
     src: string;
     path?: string;
     url?: string;
+    sourceEntryId?: string;
     onOpen: () => void;
   } | null>(null);
+  const mdImgLongPressTargetRef = useRef<{
+    targetKey: string;
+    src: string;
+    name: string;
+    onOpen: () => void;
+  } | null>(null);
+  const mdImgLongPress = useMediaTouchLongPress((x, y) => {
+    const t = mdImgLongPressTargetRef.current;
+    if (!t) return;
+    setMediaMenu({
+      kind: 'image',
+      targetKey: t.targetKey,
+      x,
+      y,
+      name: t.name,
+      src: t.src,
+      url: t.src,
+      onOpen: t.onOpen,
+    });
+  });
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState('');
   const [editBusy, setEditBusy] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [confirmDeleteTargetId, setConfirmDeleteTargetId] = useState<string | null>(null);
   const [fullscreenReaderOpen, setFullscreenReaderOpen] = useState(false);
   const [audioNowPlayingAtt, setAudioNowPlayingAtt] = useState<{
     src: string;
@@ -2472,7 +2660,18 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
       rawEntryForVoiceMemo.message?.voice_memo ??
       rawEntryForVoiceMemo.message?.voiceMemo,
   );
-  const attachments: ExtractedAttachment[] = useMemo(() => extractEntryAttachments(entry), [entry]);
+  const sourceEntries = useMemo(
+    () => (mergedEntries && mergedEntries.length > 1 ? mergedEntries : [entry]),
+    [entry, mergedEntries],
+  );
+  const attachments: ExtractedAttachment[] = useMemo(
+    () => sourceEntries.flatMap((se) => extractMediaEntryAttachmentsWithCaptions(se)),
+    [sourceEntries],
+  );
+  const isMediaCaptionedEntry = useMemo(
+    () => sourceEntries.length > 1 || isCaptionedMediaSendMessage(entry, attachments),
+    [sourceEntries, entry, attachments],
+  );
 
   if (entry.kind === 'user-attachment') {
     // Text stays empty for standalone user-attachment tiles
@@ -2573,7 +2772,7 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
 
   const handleCopy = async (explicitSelection?: string) => {
     const selected = explicitSelection?.trim() || getSelectionWithin(bubbleContentRef.current)?.text;
-    const textToCopy = selected || textContent;
+    const textToCopy = selected || contextMenu?.captionOverride?.text || textContent;
     setSelectionToolbar(null);
     try {
       await copyTextToClipboard(textToCopy);
@@ -2583,14 +2782,16 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
     }
   };
 
-  const handleQuote = (explicitSelection?: string) => {
-    if (!entry.id) return;
+  const handleQuote = (explicitSelection?: string, targetEntryId?: string) => {
+    const resolvedEntryId = targetEntryId || contextMenu?.captionOverride?.entryId || entry.id;
+    if (!resolvedEntryId) return;
     const selected = explicitSelection?.trim() || getSelectionWithin(bubbleContentRef.current)?.text;
+    const baseText = contextMenu?.captionOverride?.text || textContent;
     const excerpt = selected
       ? formatSelectionQuoteExcerpt(selected)
-      : textContent.slice(0, 140) || attachments[0]?.name || '[Message]';
+      : baseText.slice(0, 140) || attachments[0]?.name || '[Message]';
     setQuote(agentId, {
-      entryId: entry.id,
+      entryId: resolvedEntryId,
       excerpt,
       authorName: senderLabel,
     });
@@ -2795,10 +2996,15 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
     );
   };
 
-  const reactionPills = getReactionPills(entry, activeUserId);
+  const reactionPills = useMemo(() => {
+    if (sourceEntries.length <= 1) return getReactionPills(entry, activeUserId);
+    const mergedReactions = mergeReactionsAcrossEntries(sourceEntries);
+    return getReactionPills({ ...entry, reactions: mergedReactions }, activeUserId);
+  }, [activeUserId, entry, sourceEntries]);
   const canReact = Boolean(entry.id);
   const handleReact = (emoji: string) => {
-    if (entry.id) void toggleReaction(agentId, entry.id, emoji);
+    const targetId = contextMenu?.captionOverride?.entryId || entry.id;
+    if (targetId) void toggleReaction(agentId, targetId, emoji);
   };
 
   // Retry: resend this user prompt, or (for Bot replies) the user prompt that preceded it.
@@ -2846,7 +3052,9 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
   // Group 3: Mark as unread / Select / Retry
   // Group 4: Delete
   const menuActions: MessagePopoverAction[] = contextMenu === null ? [] : (() => {
+    const activeCaptionOverride = contextMenu?.captionOverride;
     const activeSelectedText = contextMenu?.selectedText;
+    const effectiveTargetEntryId = activeCaptionOverride?.entryId || entry.id;
     const group1: MessagePopoverAction[] = [
       ...(deletable
         ? [
@@ -2856,7 +3064,7 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
                 ? bi('引用选中内容', 'Quote selection', lang)
                 : bi('引用', 'Quote', lang),
               icon: <Reply className="w-4 h-4" />,
-              onSelect: () => handleQuote(activeSelectedText),
+              onSelect: () => handleQuote(activeSelectedText, effectiveTargetEntryId),
             },
           ]
         : []),
@@ -2866,9 +3074,9 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
           ? bi('复制选中内容', 'Copy selection', lang)
           : bi('复制', 'Copy', lang),
         icon: <Copy className="w-4 h-4" />,
-        onSelect: () => void handleCopy(activeSelectedText),
+        onSelect: () => void handleCopy(activeSelectedText ?? activeCaptionOverride?.text),
       },
-      ...(canEdit
+      ...(canEdit && !activeCaptionOverride
         ? [
             {
               id: 'edit',
@@ -3057,7 +3265,10 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
               icon: <Trash2 className="w-4 h-4" />,
               danger: true,
               dividerBefore: group1.length + group2.length + pluginMessageActions.length + group3.length > 0,
-              onSelect: () => setConfirmDeleteOpen(true),
+              onSelect: () => {
+                setConfirmDeleteTargetId(effectiveTargetEntryId || entry.id!);
+                setConfirmDeleteOpen(true);
+              },
             },
           ]
         : [];
@@ -3067,6 +3278,8 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
 
   const imageAtts = useMemo(() => attachments.filter((a) => a.kind === 'image'), [attachments]);
   const otherAtts = useMemo(() => attachments.filter((a) => a.kind !== 'image'), [attachments]);
+  const videoAtts = useMemo(() => otherAtts.filter((a) => a.kind === 'video'), [otherAtts]);
+  const nonVideoOtherAtts = useMemo(() => otherAtts.filter((a) => a.kind !== 'video'), [otherAtts]);
   const hasUserTextBubble = Boolean(editing || textContent.trim());
   const parsedCanvasFeedback = useMemo(
     () => (isUser && !editing && textContent ? parseCanvasFeedbackPrompt(textContent) : null),
@@ -3110,18 +3323,43 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
           ? 'rounded-[18px] rounded-tl-[6px]'
           : 'rounded-[18px]';
 
-  // Enable live streaming table segmentation so tables render directly without popping at end of stream.
+  // Enable live streaming table & standalone image segmentation so tables and images render outside text bubbles.
   const markdownSegments = useMemo(
     () =>
       !isUser && !editing && textContent && !loneLinkMsg
-        ? splitMarkdownTableSegments(textContent)
+        ? splitMarkdownBubbleSegments(textContent)
         : null,
     [isUser, editing, textContent, loneLinkMsg],
   );
 
+  const isVoiceMemoOnlyAssistant =
+    !isUser && isVoiceMemo && nonVideoOtherAtts.length > 0;
+  const hasAssistantTextBubble = Boolean(
+    editing ||
+      (!isMediaCaptionedEntry &&
+        !loneLinkMsg &&
+        !isVoiceMemoOnlyAssistant &&
+        textContent.trim() &&
+        (!markdownSegments ||
+          markdownSegments.length === 0 ||
+          markdownSegments.some((s) => s.type !== 'image'))),
+  );
+  const hasAnyTextBubble = isUser ? hasUserTextBubble : hasAssistantTextBubble;
+  const hasAnyMediaBlock = Boolean(
+    imageAtts.length > 0 ||
+      videoAtts.length > 0 ||
+      (!isUser && markdownSegments?.some((s) => s.type === 'image')),
+  );
+  const showSeparateTextHoverToolbar = hasAnyTextBubble && hasAnyMediaBlock;
+
   const isInsideHorizScroll = (target: EventTarget | null): boolean => {
     if (!(target instanceof HTMLElement)) return false;
     return Boolean(target.closest('.rok-table-wrap, pre, input, textarea, select'));
+  };
+
+  const isInsideMediaTarget = (target: EventTarget | null): boolean => {
+    if (!(target instanceof HTMLElement)) return false;
+    return Boolean(target.closest('[data-media-interactive="true"]'));
   };
 
   const clearLongPress = () => {
@@ -3132,7 +3370,16 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
   };
 
   const handleRowPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (multiSelectMode || editing || e.button !== 0 || isInsideHorizScroll(e.target)) return;
+    if (
+      multiSelectMode ||
+      editing ||
+      e.button !== 0 ||
+      isInsideHorizScroll(e.target) ||
+      isInsideMediaTarget(e.target)
+    ) {
+      swipeStartRef.current = null;
+      return;
+    }
     // Only enable horizontal swipe-to-peek / swipe-to-quote on touch devices so desktop text selection never shifts the transcript.
     if (e.pointerType !== 'touch') {
       swipeStartRef.current = null;
@@ -3179,12 +3426,13 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
     swipeStartRef.current = null;
     if (!start || start.locked !== 'h') {
       setIsSwiping(false);
-      // Touch / mobile double-tap ❤️ quick react
+      // Touch / mobile double-tap ❤️ quick react (skip on media tiles so taps don't collide)
       if (
         e &&
         !multiSelectMode &&
         !editing &&
         canReact &&
+        !isInsideMediaTarget(e.target) &&
         (e.pointerType === 'touch' || (typeof window !== 'undefined' && window.innerWidth < 768))
       ) {
         const now = Date.now();
@@ -3215,90 +3463,219 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
     return;
   };
 
-  const renderImagesBlock = (spacingClass: string) =>
-    imageAtts.length > 0 ? (
+  const renderBelowMediaCaption = (
+    caption: string,
+    opts?: { sourceEntryId?: string; testId?: string; align?: 'start' | 'end' },
+  ) => {
+    const trimmed = caption.trim();
+    if (!trimmed) return null;
+    const capEntryId = opts?.sourceEntryId || entry.id || '';
+    const align = opts?.align ?? (isUser ? 'end' : 'start');
+    return (
       <div
-        data-testid={isUser ? 'user-images-block' : 'after-bubble-images'}
-        className={
-          imageAtts.length >= 3
-            ? spacingClass
-            : `grid gap-1.5 w-full max-w-full ${
-                imageAtts.length === 1
-                  ? isUser
-                    ? 'grid-cols-1 justify-items-end'
-                    : 'grid-cols-1 justify-items-start'
-                  : 'grid-cols-2 items-start'
-              } ${spacingClass}`
-        }
+        data-testid={opts?.testId ?? 'media-caption-below'}
+        onContextMenu={(e) => {
+          if (multiSelectMode) return;
+          e.preventDefault();
+          e.stopPropagation();
+          openContextMenu(
+            pointAnchor(e.clientX, e.clientY),
+            align,
+            false,
+            { text: trimmed, entryId: capEntryId },
+          );
+        }}
+        onMouseUp={(e) => {
+          if (multiSelectMode || editing || isContextActive || !capEntryId || !deletable) return;
+          const match = getSelectionWithin(e.currentTarget);
+          if (match) {
+            setSelectionToolbar({ text: match.text, anchor: match.rect });
+          }
+        }}
+        className={`mt-1.5 max-w-[min(340px,100%)] rounded-[12px] px-3 py-1.5 bg-[var(--sand-transcript-bubble-agent-fill,var(--rok-assistant-bubble))]/80 text-[13px] leading-[1.45] text-[var(--rok-text-secondary)] whitespace-pre-wrap break-words select-text cursor-text ${
+          align === 'end' ? 'text-right' : 'text-left'
+        }`}
       >
-        {imageAtts.length >= 3 ? (
-          <ImageFanPile
-            agentId={agentId}
-            images={imageAtts}
-            onOpenIndex={(index, resolvedUrls) => {
-              const items: LightboxImageItem[] = imageAtts.map((img, i) => ({
-                id: `${entry.id ?? 'img'}-${i}`,
-                src: resolvedUrls[i] || (img.url ? api.transport.assetUrl(img.url) : ''),
-                name: img.name,
-                path: img.path,
-              }));
-              openLightbox(items, index);
-            }}
-          />
-        ) : (
-          imageAtts.map((img, i) => (
-            <AttachmentImage
-              key={`${img.path ?? img.url ?? img.name}-${i}`}
+        {trimmed}
+      </div>
+    );
+  };
+
+  const renderImagesBlock = (spacingClass: string) => {
+    if (imageAtts.length === 0) return null;
+    const pairCaptionInfo = (() => {
+      if (imageAtts.length !== 2) return null;
+      const c0 = imageAtts[0]?.caption?.trim() || '';
+      const c1 = imageAtts[1]?.caption?.trim() || '';
+      if (!c0 && !c1) return null;
+      if (c0 && !c1) return { text: c0, sourceEntryId: imageAtts[0]?.sourceEntryId };
+      if (!c0 && c1) return { text: c1, sourceEntryId: imageAtts[1]?.sourceEntryId };
+      if (c0 === c1) return { text: c0, sourceEntryId: imageAtts[0]?.sourceEntryId };
+      return { text: `1 · ${c0}\n2 · ${c1}`, sourceEntryId: imageAtts[0]?.sourceEntryId };
+    })();
+
+    return (
+      <>
+        <div
+          data-testid={isUser ? 'user-images-block' : 'after-bubble-images'}
+          className={
+            imageAtts.length >= 3
+              ? spacingClass
+              : `grid gap-1.5 w-full max-w-full ${
+                  imageAtts.length === 1
+                    ? isUser
+                      ? 'grid-cols-1 justify-items-end'
+                      : 'grid-cols-1 justify-items-start'
+                    : 'grid-cols-2 items-start'
+                } ${spacingClass}`
+          }
+        >
+          {imageAtts.length >= 3 ? (
+            <ImageFanPile
               agentId={agentId}
-              path={img.path}
-              src={img.url}
-              name={img.name}
-              width={img.width}
-              height={img.height}
-              onClick={(resolvedSrc) => {
-                const gallery = resolveGalleryImages();
-                const idx = gallery.findIndex(
-                  (x) => (img.path && x.path === img.path) || x.name === img.name,
-                );
-                const items =
-                  gallery.length > 0
-                    ? gallery.map((x, j) =>
-                        j === idx && resolvedSrc ? { ...x, src: resolvedSrc, agentId } : { ...x, agentId },
-                      )
-                    : [{ id: String(i), src: resolvedSrc, name: img.name, path: img.path, agentId }];
-                openLightbox(items, Math.max(0, idx));
+              images={imageAtts}
+              activeMenuIndex={
+                mediaMenu?.targetKey.startsWith('fan-')
+                  ? Number(mediaMenu.targetKey.slice(4))
+                  : null
+              }
+              renderActiveCaption={(img) =>
+                img.caption
+                  ? renderBelowMediaCaption(img.caption, {
+                      sourceEntryId: img.sourceEntryId,
+                      testId: 'image-fan-active-caption',
+                    })
+                  : null
+              }
+              onOpenIndex={(index, resolvedUrls) => {
+                const items: LightboxImageItem[] = imageAtts.map((img, i) => ({
+                  id: `${img.sourceEntryId ?? entry.id ?? 'img'}-${i}`,
+                  src: resolvedUrls[i] || (img.url ? api.transport.assetUrl(img.url) : ''),
+                  name: img.name,
+                  path: img.path,
+                  agentId,
+                  ...(img.caption ? { caption: img.caption } : {}),
+                }));
+                openLightbox(items, index);
               }}
-              onContextMenu={(e, resolvedSrc) => {
-                const gallery = resolveGalleryImages();
-                const idx = gallery.findIndex(
-                  (x) => (img.path && x.path === img.path) || x.name === img.name,
-                );
-                const items =
-                  gallery.length > 0
-                    ? gallery.map((x, j) =>
-                        j === idx && resolvedSrc ? { ...x, src: resolvedSrc, agentId } : { ...x, agentId },
-                      )
-                    : [{ id: String(i), src: resolvedSrc, name: img.name, path: img.path, agentId }];
+              onMediaContextMenu={(pos, index, resolvedUrl) => {
+                const img = imageAtts[index];
+                if (!img) return;
+                const items: LightboxImageItem[] = imageAtts.map((x, i) => ({
+                  id: `${x.sourceEntryId ?? entry.id ?? 'img'}-${i}`,
+                  src: (i === index ? resolvedUrl : '') || (x.url ? api.transport.assetUrl(x.url) : ''),
+                  name: x.name,
+                  path: x.path,
+                  agentId,
+                  ...(x.caption ? { caption: x.caption } : {}),
+                }));
                 setMediaMenu({
                   kind: 'image',
-                  x: e.clientX,
-                  y: e.clientY,
+                  targetKey: `fan-${index}`,
+                  x: pos.clientX,
+                  y: pos.clientY,
                   name: img.name,
-                  src: resolvedSrc,
+                  src: resolvedUrl || (img.url ? api.transport.assetUrl(img.url) : ''),
                   path: img.path,
                   url: img.url,
-                  onOpen: () => openLightbox(items, Math.max(0, idx)),
+                  sourceEntryId: img.sourceEntryId ?? entry.id,
+                  onOpen: () => openLightbox(items, index),
                 });
               }}
             />
-          ))
-        )}
-      </div>
-    ) : null;
+          ) : (
+            imageAtts.map((img, i) => (
+              <AttachmentImage
+                key={`${img.path ?? img.url ?? img.name}-${i}`}
+                agentId={agentId}
+                path={img.path}
+                src={img.url}
+                name={img.name}
+                width={img.width}
+                height={img.height}
+                isMenuActive={mediaMenu?.targetKey === `img-${i}`}
+                onClick={(resolvedSrc) => {
+                  const gallery = resolveGalleryImages();
+                  const idx = gallery.findIndex(
+                    (x) => (img.path && x.path === img.path) || x.name === img.name,
+                  );
+                  const items =
+                    gallery.length > 0
+                      ? gallery.map((x, j) =>
+                          j === idx && resolvedSrc
+                            ? { ...x, src: resolvedSrc, agentId, ...(img.caption ? { caption: img.caption } : {}) }
+                            : { ...x, agentId },
+                        )
+                      : [
+                          {
+                            id: String(i),
+                            src: resolvedSrc,
+                            name: img.name,
+                            path: img.path,
+                            agentId,
+                            ...(img.caption ? { caption: img.caption } : {}),
+                          },
+                        ];
+                  openLightbox(items, Math.max(0, idx));
+                }}
+                onContextMenu={(pos, resolvedSrc) => {
+                  const gallery = resolveGalleryImages();
+                  const idx = gallery.findIndex(
+                    (x) => (img.path && x.path === img.path) || x.name === img.name,
+                  );
+                  const items =
+                    gallery.length > 0
+                      ? gallery.map((x, j) =>
+                          j === idx && resolvedSrc
+                            ? { ...x, src: resolvedSrc, agentId, ...(img.caption ? { caption: img.caption } : {}) }
+                            : { ...x, agentId },
+                        )
+                      : [
+                          {
+                            id: String(i),
+                            src: resolvedSrc,
+                            name: img.name,
+                            path: img.path,
+                            agentId,
+                            ...(img.caption ? { caption: img.caption } : {}),
+                          },
+                        ];
+                  setMediaMenu({
+                    kind: 'image',
+                    targetKey: `img-${i}`,
+                    x: pos.clientX,
+                    y: pos.clientY,
+                    name: img.name,
+                    src: resolvedSrc,
+                    path: img.path,
+                    url: img.url,
+                    sourceEntryId: img.sourceEntryId ?? entry.id,
+                    onOpen: () => openLightbox(items, Math.max(0, idx)),
+                  });
+                }}
+              />
+            ))
+          )}
+        </div>
+        {imageAtts.length === 1 && imageAtts[0]?.caption
+          ? renderBelowMediaCaption(imageAtts[0].caption, {
+              sourceEntryId: imageAtts[0].sourceEntryId,
+              testId: 'media-caption-below',
+            })
+          : null}
+        {pairCaptionInfo
+          ? renderBelowMediaCaption(pairCaptionInfo.text, {
+              sourceEntryId: pairCaptionInfo.sourceEntryId,
+              testId: 'media-caption-below',
+            })
+          : null}
+      </>
+    );
+  };
 
-  const renderOtherAttachmentsBlock = () => (
+  const renderOtherAttachmentsBlock = (list: ExtractedAttachment[] = otherAtts) => (
     <>
-      {otherAtts.map((att, idx) => {
+      {list.map((att, idx) => {
         const streamUrl = buildAttachmentStreamUrl(agentId, att);
         if (isVoiceMemo && att.kind !== 'video') {
           const cacheKey = att.path || att.url || att.name;
@@ -3312,6 +3689,7 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
             <AudioWaveformBubble
               key={idx}
               src={streamUrl}
+              liveStreamUrl={att.liveStreamUrl ? api.transport.assetUrl(att.liveStreamUrl) : undefined}
               name={att.name}
               isUser={isUser}
               durationMs={att.durationMs}
@@ -3361,58 +3739,56 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
           );
         }
         if (att.kind === 'video' && streamUrl) {
-          return (
-            <VideoPosterTile
-              key={idx}
-              src={streamUrl}
-              posterUrl={att.posterUrl}
-              durationMs={att.durationMs}
-              name={att.name}
-              agentId={agentId}
-              path={att.path}
-              onOpen={() =>
-                openLightbox(
-                  [
-                    {
-                      id: `vid-${entry.id ?? 'v'}-${idx}`,
-                      kind: 'video',
-                      src: streamUrl,
-                      name: att.name,
-                      path: att.path,
-                      posterUrl: att.posterUrl,
-                      agentId,
-                    },
-                  ],
-                  0,
-                )
-              }
-              onContextMenu={(e) => {
-                setMediaMenu({
+          const videoKey = `vid-${idx}`;
+          const openVid = () =>
+            openLightbox(
+              [
+                {
+                  id: `vid-${att.sourceEntryId ?? entry.id ?? 'v'}-${idx}`,
                   kind: 'video',
-                  x: e.clientX,
-                  y: e.clientY,
-                  name: att.name,
                   src: streamUrl,
+                  name: att.name,
                   path: att.path,
-                  url: att.url,
-                  onOpen: () =>
-                    openLightbox(
-                      [
-                        {
-                          id: `vid-${entry.id ?? 'v'}-${idx}`,
-                          kind: 'video',
-                          src: streamUrl,
-                          name: att.name,
-                          path: att.path,
-                          posterUrl: att.posterUrl,
-                          agentId,
-                        },
-                      ],
-                      0,
-                    ),
-                });
-              }}
-            />
+                  posterUrl: att.posterUrl,
+                  agentId,
+                  ...(att.caption ? { caption: att.caption } : {}),
+                },
+              ],
+              0,
+            );
+          return (
+            <div key={idx} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'} max-w-full`}>
+              <VideoPosterTile
+                src={streamUrl}
+                posterUrl={att.posterUrl}
+                durationMs={att.durationMs}
+                name={att.name}
+                agentId={agentId}
+                path={att.path}
+                isMenuActive={mediaMenu?.targetKey === videoKey}
+                onOpen={openVid}
+                onContextMenu={(pos) => {
+                  setMediaMenu({
+                    kind: 'video',
+                    targetKey: videoKey,
+                    x: pos.clientX,
+                    y: pos.clientY,
+                    name: att.name,
+                    src: streamUrl,
+                    path: att.path,
+                    url: att.url,
+                    sourceEntryId: att.sourceEntryId ?? entry.id,
+                    onOpen: openVid,
+                  });
+                }}
+              />
+              {att.caption
+                ? renderBelowMediaCaption(att.caption, {
+                    sourceEntryId: att.sourceEntryId,
+                    testId: 'video-caption-below',
+                  })
+                : null}
+            </div>
           );
         }
         const docPreviewKind = detectDocumentPreviewKind(att.name, att.mimeType);
@@ -3536,50 +3912,154 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
         </button>
       )}
 
+      {(() => {
+        const renderUserHoverToolbar = (scopedText: boolean) =>
+          isUser && !multiSelectMode ? (
+            <div
+              data-testid="msg-hover-clearance-user"
+              className={`hidden sm:flex min-w-[82px] justify-end shrink-0 items-center gap-1 opacity-0 ${
+                scopedText ? 'group-hover/text:opacity-100' : 'group-hover:opacity-100'
+              } focus-within:opacity-100 transition-opacity`}
+            >
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => openMenuFromButton(e, false)}
+                aria-label="More"
+                className="w-6 h-6 flex items-center justify-center text-[#8e8e93] hover:text-[#1c1c1c] dark:hover:text-white transition-colors cursor-pointer"
+              >
+                <MoreHorizontal className="w-4 h-4" />
+              </button>
+              {deletable && (
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleQuote()}
+                  aria-label="Quote"
+                  className="w-6 h-6 flex items-center justify-center text-[#8e8e93] hover:text-[#1c1c1c] dark:hover:text-white transition-colors cursor-pointer"
+                >
+                  <Reply className="w-4 h-4" />
+                </button>
+              )}
+              {canReact && (
+                <button
+                  type="button"
+                  data-testid="msg-react-btn"
+                  onClick={(e) => openMenuFromButton(e, true)}
+                  aria-label="React"
+                  className="w-6 h-6 flex items-center justify-center text-[#8e8e93] hover:text-[#1c1c1c] dark:hover:text-white transition-colors cursor-pointer"
+                >
+                  <Smile className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          ) : null;
+
+        const renderAssistantHoverToolbar = (scopedText: boolean) =>
+          !isUser && !multiSelectMode ? (
+            <div
+              data-testid="msg-hover-clearance-assistant"
+              className={`hidden sm:flex min-w-[82px] shrink-0 items-center gap-1 opacity-0 ${
+                scopedText ? 'group-hover/text:opacity-100' : 'group-hover:opacity-100'
+              } focus-within:opacity-100 transition-opacity`}
+            >
+              {canReact && (
+                <button
+                  type="button"
+                  data-testid="msg-react-btn"
+                  onClick={(e) => openMenuFromButton(e, true)}
+                  aria-label="React"
+                  className="w-6 h-6 flex items-center justify-center text-[#8e8e93] hover:text-[#1c1c1c] dark:hover:text-white transition-colors cursor-pointer"
+                >
+                  <Smile className="w-4 h-4" />
+                </button>
+              )}
+              {deletable && (
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleQuote()}
+                  aria-label="Quote"
+                  className="w-6 h-6 flex items-center justify-center text-[#8e8e93] hover:text-[#1c1c1c] dark:hover:text-white transition-colors cursor-pointer"
+                >
+                  <Reply className="w-4 h-4" />
+                </button>
+              )}
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => openMenuFromButton(e, false)}
+                aria-label="More"
+                className="w-6 h-6 flex items-center justify-center text-[#8e8e93] hover:text-[#1c1c1c] dark:hover:text-white transition-colors cursor-pointer"
+              >
+                <MoreHorizontal className="w-4 h-4" />
+              </button>
+            </div>
+          ) : null;
+
+        const renderMdImageSegment = (seg: { alt: string; src: string }, segIdx: number) => {
+          const resolvedSrc = api.transport.assetUrl(seg.src);
+          const imgName = seg.alt || 'image.png';
+          const targetKey = `md-img-${segIdx}`;
+          const openMdImg = () =>
+            openLightbox(
+              [{ id: `md-${entry.id ?? 'e'}-${segIdx}`, src: resolvedSrc, name: imgName, agentId }],
+              0,
+            );
+          return (
+            <button
+              key={targetKey}
+              type="button"
+              data-testid="markdown-standalone-image"
+              data-media-interactive="true"
+              style={{ WebkitTouchCallout: 'none' }}
+              onClick={() => {
+                if (mdImgLongPress.consumeSuppressedClick()) return;
+                openMdImg();
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setMediaMenu({
+                  kind: 'image',
+                  targetKey,
+                  x: e.clientX,
+                  y: e.clientY,
+                  name: imgName,
+                  src: resolvedSrc,
+                  url: resolvedSrc,
+                  onOpen: openMdImg,
+                });
+              }}
+              onPointerDown={(e) => {
+                mdImgLongPressTargetRef.current = {
+                  targetKey,
+                  src: resolvedSrc,
+                  name: imgName,
+                  onOpen: openMdImg,
+                };
+                mdImgLongPress.onPointerDown(e);
+              }}
+              onPointerMove={mdImgLongPress.onPointerMove}
+              onPointerUp={mdImgLongPress.onPointerUp}
+              onPointerCancel={mdImgLongPress.onPointerCancel}
+              className={`block w-fit max-w-full rounded-[14px] overflow-hidden border border-[var(--rok-border-subtle)] bg-white dark:bg-[var(--rok-bg-card)] shadow-xs cursor-zoom-in focus:outline-none select-none ${
+                mediaMenu?.targetKey === targetKey ? 'ring-2 ring-[var(--rok-blue-accent)]' : ''
+              }`}
+            >
+              <SizedStreamImage src={resolvedSrc} alt={imgName} maxW={420} maxH={380} />
+            </button>
+          );
+        };
+
+        return (
       <div
         className={`flex w-full min-w-0 items-center gap-1.5 ${
           isUser ? 'justify-end' : 'justify-start'
         }`}
       >
         {/* Desktop hover toolbar (left of user bubble, 82px trailing clearance) */}
-        {isUser && !multiSelectMode && (
-          <div
-            data-testid="msg-hover-clearance-user"
-            className="hidden sm:flex min-w-[82px] justify-end shrink-0 items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity"
-          >
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={(e) => openMenuFromButton(e, false)}
-              aria-label="More"
-              className="w-6 h-6 flex items-center justify-center text-[#8e8e93] hover:text-[#1c1c1c] dark:hover:text-white transition-colors cursor-pointer"
-            >
-              <MoreHorizontal className="w-4 h-4" />
-            </button>
-            {deletable && (
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleQuote()}
-                aria-label="Quote"
-                className="w-6 h-6 flex items-center justify-center text-[#8e8e93] hover:text-[#1c1c1c] dark:hover:text-white transition-colors cursor-pointer"
-              >
-                <Reply className="w-4 h-4" />
-              </button>
-            )}
-            {canReact && (
-              <button
-                type="button"
-                data-testid="msg-react-btn"
-                onClick={(e) => openMenuFromButton(e, true)}
-                aria-label="React"
-                className="w-6 h-6 flex items-center justify-center text-[#8e8e93] hover:text-[#1c1c1c] dark:hover:text-white transition-colors cursor-pointer"
-              >
-                <Smile className="w-4 h-4" />
-              </button>
-            )}
-          </div>
-        )}
+        {!showSeparateTextHoverToolbar && renderUserHoverToolbar(false)}
 
         <div
           className={`flex flex-col min-w-0 ${
@@ -3620,7 +4100,13 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
             </div>
           )}
 
-          {isUser && otherAtts.length > 0 && renderOtherAttachmentsBlock()}
+          {isUser && videoAtts.length > 0 && (
+            <div className="space-y-1.5 flex flex-col items-end">
+              {renderOtherAttachmentsBlock(videoAtts)}
+            </div>
+          )}
+
+          {isUser && nonVideoOtherAtts.length > 0 && renderOtherAttachmentsBlock(nonVideoOtherAtts)}
 
           {/* ReplyQuote OUTSIDE above bubble */}
           {quotedTarget && (
@@ -3639,15 +4125,17 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
             </button>
           )}
 
-          <div
-            ref={bubbleContentRef}
-            onMouseUp={handleBubbleMouseUp}
-            className={`w-full flex flex-col min-w-0 ${isUser ? 'items-end gap-1.5' : 'items-start'}`}
-          >
           {isUser ? (
             <>
               {hasUserTextBubble && !loneLinkMsg && (
-                parsedCanvasFeedback ? (
+                <div className={showSeparateTextHoverToolbar ? 'group/text flex items-center justify-end gap-1.5 max-w-full min-w-0' : 'max-w-full min-w-0'}>
+                  {showSeparateTextHoverToolbar && renderUserHoverToolbar(true)}
+                  <div
+                    ref={bubbleContentRef}
+                    onMouseUp={handleBubbleMouseUp}
+                    className="max-w-full min-w-0 flex flex-col items-end"
+                  >
+                {parsedCanvasFeedback ? (
                   <div
                     data-context-selected={isContextActive ? 'true' : undefined}
                     onContextMenu={(e) => {
@@ -3762,15 +4250,17 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
                     </div>
                   )}
                 </div>
-                )
+                )}
+                  </div>
+                </div>
               )}
-              {/* AfterBubbleImages BELOW user bubble */}
+              {/* AfterBubbleImages BELOW user bubble (independent sibling) */}
               {renderImagesBlock('mt-0.5')}
             </>
           ) : (
             <>
               {otherAtts.length > 0 && (
-                <div className="mb-1.5 space-y-1.5">{renderOtherAttachmentsBlock()}</div>
+                <div className="mb-1.5 space-y-1.5">{renderOtherAttachmentsBlock(otherAtts)}</div>
               )}
 
               {editing ? (
@@ -3817,68 +4307,119 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
                     </div>
                   </div>
                 </div>
-              ) : loneLinkMsg || (!isUser && isVoiceMemo && otherAtts.some((a) => a.kind !== 'video')) ? null : markdownSegments && markdownSegments.length > 0 ? (
-                <StreamingHeightBubble streaming={isStreaming} className="max-w-full min-w-0 space-y-1.5">
-                  {markdownSegments.map((seg, segIdx) =>
-                    seg.type === 'table' ? (
-                      <MarkdownContent
-                        key={`tbl-${segIdx}`}
-                        content={seg.content}
-                        streaming={isStreaming}
-                        highlightQuery={highlightQuery}
-                        onReplyCode={handleReplyCode}
-                      />
-                    ) : (
+              ) : isMediaCaptionedEntry || loneLinkMsg || isVoiceMemoOnlyAssistant ? null : markdownSegments && markdownSegments.length > 0 ? (
+                <div className="w-full max-w-full min-w-0 space-y-1.5">
+                  {(() => {
+                    const lastNonImageIdx = markdownSegments.reduce(
+                      (acc, s, i) => (s.type !== 'image' ? i : acc),
+                      -1,
+                    );
+                    const hasMdText = lastNonImageIdx >= 0;
+                    const textBody = (
+                      <StreamingHeightBubble streaming={isStreaming} className="max-w-full min-w-0 space-y-1.5">
+                        {markdownSegments.map((seg, segIdx) => {
+                          if (seg.type === 'image') {
+                            return renderMdImageSegment(seg, segIdx);
+                          }
+                          if (seg.type === 'table') {
+                            return (
+                              <MarkdownContent
+                                key={`tbl-${segIdx}`}
+                                content={seg.content}
+                                streaming={isStreaming}
+                                highlightQuery={highlightQuery}
+                                onReplyCode={handleReplyCode}
+                              />
+                            );
+                          }
+                          return (
+                            <div
+                              key={`md-${segIdx}`}
+                              data-context-selected={isContextActive ? 'true' : undefined}
+                              onContextMenu={(e) => {
+                                if (multiSelectMode) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                openContextMenu(pointAnchor(e.clientX, e.clientY), 'start');
+                              }}
+                              className={`rok-go-bubble max-w-full min-w-0 ${bubbleCornersClass} px-3.5 py-2.5 bg-[var(--sand-transcript-bubble-agent-fill,var(--rok-assistant-bubble))] text-[var(--rok-assistant-bubble-text)] select-text cursor-text ${assistantContextBgClass}`}
+                            >
+                              <MarkdownContent
+                                content={seg.content}
+                                streaming={isStreaming}
+                                highlightQuery={highlightQuery}
+                                onReplyCode={handleReplyCode}
+                              />
+                              {isEdited && segIdx === lastNonImageIdx && (
+                                <div className="mt-1 text-[10.5px] opacity-65 text-right">
+                                  {bi('已编辑', 'edited', lang)}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </StreamingHeightBubble>
+                    );
+
+                    const hasInlineMdImage = markdownSegments.some((s) => s.type === 'image');
+                    if (showSeparateTextHoverToolbar && hasMdText && !hasInlineMdImage) {
+                      return (
+                        <div className="group/text flex items-center gap-1.5 max-w-full min-w-0">
+                          <div
+                            ref={bubbleContentRef}
+                            onMouseUp={handleBubbleMouseUp}
+                            className="max-w-full min-w-0"
+                          >
+                            {textBody}
+                          </div>
+                          {renderAssistantHoverToolbar(true)}
+                        </div>
+                      );
+                    }
+                    return (
                       <div
-                        key={`md-${segIdx}`}
-                        data-context-selected={isContextActive ? 'true' : undefined}
+                        ref={bubbleContentRef}
+                        onMouseUp={handleBubbleMouseUp}
+                        className="max-w-full min-w-0"
+                      >
+                        {textBody}
+                      </div>
+                    );
+                  })()}
+                </div>
+              ) : (
+                textContent && (
+                  <div className={showSeparateTextHoverToolbar ? 'group/text flex items-center gap-1.5 max-w-full min-w-0' : 'max-w-full min-w-0'}>
+                    <div
+                      ref={bubbleContentRef}
+                      onMouseUp={handleBubbleMouseUp}
+                      className="max-w-full min-w-0"
+                    >
+                      <StreamingHeightBubble
+                        streaming={isStreaming}
                         onContextMenu={(e) => {
                           if (multiSelectMode) return;
                           e.preventDefault();
                           e.stopPropagation();
                           openContextMenu(pointAnchor(e.clientX, e.clientY), 'start');
                         }}
-                        className={`rok-go-bubble max-w-full min-w-0 ${bubbleCornersClass} px-3.5 py-2.5 bg-[var(--sand-transcript-bubble-agent-fill,var(--rok-assistant-bubble))] text-[var(--rok-assistant-bubble-text)] select-text cursor-text ${assistantContextBgClass}`}
+                        className={`rok-go-bubble max-w-full min-w-0 ${bubbleCornersClass} px-3.5 py-2.5 bg-[var(--sand-transcript-bubble-agent-fill,var(--rok-assistant-bubble))] text-[var(--rok-assistant-bubble-text)] ${assistantContextBgClass}`}
                       >
                         <MarkdownContent
-                          content={seg.content}
+                          content={textContent}
                           streaming={isStreaming}
                           highlightQuery={highlightQuery}
                           onReplyCode={handleReplyCode}
                         />
-                        {isEdited && segIdx === markdownSegments.length - 1 && (
+                        {isEdited && (
                           <div className="mt-1 text-[10.5px] opacity-65 text-right">
                             {bi('已编辑', 'edited', lang)}
                           </div>
                         )}
-                      </div>
-                    ),
-                  )}
-                </StreamingHeightBubble>
-              ) : (
-                textContent && (
-                  <StreamingHeightBubble
-                    streaming={isStreaming}
-                    onContextMenu={(e) => {
-                      if (multiSelectMode) return;
-                      e.preventDefault();
-                      e.stopPropagation();
-                      openContextMenu(pointAnchor(e.clientX, e.clientY), 'start');
-                    }}
-                    className={`rok-go-bubble max-w-full min-w-0 ${bubbleCornersClass} px-3.5 py-2.5 bg-[var(--sand-transcript-bubble-agent-fill,var(--rok-assistant-bubble))] text-[var(--rok-assistant-bubble-text)] ${assistantContextBgClass}`}
-                  >
-                    <MarkdownContent
-                      content={textContent}
-                      streaming={isStreaming}
-                      highlightQuery={highlightQuery}
-                      onReplyCode={handleReplyCode}
-                    />
-                    {isEdited && (
-                      <div className="mt-1 text-[10.5px] opacity-65 text-right">
-                        {bi('已编辑', 'edited', lang)}
-                      </div>
-                    )}
-                  </StreamingHeightBubble>
+                      </StreamingHeightBubble>
+                    </div>
+                    {showSeparateTextHoverToolbar && renderAssistantHoverToolbar(true)}
+                  </div>
                 )
               )}
 
@@ -3891,7 +4432,6 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
               {renderImagesBlock('mt-1.5')}
             </>
           )}
-          </div>
           {previewUrls.length > 0 && !editing && (
             <div className="w-full space-y-1.5">
               {previewUrls.map((u) => (
@@ -3907,45 +4447,10 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
         </div>
 
         {/* Desktop hover toolbar (right of assistant bubble, 82px trailing clearance) */}
-        {!isUser && !multiSelectMode && (
-          <div
-            data-testid="msg-hover-clearance-assistant"
-            className="hidden sm:flex min-w-[82px] shrink-0 items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity"
-          >
-            {canReact && (
-              <button
-                type="button"
-                data-testid="msg-react-btn"
-                onClick={(e) => openMenuFromButton(e, true)}
-                aria-label="React"
-                className="w-6 h-6 flex items-center justify-center text-[#8e8e93] hover:text-[#1c1c1c] dark:hover:text-white transition-colors cursor-pointer"
-              >
-                <Smile className="w-4 h-4" />
-              </button>
-            )}
-            {deletable && (
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleQuote()}
-                aria-label="Quote"
-                className="w-6 h-6 flex items-center justify-center text-[#8e8e93] hover:text-[#1c1c1c] dark:hover:text-white transition-colors cursor-pointer"
-              >
-                <Reply className="w-4 h-4" />
-              </button>
-            )}
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={(e) => openMenuFromButton(e, false)}
-              aria-label="More"
-              className="w-6 h-6 flex items-center justify-center text-[#8e8e93] hover:text-[#1c1c1c] dark:hover:text-white transition-colors cursor-pointer"
-            >
-              <MoreHorizontal className="w-4 h-4" />
-            </button>
-          </div>
-        )}
+        {!showSeparateTextHoverToolbar && renderAssistantHoverToolbar(false)}
       </div>
+        );
+      })()}
       </div>
 
       {/* Floating selection quick-quote/copy toolbar */}
@@ -4144,7 +4649,10 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
               <button
                 type="button"
                 data-testid={`confirm-delete-entry-cancel-${entry.id}`}
-                onClick={() => setConfirmDeleteOpen(false)}
+                onClick={() => {
+                  setConfirmDeleteOpen(false);
+                  setConfirmDeleteTargetId(null);
+                }}
                 className="h-9 px-4 rounded-full bg-[var(--rok-bg-surface-2)] text-[14px] font-medium cursor-pointer"
               >
                 {bi('取消', 'Cancel', lang)}
@@ -4153,8 +4661,10 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
                 type="button"
                 data-testid={`confirm-delete-entry-btn-${entry.id}`}
                 onClick={() => {
+                  const targetDelId = confirmDeleteTargetId || entry.id!;
                   setConfirmDeleteOpen(false);
-                  void deleteSingleEntry(agentId, entry.id!);
+                  setConfirmDeleteTargetId(null);
+                  void deleteSingleEntry(agentId, targetDelId);
                 }}
                 className="h-9 px-4 rounded-full bg-[var(--rok-danger)] text-white text-[14px] font-semibold cursor-pointer"
               >
@@ -4169,6 +4679,14 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
         open={mediaMenu !== null}
         x={mediaMenu?.x ?? 0}
         y={mediaMenu?.y ?? 0}
+        reactions={
+          canReact && !hasAnyTextBubble
+            ? {
+                activeEmojis: reactionPills.filter((p) => p.mine).map((p) => p.emoji),
+                onReact: handleReact,
+              }
+            : undefined
+        }
         onClose={() => setMediaMenu(null)}
         testId="chat-media-context-menu"
         items={
@@ -4190,48 +4708,7 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
                         label: bi('复制图片', 'Copy image', lang),
                         icon: <Copy className="w-3.5 h-3.5" />,
                         onSelect: () => {
-                          void (async () => {
-                            try {
-                              const resp = await fetch(mediaMenu.src, { credentials: 'include' });
-                              if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-                              const rawBlob = await resp.blob();
-                              let blob = rawBlob;
-                              if (rawBlob.type !== 'image/png' && typeof createImageBitmap === 'function') {
-                                try {
-                                  const bmp = await createImageBitmap(rawBlob);
-                                  const c = document.createElement('canvas');
-                                  c.width = bmp.width;
-                                  c.height = bmp.height;
-                                  const ctx = c.getContext('2d');
-                                  if (ctx) {
-                                    ctx.drawImage(bmp, 0, 0);
-                                    bmp.close?.();
-                                    const png = await new Promise<Blob | null>((r) => c.toBlob(r, 'image/png'));
-                                    if (png) blob = png;
-                                  }
-                                } catch {
-                                  // keep rawBlob
-                                }
-                              }
-                              if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
-                                await navigator.clipboard.write([
-                                  new ClipboardItem({ 'image/png': blob }),
-                                ]);
-                                pushToast(bi('已复制图片', 'Image copied', lang), 'success');
-                              } else {
-                                pushToast(
-                                  bi(
-                                    '当前环境不支持复制图片，请使用 HTTPS 或 localhost 访问',
-                                    'Image copy requires HTTPS or localhost',
-                                    lang,
-                                  ),
-                                  'warning',
-                                );
-                              }
-                            } catch {
-                              pushToast(bi('复制图片失败', 'Copy image failed', lang), 'warning');
-                            }
-                          })();
+                          void copyImageSrcToClipboard(mediaMenu.src, lang, pushToast);
                         },
                       },
                     ]
@@ -4251,17 +4728,23 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
                     });
                   },
                 },
-                { id: 'sep-msg', separator: true },
                 ...(entry.id
                   ? [
+                      { id: 'sep-msg', separator: true },
                       {
                         id: 'reply',
-                        label: bi('引用此消息', 'Quote message', lang),
+                        label:
+                          mediaMenu.kind === 'video'
+                            ? bi('引用视频', 'Quote video', lang)
+                            : bi('引用图片', 'Quote image', lang),
                         icon: <Reply className="w-3.5 h-3.5" />,
                         onSelect: () =>
                           setQuote(agentId, {
-                            entryId: entry.id!,
-                            excerpt: textContent.slice(0, 140) || mediaMenu.name,
+                            entryId: mediaMenu.sourceEntryId || entry.id!,
+                            excerpt:
+                              mediaMenu.kind === 'video'
+                                ? `${bi('[视频]', '[Video]', lang)} ${mediaMenu.name}`
+                                : `${bi('[图片]', '[Image]', lang)} ${mediaMenu.name}`,
                             authorName: senderLabel,
                           }),
                       },
@@ -4269,8 +4752,23 @@ const MessageEntryBubble: React.FC<MessageEntryBubbleProps> = ({
                         id: 'select',
                         label: bi('多选 / 转发', 'Select / Forward', lang),
                         icon: <SquareCheck className="w-3.5 h-3.5" />,
-                        onSelect: () => enterMultiSelect(entry.id!),
+                        onSelect: () => enterMultiSelect(mediaMenu.sourceEntryId || entry.id!),
                       },
+                      ...(deletable && !hasAnyTextBubble
+                        ? [
+                            { id: 'sep-del', separator: true },
+                            {
+                              id: 'delete',
+                              label: bi('删除', 'Delete', lang),
+                              icon: <Trash2 className="w-3.5 h-3.5" />,
+                              danger: true,
+                              onSelect: () => {
+                                setConfirmDeleteTargetId(mediaMenu.sourceEntryId || entry.id!);
+                                setConfirmDeleteOpen(true);
+                              },
+                            },
+                          ]
+                        : []),
                     ]
                   : []),
               ]

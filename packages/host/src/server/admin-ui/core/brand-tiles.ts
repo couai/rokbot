@@ -204,6 +204,9 @@ export const ADMIN_UI_CORE_BRAND_TILES_JS = `
     } else if (k === 'linear') {
       bg = '#5E6AD2'; border = 'none';
       svg = '<svg viewBox="0 0 24 24" width="58%" height="58%" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="7.5"/><path d="M7.5 16.5l9-9"/></svg>';
+    } else if (k === 'gitea' || k === 'forgejo') {
+      bg = '#609926'; border = 'none';
+      svg = '<svg viewBox="0 0 24 24" width="60%" height="60%" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 9h8v5a4 4 0 01-4 4h0a4 4 0 01-4-4V9z"/><path d="M15 10h2a2 2 0 010 4h-2"/><path d="M10 6l1-2M13 6l1-2"/></svg>';
     } else if (k === 'jira') {
       bg = '#0052CC'; border = 'none';
       svg = '<svg viewBox="0 0 24 24" width="58%" height="58%" fill="#fff"><path d="M12.3 3.5l6 6a1.5 1.5 0 010 2.1l-4.2 4.2-4-4 2.2-2.2-2.2-2.2 2.2-3.9zM7.5 8.5l4.2 4.2-2.2 2.2 2.2 2.2-2.2 3.4-6-6a1.5 1.5 0 010-2.1l4-3.9z"/></svg>';

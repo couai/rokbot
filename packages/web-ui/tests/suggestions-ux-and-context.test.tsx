@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentSummary, TolerantTranscriptEntry } from '@rokbot/protocol';
 import { Composer } from '@/components/chat/Composer';
 import { SuggestionsSettingsPanel } from '@/components/settings/SettingsPanelsB';
+import { clearClientSuggestionsCache, prefetchAgentSuggestions } from '@/lib/suggestions-cache';
 import { useChatStore } from '@/stores/chat-store';
 import { useOutboxStore } from '@/stores/outbox-store';
 import { useRosterStore } from '@/stores/roster-store';
@@ -31,6 +32,7 @@ function makeAgent(id: string, name: string, extra?: Partial<AgentSummary>): Age
 describe('Smart Input Suggestions UX, context invalidation, gestures & preview', () => {
   beforeEach(() => {
     localStorage.clear();
+    clearClientSuggestionsCache();
     useSessionStore.setState({
       hostId: 'host-ux-test',
       lang: 'zh',
@@ -407,5 +409,146 @@ describe('Smart Input Suggestions UX, context invalidation, gestures & preview',
       expect(bar).toHaveAttribute('data-suggestions-style', 'popover');
       expect(bar).toHaveAttribute('role', 'listbox');
     });
+  });
+
+  it('saves and resets custom AI suggestion & completion prompts in SuggestionsSettingsPanel', async () => {
+    vi.spyOn(api, 'getSuggestionsSettings').mockResolvedValue({
+      enabled: true,
+      aiEnabled: true,
+      completionEnabled: true,
+      learningEnabled: true,
+      localCompletionEnabled: true,
+      displayStyle: 'popover',
+      aiPrompt: '',
+      completionPrompt: '',
+      tenantAiPrompt: 'Host default focus',
+      tenantCompletionPrompt: '',
+      effectiveAiPrompt: 'Host default focus',
+      effectiveCompletionPrompt: '',
+      quickPhrases: [],
+      updatedAt: null,
+    });
+    const updateSpy = vi.spyOn(api, 'updateSuggestionsSettings').mockImplementation(async (patch) => ({
+      enabled: true,
+      aiEnabled: true,
+      completionEnabled: true,
+      learningEnabled: true,
+      localCompletionEnabled: true,
+      displayStyle: 'popover',
+      aiPrompt: patch.aiPrompt ?? '',
+      completionPrompt: patch.completionPrompt ?? '',
+      tenantAiPrompt: 'Host default focus',
+      tenantCompletionPrompt: '',
+      effectiveAiPrompt: patch.aiPrompt || 'Host default focus',
+      effectiveCompletionPrompt: patch.completionPrompt || '',
+      quickPhrases: [],
+      updatedAt: new Date().toISOString(),
+    }));
+
+    const eventSpy = vi.fn();
+    window.addEventListener('rokbot:suggestions-settings-changed', eventSpy);
+    try {
+      render(<SuggestionsSettingsPanel />);
+      await waitFor(() => expect(screen.getByTestId('settings-suggestions-prompts-card')).toBeInTheDocument());
+      const aiInput = screen.getByTestId('suggestions-ai-prompt-input') as HTMLTextAreaElement;
+      const compInput = screen.getByTestId('suggestions-completion-prompt-input') as HTMLTextAreaElement;
+      expect(aiInput.placeholder).toContain('Host default focus');
+
+      fireEvent.change(aiInput, { target: { value: 'Be concise and technical' } });
+      fireEvent.change(compInput, { target: { value: 'Short verb phrases' } });
+      fireEvent.click(screen.getByTestId('suggestions-prompts-save-btn'));
+
+      await waitFor(() =>
+        expect(updateSpy).toHaveBeenCalledWith({
+          aiPrompt: 'Be concise and technical',
+          completionPrompt: 'Short verb phrases',
+        }),
+      );
+      expect(eventSpy).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(screen.getByTestId('suggestions-prompts-reset-btn'));
+      await waitFor(() =>
+        expect(updateSpy).toHaveBeenLastCalledWith({
+          aiPrompt: '',
+          completionPrompt: '',
+        }),
+      );
+      expect(aiInput.value).toBe('');
+      expect(compInput.value).toBe('');
+    } finally {
+      window.removeEventListener('rokbot:suggestions-settings-changed', eventSpy);
+    }
+  });
+
+  it('restores cached suggestions immediately on revisiting a Bot without empty shimmer popup and deduplicates prefetch calls', async () => {
+    const botA = makeAgent('bot-cache-a', 'CacheBotA');
+    const botB = makeAgent('bot-cache-b', 'CacheBotB');
+    useRosterStore.setState({ agents: [botA, botB] });
+    vi.spyOn(api, 'listPlugins').mockResolvedValue({ ok: true, machines: [] });
+
+    const sugSpy = vi.spyOn(api, 'getSuggestions').mockImplementation(async (body) => {
+      if (body.prefetch) {
+        return { accepted: true, cached: false } as never;
+      }
+      if (body.agentId === 'bot-cache-a') {
+        return {
+          enabled: true,
+          aiEnabled: true,
+          quickPhrases: [],
+          aiSuggestions: ['BotA cached chip'],
+          frequentSuggestions: [],
+          suggestions: [],
+          items: [],
+          source: 'model',
+          cached: false,
+          lang: 'zh',
+          agentId: 'bot-cache-a',
+          requestId: 'rca',
+          historyId: 'hca',
+        };
+      }
+      // Keep BotB pending briefly to confirm no empty skeleton bar pops up
+      await new Promise((r) => setTimeout(r, 250));
+      return {
+        enabled: true,
+        aiEnabled: true,
+        quickPhrases: [],
+        aiSuggestions: ['BotB arrived chip'],
+        frequentSuggestions: [],
+        suggestions: [],
+        items: [],
+        source: 'model',
+        cached: false,
+        lang: 'zh',
+        agentId: 'bot-cache-b',
+        requestId: 'rcb',
+        historyId: 'hcb',
+      };
+    });
+
+    const { rerender } = render(<Composer agent={botA} />);
+    const input = screen.getByTestId('composer-input');
+    fireEvent.focus(input);
+    await waitFor(() => expect(screen.getByTestId('suggestion-chip-0')).toHaveTextContent('BotA cached chip'));
+
+    // Switch to BotB while pending: BotA chip clears immediately and NO empty shimmer popup opens
+    rerender(<Composer agent={botB} />);
+    expect(screen.queryByText('BotA cached chip')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('suggestions-bar')).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId('suggestion-chip-0')).toHaveTextContent('BotB arrived chip'));
+
+    // Switch back to BotA: restores instantaneously from client cache with ZERO extra getSuggestions call
+    const callsBeforeReturn = sugSpy.mock.calls.length;
+    rerender(<Composer agent={botA} />);
+    expect(screen.getByTestId('suggestion-chip-0')).toHaveTextContent('BotA cached chip');
+    expect(sugSpy.mock.calls.length).toBe(callsBeforeReturn);
+
+    // Prefetch dedupes repeated calls for same (agentId, activitySig, lang)
+    const callsBeforePrefetch = sugSpy.mock.calls.length;
+    prefetchAgentSuggestions({ agentId: 'bot-cache-b', activitySig: '100', lang: 'zh', isBusy: false });
+    prefetchAgentSuggestions({ agentId: 'bot-cache-b', activitySig: '100', lang: 'zh', isBusy: false });
+    prefetchAgentSuggestions({ agentId: 'bot-cache-b', activitySig: '100', lang: 'zh', isBusy: true });
+    expect(sugSpy.mock.calls.length).toBe(callsBeforePrefetch + 1);
+    expect(sugSpy).toHaveBeenLastCalledWith({ agentId: 'bot-cache-b', locale: 'zh', prefetch: true });
   });
 });

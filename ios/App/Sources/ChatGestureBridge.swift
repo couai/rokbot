@@ -66,6 +66,31 @@ final class ChatScrollActivityMonitor {
 /// Marker view class so InteractivePopGestureEnabler and TranscriptGestureBridge synchronously yield to inline image stacks.
 final class HorizontalMediaSwipeHostView: UIView {}
 
+enum ChatLongPressTarget: Equatable {
+    case text(entryId: String)
+    case caption(entryId: String, text: String)
+    case media(entryId: String, attachment: AttachmentRef, isMediaOnlyEntry: Bool)
+
+    var entryId: String {
+        switch self {
+        case .text(let id), .caption(let id, _), .media(let id, _, _): return id
+        }
+    }
+
+    var targetKey: String {
+        switch self {
+        case .text(let id): return "text:\(id)"
+        case .caption(let id, _): return "caption:\(id)"
+        case .media(let id, let att, _): return "media:\(id):\(att.path ?? att.name)"
+        }
+    }
+
+    var isMedia: Bool {
+        if case .media = self { return true }
+        return false
+    }
+}
+
 @MainActor
 final class ChatGestureCoordinator {
     struct RowEntry {
@@ -73,6 +98,12 @@ final class ChatGestureCoordinator {
         var entryId: String
         var isMessageLike: Bool
         var deletable: Bool
+    }
+
+    struct TargetEntry {
+        weak var view: UIView?
+        var target: ChatLongPressTarget
+        var priority: Int
     }
 
     var isMediaDragActive: Bool = false
@@ -83,6 +114,7 @@ final class ChatGestureCoordinator {
     var isScrolling: Bool = false
 
     private var rows: [String: RowEntry] = [:]
+    private var targets: [String: TargetEntry] = [:]
 
     func registerRow(entryId: String, view: UIView, isMessageLike: Bool, deletable: Bool) {
         rows[entryId] = RowEntry(view: view, entryId: entryId, isMessageLike: isMessageLike, deletable: deletable)
@@ -91,6 +123,16 @@ final class ChatGestureCoordinator {
     func unregisterRow(entryId: String, view: UIView) {
         if rows[entryId]?.view === view {
             rows.removeValue(forKey: entryId)
+        }
+    }
+
+    func registerTarget(key: String, view: UIView, target: ChatLongPressTarget, priority: Int) {
+        targets[key] = TargetEntry(view: view, target: target, priority: priority)
+    }
+
+    func unregisterTarget(key: String, view: UIView) {
+        if targets[key]?.view === view {
+            targets.removeValue(forKey: key)
         }
     }
 
@@ -109,6 +151,31 @@ final class ChatGestureCoordinator {
             }
         }
         return best
+    }
+
+    func hitTarget(at globalPoint: CGPoint) -> (target: ChatLongPressTarget, frame: CGRect)? {
+        var best: (target: ChatLongPressTarget, frame: CGRect, priority: Int, area: CGFloat)? = nil
+        for (_, entry) in targets {
+            guard let v = entry.view, v.window != nil else { continue }
+            let rect = v.convert(v.bounds, to: nil)
+            if rect.contains(globalPoint) {
+                let area = rect.width * rect.height
+                if let current = best {
+                    if entry.priority > current.priority || (entry.priority == current.priority && area < current.area) {
+                        best = (entry.target, rect, entry.priority, area)
+                    }
+                } else {
+                    best = (entry.target, rect, entry.priority, area)
+                }
+            }
+        }
+        if let best {
+            return (best.target, best.frame)
+        }
+        if let row = hitRow(at: globalPoint), row.isMessageLike {
+            return (.text(entryId: row.entryId), row.frame)
+        }
+        return nil
     }
 
     static func isInsideHorizontalMediaOrTable(from hitView: UIView?, stopAt rootView: UIView?) -> Bool {
@@ -183,6 +250,64 @@ struct ChatRowAnchorView: UIViewRepresentable {
     }
 }
 
+/// Zero-overhead invisible anchor registering an independent text or media long-press target.
+struct ChatLongPressTargetAnchorView: UIViewRepresentable {
+    let coordinator: ChatGestureCoordinator
+    let target: ChatLongPressTarget
+    var priority: Int = 0
+
+    func makeUIView(context: Context) -> TargetUIView {
+        let v = TargetUIView()
+        v.isUserInteractionEnabled = false
+        v.backgroundColor = .clear
+        v.coordinator = coordinator
+        v.targetKey = target.targetKey
+        v.target = target
+        v.priority = priority
+        return v
+    }
+
+    func updateUIView(_ uiView: TargetUIView, context: Context) {
+        let newKey = target.targetKey
+        if uiView.targetKey == newKey
+            && uiView.target == target
+            && uiView.priority == priority
+            && uiView.coordinator === coordinator {
+            return
+        }
+        if uiView.targetKey != newKey {
+            uiView.coordinator?.unregisterTarget(key: uiView.targetKey, view: uiView)
+            uiView.targetKey = newKey
+        }
+        uiView.coordinator = coordinator
+        uiView.target = target
+        uiView.priority = priority
+        if uiView.window != nil {
+            coordinator.registerTarget(key: newKey, view: uiView, target: target, priority: priority)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: TargetUIView, coordinator: ()) {
+        uiView.coordinator?.unregisterTarget(key: uiView.targetKey, view: uiView)
+    }
+
+    final class TargetUIView: UIView {
+        weak var coordinator: ChatGestureCoordinator?
+        var targetKey: String = ""
+        var target: ChatLongPressTarget?
+        var priority: Int = 0
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil, let target {
+                coordinator?.registerTarget(key: targetKey, view: self, target: target, priority: priority)
+            } else {
+                coordinator?.unregisterTarget(key: targetKey, view: self)
+            }
+        }
+    }
+}
+
 /// Single UIKit gesture host mounted on the Chat `ScrollView`.
 /// Handles vertical drag detection, right-swipe-to-reply, left-swipe timestamp peek,
 /// and hold-drag-release message action overlay with ZERO blocking SwiftUI gestures on bubbles.
@@ -193,7 +318,7 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
     let onSwipeReplyChanged: (String, CGFloat) -> Void
     let onSwipeReplyEnded: (String, Bool) -> Void
     let onTimestampPeekChanged: (CGFloat) -> Void
-    let onLongPress: (String, CGRect) -> Void
+    let onLongPress: (ChatLongPressTarget, CGRect) -> Void
     let onHoldDragChanged: (CGPoint) -> Void
     let onHoldDragEnded: () -> Void
 
@@ -297,7 +422,7 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
         var onSwipeReplyChanged: (String, CGFloat) -> Void
         var onSwipeReplyEnded: (String, Bool) -> Void
         var onTimestampPeekChanged: (CGFloat) -> Void
-        var onLongPress: (String, CGRect) -> Void
+        var onLongPress: (ChatLongPressTarget, CGRect) -> Void
         var onHoldDragChanged: (CGPoint) -> Void
         var onHoldDragEnded: () -> Void
 
@@ -327,7 +452,7 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
             onSwipeReplyChanged: @escaping (String, CGFloat) -> Void,
             onSwipeReplyEnded: @escaping (String, Bool) -> Void,
             onTimestampPeekChanged: @escaping (CGFloat) -> Void,
-            onLongPress: @escaping (String, CGRect) -> Void,
+            onLongPress: @escaping (ChatLongPressTarget, CGRect) -> Void,
             onHoldDragChanged: @escaping (CGPoint) -> Void,
             onHoldDragEnded: @escaping () -> Void
         ) {
@@ -567,10 +692,10 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
             case .began:
                 guard !sv.isDragging, !sv.isDecelerating, !gc.isOverlayActive, !gc.isMultiSelectMode else { return }
                 let pt = lp.location(in: nil)
-                guard let hit = gc.hitRow(at: pt), hit.isMessageLike else { return }
+                guard let hit = gc.hitTarget(at: pt) else { return }
                 gc.isHoldOverlayActive = true
                 RokBotHaptics.longPressTrigger()
-                onLongPress(hit.entryId, hit.frame)
+                onLongPress(hit.target, hit.frame)
             case .changed:
                 if gc.isHoldOverlayActive {
                     onHoldDragChanged(lp.location(in: nil))
@@ -616,12 +741,8 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
             if gestureRecognizer === longPress {
                 guard !sv.isDragging, !sv.isDecelerating else { return false }
                 let localPt = gestureRecognizer.location(in: sv)
-                let hitView = sv.hitTest(localPt, with: nil)
-                if ChatGestureCoordinator.isInsideHorizontalMediaOrTable(from: hitView, stopAt: sv) {
-                    return false
-                }
                 let globalPt = sv.convert(localPt, to: nil)
-                return gc.hitRow(at: globalPt)?.isMessageLike == true
+                return gc.hitTarget(at: globalPt) != nil
             }
             return true
         }

@@ -14,12 +14,16 @@ import {
 import { computeNextCronRunMs } from './cron.js';
 import { finishRun, insertRun, listRuns, publishRunOutcome, publishWebhookCompletion } from './run-history.js';
 import { recoverUntrackedRuns } from './run-recovery.js';
-import type {
-  AutomationSummaryRecord,
-  AutomationTriggerFn,
-  AutomationTriggerPayloadContext,
-  AutomationTriggerType,
-  AutomationWebhookCredentialResult,
+import {
+  normalizeUnattendedPolicy,
+  type AutomationRunContext,
+  type AutomationSummaryRecord,
+  type AutomationTriggerFn,
+  type AutomationTriggerPayloadContext,
+  type AutomationTriggerType,
+  type AutomationUnattendedPolicy,
+  type AutomationWebhookCredentialResult,
+  type PluginScheduleFireHandler,
 } from './types.js';
 import {
   ensureInboundWebhookRow,
@@ -54,6 +58,8 @@ function normalizeRunTimeoutMs(timeoutMs?: number): number {
 export class AutomationScheduler {
   private timer: NodeJS.Timeout | null = null;
   private triggerFn: AutomationTriggerFn | null = null;
+  private pluginScheduleHandler: PluginScheduleFireHandler | null = null;
+  private runTimeoutCleanupFn: ((run: { runId: string; automationId: string; agentId: string }) => void) | null = null;
   private runTimeoutMs: number;
   private readonly inFlightRuns = new Map<string, Map<string, InFlightAutomationRun>>();
   private readonly latestRunIdByAutomation = new Map<string, string>();
@@ -67,12 +73,26 @@ export class AutomationScheduler {
     this.runTimeoutMs = normalizeRunTimeoutMs(opts.runTimeoutMs);
   }
 
+  getRunTimeoutMs(): number {
+    return this.runTimeoutMs;
+  }
+
   setRunTimeoutMs(timeoutMs: number): void {
     this.runTimeoutMs = normalizeRunTimeoutMs(timeoutMs);
   }
 
+  setRunTimeoutCleanupHandler(
+    fn: ((run: { runId: string; automationId: string; agentId: string }) => void) | null,
+  ): void {
+    this.runTimeoutCleanupFn = fn;
+  }
+
   setTriggerHandler(fn: AutomationTriggerFn): void {
     this.triggerFn = fn;
+  }
+
+  setPluginScheduleHandler(fn: PluginScheduleFireHandler | null): void {
+    this.pluginScheduleHandler = fn;
   }
 
   start(intervalMs = 15_000): void {
@@ -178,7 +198,7 @@ export class AutomationScheduler {
   private sweepStaleRunsInternal(now = Date.now()): { timedOutCount: number; timedOutAutomationIds: Set<string> } {
     const timedOutAutomationIds = new Set<string>();
     let timedOutCount = 0;
-    const timeoutErr = `Routine run timed out after ${Math.round(this.runTimeoutMs / 1000)}s`;
+    const timeoutErr = `run_timeout: Routine run timed out after ${Math.round(this.runTimeoutMs / 1000)}s`;
     const cutoffMs = now - this.runTimeoutMs;
 
     // 1. Sweep tracked in-memory runs past timeout.
@@ -194,6 +214,7 @@ export class AutomationScheduler {
       if (this.settleInFlightRun(run, { status: 'failed', errMsg: timeoutErr, finishedAtMs: now })) {
         timedOutCount += 1;
         timedOutAutomationIds.add(run.automationId);
+        this.runTimeoutCleanupFn?.({ runId: run.runId, automationId: run.automationId, agentId: run.agentId });
       }
     }
 
@@ -202,6 +223,7 @@ export class AutomationScheduler {
       isTracked: (id, runId) => this.isRunTrackedInMemory(id, runId),
       hasInFlight: (id) => this.hasInFlightRun(id),
       finishRun: (...args) => this.finishRun(...args),
+      onRunTimedOut: (timedOutRun) => this.runTimeoutCleanupFn?.(timedOutRun),
     }, { cutoffMs, timeoutErr, timedOutAutomationIds });
 
     return { timedOutCount, timedOutAutomationIds };
@@ -255,9 +277,68 @@ export class AutomationScheduler {
       const id = String(row.id);
       const agentId = String(row.agent_id);
       const name = String(row.name ?? 'Routine');
-      const cron = String(row.cron);
+      const triggerType = String(row.trigger_type ?? 'cron');
+      const cron = String(row.cron ?? '');
       const timeZone = row.time_zone ? String(row.time_zone) : null;
       const prompt = String(row.prompt);
+
+      if (triggerType === 'plugin') {
+        const pluginId = String(row.plugin_id ?? '').trim();
+        const isOneShot = !cron;
+        const nextRunAtMs = isOneShot ? null : computeNextCronRunMs(cron, now, timeZone);
+        const nextEnabled = isOneShot ? 0 : 1;
+        this.db.db
+          .prepare(
+            'UPDATE automations SET last_run_at_ms = ?, next_run_at_ms = ?, enabled = ?, last_status = ?, updated_at_ms = ? WHERE id = ?',
+          )
+          .run(now, nextRunAtMs, nextEnabled, this.pluginScheduleHandler ? 'running' : 'ok', now, id);
+        const runId = this.insertRun(id, agentId, 'plugin', this.pluginScheduleHandler ? 'running' : 'succeeded', now);
+        ran++;
+        if (this.pluginScheduleHandler && pluginId) {
+          let payload: Record<string, unknown> = {};
+          try {
+            if (typeof row.plugin_payload_json === 'string' && row.plugin_payload_json) {
+              const parsed = JSON.parse(row.plugin_payload_json);
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                payload = parsed as Record<string, unknown>;
+              }
+            }
+          } catch {
+            payload = {};
+          }
+          const ownerUserId = this.db.getAgentRecord(agentId)?.ownerUserId ?? '';
+          const run: InFlightAutomationRun = {
+            runId,
+            automationId: id,
+            agentId,
+            name,
+            trigger: 'plugin',
+            startedAtMs: now,
+            settled: false,
+          };
+          this.registerInFlightRun(run);
+          Promise.resolve(
+            this.pluginScheduleHandler({
+              pluginId,
+              automationId: id,
+              agentId,
+              ownerUserId,
+              name,
+              payload,
+              isOneShot,
+            }),
+          ).then(
+            () => this.settleInFlightRun(run, { status: 'succeeded' }),
+            (err) =>
+              this.settleInFlightRun(run, {
+                status: 'failed',
+                errMsg: err instanceof Error ? err.message : String(err),
+              }),
+          );
+        }
+        continue;
+      }
+
       const nextRunAtMs = computeNextCronRunMs(cron, now, timeZone);
       if (this.hasInFlightRun(id) || timedOutAutomationIds.has(id)) {
         this.db.db
@@ -285,10 +366,18 @@ export class AutomationScheduler {
           startedAtMs: now,
           settled: false,
         };
+        const runContext: AutomationRunContext = {
+          runId,
+          automationId: id,
+          automationName: name,
+          startedAtMs: now,
+          runTimeoutMs: this.runTimeoutMs,
+          unattendedPolicy: normalizeUnattendedPolicy(row.unattended_policy),
+        };
         this.registerInFlightRun(run);
         let triggerPromise: Promise<string | void>;
         try {
-          triggerPromise = Promise.resolve(this.triggerFn(agentId, prompt, id));
+          triggerPromise = Promise.resolve(this.triggerFn(agentId, prompt, id, runContext));
         } catch (err) {
           triggerPromise = Promise.reject(err);
         }
@@ -311,12 +400,12 @@ export class AutomationScheduler {
     return ran;
   }
 
-  listForAgent(agentId: string) {
-    return listAgentAutomations(this.db, agentId).map((r) => this.mapAutomation(r));
+  listForAgent(agentId: string, opts?: { includePlugin?: boolean }) {
+    return listAgentAutomations(this.db, agentId, opts).map((r) => this.mapAutomation(r));
   }
 
-  listAll(ownerUserId?: string) {
-    return listAllAutomations(this.db, ownerUserId).map((r) => this.mapAutomation(r));
+  listAll(ownerUserId?: string, opts?: { includePlugin?: boolean }) {
+    return listAllAutomations(this.db, ownerUserId, opts).map((r) => this.mapAutomation(r));
   }
 
   private ensureInboundWebhookRow(agentId: string, automationId: string, name: string): { id: string; secret: string } {
@@ -336,6 +425,7 @@ export class AutomationScheduler {
       triggerDescription?: string;
       eventTrigger?: Record<string, unknown>;
       deliveryTarget?: string;
+      unattendedPolicy?: AutomationUnattendedPolicy;
       prompt: string;
       enabled?: boolean;
     },
@@ -360,6 +450,7 @@ export class AutomationScheduler {
       triggerDescription?: string;
       eventTrigger?: Record<string, unknown>;
       deliveryTarget?: string;
+      unattendedPolicy?: AutomationUnattendedPolicy;
       prompt?: string;
       enabled?: boolean;
     },
@@ -374,10 +465,28 @@ export class AutomationScheduler {
   }
 
   deleteAutomation(agentId: string, automationId: string): boolean {
+    let runningIds: string[] = [];
+    try {
+      const rows = this.db.db
+        .prepare("SELECT id FROM automation_runs WHERE automation_id = ? AND status = 'running'")
+        .all(automationId) as Array<{ id: string }>;
+      runningIds = rows.map((r) => String(r.id));
+    } catch {
+      runningIds = [];
+    }
+    const bucket = this.inFlightRuns.get(automationId);
+    if (bucket) {
+      for (const runId of bucket.keys()) {
+        if (!runningIds.includes(runId)) runningIds.push(runId);
+      }
+    }
     if (deleteAutomation(this.db, agentId, automationId)) {
       this.inFlightRuns.delete(automationId);
       this.latestRunIdByAutomation.delete(automationId);
       this.pendingLatestOutcome.delete(automationId);
+      for (const runId of runningIds) {
+        this.runTimeoutCleanupFn?.({ runId, automationId, agentId });
+      }
       this.bus.publish('automations', { agentId, automationId, deleted: true }, { agentId });
       return true;
     }
@@ -449,19 +558,30 @@ export class AutomationScheduler {
         startedAtMs: now,
         settled: false,
       };
+      const runContext: AutomationRunContext = {
+        runId,
+        automationId,
+        automationName: auto.name,
+        startedAtMs: now,
+        runTimeoutMs: this.runTimeoutMs,
+        unattendedPolicy: normalizeUnattendedPolicy(auto.unattendedPolicy),
+      };
       this.registerInFlightRun(run);
       let triggerPromise: Promise<string | void>;
       try {
-        triggerPromise = Promise.resolve(this.triggerFn(agentId, effectivePrompt, automationId));
+        triggerPromise = Promise.resolve(this.triggerFn(agentId, effectivePrompt, automationId, runContext));
       } catch (err) {
         triggerPromise = Promise.reject(err);
       }
       // Prevent unhandled rejections if the underlying trigger rejects after a timeout settles the race.
       triggerPromise.catch(() => {});
       let timeoutHandle: NodeJS.Timeout | null = null;
+      let timedOut = false;
+      const timeoutErr = `run_timeout: Routine run timed out after ${Math.round(this.runTimeoutMs / 1000)}s`;
       const timeoutPromise = new Promise<never>((_, reject) => {
         timeoutHandle = setTimeout(() => {
-          reject(new Error(`Routine run timed out after ${Math.round(this.runTimeoutMs / 1000)}s`));
+          timedOut = true;
+          reject(new Error(timeoutErr));
         }, this.runTimeoutMs);
         timeoutHandle.unref?.();
       });
@@ -476,6 +596,9 @@ export class AutomationScheduler {
           status: 'failed',
           errMsg: err instanceof Error ? err.message : String(err),
         });
+        if (timedOut) {
+          this.runTimeoutCleanupFn?.({ runId, automationId, agentId });
+        }
         throw err;
       } finally {
         if (timeoutHandle) clearTimeout(timeoutHandle);

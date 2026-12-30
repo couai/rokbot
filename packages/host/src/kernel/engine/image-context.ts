@@ -45,6 +45,10 @@ export function deferContextImages(
   return source;
 }
 
+export function getDeferredContextImages(message: ChatMessage): readonly ContextImageReference[] | undefined {
+  return deferredImages.get(message)?.refs;
+}
+
 /** A source key can be computed without rereading an unchanged attachment. */
 export function imageSourceIdentity(message: ChatMessage): string | undefined {
   const pending = deferredImages.get(message);
@@ -723,7 +727,7 @@ function findCurrentTurnImageBoundary(messages: ChatMessage[]): {
   let currentUserTurnStart = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
-    if (msg?.role === 'user' && !msg.content.startsWith(TOOL_SCREENSHOT_OBSERVATION_PREFIX)) {
+    if (msg?.role === 'user' && !msg.turnContinuation && !msg.content.startsWith(TOOL_SCREENSHOT_OBSERVATION_PREFIX)) {
       currentUserTurnStart = i;
       break;
     }
@@ -731,7 +735,7 @@ function findCurrentTurnImageBoundary(messages: ChatMessage[]): {
   if (currentUserTurnStart !== -1) {
     while (currentUserTurnStart > 0) {
       const prev = messages[currentUserTurnStart - 1];
-      if (prev?.role === 'user' && !prev.content.startsWith(TOOL_SCREENSHOT_OBSERVATION_PREFIX)) {
+      if (prev?.role === 'user' && !prev.turnContinuation && !prev.content.startsWith(TOOL_SCREENSHOT_OBSERVATION_PREFIX)) {
         currentUserTurnStart -= 1;
       } else {
         break;

@@ -206,6 +206,7 @@ export interface ResolvedTtsRequestParams {
   targetEndpoint: string;
   headers: Record<string, string>;
   signal: AbortSignal;
+  isStream: boolean;
   isFish: boolean;
   isElevenLabs: boolean;
   isVolcengine: boolean;
@@ -220,6 +221,31 @@ export interface ResolvedTtsRequestParams {
   defaultFishRefFallback: string | null;
   defaultOpenRouterVoiceFallback: string | null;
   makeBody: (format: TtsStreamFormat, bodyOpts?: TtsBodyOptions) => string;
+  resolveRequest: (format: TtsStreamFormat) => { url: string; headers: Record<string, string> };
+}
+
+async function resolveOAuthWithSignal(
+  resolver: ExternalOAuthResolver,
+  accountId: string,
+  signal: AbortSignal,
+) {
+  if (signal.aborted) {
+    throw signal.reason ?? new Error('Request aborted');
+  }
+  const oauthPromise = Promise.resolve(resolver(accountId));
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      oauthPromise,
+      new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(signal.reason ?? new Error('Request aborted'));
+        signal.addEventListener('abort', onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+    oauthPromise.catch(() => {});
+  }
 }
 
 export async function resolveTtsRequestParams(
@@ -228,6 +254,7 @@ export async function resolveTtsRequestParams(
     text: string;
     voice?: string;
     speed?: number;
+    stream?: boolean;
     signal?: AbortSignal;
     fetchImpl?: FetchLike;
     resolveOAuthToken?: ExternalOAuthResolver;
@@ -239,11 +266,16 @@ export async function resolveTtsRequestParams(
     return { ok: false, error: 'TTS endpoint is not configured' };
   }
   if (!opts.text?.trim()) {
-    return { ok: false, error: 'TTS text is empty' };
+    return { ok: false, status: 400, error: 'TTS text is empty' };
   }
   if (opts.signal?.aborted) {
     return { ok: false, error: 'Request aborted' };
   }
+
+  const timeoutMs =
+    typeof cfg.tts?.timeoutMs === 'number' && cfg.tts.timeoutMs >= 1000 ? cfg.tts.timeoutMs : 30_000;
+  const timeoutSig = AbortSignal.timeout(timeoutMs);
+  const signal = opts.signal ? AbortSignal.any([timeoutSig, opts.signal]) : timeoutSig;
 
   const fetchFn: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
   let apiKey = opts.dataDir
@@ -258,7 +290,7 @@ export async function resolveTtsRequestParams(
       return { ok: false, error: 'OAuth token resolver unavailable' };
     }
     try {
-      const resolved = await resolver(cfg.tts.oauthAccountId);
+      const resolved = await resolveOAuthWithSignal(resolver, cfg.tts.oauthAccountId, signal);
       apiKey = resolved.token;
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'OAuth token resolution failed' };
@@ -278,10 +310,6 @@ export async function resolveTtsRequestParams(
       : typeof cfg.tts?.speed === 'number' && Number.isFinite(cfg.tts.speed)
         ? Math.round(Math.max(0.5, Math.min(2.0, cfg.tts.speed)) * 100) / 100
         : 1.0;
-  const timeoutMs =
-    typeof cfg.tts?.timeoutMs === 'number' && cfg.tts.timeoutMs >= 1000 ? cfg.tts.timeoutMs : 30_000;
-  const timeoutSig = AbortSignal.timeout(timeoutMs);
-  const signal = opts.signal ? AbortSignal.any([timeoutSig, opts.signal]) : timeoutSig;
 
   const desc = getMediaProviderDescriptor(target.provider) ?? getMediaProviderDescriptor('openai')!;
   const isOpenRouterTts = desc.id === 'openrouter' || /openrouter\.ai/i.test(endpoint);
@@ -429,6 +457,34 @@ export async function resolveTtsRequestParams(
     });
   };
 
+  const isStream = Boolean(opts.stream);
+  const resolveRequest = (format: TtsStreamFormat): { url: string; headers: Record<string, string> } => {
+    if (isElevenLabs && isStream) {
+      let baseUrl = targetEndpoint;
+      try {
+        const parsed = new URL(targetEndpoint);
+        if (!/\/stream\/?$/i.test(parsed.pathname)) {
+          parsed.pathname = `${parsed.pathname.replace(/\/+$/, '')}/stream`;
+        }
+        parsed.searchParams.set('output_format', format === 'pcm' ? 'pcm_24000' : 'mp3_44100_128');
+        baseUrl = parsed.toString();
+      } catch {
+        const clean = targetEndpoint.replace(/\/+$/, '');
+        const withStream = /\/stream$/i.test(clean) ? clean : `${clean}/stream`;
+        const sep = withStream.includes('?') ? '&' : '?';
+        baseUrl = `${withStream}${sep}output_format=${format === 'pcm' ? 'pcm_24000' : 'mp3_44100_128'}`;
+      }
+      return {
+        url: baseUrl,
+        headers: {
+          ...headers,
+          Accept: format === 'pcm' ? 'audio/pcm' : 'audio/mpeg',
+        },
+      };
+    }
+    return { url: targetEndpoint, headers };
+  };
+
   return {
     ok: true,
     params: {
@@ -436,6 +492,7 @@ export async function resolveTtsRequestParams(
       targetEndpoint,
       headers,
       signal,
+      isStream,
       isFish,
       isElevenLabs,
       isVolcengine,
@@ -450,6 +507,7 @@ export async function resolveTtsRequestParams(
       defaultFishRefFallback,
       defaultOpenRouterVoiceFallback,
       makeBody,
+      resolveRequest,
     },
   };
 }
@@ -459,14 +517,15 @@ async function fetchTtsWith429Retry(
   format: TtsStreamFormat,
   bodyOpts?: TtsBodyOptions,
 ): Promise<Response> {
+  const reqTarget = params.resolveRequest(format);
   let resp: Response | null = null;
   for (let attempt = 0; attempt <= TTS_RATE_LIMIT_RETRY_DELAYS_MS.length; attempt += 1) {
     resp = await fetchWithTransientRetry(
       params.fetchFn,
-      params.targetEndpoint,
+      reqTarget.url,
       {
         method: 'POST',
-        headers: params.headers,
+        headers: reqTarget.headers,
         body: params.makeBody(format, bodyOpts),
         signal: params.signal,
       },

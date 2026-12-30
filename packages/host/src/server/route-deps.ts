@@ -5,6 +5,7 @@ import type { ComposioGatewayManager } from '../connectors/composio.js';
 import type { ConnectorsManager } from '../connectors/manager.js';
 import type { OAuthPkceManager } from '../connectors/oauth.js';
 import type { EventBus } from '../events/bus.js';
+import type { AcpAgentRegistry } from '../kernel/acp/registry.js';
 import type { CuaRelay } from '../kernel/cua-relay.js';
 import type { AgentKernel } from '../kernel/kernel.js';
 import type { MagpiePluginHost } from '../kernel/magpie-plugin-host.js';
@@ -33,6 +34,7 @@ export interface AdminDeps {
   bus: EventBus;
   router: ModelRouter;
   kernel?: AgentKernel;
+  acpRegistry?: AcpAgentRegistry;
   modelOAuth?: ModelOAuthManager;
   oauthQuota?: OAuthQuotaService;
   providerPlugins?: ProviderPluginManager;

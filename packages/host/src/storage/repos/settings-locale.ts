@@ -3,7 +3,7 @@ import path from 'node:path';
 import { NOTIFICATION_SOUND_IDS, normalizeLocaleCode, type HostSettings, type LocalToolPermission, type ModelRoutingConfig, type NotificationSound, type SupportedLocale } from '@rokbot/protocol';
 import { badRequest, forbidden } from '../../util/http.js';
 import type { UserRole } from '../db-types.js';
-import { DEFAULT_HOST_SETTINGS, USER_SCOPED_SETTING_KEYS, normalizeExecutionMode, isLocalToolPermission, isValidMachinePermissionKey, sanitizeLocalToolPermissionMap, normalizeSidebarSections, normalizeCollapsedSectionIds, normalizeAvatarStyle, safeJsonParse } from '../db-helpers.js';
+import { DEFAULT_HOST_SETTINGS, USER_SCOPED_SETTING_KEYS, isLocalToolPermission, isValidMachinePermissionKey, sanitizeLocalToolPermissionMap, normalizeSidebarSections, normalizeCollapsedSectionIds, normalizeAvatarStyle, safeJsonParse } from '../db-helpers.js';
 import type { BoundOperation, SqliteStore, JsonScopes } from './context.js';
 import type { getUserById, getFirstAdminUser, listDevices } from './users-devices-quotas.js';
 
@@ -44,9 +44,6 @@ export function getHostSettings(self: SettingsStore, userId: string): HostSettin
     blockInstructions: Array.isArray(rawAuto?.blockInstructions) ? rawAuto.blockInstructions.map(String) : [],
   };
   merged.highRiskCommandApprovalEnabled = globalSettings.highRiskCommandApprovalEnabled !== false;
-  const resolvedGlobalExecMode = normalizeExecutionMode(globalSettings.executionMode);
-  merged.executionMode = resolvedGlobalExecMode ?? 'adaptive';
-  merged.dualBrainFrontdesk = false;
   if (!Array.isArray(merged.pinnedAgentIds)) {
     merged.pinnedAgentIds = [];
   }
@@ -83,6 +80,8 @@ export function getHostSettings(self: SettingsStore, userId: string): HostSettin
     }
   }
   delete (merged as Record<string, unknown>).localToolPermissionMachineId;
+  delete (merged as Record<string, unknown>).executionMode;
+  delete (merged as Record<string, unknown>).dualBrainFrontdesk;
   return merged;
 }
 
@@ -112,7 +111,14 @@ export function setHostSettings(self: SettingsStore, userId: string, role: UserR
   const targetMachineId = rawMachineId;
 
   for (const [k, v] of Object.entries(patch)) {
-    if (v === undefined || k === 'localToolPermissionMachineId') continue;
+    if (
+      v === undefined ||
+      k === 'localToolPermissionMachineId' ||
+      k === 'executionMode' ||
+      k === 'dualBrainFrontdesk'
+    ) {
+      continue;
+    }
     if (USER_SCOPED_SETTING_KEYS.has(k)) {
       if (k === 'sidebarSections') {
         userSettings[k] = normalizeSidebarSections(v, { strictLength: true });
@@ -147,30 +153,6 @@ export function setHostSettings(self: SettingsStore, userId: string, role: UserR
     } else if (role === 'admin') {
       if (k === 'highRiskCommandApprovalEnabled' && typeof v !== 'boolean') {
         throw badRequest('highRiskCommandApprovalEnabled must be a boolean');
-      }
-      if (k === 'executionMode') {
-        const nm = normalizeExecutionMode(v);
-        if (!nm) {
-          throw badRequest('executionMode must be one of: adaptive, single');
-        }
-        globalSettings.executionMode = nm;
-        globalSettings.dualBrainFrontdesk = false;
-        globalDirty = true;
-        fields.push('executionMode', 'dualBrainFrontdesk');
-        continue;
-      }
-      if (k === 'dualBrainFrontdesk') {
-        if (typeof v !== 'boolean') {
-          throw badRequest('dualBrainFrontdesk must be a boolean');
-        }
-        globalSettings.dualBrainFrontdesk = false;
-        if (!('executionMode' in patch)) {
-          globalSettings.executionMode = 'adaptive';
-          fields.push('executionMode');
-        }
-        globalDirty = true;
-        fields.push('dualBrainFrontdesk');
-        continue;
       }
       if (k === 'localToolPermission') {
         if (!isLocalToolPermission(v)) {

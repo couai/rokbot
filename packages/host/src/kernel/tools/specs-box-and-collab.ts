@@ -388,7 +388,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'DispatchWorkerTask',
     description:
-      'Delegate in parallel. Background by default (required on Frontdesk, reply briefly then stop). Completion wakes you. Fork shares context. Worktree isolates files. Approvals bubble by default.',
+      'Delegate in parallel. Background by default (reply briefly then stop). Completion wakes you. Fork shares context. Worktree isolates files. Approvals bubble by default.',
     parameters: {
       type: 'object',
       properties: {
@@ -423,7 +423,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
       properties: {
         subagentId: { type: 'string', description: 'Optional worker ID; defaults to the latest sticky worker.' },
         message: { type: 'string', description: 'Follow-up instruction for the worker.' },
-        awaitResult: { type: 'boolean', description: 'Ignored in Dual-Brain Frontdesk mode (always asynchronous).' },
+        awaitResult: { type: 'boolean', description: 'When true, wait for steered worker completion instead of returning early.' },
         timeoutMs: { type: 'number' },
         bubbleApprovals: {
           type: 'boolean',
@@ -823,6 +823,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
         glob: { type: 'string' },
         caseInsensitive: { type: 'boolean' },
         contextLines: { type: 'number' },
+        filesOnly: { type: 'boolean', description: 'Return matching file paths only.' },
         maxResults: { type: 'number' },
       },
       required: ['pattern'],
@@ -1008,6 +1009,99 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
         sendToChat: { type: 'boolean' },
         caption: { type: 'string' },
       },
+    },
+  },
+  // First-class Kernel ACP tools (Issue #634 Phase 1)
+  {
+    name: 'acp_list_agents',
+    description: 'List enabled external ACP (Agent Client Protocol) agent profiles configured on this Host and built-in presets.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    name: 'acp_run',
+    description: 'Run a prompt on an external ACP coding agent (e.g. Claude Code, Codex, Gemini CLI, OpenCode, Antigravity) inside a scoped workspace.',
+    parameters: {
+      type: 'object',
+      properties: {
+        profileId: { type: 'string', description: 'Enabled ACP agent profile ID from acp_list_agents.' },
+        prompt: { type: 'string', description: 'Task prompt to send to the ACP agent.' },
+        cwd: { type: 'string', description: 'Optional working directory (must satisfy profile allowedCwds).' },
+        mode: { type: 'string', description: 'Optional ACP session mode ID override.' },
+        model: { type: 'string', description: 'Optional ACP model ID override.' },
+        timeoutMs: { type: 'number', description: 'Optional timeout in milliseconds (default 600000).' },
+        background: { type: 'boolean', description: 'When true, return immediately while the ACP run executes in background.' },
+        sessionId: { type: 'string', description: 'Optional existing ACP sessionId to resume via session/load.' },
+        images: { type: 'array', items: { type: 'string' }, description: 'Optional image file paths (inside workspace or attachments) to send as ACP image blocks.' },
+        resourceLinks: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['uri'],
+            properties: {
+              uri: { type: 'string' },
+              name: { type: 'string' },
+              mimeType: { type: 'string' },
+            },
+          },
+          description: 'Optional resource_link blocks forwarded to the ACP agent.',
+        },
+      },
+      required: ['profileId', 'prompt'],
+    },
+  },
+  {
+    name: 'acp_send',
+    description: 'Send a follow-up prompt to an existing ACP run/session owned by this Bot.',
+    parameters: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'Existing ACP run ID from acp_run.' },
+        prompt: { type: 'string', description: 'Follow-up prompt to send.' },
+        mode: { type: 'string', description: 'Optional ACP session mode ID override.' },
+        model: { type: 'string', description: 'Optional ACP model ID override.' },
+        timeoutMs: { type: 'number', description: 'Optional timeout in milliseconds (default 600000).' },
+        images: { type: 'array', items: { type: 'string' }, description: 'Optional image file paths (inside workspace or attachments) to send as ACP image blocks.' },
+        resourceLinks: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['uri'],
+            properties: {
+              uri: { type: 'string' },
+              name: { type: 'string' },
+              mimeType: { type: 'string' },
+            },
+          },
+          description: 'Optional resource_link blocks forwarded to the ACP agent.',
+        },
+      },
+      required: ['runId', 'prompt'],
+    },
+  },
+  {
+    name: 'acp_status',
+    description: 'Inspect status, streamed result, plan, tool calls, and token usage for one or recent ACP runs.',
+    parameters: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'Optional single ACP run ID.' },
+        limit: { type: 'number', description: 'Optional max recent runs to return (default 15, max 50).' },
+      },
+    },
+  },
+  {
+    name: 'acp_cancel',
+    description: 'Cancel a running external ACP agent run.',
+    parameters: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'ACP run ID to cancel.' },
+        reason: { type: 'string', description: 'Optional cancellation reason.' },
+      },
+      required: ['runId'],
     },
   },
 ];

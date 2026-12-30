@@ -1,7 +1,9 @@
 import path from 'node:path';
-import type { ExecutionMode, ScenarioKey, TolerantTranscriptEntry } from '@rokbot/protocol';
+import type { ScenarioKey, TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { BoxManager } from '../box/client.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
+import { isInternalPeerEntry } from '../storage/db-helpers.js';
+import { extractSendMessageRelayText } from '../storage/repos/transcript.js';
 import { uuid } from '../util/ids.js';
 import { overflowSummaryMessage } from './compaction.js';
 import { planContextImages } from './engine/image-context.js';
@@ -14,11 +16,8 @@ import {
   estimateChatMessagesSize,
   formatDeferredToolCatalog,
   formatGoalRuntimeSection,
-  FRONTDESK_ON_DEMAND_TOOLS,
-  FRONTDESK_SLIM_TOOLS,
   pairToolResults,
   partitionDeferredTools,
-  sessionToolOrder,
   WORKSPACE_ON_DEMAND,
   type DeferredPartitionOptions,
   type HistoricalToolResult,
@@ -96,8 +95,6 @@ interface ChatHistoryDeps {
   tools: ToolRunner;
   planMode: PlanModeManager;
   workingState: WorkingStateProjector;
-  isDualBrainFrontdeskEnabled: (userId: string, agentId?: string) => boolean;
-  resolveAgentExecutionMode: (userId: string, agentId: string) => ExecutionMode;
   getSentPrefixState: (key: string) => SentPrefixState | null;
   resolvePromptBoxEnv: ResolvePromptBoxEnv;
   turnAttachments: TurnAttachments;
@@ -235,29 +232,6 @@ export class ChatHistory {
     return false;
   }
 
-  resolveDualBrainFrontdeskTools(
-    allPermittedTools: ToolSpec[],
-    activatedSet: ReadonlySet<string>,
-    deferredCatalog: ReadonlyArray<{ name: string; summary: string }>,
-  ): {
-    offeredTools: ToolSpec[];
-    offeredToolNames: Set<string>;
-    onDemandCatalog: Array<{ name: string; summary: string }>;
-  } {
-    const base: ToolSpec[] = [];
-    const onDemand = new Map<string, ToolSpec>();
-    for (const tool of allPermittedTools) {
-      if (FRONTDESK_SLIM_TOOLS.has(tool.name)) base.push(tool);
-      else if (FRONTDESK_ON_DEMAND_TOOLS.has(tool.name)) onDemand.set(tool.name, tool);
-    }
-    const offeredToolNames = new Set([...base.map(t => t.name), ...onDemand.keys()]);
-    const offeredTools = sessionToolOrder(base, activatedSet, onDemand);
-    const onDemandCatalog = deferredCatalog.filter(
-      (e) => FRONTDESK_ON_DEMAND_TOOLS.has(e.name) && !activatedSet.has(e.name),
-    );
-    return { offeredTools, offeredToolNames, onDemandCatalog };
-  }
-
   getEffectiveActivatedTools(convId: string, speakerId?: string): Set<string> {
     const key = this.activatedToolsKey(convId, speakerId);
     this.hydrateActivatedDeferredTools(convId, speakerId);
@@ -296,7 +270,6 @@ export class ChatHistory {
       enabled: !voiceCallMode && process.env.ROKBOT_DEFERRED_TOOLS !== '0',
       hideHeavyTools,
       managedShell: boxMode === 'host',
-      executionMode: this.deps.resolveAgentExecutionMode(userId, convId),
       isGroup: speaker.isGroup || speaker.id !== convId,
       // Mounted memory remains directly readable even with automatic learning off.
       memoryEnabled: process.env.ROKBOT_HOST_MEMORY_MOUNTS === '1' || this.deps.db.isAgentMemoryLearnEnabled(speaker.id),
@@ -371,10 +344,7 @@ export class ChatHistory {
       activatedSet,
       this.getDeferredPartitionOptions(agentId, agent),
     );
-    const dualBrainEnabled = this.deps.isDualBrainFrontdeskEnabled(agent.ownerUserId, agentId) && !agent.isGroup;
-    const tools = dualBrainEnabled
-      ? this.resolveDualBrainFrontdeskTools(allTools, activatedSet, partitioned.deferredCatalog).offeredTools
-      : partitioned.activeTools;
+    const tools = partitioned.activeTools;
     return {
       messages: stripEphemeralReasoningForPrefixCache(warmMessages),
       tools,
@@ -396,13 +366,6 @@ export class ChatHistory {
     ) {
       return false;
     }
-    const conversation = this.deps.db.getAgentRecord(conversationAgentId) ?? speaker;
-    const effectiveUserId = opts?.userId ?? speaker.ownerUserId;
-    const parentDualBrainFrontdesk =
-      this.deps.isDualBrainFrontdeskEnabled(effectiveUserId, conversationAgentId) &&
-      !conversation.isGroup &&
-      !opts?.isOnboarding;
-    if (parentDualBrainFrontdesk) return false;
     const modelCfg = this.deps.db.getModelConfigRow().config;
     const validProfiles = new Map(modelCfg.profiles.map((p) => [p.id, p]));
     const baseProfileId = modelCfg.botRoutes?.[speaker.id]?.profileId ?? modelCfg.defaultRoute?.profileId;
@@ -470,12 +433,6 @@ export class ChatHistory {
           disableCallUser: !effectiveProactiveCallEnabled,
         })
       : null;
-    const dualBrainFrontdesk =
-      this.deps.isDualBrainFrontdeskEnabled(effectiveUserId, conversationAgentId) &&
-      !conversation.isGroup &&
-      !opts?.voiceCallMode &&
-      !opts?.isOnboarding &&
-      opts?.role !== 'automation';
     const activeVisionCandidate = this.deps.router.resolveCandidates(speaker.id, effectiveScenario)[0];
     const allPermittedForPrompt = this.deps.tools.getToolsForAgent(speaker.id, {
       conversationAgentId,
@@ -492,26 +449,14 @@ export class ChatHistory {
       activatedForPrompt,
       this.getDeferredPartitionOptions(conversationAgentId, speaker, opts?.voiceCallMode, effectiveUserId),
     );
-    const frontdeskForPrompt = dualBrainFrontdesk
-      ? this.resolveDualBrainFrontdeskTools(
-          allPermittedForPrompt,
-          activatedForPrompt,
-          partitionedForPrompt.deferredCatalog,
-        )
-      : null;
     // Static replay allowlist (independent of ToolSearch's per-turn deferred expansion) so the
     // historical prefix never rewrites mid-conversation and KV Cache prefixes stay stable.
-    // Dual-brain frontdesk reuses the static offeredToolNames (SLIM ∪ ON_DEMAND ∩ permitted).
-    const allowedHistoricalToolNames = new Set(
-      dualBrainFrontdesk
-        ? [...frontdeskForPrompt!.offeredToolNames]
-        : [
-            ...allPermittedForPrompt.map((t) => t.name),
-            // Demo-only built-ins are hidden from real-provider tool specs but stay replayable in
-            // single-brain/demo test flows.
-            ...DEMO_ONLY_TOOL_NAMES,
-          ],
-    );
+    const allowedHistoricalToolNames = new Set([
+      ...allPermittedForPrompt.map((t) => t.name),
+      // Demo-only built-ins are hidden from real-provider tool specs but stay replayable in
+      // demo test flows.
+      ...DEMO_ONLY_TOOL_NAMES,
+    ]);
     const promptBoxEnv = this.deps.resolvePromptBoxEnv(
       conversation.isGroup && speaker.id !== conversationAgentId ? speaker.id : conversationAgentId,
       effectiveUserId,
@@ -524,7 +469,6 @@ export class ChatHistory {
       userId: effectiveUserId,
       isGroup: conversation.isGroup,
       voiceCallMode: opts?.voiceCallMode,
-      dualBrainFrontdesk,
       proactiveCallEnabled: effectiveProactiveCallEnabled,
       sessionCallEnabled: effectiveSessionCallEnabled,
       scenario: effectiveScenario,
@@ -533,7 +477,7 @@ export class ChatHistory {
       syncedAttachments: opts?.syncedAttachments,
       extraRuntimeSections: this.buildExtraRuntimeSections(
         conversationAgentId,
-        frontdeskForPrompt ? frontdeskForPrompt.onDemandCatalog : partitionedForPrompt.deferredCatalog,
+        partitionedForPrompt.deferredCatalog,
         { voiceCallMode: opts?.voiceCallMode, speaker, externalMemorySection: opts?.externalMemorySection },
       ),
     });
@@ -837,7 +781,7 @@ export class ChatHistory {
     if (skipAgedImages) {
       for (let idx = slice.length - 1; idx >= 0; idx--) {
         const cand = slice[idx] as Record<string, unknown>;
-        if (cand.branched) continue;
+        if (cand.branched || isInternalPeerEntry(slice[idx])) continue;
         if (cand.kind === 'message' && (cand.role === 'user' || cand.fromAgent)) {
           if (recentUserIndices.size < 4) recentUserIndices.add(idx);
           const hasAtt =
@@ -861,7 +805,14 @@ export class ChatHistory {
     let pendingTimestampMs: number | undefined;
     let pendingSkipImageLoad = false;
     type PendingCall = { call: ToolCall; result: HistoricalToolResult; order: number };
+    type PendingWorkerDelivery = {
+      author?: { id?: string; name?: string };
+      text: string;
+      timestampMs?: unknown;
+      requestId?: string;
+    };
     let pendingToolCalls: PendingCall[] = [];
+    let pendingToolCallDeliveries: PendingWorkerDelivery[] = [];
     let pendingToolBatch: string | undefined;
     let pendingToolTimestampMs: number | undefined;
     let pendingToolRequestId: string | undefined;
@@ -920,6 +871,8 @@ export class ChatHistory {
       }
     };
     let lastAssistantHasDegradedToolNote = false;
+    // Share one cumulative excerpt budget (bytes + rich-doc scan cap) chronologically across assembled history
+    const sharedExcerptBudget = { bytes: 48 * 1024, docReads: 16 };
 
     // An incoming post starts a turn even when nobody has spoken as a human
     // yet. Keep the speaker's own prose byte-identical to the live tool loop.
@@ -962,7 +915,7 @@ export class ChatHistory {
           conversationAgentId,
           textWithTs,
           pendingRefs,
-          { skipImageLoad: pendingSkipImageLoad, deferImageReads: opts?.deferImageReads },
+          { skipImageLoad: pendingSkipImageLoad, deferImageReads: opts?.deferImageReads, excerptBudget: sharedExcerptBudget },
         ),
       );
       recordTimeAnchor(pendingTimestampMs);
@@ -1043,7 +996,21 @@ export class ChatHistory {
         lastAssistantHasDegradedToolNote = false;
         lastAssistantRequestId = undefined;
       }
+      const queuedDeliveries = pendingToolCallDeliveries;
+      pendingToolCallDeliveries = [];
+      for (const delivery of queuedDeliveries) {
+        appendPost(delivery.author, delivery.text, delivery.timestampMs, delivery.requestId);
+      }
     };
+
+    const toolRequestIds = new Set<string>();
+    for (const row of slice) {
+      if ((row as { branched?: boolean }).branched) continue;
+      if (row.kind === 'tool-call' || row.kind === 'tool-result') {
+        const reqId = (row as { requestId?: unknown }).requestId;
+        if (typeof reqId === 'string' && reqId) toolRequestIds.add(reqId);
+      }
+    }
 
     for (let i = 0; i < slice.length; i++) {
       const e = slice[i]!;
@@ -1058,7 +1025,14 @@ export class ChatHistory {
         // Sequential execution can interleave result rows with later calls from
         // the same assistant message. Keep that original group and model order.
         const batch = opts?.voiceCallMode ? undefined : tc.toolBatchId;
-        if (pendingToolBatch !== batch) flushToolCalls();
+        const tcReqId =
+          typeof (e as { requestId?: unknown }).requestId === 'string' &&
+          (e as { requestId: string }).requestId
+            ? (e as { requestId: string }).requestId
+            : undefined;
+        if (pendingToolBatch !== batch || (pendingToolRequestId && tcReqId && pendingToolRequestId !== tcReqId)) {
+          flushToolCalls();
+        }
         const result = toolResults.get(e);
         if (tc.toolCallId && tc.name && result) {
           pendingToolBatch = batch;
@@ -1066,9 +1040,6 @@ export class ChatHistory {
           if (pendingToolTimestampMs === undefined && typeof tcTs === 'number' && tcTs > 0) {
             pendingToolTimestampMs = tcTs;
           }
-          const tcReqId = typeof (e as { requestId?: unknown }).requestId === 'string'
-            ? (e as { requestId: string }).requestId
-            : undefined;
           if (!pendingToolRequestId && tcReqId) pendingToolRequestId = tcReqId;
           pendingToolCalls.push({
             result, order: tc.toolBatchIndex ?? 0,
@@ -1087,6 +1058,148 @@ export class ChatHistory {
         if (!pendingToolBatch && pendingToolCalls.some(c => c.result.entry === e)) {
           flushToolCalls();
         }
+        continue;
+      }
+
+      if (e.kind === 'send-message') {
+        flushPending();
+        if (typeof e.id === 'string' && e.id.startsWith('err-')) {
+          flushToolCalls();
+          continue;
+        }
+        const sm = e as {
+          author?: { id?: string; name?: string };
+          voice_memo?: boolean;
+          requestId?: unknown;
+          message?: {
+            type?: string;
+            content?: string;
+            text?: string;
+            widget?: Record<string, unknown>;
+            form?: Record<string, unknown>;
+            attachments?: Array<{ kind?: string; transcript?: string; mimeType?: string; fileName?: string; file_name?: string }>;
+          };
+          respondedValue?: unknown;
+          formResolution?: Record<string, unknown> | null;
+          widgetDismissed?: boolean;
+        };
+        if (sm.message?.type === 'widget' || sm.message?.type === 'user-form') {
+          flushToolCalls();
+          const card =
+            sm.message.type === 'widget'
+              ? (sm.message.widget ?? (sm.message as Record<string, unknown>))
+              : (sm.message.form ?? (sm.message as Record<string, unknown>));
+          const assistantCardText = formatCardAssistantPrompt(card);
+          const prevMsg = msgs[msgs.length - 1];
+          if (prevMsg && prevMsg.role === 'assistant' && (!prevMsg.toolCalls || prevMsg.toolCalls.length === 0)) {
+            appendAssistantProse(prevMsg, assistantCardText);
+          } else {
+            msgs.push({ role: 'assistant', content: assistantCardText });
+          }
+          if (!sm.widgetDismissed && sm.respondedValue !== null && sm.respondedValue !== undefined) {
+            msgs.push({ role: 'user', content: formatWidgetSelectionPrompt(card, sm.respondedValue) });
+            lastAssistantHasDegradedToolNote = false;
+          } else if (sm.formResolution && sm.formResolution.status === 'submitted') {
+            const rawVals = sm.formResolution.values ?? sm.formResolution;
+            const vals =
+              rawVals && typeof rawVals === 'object' && !Array.isArray(rawVals)
+                ? (rawVals as Record<string, unknown>)
+                : { value: rawVals };
+            msgs.push({ role: 'user', content: formatFormSubmissionPrompt(card, vals) });
+            lastAssistantHasDegradedToolNote = false;
+          } else if (sm.widgetDismissed || sm.formResolution?.status === 'dismissed') {
+            msgs.push({ role: 'user', content: '[User dismissed selection card]' });
+            lastAssistantHasDegradedToolNote = false;
+          }
+          continue;
+        }
+        const txt = sm.message?.content ?? sm.message?.text;
+        const isPeerGroupPost = Boolean(conversation.isGroup && sm.author?.id && sm.author.id !== speaker.id);
+        const smReqId = typeof sm.requestId === 'string' && sm.requestId ? sm.requestId : undefined;
+        let resolvedTxt = '';
+        let isWorkerDelivery = false;
+        if (isPeerGroupPost) {
+          resolvedTxt = extractSendMessageRelayText(sm);
+        } else if (typeof txt === 'string' && txt.trim()) {
+          resolvedTxt = txt;
+        } else if (Array.isArray(sm.message?.attachments)) {
+          const validAtts = sm.message.attachments.filter((a) => {
+            if (!a || typeof a !== 'object' || Array.isArray(a)) return false;
+            const rec = a as Record<string, unknown>;
+            return [
+              'fileName',
+              'file_name',
+              'name',
+              'path',
+              'filePath',
+              'file_path',
+              'uri',
+              'url',
+              'imageUrl',
+              'image_url',
+              'dataUrl',
+              'audioUrl',
+              'videoUrl',
+              'transcript',
+            ].some(
+              (field) => typeof rec[field] === 'string' && (rec[field] as string).trim().length > 0,
+            );
+          });
+          const voiceTranscripts = validAtts
+            .filter((a): a is { transcript: string } => typeof a.transcript === 'string' && a.transcript.trim().length > 0)
+            .map((a) => a.transcript.trim());
+          if (voiceTranscripts.length > 0) {
+            resolvedTxt = `[Voice note]: ${voiceTranscripts.join(' ')}`;
+          } else if (
+            validAtts.length > 0 &&
+            Boolean(smReqId) &&
+            !toolRequestIds.has(smReqId!) &&
+            (!conversation.isGroup || (sm.author?.id === speaker.id && smReqId!.startsWith('sub-')))
+          ) {
+            // Preserve unrepresented worker-delivered artifacts in parent/group speaker history while suppressing parent tool duplicates and ordinary self-media.
+            isWorkerDelivery = true;
+            resolvedTxt = validAtts
+              .map((a) => {
+                const kind = typeof a.kind === 'string' && a.kind.trim() ? a.kind.trim() : 'file';
+                const fn =
+                  (typeof a.fileName === 'string' && a.fileName.trim()) ||
+                  (typeof a.file_name === 'string' && a.file_name.trim()) ||
+                  '';
+                return fn ? `[Delivered ${kind}: ${fn}]` : `[Delivered ${kind}]`;
+              })
+              .join(' ');
+          }
+        }
+        const cleanedTxt = resolvedTxt ? stripThinkTagBlocks(resolvedTxt) : '';
+        if (!cleanedTxt.trim()) {
+          // Skip flushing pending tool calls on ignorable captionless self-media so multi-file tool batches match live execution.
+          continue;
+        }
+        const replyToId =
+          conversation.isGroup &&
+          !(typeof e.id === 'string' && e.id.startsWith('status-')) &&
+          typeof (sm as { replyTo?: unknown }).replyTo === 'string' &&
+          (sm as { replyTo: string }).replyTo.trim()
+            ? (sm as { replyTo: string }).replyTo.trim()
+            : '';
+        const replyContext = replyToId
+          ? formatReplyToContext(this.deps.db, conversationAgentId, replyToId, {
+              entryById,
+              currentEntryId: e.id,
+            })
+          : '';
+        const formatted = replyContext ? `${cleanedTxt}\n\n${replyContext}` : cleanedTxt;
+        if (isWorkerDelivery && pendingToolCalls.length > 0) {
+          pendingToolCallDeliveries.push({
+            author: sm.author,
+            text: formatted,
+            timestampMs: (e as { timestampMs?: unknown }).timestampMs,
+            requestId: smReqId,
+          });
+          continue;
+        }
+        flushToolCalls();
+        appendPost(sm.author, formatted, (e as { timestampMs?: unknown }).timestampMs, smReqId);
         continue;
       }
 
@@ -1160,6 +1273,7 @@ export class ChatHistory {
       }
 
       if (e.kind === 'message') {
+        if (isInternalPeerEntry(e)) continue;
         const m = e as {
           role: 'user' | 'assistant' | 'system';
           content: string;
@@ -1233,7 +1347,7 @@ export class ChatHistory {
               conversationAgentId,
               msgText,
               combinedRefs,
-              { skipImageLoad: skipImgLoad, deferImageReads: opts?.deferImageReads },
+              { skipImageLoad: skipImgLoad, deferImageReads: opts?.deferImageReads, excerptBudget: sharedExcerptBudget },
             ),
           );
           recordTimeAnchor(entryTsMs);
@@ -1249,87 +1363,7 @@ export class ChatHistory {
         continue;
       }
 
-      if (e.kind === 'send-message') {
-        flushPending();
-        if (typeof e.id === 'string' && e.id.startsWith('err-')) continue;
-        const sm = e as {
-          author?: { id?: string; name?: string };
-          voice_memo?: boolean;
-          message?: {
-            type?: string;
-            content?: string;
-            text?: string;
-            widget?: Record<string, unknown>;
-            form?: Record<string, unknown>;
-            attachments?: Array<{ kind?: string; transcript?: string; mimeType?: string }>;
-          };
-          respondedValue?: unknown;
-          formResolution?: Record<string, unknown> | null;
-          widgetDismissed?: boolean;
-        };
-        if (sm.message?.type === 'widget' || sm.message?.type === 'user-form') {
-          const card =
-            sm.message.type === 'widget'
-              ? (sm.message.widget ?? (sm.message as Record<string, unknown>))
-              : (sm.message.form ?? (sm.message as Record<string, unknown>));
-          const assistantCardText = formatCardAssistantPrompt(card);
-          const prevMsg = msgs[msgs.length - 1];
-          if (prevMsg && prevMsg.role === 'assistant' && (!prevMsg.toolCalls || prevMsg.toolCalls.length === 0)) {
-            appendAssistantProse(prevMsg, assistantCardText);
-          } else {
-            msgs.push({ role: 'assistant', content: assistantCardText });
-          }
-          if (!sm.widgetDismissed && sm.respondedValue !== null && sm.respondedValue !== undefined) {
-            msgs.push({ role: 'user', content: formatWidgetSelectionPrompt(card, sm.respondedValue) });
-            lastAssistantHasDegradedToolNote = false;
-          } else if (sm.formResolution && sm.formResolution.status === 'submitted') {
-            const rawVals = sm.formResolution.values ?? sm.formResolution;
-            const vals =
-              rawVals && typeof rawVals === 'object' && !Array.isArray(rawVals)
-                ? (rawVals as Record<string, unknown>)
-                : { value: rawVals };
-            msgs.push({ role: 'user', content: formatFormSubmissionPrompt(card, vals) });
-            lastAssistantHasDegradedToolNote = false;
-          } else if (sm.widgetDismissed || sm.formResolution?.status === 'dismissed') {
-            msgs.push({ role: 'user', content: '[User dismissed selection card]' });
-            lastAssistantHasDegradedToolNote = false;
-          }
-          continue;
-        }
-        const txt = sm.message?.content ?? sm.message?.text;
-        const voiceTranscripts = Array.isArray(sm.message?.attachments)
-          ? sm.message.attachments
-              .filter((a) => typeof a?.transcript === 'string' && a.transcript.trim().length > 0)
-              .map((a) => a.transcript!.trim())
-          : [];
-        const resolvedTxt = txt?.trim()
-          ? txt
-          : voiceTranscripts.length > 0
-            ? `[Voice note]: ${voiceTranscripts.join(' ')}`
-            : '';
-        const cleanedTxt = resolvedTxt ? stripThinkTagBlocks(resolvedTxt) : '';
-        if (cleanedTxt.trim()) {
-          const replyToId =
-            conversation.isGroup &&
-            !(typeof e.id === 'string' && e.id.startsWith('status-')) &&
-            typeof (sm as { replyTo?: unknown }).replyTo === 'string' &&
-            (sm as { replyTo: string }).replyTo.trim()
-              ? (sm as { replyTo: string }).replyTo.trim()
-              : '';
-          const replyContext = replyToId
-            ? formatReplyToContext(this.deps.db, conversationAgentId, replyToId, {
-                entryById,
-                currentEntryId: e.id,
-              })
-            : '';
-          const formatted = replyContext ? `${cleanedTxt}\n\n${replyContext}` : cleanedTxt;
-          const smReqId = typeof (sm as { requestId?: unknown }).requestId === 'string'
-            ? (sm as { requestId: string }).requestId
-            : undefined;
-          appendPost(sm.author, formatted, (e as { timestampMs?: unknown }).timestampMs, smReqId);
-        }
-        continue;
-      }
+      // captionless send-message handled above before flushToolCalls
 
       if (e.kind === 'voice-call') {
         flushPending();

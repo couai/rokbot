@@ -27,12 +27,6 @@ export type RunningInterjectionKind =
   | 'UNRELATED_CHAT'
   | 'NEW_TASK';
 
-export type TurnDispatchLane =
-  | 'DIRECT_CHAT'
-  | 'FAST_READ'
-  | 'WORKER_EXEC'
-  | 'CONTINUE_WORKER';
-
 export type VoiceScreenIntent =
   | 'FRESH_SCREEN_QA'
   | 'SCREEN_HISTORY_QA'
@@ -63,21 +57,6 @@ const UNRELATED_CHAT_EN_RE =
 const TASK_REFERENCE_HINT_RE =
   /(?:任务|刚才|上面|那个|这个|报错|错误|日志|代码|文件|测试|语音|tts|接口|命令|部署|构建|编译|截图|窗口|浏览器|git|pr|bug|error|log|file|test|build|deploy|fix|change|instead|skip|cancel|stop|also|wait|actually|另外|顺便|顺带|改成|换成|别|不要|记得|加一个|加上|顺手)/i;
 
-const CONTINUE_WORKER_ZH_RE =
-  /(?:继续|接着|顺便|顺带|再改|再跑|再测|刚刚那个|刚才那个|上一个|前面那个|同一|顺手|改一下|补一个|加上|修一下|提交|推送|合并|看看结果)/i;
-
-const CONTINUE_WORKER_EN_RE =
-  /\b(?:continue|keep going|also fix|also add|follow up|that task|the previous|same branch|same file|commit it|push it|merge it|re-?run|retry)\b/i;
-
-const WORKER_EXEC_HINT_RE =
-  /(?:写代码|改代码|重构|修复|排查|调试|运行测试|跑测试|编译|构建|部署|打包|安装|卸载|执行命令|终端|脚本|创建文件|编辑文件|修改文件|打开应用|点击|截屏|操作桌面|操作电脑|控制电脑|浏览器自动化|登录网站|填写表单|拉取|提交|推送|开\s*pr|仓库|代码库|版本|发布说明|更新内容|更新日志|提交记录|帖子|论坛|主页|账号|反重力|\bagy\b|会话记录|在做什么任务|在跑什么|登录态|ego-browser|小红书|linux\.?do|飞书|钉钉|企业微信|发邮件|发个邮件|查邮件|发消息到|日历|github\s*issue|jira|notion|slack|linear|mcp|连接器|connector|coding.?workbench|工作流|workflow|squash|merge|refactor|debug|implement|patch|edit file|write file|run tests?|build|deploy|compile|ssh|docker|curl|git\s+|changelog|release notes|commits?|tags?|click|screenshot|desktop|browser automation|multi-step|benchmark|延迟测试|测一下|测下)/i;
-
-const FAST_READ_HINT_RE =
-  /(?:查一下|搜一下|搜索|看看天气|最新新闻|查文档|读一下|总结一下网页|打开链接|回忆|记忆里|笔记里|待办|日程|任务列表|有哪些|是什么时候|多少|what is|search for|look up|check my notes|recall|list tasks|weather|latest news|read this url|summarize this link)/i;
-
-const SIMPLE_DIRECT_CHAT_RE =
-  /^(?:你好|嗨|嘿|哈喽|早|晚安|谢谢|辛苦了|好的|收到|嗯嗯|明白了|懂了|哈哈+|哇|赞|厉害|hi|hello|hey|thanks|thank you|ok|okay|got it|cool|nice|great)[！!？?。.~～\s]*$/i;
-
 const VOICE_SCREEN_ACTION_RE =
   /(?:帮我点|点一下|点击|打开.*(?:应用|窗口|网页|Safari|Chrome)|操作.*(?:电脑|桌面|屏幕|MBP|Mac)|修一下屏幕上|帮我填|帮我关掉|切换窗口|滚动|\b(?:click|tap|press|type into|scroll|open\s+(?:the\s+|my\s+)?(?:app|window|browser|safari|chrome)|operate|control\s+(?:my|the)\s+(?:mac|pc|computer|desktop|screen))\b)/i;
 
@@ -105,105 +84,6 @@ const CODE_WORKSPACE_DOMAIN_RE =
 
 const ADMIN_MCP_DOMAIN_RE =
   /(?:mcp|连接器|connector|oauth|插件|plugin|反重力|\bagy\b|coding.?workbench|日历|calendar|邮件|email|gmail|outlook|gdrive|google\s*(?:drive|docs|sheets|calendar)|notion|linear|slack|github|jira|confluence|asana|airtable|sqlite|飞书|钉钉|企业微信|telegram|discord|自动化|routine|webhook|权限|审批|secret|vault)/i;
-
-export const FRONTDESK_SLIM_TOOLS: ReadonlySet<string> = new Set([
-  // Core communication, voice, media & interactive UI
-  'SendToUser',
-  'ReactToMessage',
-  'SendVoiceNote',
-  'CallUser',
-  'TransferVoiceCall',
-  'TranscribeAudio',
-  'GenerateImage',
-  'GenerateVideo',
-  'render_pdf',
-  'send_file',
-  'box_send_file',
-  'render_card',
-  'emit_widget',
-  'emit_user_form',
-  // Bot-to-bot & group chat coordination
-  'ListAgents',
-  'message_agent',
-  'CreateGroupChat',
-  'ListGroupBots',
-  'ReadGroupChat',
-  'PostToGroupChat',
-  // Bot self profile
-  'UpdateProfile',
-  'UpdateAvatar',
-  // Skills (load always-on; editing/deleting on demand)
-  'load_skill',
-  // Everyday routines & proactive scheduling
-  'ListRoutines',
-  'CreateRoutine',
-  'UpdateRoutine',
-  'SetRoutineEnabled',
-  'proactive_schedule_hint',
-  // Memory, notes, documents & tracked tasks
-  'RecallMemory',
-  'UpdateMemory',
-  'ManageMemory',
-  'ListTrackedTasks',
-  'CreateTrackedTasks',
-  'UpdateTrackedTasks',
-  'ListNotes',
-  'ReadNote',
-  'WriteNote',
-  'SearchNotes',
-  'DeleteNote',
-  'ListAttachments',
-  'doc_extract_text',
-  'search_transcripts',
-  'ReadSpilledOutput',
-  // Canvas (primary read/write always-on; list/delete on demand)
-  'canvas_create',
-  'canvas_update',
-  'canvas_read',
-  // On-demand schema loader
-  'ToolSearch',
-  // Quick web lookup
-  'WebSearch',
-  'WebFetch',
-  // Dual-brain worker orchestration
-  'DispatchWorkerTask',
-  'CheckWorkerStatus',
-  'MessageWorker',
-  'CancelWorker',
-]);
-
-/**
- * Heavy orchestration and low-frequency admin tools that stay deferred by default on
- * Dual-Brain Frontdesk, discoverable via ToolSearch or surfaced automatically when active.
- */
-export const FRONTDESK_ON_DEMAND_TOOLS: ReadonlySet<string> = new Set([
-  // Heavy orchestration
-  'ManagePlan',
-  'ManageGoal',
-  'RunRalphLoop',
-  'TeamTasks',
-  'RunWorkflow',
-  'ListBackgroundJobs',
-  'ReadBackgroundJob',
-  'StopBackgroundJob',
-  // Low-frequency admin / destructive tools (keeps casual frontdesk schema lean)
-  'CreateAgent',
-  'UpdateAgent',
-  'DeleteAgent',
-  'ManageGroupMembers',
-  'UpdateSkill',
-  'DeleteSkill',
-  'ProposeSkillUpdate',
-  'DeleteRoutine',
-  'InspectRoutineSchedule',
-  'canvas_list',
-  'canvas_delete',
-  'ListPlugins',
-  'ManagePlugin',
-  'HostSystemInfo',
-  'request_connector_auth',
-  'EndVoiceCall',
-]);
 
 const WORKER_CORE_KEEP_TOOLS: ReadonlySet<string> = new Set([
   'SendToUser',
@@ -373,80 +253,38 @@ export async function classifyRunningTurnInterjection(params: {
   return { kind: 'APPEND_CONTEXT', source: 'fallback' };
 }
 
-/**
- * Decide which execution lane should handle an incoming prompt in Dual-Brain Frontdesk mode.
- */
-export async function classifyTurnDispatchLane(params: {
-  promptText: string;
-  hasRecentStickyWorker: boolean;
-  recentWorkerSummary?: string;
-  decisionProvider?: DecisionProvider | null;
-  timeoutMs?: number;
-  signal?: AbortSignal;
-}): Promise<{ lane: TurnDispatchLane; source: 'heuristic' | 'decision' | 'fallback'; latencyMs?: number }> {
-  const text = String(params.promptText ?? '').trim();
-  if (!text) return { lane: 'DIRECT_CHAT', source: 'fallback' };
-
-  if (SIMPLE_DIRECT_CHAT_RE.test(text) || isUnrelatedChatMessage(text)) {
-    return { lane: 'DIRECT_CHAT', source: 'heuristic' };
-  }
-  if (params.hasRecentStickyWorker && CONTINUE_WORKER_ZH_RE.test(text)) {
-    return { lane: 'CONTINUE_WORKER', source: 'heuristic' };
-  }
-  if (params.hasRecentStickyWorker && CONTINUE_WORKER_EN_RE.test(text)) {
-    return { lane: 'CONTINUE_WORKER', source: 'heuristic' };
-  }
-  if (WORKER_EXEC_HINT_RE.test(text)) {
-    return { lane: 'WORKER_EXEC', source: 'heuristic' };
-  }
-  if (FAST_READ_HINT_RE.test(text) && text.length <= 160) {
-    return { lane: 'FAST_READ', source: 'heuristic' };
-  }
-
-  if (!isUsableDecisionProvider(params.decisionProvider)) {
-    return { lane: 'DIRECT_CHAT', source: 'fallback' };
-  }
-
-  const candidates: TurnDispatchLane[] = params.hasRecentStickyWorker
-    ? ['DIRECT_CHAT', 'FAST_READ', 'WORKER_EXEC', 'CONTINUE_WORKER']
-    : ['DIRECT_CHAT', 'FAST_READ', 'WORKER_EXEC'];
-
+function raceWithDeadline<T>(
+  start: (remainingMs: number) => Promise<T>,
+  deadlineMs: number,
+  signal?: AbortSignal,
+): Promise<T | null> {
+  if (signal?.aborted) return Promise.resolve(null);
+  const remaining = deadlineMs - Date.now();
+  if (remaining <= 0) return Promise.resolve(null);
+  let promise: Promise<T>;
   try {
-    const res = await params.decisionProvider.decide({
-      instruction: [
-        'Choose the best execution lane for this user request. Reply with exactly ONE label:',
-        '- DIRECT_CHAT: casual conversation, explanation, writing, or opinion needing no external execution.',
-        '- FAST_READ: quick single lookup (web search, notes, memory, task list).',
-        '- WORKER_EXEC: shell/code/file edits, tests, builds, desktop/browser control, or multi-step investigation.',
-        params.hasRecentStickyWorker
-          ? '- CONTINUE_WORKER: follow-up continuing the recent worker task.'
-          : '',
-      ]
-        .filter(Boolean)
-        .join('\n'),
-      input: [
-        params.recentWorkerSummary ? `Recent worker: ${params.recentWorkerSummary.slice(0, 300)}` : '',
-        `User request: ${text.slice(0, 800)}`,
-      ]
-        .filter(Boolean)
-        .join('\n'),
-      candidates,
-      timeoutMs: clampTimeoutMs(params.timeoutMs),
-      signal: params.signal,
-    });
-    const label = res.label;
-    if (
-      label === 'DIRECT_CHAT' ||
-      label === 'FAST_READ' ||
-      label === 'WORKER_EXEC' ||
-      (label === 'CONTINUE_WORKER' && params.hasRecentStickyWorker)
-    ) {
-      return { lane: label, source: 'decision', latencyMs: res.latencyMs };
-    }
+    promise = start(remaining);
   } catch {
-    // Fail-safe fallback
+    return Promise.resolve(null);
   }
-  return { lane: 'DIRECT_CHAT', source: 'fallback' };
+  return new Promise<T | null>((resolve) => {
+    let settled = false;
+    const finish = (val: T | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(val);
+    };
+    const onAbort = () => finish(null);
+    const timer = setTimeout(() => finish(null), remaining);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => finish(signal?.aborted || Date.now() > deadlineMs ? null : val),
+      () => finish(null),
+    );
+  });
 }
 
 /**
@@ -484,7 +322,7 @@ export async function classifyVoiceScreenIntent(params: {
   if (VOICE_SCREEN_QA_RE.test(text)) {
     return { intent: 'FRESH_SCREEN_QA', source: 'heuristic' };
   }
-  if (SIMPLE_DIRECT_CHAT_RE.test(text) || isUnrelatedChatMessage(text)) {
+  if (isUnrelatedChatMessage(text)) {
     return { intent: 'NO_SCREEN', source: 'heuristic' };
   }
 
@@ -548,6 +386,7 @@ export async function classifyWorkerToolDomain(params: {
   promptText: string;
   subagentType?: string;
   decisionProvider?: DecisionProvider | null;
+  resolveDecisionProvider?: () => Promise<DecisionProvider | null>;
   timeoutMs?: number;
   signal?: AbortSignal;
 }): Promise<WorkerToolDomain> {
@@ -573,20 +412,36 @@ export async function classifyWorkerToolDomain(params: {
     return 'GENERAL';
   }
 
-  if (!isUsableDecisionProvider(params.decisionProvider)) {
-    return 'GENERAL';
-  }
-
+  const budgetMs = clampTimeoutMs(params.timeoutMs);
+  const deadlineMs = Date.now() + budgetMs;
   try {
-    const res = await params.decisionProvider.decide({
-      instruction:
-        'Classify the worker task tool domain into exactly ONE label: CODE_WORKSPACE, DESKTOP_CUA, WEB_RESEARCH, ADMIN_MCP, or GENERAL. Reply with only the label.',
-      input: text.slice(0, 800),
-      candidates: ['CODE_WORKSPACE', 'DESKTOP_CUA', 'WEB_RESEARCH', 'ADMIN_MCP', 'GENERAL'],
-      timeoutMs: clampTimeoutMs(params.timeoutMs),
-      signal: params.signal,
-    });
-    const label = res.label;
+    let decisionProvider = params.decisionProvider ?? null;
+    if (!decisionProvider && params.resolveDecisionProvider) {
+      const resolveProvider = params.resolveDecisionProvider;
+      decisionProvider = await raceWithDeadline(
+        () => resolveProvider().catch(() => null),
+        deadlineMs,
+        params.signal,
+      );
+    }
+    if (!isUsableDecisionProvider(decisionProvider) || params.signal?.aborted) {
+      return 'GENERAL';
+    }
+    const provider = decisionProvider;
+    const res = await raceWithDeadline(
+      (remainingMs) =>
+        provider.decide({
+          instruction:
+            'Classify the worker task tool domain into exactly ONE label: CODE_WORKSPACE, DESKTOP_CUA, WEB_RESEARCH, ADMIN_MCP, or GENERAL. Reply with only the label.',
+          input: text.slice(0, 800),
+          candidates: ['CODE_WORKSPACE', 'DESKTOP_CUA', 'WEB_RESEARCH', 'ADMIN_MCP', 'GENERAL'],
+          timeoutMs: remainingMs,
+          signal: params.signal,
+        }),
+      deadlineMs,
+      params.signal,
+    );
+    const label = res?.label;
     if (
       label === 'CODE_WORKSPACE' ||
       label === 'DESKTOP_CUA' ||

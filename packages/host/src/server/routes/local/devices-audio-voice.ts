@@ -1,15 +1,33 @@
-
+import { createHmac } from 'node:crypto';
 import { NOTIFICATION_SOUND_IDS, type NotificationSound } from '@rokbot/protocol';
 
 import { buildWidgetDeck } from '../../../kernel/widget-deck.js';
 import { badRequest, HttpError, notFound, readBody, readJson, sendJson } from '../../../util/http.js';
-import { uuid } from '../../../util/ids.js';
+import { newToken, uuid } from '../../../util/ids.js';
 import { generateArtisticAvatarPng } from '../../../util/png.js';
 
+import { serveStreamTicket, serveVoiceMemoStream } from '../../app/media.js';
 import { generateMediaImage, getVoiceOptions, transcribeAudio } from '../../external-services.js';
 import * as voiceModule from '../../voice.js';
-import { normalizeVoicePreference, synthesizeDemoWav } from '../../voice.js';
+import { normalizeVoicePreference, synthesizeDemoWav, synthesizeSpeechRawStreamAudio } from '../../voice.js';
 import { enforceMemberMediaQuota, type SynthesizeSpeechAudioFn, getUserNotificationSettings, type LocalRouteContext } from './helpers.js';
+
+function isValidBase64AudioString(b64: string): boolean {
+  if (b64.length === 0 || b64.length % 4 !== 0) return false;
+  let end = b64.length;
+  if (b64[end - 1] === '=') end--;
+  if (end > 0 && b64[end - 1] === '=' && b64.length - end === 1) end--;
+  if (end === 0) return false;
+  for (let i = 0; i < end; i++) {
+    const c = b64.charCodeAt(i);
+    if (
+      !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 43 || c === 47)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export async function handleLocalDevicesAudioVoiceRoutes(ctx: LocalRouteContext): Promise<boolean> {
   const { req, res, url, pathname, method, auth, deps, origin } = ctx;
@@ -189,70 +207,105 @@ export async function handleLocalDevicesAudioVoiceRoutes(ctx: LocalRouteContext)
     let filename = '';
 
     if (contentType.toLowerCase().includes('multipart/form-data')) {
-      const rawBody = await readBody(req, 26 * 1024 * 1024);
-      const webReq = new Request('http://localhost/local/audio/transcriptions', {
-        method: 'POST',
-        headers: { 'content-type': contentType },
-        body: new Uint8Array(rawBody),
-      });
-      const form = await webReq.formData();
-      const langField = form.get('language');
-      if (typeof langField === 'string' && langField.trim()) lang = langField.trim();
-      const fileField = form.get('file');
-      if (fileField instanceof Blob) {
-        audioBuf = Buffer.from(await fileField.arrayBuffer());
-        if (fileField.type) mimeType = fileField.type;
-        if ('name' in fileField && typeof (fileField as File).name === 'string' && (fileField as File).name) {
-          filename = (fileField as File).name;
+      try {
+        const rawBody = await readBody(req, 26 * 1024 * 1024);
+        const webReq = new Request('http://localhost/local/audio/transcriptions', {
+          method: 'POST',
+          headers: { 'content-type': contentType },
+          body: new Uint8Array(rawBody),
+        });
+        const form = await webReq.formData();
+        const langField = form.get('language');
+        if (typeof langField === 'string' && langField.trim()) lang = langField.trim();
+        const fileField = form.get('file');
+        if (fileField instanceof Blob) {
+          audioBuf = Buffer.from(await fileField.arrayBuffer());
+          if (fileField.type) mimeType = fileField.type;
+          if ('name' in fileField && typeof (fileField as File).name === 'string' && (fileField as File).name) {
+            filename = (fileField as File).name;
+          }
         }
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
+        sendJson(res, 400, { ok: false, error: 'Malformed multipart/form-data audio payload' });
+        return true;
       }
     } else {
-      const body = (await readJson(req, 26 * 1024 * 1024)) as Record<string, unknown>;
+      let bodyRaw: unknown = null;
+      try {
+        bodyRaw = await readJson(req, 26 * 1024 * 1024);
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
+      }
+      if (!bodyRaw || typeof bodyRaw !== 'object' || Array.isArray(bodyRaw)) {
+        sendJson(res, 400, { ok: false, error: 'Invalid JSON request body' });
+        return true;
+      }
+      const body = bodyRaw as Record<string, unknown>;
       lang = typeof body.language === 'string' && body.language.trim() ? body.language.trim() : '';
-      const b64 =
+      const rawB64 =
         typeof body.audioBase64 === 'string'
           ? body.audioBase64
           : typeof body.audio === 'string'
             ? body.audio
             : '';
-      if (b64.trim()) {
-        audioBuf = Buffer.from(b64.trim(), 'base64');
+      const dataUrlMatch = /^data:([^;,]+)(?:;[^;,]+)*;base64,/i.exec(rawB64);
+      const dataUrlMime = dataUrlMatch?.[1]?.trim();
+      const strippedB64 = (dataUrlMatch ? rawB64.slice(dataUrlMatch[0].length) : rawB64).replace(/\s+/g, '');
+      if (strippedB64) {
+        if (!isValidBase64AudioString(strippedB64)) {
+          sendJson(res, 400, { ok: false, error: 'Invalid base64 audio encoding' });
+          return true;
+        }
+        audioBuf = Buffer.from(strippedB64, 'base64');
       }
       if (typeof body.mimeType === 'string' && body.mimeType.trim()) {
         mimeType = body.mimeType.trim();
+      } else if (dataUrlMime) {
+        mimeType = dataUrlMime;
       }
       if (typeof body.filename === 'string' && body.filename.trim()) {
         filename = body.filename.trim();
       }
     }
 
-    if (audioBuf && audioBuf.length > 0) {
-      const stt = await transcribeAudio(deps.db.dataDir, {
-        audio: audioBuf,
-        mimeType,
-        filename: filename || undefined,
-        language: lang || undefined,
-        fetchImpl: deps.fetchImpl,
+    if (!audioBuf || audioBuf.length === 0) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'Audio data is required and must be valid non-empty base64 or file payload',
       });
-      if (stt) {
-        const resolvedLang = stt.language ?? (lang || undefined);
-        sendJson(res, 200, {
-          ok: true,
-          text: stt.text,
-          ...(resolvedLang ? { language: resolvedLang } : {}),
-          provider: stt.provider,
-        });
-        return true;
-      }
+      return true;
     }
 
-    if (deps.kernel?.isDemoLlmMode() || process.env.ROKBOT_ALLOW_DEMO_STT === '1') {
+    let sttError: string | undefined;
+    const stt = await transcribeAudio(deps.db.dataDir, {
+      audio: audioBuf,
+      mimeType,
+      filename: filename || undefined,
+      language: lang || undefined,
+      fetchImpl: deps.fetchImpl,
+      onError: (err) => {
+        sttError = err;
+      },
+    });
+    if (stt) {
+      const resolvedLang = stt.language ?? (lang || undefined);
+      sendJson(res, 200, {
+        ok: true,
+        text: stt.text,
+        ...(resolvedLang ? { language: resolvedLang } : {}),
+        provider: stt.provider,
+      });
+      return true;
+    }
+
+    if (!sttError && (deps.kernel?.isDemoLlmMode() || process.env.ROKBOT_ALLOW_DEMO_STT === '1')) {
       sendJson(res, 200, { text: 'Transcribed audio sample.', duration: 1.2, language: lang || 'en' });
       return true;
     }
-    sendJson(res, 503, {
+    sendJson(res, sttError ? 502 : 503, {
       ok: false,
-      error: 'Speech transcription failed or STT provider is not configured',
+      error: sttError || 'Speech transcription failed or STT provider is not configured',
     });
     return true;
   }
@@ -281,38 +334,159 @@ export async function handleLocalDevicesAudioVoiceRoutes(ctx: LocalRouteContext)
         : undefined;
     const speed = rawSpeed !== undefined ? Math.max(0.25, Math.min(4.0, rawSpeed)) : undefined;
 
-    const voiceExports = voiceModule as Record<string, unknown>;
-    const synth = typeof voiceExports['synthesizeSpeechAudio'] === 'function'
-      ? (voiceExports['synthesizeSpeechAudio'] as SynthesizeSpeechAudioFn)
-      : undefined;
-    let audioBuffer: Buffer;
-    let contentType: string;
-    if (typeof synth === 'function') {
-      const result = await synth({
+    if ((req.headers.accept ?? '').includes('application/json')) {
+      const voiceExports = voiceModule as Record<string, unknown>;
+      const synth = typeof voiceExports['synthesizeSpeechAudio'] === 'function'
+        ? (voiceExports['synthesizeSpeechAudio'] as SynthesizeSpeechAudioFn)
+        : undefined;
+      let audioBuffer: Buffer;
+      let contentType: string;
+      let ttsError: string | undefined;
+      if (typeof synth === 'function') {
+        const result = await synth({
+          text: text || ' ',
+          voice: requestedVoice,
+          speed,
+          dataDir: deps.db.dataDir,
+          fetchImpl: deps.fetchImpl,
+          onError: (err: string) => {
+            ttsError = err;
+          },
+        } as Parameters<SynthesizeSpeechAudioFn>[0]);
+        if (ttsError && result.isFallback) {
+          const status = ttsError === 'TTS text is empty' ? 400 : 502;
+          sendJson(res, status, { ok: false, error: ttsError });
+          return true;
+        }
+        audioBuffer = result.buffer;
+        contentType = result.contentType || 'audio/mpeg';
+      } else {
+        const demo = synthesizeDemoWav(text || ' ', { voiceId: requestedVoice, speed });
+        audioBuffer = demo.wav;
+        contentType = 'audio/wav';
+      }
+      sendJson(res, 200, { audio: audioBuffer.toString('base64'), mimeType: contentType });
+      return true;
+    }
+
+    const abortController = new AbortController();
+    const onResClose = () => {
+      if (!res.writableEnded) abortController.abort();
+    };
+    const onReqAborted = () => abortController.abort();
+    res.once('close', onResClose);
+    req.once('aborted', onReqAborted);
+    let headersSent = false;
+    let ttsError: string | undefined;
+    try {
+      for await (const chunk of synthesizeSpeechRawStreamAudio({
         text: text || ' ',
         voice: requestedVoice,
         speed,
+        signal: abortController.signal,
         dataDir: deps.db.dataDir,
         fetchImpl: deps.fetchImpl,
-      });
-      audioBuffer = result.buffer;
-      contentType = result.contentType || 'audio/mpeg';
-    } else {
-      const demo = synthesizeDemoWav(text || ' ', { voiceId: requestedVoice, speed });
-      audioBuffer = demo.wav;
-      contentType = 'audio/wav';
+        allowDemoFallback: false,
+        onError: (err: string) => {
+          if (!ttsError) ttsError = err;
+        },
+      })) {
+        if (abortController.signal.aborted || res.destroyed) return true;
+        if (!headersSent) {
+          headersSent = true;
+          res.writeHead(200, {
+            'Content-Type': chunk.contentType || 'audio/mpeg',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+        }
+        const ok = res.write(chunk.data);
+        if (!ok && !abortController.signal.aborted && !res.destroyed) {
+          await new Promise<void>((resolve) => {
+            const finish = () => {
+              res.removeListener('drain', finish);
+              res.removeListener('close', finish);
+              res.removeListener('error', finish);
+              abortController.signal.removeEventListener('abort', finish);
+              resolve();
+            };
+            res.once('drain', finish);
+            res.once('close', finish);
+            res.once('error', finish);
+            abortController.signal.addEventListener('abort', finish, { once: true });
+          });
+        }
+      }
+      if (!headersSent && !abortController.signal.aborted && !res.destroyed) {
+        if (ttsError && ttsError !== 'TTS provider is unavailable') {
+          const status = ttsError === 'TTS text is empty' ? 400 : 502;
+          sendJson(res, status, { ok: false, error: ttsError });
+          return true;
+        }
+        const demo = synthesizeDemoWav(text || ' ', { voiceId: requestedVoice, speed });
+        res.writeHead(200, {
+          'Content-Type': 'audio/wav',
+          'Content-Length': demo.wav.length,
+          'Cache-Control': 'no-store',
+        });
+        res.end(demo.wav);
+        return true;
+      }
+      if (!res.destroyed && !res.writableEnded) {
+        res.end();
+      }
+    } catch (err) {
+      if (!headersSent && !res.destroyed && !res.writableEnded) {
+        sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      } else if (!res.destroyed) {
+        res.destroy();
+      }
+    } finally {
+      res.removeListener('close', onResClose);
+      req.removeListener('aborted', onReqAborted);
     }
+    return true;
+  }
 
-    if ((req.headers.accept ?? '').includes('application/json')) {
-      sendJson(res, 200, { audio: audioBuffer.toString('base64'), mimeType: contentType });
-    } else {
-      res.writeHead(200, {
-        'Content-Type': contentType,
-        'Content-Length': audioBuffer.length,
-        'Cache-Control': 'no-store',
-      });
-      res.end(audioBuffer);
+  if (pathname === '/local/audio/speech/stream' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'voice');
+    const body = (await readJson(req, 256 * 1024)) as Record<string, unknown>;
+    const rawText = typeof body.text === 'string' ? body.text : typeof body.input === 'string' ? body.input : '';
+    const text = rawText.trim();
+    const agentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : undefined;
+    if (agentId) {
+      deps.auth.assertAgentAccess(auth, agentId);
     }
+    const agentVoice = agentId ? deps.db.getAgentRecord(agentId)?.voice : undefined;
+    const requestedVoice =
+      typeof body.voice === 'string' && body.voice.trim()
+        ? body.voice.trim()
+        : typeof body.voiceId === 'string' && body.voiceId.trim()
+          ? body.voiceId.trim()
+          : typeof agentVoice?.voiceId === 'string' && agentVoice.voiceId.trim()
+            ? agentVoice.voiceId.trim()
+            : undefined;
+    const rawSpeed = typeof body.speed === 'number' && Number.isFinite(body.speed)
+      ? body.speed
+      : typeof agentVoice?.speed === 'number' && Number.isFinite(agentVoice.speed)
+        ? agentVoice.speed
+        : undefined;
+    const speed = rawSpeed !== undefined ? Math.max(0.25, Math.min(4.0, rawSpeed)) : undefined;
+    const result = deps.voice.createSpeechStream({
+      text: text || ' ',
+      voice: requestedVoice,
+      speed,
+    });
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  if (
+    (pathname === '/local/audio/speech/stream' || pathname === '/local/voice/replay/stream') &&
+    (method === 'GET' || method === 'HEAD')
+  ) {
+    const ticket = url.searchParams.get('ticket') ?? '';
+    await serveStreamTicket(req, res, deps.voice, ticket);
     return true;
   }
 
@@ -406,6 +580,62 @@ export async function handleLocalDevicesAudioVoiceRoutes(ctx: LocalRouteContext)
       callId: typeof body.callId === 'string' ? body.callId : undefined,
     });
     sendJson(res, 200, replay);
+    return true;
+  }
+
+  if (pathname === '/local/voice/replay/stream' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'voice');
+    const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+    const agentId = String(body.agentId ?? '');
+    deps.auth.assertAgentAccess(auth, agentId);
+    const speaker = body.speaker === 'user' ? 'user' : 'assistant';
+    const text = String(body.text ?? '');
+    const result = deps.voice.createReplayStream({
+      agentId,
+      speaker,
+      text,
+      voice: body.voice,
+    });
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  if (pathname === '/local/voice/memo/ticket' && method === 'POST') {
+    const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+    const agentId = typeof body.agentId === 'string' ? body.agentId.trim() : '';
+    const entryId = typeof body.entryId === 'string' ? body.entryId.trim() : '';
+    if (!agentId || !entryId) {
+      throw badRequest('agentId and entryId are required');
+    }
+    deps.auth.assertAgentAccess(auth, agentId);
+    const hasLive = Boolean(deps.kernel.tools.getLiveVoiceMemoStream(agentId, entryId));
+    const hasEntry = Boolean(deps.db.getTranscriptEntry(agentId, entryId));
+    if (!hasLive && !hasEntry) {
+      throw notFound('voice memo not found');
+    }
+    let secret = deps.db.getJsonScope<{ key?: string }>('audio_ticket_secret', {}).key;
+    if (!secret) {
+      secret = newToken();
+      deps.db.setJsonScope('audio_ticket_secret', { key: secret });
+    }
+    const exp = String(Date.now() + 5 * 60 * 1000);
+    const ticket = createHmac('sha256', secret).update(`memo|${agentId}|${entryId}|${exp}`).digest('hex');
+    const streamUrl = `/local/voice/memo/stream?agentId=${encodeURIComponent(agentId)}&entryId=${encodeURIComponent(entryId)}&exp=${exp}&ticket=${encodeURIComponent(ticket)}`;
+    sendJson(res, 200, { ok: true, ticket, exp: Number(exp), streamUrl });
+    return true;
+  }
+
+  if (pathname === '/local/voice/memo/stream' && (method === 'GET' || method === 'HEAD')) {
+    const agentId = url.searchParams.get('agentId') ?? '';
+    const entryId = url.searchParams.get('entryId') ?? '';
+    deps.auth.assertAgentAccess(auth, agentId);
+    await serveVoiceMemoStream(req, res, {
+      agentId,
+      entryId,
+      kernel: deps.kernel,
+      db: deps.db,
+      attachments: deps.attachments,
+    });
     return true;
   }
 

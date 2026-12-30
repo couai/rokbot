@@ -105,6 +105,10 @@ export interface StreamRequest {
   retryBudget?: 'interactive' | 'background';
   /** Optional callback invoked once as soon as the first tool call begins streaming. */
   onToolCallStart?: (name?: string) => void;
+  /** Optional callback invoked before sleeping on a transient retry backoff. */
+  onRetryDelay?: (info: { attempt: number; delayMs: number; status: number | null }) => void;
+  /** Optional callback invoked when a transient retry backoff finishes, aborts, or settles. */
+  onRetrySettled?: () => void;
 }
 
 export interface Usage {

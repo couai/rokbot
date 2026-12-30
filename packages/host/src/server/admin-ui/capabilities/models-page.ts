@@ -821,27 +821,6 @@ export const ADMIN_UI_CAP_MODELS_PAGE_JS = `
         '<div class="scenario-grid" style="margin-bottom:18px">' + scenariosHtml + '</div>' +
 
         (function () {
-          var ts = state.tenantSettings || {};
-          var execMode = ts.executionMode === 'single' ? 'single' : 'adaptive';
-          var envForced = Boolean(ts.dualBrainFrontdeskEnvForced);
-          return (
-            '<div class="card-flush" style="margin-bottom:16px" id="dualBrainFrontdeskCard">' +
-            '<div class="row" style="padding:14px 18px;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center">' +
-            '<div style="flex:1;min-width:240px"><strong style="font-size:14px">' + esc(t('默认执行模式', 'Default Execution Mode')) + '</strong>' +
-            (envForced ? ' <span class="badge">' + esc(t('环境变量强制覆盖', 'Forced by env')) + '</span>' : '') +
-            '<div style="font-size:12px;color:var(--text-muted);margin-top:2px">' + esc(t('自适应模式（推荐）：日常短任务零额外开销直出，重活期间支持并发 Fork 与长命令自动后台升格，冷窗期零费用微压缩。也可按单个 Bot 在详情页单独覆盖。', 'Adaptive mode (recommended): zero extra token tax on everyday short tasks, parallel Fork and auto-background shell promotion when busy, and zero-LLM cold-window micro-compaction. Individual bots can override this in Bot Detail.')) + '</div></div>' +
-            '<div class="row" style="gap:10px;align-items:center">' +
-            '<select id="executionModeSelect" class="select" data-select-compact="1" style="min-width:210px"' + (envForced ? ' disabled' : '') + '>' +
-            '<option value="adaptive"' + (execMode === 'adaptive' ? ' selected' : '') + '>' + esc(t('自适应模式（推荐）', 'Adaptive (Recommended)')) + '</option>' +
-            '<option value="single"' + (execMode === 'single' ? ' selected' : '') + '>' + esc(t('单脑模式（串行单循环）', 'Single-Brain (Strict Serial)')) + '</option>' +
-            '</select>' +
-            '</div>' +
-            '</div>' +
-            '</div>'
-          );
-        })() +
-
-        (function () {
           var pr = state.promptsResp || { locale: 'en', prompts: [] };
           var pLocale = pr.locale === 'zh' ? 'zh' : 'en';
           var pList = Array.isArray(pr.prompts) ? pr.prompts : [];

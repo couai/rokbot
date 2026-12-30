@@ -11,7 +11,7 @@ import {
   writeReportFiles,
 } from './report.js';
 import { compareHosts, runHostBenchmark } from './runner.js';
-import type { BenchSuite, BenchTier, ExecutionModeOpt, JudgeConfig } from './types.js';
+import type { BenchSuite, BenchTier, JudgeConfig } from './types.js';
 
 function resolveHostPkgDir(): string {
   let cur = path.dirname(fileURLToPath(import.meta.url));
@@ -59,13 +59,10 @@ function printUsage(): void {
       '',
       'Run options:',
       '  --target <ref|WORKTREE|url>  Target Host (default: WORKTREE)',
-      '  --mode adaptive|single       Execution mode (default: adaptive)',
       '',
       'Compare options:',
       '  --base <ref|WORKTREE|url>    Baseline Host (default: HEAD)',
       '  --head <ref|WORKTREE|url>    Candidate Host (default: WORKTREE)',
-      '  --base-mode adaptive|single  Baseline execution mode (default: adaptive)',
-      '  --head-mode adaptive|single  Candidate execution mode (default: adaptive)',
       '',
       'Tier 2 live model & judge options:',
       '  --model-config <file.json>   Path to ModelRoutingConfig JSON',
@@ -111,10 +108,6 @@ function parseTier(raw?: string): BenchTier {
 
 function parseSuite(raw?: string): BenchSuite {
   return raw === 'full' ? 'full' : 'core';
-}
-
-function parseMode(raw?: string): ExecutionModeOpt {
-  return raw === 'single' ? 'single' : 'adaptive';
 }
 
 async function main(): Promise<void> {
@@ -167,12 +160,10 @@ async function main(): Promise<void> {
 
   if (sub === 'run') {
     const target = getStr(flags, 'target') ?? 'WORKTREE';
-    const mode = parseMode(getStr(flags, 'mode'));
     const report = await runHostBenchmark({
       target,
       tier,
       suite,
-      mode,
       runs,
       filter,
       modelConfig,
@@ -184,7 +175,7 @@ async function main(): Promise<void> {
     const md = renderSingleMarkdown(report);
     const saved = writeReportFiles(
       DEFAULT_RESULTS_DIR,
-      `run-${target}-${mode}-${tier}${profileSlug}`,
+      `run-${target}-${tier}${profileSlug}`,
       report,
       md,
       saveBaseline,
@@ -200,8 +191,6 @@ async function main(): Promise<void> {
   if (sub === 'compare') {
     const base = getStr(flags, 'base') ?? 'HEAD';
     const head = getStr(flags, 'head') ?? 'WORKTREE';
-    const baseMode = parseMode(getStr(flags, 'base-mode'));
-    const headMode = parseMode(getStr(flags, 'head-mode'));
 
     let judgeConfig: JudgeConfig | undefined;
     if (flags.has('judge') && tier === 'live' && modelConfig) {
@@ -228,8 +217,6 @@ async function main(): Promise<void> {
     const report = await compareHosts({
       base,
       head,
-      baseMode,
-      headMode,
       tier,
       suite,
       runs,

@@ -3,6 +3,7 @@ import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { HostDatabase } from '../storage/db.js';
 import { conflict, HttpError } from '../util/http.js';
 import { sha256Hex, uuid } from '../util/ids.js';
+import type { AutomationRunContext } from './scheduler/types.js';
 import type { PendingWorkLedger } from './turn-continuity.js';
 
 export interface SendPromptInput {
@@ -16,6 +17,7 @@ export interface SendPromptInput {
   directAddressedAcceptance?: boolean;
   recordHabit?: boolean;
   role?: 'parent' | 'automation' | 'generalPurpose' | 'computerUse' | 'browserUse';
+  automationRun?: AutomationRunContext;
   /** Clear the sending client's draft on first admission only. */
   clearDraft?: boolean;
 }

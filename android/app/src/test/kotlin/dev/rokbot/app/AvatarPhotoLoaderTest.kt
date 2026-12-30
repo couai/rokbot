@@ -179,4 +179,25 @@ class AvatarPhotoLoaderTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `centerCropToSquarePng downsamples oversized raw images cleanly and rejects corrupt bytes`() = runTest {
+        val large = Bitmap.createBitmap(2400, 1800, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(12, 160, 110))
+        }
+        val baos = java.io.ByteArrayOutputStream()
+        assertTrue(large.compress(Bitmap.CompressFormat.JPEG, 90, baos))
+        large.recycle()
+
+        val result = AvatarPhotoLoader.centerCropToSquarePng(baos.toByteArray(), outputSidePx = 256)
+        assertTrue("Expected downsampled center-crop to succeed: ${result.exceptionOrNull()}", result.isSuccess)
+        val (b64, preview) = result.getOrThrow()
+        assertTrue(b64.isNotEmpty())
+        assertEquals(256, preview.width)
+        assertEquals(256, preview.height)
+        preview.recycle()
+
+        val corrupt = AvatarPhotoLoader.centerCropToSquarePng("not-an-image".toByteArray(), outputSidePx = 256)
+        assertTrue(corrupt.exceptionOrNull() is PhotoDecodeError.Unreadable)
+    }
 }

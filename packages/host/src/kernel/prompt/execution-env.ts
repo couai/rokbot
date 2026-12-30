@@ -25,8 +25,8 @@ export const CODING_GUIDANCE = {
 function adaptHostCodingGuidance(base: string, env: ExecutionPromptEnv, zh: boolean): string {
   const allows = (name: string) => permitsBuiltin(env, name);
   const hints: string[] = [];
-  if (allows('box_read_files')) hints.push(zh ? '用 `box_read_files` 按相对路径一次批量读取多个文件（源码、测试或配置）。'
-    : 'Read known paths directly. Batch source and relevant tests—or any multi-file read—in one `box_read_files` (relative paths).');
+  if (allows('box_read_files')) hints.push(zh ? '用 `box_read_files` 按相对路径或 `*/?` glob 一次批量读取多个文件（源码、测试或配置，上限 10 个）。'
+    : 'Read known paths directly. Batch source and relevant tests—or any multi-file read (including `*/?` globs)—in one `box_read_files` (relative paths).');
   if (allows('box_grep')) hints.push(zh ? '日志、大文件即使路径已知也先用 `box_grep`。'
     : 'Use `box_grep` first for logs or large files, even at known paths.');
   const searches = ['box_grep', 'box_glob'].filter(allows);
@@ -40,15 +40,25 @@ function adaptHostCodingGuidance(base: string, env: ExecutionPromptEnv, zh: bool
     : 'Group edits in one `box_apply_edits`, even within one file.');
   if (allows('box_edit_file')) hints.push(zh ? '单处用 `box_edit_file`。' : 'Use `box_edit_file` for one edit.');
   if (WORKSPACE_EDIT_TOOLS.some(allows)) {
-    hints.push(zh ? '勿重复读取已确认的改动。简述结果，按需贴代码。'
-      : 'Skip redundant rereads. Summarize edits unless asked for code.');
+    hints.push(
+      zh
+        ? '修改前一次读清完整上下文与调用方，保持改动聚焦最小且风格一致，保留无关注释与文档字符串；跨模块修改核对类型、导入、异步竞态、资源清理与边界/异常路径，先在本地充分验证再收尾，勿重复读取已确认的改动，简述结果并按需贴代码。'
+        : 'Read full surrounding blocks and call sites before editing so changes apply cleanly in one pass. ' +
+          'Keep edits minimal, focused, and idiomatically typed while preserving unrelated comments and docstrings; ' +
+          'reconcile imports, shared helpers, state invariants, cancellation, concurrency, streaming protocols, and resource cleanup across affected files before concluding. ' +
+          'Verify boundary, empty, malformed, oversized, binary, encoding, and error fallback paths with focused tests after your final edit rather than stopping after a partial pass or repeating stale reads. ' +
+          'Skip redundant rereads. Summarize edits unless asked for code.',
+    );
   }
   const heading = zh ? '## 7. 代码修改' : '## 7. Code changes';
   if (allows('box_exec')) {
     hints.push(zh ? '命令用 `box_exec`。' : 'Run via `box_exec`.');
   } else if (!allows('await_shell')) {
-    hints.push(zh ? '宿主机 shell 已禁用，勿查找或委派命令。静态核验，除非限定精确输出，需说明未运行的测试。'
-      : 'Host shell disabled. No shell lookup or delegation. Inspect tests. Disclose unrun tests unless exact output is required.');
+    const applyEditsNote = allows('box_apply_edits')
+      ? (zh ? '（`box_apply_edits` 已校验落盘）' : ' (box_apply_edits verifies writes cleanly on disk)')
+      : '';
+    hints.push(zh ? `宿主机 shell 已禁用，勿查找或委派命令。edits 返回 \`ok\` 确认${applyEditsNote}，无需重读；除非限定精确输出，需说明未运行的测试。`
+      : `Host shell disabled. No shell lookup or delegation. Inspect tests. Edits return compact ok confirmation${applyEditsNote}; skip post-edit rereads. Disclose unrun tests unless exact output is required.`);
     // Replace only the bundled paragraph suggesting cloning and running tests.
     const stock = CODING_GUIDANCE[zh ? 'zh' : 'en'];
     const rule = zh ? '遵守权限，用户要求时才提交或开 PR。' : 'Respect permissions. Commit or open PRs only on request.';

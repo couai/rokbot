@@ -2,7 +2,6 @@ import path from 'node:path';
 import { getDecryptedEnvForAgent } from '../../storage/vault.js';
 import type { BackgroundJobManager } from '../engine/background-jobs.js';
 import { CORE_ALWAYS_ON_TOOLS, isCoreWorkspaceTool, searchDeferredTools } from '../engine/deferred-tools.js';
-import { FRONTDESK_ON_DEMAND_TOOLS, FRONTDESK_SLIM_TOOLS } from '../engine/frontdesk-triage.js';
 import { DEFAULT_GOAL_MAX_ROUNDS, HARD_GOAL_MAX_ROUNDS, type GoalMode } from '../engine/goal-driver.js';
 import { HybridMemoryEngine } from '../engine/memory-engine.js';
 import { evaluateMemoryWrite } from '../engine/memory-guard.js';
@@ -380,16 +379,13 @@ export async function execMemoryPlanTool(
     const allPermitted = runner.getToolsForAgent(agentId, {
       conversationAgentId: convId, userId, modelSupportsVision: opts?.modelSupportsVision, proactiveTurn: opts?.proactiveTurn,
     });
-    const searchable = allPermitted.filter(t =>
-      !opts?.excludedTools?.has(t.name) &&
-      (!opts?.frontdeskOnly || FRONTDESK_SLIM_TOOLS.has(t.name) || FRONTDESK_ON_DEMAND_TOOLS.has(t.name)),
-    );
+    const searchable = allPermitted.filter(t => !opts?.excludedTools?.has(t.name));
     if (!searchable.some(t => t.name === 'ToolSearch' && (!t.source || t.source === 'builtin'))) {
       return { output: { ok: true, found: false, activated: [], tools: [], message: 'Tool discovery is disabled.' } };
     }
     const activeNames = opts?.sessionTools
       ? new Set(opts.sessionTools.map(t => t.name))
-      : new Set(opts?.frontdeskOnly ? FRONTDESK_SLIM_TOOLS : CORE_ALWAYS_ON_TOOLS);
+      : new Set(CORE_ALWAYS_ON_TOOLS);
     if (!opts?.sessionTools) {
       for (const name of hooks.getActivatedDeferredToolsFn?.(convId) ?? []) activeNames.add(name);
     }

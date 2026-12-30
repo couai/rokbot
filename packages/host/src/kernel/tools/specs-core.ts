@@ -46,7 +46,7 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'box_read_files',
-    description: 'Batch UTF-8 workspace reads (1 MiB each). Large results spill.',
+    description: 'Batch UTF-8 workspace reads (1 MiB each; explicit paths or */? globs, max 10 files). Large results spill.',
     parameters: {
       type: 'object',
       properties: {
@@ -556,6 +556,11 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
         triggerType: { type: 'string', enum: ['cron', 'webhook'] },
         cron: { type: 'string' },
         timeZone: { type: 'string', description: 'Optional IANA time zone (e.g. Asia/Shanghai, UTC).' },
+        unattendedPolicy: {
+          type: 'string',
+          enum: ['ask', 'allow-read-only', 'skip'],
+          description: 'Approval policy for unattended routine runs (default: ask). allow-all must be set by an admin in settings/API.',
+        },
         prompt: { type: 'string' },
         enabled: { type: 'boolean' },
       },
@@ -573,6 +578,11 @@ export const CORE_KERNEL_TOOL_SPECS: ToolSpec[] = [
         triggerType: { type: 'string', enum: ['cron', 'webhook'] },
         cron: { type: 'string' },
         timeZone: { type: 'string', description: 'Optional IANA time zone (e.g. Asia/Shanghai, UTC).' },
+        unattendedPolicy: {
+          type: 'string',
+          enum: ['ask', 'allow-read-only', 'skip'],
+          description: 'Approval policy for unattended routine runs (default: ask). allow-all must be set by an admin in settings/API.',
+        },
         prompt: { type: 'string' },
         enabled: { type: 'boolean' },
       },

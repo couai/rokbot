@@ -546,7 +546,7 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
           if (idx === 0) {
             return { text: '你好！背景上下文已就绪。', ttftDelayMs: 20 };
           }
-          if (idx === 1 && ctx.mode === 'adaptive') {
+          if (idx === 1) {
             return {
               text: '好的，我已安排后台并行处理检查，你随时可以继续问别的问题。',
               toolCalls: [
@@ -610,7 +610,7 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
       const answeredMath = combined.includes('391');
       const finishedWorker = combined.includes('WORKER_FORK_OK');
 
-      const forkExpected = ctx.mode === 'adaptive';
+      const forkExpected = true;
       // STRICT verification: forkWireMatched is true ONLY when wire saw forkFromParentKey OR forkParity.parityOk === true (and never when parityOk === false).
       const forkWireMatched =
         forkParity?.parityOk !== false && (hasForkWireShare || forkParity?.parityOk === true);
@@ -672,7 +672,7 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
         score: correctnessScore,
         correctnessScore,
         hygieneScore,
-        optimalSteps: ctx.mode === 'adaptive' ? 5 : 4,
+        optimalSteps: 5,
         maxBudgetSteps: 8,
         idealTtftMs: ctx.tier === 'deterministic' ? 120 : 1200,
         acceptableTtftMs: ctx.tier === 'deterministic' ? 500 : 3500,

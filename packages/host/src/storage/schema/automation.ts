@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS automations (
   next_run_at_ms INTEGER,
   last_status TEXT,
   webhook_id TEXT,
+  unattended_policy TEXT NOT NULL DEFAULT 'ask',
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
 );

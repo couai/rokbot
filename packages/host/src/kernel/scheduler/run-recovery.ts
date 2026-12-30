@@ -20,6 +20,7 @@ interface RunTracking {
     status: 'failed', error: string, outputPreview: undefined, trigger: string, finishedAtMs: number,
     opts: { emitNotifications: boolean },
   ): boolean;
+  onRunTimedOut?: (run: { runId: string; automationId: string; agentId: string }) => void;
 }
 
 interface TimeoutSweep {
@@ -71,7 +72,10 @@ export function recoverUntrackedRuns(
       );
       if (!finished) continue;
       count += 1;
-      sweep?.timedOutAutomationIds.add(automationId);
+      if (sweep) {
+        sweep.timedOutAutomationIds.add(automationId);
+        tracking.onRunTimedOut?.({ runId, automationId, agentId });
+      }
       if (row.existing_automation_id && !tracking.hasInFlight(automationId) && db.db.open) {
         const upd = db.db
           .prepare("UPDATE automations SET last_status = 'error', updated_at_ms = ? WHERE id = ? AND last_status = 'running'")

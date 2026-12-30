@@ -1213,6 +1213,39 @@ public actor RokBotHTTPClient {
         return (resolved, json["exp"]?.double)
     }
 
+    public func resolveRelativeURL(_ rawPath: String) -> URL? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            return URL(string: trimmed)
+        }
+        guard let base = baseURL else { return nil }
+        return URL(string: trimmed, relativeTo: base)?.absoluteURL
+    }
+
+    public func issueVoiceMemoStreamTicket(agentId: String, entryId: String) async throws -> URL? {
+        do {
+            let json = try await sendJSON(
+                "POST",
+                path: "/local/voice/memo/ticket",
+                body: .object([
+                    "agentId": .string(agentId),
+                    "entryId": .string(entryId),
+                ]),
+                timeout: 15
+            )
+            guard let streamPath = json["streamUrl"]?.text, !streamPath.isEmpty else {
+                return nil
+            }
+            return resolveRelativeURL(streamPath)
+        } catch let err as RokBotError {
+            if case .httpStatus(let code, _) = err, code == 404 || code == 405 || code == 501 {
+                return nil
+            }
+            throw err
+        }
+    }
+
     // MARK: - Host Settings, Computer, Automations (§2.3)
 
     public func getHostSettings() async throws -> HostSettings {
@@ -3122,6 +3155,23 @@ public actor RokBotHTTPClient {
         return (data, ct)
     }
 
+    public func createSpeechStreamURL(text: String, agentId: String? = nil, voiceId: String? = nil) async throws -> URL? {
+        var body: [String: JSONValue] = ["text": .string(text)]
+        if let agentId { body["agentId"] = .string(agentId) }
+        if let voiceId { body["voiceId"] = .string(voiceId) }
+        do {
+            let json = try await sendJSON("POST", path: "/local/audio/speech/stream", body: .object(body), timeout: 30)
+            let resp = AudioStreamTicketResponse(json: json)
+            guard !resp.streamUrl.isEmpty else { return nil }
+            return resolveRelativeURL(resp.streamUrl)
+        } catch let err as RokBotError {
+            if case .httpStatus(let code, _) = err, code == 404 || code == 405 || code == 501 {
+                return nil
+            }
+            throw err
+        }
+    }
+
     public func createVoiceSession(
         agentId: String,
         voiceId: String? = nil,
@@ -3240,6 +3290,54 @@ public actor RokBotHTTPClient {
         }
         let json = try await sendJSON("POST", path: "/local/voice/replay", body: .object(body), timeout: 60)
         return VoiceReplayResponse(json: json)
+    }
+
+    public func createVoiceReplayStream(
+        agentId: String,
+        speaker: String,
+        text: String,
+        voiceId: String? = nil,
+        speed: Double? = nil,
+        callId: String? = nil
+    ) async throws -> (url: URL, response: AudioStreamTicketResponse)? {
+        var body: [String: JSONValue] = [
+            "agentId": .string(agentId),
+            "speaker": .string(speaker),
+            "text": .string(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+        ]
+        if let callId, !callId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            body["callId"] = .string(callId)
+        }
+        let cleanVoiceId = voiceId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validVoiceId = (cleanVoiceId?.isEmpty == false) ? cleanVoiceId : nil
+        if validVoiceId != nil || speed != nil {
+            var voiceObj: [String: JSONValue] = [:]
+            if let validVoiceId { voiceObj["id"] = .string(validVoiceId) }
+            if let speed { voiceObj["speed"] = .number(speed) }
+            body["voice"] = .object(voiceObj)
+        }
+        do {
+            let json = try await sendJSON("POST", path: "/local/voice/replay/stream", body: .object(body), timeout: 60)
+            let resp = AudioStreamTicketResponse(json: json)
+            guard !resp.streamUrl.isEmpty, let url = resolveRelativeURL(resp.streamUrl) else {
+                return nil
+            }
+            return (url, resp)
+        } catch let err as RokBotError {
+            if case .httpStatus(let code, let msg) = err {
+                if code == 404 {
+                    let lower = msg.lowercased()
+                    if lower.contains("cache_expired") || lower.contains("audio cache expired") || lower.contains("expired") {
+                        throw err
+                    }
+                    return nil
+                }
+                if code == 405 || code == 501 {
+                    return nil
+                }
+            }
+            throw err
+        }
     }
 
     public func retryVoiceMemo(agentId: String, entryId: String) async throws {

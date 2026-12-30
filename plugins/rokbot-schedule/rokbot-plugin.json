@@ -1,0 +1,83 @@
+{
+  "id": "rokbot-schedule",
+  "apiVersion": 3,
+  "name": {
+    "zh": "日程提醒",
+    "en": "RokBot Schedule"
+  },
+  "description": {
+    "zh": "零代码声明式日程与提醒插件（支持一次性与 Cron 周期提醒，到点自动唤醒 Bot 或发通知）",
+    "en": "Zero-code declarative schedule and reminder plugin supporting one-shot and cron reminders with automatic Bot wake/notifications"
+  },
+  "version": "1.0.0",
+  "author": "RokBot Examples",
+  "category": "productivity",
+  "icon": "calendar",
+  "permissions": [
+    "state:read",
+    "state:write",
+    "schedules:read",
+    "schedules:write",
+    "bot:wake",
+    "notifications"
+  ],
+  "events": [
+    "plugin.schedule"
+  ],
+  "tools": [
+    {
+      "name": "schedule_create",
+      "description": "Create a one-shot reminder (dueAt ISO string or runAtMs) or recurring cron schedule (cron expression) that triggers the Bot when due.",
+      "parameters": {
+        "type": "object",
+        "required": ["title"],
+        "properties": {
+          "title": { "type": "string", "description": "Reminder or event title." },
+          "dueAt": { "type": "string", "description": "Optional ISO-8601 timestamp for a one-shot reminder." },
+          "runAtMs": { "type": "number", "description": "Optional epoch ms timestamp for a one-shot reminder." },
+          "cron": { "type": "string", "description": "Optional 5-field cron expression for a recurring reminder." },
+          "timeZone": { "type": "string", "description": "Optional IANA timezone (e.g. Asia/Shanghai)." },
+          "notes": { "type": "string", "description": "Optional extra details delivered when the schedule fires." }
+        }
+      },
+      "handler": {
+        "op": "schedule.create",
+        "nameField": "title",
+        "cronField": "cron",
+        "runAtField": "runAtMs",
+        "dueAtField": "dueAt",
+        "timeZoneField": "timeZone",
+        "payloadFields": ["title", "notes", "dueAt", "cron"],
+        "autoRegisterTrigger": true
+      }
+    },
+    {
+      "name": "schedule_list",
+      "description": "List active and past reminders created by rokbot-schedule for the current user.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "agentId": { "type": "string", "description": "Optional Bot ID filter." }
+        }
+      },
+      "handler": {
+        "op": "schedule.list"
+      }
+    },
+    {
+      "name": "schedule_cancel",
+      "description": "Cancel and remove a reminder created by rokbot-schedule by its ID.",
+      "parameters": {
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "description": "Schedule ID returned by schedule_create or schedule_list." }
+        }
+      },
+      "handler": {
+        "op": "schedule.cancel",
+        "idField": "id"
+      }
+    }
+  ]
+}

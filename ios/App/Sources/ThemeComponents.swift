@@ -2338,6 +2338,10 @@ struct VoiceMemoPellet: View {
     @State private var duration: Double = 0
     @State private var speed: Float = 1.0
     @State private var timeObserver: Any?
+    @State private var endObserver: NSObjectProtocol? = nil
+    @State private var failObserver: NSObjectProtocol? = nil
+    @State private var isPlayingLiveStream = false
+    @State private var retriedFinalizedAfterLiveError = false
     @State private var isScrubbing = false
     @State private var scrubFraction: Double = 0
     @State private var inlineTranscriptOpen = false
@@ -2369,6 +2373,10 @@ struct VoiceMemoPellet: View {
 
     private var isSynthesizing: Bool {
         !hasAudioFile && att?.audioStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "synthesizing"
+    }
+
+    private var hasLiveStream: Bool {
+        isSynthesizing && !(att?.liveStreamUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 
     private var isSynthesisFailed: Bool {
@@ -2537,7 +2545,7 @@ struct VoiceMemoPellet: View {
         }
         .onChange(of: hasAudioFile) { _, ready in
             guard ready else { return }
-            if player == nil, let ms = att?.durationMs, ms > 0 {
+            if (player == nil || duration <= 0), let ms = att?.durationMs, ms > 0 {
                 duration = ms / 1000.0
             }
             let wasSynthesizing = sawSynthesizing
@@ -2545,6 +2553,34 @@ struct VoiceMemoPellet: View {
             let wasSuppressed = suppressedAutoPlay
             suppressedAutoPlay = false
             let wasWaiting = waitingForSynthesis
+            waitingForSynthesis = false
+            if isPlayingLiveStream {
+                if isPlaying {
+                    return
+                }
+                if player != nil {
+                    cleanupPlayer()
+                }
+                if let queuedSeek = pendingSeekAfterSynthesis {
+                    pendingSeekAfterSynthesis = nil
+                    Task {
+                        coordinator.activate(id: memoId)
+                        guard let p = await ensurePlayerLoaded(forceFinalized: true) else {
+                            coordinator.deactivate(id: memoId)
+                            return
+                        }
+                        let effDur = duration > 0 ? duration : (p.currentItem?.duration.seconds ?? 0)
+                        if effDur.isFinite, effDur > 0 {
+                            let targetSec = max(0, min(effDur, queuedSeek * effDur))
+                            await p.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                            currentTime = targetSec
+                        }
+                        p.playImmediately(atRate: speed)
+                        isPlaying = true
+                    }
+                }
+                return
+            }
             let claimedAutoPlay =
                 !wasWaiting &&
                 !isUser &&
@@ -2554,12 +2590,11 @@ struct VoiceMemoPellet: View {
             guard wasWaiting || claimedAutoPlay else { return }
             let queuedSeek = pendingSeekAfterSynthesis
             pendingSeekAfterSynthesis = nil
-            waitingForSynthesis = false
             Task {
                 if wasWaiting {
                     coordinator.activate(id: memoId)
                 }
-                guard let p = await ensurePlayerLoaded() else {
+                guard let p = await ensurePlayerLoaded(forceFinalized: true) else {
                     coordinator.deactivate(id: memoId)
                     return
                 }
@@ -2589,11 +2624,19 @@ struct VoiceMemoPellet: View {
             }
             autoExpandTranscriptIfFailed()
         }
-        .task(id: isSynthesizing) {
+        .task(id: "\(isSynthesizing)|\(att?.liveStreamUrl ?? "")") {
             if isSynthesizing {
                 sawSynthesizing = true
                 withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
                     synthPulse = true
+                }
+                if hasLiveStream && !isUser && player == nil && !isLoading && !suppressedAutoPlay && coordinator.claimAutoPlayIfIdle(id: memoId) {
+                    guard let p = await ensurePlayerLoaded() else {
+                        coordinator.deactivate(id: memoId)
+                        return
+                    }
+                    p.playImmediately(atRate: speed)
+                    isPlaying = true
                 }
             } else {
                 withAnimation(.easeOut(duration: 0.15)) {
@@ -2694,7 +2737,7 @@ struct VoiceMemoPellet: View {
         .frame(minWidth: 120, maxWidth: .infinity)
         .frame(height: isScrubbing ? 24 : 20)
         .frame(height: 38)
-        .opacity(isSynthesizing ? (synthPulse ? 0.42 : 0.92) : 1.0)
+        .opacity((isSynthesizing && !isPlaying && currentTime <= 0) ? (synthPulse ? 0.42 : 0.92) : 1.0)
         .contentShape(Rectangle())
         .overlay {
             HorizontalScrubOverlay(
@@ -2723,7 +2766,8 @@ struct VoiceMemoPellet: View {
     }
 
     private func speedAndDurationStack(remaining: Double, speedActive: Bool) -> some View {
-        VStack(alignment: .center, spacing: 1) {
+        let showSynthesizingPlaceholder = isSynthesizing && !isPlaying && currentTime <= 0
+        return VStack(alignment: .center, spacing: 1) {
             Button {
                 RokBotHaptics.tick()
                 let next: Float = abs(speed - 1.0) < 0.05 ? 1.5 : (abs(speed - 1.5) < 0.05 ? 2.0 : 1.0)
@@ -2746,13 +2790,13 @@ struct VoiceMemoPellet: View {
             .buttonStyle(.plain)
             .accessibilityLabel(L10n.t("播放倍速 \(speedLabel)", "Playback speed \(speedLabel)"))
 
-            if isSynthesizing {
+            if showSynthesizingPlaceholder {
                 Text(L10n.t("合成中…", "Generating…"))
                     .font(.system(size: 10.5, weight: .regular))
                     .lineLimit(1)
                     .foregroundStyle(palette.textSecondary)
             } else {
-                Text(!isSynthesisFailed && duration > 0 ? formatShortClock(remaining) : "--:--")
+                Text(!isSynthesisFailed ? (duration > 0 ? formatShortClock(remaining) : formatShortClock(currentTime)) : "--:--")
                     .font(.system(size: 11.5, weight: .regular))
                     .monospacedDigit()
                     .foregroundStyle(palette.textSecondary)
@@ -3003,12 +3047,52 @@ struct VoiceMemoPellet: View {
         }
     }
 
-    private func ensurePlayerLoaded() async -> AVPlayer? {
+    private func ensurePlayerLoaded(forceFinalized: Bool = false) async -> AVPlayer? {
         if let player { return player }
-        if isSynthesizing {
-            waitingForSynthesis = true
-            return nil
+        if isSynthesizing && !forceFinalized {
+            guard hasLiveStream else {
+                waitingForSynthesis = true
+                return nil
+            }
+            isLoading = true
+            loadError = nil
+            defer { isLoading = false }
+
+            var resolvedPlayer: AVPlayer? = nil
+            if let eid = entryId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty,
+               let ticketURL = try? await http.issueVoiceMemoStreamTicket(agentId: agentId, entryId: eid) {
+                resolvedPlayer = makeStreamingAVPlayer(url: ticketURL, headers: [:])
+            } else if let raw = att?.liveStreamUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+                      let resolvedURL = await http.resolveRelativeURL(raw) {
+                let token = await http.currentToken()
+                var headers: [String: String] = [:]
+                if let token, !token.isEmpty {
+                    headers["Authorization"] = "Bearer \(token)"
+                }
+                resolvedPlayer = makeStreamingAVPlayer(url: resolvedURL, headers: headers)
+            }
+            guard let streamPlayer = resolvedPlayer else {
+                waitingForSynthesis = true
+                return nil
+            }
+            isPlayingLiveStream = true
+            // Do NOT await item.asset.load(.duration) on a live chunked stream — it blocks until EOF.
+            attachStreamObservers(to: streamPlayer, isLive: true)
+            let obs = streamPlayer.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.08, preferredTimescale: 600), queue: .main) { time in
+                Task { @MainActor in
+                    if !isScrubbing {
+                        currentTime = time.seconds.isFinite ? max(0, time.seconds) : 0
+                    }
+                    if let itemDur = streamPlayer.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 0 {
+                        duration = itemDur
+                    }
+                }
+            }
+            timeObserver = obs
+            player = streamPlayer
+            return streamPlayer
         }
+
         isLoading = true
         loadError = nil
         defer { isLoading = false }
@@ -3032,12 +3116,14 @@ struct VoiceMemoPellet: View {
             return nil
         }
 
+        isPlayingLiveStream = false
         if let item = streamPlayer.currentItem,
            let loaded = try? await item.asset.load(.duration),
            loaded.seconds.isFinite, loaded.seconds > 0 {
             duration = loaded.seconds
         }
 
+        attachStreamObservers(to: streamPlayer, isLive: false)
         let obs = streamPlayer.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.08, preferredTimescale: 600), queue: .main) { time in
             Task { @MainActor in
                 if !isScrubbing {
@@ -3060,9 +3146,62 @@ struct VoiceMemoPellet: View {
         return streamPlayer
     }
 
+    private func attachStreamObservers(to streamPlayer: AVPlayer, isLive: Bool) {
+        if let obs = endObserver {
+            NotificationCenter.default.removeObserver(obs)
+            endObserver = nil
+        }
+        if let obs = failObserver {
+            NotificationCenter.default.removeObserver(obs)
+            failObserver = nil
+        }
+        guard let item = streamPlayer.currentItem else { return }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                guard player === streamPlayer else { return }
+                if isLive {
+                    cleanupPlayer()
+                    currentTime = 0
+                    coordinator.handleEnded(id: memoId)
+                } else if isPlaying || currentTime > 0 {
+                    isPlaying = false
+                    streamPlayer.seek(to: .zero)
+                    streamPlayer.pause()
+                    currentTime = 0
+                    coordinator.handleEnded(id: memoId)
+                }
+            }
+        }
+        failObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                guard player === streamPlayer else { return }
+                if isLive && hasAudioFile && !retriedFinalizedAfterLiveError {
+                    retriedFinalizedAfterLiveError = true
+                    cleanupPlayer()
+                    if let finalized = await ensurePlayerLoaded(forceFinalized: true) {
+                        finalized.playImmediately(atRate: speed)
+                        isPlaying = true
+                    }
+                } else {
+                    isPlaying = false
+                    loadError = L10n.t("语音播放失败", "Playback failed")
+                }
+            }
+        }
+    }
+
     private func retrySynthesisAndPlay(entryId: String) async {
         loadError = nil
         suppressedAutoPlay = false
+        retriedFinalizedAfterLiveError = false
         waitingForSynthesis = true
         coordinator.activate(id: memoId)
         do {
@@ -3075,7 +3214,20 @@ struct VoiceMemoPellet: View {
     }
 
     private func togglePlayback() async {
-        if isSynthesizing {
+        if let player {
+            if isPlaying {
+                player.pause()
+                isPlaying = false
+                coordinator.deactivate(id: memoId)
+            } else {
+                coordinator.activate(id: memoId)
+                loadError = nil
+                player.playImmediately(atRate: speed)
+                isPlaying = true
+            }
+            return
+        }
+        if isSynthesizing && !hasLiveStream {
             if waitingForSynthesis {
                 suppressedAutoPlay = true
                 waitingForSynthesis = false
@@ -3092,19 +3244,6 @@ struct VoiceMemoPellet: View {
             await retrySynthesisAndPlay(entryId: eid)
             return
         }
-        if let player {
-            if isPlaying {
-                player.pause()
-                isPlaying = false
-                coordinator.deactivate(id: memoId)
-            } else {
-                coordinator.activate(id: memoId)
-                loadError = nil
-                player.playImmediately(atRate: speed)
-                isPlaying = true
-            }
-            return
-        }
         coordinator.activate(id: memoId)
         guard let p = await ensurePlayerLoaded() else {
             coordinator.deactivate(id: memoId)
@@ -3115,11 +3254,27 @@ struct VoiceMemoPellet: View {
     }
 
     private func seek(fraction: Double) async {
+        if isPlayingLiveStream && hasAudioFile {
+            cleanupPlayer()
+            guard let p = await ensurePlayerLoaded(forceFinalized: true) else { return }
+            let effDur = duration > 0 ? duration : (p.currentItem?.duration.seconds ?? 0)
+            if effDur.isFinite, effDur > 0 {
+                let targetSeconds = max(0, min(effDur, fraction * effDur))
+                let target = CMTime(seconds: targetSeconds, preferredTimescale: 600)
+                await p.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                currentTime = targetSeconds
+            }
+            p.playImmediately(atRate: speed)
+            isPlaying = true
+            return
+        }
         if isSynthesizing {
             pendingSeekAfterSynthesis = fraction
-            suppressedAutoPlay = false
-            waitingForSynthesis = true
-            coordinator.activate(id: memoId)
+            if !(isPlayingLiveStream && isPlaying) {
+                suppressedAutoPlay = false
+                waitingForSynthesis = true
+                coordinator.activate(id: memoId)
+            }
             return
         }
         if isSynthesisFailed, let eid = entryId?.trimmingCharacters(in: .whitespacesAndNewlines), !eid.isEmpty {
@@ -3148,8 +3303,17 @@ struct VoiceMemoPellet: View {
             player.removeTimeObserver(obs)
         }
         timeObserver = nil
+        if let obs = endObserver {
+            NotificationCenter.default.removeObserver(obs)
+            endObserver = nil
+        }
+        if let obs = failObserver {
+            NotificationCenter.default.removeObserver(obs)
+            failObserver = nil
+        }
         player?.pause()
         player = nil
+        isPlayingLiveStream = false
         isPlaying = false
         if let tempSynthURL {
             try? FileManager.default.removeItem(at: tempSynthURL)

@@ -9,6 +9,7 @@ import {
   downloadHostBundle,
   findNativeHostEntry,
   logFile,
+  probeHealthOnce,
   runNativeHostSubcommand,
   startNativeHost,
   stopNativeHost,
@@ -132,6 +133,56 @@ export const TAILCAT_HELP = `用法：rokbot tailcat <子命令> [选项]
   uninstall [--purge]       卸载 OS 自启服务（默认保留身份密钥）
   logs [-f] [--tail N]      查看脱敏日志`;
 
+export const INIT_HELP = `用法：rokbot init [选项]
+
+初始化 native（免 Docker）/ docker / source 运行实例（不加 --start 时仅生成配置）。
+
+选项：
+  --mode <native|docker|source>   部署模式（默认 native）
+  --home <目录>                   实例目录（默认 ~/rokbot，或 ROKBOT_HOME）
+  --listen <地址>                 Host 监听地址（native 默认 127.0.0.1，docker 默认 0.0.0.0）
+  --port <端口>                   Host 监听端口（默认 ${DEFAULT_NATIVE_PORT}）
+  --box-mode <模式>               Box 模式（native 默认 host，docker 默认 local）
+  --public-url <URL>              对外访问地址
+  --tz <时区>                     时区（默认 ${DEFAULT_TZ}）
+  --download-host                 native 模式下自动下载 Host 独立包
+  --host-image <镜像>             docker 模式 Host 镜像
+  --box-image <镜像>              docker 模式 Box 镜像
+  --no-docker-sock                docker 模式不挂载 docker.sock
+  --tailcat-public <目录>         挂载外部 Tailcat public 目录
+  --start                         初始化完成后立即启动服务
+  --dry-run                       仅打印计划配置，不写入磁盘
+  -y, --yes                       跳过交互确认
+  -h, --help                      显示帮助`;
+
+const SUBCOMMAND_HELP = {
+  init: INIT_HELP,
+  tailcat: TAILCAT_HELP,
+  mcp: MCP_HELP,
+  up: `用法：rokbot up [--open] [--home <目录>] [--url <URL>] [-h|--help]\n\n启动 Host 服务。`,
+  down: `用法：rokbot down [--remove] [--home <目录>] [--url <URL>] [-h|--help]\n\n停止 Host 服务（保留数据；docker 模式可用 --remove 移除容器）。`,
+  restart: `用法：rokbot restart [--home <目录>] [--url <URL>] [-h|--help]\n\n重启 Host 服务。`,
+  status: `用法：rokbot status [--json] [--qr] [--home <目录>] [--url <URL>] [-h|--help]\n\n查看 Host、Box 与外部 Tailcat 状态。`,
+  logs: `用法：rokbot logs [host|box|tailcat] [-f|--follow] [--tail N] [--home <目录>] [-h|--help]\n\n查看日志输出。`,
+  update: `用法：rokbot update [host|box|all] [--check] [--yes] [--json] [--home <目录>] [--url <URL>] [-h|--help]\n\n检查或执行云端 Host / Box 更新。`,
+  doctor: `用法：rokbot doctor [--json] [--home <目录>] [--url <URL>] [-h|--help]\n\n检查 Node、Host、Box、Docker、Tailcat 与端口状态。`,
+  config: `用法：rokbot config [show|model|route|box|network|voice] [--mode <模式>] [--json] [--home <目录>] [--url <URL>] [-h|--help]\n\n查看或修改 Host 配置。`,
+  bot: `用法：rokbot bot [list|model|fallbacks|box] [botId] [--primary <id>] [--fallbacks id1,id2] [--box <boxId>] [--json] [-h|--help]\n\n查看或调整 Bot 模型与 Box 绑定。`,
+  ui: `用法：rokbot ui|tui|gui [--home <目录>] [--url <URL>] [-h|--help]\n\n启动全屏终端图形界面 (TUI)。`,
+  tui: `用法：rokbot ui|tui|gui [--home <目录>] [--url <URL>] [-h|--help]\n\n启动全屏终端图形界面 (TUI)。`,
+  gui: `用法：rokbot ui|tui|gui [--home <目录>] [--url <URL>] [-h|--help]\n\n启动全屏终端图形界面 (TUI)。`,
+  web: `用法：rokbot web|open [--home <目录>] [--url <URL>] [-h|--help]\n\n在浏览器打开 Admin 控制台。`,
+  open: `用法：rokbot web|open [--home <目录>] [--url <URL>] [-h|--help]\n\n在浏览器打开 Admin 控制台。`,
+};
+
+function hasHelpFlag(argv = []) {
+  for (const token of argv) {
+    if (token === '--') break;
+    if (token === '-h' || token === '--help') return true;
+  }
+  return false;
+}
+
 export function stripCliContextFlags(argv = []) {
   const out = [];
   for (let i = 0; i < argv.length; i++) {
@@ -167,6 +218,10 @@ async function makeClient(values) {
 }
 
 async function cmdInit(argv) {
+  if (hasHelpFlag(argv)) {
+    out(INIT_HELP);
+    return 0;
+  }
   const { values } = parseFlags(argv, {
     mode: { type: 'string' },
     'box-mode': { type: 'string' },
@@ -660,9 +715,12 @@ export async function main(argv = process.argv.slice(2)) {
       return 0;
     }
     if (first === '-h' || first === '--help' || first === 'help') {
-      if (rest[0] === 'tailcat') out(TAILCAT_HELP);
-      else if (rest[0] === 'mcp') out(MCP_HELP);
-      else out(MAIN_HELP);
+      const target = rest[0];
+      out((target && Object.hasOwn(SUBCOMMAND_HELP, target) ? SUBCOMMAND_HELP[target] : null) || MAIN_HELP);
+      return 0;
+    }
+    if (first !== 'tailcat' && first !== 'mcp' && first !== 'admin' && Object.hasOwn(SUBCOMMAND_HELP, first) && hasHelpFlag(rest)) {
+      out(SUBCOMMAND_HELP[first]);
       return 0;
     }
     if (first === 'ui' || first === 'tui' || first === 'gui') {
@@ -708,7 +766,11 @@ export async function main(argv = process.argv.slice(2)) {
         out(`[up] Docker 服务已启动：${ctx.origin}/admin/`);
       } else {
         const r = await startNativeHost(ctx.home, ctx.state || {}, { onProgress: (m) => out(`[up] ${m}`) });
-        out(`[up] Host 已运行：${r.origin}/admin/ (PID ${r.pid})`);
+        if (r.alreadyRunning && !r.pid) {
+          out(`[up] Host 已在运行：${r.origin}/admin/（未找到有效 host.pid，可能由自更新或外部方式启动）`);
+        } else {
+          out(`[up] Host 已运行：${r.origin}/admin/ (PID ${r.pid})`);
+        }
         if (values.open) openBrowser(`${r.origin}/admin/`);
       }
       return 0;
@@ -736,8 +798,21 @@ export async function main(argv = process.argv.slice(2)) {
         if (upRes.status !== 0) fail(upRes.stderr || upRes.stdout || 'docker compose up 失败');
         out(`[restart] Docker 服务已重启：${ctx.origin}/admin/`);
       } else {
+        const prevHealth = await probeHealthOnce(ctx.origin, { timeoutMs: 800 });
+        const prevBootId = prevHealth?.bootId || null;
         await stopNativeHost(ctx.home);
+        const stillAlive = await probeHealthOnce(ctx.origin, { timeoutMs: 800 });
+        if (stillAlive && (!prevBootId || !stillAlive.bootId || stillAlive.bootId === prevBootId)) {
+          fail(
+            `旧 Host 进程仍在监听 ${ctx.origin}（host.pid 已过期或缺失），未执行重启。请先手动停止现有 Host 进程后再运行 \`rokbot up\`。`,
+          );
+        }
         const r = await startNativeHost(ctx.home, ctx.state || {}, { onProgress: (m) => out(`[restart] ${m}`) });
+        if (r.alreadyRunning || (prevBootId && r.health?.bootId && r.health.bootId === prevBootId)) {
+          fail(
+            `未能完成重启：${ctx.origin} 上的原 Host 实例仍在运行（bootId 未变化），请先手动停止现有 Host 进程后再运行 \`rokbot up\`。`,
+          );
+        }
         out(`[restart] Host 已重启：${r.origin}/admin/ (PID ${r.pid})`);
       }
       return 0;

@@ -401,5 +401,116 @@ export const ADMIN_UI_OPS_EXECUTION_EVENTS_JS = `
     if (policyBtn) policyBtn.onclick = function () {
       opsOpenTenantBoxPolicyModal(state.tenantBoxPolicy, async function () { await loadExecution(); renderPartial(); });
     };
+
+    var acpPresetBtns = document.querySelectorAll('[data-acp-preset]');
+    for (var ap = 0; ap < acpPresetBtns.length; ap++) {
+      acpPresetBtns[ap].onclick = function () {
+        var pid = this.getAttribute('data-acp-preset');
+        var preset = (state.acpPresets || []).find(function (x) { return x.id === pid; });
+        if (!preset) return;
+        var elId = document.getElementById('acpFormId');
+        var elName = document.getElementById('acpFormName');
+        var elCmd = document.getElementById('acpFormCommand');
+        var elArgs = document.getElementById('acpFormArgs');
+        var elSb = document.getElementById('acpFormSandbox');
+        var elRead = document.getElementById('acpFormExtraRead');
+        if (elId) elId.value = preset.id;
+        if (elName) elName.value = preset.name;
+        if (elCmd) elCmd.value = preset.command;
+        if (elArgs) elArgs.value = (preset.args || []).join(' ');
+        if (elSb) elSb.value = preset.sandbox || 'workspace-write';
+        if (elRead) elRead.value = (preset.recommendedReadPaths || []).join(', ');
+      };
+    }
+
+    var acpForm = document.getElementById('acpAgentForm');
+    if (acpForm) {
+      acpForm.onsubmit = async function (ev) {
+        ev.preventDefault();
+        var id = (document.getElementById('acpFormId').value || '').trim();
+        var name = (document.getElementById('acpFormName').value || '').trim();
+        var command = (document.getElementById('acpFormCommand').value || '').trim();
+        var argsRaw = (document.getElementById('acpFormArgs').value || '').trim();
+        var sandbox = (document.getElementById('acpFormSandbox').value || 'workspace-write').trim();
+        var accessScope = (document.getElementById('acpFormAccessScope').value || 'admin').trim();
+        var extraReadRaw = (document.getElementById('acpFormExtraRead').value || '').trim();
+        var idleTtlRaw = (document.getElementById('acpFormIdleTtl').value || '').trim();
+        if (!id || !command) return;
+        try {
+          await api('/acp/agents/' + encodeURIComponent(id), {
+            method: 'PUT',
+            body: JSON.stringify({
+              name: name || id,
+              command: command,
+              args: argsRaw ? argsRaw.split(/\\s+/) : [],
+              sandbox: sandbox,
+              accessScope: accessScope,
+              extraReadPaths: extraReadRaw ? extraReadRaw.split(/[,\\n]+/).map(function (s) { return s.trim(); }).filter(Boolean) : [],
+              idleTtlMs: idleTtlRaw ? Number(idleTtlRaw) : 300000,
+              enabled: true
+            })
+          });
+          toast(t('已保存 ACP Agent', 'ACP Agent saved'), 'success');
+          await loadExecution();
+          renderPartial();
+        } catch (e) { toast(e.message, 'danger'); }
+      };
+    }
+
+    var acpProbeBtns = document.querySelectorAll('[data-acp-probe]');
+    for (var pr = 0; pr < acpProbeBtns.length; pr++) {
+      acpProbeBtns[pr].onclick = async function () {
+        var pid = this.getAttribute('data-acp-probe');
+        var statusEl = document.getElementById('acpProbeStatus');
+        if (statusEl) statusEl.textContent = t('正在探测 ', 'Probing ') + pid + '...';
+        try {
+          var res = await api('/acp/agents/' + encodeURIComponent(pid) + '/probe', { method: 'POST', body: '{}' });
+          if (res && res.ok) {
+            var info = res.agentInfo && res.agentInfo.name ? (res.agentInfo.name + (res.agentInfo.version ? ' v' + res.agentInfo.version : '')) : pid;
+            var msg = t('探测成功：', 'Probe OK: ') + info + ' (' + (res.latencyMs || 0) + 'ms)';
+            if (statusEl) statusEl.textContent = msg;
+            toast(msg, 'success');
+          } else {
+            var errMsg = t('探测失败：', 'Probe failed: ') + ((res && res.error) || 'unknown');
+            if (statusEl) statusEl.textContent = errMsg;
+            toast(errMsg, 'danger');
+          }
+        } catch (e) {
+          if (statusEl) statusEl.textContent = e.message;
+          toast(e.message, 'danger');
+        }
+      };
+    }
+
+    var acpToggleBtns = document.querySelectorAll('[data-acp-toggle]');
+    for (var tg = 0; tg < acpToggleBtns.length; tg++) {
+      acpToggleBtns[tg].onclick = async function () {
+        var pid = this.getAttribute('data-acp-toggle');
+        var found = (state.acpAgents || []).find(function (x) { return x.id === pid; });
+        if (!found) return;
+        try {
+          await api('/acp/agents/' + encodeURIComponent(pid), {
+            method: 'PUT',
+            body: JSON.stringify(Object.assign({}, found, { enabled: !found.enabled }))
+          });
+          toast(t('状态已更新', 'Status updated'), 'success');
+          await loadExecution();
+          renderPartial();
+        } catch (e) { toast(e.message, 'danger'); }
+      };
+    }
+
+    var acpDelBtns = document.querySelectorAll('[data-acp-del]');
+    for (var dl = 0; dl < acpDelBtns.length; dl++) {
+      acpDelBtns[dl].onclick = async function () {
+        var pid = this.getAttribute('data-acp-del');
+        try {
+          await api('/acp/agents/' + encodeURIComponent(pid), { method: 'DELETE' });
+          toast(t('已删除 ACP Agent', 'ACP Agent deleted'), 'success');
+          await loadExecution();
+          renderPartial();
+        } catch (e) { toast(e.message, 'danger'); }
+      };
+    }
   }
 `;

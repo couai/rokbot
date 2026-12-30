@@ -487,21 +487,6 @@ export const ADMIN_UI_CAP_MODELS_EVENTS_ROUTING_JS = `
     var saveAdaptiveRoutingBtn = document.getElementById('saveAdaptiveRoutingBtn');
     if (saveAdaptiveRoutingBtn) saveAdaptiveRoutingBtn.onclick = saveRoutingHandler;
 
-    var execModeSelect = document.getElementById('executionModeSelect');
-    if (execModeSelect) execModeSelect.onchange = async function () {
-      var mode = this.value === 'single' ? 'single' : 'adaptive';
-      try {
-        state.tenantSettings = await api('/tenant-settings', {
-          method: 'PUT',
-          body: JSON.stringify({ executionMode: mode })
-        });
-        toast(t('已更新默认执行模式：', 'Updated default execution mode: ') + mode, 'success');
-        render();
-      } catch (e) {
-        toast(e.message, 'danger');
-      }
-    };
-
     var loadPromptDetail = async function (role) {
       try {
         state.promptEditorRole = role;

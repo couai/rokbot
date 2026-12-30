@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getPluginEngine, redactPluginConfig } from '../../plugins/engine.js';
-import { generateMediaImageWithResult, generateMediaVideoWithResult, isTtsConfigured, readSpeechConfig, runWebFetch, runWebSearch, transcribeAudioDirect } from '../../server/external-services.js';
-import { stripMarkdownForSpeech } from '../../server/voice-synthesis.js';
+import { generateMediaImageWithResult, generateMediaVideoWithResult, isSttConfigured, isTtsConfigured, runWebFetch, runWebSearch, transcribeAudio } from '../../server/external-services.js';
+import { extractSpeechRoutingText, stripMarkdownForSpeech } from '../../server/voice-synthesis.js';
 import { mimeForFilename, readImageDimensions } from '../../server/attachments.js';
 import { sha256Hex, uuid } from '../../util/ids.js';
 import { fetchWithTransientRetry } from '../../util/fetch-retry.js';
@@ -78,7 +78,7 @@ export async function execWebMediaCommsTool(
         'image/png',
         256,
         256,
-        typeof args.caption === 'string' ? args.caption : prompt.slice(0, 120),
+        typeof args.caption === 'string' && args.caption.trim() ? args.caption.trim() : undefined,
       );
       return {
         output: {
@@ -107,7 +107,7 @@ export async function execWebMediaCommsTool(
       mimeType,
       dims.width,
       dims.height,
-      typeof args.caption === 'string' ? args.caption : prompt.slice(0, 120),
+      typeof args.caption === 'string' && args.caption.trim() ? args.caption.trim() : undefined,
     );
     return {
       output: {
@@ -244,11 +244,13 @@ export async function execWebMediaCommsTool(
   }
 
   if (toolName === 'SendVoiceNote' || toolName === 'send_voice_note') {
-    const spokenText = stripMarkdownForSpeech(String(args.text ?? ''));
+    const rawVoiceText = String(args.text ?? '').trim();
+    const spokenText = stripMarkdownForSpeech(rawVoiceText);
+    const displayTranscript = extractSpeechRoutingText(rawVoiceText);
     if (!spokenText) {
       return { output: { ok: false, error: 'text is required' }, isError: true };
     }
-    if (spokenText.length > 4000) {
+    if (spokenText.length > 4000 || displayTranscript.length > 8000) {
       return {
         output: { ok: false, error: 'Voice note text is too long (max 4000 characters); keep it concise.' },
         isError: true,
@@ -278,6 +280,10 @@ export async function execWebMediaCommsTool(
       };
     }
 
+    if (opts?.isHiddenTurn && hooks.isDuplicateHiddenReply?.(convId, spokenText)) {
+      return { output: { ok: true, suppressedSilent: true, endTurn: true }, isError: false };
+    }
+
     const entryId = `voice-${uuid().slice(0, 12)}`;
     const ownerUserId = runner.db.getAgentRecord(convId)?.ownerUserId ?? userId;
     const voiceEntry = runner.db.appendTranscriptEntry(convId, {
@@ -296,8 +302,10 @@ export async function execWebMediaCommsTool(
             kind: 'audio',
             fileName: `${entryId}.mp3`,
             mimeType: 'audio/mpeg',
-            transcript: spokenText,
+            transcript: displayTranscript || spokenText,
+            ...(spokenText !== (displayTranscript || spokenText) ? { spokenText } : {}),
             audioStatus: 'synthesizing',
+            liveStreamUrl: `/local/voice/memo/stream?agentId=${encodeURIComponent(convId)}&entryId=${encodeURIComponent(entryId)}`,
           },
         ],
       },
@@ -351,8 +359,7 @@ export async function execWebMediaCommsTool(
     if (stat.size > 25 * 1024 * 1024) {
       return { output: { ok: false, error: `audio file too large (${stat.size} bytes > 25MB)` }, isError: true };
     }
-    const speechCfg = readSpeechConfig(runner.db.dataDir);
-    if (!speechCfg || speechCfg.enabled === false || !speechCfg.endpoint?.trim()) {
+    if (!isSttConfigured(runner.db.dataDir)) {
       return {
         output: {
           ok: false,
@@ -362,17 +369,24 @@ export async function execWebMediaCommsTool(
       };
     }
     const audioBuf = fs.readFileSync(realPath);
+    if (audioBuf.length === 0) {
+      return { output: { ok: false, error: 'Audio file is empty' }, isError: true };
+    }
     const mimeType = mimeForFilename(realPath);
-    const res = await transcribeAudioDirect(speechCfg, {
+    let sttError = '';
+    const res = await transcribeAudio(runner.db.dataDir, {
       audio: audioBuf,
       mimeType,
       filename: path.basename(realPath),
       language: typeof args.language === 'string' && args.language.trim() ? args.language.trim() : undefined,
-      dataDir: runner.db.dataDir,
+      signal: opts?.signal,
       fetchImpl: hooks.fetchImpl,
+      onError: (err) => {
+        sttError = err;
+      },
     });
-    if (!res.ok) {
-      return { output: { ok: false, error: res.error }, isError: true };
+    if (!res) {
+      return { output: { ok: false, error: sttError || 'Speech transcription failed' }, isError: true };
     }
     return {
       output: {
@@ -652,6 +666,7 @@ export async function execWebMediaCommsTool(
         content,
         requestId: opts?.requestId,
         author: opts?.author,
+        isHiddenTurn: opts?.isHiddenTurn,
         ...(typeof args.replyTo === 'string' && args.replyTo.trim() ? { replyTo: args.replyTo.trim() } : {}),
       });
       return {
@@ -809,11 +824,10 @@ export async function execWebMediaCommsTool(
         ? rawType
         : 'generalPurpose';
     const maxSteps = typeof args.maxSteps === 'number' ? Math.max(1, Math.min(64, Math.floor(args.maxSteps))) : 24;
-    const mode = hooks.getExecutionMode?.(convId, userId);
     const effectiveFork =
       typeof args.fork === 'boolean'
         ? args.fork
-        : mode === 'adaptive' && rawType !== 'explore' && subagentType !== 'computerUse';
+        : rawType !== 'explore' && subagentType !== 'computerUse';
     if (args.run_in_background === true && hooks.spawnBackgroundSubagentFn) {
       const bg = hooks.spawnBackgroundSubagentFn({
         parentAgentId: agentId,
@@ -822,7 +836,7 @@ export async function execWebMediaCommsTool(
         prompt,
         subagentType,
         maxSteps,
-        ...(effectiveFork ? { fork: true } : {}),
+        fork: effectiveFork,
         ...(args.worktree === true ? { worktree: true } : {}),
         bubbleApprovals: typeof args.bubbleApprovals === 'boolean' ? args.bubbleApprovals : true,
       });
@@ -841,7 +855,7 @@ export async function execWebMediaCommsTool(
       prompt,
       subagentType,
       maxSteps,
-      ...(effectiveFork ? { fork: true } : {}),
+      fork: effectiveFork,
       ...(args.worktree === true ? { worktree: true } : {}),
       ...(args.bubbleApprovals === true ? { bubbleApprovals: true } : {}),
     });

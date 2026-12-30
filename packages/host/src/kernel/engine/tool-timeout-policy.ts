@@ -33,6 +33,9 @@ export function resolveToolTimeoutMs(toolName: string, requestedTimeoutMs?: numb
   if (lower === 'box_exec' || lower === 'await_shell' || lower === 'runralphloop') {
     return Math.max(fallback, DEFAULT_SHELL_TOOL_TIMEOUT_MS);
   }
+  if (lower === 'acp_run' || lower === 'acp_send') {
+    return Math.max(fallback, 600_000);
+  }
   if (lower === 'webfetch' || lower === 'websearch') {
     return DEFAULT_NETWORK_TOOL_TIMEOUT_MS;
   }

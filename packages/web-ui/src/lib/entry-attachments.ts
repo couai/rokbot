@@ -14,12 +14,15 @@ export interface ExtractedAttachment {
   width?: number;
   height?: number;
   transcript?: string;
+  caption?: string;
+  sourceEntryId?: string;
   durationMs?: number;
   peaks?: number[];
   posterUrl?: string;
   html?: string;
   audioStatus?: 'synthesizing' | 'ready' | 'failed';
   audioError?: string;
+  liveStreamUrl?: string;
 }
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|jfif|webp|gif|svg|heic|heif|avif|bmp)(\?.*)?$/i;
@@ -182,6 +185,7 @@ function parseAttachmentObject(
       ? rawAudioStatus
       : undefined;
   const audioError = asNonEmptyString(obj.audioError) ?? asNonEmptyString(obj.audio_error);
+  const liveStreamUrl = asNonEmptyString(obj.liveStreamUrl) ?? asNonEmptyString(obj.live_stream_url);
 
   return {
     kind,
@@ -193,12 +197,14 @@ function parseAttachmentObject(
     width: asFiniteNumber(obj.width),
     height: asFiniteNumber(obj.height),
     transcript: asNonEmptyString(obj.transcript),
+    caption: asNonEmptyString(obj.caption),
     durationMs: asFiniteNumber(obj.durationMs) ?? asFiniteNumber(obj.duration_ms),
     peaks: readPeaks(obj.peaks),
     posterUrl: asNonEmptyString(obj.posterUrl) ?? asNonEmptyString(obj.thumbnailUrl),
     html: asNonEmptyString(obj.html),
     ...(audioStatus ? { audioStatus } : {}),
     ...(audioError ? { audioError } : {}),
+    ...(liveStreamUrl ? { liveStreamUrl } : {}),
   };
 }
 

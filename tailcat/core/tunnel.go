@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -108,10 +109,101 @@ func Start(config Config) (*Tunnel, error) {
 	return t, nil
 }
 
+func isManagedPublicDERPHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return h == "ipn.dev" || strings.HasSuffix(h, ".ipn.dev") ||
+		h == "tailscale.com" || strings.HasSuffix(h, ".tailscale.com")
+}
+
+func isLiteralIP(val string) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" || strings.EqualFold(trimmed, "none") {
+		return false
+	}
+	_, err := netip.ParseAddr(trimmed)
+	return err == nil
+}
+
+func sanitizeDERPRegion(reg *tailcfg.DERPRegion, onlyManagedHosts bool) *tailcfg.DERPRegion {
+	if reg == nil {
+		return nil
+	}
+	cloned := reg.Clone()
+	for _, n := range cloned.Nodes {
+		if n == nil || strings.TrimSpace(n.HostName) == "" {
+			continue
+		}
+		if onlyManagedHosts && !isManagedPublicDERPHost(n.HostName) {
+			continue
+		}
+		if isLiteralIP(n.IPv4) {
+			n.IPv4 = ""
+		}
+		if isLiteralIP(n.IPv6) {
+			n.IPv6 = ""
+		}
+	}
+	return cloned
+}
+
+func sanitizeDERPMap(dm *tailcfg.DERPMap, onlyManagedHosts bool) *tailcfg.DERPMap {
+	if dm == nil {
+		return nil
+	}
+	cloned := dm.Clone()
+	for id, reg := range cloned.Regions {
+		cloned.Regions[id] = sanitizeDERPRegion(reg, onlyManagedHosts)
+	}
+	return cloned
+}
+
+func regionNeedsIPSanitization(reg *tailcfg.DERPRegion, onlyManagedHosts bool) bool {
+	if reg == nil {
+		return false
+	}
+	for _, n := range reg.Nodes {
+		if n == nil || strings.TrimSpace(n.HostName) == "" {
+			continue
+		}
+		if onlyManagedHosts && !isManagedPublicDERPHost(n.HostName) {
+			continue
+		}
+		if isLiteralIP(n.IPv4) || isLiteralIP(n.IPv6) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeTailcatAddressForForward(address tailcat.Addr) tailcat.Addr {
+	info, err := tailcat.ParseAddr(address)
+	if err != nil || len(info.Region) == 0 {
+		return address
+	}
+	changed := false
+	regions := make([]*tailcfg.DERPRegion, len(info.Region))
+	for i, reg := range info.Region {
+		if regionNeedsIPSanitization(reg, true) {
+			regions[i] = sanitizeDERPRegion(reg, true)
+			changed = true
+		} else {
+			regions[i] = reg
+		}
+	}
+	if !changed {
+		return address
+	}
+	info.Region = regions
+	return info.Addr()
+}
+
 func (t *Tunnel) forward(config Config) error {
 	address, port, err := ParseLink(config.Link)
 	if err != nil {
 		return err
+	}
+	if config.DERPMapURL == "" {
+		address = sanitizeTailcatAddressForForward(address)
 	}
 	t.client = &tailcat.Client{Server: address, Key: t.Identity.Private, Logf: discard, DERPMapURL: config.DERPMapURL}
 	// Binding is synchronous; connecting is asynchronous, including on cold launch.
@@ -154,9 +246,34 @@ func (t *Tunnel) serve(config Config) error {
 		t.server.Region = &tailcfg.DERPRegion{RegionID: 999, RegionCode: "custom", RegionName: "Custom relay",
 			Nodes: []*tailcfg.DERPNode{{Name: "custom", RegionID: 999, HostName: u.Hostname(), DERPPort: port}}}
 	} else if len(t.Identity.Public.Region) > 0 && config.DERPMapURL == "" {
-		t.server.Region = t.Identity.Public.Region[0]
+		t.server.Region = sanitizeDERPRegion(t.Identity.Public.Region[0], true)
 	} else if config.DERPMapURL == "" {
-		t.server.RegionID = t.Identity.Public.RegionID
+		pickCtx, pickCancel := context.WithTimeout(t.ctx, 15*time.Second)
+		if dm, fetchErr := tailcat.FetchDERPMap(pickCtx, tailcat.ExpandForServer); fetchErr == nil && dm != nil {
+			sanitized := sanitizeDERPMap(dm, true)
+			if t.Identity.Public.RegionID > 0 {
+				if reg := sanitized.Regions[t.Identity.Public.RegionID]; reg != nil {
+					t.server.Region = reg
+				}
+			}
+			if t.server.Region == nil {
+				if bestID, pickErr := tailcat.PickBestRegion(pickCtx, sanitized); pickErr == nil && bestID > 0 {
+					t.server.Region = sanitized.Regions[bestID]
+				}
+			}
+			if t.server.Region == nil {
+				for _, id := range sanitized.RegionIDs() {
+					if reg := sanitized.Regions[id]; reg != nil && len(reg.Nodes) > 0 {
+						t.server.Region = reg
+						break
+					}
+				}
+			}
+		}
+		pickCancel()
+		if t.server.Region == nil {
+			t.server.RegionID = t.Identity.Public.RegionID
+		}
 	}
 	ctx, cancel := context.WithTimeout(t.ctx, 35*time.Second)
 	defer cancel()

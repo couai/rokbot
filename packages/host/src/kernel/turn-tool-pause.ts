@@ -5,6 +5,7 @@ import type { ApprovalCoordinator } from './approval-coordinator.js';
 import type { AutoReviewAppliedRule } from './auto-review.js';
 import { buildPendingToolBatch, type PendingToolBatchStore, type ToolBatchResult } from './engine/index.js';
 import type { ToolCall } from './providers/types.js';
+import type { AutomationRunContext } from './scheduler/types.js';
 
 function normalizeCardOptions(raw: unknown): Record<string, unknown>[] {
   if (!Array.isArray(raw)) return [];
@@ -61,6 +62,8 @@ export interface ToolInteraction {
   isGroup: boolean;
   author?: { id: string; name: string; kind: 'agent' };
   regeneratedFromEntryId?: string;
+  automationRun?: AutomationRunContext;
+  approvalExpiredFallback?: boolean;
 }
 
 export interface ToolPauseDeps {
@@ -78,7 +81,7 @@ export function pauseToolBatch(
   journalTurnId: string,
   pendingApprovalMetaById: ReadonlyMap<string, PendingApproval>,
 ): void {
-  const { conversation, speaker, requestId, userId, isGroup, author, regeneratedFromEntryId } = interaction;
+  const { conversation, speaker, requestId, userId, isGroup, author, regeneratedFromEntryId, automationRun } = interaction;
   const convId = conversation.id;
   const tc = batchResult.pausedToolCall;
   if (batchResult.kind === 'widget' || batchResult.kind === 'user-form') {
@@ -191,6 +194,7 @@ export function pauseToolBatch(
       expiresAtMs: meta.expiresAtMs,
       ...(author ? { author } : {}),
       ...(regeneratedFromEntryId ? { regeneratedFromEntryId } : {}),
+      ...(automationRun ? { automationRun } : {}),
       parkedBatch,
     });
   }

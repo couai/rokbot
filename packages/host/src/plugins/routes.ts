@@ -21,7 +21,20 @@ import {
   listWorkbenchProxyMachines,
   type CodingWorkbenchRuntimeContext,
 } from './coding-workbench-remote.js';
+import {
+  cancelPluginSchedule,
+  insertPluginSchedule,
+  listPluginSchedules,
+} from '../kernel/scheduler/automations.js';
+import { ensurePluginScheduleTrigger } from './declarative-schedule.js';
 import { readInstalledPluginStaticAsset, validateRegistryUrl, type RemotePluginBundle } from './hot-plug.js';
+import type { PluginStateScope } from './state-store.js';
+import {
+  canPluginReadSchedules,
+  canPluginReadState,
+  canPluginWriteSchedules,
+  canPluginWriteState,
+} from './types.js';
 
 export interface PluginRouteDeps {
   db: HostDatabase;
@@ -36,6 +49,28 @@ function assertAdmin(auth: AuthContext): void {
   if (auth.user.role !== 'admin') {
     throw forbidden('admin role required');
   }
+}
+
+function resolveAuthorizedPluginAgentId(
+  deps: PluginRouteDeps,
+  auth: AuthContext,
+  rawAgentId: string | undefined,
+): string | undefined {
+  if (rawAgentId) {
+    if (deps.auth) {
+      deps.auth.assertAgentAccess(auth, rawAgentId);
+    } else {
+      const ag = deps.db.getAgentRecord(rawAgentId);
+      if (!ag || ag.ownerUserId !== auth.user.id) {
+        throw forbidden('access denied to target agent');
+      }
+    }
+    return rawAgentId;
+  }
+  const ownFirst = deps.db.db
+    .prepare('SELECT id FROM agents WHERE owner_user_id = ? ORDER BY created_at_ms ASC LIMIT 1')
+    .get(auth.user.id) as { id?: string } | undefined;
+  return ownFirst?.id || undefined;
 }
 
 function sendSandboxedHtml(res: ServerResponse, html: string, csp: string): void {
@@ -79,6 +114,10 @@ export async function handlePluginRoutes(
       return true;
     }
     const theme = url.searchParams.get('theme') === 'dark' ? 'dark' : 'light';
+    const installedPlugin = engine.getInstalled(pluginId);
+    if (!installedPlugin || !installedPlugin.enabled) {
+      throw notFound(`plugin not found or disabled: ${pluginId}`);
+    }
     const diskEntry = await readInstalledPluginStaticAsset({
       dataDir: deps.db.dataDir,
       pluginId,
@@ -108,6 +147,12 @@ export async function handlePluginRoutes(
     const ticketOk = engine.verifyUiTicket(pluginId, ticket);
     if (!ticketOk && !auth) {
       throw unauthorized('valid plugin UI ticket or authentication required');
+    }
+    const installedPlugin = engine.getInstalled(pluginId);
+    if (!installedPlugin || !installedPlugin.enabled) {
+      res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Plugin not found or disabled' }));
+      return true;
     }
     const asset = await readInstalledPluginStaticAsset({
       dataDir: deps.db.dataDir,
@@ -486,20 +531,11 @@ export async function handlePluginRoutes(
     if (pluginId === 'markdown-exporter' && !reqAgentId) {
       throw badRequest('agentId is required for markdown-exporter');
     }
-    if (reqAgentId) {
-      if (deps.auth) {
-        deps.auth.assertAgentAccess(auth, reqAgentId);
-      } else {
-        const ag = deps.db.getAgentRecord(reqAgentId);
-        if (!ag || ag.ownerUserId !== auth.user.id) {
-          throw forbidden('access denied to target agent');
-        }
-      }
-    }
+    const resolvedAgentId = resolveAuthorizedPluginAgentId(deps, auth, reqAgentId);
     const result = await engine.executeAction(pluginId, {
       actionId: typeof body.actionId === 'string' ? body.actionId : undefined,
       slotId: typeof body.slotId === 'string' ? body.slotId : undefined,
-      agentId: reqAgentId,
+      agentId: resolvedAgentId,
       userId: auth.user.id,
       payload:
         body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
@@ -510,10 +546,221 @@ export async function handlePluginRoutes(
     return true;
   }
 
+  /* ---------------------- /local/plugins/:id/state ---------------------- */
+  const stateBaseMatch = /^\/local\/plugins\/([^/]+)\/state(?:\/([^/]+))?$/.exec(pathname);
+  if (stateBaseMatch && (method === 'GET' || method === 'PUT' || method === 'PATCH' || method === 'POST' || method === 'DELETE')) {
+    const pluginId = decodeURIComponent(stateBaseMatch[1]!);
+    const keyFromPath = stateBaseMatch[2] ? decodeURIComponent(stateBaseMatch[2]) : undefined;
+    const plugin = engine.getInstalled(pluginId);
+    if (!plugin) throw notFound(`plugin not found: ${pluginId}`);
+    if (!plugin.enabled) throw forbidden(`plugin "${pluginId}" is disabled`);
+
+    const isRead = method === 'GET';
+    if (isRead && !canPluginReadState(plugin.manifest)) {
+      throw forbidden(`plugin "${pluginId}" lacks state:read permission`);
+    }
+    if (!isRead && !canPluginWriteState(plugin.manifest)) {
+      throw forbidden(`plugin "${pluginId}" lacks state:write permission`);
+    }
+
+    const resolveScopeAndAgent = (rawScope: unknown, rawAgentId: unknown): { scope: PluginStateScope; agentId?: string } => {
+      const scope: PluginStateScope = rawScope === 'agent' ? 'agent' : 'user';
+      if (scope === 'agent') {
+        const cleanAgentId = typeof rawAgentId === 'string' ? rawAgentId.trim() : '';
+        if (!cleanAgentId) {
+          throw badRequest('agentId is required when scope is "agent"');
+        }
+        if (!deps.auth) {
+          throw forbidden('authorization service unavailable');
+        }
+        deps.auth.assertAgentAccess(auth, cleanAgentId);
+        return { scope: 'agent', agentId: cleanAgentId };
+      }
+      return { scope: 'user' };
+    };
+
+    if (method === 'GET') {
+      const key = keyFromPath ?? (url.searchParams.get('key')?.trim() || undefined);
+      const { scope, agentId } = resolveScopeAndAgent(
+        url.searchParams.get('scope') ?? undefined,
+        url.searchParams.get('agentId') ?? undefined,
+      );
+      if (key) {
+        const entry = engine.stateStore.get({ pluginId, ownerUserId: auth.user.id, key, scope, agentId });
+        sendJson(res, 200, {
+          ok: true,
+          found: Boolean(entry),
+          key,
+          scope,
+          agentId: agentId ?? null,
+          value: entry ? entry.value : null,
+          ...(entry ? { updatedAtMs: entry.updatedAtMs } : {}),
+        });
+      } else {
+        const prefix = url.searchParams.get('prefix') ?? undefined;
+        const limitRaw = url.searchParams.get('limit');
+        const limit = limitRaw ? Number(limitRaw) : undefined;
+        const entries = engine.stateStore.list({
+          pluginId,
+          ownerUserId: auth.user.id,
+          scope,
+          agentId,
+          prefix,
+          limit: limit && Number.isFinite(limit) ? limit : undefined,
+        });
+        sendJson(res, 200, { ok: true, scope, agentId: agentId ?? null, entries });
+      }
+      return true;
+    }
+
+    if (method === 'DELETE') {
+      const key = keyFromPath ?? (url.searchParams.get('key')?.trim() || '');
+      if (!key) throw badRequest('state key is required');
+      const { scope, agentId } = resolveScopeAndAgent(
+        url.searchParams.get('scope') ?? undefined,
+        url.searchParams.get('agentId') ?? undefined,
+      );
+      const deleted = engine.stateStore.delete({ pluginId, ownerUserId: auth.user.id, key, scope, agentId });
+      sendJson(res, 200, { ok: true, deleted, key, scope, agentId: agentId ?? null });
+      return true;
+    }
+
+    const body = (await readJson(req, 128 * 1024)) as Record<string, unknown>;
+    const key = keyFromPath ?? (typeof body.key === 'string' ? body.key.trim() : '');
+    if (!key) throw badRequest('state key is required');
+    const { scope, agentId } = resolveScopeAndAgent(body.scope, body.agentId);
+    const entry = engine.stateStore.set({
+      pluginId,
+      ownerUserId: auth.user.id,
+      key,
+      value: body.value,
+      scope,
+      agentId,
+    });
+    sendJson(res, 200, { ok: true, entry });
+    return true;
+  }
+
+  /* ---------------------- /local/plugins/:id/events ---------------------- */
+  const pluginEventsMatch = /^\/local\/plugins\/([^/]+)\/events$/.exec(pathname);
+  if (pluginEventsMatch && method === 'POST') {
+    const pluginId = decodeURIComponent(pluginEventsMatch[1]!);
+    const plugin = engine.getInstalled(pluginId);
+    if (!plugin || !plugin.enabled) throw notFound(`plugin not found or disabled: ${pluginId}`);
+    const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+    const eventName = typeof body.event === 'string' ? body.event.trim() : '';
+    if (!eventName) throw badRequest('event is required');
+    const declaredEvents = plugin.manifest?.events ?? [];
+    if (!declaredEvents.includes(eventName) && !declaredEvents.includes('*')) {
+      throw forbidden(`event "${eventName}" is not declared in plugin "${pluginId}" manifest.events`);
+    }
+    const reqAgentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : undefined;
+    if (reqAgentId) {
+      if (!deps.auth) throw forbidden('authorization service unavailable');
+      deps.auth.assertAgentAccess(auth, reqAgentId);
+    }
+    const trig = engine.getTriggerEngine();
+    if (!trig) throw badRequest('plugin trigger engine unavailable');
+    const data =
+      body.data && typeof body.data === 'object' && !Array.isArray(body.data)
+        ? (body.data as Record<string, unknown>)
+        : {};
+    const out = await trig.handleEvent({
+      pluginId,
+      event: eventName,
+      ownerUserId: auth.user.id,
+      data: reqAgentId ? { ...data, agentId: reqAgentId } : data,
+    });
+    sendJson(res, 200, { ...out, pluginId, event: eventName });
+    return true;
+  }
+
+  /* ---------------------- /local/plugins/:id/schedules ---------------------- */
+  const schedulesMatch = /^\/local\/plugins\/([^/]+)\/schedules(?:\/([^/]+))?$/.exec(pathname);
+  if (schedulesMatch && (method === 'GET' || method === 'POST' || method === 'DELETE')) {
+    const pluginId = decodeURIComponent(schedulesMatch[1]!);
+    const scheduleId = schedulesMatch[2] ? decodeURIComponent(schedulesMatch[2]) : undefined;
+    const plugin = engine.getInstalled(pluginId);
+    if (!plugin || !plugin.enabled) throw notFound(`plugin not found or disabled: ${pluginId}`);
+    const isRead = method === 'GET';
+    if (isRead && !canPluginReadSchedules(plugin.manifest)) {
+      throw forbidden(`plugin "${pluginId}" lacks schedules:read permission`);
+    }
+    if (!isRead && !canPluginWriteSchedules(plugin.manifest)) {
+      throw forbidden(`plugin "${pluginId}" lacks schedules:write permission`);
+    }
+    if (method === 'GET') {
+      const reqAgentId = url.searchParams.get('agentId')?.trim() || undefined;
+      if (reqAgentId) {
+        if (!deps.auth) throw forbidden('authorization service unavailable');
+        deps.auth.assertAgentAccess(auth, reqAgentId);
+      }
+      const schedules = listPluginSchedules(deps.db, {
+        pluginId,
+        ownerUserId: auth.user.id,
+        agentId: reqAgentId,
+      });
+      sendJson(res, 200, { ok: true, schedules });
+      return true;
+    }
+    if (method === 'DELETE') {
+      const targetId = scheduleId ?? url.searchParams.get('id')?.trim() ?? '';
+      if (!targetId) throw badRequest('scheduleId is required');
+      const deleted = cancelPluginSchedule(deps.db, {
+        pluginId,
+        ownerUserId: auth.user.id,
+        scheduleId: targetId,
+      });
+      if (!deleted) throw notFound(`plugin schedule not found: ${targetId}`);
+      sendJson(res, 200, { ok: true, deleted: true, id: targetId });
+      return true;
+    }
+    const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+    const reqAgentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : undefined;
+    const resolvedAgentId = resolveAuthorizedPluginAgentId(deps, auth, reqAgentId);
+    if (!resolvedAgentId) throw badRequest('agentId is required');
+    const cron = typeof body.cron === 'string' ? body.cron.trim() : undefined;
+    const rawDue = body.dueAt ?? body.runAtMs;
+    const runAtMs =
+      typeof rawDue === 'number' && Number.isFinite(rawDue)
+        ? rawDue
+        : typeof rawDue === 'string' && rawDue.trim() && Number.isFinite(Date.parse(rawDue.trim()))
+          ? Date.parse(rawDue.trim())
+          : undefined;
+    const name = String(body.name ?? body.title ?? `${plugin.name} schedule`).trim() || `${plugin.name} schedule`;
+    const payload =
+      body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
+        ? { name, message: name, ...(body.payload as Record<string, unknown>) }
+        : { name, message: name };
+    const created = insertPluginSchedule(deps.db, {
+      pluginId,
+      agentId: resolvedAgentId,
+      ownerUserId: auth.user.id,
+      name,
+      cron,
+      runAtMs,
+      timeZone: typeof body.timeZone === 'string' ? body.timeZone : null,
+      payload,
+    });
+    ensurePluginScheduleTrigger({
+      triggers: engine.getTriggerEngine(),
+      plugin,
+      agentId: resolvedAgentId,
+      ownerUserId: auth.user.id,
+      role: auth.user.role,
+    });
+    sendJson(res, 201, { ok: true, schedule: created, id: created.id, agentId: resolvedAgentId });
+    return true;
+  }
+
   /* ---------------------- /local/plugins/:id/ui ---------------------- */
   const localUiMatch = /^\/local\/plugins\/([^/]+)\/ui$/.exec(pathname);
   if (localUiMatch && method === 'GET') {
     const pluginId = decodeURIComponent(localUiMatch[1]!);
+    const installedPlugin = engine.getInstalled(pluginId);
+    if (!installedPlugin || !installedPlugin.enabled) {
+      throw notFound(`plugin not found or disabled: ${pluginId}`);
+    }
     const theme = url.searchParams.get('theme') === 'dark' ? 'dark' : 'light';
     const diskEntry = await readInstalledPluginStaticAsset({
       dataDir: deps.db.dataDir,
@@ -568,34 +815,27 @@ export async function handlePluginRoutes(
       return true;
     }
     const installed = engine.getInstalled(pluginId);
-    if (installed && installed.enabled) {
-      const reqAgentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : undefined;
-      if (pluginId === 'markdown-exporter' && !reqAgentId) {
-        throw badRequest('agentId is required for markdown-exporter');
-      }
-      if (reqAgentId) {
-        if (deps.auth) {
-          deps.auth.assertAgentAccess(auth, reqAgentId);
-        } else {
-          const ag = deps.db.getAgentRecord(reqAgentId);
-          if (!ag || ag.ownerUserId !== auth.user.id) {
-            throw forbidden('access denied to target agent');
-          }
-        }
-      }
-      const result = await engine.executeAction(pluginId, {
-        actionId: command,
-        agentId: reqAgentId,
-        userId: auth.user.id,
-        payload: {
-          ...(body.args && typeof body.args === 'object' ? (body.args as Record<string, unknown>) : {}),
-          ...(machineId && machineId !== 'local' ? { machineId } : {}),
-        },
-      });
-      sendJson(res, 200, { ok: result.ok, data: { machineId, pluginId, command, result } });
-      return true;
+    if (!installed) {
+      throw notFound(`plugin not found: ${pluginId}`);
     }
-    sendJson(res, 200, { ok: true, data: { machineId, pluginId, command, result: null } });
+    if (!installed.enabled) {
+      throw forbidden(`plugin is disabled: ${pluginId}`);
+    }
+    const reqAgentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : undefined;
+    if (pluginId === 'markdown-exporter' && !reqAgentId) {
+      throw badRequest('agentId is required for markdown-exporter');
+    }
+    const resolvedAgentId = resolveAuthorizedPluginAgentId(deps, auth, reqAgentId);
+    const result = await engine.executeAction(pluginId, {
+      actionId: command,
+      agentId: resolvedAgentId,
+      userId: auth.user.id,
+      payload: {
+        ...(body.args && typeof body.args === 'object' ? (body.args as Record<string, unknown>) : {}),
+        ...(machineId && machineId !== 'local' ? { machineId } : {}),
+      },
+    });
+    sendJson(res, 200, { ok: result.ok, data: { machineId, pluginId, command, result } });
     return true;
   }
 

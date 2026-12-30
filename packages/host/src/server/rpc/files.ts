@@ -102,7 +102,7 @@ export function readAttachmentImage({ deps, method, args, auth }: FileCall): unk
     !explicitAgentId && !path.isAbsolute(cleaned) && !filePath.startsWith('file://')
       ? absCleaned
       : filePath;
-  return deps.attachments.readImageDataUrl(targetPath, false, inferredAgentId);
+  return deps.attachments.readImageDataUrlAsync(targetPath, false, inferredAgentId);
 }
 
 export function readAttachmentText({ deps, method, args, auth }: FileCall): unknown {

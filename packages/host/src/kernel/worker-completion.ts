@@ -104,13 +104,15 @@ export class WorkerCompletion {
     }
     const skipWake = this.deps.workerActivity.backgroundWakeSkip.delete(record.id);
     this.deps.workerActivity.subagentLiveActivity.delete(record.id);
-    if (record.origin !== 'voice') {
-      if (record.background && !(this.deps.pendingWorkLedger.shuttingDown && outcome.status !== 'done')) {
-        this.deps.pendingWorkLedger.disarmSubagent(record.conversationAgentId, record.id);
-      }
-      if (this.deps.db.db.open && !(this.deps.pendingWorkLedger.shuttingDown && outcome.status !== 'done')) {
-        this.deps.syncActiveProgress(record.conversationAgentId, { publish: true });
-      }
+    if (record.background && !(this.deps.pendingWorkLedger.shuttingDown && outcome.status !== 'done')) {
+      this.deps.pendingWorkLedger.disarmSubagent(record.conversationAgentId, record.id);
+    }
+    if (
+      record.origin !== 'voice' &&
+      this.deps.db.db.open &&
+      !(this.deps.pendingWorkLedger.shuttingDown && outcome.status !== 'done')
+    ) {
+      this.deps.syncActiveProgress(record.conversationAgentId, { publish: true });
     }
     if (!this.deps.db.db.open) return;
     const conv = this.deps.db.getAgentRecord(record.conversationAgentId);

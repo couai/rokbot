@@ -162,18 +162,24 @@ function readDepsSignature(pkgPath) {
   }
 }
 
+export async function probeHealthOnce(origin, { timeoutMs = 1_200 } = {}) {
+  try {
+    const res = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(timeoutMs) });
+    if (res.ok) {
+      const body = await res.json().catch(() => ({}));
+      if (body?.ok) return body;
+    }
+  } catch {
+    // unreachable
+  }
+  return null;
+}
+
 export async function waitForHealth(origin, { timeoutMs = 25_000 } = {}) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(2_000) });
-      if (res.ok) {
-        const body = await res.json().catch(() => ({}));
-        if (body?.ok) return body;
-      }
-    } catch {
-      // retry
-    }
+    const body = await probeHealthOnce(origin, { timeoutMs: 2_000 });
+    if (body) return body;
     await new Promise((r) => setTimeout(r, 300));
   }
   return null;
@@ -367,6 +373,10 @@ export async function startNativeHost(home, state = {}, { wait = true, onProgres
     const health = await waitForHealth(origin, { timeoutMs: 2_000 });
     return { alreadyRunning: true, pid: existingPid, entry: found.entry, origin, health };
   }
+  const liveHealth = await probeHealthOnce(origin, { timeoutMs: 800 });
+  if (liveHealth) {
+    return { alreadyRunning: true, pid: null, unmanaged: true, entry: found.entry, origin, health: liveHealth };
+  }
 
   ensureNativeHostDeps(found.entry, { home, source: found.source, onProgress });
 
@@ -380,6 +390,7 @@ export async function startNativeHost(home, state = {}, { wait = true, onProgres
   const port = String(env.ROKBOT_PUBLIC_PORT || env.PORT || state?.port || DEFAULT_NATIVE_PORT);
   const boxMode = env.ROKBOT_BOX_MODE || state?.boxMode || 'host';
   const webDist = path.join(path.dirname(found.entry), '..', 'web-dist');
+  const managedPidPath = pidFile(home);
 
   const args = [found.entry, '--host', host, '--port', port, '--data', dataDir, '--box-mode', boxMode];
   if (fs.existsSync(path.join(webDist, 'index.html'))) {
@@ -394,14 +405,28 @@ export async function startNativeHost(home, state = {}, { wait = true, onProgres
       ...env,
       ROKBOT_DATA_DIR: dataDir,
       ROKBOT_BOX_MODE: boxMode,
+      ROKBOT_PID_FILE: managedPidPath,
     },
   });
   fs.closeSync(logFd);
   if (!child.pid) fail('启动原生 Host 失败：未获得 PID');
-  writePrivateFile(pidFile(home), `${child.pid}\n`);
+  let exitCode = null;
+  child.once('exit', (code) => {
+    exitCode = code ?? 1;
+  });
+  writePrivateFile(managedPidPath, `${child.pid}\n`);
   child.unref();
 
   const health = wait ? await waitForHealth(origin, { timeoutMs: 25_000 }) : null;
+  if (wait && (exitCode !== null || !isPidAlive(child.pid))) {
+    try {
+      const currentPid = fs.readFileSync(managedPidPath, 'utf8').trim();
+      if (currentPid === String(child.pid)) fs.rmSync(managedPidPath, { force: true });
+    } catch {
+      // ignore
+    }
+    fail(`原生 Host 启动后提前退出（可能是端口冲突或 EADDRINUSE）。请查看日志：${logPath}`);
+  }
   if (wait && !health) {
     fail(`原生 Host 启动超时（${origin}）。请查看日志：${logPath}`);
   }

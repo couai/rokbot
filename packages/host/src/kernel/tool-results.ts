@@ -132,6 +132,7 @@ export class ToolResultPublisher {
   ): Promise<void> {
     if (signal?.aborted) return;
     if (execRes.imageAttachment) {
+      const captionText = execRes.imageAttachment.caption?.trim() ?? '';
       const imgEntry = this.deps.db.appendTranscriptEntry(agentId, {
         kind: 'send-message',
         id: `img-${uuid().slice(0, 12)}`,
@@ -140,7 +141,7 @@ export class ToolResultPublisher {
         ...(author ? { author } : {}),
         message: {
           type: 'image',
-          content: execRes.imageAttachment.caption ?? '',
+          content: captionText,
           attachments: [
             {
               kind: 'image',
@@ -150,6 +151,7 @@ export class ToolResultPublisher {
               width: execRes.imageAttachment.width,
               height: execRes.imageAttachment.height,
               sizeBytes: execRes.imageAttachment.sizeBytes,
+              ...(captionText ? { caption: captionText } : {}),
             },
           ],
         },
@@ -214,6 +216,7 @@ export class ToolResultPublisher {
     }
 
     if (execRes.videoAttachment) {
+      const captionText = execRes.videoAttachment.caption?.trim() ?? '';
       const videoEntry = this.deps.db.appendTranscriptEntry(agentId, {
         kind: 'send-message',
         id: `vid-${uuid().slice(0, 12)}`,
@@ -222,7 +225,7 @@ export class ToolResultPublisher {
         ...(author ? { author } : {}),
         message: {
           type: 'video',
-          content: execRes.videoAttachment.caption ?? '',
+          content: captionText,
           attachments: [
             {
               kind: 'video',
@@ -230,6 +233,7 @@ export class ToolResultPublisher {
               fileName: execRes.videoAttachment.fileName,
               mimeType: execRes.videoAttachment.mimeType,
               sizeBytes: execRes.videoAttachment.sizeBytes,
+              ...(captionText ? { caption: captionText } : {}),
             },
           ],
         },

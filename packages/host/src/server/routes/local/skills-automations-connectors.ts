@@ -1,13 +1,24 @@
 import { ConnectorsManager, isHostOnlyConnectorMeta } from '../../../connectors/manager.js';
 import { handleConnectorRoutes } from '../../../connectors/routes.js';
 import { getPluginEngine, redactPluginConfig } from '../../../plugins/engine.js';
-import { isValidCron } from '../../../kernel/scheduler.js';
+import { AUTOMATION_UNATTENDED_POLICIES, isValidCron, type AutomationUnattendedPolicy } from '../../../kernel/scheduler.js';
 import { badRequest, conflict, forbidden, HttpError, notFound, readJson, sendJson } from '../../../util/http.js';
 import { uuid } from '../../../util/ids.js';
 import { handleFederationLocalRoutes } from '../../federation.js';
 import { handleLocalExecRoutes } from '../../local-exec.js';
 import { handleShareRoutes } from '../../sharing.js';
 import { buildUserProfilePayload, mapCanvasRow, type LocalRouteContext } from './helpers.js';
+
+function parseHttpUnattendedPolicy(raw: unknown, role: 'admin' | 'member'): AutomationUnattendedPolicy | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string' || !AUTOMATION_UNATTENDED_POLICIES.includes(raw as AutomationUnattendedPolicy)) {
+    throw badRequest('unattendedPolicy must be ask, allow-read-only, allow-all, or skip');
+  }
+  if (raw === 'allow-all' && role !== 'admin') {
+    throw forbidden('admin permission required for unattendedPolicy=allow-all');
+  }
+  return raw as AutomationUnattendedPolicy;
+}
 
 export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRouteContext): Promise<boolean> {
   const { req, res, url, pathname, method, auth, deps, origin } = ctx;
@@ -204,11 +215,12 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
   if (pathname === '/local/automations' && (method === 'GET' || method === 'POST')) {
     if (method === 'GET') {
       const agentId = url.searchParams.get('agentId');
+      const includePlugin = url.searchParams.get('includePlugin') === '1' || url.searchParams.get('includePlugin') === 'true';
       if (agentId) {
         deps.auth.assertAgentAccess(auth, agentId);
-        sendJson(res, 200, { ok: true, automations: deps.scheduler.listForAgent(agentId) });
+        sendJson(res, 200, { ok: true, automations: deps.scheduler.listForAgent(agentId, { includePlugin }) });
       } else {
-        sendJson(res, 200, { ok: true, automations: deps.scheduler.listAll(auth.user.id) });
+        sendJson(res, 200, { ok: true, automations: deps.scheduler.listAll(auth.user.id, { includePlugin }) });
       }
       return true;
     }
@@ -236,6 +248,7 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
     const prompt = String(body.prompt ?? '').trim();
     if (triggerType === 'cron' && (!cron || !isValidCron(cron))) throw badRequest('invalid cron expression');
     if (!prompt) throw badRequest('prompt is required');
+    const unattendedPolicy = parseHttpUnattendedPolicy(body.unattendedPolicy, auth.user.role);
     const created = deps.scheduler.createAutomation(agentId, {
       name,
       triggerType,
@@ -246,6 +259,7 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
       triggerDescription: typeof body.triggerDescription === 'string' ? body.triggerDescription : undefined,
       eventTrigger: body.eventTrigger && typeof body.eventTrigger === 'object' ? (body.eventTrigger as Record<string, unknown>) : undefined,
       deliveryTarget: typeof body.deliveryTarget === 'string' ? body.deliveryTarget : undefined,
+      unattendedPolicy,
       prompt,
       enabled: body.enabled !== false,
     });
@@ -320,6 +334,7 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
       if ((triggerType === undefined || triggerType === 'cron') && typeof cron === 'string' && cron.trim().length > 0 && !isValidCron(cron)) {
         throw badRequest('invalid cron expression');
       }
+      const unattendedPolicy = parseHttpUnattendedPolicy(body.unattendedPolicy, auth.user.role);
       const updated = deps.scheduler.updateAutomation(row.agent_id, autoId, {
         name: typeof body.name === 'string' ? body.name : undefined,
         triggerType,
@@ -330,6 +345,7 @@ export async function handleLocalSkillsAutomationsConnectorsRoutes(ctx: LocalRou
         triggerDescription: typeof body.triggerDescription === 'string' ? body.triggerDescription : undefined,
         eventTrigger: body.eventTrigger && typeof body.eventTrigger === 'object' ? (body.eventTrigger as Record<string, unknown>) : undefined,
         deliveryTarget: typeof body.deliveryTarget === 'string' ? body.deliveryTarget : undefined,
+        unattendedPolicy,
         prompt: typeof body.prompt === 'string' ? body.prompt : undefined,
         enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
       });

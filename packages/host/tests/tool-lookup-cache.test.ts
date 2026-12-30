@@ -40,24 +40,26 @@ function setup(fetchImpl?: FetchLike) {
 describe('ToolRunner resolved tool catalogs', () => {
   it('scopes Host discovery to the live workspace while honoring explicit grants and mixed requests', async () => {
     const { server, runner, tools, names, userId } = setup();
-    server.db.updateAgentFields('main', { executionMode: 'single' });
     server.connectors.setBotToolPermissions('main', { defaultLevel: 'deny', tools: {
       box_read_file: 'allow', box_edit_file: 'allow', box_grep: 'allow',
     } });
     const extra = ['DispatchWorkerTask', 'HostSystemInfo'];
     const sessionTools = partitionDeferredTools(tools(), new Set(), {
-      executionMode: 'single', managedShell: true, isGroup: false,
+      managedShell: true, isGroup: false,
     }).activeTools;
-    const search = (names: string[]) => runner.execute('main', userId, 'ToolSearch', { names }, { sessionTools });
-    for (const name of extra) expect(names()).not.toContain(name);
-    const mixed = await search(['ToolSearch', 'box_grep', ...extra, 'ListPlugins']);
-    expect(mixed.output).toMatchObject({ activated: ['ListPlugins'], tools: [{ name: 'ListPlugins' }] });
-    expect([...(runner.getHooks().getActivatedDeferredToolsFn!('main'))]).toEqual([]);
-    server.db.updateAgentFields('main', { executionMode: 'adaptive' });
+    const search = (searchNames: string[]) => runner.execute('main', userId, 'ToolSearch', { names: searchNames }, { sessionTools });
     expect(names()).toEqual(expect.arrayContaining(extra));
-    server.db.updateAgentFields('main', { executionMode: 'single' });
+    expect(sessionTools.some((t) => t.name === 'DispatchWorkerTask')).toBe(false);
+    expect(sessionTools.some((t) => t.name === 'HostSystemInfo')).toBe(false);
+    const mixed = await search(['ToolSearch', 'box_grep', ...extra, 'ListPlugins']);
+    expect(mixed.output).toMatchObject({ activated: ['DispatchWorkerTask', 'HostSystemInfo', 'ListPlugins'] });
+    expect([...(runner.getHooks().getActivatedDeferredToolsFn!('main'))]).toEqual([]);
     server.connectors.setBotToolPermissions('main', { tools: { await_shell: 'allow' } });
     expect(names()).toEqual(expect.arrayContaining(extra));
+    expect(
+      partitionDeferredTools(tools(), new Set(), { managedShell: true, isGroup: false })
+        .activeTools.some((t) => t.name === 'DispatchWorkerTask'),
+    ).toBe(true);
     server.connectors.setBotToolPermissions('main', { tools: {
       await_shell: 'deny', DispatchWorkerTask: 'allow', HostSystemInfo: 'ask',
     } });
@@ -85,14 +87,13 @@ describe('ToolRunner resolved tool catalogs', () => {
     expect([...runner.getHooks().getActivatedDeferredToolsFn!('main')]).toEqual([]);
   });
 
-  it('keeps direct note calls schema-stable in single mode and appends only permitted discoveries', async () => {
+  it('keeps direct note calls schema-stable and appends only permitted discoveries', async () => {
     const { server, userId, tools } = setup();
-    server.db.updateAgentFields('main', { executionMode: 'single' });
     server.db.saveMemoryConfig({ enabled: false });
     server.connectors.setBotToolPermissions('main', {
       defaultLevel: 'deny', tools: { box_read_file: 'allow', box_read_files: 'allow', DeleteNote: 'deny' },
     });
-    const requested = ['ListNotes', 'RecallMemory', 'DispatchWorkerTask'];
+    const requested = ['ListNotes', 'RecallMemory', 'spawn_subagent'];
     const candidate = server.router.resolveCandidates('main')[0]!;
     const calls: string[][] = [];
     const prompts: string[] = [];
@@ -160,19 +161,20 @@ describe('ToolRunner resolved tool catalogs', () => {
     expect(server.kernel.tools.getToolsForAgent('main', { userId }).some(t => t.source === 'computer')).toBe(false);
   });
 
-  it('selects one background launcher and keeps group and memory tools ready when relevant', () => {
+  it('selects unified adaptive launchers and keeps group and memory tools ready when relevant', () => {
     const { tools } = setup();
     const all = tools();
-    const select = (memoryEnabled: boolean, isGroup: boolean, executionMode: 'adaptive' | 'single' = 'adaptive') => partitionDeferredTools(
-      all, new Set(), { enabled: true, executionMode, memoryEnabled, isGroup },
+    const select = (memoryEnabled: boolean, isGroup: boolean) => partitionDeferredTools(
+      all, new Set(), { enabled: true, memoryEnabled, isGroup },
     ).activeTools.map(t => t.name);
     const memory = ['RecallMemory', 'UpdateMemory', 'ManageMemory'];
-    const adaptive = select(true, false);
-    const single = select(false, false, 'single');
-    expect(adaptive).toEqual(expect.arrayContaining([...memory, 'DispatchWorkerTask', 'Task']));
-    expect(adaptive).not.toContain('spawn_subagent');
-    expect(single).toEqual(expect.arrayContaining(['spawn_subagent', 'Task']));
-    for (const name of [...memory, 'DispatchWorkerTask', 'ReadGroupChat']) expect(single).not.toContain(name);
+    const withMemory = select(true, false);
+    const noMemory = select(false, false);
+    expect(withMemory).toEqual(expect.arrayContaining([...memory, 'DispatchWorkerTask', 'Task']));
+    expect(withMemory).not.toContain('spawn_subagent');
+    expect(noMemory).toEqual(expect.arrayContaining(['DispatchWorkerTask', 'Task']));
+    expect(noMemory).not.toContain('spawn_subagent');
+    for (const name of [...memory, 'ReadGroupChat']) expect(noMemory).not.toContain(name);
     expect(select(false, true)).toEqual(expect.arrayContaining(['ReadGroupChat', 'ManageGroupMembers']));
   });
 
@@ -258,7 +260,6 @@ describe('ToolRunner resolved tool catalogs', () => {
 
   it('isolates worker discoveries and preserves their order across code worker steps and resumes', async () => {
     const { server, userId, runner } = setup();
-    server.db.updateAgentFields('main', { executionMode: 'single' });
     server.connectors.setBotToolPermissions('main', {
       defaultLevel: 'deny', tools: { box_read_file: 'allow', box_exec: 'deny', await_shell: 'deny' },
     });
@@ -440,7 +441,7 @@ describe('ToolRunner resolved tool catalogs', () => {
     expect(list).toHaveBeenLastCalledWith({ userId, role: 'member' });
   });
 
-  it('rebuilds after ToolSearch activates a deferred schema in just one conversation', async () => {
+  it('reuses cached catalog across ToolSearch activations in one conversation while keeping active sets isolated', async () => {
     const { server, runner, userId, tools } = setup();
     const resolve = vi.spyOn(server.connectors, 'listEnabledConnectorTools');
     const active = () => partitionDeferredTools(
@@ -451,7 +452,7 @@ describe('ToolRunner resolved tool catalogs', () => {
     expect(result.output).toMatchObject({ activated: ['ManageGoal'] });
     expect(active()).toContain('ManageGoal');
     expect(active()).toContain('ManageGoal');
-    expect(resolve).toHaveBeenCalledTimes(2);
+    expect(resolve).toHaveBeenCalledTimes(1);
     expect(runner.getHooks().getActivatedDeferredToolsFn!('other').has('ManageGoal')).toBe(false);
   });
 

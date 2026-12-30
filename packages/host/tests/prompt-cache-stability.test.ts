@@ -724,9 +724,6 @@ describe('prompt cache stability', () => {
     cleanups.push(mockLlm.close);
 
     const { server, admin } = await makeHostWithMockLlm(mockLlm.url);
-    // In dual-brain mode the frontdesk uses slim tools while forked subagents run with worker tools;
-    // disable dualBrainFrontdesk here to verify single-brain forked tool-list inheritance parity.
-    server.db.setHostSettings(admin.id, 'admin', { dualBrainFrontdesk: false });
 
     // Turn 1: establishes frozen system baseline.
     server.db.appendTranscriptEntry('main', {
@@ -1315,7 +1312,6 @@ describe('prompt cache stability', () => {
     serverB.db.insertAgent({ ...mainB, id: 'bot-task-bbb', name: 'Benchmark', isActive: false });
     serverB.db.insertAgent({ ...mainB, id: 'extra-peer-bbb', name: 'ExtraPeer', isActive: false });
     for (const [srv, id] of [[serverA, 'bot-task-aaa'], [serverB, 'bot-task-bbb']] as const) {
-      srv.db.updateAgentFields(id, { executionMode: 'single' });
       srv.connectors.setBotToolPermissions(id, {
         defaultLevel: 'deny',
         tools: {
@@ -1852,7 +1848,7 @@ describe('prompt cache stability', () => {
     expect(JSON.stringify(t5.messages)).not.toContain(customContract);
   });
 
-  it('falls back to isolated automation prompt for distinct routes (even in cooldown), demo mode, or dual-brain frontdesk', async () => {
+  it('falls back to isolated automation prompt for distinct routes (even in cooldown) or demo mode', async () => {
     const mockLlm = await startMockOpenAiChatServer((_body, callIndex) => ({
       text: `Reply ${callIndex}`,
     }));
@@ -1889,22 +1885,7 @@ describe('prompt cache stability', () => {
     expect(String(mockLlm.bodies[1]!.messages[0]!.content)).toContain('automated routine');
     expect(mockLlm.bodies[1]!.messages[0]).not.toEqual(mockLlm.bodies[0]!.messages[0]);
 
-    // Case B: dual-brain frontdesk enabled (same route for parent & automation)
-    server.db.saveModelConfig({
-      providers: [
-        { id: 'mock-prov', name: 'Mock Provider', apiFormat: 'openai', baseUrl: mockLlm.url, apiKey: 'sk-test-123456' },
-      ],
-      profiles: [
-        { id: 'mock-main', name: 'Main', providerId: 'mock-prov', model: 'mock-main-model' },
-      ],
-      defaultRoute: { profileId: 'mock-main' },
-    });
-    server.router.reloadFromDb();
-    const dualSpy = vi.spyOn(server.kernel, 'isDualBrainFrontdeskEnabled').mockReturnValue(true);
-    expect(server.kernel['history'].canAutomationShareParentPrefix('main', mainAgent, { userId: admin.id })).toBe(false);
-    dualSpy.mockRestore();
-
-    // Case C: demo mode keeps automation isolated from parent contract keywords
+    // Case B: demo mode keeps automation isolated from parent contract keywords
     const demoHost = await makeHostWithMockLlm();
     const demoMain = demoHost.server.db.getAgentRecord('main')!;
     expect(demoHost.server.kernel['history'].canAutomationShareParentPrefix('main', demoMain, { userId: demoHost.admin.id })).toBe(false);

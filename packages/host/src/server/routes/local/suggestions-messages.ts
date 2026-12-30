@@ -3,24 +3,52 @@ import { isEntryDeletable } from '@rokbot/protocol';
 
 import { isUserVoiceHabitCandidate } from '../../../kernel/kernel.js';
 import { stripThinkTagBlocks } from '../../../kernel/providers/think-tag-filter.js';
+import { capVoiceReasoningEffort } from '../../../kernel/voice-tools.js';
 
 import { badRequest, HttpError, notFound, readJson, sendJson } from '../../../util/http.js';
 import { sha256Hex, uuid } from '../../../util/ids.js';
 
 import {
   enforceMemberMediaQuota,
-  suggestionsMemoryCache,
+  getSuggestionsCacheEntry,
+  setSuggestionsCacheEntry,
+  getLastAgentSuggestionsEntry,
+  setLastAgentSuggestionsEntry,
   inFlightSuggestionPromises,
   getUserSuggestionsSettings,
   buildSmartSuggestions,
   buildSmartCompletion,
   normalizeDeletableText,
   normalizeSuggestionQuotes,
+  normalizeQuickPhrasesList,
+  validateSuggestionPromptInput,
+  hashSuggestionPrompt,
   extractSuggestionContext,
   buildSuggestionPromptMessages,
+  buildCompletionPromptMessages,
   parseSuggestionArray,
   type LocalRouteContext,
 } from './helpers.js';
+
+function resolveLowLatencySuggestionEffort(deps: LocalRouteContext['deps'], agentId: string): string | undefined {
+  try {
+    const { config } = deps.db.getModelConfigRow();
+    const scRoute = config.scenarioRoutes?.suggestions;
+    const hasExplicitEffort =
+      Boolean(scRoute?.profileId) &&
+      Boolean(scRoute?.effort) &&
+      scRoute?.effort !== 'default';
+    if (hasExplicitEffort) {
+      return scRoute?.effort;
+    }
+    const candidates = deps.router.resolveCandidates(agentId || 'main', 'suggestions');
+    const primary = candidates[0];
+    if (!primary) return undefined;
+    return capVoiceReasoningEffort(primary.effort, primary.efforts, false);
+  } catch {
+    return undefined;
+  }
+}
 
 const sharedSuggestionMeta = new WeakMap<
   Promise<{ aiSuggestions: string[]; source: 'model' | 'fallback' }>,
@@ -32,7 +60,6 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
 
   /* ------------------------- 10-21. Suggestions ------------------------- */
   if (pathname === '/local/suggestions' && method === 'POST') {
-    enforceMemberMediaQuota(deps.db, auth, 'suggestions');
     const ac = new AbortController();
     let sharedEntry: { ac: AbortController; listeners: number; prefetch: boolean } | null = null;
     const onClose = () => {
@@ -45,14 +72,17 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
         }
       }
     };
+    req.once('aborted', onClose);
     res.once('close', onClose);
     const body = (await readJson(req, 128 * 1024)) as Record<string, unknown>;
+    const isPrefetchRequest = body.prefetch === true;
     const agentId = String(body.agentId ?? '');
     const agentRec = agentId ? deps.auth.assertAgentAccess(auth, agentId) : null;
     const requestId = typeof body.requestId === 'string' ? body.requestId : uuid();
     const lang = typeof body.locale === 'string' && body.locale.trim() ? body.locale.trim() : 'en';
     const quotes = normalizeSuggestionQuotes(body.quotes);
     const forceRefresh = body.refresh === true || body.force === true;
+    const allowStale = body.allowStale === true;
     const excludeSuggestions = Array.isArray(body.excludeSuggestions)
       ? body.excludeSuggestions.map(String).map((s) => s.trim()).filter(Boolean).slice(0, 8)
       : [];
@@ -70,8 +100,24 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
     const contextDigest = sha256Hex(
       `${extracted.lastDialogueDigest}\0${extracted.formattedTranscript}\0${quoteHash}`,
     ).slice(0, 16);
-    const cacheKey = `${auth.user.id}:${agentId}:${lastEntryId}:${contextDigest}:${lang}`;
+    const promptHash = hashSuggestionPrompt(cfg.effectiveAiPrompt);
+    const cacheKey = `${auth.user.id}:${agentId}:${lastEntryId}:${contextDigest}:${lang}:${promptHash}`;
+    const lastAgentKey = `${auth.user.id}:${agentId}:${lang}:${promptHash}`;
+
+    // Short-circuit prefetch cache hits BEFORE charging member media quota or launching LLM calls.
+    if (isPrefetchRequest && !forceRefresh) {
+      const existingHit = getSuggestionsCacheEntry(cacheKey);
+      if (existingHit && (existingHit.source ?? 'model') === 'model') {
+        req.removeListener('aborted', onClose);
+        res.removeListener('close', onClose);
+        sendJson(res, 202, { accepted: true, cached: true, agentId, requestId });
+        return true;
+      }
+    }
+
+    enforceMemberMediaQuota(deps.db, auth, 'suggestions');
     const hasRealModel = !deps.router.isDemoForced() && deps.router.hasRealConfiguredKey();
+    const lowLatencyEffort = resolveLowLatencySuggestionEffort(deps, agentId);
 
     const runSuggestionGeneration = async (
       excludes: string[],
@@ -89,12 +135,14 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
             transcript: extracted.formattedTranscript,
             quotes,
             excludeSuggestions: excludes,
+            customPrompt: cfg.effectiveAiPrompt,
           });
           for await (const { event } of deps.router.streamWithFallback(
             agentId || 'main',
             {
               messages,
-              maxOutputTokens: 160,
+              maxOutputTokens: 320,
+              ...(lowLatencyEffort ? { effort: lowLatencyEffort } : {}),
               signal: AbortSignal.any([AbortSignal.timeout(8000), genSignal]),
             },
             'suggestions',
@@ -115,10 +163,17 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
         source = hasRealModel ? 'fallback' : 'model';
       }
       if (source === 'model' || allowFallbackCache) {
-        suggestionsMemoryCache.set(cacheKey, {
-          expiresAtMs: Date.now() + 5 * 60_000,
+        setSuggestionsCacheEntry(cacheKey, {
           aiSuggestions,
           source,
+        });
+      }
+      if (source === 'model' && quotes.length === 0 && aiSuggestions.length > 0) {
+        setLastAgentSuggestionsEntry(lastAgentKey, {
+          aiSuggestions,
+          contextDigest,
+          lastEntryId,
+          updatedAtMs: Date.now(),
         });
       }
       return { aiSuggestions, source };
@@ -155,8 +210,7 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
       if (cfg.enabled && cfg.aiEnabled && !(agentRec?.isRunning || agentRec?.isComposingMessage)) {
         if (!hasRealModel) {
           const computed = buildSmartSuggestions(lang, agentRec, extracted.plainContextText, quotes);
-          suggestionsMemoryCache.set(cacheKey, {
-            expiresAtMs: Date.now() + 5 * 60_000,
+          setSuggestionsCacheEntry(cacheKey, {
             aiSuggestions: computed,
             source: 'model',
           });
@@ -183,6 +237,8 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
     let aiSuggestions: string[] = [];
     let source = 'disabled';
     let cached = false;
+    let stale = false;
+    let refreshing = false;
 
     try {
       if (!cfg.enabled) {
@@ -190,8 +246,8 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
       } else if (isBusy) {
         source = 'busy';
       } else if (cfg.aiEnabled) {
-        const hit = suggestionsMemoryCache.get(cacheKey);
-        if (!forceRefresh && hit && hit.expiresAtMs > Date.now() && (hit.source ?? 'model') === 'model') {
+        const hit = getSuggestionsCacheEntry(cacheKey);
+        if (!forceRefresh && hit && (hit.source ?? 'model') === 'model') {
           aiSuggestions = hit.aiSuggestions;
           cached = true;
           source = hit.source ?? 'model';
@@ -201,6 +257,20 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
           const generated = await runSuggestionGeneration(effectiveExcludes, false, ac.signal);
           aiSuggestions = generated.aiSuggestions;
           source = generated.source;
+        } else if (allowStale && quotes.length === 0) {
+          const staleHit = getLastAgentSuggestionsEntry(lastAgentKey);
+          if (staleHit && staleHit.aiSuggestions.length > 0) {
+            aiSuggestions = staleHit.aiSuggestions;
+            cached = true;
+            stale = true;
+            refreshing = true;
+            source = 'model';
+            void getOrStartSharedGeneration(true).catch(() => undefined);
+          } else {
+            const generated = await getOrStartSharedGeneration(false);
+            aiSuggestions = generated.aiSuggestions;
+            source = generated.source;
+          }
         } else {
           const generated = await getOrStartSharedGeneration(false);
           aiSuggestions = generated.aiSuggestions;
@@ -210,6 +280,7 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
         source = 'phrases-only';
       }
     } finally {
+      req.removeListener('aborted', onClose);
       res.removeListener('close', onClose);
     }
 
@@ -237,6 +308,8 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
       items,
       source,
       cached,
+      ...(stale ? { stale: true } : {}),
+      ...(refreshing ? { refreshing: true } : {}),
       lang,
       agentId,
       requestId,
@@ -308,16 +381,17 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
         try {
           let raw = '';
           const sig = AbortSignal.any([ac.signal, AbortSignal.timeout(4000)]);
+          const compEffort = resolveLowLatencySuggestionEffort(deps, agentId);
           for await (const { event } of deps.router.streamWithFallback(
             agentId || 'main',
             {
-              messages: [
-                {
-                  role: 'system',
-                  content: `Complete the user's partial message draft in the user's voice (${lang}). Output ONLY the short continuation suffix to append directly after their text (no quotes, no explanation).`,
-                },
-                { role: 'user', content: text },
-              ],
+              messages: buildCompletionPromptMessages({
+                lang,
+                text,
+                customPrompt: cfg.effectiveCompletionPrompt,
+              }),
+              maxOutputTokens: 120,
+              ...(compEffort ? { effort: compEffort } : {}),
               signal: sig,
             },
             'suggestions',
@@ -361,39 +435,42 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
       return true;
     }
     const patch = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
-    const next = { ...cur };
-    if (typeof patch.enabled === 'boolean') next.enabled = patch.enabled;
-    if (typeof patch.aiEnabled === 'boolean') next.aiEnabled = patch.aiEnabled;
-    if (typeof patch.completionEnabled === 'boolean') next.completionEnabled = patch.completionEnabled;
-    if (typeof patch.learningEnabled === 'boolean') next.learningEnabled = patch.learningEnabled;
-    if (typeof patch.localCompletionEnabled === 'boolean') next.localCompletionEnabled = patch.localCompletionEnabled;
+    const rawStored = deps.db.getJsonScope<Record<string, unknown>>(scope, {});
+    const nextStored: Record<string, unknown> = {
+      ...rawStored,
+      enabled: cur.enabled,
+      aiEnabled: cur.aiEnabled,
+      completionEnabled: cur.completionEnabled,
+      learningEnabled: cur.learningEnabled,
+      localCompletionEnabled: cur.localCompletionEnabled,
+      displayStyle: cur.displayStyle,
+      quickPhrases: cur.quickPhrases,
+      aiPrompt: cur.aiPrompt,
+      completionPrompt: cur.completionPrompt,
+    };
+    if (typeof patch.enabled === 'boolean') nextStored.enabled = patch.enabled;
+    if (typeof patch.aiEnabled === 'boolean') nextStored.aiEnabled = patch.aiEnabled;
+    if (typeof patch.completionEnabled === 'boolean') nextStored.completionEnabled = patch.completionEnabled;
+    if (typeof patch.learningEnabled === 'boolean') nextStored.learningEnabled = patch.learningEnabled;
+    if (typeof patch.localCompletionEnabled === 'boolean') nextStored.localCompletionEnabled = patch.localCompletionEnabled;
     if (patch.displayStyle !== undefined) {
       if (patch.displayStyle !== 'popover' && patch.displayStyle !== 'strip') {
         throw badRequest("displayStyle must be 'popover' or 'strip'");
       }
-      next.displayStyle = patch.displayStyle;
+      nextStored.displayStyle = patch.displayStyle;
+    }
+    if (patch.aiPrompt !== undefined) {
+      nextStored.aiPrompt = validateSuggestionPromptInput(patch.aiPrompt, 'aiPrompt') ?? '';
+    }
+    if (patch.completionPrompt !== undefined) {
+      nextStored.completionPrompt = validateSuggestionPromptInput(patch.completionPrompt, 'completionPrompt') ?? '';
     }
     if (patch.quickPhrases !== undefined) {
-      if (!Array.isArray(patch.quickPhrases)) throw badRequest('quickPhrases must be an array');
-      if (patch.quickPhrases.length > 50) throw badRequest('quickPhrases max count is 50');
-      const seenTexts = new Set<string>();
-      const cleaned: { id: string; text: string }[] = [];
-      for (const item of patch.quickPhrases) {
-        if (!item || typeof item !== 'object') continue;
-        const p = item as Record<string, unknown>;
-        const text = typeof p.text === 'string' ? p.text.replace(/\s+/g, ' ').trim() : '';
-        if (!text || text.length > 200) throw badRequest('quickPhrase text must be 1..200 chars');
-        const key = text.toLowerCase();
-        if (seenTexts.has(key)) continue;
-        seenTexts.add(key);
-        const id = typeof p.id === 'string' && p.id.trim() ? p.id.trim() : `qp-${uuid().slice(0, 8)}`;
-        cleaned.push({ id, text });
-      }
-      next.quickPhrases = cleaned;
+      nextStored.quickPhrases = normalizeQuickPhrasesList(patch.quickPhrases);
     }
-    next.updatedAt = new Date().toISOString();
-    deps.db.setJsonScope(scope, next);
-    sendJson(res, 200, next);
+    nextStored.updatedAt = new Date().toISOString();
+    deps.db.setJsonScope(scope, nextStored);
+    sendJson(res, 200, getUserSuggestionsSettings(deps.db, auth.user.id));
     return true;
   }
 

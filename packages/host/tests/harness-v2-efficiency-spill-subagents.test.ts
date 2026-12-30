@@ -335,8 +335,7 @@ describe('harness v2 batch 1: read-only concurrency, spill-to-disk, subagent par
       .all() as Array<{ kind: string; input_tokens: number }>;
     expect(usageRows.length).toBeGreaterThanOrEqual(2);
 
-    // Durable session persists and resumes synchronously when dualBrainFrontdesk is disabled
-    server.db.setHostSettings(userId, 'admin', { dualBrainFrontdesk: false });
+    // Durable session persists and resumes synchronously when requested
     const resumed = await server.kernel.tools.execute('main', userId, 'message_subagent', {
       subagentId: subRes.subagentId,
       message: 'Now follow up on what you found.',

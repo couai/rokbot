@@ -4,6 +4,7 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   resolve: {
     alias: {
+      '@rokbot/protocol/acp': fileURLToPath(new URL('../packages/protocol/src/acp/connection.ts', import.meta.url)),
       '@rokbot/protocol': fileURLToPath(new URL('../packages/protocol/src/index.ts', import.meta.url)),
     },
   },

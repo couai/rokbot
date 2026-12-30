@@ -54,9 +54,9 @@ docker compose up -d --build
 
 安全护栏默认启用：
 - 工作区默认限定在 `ROKBOT_HOST_BOX_WORKSPACE`（未设置时为 `<ROKBOT_DATA_DIR>/host-workspace`）及 `hostAllowedRoots` 白名单目录。
-- 自动从子进程环境中剥离 `ROKBOT_ADMIN_PASSWORD`、`ROKBOT_VAULT_MASTER_KEY`、`ROKBOT_BOX_TOKEN`、`BOXD_TOKEN`。
+- 自动从子进程环境中剥离 `ROKBOT_ADMIN_PASSWORD`、`ROKBOT_VAULT_KEY`（兼容别名 `ROKBOT_VAULT_MASTER_KEY`）、`ROKBOT_BOX_TOKEN`、`BOXD_TOKEN`。
 - 始终拦截 `/proc`、`/sys`、`/dev`、`/etc/shadow`、`/etc/gshadow`、`/etc/sudoers`、`/run/boxd`。
-- 完整文件系统访问（`hostFullFs`）与宿主机 GUI 控制（`hostGuiEnabled`）默认关闭，需在管理后台显式开启；noVNC 需自备外部 `hostVncUrl`。
+- 完整文件系统访问（`hostFullFs`）默认关闭，需在管理后台显式开启；宿主机 GUI 控制（`hostGuiEnabled`）默认开启（可通过管理后台或 `ROKBOT_HOST_BOX_GUI=0` / `false` / `off` 关闭）；noVNC 需自备外部 `hostVncUrl`。
 
 #### 每 Bot 工作目录（`workspaceDir`）与 Shell 沙箱
 
@@ -100,16 +100,25 @@ docker compose up -d --build
 | 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `PORT` | `18990` | Host 监听端口 |
-| `ROKBOT_BIND_IP` | `0.0.0.0` | 宿主机绑定 IP |
+| `HOST` | `127.0.0.1`（native）/ `0.0.0.0`（Dockerfile） | Host 进程监听地址（native 模式下 `rokbot init --listen` 会写入 `HOST` 与 `ROKBOT_LISTEN_ADDRESS`） |
+| `ROKBOT_BIND_IP` | `0.0.0.0` | **仅 Docker Compose**：宿主机侧端口发布地址（见 `box/docker-compose.yml`），Host 进程本身不读取 |
 | `ROKBOT_DATA_DIR` | `/data` | SQLite、记忆、附件与插件数据目录 |
 | `ROKBOT_PUBLIC_URL` | - | 对外可访问的 Host 基地址（用于分享链接与 OAuth 回调） |
 | `ROKBOT_ADMIN_PASSWORD` | - | 首次初始化管理员密码 |
+| `ROKBOT_VAULT_KEY` | 自动生成 `<dataDir>/vault.key` | Vault 主密钥（64 位十六进制或口令；兼容旧别名 `ROKBOT_VAULT_MASTER_KEY`，子进程环境自动剥离） |
 | `ROKBOT_BOX_MODE` | `local`（Compose） / `host`（CLI native） | 全局 Box 模式：`local`、`remote`、`host`、`none` |
 | `ROKBOT_HOST_BOX_WORKSPACE` | `<dataDir>/host-workspace` | 宿主机模式默认工作目录 |
-| `ROKBOT_BOX_EXEC_URL` | `http://box:1337` | `boxd` 执行服务地址 |
-| `ROKBOT_BOX_WINDOW_URL` | `http://box:1339` | `boxd` 窗口/GUI 服务地址 |
-| `ROKBOT_BOX_DESKTOP_VNC_URL` | `http://box:6080` | 桌面主屏 noVNC 服务地址 |
-| `ROKBOT_BOX_VNC_URL` | `http://box:6081` | Fork 窗口 noVNC 服务地址 |
+| `ROKBOT_HOST_PER_AGENT_WORKSPACE` | `shared` | 宿主机模式工作区隔离策略：`shared`（共享）或 `isolated`（按 Bot 隔离） |
+| `ROKBOT_HOST_BOX_ROOTS` | - | 宿主机模式额外白名单目录（按系统路径分隔符 `:` / `;` 分隔） |
+| `ROKBOT_HOST_BOX_FULL_FS` | `false` | 宿主机模式设为 `1` / `true` 时放宽文件工具工作区限制 |
+| `ROKBOT_HOST_BOX_GUI` | `true` | 宿主机模式 GUI 控制开关（设为 `0` / `false` / `off` 关闭） |
+| `ROKBOT_HOST_BOX_VNC_URL` | - | 宿主机模式本机 noVNC 服务地址（如 `http://127.0.0.1:6080`） |
+| `ROKBOT_HOST_BOX_VNC_USERNAME` | - | 宿主机模式 noVNC 服务端自动鉴权用户名（macOS ARD 必填） |
+| `ROKBOT_HOST_BOX_VNC_PASSWORD` | - | 宿主机模式 noVNC 服务端自动鉴权密码（仅服务端使用，不下发客户端） |
+| `ROKBOT_BOX_EXEC_URL` | `http://box:1337` | `boxd` 执行服务地址（`local` / `remote` 模式） |
+| `ROKBOT_BOX_WINDOW_URL` | `http://box:1339` | `boxd` 窗口/GUI 服务地址（`local` / `remote` 模式） |
+| `ROKBOT_BOX_DESKTOP_VNC_URL` | `http://box:6080` | 桌面主屏 noVNC 服务地址（`local` / `remote` 模式） |
+| `ROKBOT_BOX_VNC_URL` | `http://box:6081` | Fork 窗口 noVNC 服务地址（`local` / `remote` 模式） |
 | `ROKBOT_BOX_TOKEN` | - | Host 与 Box 之间的鉴权令牌（生产环境务必修改） |
 | `ROKBOT_TTS_URL` | - | 可选 TTS 语音合成接口 |
 | `ROKBOT_TTS_API_KEY` | - | 可选 TTS API Key |

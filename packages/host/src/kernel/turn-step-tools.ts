@@ -1,3 +1,4 @@
+import type { AutomationRunContext } from './scheduler/types.js';
 import { StreamingToolPrefetcher } from './engine/tool-framework.js';
 import { pathAccessApprovalReview } from './path-access-approval.js';
 import type { ToolCall, ToolSpec } from './providers/types.js';
@@ -6,10 +7,12 @@ import type { ToolInteraction } from './turn-tool-pause.js';
 
 interface StepToolContext extends Pick<ToolInteraction, 'speaker' | 'userId' | 'requestId' | 'author'> {
   convId: string;
-  dualBrainEnabled: boolean;
+  isHiddenTurn?: boolean;
   offeredTools: ToolSpec[];
   modelSupportsVision: boolean;
   proactiveTurn?: boolean;
+  automationRun?: AutomationRunContext;
+  approvalExpiredFallback?: boolean;
   offeredToolNames: ReadonlySet<string>;
   stepSignal: AbortSignal;
 }
@@ -17,7 +20,7 @@ interface StepToolContext extends Pick<ToolInteraction, 'speaker' | 'userId' | '
 /** Use one execution context for streamed reads, normal reads and journaled writes.
  * Permission checks are repeated at execution time, even for prefetched reads. */
 export function createStepTools(tools: ToolRunner, context: StepToolContext) {
-  const { speaker, userId, convId, requestId, author, dualBrainEnabled, offeredTools, offeredToolNames, stepSignal } = context;
+  const { speaker, userId, convId, requestId, author, isHiddenTurn, offeredTools, offeredToolNames, stepSignal } = context;
   const isReadOnly = (tc: ToolCall) => tools.isReadOnlyTool(speaker.id, tc.name, tc.arguments, { userId });
   const checkAutoReview = (tc: ToolCall) => tools.checkAutoReview(speaker.id, userId, tc.name, tc.arguments, requestId);
   const prefetcher = new StreamingToolPrefetcher<ToolExecutionResult>({ maxConcurrency: 8, isReadOnly });
@@ -27,11 +30,13 @@ export function createStepTools(tools: ToolRunner, context: StepToolContext) {
       conversationAgentId: convId,
       requestId,
       author,
+      isHiddenTurn,
       hostApproved: true,
-      frontdeskOnly: dualBrainEnabled,
       sessionTools: offeredTools,
       modelSupportsVision: context.modelSupportsVision,
       proactiveTurn: context.proactiveTurn,
+      automationRun: context.automationRun,
+      approvalExpiredFallback: context.approvalExpiredFallback,
       signal,
     });
   }

@@ -310,7 +310,10 @@ export class HostServer {
     );
     this.scheduler = new AutomationScheduler(this.db, this.bus);
     this.kernel.setScheduler(this.scheduler);
-    this.scheduler.setTriggerHandler(async (agentId, prompt, automationId) => {
+    this.scheduler.setRunTimeoutCleanupHandler(({ runId }) => {
+      this.kernel.expirePendingApprovalsForAutomationRun(runId, 'Routine run timed out');
+    });
+    this.scheduler.setTriggerHandler(async (agentId, prompt, automationId, runContext) => {
       const ag = this.db.getAgentRecord(agentId);
       if (!ag) return;
       const beforeSeq = this.db.nextSeq(agentId) - 1;
@@ -322,14 +325,43 @@ export class HostServer {
           prompt,
           recordHabit: false,
           role: 'automation',
+          ...(runContext ? { automationRun: runContext } : {}),
         });
       } else if (ag.isGroup) {
         const name = this.scheduler.getAutomation(agentId, automationId)?.name;
-        this.kernel.runGroupRoutine(agentId, ag.ownerUserId, prompt, name);
+        this.kernel.runGroupRoutine(agentId, ag.ownerUserId, prompt, name, runContext);
       } else {
-        await this.kernel.runHiddenTurn(agentId, ag.ownerUserId, prompt, { role: 'automation' });
+        await this.kernel.runHiddenTurn(agentId, ag.ownerUserId, prompt, {
+          role: 'automation',
+          ...(runContext ? { automationRun: runContext } : {}),
+        });
       }
       await this.kernel.drainAgent(agentId);
+      if (runContext) {
+        while (this.kernel.hasPendingApprovalsForAutomationRun(runContext.runId)) {
+          const outcome = await this.kernel.waitForAutomationApprovalSettlement(runContext.runId);
+          await this.kernel.drainAgent(agentId);
+          if (outcome.decision === 'expire') {
+            this.kernel.consumeAutomationApprovalOutcome(runContext.runId);
+            throw new Error(
+              `approval_timeout: Routine approval expired without response${outcome.toolName ? ` (${outcome.toolName})` : ''}`,
+            );
+          }
+          if (outcome.decision === 'abort') {
+            this.kernel.consumeAutomationApprovalOutcome(runContext.runId);
+            throw new Error('run_timeout: Routine run aborted while awaiting approval');
+          }
+        }
+        const lastOutcome = this.kernel.consumeAutomationApprovalOutcome(runContext.runId);
+        if (lastOutcome?.decision === 'expire') {
+          throw new Error(
+            `approval_timeout: Routine approval expired without response${lastOutcome.toolName ? ` (${lastOutcome.toolName})` : ''}`,
+          );
+        }
+        if (lastOutcome?.decision === 'abort') {
+          throw new Error('run_timeout: Routine run aborted while awaiting approval');
+        }
+      }
       const turnReply = this.db.getLatestVisibleBotReplyAfterSeq(agentId, beforeSeq);
       return turnReply?.preview ? turnReply.preview.replace(/\s+/g, ' ').slice(0, 240) : undefined;
     });
@@ -462,6 +494,28 @@ export class HostServer {
     this.kernel.setMcpQuestionResolutionHook((askId, resolution) => {
       this.mcp.store.resolveQuestion(askId, resolution);
     });
+    const scopedAcpTokens = new Map<string, string>();
+    this.kernel.acpRunner.setMcpConfigProvider(async (userId, agentId) => {
+      if (!this.port) return null;
+      const cacheKey = `${userId}\0${agentId}`;
+      let token = scopedAcpTokens.get(cacheKey);
+      if (!token) {
+        // Never mint or reuse an admin token for a member user's Bot.
+        const created = this.mcp.store.createToken(userId, {
+          name: `ACP Kernel (${agentId})`,
+          clientKind: 'acp',
+          allowedAgentIds: [agentId],
+          expiresInDays: 1,
+        });
+        token = created.token;
+        scopedAcpTokens.set(cacheKey, token);
+      }
+      return {
+        url: `http://127.0.0.1:${this.port}/mcp`,
+        token,
+        name: 'rokbot',
+      };
+    });
     pluginEngine.attachMcpStore(this.mcp.store);
     let cachedHostAcpToken: string | null = null;
     this.workbenchRuntime = createCodingWorkbenchRuntimeContext(opts.dataDir, {
@@ -486,6 +540,22 @@ export class HostServer {
     pluginEngine.attachAgyRuntime(this.agyRuntime);
     pluginEngine.attachWorkbenchRuntime(this.workbenchRuntime);
     pluginEngine.attachTriggerEngine(this.pluginTriggers);
+    this.scheduler.setPluginScheduleHandler(async (evt) => {
+      const installed = pluginEngine.getInstalled(evt.pluginId);
+      if (!installed || !installed.enabled) return;
+      await this.pluginTriggers.handleEvent({
+        pluginId: evt.pluginId,
+        event: 'plugin.schedule',
+        ownerUserId: evt.ownerUserId,
+        data: {
+          scheduleId: evt.automationId,
+          agentId: evt.agentId,
+          name: evt.name,
+          isOneShot: evt.isOneShot,
+          ...evt.payload,
+        },
+      });
+    });
     this.pluginTriggers.registerPluginMeta(CODING_WORKBENCH_PLUGIN_ID, {
       builtin: true,
       name: 'Coding Workbench',
@@ -594,6 +664,10 @@ export class HostServer {
 
   get port(): number {
     return this.lifecycle.port;
+  }
+
+  get acpRegistry() {
+    return this.kernel.acpRegistry;
   }
 
   get url(): string {

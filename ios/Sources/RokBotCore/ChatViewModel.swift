@@ -1632,8 +1632,12 @@ public final class ChatViewModel {
         defer { isLoadingTTS = false }
         let label = TranscriptNormaliser.stripMarkdownForPreview(trimmed)
         do {
-            let (data, _) = try await http.synthesizeSpeech(text: trimmed, agentId: agentId)
-            try audioHelper.playAudioData(data, label: label)
+            if let streamURL = try await http.createSpeechStreamURL(text: trimmed, agentId: agentId) {
+                audioHelper.playStreamURL(streamURL, headers: [:], label: label)
+            } else {
+                let (data, _) = try await http.synthesizeSpeech(text: trimmed, agentId: agentId)
+                try audioHelper.playAudioData(data, label: label)
+            }
         } catch {
             session.showToast(error.localizedDescription)
         }
@@ -1960,6 +1964,21 @@ public final class ChatViewModel {
         guard !trimmed.isEmpty else { return }
         replayingTurnId = turnId
         do {
+            if let stream = try await http.createVoiceReplayStream(
+                agentId: agentId,
+                speaker: speaker,
+                text: trimmed,
+                voiceId: voiceId ?? voiceCall.selectedVoiceId,
+                speed: speed ?? voiceCall.selectedSpeed,
+                callId: callId
+            ) {
+                audioHelper.playStreamURL(stream.url, headers: [:], onFinished: { [weak self] in
+                    if self?.replayingTurnId == turnId {
+                        self?.replayingTurnId = nil
+                    }
+                })
+                return
+            }
             let resp = try await http.replayVoiceTurn(
                 agentId: agentId,
                 speaker: speaker,

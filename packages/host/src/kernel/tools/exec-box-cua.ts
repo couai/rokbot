@@ -7,6 +7,7 @@ import { HostLocalBoxClient } from '../../box/host-local-box.js';
 import { detectHostSecretScanCommand } from '../../box/os-sandbox.js';
 import { getDecryptedEnvForAgent } from '../../storage/vault.js';
 import { mimeForFilename, readImageDimensions } from '../../server/attachments.js';
+import { isBoxVisionImageExtension } from '../../util/doc-extract.js';
 import { uuid } from '../../util/ids.js';
 import { scrubSecrets } from '../../util/vault-crypto.js';
 import { mapComputerWindowOperation, resolveNormalizedCoordinates, translateNativeStepToLegacyCua } from '../computer-tools.js';
@@ -42,8 +43,7 @@ export async function execBoxCuaTool(
     const autoPromoteMs = Number(process.env.ROKBOT_AUTO_BG_PROMOTE_MS ?? 15_000);
     const canPromote = args.background === undefined && args.waitForCompletion !== true &&
       !sessionId && Number.isFinite(autoPromoteMs) && autoPromoteMs > 0 &&
-      (typeof args.timeoutMs !== 'number' || args.timeoutMs > autoPromoteMs) &&
-      hooks.getExecutionMode?.(convId, userId) === 'adaptive';
+      (typeof args.timeoutMs !== 'number' || args.timeoutMs > autoPromoteMs);
     if (!opts?.disableBackgroundShell && hooks.backgroundJobs && (args.background === true || canPromote)) {
       const hostClient = runner.boxManager.getClientForAgent(boxAgentId, userId);
       if (hostClient instanceof HostLocalBoxClient) {
@@ -364,7 +364,7 @@ export async function execBoxCuaTool(
           const length = typeof args.length === 'number' ? Math.max(1, Math.floor(args.length)) : 1048576;
           const res = await client.readFileChunk(filePath, offset, length);
           const ext = path.extname(filePath).toLowerCase();
-          const isImageExt = ext === '.png' || ext === '.jpg' || ext === '.jpeg' || ext === '.webp' || ext === '.gif';
+          const isImageExt = isBoxVisionImageExtension(ext);
           if (isImageExt && offset === 0 && res.size > 0 && res.size <= 20 * 1024 * 1024) {
             const chunks: Buffer[] = [Buffer.from(res.data, 'base64')];
             let curOffset = res.offset + chunks[0]!.length;
@@ -737,6 +737,7 @@ export async function execBoxCuaTool(
           const searchPath =
             client instanceof HostLocalBoxClient ? client.resolvePath(rawSearchPath) : rawSearchPath;
           const glob = typeof args.glob === 'string' && args.glob.trim() ? args.glob.trim() : '';
+          const filesOnly = args.filesOnly === true;
           const caseInsensitive = args.caseInsensitive === true;
           const contextLines =
             typeof args.contextLines === 'number' && Number.isFinite(args.contextLines)
@@ -745,16 +746,29 @@ export async function execBoxCuaTool(
           const maxResults =
             typeof args.maxResults === 'number' ? Math.max(1, Math.min(300, Math.floor(args.maxResults))) : 100;
           if (!pattern) return { output: { error: 'pattern is required' }, isError: true };
-          const cmd = ['grep', '-rnE'];
-          if (caseInsensitive) cmd.push('-i');
-          if (contextLines > 0) cmd.push('-C', String(contextLines));
-          if (glob) cmd.push(`--include=${glob}`);
-          cmd.push('--', pattern, searchPath);
-          const res = await client.exec({ cmd, timeoutMs: 15_000 });
+          const buildCmd = (useNullSep: boolean) => {
+            const cmd = filesOnly ? (useNullSep ? ['grep', '-rlE', '--null'] : ['grep', '-rlE']) : ['grep', '-rnE'];
+            if (caseInsensitive) cmd.push('-i');
+            if (!filesOnly && contextLines > 0) cmd.push('-C', String(contextLines));
+            if (glob) cmd.push(`--include=${glob}`);
+            cmd.push('--', pattern, searchPath);
+            return cmd;
+          };
+          let usedNullSep = filesOnly;
+          let res = await client.exec({ cmd: buildCmd(usedNullSep), timeoutMs: 15_000 });
+          if (filesOnly && res.exitCode >= 2) {
+            usedNullSep = false;
+            res = await client.exec({ cmd: buildCmd(false), timeoutMs: 15_000 });
+          }
           if (res.exitCode !== 0 && res.exitCode !== 1) {
             return { output: { error: res.stderr || res.stdout || 'box_grep failed' }, isError: true };
           }
-          const lines = res.stdout ? res.stdout.split('\n').filter(Boolean) : [];
+          const sep = usedNullSep ? '\0' : '\n';
+          let parts = res.stdout ? res.stdout.split(sep) : [];
+          if (filesOnly && res.truncated === true && parts.length > 0 && !res.stdout.endsWith(sep)) {
+            parts = parts.slice(0, -1);
+          }
+          const lines = parts.filter(Boolean);
           return {
             output: {
               ok: true,

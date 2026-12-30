@@ -75,6 +75,7 @@ export function buildSeatbeltProfile(
   mode: 'read-only' | 'workspace-write',
   roots: readonly string[] = [],
   blockedPaths: readonly string[] = [],
+  extraReadPaths: readonly string[] = [],
 ): string {
   const dirs = [
     ...runtimeDirs, '/System/Library', '/System/Cryptexes', '/Library/Developer/CommandLineTools', '/Library/Frameworks',
@@ -88,7 +89,7 @@ export function buildSeatbeltProfile(
     ...(nodeExecutable ? [nodeExecutable] : []),
   ];
   const ancestors = new Set<string>(['/var', '/var/select', '/var/select/developer_dir', '/tmp', '/etc']);
-  for (const entry of [...dirs, ...files, ...roots]) {
+  for (const entry of [...dirs, ...files, ...roots, ...extraReadPaths]) {
     // Node's realpath walks each ancestor. Allow stat on just those directories,
     // without granting list or data access to any parent or sibling.
     for (let p = path.dirname(entry); p !== path.dirname(p); p = path.dirname(p)) ancestors.add(p);
@@ -112,6 +113,9 @@ export function buildSeatbeltProfile(
     lines.push('(allow file-read* process-exec ' + scope + ')');
     if (mode === 'workspace-write') lines.push('(allow file-write* ' + scope + ')');
   }
+  for (const extraRead of extraReadPaths) {
+    lines.push('(allow file-read* ' + filter('subpath', extraRead) + ')');
+  }
   for (const blocked of blockedPaths) {
     lines.push('(deny file-read* file-write* process-exec ' + filter('subpath', blocked) + ')');
   }
@@ -125,12 +129,15 @@ export function wrapCommandWithOsSandbox(
     mode?: HostSandboxMode;
     workspaceRoot?: string;
     allowedRoots?: readonly string[];
+    extraReadPaths?: readonly string[];
     blockedPaths?: readonly string[];
     fullFs?: boolean;
     backendOverride?: OsSandboxBackend;
   } = {},
 ): { cmd: string; args: string[]; backend: OsSandboxBackend; applied: boolean; mode: HostSandboxMode } {
   const roots = [...new Set([opts.workspaceRoot, ...(opts.allowedRoots ?? [])]
+    .filter((r): r is string => !!r?.trim()).map((r) => path.resolve(r)))];
+  const extraReadPaths = [...new Set((opts.extraReadPaths ?? [])
     .filter((r): r is string => !!r?.trim()).map((r) => path.resolve(r)))];
   const mode = resolveHostSandboxMode(opts.mode, opts.fullFs !== true && roots.length > 0);
   if (mode === 'off') return { cmd, args, backend: 'none', applied: false, mode };
@@ -146,7 +153,7 @@ export function wrapCommandWithOsSandbox(
   }
   const blocked = opts.blockedPaths ?? [];
   if (backend === 'seatbelt') {
-    const profile = buildSeatbeltProfile(mode, roots, blocked);
+    const profile = buildSeatbeltProfile(mode, roots, blocked, extraReadPaths);
     return { cmd: seatbelt, args: ['-p', profile, '--', cmd, ...args], backend, applied: true, mode };
   }
 
@@ -163,7 +170,7 @@ export function wrapCommandWithOsSandbox(
   if (nodeExecutable && !runtime.some((dir) => nodeExecutable.startsWith(dir + '/'))) runtime.push(nodeExecutable);
   // Masking only existing files would expose any newly created WAL or SHM
   // companion. Reject ambiguous mounts rather than exposing protected Host data.
-  for (const root of [...runtime, ...roots]) {
+  for (const root of [...runtime, ...roots, ...extraReadPaths]) {
     if (blocked.some((p) => p === root || p.startsWith(root + '/') || root.startsWith(p + '/'))) {
       throw new Error('Workspace access denied: sandbox root overlaps protected Host data');
     }
@@ -171,6 +178,9 @@ export function wrapCommandWithOsSandbox(
   for (const dir of runtime) bwrapArgs.push('--ro-bind-try', dir, dir);
   for (const root of roots) {
     if (fs.existsSync(root)) bwrapArgs.push(mode === 'workspace-write' ? '--bind' : '--ro-bind', root, root);
+  }
+  for (const extraRead of extraReadPaths) {
+    if (fs.existsSync(extraRead)) bwrapArgs.push('--ro-bind-try', extraRead, extraRead);
   }
   // Keep synthetic parents created for the bind mounts read-only. A non-recursive
   // remount leaves the explicitly granted workspace mounts usable.

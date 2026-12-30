@@ -1,4 +1,3 @@
-import type { ExecutionMode } from '@rokbot/protocol';
 import type { EventBus } from '../events/bus.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { uuid } from '../util/ids.js';
@@ -32,10 +31,10 @@ interface PromptDispatchDeps {
   emitWebhookEvent: WebhookDispatcher['emitWebhookEvent'];
   interruptAgentRun: (agentId: string, opts: { discardSteers: boolean }) => void;
   syncActiveProgress: (agentId: string, opts: { publish: boolean }) => void;
-  resolveAgentExecutionMode: (userId: string, agentId: string) => ExecutionMode;
   dispatchWorkerTask: WorkerDelegation['dispatchWorkerTask'];
   appendReplyToPrompt: (agentId: string, text: string, replyTo?: string) => string;
   isDemoLlmMode: () => boolean;
+  onUserTurnAdmitted?: (agentId: string) => void;
   runSidecarQuickReply: (agent: AgentRecord, userId: string, prompt: string, signal?: AbortSignal,
     liveStatusContext?: string, replyTo?: string) => Promise<boolean>;
 }
@@ -45,6 +44,9 @@ export function dispatchPrompt(deps: PromptDispatchDeps, input: SendPromptInput)
   const { response: responsePayload, dispatch } = admitPrompt(deps.db, deps.pendingWorkLedger, input);
   if (!dispatch) return responsePayload;
   const { agent, promptText, appended, createdUserEntry, updated, now, pending: { key: pendingWorkKey } } = dispatch;
+  if (!isPureStopOnlyMessage(promptText)) {
+    deps.onUserTurnAdmitted?.(input.agentId);
+  }
   const finishAdmitted = () => deps.pendingWorkLedger.endTurn(pendingWorkKey);
   const generation = deps.turns.current(input.agentId);
   const admittedWhileActive = generation && !generation.signal.aborted;
@@ -56,6 +58,7 @@ export function dispatchPrompt(deps: PromptDispatchDeps, input: SendPromptInput)
     void deps.executeTurn(input.agentId, input.userId, promptText, regeneratedFromEntryId, {
       pendingWorkKey,
       ...(input.role ? { role: input.role } : {}),
+      ...(input.automationRun ? { automationRun: input.automationRun } : {}),
     });
   };
   const steerAdmitted = () => deps.turnSteer.trySteer(input.agentId, {
@@ -226,24 +229,15 @@ export function dispatchPrompt(deps: PromptDispatchDeps, input: SendPromptInput)
     }
 
     if (mainActive) {
-      const activeMode = deps.resolveAgentExecutionMode(input.userId, input.agentId);
       const spawnParallelNewTask = () => {
         if (!deps.db.db.open) return;
-        if (activeMode === 'single') {
-          enqueueAdmitted();
-          emitSteerAck(
-            'append',
-            isZhPrompt ? '收到，我这就顺手帮你处理' : 'Got it — taking care of this right away',
-          );
-          return;
-        }
         void deps.dispatchWorkerTask({
           parentAgentId: input.agentId,
           conversationAgentId: input.agentId,
           userId: input.userId,
           prompt: deps.appendReplyToPrompt(input.agentId, promptText, input.replyTo),
           subagentType: 'generalPurpose',
-          fork: activeMode === 'adaptive',
+          fork: true,
           background: true,
         }).then((result) => {
           // The worker now owns its own pending record. Explicit refusal can
@@ -262,7 +256,7 @@ export function dispatchPrompt(deps: PromptDispatchDeps, input: SendPromptInput)
         Boolean(deps.db.getModelConfigRow().config.scenarioRoutes?.decisionGate?.profileId);
 
       if (!hasDecisionGate) {
-        if (activeMode !== 'single' && isIndependentNewTaskHeuristic(promptText)) {
+        if (isIndependentNewTaskHeuristic(promptText)) {
           spawnParallelNewTask();
           return responsePayload;
         }

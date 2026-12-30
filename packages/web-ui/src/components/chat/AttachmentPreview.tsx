@@ -32,6 +32,7 @@ import {
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { bi, formatBytes } from '@/lib/i18n';
 import { loadAttachmentBlobUrlViaChunks } from '@/lib/legacy-media-fallback';
+import { useMediaTouchLongPress } from '@/lib/media-actions';
 import { useViewportMediaVisible } from '@/lib/viewport-lazy';
 import {
   appendThumbnailWidthParam,
@@ -1115,13 +1116,29 @@ export interface FanImageItem {
   path?: string;
   url?: string;
   name: string;
+  caption?: string;
+  sourceEntryId?: string;
 }
 
 const ImageFanPileInner: React.FC<{
   agentId: string;
   images: FanImageItem[];
   onOpenIndex: (index: number, resolvedUrls: string[]) => void;
-}> = ({ agentId, images, onOpenIndex }) => {
+  onMediaContextMenu?: (
+    pos: { clientX: number; clientY: number },
+    index: number,
+    resolvedUrl: string,
+  ) => void;
+  activeMenuIndex?: number | null;
+  renderActiveCaption?: (img: FanImageItem, index: number) => React.ReactNode;
+}> = ({
+  agentId,
+  images,
+  onOpenIndex,
+  onMediaContextMenu,
+  activeMenuIndex = null,
+  renderActiveCaption,
+}) => {
   const lang = useSessionStore((s) => s.lang);
   const [resolvedMap, setResolvedMap] = useState<Record<number, string>>({});
   const [frontIndex, setFrontIndex] = useState(0);
@@ -1283,6 +1300,18 @@ const ImageFanPileInner: React.FC<{
     return '';
   });
 
+  const frontLongPress = useMediaTouchLongPress((x, y) => {
+    if (!onMediaContextMenu || count === 0) return;
+    onMediaContextMenu({ clientX: x, clientY: y }, safeFront, resolvedUrls[safeFront] || '');
+  });
+
+  const gridLongPressTargetRef = useRef<{ idx: number; url: string }>({ idx: 0, url: '' });
+  const gridLongPress = useMediaTouchLongPress((x, y) => {
+    if (!onMediaContextMenu) return;
+    const target = gridLongPressTargetRef.current;
+    onMediaContextMenu({ clientX: x, clientY: y }, target.idx, target.url);
+  });
+
   // Monotonic fan geometry: back-left (-5deg), back-right (+4deg), front (0deg, zIndex: 4)
   const fanSlots: Array<{ imgIdx: number; zIndex: number; transform: string }> = [];
   if (count >= 3) {
@@ -1307,21 +1336,38 @@ const ImageFanPileInner: React.FC<{
     });
   }
 
+  const hasAnyCaption = useMemo(
+    () => images.some((img) => Boolean(img.caption && img.caption.trim())),
+    [images],
+  );
+
   return (
-    <>
+    <div className="flex flex-col items-start max-w-full">
       <div
         ref={pileRef}
         data-testid="image-fan-pile"
         onPointerDown={(e) => {
           swipeStartXRef.current = e.clientX;
+          frontLongPress.onPointerDown(e);
+        }}
+        onPointerMove={(e) => {
+          if (swipeStartXRef.current !== null && Math.abs(e.clientX - swipeStartXRef.current) > 10) {
+            frontLongPress.onPointerCancel();
+          }
+          frontLongPress.onPointerMove(e);
         }}
         onPointerUp={(e) => {
+          frontLongPress.onPointerUp();
           if (swipeStartXRef.current === null) return;
           const dx = e.clientX - swipeStartXRef.current;
           swipeStartXRef.current = null;
           if (Math.abs(dx) >= 32) {
             cycle(dx < 0 ? 1 : -1);
           }
+        }}
+        onPointerCancel={() => {
+          swipeStartXRef.current = null;
+          frontLongPress.onPointerCancel();
         }}
         className="relative w-48 h-44 my-1 group/fan select-none"
       >
@@ -1334,9 +1380,32 @@ const ImageFanPileInner: React.FC<{
               key={`${img.path ?? img.url ?? img.name}-${imgIdx}`}
               type="button"
               data-testid={isFront ? 'image-fan-front-card' : undefined}
-              onClick={() => onOpenIndex(safeFront, resolvedUrls)}
-              style={{ transform, zIndex }}
-              className="absolute inset-2 rounded-[16px] overflow-hidden border-2 border-[var(--rok-bg-paper)] shadow-md bg-[var(--rok-bg-card)] transition-transform duration-200 cursor-zoom-in focus:outline-none hover:scale-[1.02]"
+              data-media-interactive={isFront ? 'true' : undefined}
+              onClick={() => {
+                if (isFront && frontLongPress.consumeSuppressedClick()) return;
+                onOpenIndex(safeFront, resolvedUrls);
+              }}
+              onContextMenu={
+                isFront && onMediaContextMenu
+                  ? (e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onMediaContextMenu(
+                        { clientX: e.clientX, clientY: e.clientY },
+                        safeFront,
+                        resolvedUrls[safeFront] || '',
+                      );
+                    }
+                  : undefined
+              }
+              style={{
+                transform,
+                zIndex,
+                ...(isFront ? { WebkitTouchCallout: 'none' } : undefined),
+              }}
+              className={`absolute inset-2 rounded-[16px] overflow-hidden border-2 border-[var(--rok-bg-paper)] shadow-md bg-[var(--rok-bg-card)] transition-transform duration-200 cursor-zoom-in focus:outline-none hover:scale-[1.02] select-none ${
+                isFront && activeMenuIndex === safeFront ? 'ring-2 ring-[var(--rok-blue-accent)]' : ''
+              }`}
             >
               {src ? (
                 <img
@@ -1399,6 +1468,8 @@ const ImageFanPileInner: React.FC<{
         </button>
       </div>
 
+      {renderActiveCaption && count > 0 ? renderActiveCaption(images[safeFront]!, safeFront) : null}
+
       <Modal
         open={gridOpen}
         onClose={() => setGridOpen(false)}
@@ -1409,16 +1480,38 @@ const ImageFanPileInner: React.FC<{
         <div className="p-4 grid grid-cols-2 sm:grid-cols-3 gap-2.5 max-h-[65vh] overflow-y-auto">
           {images.map((img, idx) => {
             const src = getDisplaySrc(idx);
-            return (
+            const fullUrl = resolvedUrls[idx] || src || '';
+            const tileBtn = (
               <button
-                key={`${img.path ?? img.url ?? img.name}-${idx}`}
+                key={hasAnyCaption ? undefined : `${img.path ?? img.url ?? img.name}-${idx}`}
                 type="button"
                 data-testid={`image-fan-grid-item-${idx}`}
+                data-media-interactive="true"
+                style={{ WebkitTouchCallout: 'none' }}
                 onClick={() => {
+                  if (gridLongPress.consumeSuppressedClick()) return;
                   setGridOpen(false);
                   onOpenIndex(idx, resolvedUrls);
                 }}
-                className="aspect-square rounded-[12px] overflow-hidden border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)] cursor-zoom-in hover:opacity-90 transition"
+                onContextMenu={
+                  onMediaContextMenu
+                    ? (e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onMediaContextMenu({ clientX: e.clientX, clientY: e.clientY }, idx, fullUrl);
+                      }
+                    : undefined
+                }
+                onPointerDown={(e) => {
+                  gridLongPressTargetRef.current = { idx, url: fullUrl };
+                  gridLongPress.onPointerDown(e);
+                }}
+                onPointerMove={gridLongPress.onPointerMove}
+                onPointerUp={gridLongPress.onPointerUp}
+                onPointerCancel={gridLongPress.onPointerCancel}
+                className={`w-full aspect-square rounded-[12px] overflow-hidden border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)] cursor-zoom-in hover:opacity-90 transition select-none ${
+                  activeMenuIndex === idx ? 'ring-2 ring-[var(--rok-blue-accent)]' : ''
+                }`}
               >
                 {src ? (
                   <img
@@ -1433,10 +1526,27 @@ const ImageFanPileInner: React.FC<{
                 )}
               </button>
             );
+            if (!hasAnyCaption) return tileBtn;
+            return (
+              <div
+                key={`${img.path ?? img.url ?? img.name}-${idx}`}
+                className="flex flex-col gap-1 min-w-0"
+              >
+                {tileBtn}
+                {img.caption ? (
+                  <div
+                    data-testid={`image-fan-grid-caption-${idx}`}
+                    className="px-1 text-[11.5px] leading-[1.35] text-[var(--rok-text-secondary)] line-clamp-2 break-words"
+                  >
+                    {img.caption}
+                  </div>
+                ) : null}
+              </div>
+            );
           })}
         </div>
       </Modal>
-    </>
+    </div>
   );
 };
 

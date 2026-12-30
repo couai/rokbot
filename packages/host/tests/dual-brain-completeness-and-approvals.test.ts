@@ -5,8 +5,6 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CORE_ALWAYS_ON_TOOLS,
-  FRONTDESK_ON_DEMAND_TOOLS,
-  FRONTDESK_SLIM_TOOLS,
   classifyWorkerToolDomain,
   filterToolsForWorkerDomain,
   isPureStopOnlyMessage,
@@ -22,7 +20,6 @@ const tmpDirs: string[] = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
-  delete process.env.ROKBOT_DUAL_BRAIN_FRONTDESK;
   await Promise.allSettled(servers.splice(0).map((s) => s.stop()));
   await Promise.allSettled(mockServers.splice(0).map((m) => m.close()));
   for (const dir of tmpDirs.splice(0)) {
@@ -183,18 +180,8 @@ async function waitFor<T>(fn: () => T | undefined | null | false, timeoutMs = 60
   throw new Error('Timed out waiting for condition');
 }
 
-describe('Dual-brain frontdesk completeness, defaults, domain filtering, approvals, and KV parity', () => {
-  it('defaults dualBrainFrontdesk to false across fresh DB, kernel, and tool serialization strips internal source', () => {
-    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-db-default-'));
-    tmpDirs.push(dataDir);
-    const server = createHostServer({ dataDir, port: 0, forceDemoLlm: true });
-    servers.push(server);
-    const admin = server.auth.setupFirstRun({ username: 'admin', password: 'password123' });
-
-    expect(server.db.getHostSettings(admin.id).dualBrainFrontdesk).toBe(false);
-    expect(server.kernel.isDualBrainFrontdeskEnabled(admin.id)).toBe(false);
-
-    // sortToolsDeterministically must strip internal `source` metadata before wire serialization
+describe('Worker domain filtering, approvals, stop-vs-pivot, and image forwarding', () => {
+  it('strips internal source metadata in sortToolsDeterministically', () => {
     const wire = sortToolsDeterministically([
       { name: 'feishu_send_message', description: 'Send Feishu msg', parameters: { b: 1, a: 2 }, source: 'connector' },
       { name: 'box_exec', description: 'Exec', parameters: {}, source: 'builtin' },
@@ -205,69 +192,12 @@ describe('Dual-brain frontdesk completeness, defaults, domain filtering, approva
     expect(Object.keys(wire[1]!.parameters)).toEqual(['a', 'b']);
   });
 
-  it('keeps message_agent and coordination/lightweight tools on Frontdesk and CORE_ALWAYS_ON_TOOLS', () => {
-    for (const name of [
-      'message_agent',
-      'ListAgents',
-      'CreateGroupChat',
-      'ListGroupBots',
-      'ReadGroupChat',
-      'PostToGroupChat',
-      'CallUser',
-      'TransferVoiceCall',
-      'TranscribeAudio',
-      'doc_extract_text',
-      'search_transcripts',
-      'load_skill',
-      'ListRoutines',
-      'CreateRoutine',
-      'UpdateRoutine',
-      'SetRoutineEnabled',
-      'proactive_schedule_hint',
-      'UpdateProfile',
-      'UpdateAvatar',
-      'DeleteNote',
-      'canvas_create',
-      'canvas_update',
-      'canvas_read',
-      'ReadSpilledOutput',
-      'ToolSearch',
-    ]) {
-      expect(FRONTDESK_SLIM_TOOLS.has(name), `${name} missing from FRONTDESK_SLIM_TOOLS`).toBe(true);
-    }
-    for (const heavy of ['box_exec', 'box_write_file', 'computer_act', 'oasis_act', 'Task', 'spawn_subagent']) {
-      expect(FRONTDESK_SLIM_TOOLS.has(heavy), `${heavy} should NOT be on frontdesk`).toBe(false);
-    }
-    for (const onDemand of [
-      'ManagePlan',
-      'ManageGoal',
-      'RunRalphLoop',
-      'TeamTasks',
-      'RunWorkflow',
-      'CreateAgent',
-      'UpdateAgent',
-      'DeleteAgent',
-      'ManageGroupMembers',
-      'UpdateSkill',
-      'DeleteSkill',
-      'ProposeSkillUpdate',
-      'DeleteRoutine',
-      'InspectRoutineSchedule',
-      'canvas_list',
-      'canvas_delete',
-      'ListPlugins',
-      'ManagePlugin',
-      'HostSystemInfo',
-      'request_connector_auth',
-    ]) {
-      expect(FRONTDESK_ON_DEMAND_TOOLS.has(onDemand), `${onDemand} missing from FRONTDESK_ON_DEMAND_TOOLS`).toBe(true);
-      expect(FRONTDESK_SLIM_TOOLS.has(onDemand), `${onDemand} should be on-demand, not always-on`).toBe(false);
-    }
+  it('keeps message_agent and coordination/lightweight tools in CORE_ALWAYS_ON_TOOLS', () => {
     for (const alwaysOn of ['message_agent', 'ListAgents', 'CreateGroupChat', 'ListGroupBots', 'ReadGroupChat', 'PostToGroupChat', 'ManageGroupMembers', 'doc_extract_text', 'DeleteNote']) {
       expect(CORE_ALWAYS_ON_TOOLS.has(alwaysOn), `${alwaysOn} missing from CORE_ALWAYS_ON_TOOLS`).toBe(true);
     }
 
-    // Even with >45 tools in single-brain mode, message_agent stays active (never deferred)
+    // Even with >45 tools, message_agent stays active (never deferred)
     const manyTools: ToolSpec[] = Array.from({ length: 50 }, (_, i) => ({
       name: `custom_tool_${i}`,
       description: `desc ${i}`,
@@ -325,75 +255,9 @@ describe('Dual-brain frontdesk completeness, defaults, domain filtering, approva
     expect(codeFiltered).not.toContain('computer_act');
   });
 
-  it.skip('allows bot-to-bot message_agent directly in Dual-Brain mode and skips CONTINUE_WORKER lane hint on wakeups', async () => {
-    const seenPrompts: string[] = [];
-    const seenToolNames: string[][] = [];
-    const mock = await startMockOpenAi((body, idx, res) => {
-      seenToolNames.push((body.tools ?? []).map((t) => t.function?.name ?? ''));
-      const userJoined = body.messages
-        .filter((m) => m.role === 'user')
-        .map((m) => String(m.content ?? ''))
-        .join('\n');
-      seenPrompts.push(userJoined);
-      const hasToolRes = body.messages.some((m) => m.role === 'tool');
-      if (idx === 0 && !hasToolRes) {
-        writeSseToolCall(
-          res,
-          { id: 'tc-msg-1', name: 'message_agent', arguments: { toAgentName: 'Beta', message: 'Ping from Alpha' } },
-          '我这就给 Beta 发消息。',
-        );
-        return;
-      }
-      writeSseText(res, '已收到。');
-    });
-
-    const { server, admin } = createServerWithMockModel(mock.url);
-    server.db.setHostSettings(admin.id, 'admin', { dualBrainFrontdesk: true });
-    const alpha = createTestAgent(server, admin.id, 'Alpha');
-    const beta = createTestAgent(server, admin.id, 'Beta');
-
-    server.kernel.sendPrompt({
-      agentId: alpha.id,
-      userId: admin.id,
-      clientNonce: 'db-msg-agent-1',
-      prompt: '给 Beta 发消息说 Ping from Alpha',
-    });
-    await server.kernel.drainAgent(alpha.id);
-    await server.kernel.drainAgent(beta.id);
-
-    expect(seenToolNames[0]).toContain('message_agent');
-    expect(seenToolNames[0]).not.toContain('box_exec');
-    const betaEntries = server.db.getTranscriptTail(beta.id, undefined, 20).entries;
-    expect(
-      betaEntries.some((e) => e.kind === 'message' && String((e as { content?: string }).content ?? '').includes('Ping from Alpha')),
-    ).toBe(true);
-
-    // Trigger a hidden wakeup turn containing the English word "continue" while a sticky worker exists
-    (server.kernel as unknown as { lastStickyWorkerByConv: Map<string, unknown> }).lastStickyWorkerByConv.set(alpha.id, {
-      subagentId: 'sub-sticky-1',
-      summary: 'Old task',
-      settledAtMs: Date.now(),
-    });
-    const beforeWakeIdx = seenPrompts.length;
-    await server.kernel.runHiddenTurn(
-      alpha.id,
-      admin.id,
-      '[A background task just completed] review the result and either continue working or report the outcome.',
-      { role: 'parent' },
-    );
-    await server.kernel.drainAgent(alpha.id);
-    const wakePromptSeen = seenPrompts.slice(beforeWakeIdx).join('\n');
-    expect(wakePromptSeen).not.toContain('Suggested lane: CONTINUE_WORKER');
-  });
-
   it('bubbles interactive approval cards from workers (allow executes once, deny returns error) and enforces high-risk auto-review', async () => {
     let phase: 'allow' | 'deny' | 'highrisk' = 'allow';
     const mock = await startMockOpenAi((body, idx, res) => {
-      const sysPrompt = String(body.messages[0]?.content ?? '');
-      if (sysPrompt.includes('## Dual-Brain Frontdesk Mode')) {
-        writeSseText(res, '已处理完毕。');
-        return;
-      }
       const hasToolRes = body.messages.some((m) => m.role === 'tool');
       if (!hasToolRes) {
         const cmd = phase === 'highrisk' ? 'rm -rf /important-data' : 'echo worker-approved';
@@ -412,7 +276,7 @@ describe('Dual-brain frontdesk completeness, defaults, domain filtering, approva
     });
 
     // 1. Default localToolPermission: 'ask' -> worker emits apr-... card and waits for allow
-    server.db.setHostSettings(admin.id, 'admin', { dualBrainFrontdesk: true, localToolPermission: 'ask' });
+    server.db.setHostSettings(admin.id, 'admin', { localToolPermission: 'ask' });
     const wAllow = await server.kernel.dispatchWorkerTask({
       parentAgentId: bot.id,
       conversationAgentId: bot.id,
@@ -459,7 +323,6 @@ describe('Dual-brain frontdesk completeness, defaults, domain filtering, approva
     // 3. Even with localToolPermission: 'always', highRiskCommandApprovalEnabled forces approval bubbling in workers
     phase = 'highrisk';
     server.db.setHostSettings(admin.id, 'admin', {
-      dualBrainFrontdesk: true,
       localToolPermission: 'always',
       highRiskCommandApprovalEnabled: true,
     });
@@ -537,48 +400,13 @@ describe('Dual-brain frontdesk completeness, defaults, domain filtering, approva
     expect(execTurnSpy).toHaveBeenCalledTimes(1);
   });
 
-  it.skip('aligns buildWarmCompactionPrefix tool list with Dual-Brain mode and forwards recent turn images to non-forked workers', async () => {
+  it('forwards recent turn images to non-forked workers', async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-cache-img-'));
     tmpDirs.push(dataDir);
     const server = createHostServer({ dataDir, port: 0, forceDemoLlm: true });
     servers.push(server);
     const admin = server.auth.setupFirstRun({ username: 'admin', password: 'password123' });
     const bot = createTestAgent(server, admin.id, 'CacheBot');
-    server.db.appendTranscriptEntry(bot.id, {
-      kind: 'message',
-      id: 'u-1',
-      role: 'user',
-      content: 'hello',
-      isStreaming: false,
-      timestampMs: Date.now() - 1000,
-    });
-    server.db.appendTranscriptEntry(bot.id, {
-      kind: 'send-message',
-      id: 'a-1',
-      streaming: false,
-      message: { type: 'text', content: 'hi' },
-      timestampMs: Date.now() - 500,
-    });
-
-    const getWarm = () =>
-      (
-        server.kernel as unknown as {
-          buildWarmCompactionPrefix: (id: string) => { tools?: ToolSpec[] } | undefined;
-        }
-      ).buildWarmCompactionPrefix(bot.id);
-
-    // Single-brain (default false) -> includes heavy tools like box_exec if box available
-    server.db.setHostSettings(admin.id, 'admin', { dualBrainFrontdesk: false });
-    const singleWarm = getWarm();
-    expect(singleWarm?.tools).toBeDefined();
-
-    // Dual-brain (true) -> matches FRONTDESK_SLIM_TOOLS (includes message_agent, excludes box_exec)
-    server.db.setHostSettings(admin.id, 'admin', { dualBrainFrontdesk: true });
-    const dualWarm = getWarm();
-    const dualNames = (dualWarm?.tools ?? []).map((t) => t.name);
-    expect(dualNames).toContain('message_agent');
-    expect(dualNames).toContain('DispatchWorkerTask');
-    expect(dualNames).not.toContain('box_exec');
 
     // Attach a real 1x1 PNG in the latest user turn and verify dispatchWorkerTask forwards initialImages
     const attDir = path.join(server.db.agentsDir, bot.id, 'attachments');
@@ -626,6 +454,7 @@ describe('Dual-brain frontdesk completeness, defaults, domain filtering, approva
       userId: admin.id,
       prompt: 'Inspect image',
       subagentType: 'generalPurpose',
+      fork: false,
       background: true,
     });
     const callArg = spySub.mock.calls[0]?.[0] as { initialImages?: Array<{ mimeType: string; base64: string }> };

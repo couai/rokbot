@@ -5,9 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   classifyRunningTurnInterjection,
-  classifyTurnDispatchLane,
   formatPersonaStatusReply,
-  FRONTDESK_SLIM_TOOLS,
 } from '../src/kernel/engine/frontdesk-triage.js';
 import type { DecisionProvider } from '../src/kernel/providers/decision.js';
 import { createHostServer, type HostServer } from '../src/server/app.js';
@@ -138,45 +136,7 @@ function createServerAndAdmin() {
   return { server, admin, dataDir };
 }
 
-describe('Dual-brain frontdesk UX, interjection replies, awaitSubagent wakeup, and activity_inbox badges', () => {
-  it('excludes legacy blocking subagent tools from FRONTDESK_SLIM_TOOLS and routes external/agent queries to WORKER_EXEC', async () => {
-    expect(FRONTDESK_SLIM_TOOLS.has('await_subagent')).toBe(false);
-    expect(FRONTDESK_SLIM_TOOLS.has('message_subagent')).toBe(false);
-    expect(FRONTDESK_SLIM_TOOLS.has('list_subagents')).toBe(false);
-    expect(FRONTDESK_SLIM_TOOLS.has('stop_subagent')).toBe(false);
-    expect(FRONTDESK_SLIM_TOOLS.has('DispatchWorkerTask')).toBe(true);
-    expect(FRONTDESK_SLIM_TOOLS.has('CheckWorkerStatus')).toBe(true);
-    expect(FRONTDESK_SLIM_TOOLS.has('MessageWorker')).toBe(true);
-    expect(FRONTDESK_SLIM_TOOLS.has('CancelWorker')).toBe(true);
-    expect(FRONTDESK_SLIM_TOOLS.has('ListAgents')).toBe(true);
-
-    const repoLane = await classifyTurnDispatchLane({
-      promptText: '查一下上个版本以来rokbot的更新内容',
-      hasRecentStickyWorker: false,
-    });
-    expect(repoLane.lane).toBe('WORKER_EXEC');
-
-    const forumLane = await classifyTurnDispatchLane({
-      promptText: '看一下我的linuxdo最新的帖子',
-      hasRecentStickyWorker: false,
-    });
-    expect(forumLane.lane).toBe('WORKER_EXEC');
-    expect(forumLane.source).toBe('heuristic');
-
-    const agyLane = await classifyTurnDispatchLane({
-      promptText: '反重力现在在做什么任务',
-      hasRecentStickyWorker: false,
-    });
-    expect(agyLane.lane).toBe('WORKER_EXEC');
-    expect(agyLane.source).toBe('heuristic');
-
-    const weatherLane = await classifyTurnDispatchLane({
-      promptText: '帮我查一下最新天气',
-      hasRecentStickyWorker: false,
-    });
-    expect(weatherLane.lane).toBe('FAST_READ');
-  });
-
+describe('Interjection replies, awaitSubagent wakeup, and activity_inbox badges', () => {
   it('supports NEW_TASK label in classifyRunningTurnInterjection', async () => {
     let seenCandidates: readonly string[] | undefined;
     const mockProvider: DecisionProvider = {
@@ -229,65 +189,6 @@ describe('Dual-brain frontdesk UX, interjection replies, awaitSubagent wakeup, a
     expect(seenCandidates?.[0]).not.toBe('STATUS_CHECK');
   });
 
-  it.skip('keeps messages[0] byte-identical across turns, skips DIRECT_CHAT noise, and persists WORKER_EXEC laneHint before the user message', async () => {
-    const mock = await startMockOpenAi((_body, idx, res) => {
-      writeSseText(res, idx === 0 ? '好的，我马上答复你。' : idx === 1 ? '好，我去安排查仓库更新。' : '继续跟进中。');
-    });
-    const { server, admin } = createServerAndAdmin();
-    server.db.setHostSettings(admin.id, 'admin', { dualBrainFrontdesk: true });
-    server.db.saveModelConfig(
-      {
-        version: 1,
-        providers: [{ id: 'p-mock', name: 'Mock', apiFormat: 'openai', baseUrl: mock.url, apiKey: 'sk-test' }],
-        profiles: [{ id: 'prof-1', name: 'Fast', providerId: 'p-mock', model: 'test-model' }],
-        defaultRoute: { profileId: 'prof-1', effort: 'default', fallbacks: [] },
-        botRoutes: {},
-        botVoiceRoutes: {},
-        scenarioRoutes: {},
-      },
-      'ok',
-      null,
-    );
-
-    const bot = server.db.listAllAgentRecords()[0]!;
-    server.kernel.sendPrompt({ agentId: bot.id, userId: admin.id, clientNonce: 'lane-test-1', prompt: '你好' });
-    await server.kernel.drainAgent(bot.id);
-    server.kernel.sendPrompt({
-      agentId: bot.id,
-      userId: admin.id,
-      clientNonce: 'lane-test-2',
-      prompt: '查一下上个版本以来rokbot的更新内容',
-    });
-    await server.kernel.drainAgent(bot.id);
-    server.kernel.sendPrompt({
-      agentId: bot.id,
-      userId: admin.id,
-      clientNonce: 'lane-test-3',
-      prompt: '收到',
-    });
-    await server.kernel.drainAgent(bot.id);
-
-    expect(mock.calls).toHaveLength(3);
-    expect(mock.calls[0]!.messages[0]!.role).toBe('system');
-    expect(mock.calls[1]!.messages[0]!.content).toBe(mock.calls[0]!.messages[0]!.content);
-
-    // DIRECT_CHAT leaves the user message clean with no injected lane reminder
-    const turn0LastUser = [...mock.calls[0]!.messages].reverse().find((m) => m.role === 'user');
-    expect(String(turn0LastUser?.content ?? '')).toContain('你好');
-    expect(String(turn0LastUser?.content ?? '')).not.toContain('Suggested lane:');
-
-    // WORKER_EXEC injects the hint immediately BEFORE the unmutated user message
-    const turn1Msgs = mock.calls[1]!.messages;
-    expect(String(turn1Msgs[turn1Msgs.length - 1]?.content ?? '')).toContain('查一下上个版本以来rokbot的更新内容');
-    expect(String(turn1Msgs[turn1Msgs.length - 1]?.content ?? '')).not.toContain('Suggested lane:');
-    expect(String(turn1Msgs[turn1Msgs.length - 2]?.content ?? '')).toContain('Suggested lane: WORKER_EXEC');
-
-    // Turn 3 replays the persisted prefix from Turn 2 byte-for-byte
-    for (let i = 0; i < turn1Msgs.length; i++) {
-      expect(JSON.stringify(mock.calls[2]!.messages[i])).toBe(JSON.stringify(turn1Msgs[i]));
-    }
-  });
-
   it('suppresses duplicate background wakeup and marks activity item read when awaitSubagent consumes a worker', async () => {
     const { server, admin } = createServerAndAdmin();
     const bot = server.db.listAllAgentRecords()[0]!;
@@ -327,7 +228,6 @@ describe('Dual-brain frontdesk UX, interjection replies, awaitSubagent wakeup, a
       writeSseText(res, '目前是在主线直接查的，还没另开子任务。');
     });
     const { server, admin } = createServerAndAdmin();
-    server.db.setHostSettings(admin.id, 'admin', { dualBrainFrontdesk: true });
     server.db.saveModelConfig(
       {
         version: 1,
@@ -437,74 +337,8 @@ describe('Dual-brain frontdesk UX, interjection replies, awaitSubagent wakeup, a
     expect(remainingUnread[0]!.kind).toBe('approval-needed');
   });
 
-  it.skip('auto-ends dual-brain frontdesk turn after text + background DispatchWorkerTask in 1 LLM call and skips CreateTrackedTasks nagging', async () => {
-    const mock = await startMockOpenAi((body, idx, res) => {
-      const joined = body.messages.map((m) => String(m.content ?? '')).join('\n');
-      if (joined.includes('[A background task just completed]')) {
-        writeSseText(res, '后台查完啦。');
-        return;
-      }
-      if (idx === 0) {
-        writeSseTextAndToolCall(res, '好，我去帮你查 linux.do 最新帖子。', {
-          id: 'tc-dispatch-1',
-          name: 'DispatchWorkerTask',
-          arguments: { prompt: 'Check linux.do latest post', subagentType: 'browserUse', background: true },
-        });
-        return;
-      }
-      writeSseText(res, 'SHOULD_NOT_CALL_SECOND_FRONTDESK_STEP');
-    });
-    const { server, admin } = createServerAndAdmin();
-    server.db.setHostSettings(admin.id, 'admin', { dualBrainFrontdesk: true });
-    server.db.saveModelConfig(
-      {
-        version: 1,
-        providers: [{ id: 'p-mock', name: 'Mock', apiFormat: 'openai', baseUrl: mock.url, apiKey: 'sk-test' }],
-        profiles: [{ id: 'prof-1', name: 'Fast', providerId: 'p-mock', model: 'test-model' }],
-        defaultRoute: { profileId: 'prof-1', effort: 'default', fallbacks: [] },
-        botRoutes: {},
-        botVoiceRoutes: {},
-        scenarioRoutes: {},
-      },
-      'ok',
-      null,
-    );
-
-    const bot = server.db.listAllAgentRecords()[0]!;
-    const spySub = vi.spyOn(server.kernel, 'executeSubagentLoop').mockReturnValue({
-      record: {
-        id: 'sub-mock-1',
-        parentAgentId: bot.id,
-        conversationAgentId: bot.id,
-        subagentType: 'browserUse',
-        prompt: 'Check linux.do latest post',
-        status: 'running',
-        startedAtMs: Date.now(),
-        stepsCompleted: 0,
-        background: true,
-      },
-      promise: Promise.resolve({ id: 'sub-mock-1', status: 'done', result: 'ok', stepsCompleted: 1, durationMs: 10 }),
-    });
-
-    server.kernel.sendPrompt({
-      agentId: bot.id,
-      userId: admin.id,
-      clientNonce: 'auto-end-1',
-      prompt: '看一下我的linuxdo最新的帖子',
-    });
-    await server.kernel.drainAgent(bot.id);
-
-    expect(spySub).toHaveBeenCalledTimes(1);
-    expect(mock.calls).toHaveLength(1);
-    const sysPrompt = String(mock.calls[0]!.messages[0]!.content ?? '');
-    expect(sysPrompt).toContain('## Dual-Brain Frontdesk Mode');
-    expect(sysPrompt).not.toContain('create a brief 3-6 step plan upfront with CreateTrackedTasks');
-    expect(sysPrompt).toContain('Do NOT call CreateTrackedTasks or UpdateTrackedTasks for casual replies');
-  });
-
   it('allows concurrent non-computerUse workers without workspace lock contention while keeping desktop-gui lock exclusive', async () => {
     const { server, admin } = createServerAndAdmin();
-    server.db.setHostSettings(admin.id, 'admin', { dualBrainFrontdesk: true });
     const bot = server.db.listAllAgentRecords()[0]!;
 
     vi.spyOn(server.kernel, 'resolvePromptBoxEnv').mockReturnValue({
@@ -609,39 +443,6 @@ describe('Dual-brain frontdesk UX, interjection replies, awaitSubagent wakeup, a
     expect(openRows).toHaveLength(0);
   });
 
-  it.skip('exposes send_file/video tools on frontdesk and enforces first-person natural voice directive', async () => {
-    expect(FRONTDESK_SLIM_TOOLS.has('send_file')).toBe(true);
-    expect(FRONTDESK_SLIM_TOOLS.has('box_send_file')).toBe(true);
-    expect(FRONTDESK_SLIM_TOOLS.has('GenerateVideo')).toBe(true);
-    expect(FRONTDESK_SLIM_TOOLS.has('render_pdf')).toBe(true);
-
-    const mock = await startMockOpenAi((_body, _idx, res) => {
-      writeSseText(res, '好的，我这就去查。');
-    });
-    const { server, admin } = createServerAndAdmin();
-    server.db.setHostSettings(admin.id, 'admin', { dualBrainFrontdesk: true });
-    server.db.saveModelConfig(
-      {
-        version: 1,
-        providers: [{ id: 'p-mock', name: 'Mock', apiFormat: 'openai', baseUrl: mock.url, apiKey: 'sk-test' }],
-        profiles: [{ id: 'prof-1', name: 'Fast', providerId: 'p-mock', model: 'test-model' }],
-        defaultRoute: { profileId: 'prof-1', effort: 'default', fallbacks: [] },
-        botRoutes: {},
-        botVoiceRoutes: {},
-        scenarioRoutes: {},
-      },
-      'ok',
-      null,
-    );
-    const bot = server.db.listAllAgentRecords()[0]!;
-    server.kernel.sendPrompt({ agentId: bot.id, userId: admin.id, clientNonce: 'voice-1', prompt: '你好' });
-    await server.kernel.drainAgent(bot.id);
-    const sys = String(mock.calls[0]!.messages[0]!.content ?? '');
-    expect(sys).toContain('First-person natural voice');
-    expect(sys).toContain('我让人');
-    expect(sys).toContain('子任务');
-  });
-
   it('publishes video send_file artifacts from non-voice workers as video entries and suppresses voice worker chat leakage', async () => {
     const mock = await startMockOpenAi((body, idx, res) => {
       const hasToolRes = body.messages.some((m) => m.role === 'tool');
@@ -660,7 +461,6 @@ describe('Dual-brain frontdesk UX, interjection replies, awaitSubagent wakeup, a
     });
 
     const { server, admin } = createServerAndAdmin();
-    server.db.setHostSettings(admin.id, 'admin', { dualBrainFrontdesk: true });
     server.db.saveModelConfig(
       {
         version: 1,

@@ -370,24 +370,49 @@ object AvatarPhotoLoader {
             boundsOpts.outHeight,
             maxEdgePx
         )
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val decoded = openStream()?.use { stream ->
-            decodeStreamFn(stream, decodeOpts)
-        } ?: throw PhotoDecodeError.Unreadable
+        val decoded = decodeSampledStreamWithOomRetry(openStream, sampleSize, decodeStreamFn)
+            ?: throw PhotoDecodeError.Unreadable
 
         val matrix = exifMatrix(orientation)
         if (matrix == null) {
             decoded
         } else {
-            val oriented = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
-            if (oriented !== decoded) {
-                decoded.recycle()
+            try {
+                val oriented = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+                if (oriented !== decoded) {
+                    decoded.recycle()
+                }
+                oriented
+            } catch (_: OutOfMemoryError) {
+                if (!decoded.isRecycled) decoded.recycle()
+                throw PhotoDecodeError.TooLarge
             }
-            oriented
         }
+    }
+
+    private fun decodeSampledStreamWithOomRetry(
+        openStream: () -> InputStream?,
+        initialSampleSize: Int,
+        decodeStreamFn: (InputStream, BitmapFactory.Options) -> Bitmap?
+    ): Bitmap? {
+        var sample = max(1, initialSampleSize)
+        var attempts = 0
+        while (attempts < 2) {
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            try {
+                return openStream()?.use { stream ->
+                    decodeStreamFn(stream, decodeOpts)
+                }
+            } catch (_: OutOfMemoryError) {
+                attempts++
+                if (attempts >= 2) throw PhotoDecodeError.TooLarge
+                sample *= 2
+            }
+        }
+        return null
     }
 
     /**
@@ -427,19 +452,45 @@ object AvatarPhotoLoader {
         outputSidePx: Int = AVATAR_OUTPUT_SIZE_PX
     ): Result<Pair<String, Bitmap>> = withContext(Dispatchers.IO) {
         runCatching {
-            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
-                ?: throw PhotoDecodeError.Unreadable
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
+            if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) {
+                throw PhotoDecodeError.Unreadable
+            }
+            val targetMaxEdge = max(outputSidePx * 2, 512)
+            var sampleSize = AvatarCropMath.computeInSampleSize(
+                boundsOpts.outWidth,
+                boundsOpts.outHeight,
+                targetMaxEdge
+            )
+            var decoded: Bitmap? = null
+            var attempts = 0
+            while (decoded == null && attempts < 2) {
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = max(1, sampleSize)
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                try {
+                    decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+                        ?: throw PhotoDecodeError.Unreadable
+                } catch (_: OutOfMemoryError) {
+                    attempts++
+                    if (attempts >= 2) throw PhotoDecodeError.TooLarge
+                    sampleSize *= 2
+                }
+            }
+            val source = decoded ?: throw PhotoDecodeError.Unreadable
             try {
-                val side = min(decoded.width, decoded.height)
-                val left = (decoded.width - side) / 2
-                val top = (decoded.height - side) / 2
+                val side = min(source.width, source.height)
+                val left = (source.width - side) / 2
+                val top = (source.height - side) / 2
                 exportSquarePng(
-                    source = decoded,
+                    source = source,
                     bounds = CropBounds(left, top, left + side, top + side),
                     outputSidePx = outputSidePx
                 ).getOrThrow()
             } finally {
-                if (!decoded.isRecycled) decoded.recycle()
+                if (!source.isRecycled) source.recycle()
             }
         }
     }

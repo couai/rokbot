@@ -57,6 +57,33 @@ interface PromptSettingsFile {
   roleOverrides?: Partial<Record<PromptRole, RoleOverrideEntry>>;
 }
 
+function clonePromptSettings(settings: PromptSettingsFile): PromptSettingsFile {
+  const entries: PromptSettingsFile['entries'] = {};
+  for (const [k, v] of Object.entries(settings.entries)) {
+    if (v && Array.isArray(v.revisions)) {
+      entries[k] = { revisions: v.revisions.map((r) => ({ ...r })) };
+    }
+  }
+  let roleOverrides: PromptSettingsFile['roleOverrides'];
+  if (settings.roleOverrides) {
+    roleOverrides = {};
+    for (const [role, entry] of Object.entries(settings.roleOverrides) as Array<[PromptRole, RoleOverrideEntry | undefined]>) {
+      if (entry && Array.isArray(entry.revisions)) {
+        roleOverrides[role] = {
+          revisions: entry.revisions.map((r) => ({ ...r })),
+          ...(entry.basedOnDigest !== undefined ? { basedOnDigest: entry.basedOnDigest } : {}),
+        };
+      }
+    }
+  }
+  return {
+    version: settings.version,
+    ...(settings.locale !== undefined ? { locale: settings.locale } : {}),
+    entries,
+    ...(roleOverrides ? { roleOverrides } : {}),
+  };
+}
+
 export function inspectPromptGuardrailWarnings(role: PromptRole, content: string): string[] {
   if (role !== 'parent') return [];
   const warnings: string[] = [];
@@ -90,6 +117,8 @@ export function bundledPrompt(role: PromptRole, locale: PromptLocale) {
 export class PromptSettingsStore {
   readonly catalogPath: string;
   readonly settingsPath: string;
+
+  private settingsCache: { key: string; settings: PromptSettingsFile } | null = null;
 
   constructor(private readonly dataDir: string) {
     this.catalogPath = path.join(this.dataDir, 'prompt-catalog.json');
@@ -164,12 +193,22 @@ export class PromptSettingsStore {
   }
 
   private readSettings(): PromptSettingsFile {
+    let cacheKey = 'missing';
     try {
-      if (fs.existsSync(this.settingsPath)) {
-        const parsed = JSON.parse(fs.readFileSync(this.settingsPath, 'utf8')) as PromptSettingsFile;
-        if (parsed && parsed.version === 1 && parsed.entries && typeof parsed.entries === 'object') {
-          return parsed;
-        }
+      const st = fs.statSync(this.settingsPath);
+      cacheKey = `${st.mtimeMs}:${st.size}:${st.ctimeMs}:${st.ino}`;
+    } catch {
+      this.settingsCache = { key: 'missing', settings: { version: 1, entries: {} } };
+      return { version: 1, entries: {} };
+    }
+    if (this.settingsCache && this.settingsCache.key === cacheKey) {
+      return clonePromptSettings(this.settingsCache.settings);
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.settingsPath, 'utf8')) as PromptSettingsFile;
+      if (parsed && parsed.version === 1 && parsed.entries && typeof parsed.entries === 'object') {
+        this.settingsCache = { key: cacheKey, settings: clonePromptSettings(parsed) };
+        return clonePromptSettings(parsed);
       }
     } catch {
       // fall back to empty settings
@@ -178,6 +217,7 @@ export class PromptSettingsStore {
   }
 
   private writeSettings(settings: PromptSettingsFile): void {
+    this.settingsCache = null;
     fs.mkdirSync(this.dataDir, { recursive: true });
     fs.writeFileSync(this.settingsPath, JSON.stringify(settings, null, 2), 'utf8');
   }
@@ -331,7 +371,7 @@ export class PromptSettingsStore {
       content,
       previous:
         revisions.length > 1
-          ? revisions.at(-2)
+          ? { ...revisions.at(-2)! }
           : current
             ? { number: 0, content: original.original, action: 'original' as const }
             : null,

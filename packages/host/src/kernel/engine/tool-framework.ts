@@ -123,6 +123,8 @@ export const READ_ONLY_CONCURRENT_TOOLS: ReadonlySet<string> = new Set([
   'load_skill',
   'ListBackgroundJobs',
   'ReadBackgroundJob',
+  'acp_list_agents',
+  'acp_status',
 ]);
 
 interface TrackedToolCall {

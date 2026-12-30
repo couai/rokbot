@@ -52,7 +52,6 @@ function wireSession(response: (index: number, request: Request) => Response | {
     profiles: [{ id: 'task', providerId: 'p', model: route?.model ?? 'deepseek-test' }],
     defaultRoute: { profileId: 'task', effort: route?.effort }, botRoutes: {}, botVoiceRoutes: {}, scenarioRoutes: {},
   });
-  server.db.updateAgentFields('main', { executionMode: 'single' });
   server.connectors.setBotToolPermissions('main', { defaultLevel: 'deny', tools: {
     box_read_file: 'allow', box_read_files: 'allow', box_edit_file: 'allow', box_apply_edits: 'allow',
     box_grep: 'allow', box_glob: 'allow', box_exec: 'deny', await_shell: 'deny',
@@ -154,13 +153,13 @@ it.each([true, false])('aligns empty-response recovery with ToolSearch disabled=
   expect(requests).toHaveLength(2);
   const retry = requests[1]!;
   expect(retry.tools.some(t => t.function.name === 'ToolSearch')).toBe(!disabled);
-  if (disabled) expect(JSON.stringify(retry.messages)).not.toMatch(/ToolSearch|DispatchWorkerTask|HostSystemInfo/);
+  if (disabled) expect(JSON.stringify(retry.messages)).not.toMatch(/ToolSearch/);
   else expect(retry.messages.at(-1)?.content).toMatch(/offered tools.*ToolSearch.*only/);
 });
 
 it('keeps unavailable and already offered lookups out of the schema across turns', async () => {
   const probes = [
-    { names: ['DispatchWorkerTask', 'HostSystemInfo'] }, { query: 'box_exec' },
+    { names: ['box_exec', 'await_shell'] }, { query: 'box_exec' },
     { query: 'ToolSearch' }, { query: 'grep' }, { query: 'read files' },
   ];
   const { ask, requests } = wireSession(index => index === 0 ? {
@@ -171,7 +170,7 @@ it('keeps unavailable and already offered lookups out of the schema across turns
   await ask('Which files changed?');
   expect(requests).toHaveLength(3);
   const [first, loop, next] = requests as [Request, Request, Request];
-  expect(first.messages[0]!.content).not.toMatch(/DispatchWorkerTask|HostSystemInfo/);
+  expect(first.messages[0]!.content).not.toMatch(/\bbox_exec\b|\bawait_shell\b/);
   expect(loop.tools).toEqual(first.tools);
   expect(next.tools).toEqual(first.tools);
   expect(next.messages[0]).toEqual(first.messages[0]);
@@ -180,7 +179,7 @@ it('keeps unavailable and already offered lookups out of the schema across turns
   for (const r of receipts) {
     expect(r).toMatchObject({ activated: [], tools: [] });
     expect(r.message).toMatch(/Unavailable|Already available/);
-    expect(JSON.stringify(r)).not.toMatch(/Retry|DispatchWorkerTask|HostSystemInfo/);
+    expect(JSON.stringify(r)).not.toMatch(/Retry|box_exec|await_shell/);
   }
 });
 
@@ -460,7 +459,7 @@ it('excludes synthetic time anchors from overflow retention counts, same-turn mi
     conversation: agent, speaker: agent, signal: new AbortController().signal, messages: liveMessages,
     turnToolNamesUsed: [], addReminder: () => {}, steerHandle: null,
     turnState: new TurnStateHandle({ maxSteps: 8 }), delivery: new TurnDelivery(server.kernel.turns, agent.id, false),
-    verificationTracker: new TurnVerificationTracker(), isSilenceAllowedTurn: false, dualBrainEnabled: false,
+    verificationTracker: new TurnVerificationTracker(), isSilenceAllowedTurn: false,
   });
   const compacted = await retries.tryOverflow(
     new ProviderError('Maximum context length exceeded', 400, false, undefined, { code: 'context_length_exceeded' }),
@@ -601,4 +600,135 @@ it('prefers relay-reported usage.costUsd on worker steps and max-steps wrap-up',
   }).promise;
   expect(res.ok).toBe(true);
   expect(recorded.filter((r) => r.kind === 'subagent').map((r) => r.costUsd)).toEqual([0.0125, 0.005]);
+});
+
+it('P2 #15-#17: accepts legacy attachment locator aliases, flushes tool calls across distinct requestIds, and preserves replyTo on queued sub- deliveries', async () => {
+  const dataDir = fs.mkdtempSync(path.join(process.cwd(), '.tmp-wire-p2-'));
+  const server = createHostServer({ dataDir, port: 0, forceDemoLlm: true });
+  onTestFinished(async () => {
+    await server.stop();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  const { id: userId } = server.auth.setupFirstRun({ password: 'test-password' });
+
+  const bot = server.db.getAgentRecord('main')!;
+  const room = { ...bot, id: 'room-p2-17', name: 'Room', isGroup: true };
+  server.db.insertAgent(room);
+  const baseTs = Date.now() - 10_000;
+
+  // #15: legacy attachment locator aliases accepted while empty objects/arrays rejected
+  server.db.appendTranscriptEntry('main', {
+    kind: 'message',
+    id: 'u-att',
+    role: 'user',
+    content: 'show attachments',
+    timestampMs: baseTs,
+  });
+  server.db.appendTranscriptEntry('main', {
+    kind: 'send-message',
+    id: 'sm-att-valid',
+    requestId: 'sub-att-1',
+    message: {
+      type: 'image',
+      attachments: [{ kind: 'image', imageUrl: 'https://example.test/pic.png' }, {}, []],
+    },
+    timestampMs: baseTs + 1,
+  } as never);
+  server.db.appendTranscriptEntry('main', {
+    kind: 'send-message',
+    id: 'sm-att-empty',
+    requestId: 'sub-att-2',
+    message: {
+      type: 'file',
+      attachments: [{}, { fileName: '   ' }],
+    },
+    timestampMs: baseTs + 2,
+  } as never);
+  const dmMsgs = server.kernel.history.buildChatHistory('main', bot, { userId });
+  const deliveredLine = dmMsgs.find((m) => m.role === 'assistant' && m.content.includes('[Delivered image]'));
+  expect(deliveredLine).toBeDefined();
+  expect(dmMsgs.some((m) => m.role === 'assistant' && m.content.includes('[Delivered file]'))).toBe(false);
+
+  // #16: distinct requestIds with identical toolBatchId flush into separate assistant toolCall messages
+  server.db.appendTranscriptEntry('main', {
+    kind: 'message',
+    id: 'u-req-split',
+    role: 'user',
+    content: 'run two requests',
+    timestampMs: baseTs + 10,
+  });
+  for (const [idx, reqId] of ['req-A', 'req-B'].entries()) {
+    server.db.appendTranscriptEntry('main', {
+      kind: 'tool-call',
+      id: `tc-${reqId}`,
+      toolCallId: `call-${reqId}`,
+      name: 'ListNotes',
+      input: {},
+      toolBatchId: 'shared-batch-0',
+      toolBatchIndex: idx,
+      requestId: reqId,
+      status: 'done',
+      timestampMs: baseTs + 11 + idx,
+    } as never);
+    server.db.appendTranscriptEntry('main', {
+      kind: 'tool-result',
+      id: `tr-${reqId}`,
+      toolCallId: `call-${reqId}`,
+      requestId: reqId,
+      output: { notes: [] },
+      isError: false,
+      timestampMs: baseTs + 15 + idx,
+    } as never);
+  }
+  const splitMsgs = server.kernel.history.buildChatHistory('main', bot, { userId });
+  const splitAssistants = splitMsgs.filter((m) => m.role === 'assistant' && m.toolCalls?.length);
+  expect(splitAssistants).toHaveLength(2);
+  expect(splitAssistants[0]!.toolCalls?.map((t) => t.id)).toEqual(['call-req-A']);
+  expect(splitAssistants[1]!.toolCalls?.map((t) => t.id)).toEqual(['call-req-B']);
+
+  // #17: queued sub- delivery during pendingToolCalls retains replyTo context in group room
+  const targetMsg = server.db.appendTranscriptEntry(room.id, {
+    kind: 'message',
+    id: 'u-room-target',
+    role: 'user',
+    content: 'Original question about Q3 metrics',
+    timestampMs: baseTs + 20,
+  });
+  server.db.appendTranscriptEntry(room.id, {
+    kind: 'tool-call',
+    id: 'tc-room-1',
+    toolCallId: 'call-room-1',
+    name: 'ListNotes',
+    input: {},
+    groupSpeakerId: bot.id,
+    requestId: 'req-room-main',
+    status: 'done',
+    timestampMs: baseTs + 21,
+  } as never);
+  server.db.appendTranscriptEntry(room.id, {
+    kind: 'tool-result',
+    id: 'tr-room-1',
+    toolCallId: 'call-room-1',
+    groupSpeakerId: bot.id,
+    requestId: 'req-room-main',
+    output: { notes: [] },
+    isError: false,
+    timestampMs: baseTs + 22,
+  } as never);
+  server.db.appendTranscriptEntry(room.id, {
+    kind: 'send-message',
+    id: 'sm-room-sub',
+    requestId: 'sub-worker-1',
+    author: { id: bot.id, name: bot.name },
+    replyTo: targetMsg.id,
+    message: {
+      type: 'file',
+      attachments: [{ kind: 'file', fileName: 'q3-report.pdf' }],
+    },
+    timestampMs: baseTs + 23,
+  } as never);
+  const roomMsgs = server.kernel.history.buildChatHistory(room.id, bot, { userId });
+  const subDelivery = roomMsgs.find((m) => m.role === 'assistant' && m.content.includes('q3-report.pdf'));
+  expect(subDelivery?.content).toContain('[Delivered file: q3-report.pdf]');
+  expect(subDelivery?.content).toContain('Original question about Q3 metrics');
 });

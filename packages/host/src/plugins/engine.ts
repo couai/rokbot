@@ -27,6 +27,8 @@ import { findSyncedWorkspaceAttachment, readSafeAgentLocalFile, resolveAndLoadAg
 import { issueUiTicket, renderPluginUiHtml, verifyUiTicketDetails } from './engine/ui-tickets.js';
 import { fireWebhook, type WebhookResult } from './engine/webhook.js';
 import { executeCodingWorkbenchTool } from './engine/workbench-tools.js';
+import { deletePluginSchedulesForPlugin } from '../kernel/scheduler/automations.js';
+import { PluginStateStore } from './state-store.js';
 import {
   createCooperativeToolSignal,
   raceWithAbort,
@@ -102,6 +104,7 @@ function sanitizePluginEventPayload(payload: unknown): unknown {
 
 export class PluginEngine {
   private readonly tickets = new Map<string, UiTicketEntry>();
+  readonly stateStore: PluginStateStore;
   private bus?: EventBus;
   private agyRuntime?: AgyRuntimeContext;
   private workbenchRuntime?: CodingWorkbenchRuntimeContext;
@@ -117,6 +120,7 @@ export class PluginEngine {
   ) {
     this.bus = opts.bus;
     this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.stateStore = new PluginStateStore(db);
     this.ensureDefaultSeededPlugins();
   }
 
@@ -163,6 +167,18 @@ export class PluginEngine {
 
   attachTriggerEngine(triggers: PluginTriggerEngine): void {
     this.triggers = triggers;
+    triggers.setPluginLookup((pluginId) => {
+      const rec = this.getInstalled(pluginId);
+      if (!rec) return null;
+      return {
+        id: rec.id,
+        enabled: rec.enabled,
+        thirdParty: rec.thirdParty,
+        source: rec.source,
+        permissions: rec.manifest?.permissions ?? rec.permissions,
+        events: rec.events ?? rec.manifest?.events,
+      };
+    });
   }
 
   attachMcpStore(store: McpStore): void {
@@ -285,8 +301,13 @@ export class PluginEngine {
     }, input);
   }
 
-  createCustomPlugin(input: { manifest: unknown; config?: Record<string, unknown>; enabled?: boolean }): InstalledPluginRecord {
-    const manifest = validatePluginManifest(input.manifest);
+  createCustomPlugin(input: {
+    manifest: unknown;
+    config?: Record<string, unknown>;
+    enabled?: boolean;
+    allowBuiltinId?: boolean;
+  }): InstalledPluginRecord {
+    const manifest = validatePluginManifest(input.manifest, { allowBuiltinId: input.allowBuiltinId });
     return this.upsertManifestPlugin(manifest, {
       source: 'custom',
       config: input.config,
@@ -422,6 +443,8 @@ export class PluginEngine {
     if (!existing.removable) {
       throw forbidden(`builtin plugin "${pluginId}" cannot be uninstalled; disable it instead`);
     }
+    this.stateStore.clearPlugin(pluginId);
+    deletePluginSchedulesForPlugin(this.db, pluginId);
     this.db.db.prepare('DELETE FROM plugins WHERE id = ?').run(pluginId);
     void removePluginFromDisk(this.db.dataDir, pluginId);
     this.emitPluginEvent({ type: 'uninstalled', ok: true, pluginId, uninstalled: pluginId });
@@ -550,6 +573,7 @@ export class PluginEngine {
   ): Promise<ToolExecutionResult> {
     return dispatchTool({
       db: this.db,
+      stateStore: this.stateStore,
       triggers: this.triggers,
       agyRuntime: this.agyRuntime,
       findEnabledTool: (name) => this.findEnabledTool(name),
@@ -645,6 +669,8 @@ export class PluginEngine {
     if (!plugin.enabled) throw forbidden(`plugin "${pluginId}" is disabled`);
     return executeAction({
       db: this.db,
+      stateStore: this.stateStore,
+      triggers: this.triggers,
       bus: this.bus,
       agyRuntime: this.agyRuntime,
       workbenchRuntime: this.workbenchRuntime,

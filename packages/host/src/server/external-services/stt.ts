@@ -80,13 +80,35 @@ export async function transcribeAudioDirect(
   const isCodexDictation = sttProtocol === 'codex-transcribe';
   const isOpenRouterStt = sttProtocol === 'openrouter-audio-json';
 
+  const timeoutMs = typeof cfg.timeoutMs === 'number' && cfg.timeoutMs >= 1000 ? cfg.timeoutMs : 30_000;
+  const timeoutSig = AbortSignal.timeout(timeoutMs);
+  const signal = opts.signal ? AbortSignal.any([timeoutSig, opts.signal]) : timeoutSig;
+
   let authToken = cfg.apiKey?.trim() || '';
   let chatgptAccountId: string | null = null;
   if (!authToken && cfg.oauthAccountId) {
     const resolver = opts.resolveOAuthToken ?? (opts.dataDir ? getExternalOAuthResolver(opts.dataDir) : undefined);
     if (!resolver) return { ok: false, error: 'OAuth token resolver unavailable' };
     try {
-      const resolved = await resolver(cfg.oauthAccountId);
+      const oauthPromise = Promise.resolve(resolver(cfg.oauthAccountId));
+      let onAbort: (() => void) | undefined;
+      let resolved: Awaited<ReturnType<ExternalOAuthResolver>>;
+      try {
+        resolved = await Promise.race([
+          oauthPromise,
+          new Promise<never>((_resolve, reject) => {
+            if (signal.aborted) {
+              reject(signal.reason ?? new Error('Request aborted'));
+              return;
+            }
+            onAbort = () => reject(signal.reason ?? new Error('Request aborted'));
+            signal.addEventListener('abort', onAbort, { once: true });
+          }),
+        ]);
+      } finally {
+        if (onAbort) signal.removeEventListener('abort', onAbort);
+        oauthPromise.catch(() => {});
+      }
       authToken = resolved.token;
       chatgptAccountId = resolved.chatgptAccountId ?? null;
     } catch (err) {
@@ -100,10 +122,6 @@ export async function transcribeAudioDirect(
       error: 'STT API key is configured as a URL instead of a valid API key — please update the provider API key in Admin',
     };
   }
-
-  const timeoutMs = typeof cfg.timeoutMs === 'number' && cfg.timeoutMs >= 1000 ? cfg.timeoutMs : 30_000;
-  const timeoutSig = AbortSignal.timeout(timeoutMs);
-  const signal = opts.signal ? AbortSignal.any([timeoutSig, opts.signal]) : timeoutSig;
 
   const isDeepgram = sttProtocol === 'deepgram-listen';
   const isFishAsr = sttProtocol === 'fish-asr';

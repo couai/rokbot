@@ -2,6 +2,8 @@ import type { EventBus } from '../events/bus.js';
 import type { HostDatabase } from '../storage/db.js';
 import { uuid } from '../util/ids.js';
 import type { ApprovalCoordinator } from './approval-coordinator.js';
+import type { PromptRole } from './prompt-assembler.js';
+import type { AutomationRunContext } from './scheduler/types.js';
 import type { PendingWorkEntry, PendingWorkLedger } from './turn-continuity.js';
 import type { TurnOptions } from './turn-options.js';
 
@@ -20,7 +22,14 @@ interface TurnQueueDeps {
 export function queueFollowUpTurn(
   deps: TurnQueueDeps & { approvals: ApprovalCoordinator },
   agentId: string, userId: string, promptText: string,
-  opts: { regeneratedFromEntryId?: string; preserveUnread?: boolean; groupSpeakerIds?: string[] },
+  opts: {
+    regeneratedFromEntryId?: string;
+    preserveUnread?: boolean;
+    groupSpeakerIds?: string[];
+    role?: PromptRole;
+    automationRun?: AutomationRunContext;
+    approvalExpiredFallback?: boolean;
+  },
 ): void {
   const pendingApprovalEntryId = deps.approvals.latestPendingApprovalEntryId(agentId);
   const updated = deps.db.updateAgentFields(agentId, {
@@ -42,17 +51,25 @@ export function queueFollowUpTurn(
     `queued-${uuid().slice(0, 12)}`,
     promptText,
     Date.now(),
-    { userId, role: 'parent', resumeAttempts: 0 },
+    { userId, role: opts.role === 'automation' ? 'automation' : 'parent', resumeAttempts: 0 },
   );
   void deps.executeTurn(agentId, userId, promptText, opts.regeneratedFromEntryId, {
     pendingWorkKey: queuedWorkKey,
     groupSpeakerIds: opts.groupSpeakerIds,
+    ...(opts.role ? { role: opts.role } : {}),
+    ...(opts.automationRun ? { automationRun: opts.automationRun } : {}),
+    ...(opts.approvalExpiredFallback ? { approvalExpiredFallback: true } : {}),
   });
 }
 
 /** A routine must appear in the transcript so later members of the relay can read it. */
 export function queueGroupRoutine(
-  deps: TurnQueueDeps, groupId: string, userId: string, promptText: string, name: string,
+  deps: TurnQueueDeps,
+  groupId: string,
+  userId: string,
+  promptText: string,
+  name: string,
+  automationRun?: AutomationRunContext,
 ): void {
   const group = deps.db.getAgentRecord(groupId);
   if (!group) return;
@@ -76,11 +93,15 @@ export function queueGroupRoutine(
     Date.now(),
     { userId, role: 'automation' },
   );
-  void deps.executeTurn(groupId, userId, promptText, undefined, { role: 'automation', pendingWorkKey });
+  void deps.executeTurn(groupId, userId, promptText, undefined, {
+    role: 'automation',
+    pendingWorkKey,
+    ...(automationRun ? { automationRun } : {}),
+  });
 }
 
 export type HiddenTurnOptions = Pick<TurnOptions,
-  'role' | 'isOnboarding' | 'proactiveTurn' | 'resumeAttempts' | 'groupSpeakerIds' | 'contextNotice' | 'backgroundJobId'
+  'role' | 'isOnboarding' | 'proactiveTurn' | 'resumeAttempts' | 'groupSpeakerIds' | 'contextNotice' | 'backgroundJobId' | 'automationRun' | 'approvalExpiredFallback'
 > & { recoveredEntries?: PendingWorkEntry[] };
 
 export type RunHiddenTurn = (
@@ -130,6 +151,8 @@ export function queueHiddenTurn(
     role: opts.role,
     isOnboarding: opts.isOnboarding,
     proactiveTurn: opts.proactiveTurn,
+    automationRun: opts.automationRun,
+    approvalExpiredFallback: opts.approvalExpiredFallback,
     pendingWorkKey: queuedWorkKey,
     resumeAttempts: opts.resumeAttempts,
     groupSpeakerIds: opts.groupSpeakerIds,

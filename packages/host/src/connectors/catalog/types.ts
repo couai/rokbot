@@ -9,6 +9,8 @@ export interface DeclarativeHttpActionDef {
   authPlacement?: 'bearer' | 'header' | 'query' | 'none';
   authHeaderName?: string;
   authPrefix?: string;
+  resultsPath?: string;
+  fields?: string[];
 }
 
 export interface CatalogEntry extends ConnectorCatalogItem {

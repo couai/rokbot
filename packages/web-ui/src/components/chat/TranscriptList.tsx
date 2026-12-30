@@ -8,7 +8,10 @@ import type {
   ToolResultTranscriptEntry,
 } from '@rokbot/protocol';
 import { bi, formatChatDividerTime } from '@/lib/i18n';
-import { extractEntryAttachments } from '@/lib/entry-attachments';
+import {
+  canMergeConsecutiveImageEntries,
+  extractMediaEntryAttachmentsWithCaptions,
+} from '@/lib/image-gallery-grouping';
 import { isEntryRenderable, useChatStore, type OptimisticMessage } from '@/stores/chat-store';
 import { promptKey, useOutboxStore } from '@/stores/outbox-store';
 import type { OutboxItem } from '@/storage/local-cache';
@@ -117,8 +120,8 @@ export function findJumpTargetInTranscript(
 
   for (let i = 0; i < renderItems.length; i += 1) {
     const r = renderItems[i]!;
-    if (r.kind === 'entry' && r.entry.id === targetId) {
-      return { index: i, highlightId: targetId };
+    if (r.kind === 'entry' && (r.entry.id === targetId || Boolean(r.mergedEntries?.some((m) => m.id === targetId)))) {
+      return { index: i, highlightId: r.entry.id ?? targetId };
     }
     if (r.kind === 'tool-media' && r.id === targetId) {
       return { index: i, highlightId: targetId };
@@ -648,7 +651,7 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
 
       flushCommRun();
 
-      for (const [attIdx, att] of extractEntryAttachments(e).entries()) {
+      for (const [attIdx, att] of extractMediaEntryAttachmentsWithCaptions(e).entries()) {
         if (att.kind === 'image') {
           images.push({
             id: `${e.id ?? 'img'}-${attIdx}-${att.name}`,
@@ -656,12 +659,27 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
             path: att.path,
             src: att.url ? api.transport.assetUrl(att.url) : '',
             agentId,
+            ...(att.caption ? { caption: att.caption } : {}),
           });
         }
       }
 
+      const prevRow = items.length > 0 ? items[items.length - 1] : undefined;
+      if (prevRow && prevRow.kind === 'entry') {
+        const prevGroup = prevRow.mergedEntries ?? [prevRow.entry];
+        const prevLast = prevGroup[prevGroup.length - 1]!;
+        if (canMergeConsecutiveImageEntries(prevRow.entry, prevLast, e)) {
+          items[items.length - 1] = {
+            kind: 'entry',
+            entry: prevRow.entry,
+            mergedEntries: [...prevGroup, e],
+          };
+          continue;
+        }
+      }
+
       let wrapped = entryRowWrapperCacheRef.current.get(e);
-      if (!wrapped || wrapped.kind !== 'entry' || wrapped.entry !== e) {
+      if (!wrapped || wrapped.kind !== 'entry' || wrapped.entry !== e || wrapped.mergedEntries) {
         wrapped = { kind: 'entry', entry: e };
         entryRowWrapperCacheRef.current.set(e, wrapped);
       }
@@ -1344,7 +1362,9 @@ const TranscriptListInner: React.FC<TranscriptListProps> = ({
       '';
     return raw.length;
   })();
-  const tailContentSig = `${renderItems.length}:${tailRowId ?? ''}:${tailContentLen}:${showActivityRow ? 1 : 0}`;
+  const tailMergedCount =
+    tailItem?.kind === 'entry' ? (tailItem.mergedEntries?.length ?? 1) : 0;
+  const tailContentSig = `${renderItems.length}:${tailRowId ?? ''}:${tailMergedCount}:${tailContentLen}:${showActivityRow ? 1 : 0}`;
 
   useLayoutEffect(() => {
     const grew = renderItems.length > prevRenderLengthRef.current;

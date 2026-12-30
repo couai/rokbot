@@ -24,7 +24,7 @@ export function resolveUsageRole(kind: string): UsageExecutionRole {
   ) {
     return 'main';
   }
-  if (k === 'subagent' || k === 'worker') {
+  if (k === 'subagent' || k === 'worker' || k === 'acp') {
     return 'worker';
   }
   if (

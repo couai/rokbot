@@ -34,6 +34,8 @@ export type RecordVoiceCallParams = {
   ending?: string;
   audioBase64?: string;
   dedupeWindowMs?: number;
+  /** When true, only match an existing row by exact `callId`; never coalesce with another active or recent call. */
+  authoritativeCallId?: boolean;
 };
 
 function isAutoVoiceSummary(summary: string): boolean {
@@ -121,16 +123,48 @@ export class VoiceCallReceipts {
         if (byId) existing = byId;
       }
 
-      // 2. Active WS call match for same (agentId, userId) when recordVoiceCall races ahead of WS close
+      // 2. Active WS call match for same (agentId, userId) when client recordVoiceCall races ahead of WS close
       let activeBoundCallId: string | undefined;
       let activeBoundStartedAt: number | undefined;
-      if (!existing) {
-        const activeCall = this.activeCallsByAgent.get(params.agentId);
-        if (
-          activeCall &&
-          activeCall.userId === params.userId &&
-          Math.abs(incomingEndedAtMs - now) <= dedupeWindowMs
-        ) {
+      const liveActiveCall = this.activeCallsByAgent.get(params.agentId);
+      if (!existing && !params.authoritativeCallId) {
+        const activeCall = liveActiveCall;
+        const matchesActiveTiming = (() => {
+          if (!activeCall || activeCall.userId !== params.userId) return false;
+          if (requestedCallId && requestedCallId === activeCall.callId) return true;
+          if (Math.abs(incomingEndedAtMs - now) > dedupeWindowMs) return false;
+          // Explicit endedAtMs strictly before activeCall started cannot belong to the active call.
+          if (params.endedAtMs !== undefined && incomingEndedAtMs < activeCall.startedAt) return false;
+          // If an ended recent call precedes activeCall and matches supplied start/duration/end bounds, prefer ended call dedupe over contaminating activeCall.
+          if (dedupeWindowMs > 0) {
+            const priorRecent = this.db.db
+              .prepare(
+                `SELECT started_at_ms, ended_at_ms FROM voice_calls
+                 WHERE agent_id = ?
+                   AND user_id = ?
+                   AND id != ?
+                   AND ended_at_ms IS NOT NULL
+                   AND ended_at_ms <= ?
+                   AND ABS(ended_at_ms - ?) <= ?
+                 ORDER BY ended_at_ms DESC, created_at_ms DESC
+                 LIMIT 1`,
+              )
+              .get(params.agentId, params.userId, activeCall.callId, activeCall.startedAt, incomingEndedAtMs, dedupeWindowMs) as
+              | { started_at_ms: number; ended_at_ms: number }
+              | undefined;
+            if (priorRecent) {
+              // When explicit startedAtMs is strictly after the ended call, this receipt belongs to the newer active call even if setup took > 1s.
+              const overlapsPrior =
+                incomingStartedAtMs !== undefined
+                  ? incomingStartedAtMs <= priorRecent.ended_at_ms
+                  : (incomingDurationMs !== undefined && incomingDurationMs > Math.max(0, now - activeCall.startedAt) + 1_000) ||
+                    (params.endedAtMs === undefined && now - activeCall.startedAt < 1_000);
+              if (overlapsPrior) return false;
+            }
+          }
+          return true;
+        })();
+        if (activeCall && matchesActiveTiming) {
           activeBoundCallId = activeCall.callId;
           activeBoundStartedAt = activeCall.startedAt;
           const byActiveId = this.db.db
@@ -140,19 +174,34 @@ export class VoiceCallReceipts {
         }
       }
 
-      // 3. Same (agentId, userId) ended within dedupeWindowMs (default 10s)
-      if (!existing && dedupeWindowMs > 0) {
+      // 3. Same (agentId, userId) ended within dedupeWindowMs (default 10s) for client-submitted receipts; exclude live active call and enforce two-sided temporal overlap
+      if (!existing && !params.authoritativeCallId && !activeBoundCallId && dedupeWindowMs > 0) {
+        const excludeActiveId = liveActiveCall?.callId ?? '';
+        const minEndedAtMs = incomingStartedAtMs !== undefined ? incomingStartedAtMs : 0;
+        const maxStartedAtMs = params.endedAtMs !== undefined ? incomingEndedAtMs : Number.MAX_SAFE_INTEGER;
         const recent = this.db.db
           .prepare(
             `SELECT * FROM voice_calls
              WHERE agent_id = ?
                AND user_id = ?
+               AND id != ?
                AND ended_at_ms IS NOT NULL
+               AND ended_at_ms >= ?
+               AND started_at_ms <= ?
                AND ABS(ended_at_ms - ?) <= ?
-             ORDER BY ended_at_ms DESC, created_at_ms DESC
+             ORDER BY ABS(ended_at_ms - ?) ASC, ended_at_ms DESC, created_at_ms DESC
              LIMIT 1`,
           )
-          .get(params.agentId, params.userId, incomingEndedAtMs, dedupeWindowMs) as ExistingVoiceCallRow | undefined;
+          .get(
+            params.agentId,
+            params.userId,
+            excludeActiveId,
+            minEndedAtMs,
+            maxStartedAtMs,
+            incomingEndedAtMs,
+            dedupeWindowMs,
+            incomingEndedAtMs,
+          ) as ExistingVoiceCallRow | undefined;
         if (recent) existing = recent;
       }
 

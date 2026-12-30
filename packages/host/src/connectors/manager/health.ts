@@ -68,7 +68,64 @@ export async function checkConnectorHealth(
     }
 
     const catEntry = deps.findCatalogEntry(presetId);
+    const hasHttpActions = Boolean(
+      (conn.config?.httpActions &&
+        typeof conn.config.httpActions === 'object' &&
+        Object.keys(conn.config.httpActions as Record<string, unknown>).length > 0) ||
+        (catEntry?.httpActions && Object.keys(catEntry.httpActions).length > 0),
+    );
     const effectiveMcpUrl = conn.url?.trim() || catEntry?.mcpEndpointUrl?.trim() || '';
+    if (hasHttpActions && (conn.kind === 'http-api' || conn.kind === 'app' || !catEntry?.mcpEndpointUrl)) {
+      const candidateAccounts = caller?.userId
+        ? deps.accounts.listAccountsForUser(id, caller.userId, caller.role ?? 'member')
+        : deps.accounts.listAccounts(id);
+      const activeAcctForTest =
+        (caller?.accountId ? candidateAccounts.find((a) => a.id === caller.accountId) : undefined) ??
+        candidateAccounts.find((a) => a.isDefault) ??
+        candidateAccounts[0];
+      const testCreds = activeAcctForTest ? deps.accounts.getAccountCredentials(activeAcctForTest.id) : {};
+      const baseUrl =
+        (typeof testCreds.baseUrl === 'string' && testCreds.baseUrl.trim()) ||
+        (typeof conn.config?.baseUrl === 'string' && conn.config.baseUrl.trim()) ||
+        conn.url?.trim() ||
+        '';
+      const actionMap = {
+        ...(catEntry?.httpActions ?? {}),
+        ...((conn.config?.httpActions as Record<string, { urlTemplate?: string }> | undefined) ?? {}),
+      };
+      const needsBaseUrl = Object.values(actionMap).some((a) =>
+        /\{\{\s*config\.baseUrl\s*\}\}/i.test(String(a?.urlTemplate ?? '')),
+      );
+      const now = Date.now();
+      if (needsBaseUrl && !/^https?:\/\//i.test(baseUrl)) {
+        deps.db.db
+          .prepare("UPDATE connectors SET status = 'auth-required', last_checked_at_ms = ?, last_error = ?, updated_at_ms = ? WHERE id = ?")
+          .run(now, 'Base URL is required', now, id);
+        return {
+          connectorId: id,
+          ok: false,
+          status: 'auth-required',
+          latencyMs: now - start,
+          toolCount: conn.tools.length,
+          checkedAtMs: now,
+          message: 'Base URL (https://...) is required for declarative HTTP actions',
+          error: 'Base URL is required',
+        };
+      }
+      deps.db.db
+        .prepare("UPDATE connectors SET status = 'connected', last_checked_at_ms = ?, last_error = NULL, updated_at_ms = ? WHERE id = ?")
+        .run(now, now, id);
+      return {
+        connectorId: id,
+        ok: true,
+        status: 'healthy',
+        latencyMs: now - start,
+        toolCount: conn.tools.length,
+        checkedAtMs: now,
+        message: `Declarative HTTP connector ready with ${conn.tools.length} tool(s)`,
+        error: null,
+      };
+    }
     if (!effectiveMcpUrl && (conn.kind === 'mcp-http' || conn.kind === 'mcp-sse' || conn.kind === 'mcp')) {
       throw new Error('MCP endpoint URL is required');
     }

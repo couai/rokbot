@@ -132,7 +132,7 @@ export async function handleAuthRoutes(ctx: RequestContext): Promise<boolean> {
       !explicitAgentId && !path.isAbsolute(cleaned) && !fileUrl.startsWith('file://')
         ? absCleaned
         : fileUrl;
-    sendJson(res, 200, services.attachments.readImageDataUrl(targetPath, true, inferredAgentId));
+    sendJson(res, 200, await services.attachments.readImageDataUrlAsync(targetPath, true, inferredAgentId));
     return true;
   }
 

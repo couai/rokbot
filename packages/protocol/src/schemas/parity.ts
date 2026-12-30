@@ -153,7 +153,27 @@ export const ActiveProgressWorkerPreviewSchema = z
     model: z.string().optional(),
     steps: z.number().int().nonnegative().optional(),
     startedAtMs: z.number().nonnegative().optional(),
-    kind: z.enum(['subagent', 'job']).optional(),
+    kind: z.enum(['subagent', 'job', 'acp']).optional(),
+    acpProfileId: z.string().optional(),
+    acpMode: z.string().optional(),
+    acpPlan: z
+      .array(
+        z.object({
+          content: z.string(),
+          status: z.string().optional(),
+          priority: z.string().optional(),
+        }),
+      )
+      .optional(),
+    acpRecentTools: z
+      .array(
+        z.object({
+          title: z.string(),
+          kind: z.string().optional(),
+          status: z.string().optional(),
+        }),
+      )
+      .optional(),
   })
   .passthrough();
 export type ActiveProgressWorkerPreview = z.infer<typeof ActiveProgressWorkerPreviewSchema>;

@@ -293,10 +293,14 @@ data class AttachmentRef(
     val durationMs: Long? = null,
     @SerialName("duration_ms") val durationMsSnake: Long? = null,
     val peaks: List<Float>? = null,
+    val caption: String? = null,
+    val sourceEntryId: String? = null,
     val audioStatus: String? = null,
     @SerialName("audio_status") val audioStatusSnake: String? = null,
     val audioError: String? = null,
-    @SerialName("audio_error") val audioErrorSnake: String? = null
+    @SerialName("audio_error") val audioErrorSnake: String? = null,
+    val liveStreamUrl: String? = null,
+    @SerialName("live_stream_url") val liveStreamUrlSnake: String? = null
 ) {
     val resolvedPath: String?
         get() = path ?: filePath ?: filePathSnake ?: url ?: imageUrl ?: imageUrlSnake ?: dataUrl
@@ -325,6 +329,8 @@ data class AttachmentRef(
         get() = (audioStatus ?: audioStatusSnake)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
     val resolvedAudioError: String?
         get() = (audioError ?: audioErrorSnake)?.trim()?.takeIf { it.isNotEmpty() }
+    val resolvedLiveStreamUrl: String?
+        get() = (liveStreamUrl ?: liveStreamUrlSnake)?.trim()?.takeIf { it.isNotEmpty() }
 }
 
 @Serializable
@@ -482,6 +488,7 @@ data class TranscriptEntry(
                 transcript = obj["transcript"]?.str,
                 durationMs = obj["durationMs"]?.longVal ?: obj["duration_ms"]?.longVal,
                 peaks = (obj["peaks"] as? JsonArray)?.mapNotNull { it.floatVal },
+                caption = obj["caption"]?.str?.takeIf { it.isNotBlank() },
                 audioStatus = obj["audioStatus"]?.str,
                 audioStatusSnake = obj["audio_status"]?.str,
                 audioError = obj["audioError"]?.str,
@@ -1223,11 +1230,22 @@ data class VoiceReplayResponse(
     val mimeType: String = "audio/wav",
     val cache: String? = null,
     val source: String? = null,
-    val durationMs: Long? = null
+    val durationMs: Long? = null,
+    val streamUrl: String? = null
 ) {
     val resolvedAudioBase64: String?
         get() = audioBase64?.takeIf { it.isNotBlank() } ?: audio?.takeIf { it.isNotBlank() }
 }
+
+@Serializable
+data class AudioStreamTicketResponse(
+    val ok: Boolean = true,
+    val streamUrl: String = "",
+    val mimeType: String = "audio/mpeg",
+    val source: String? = null,
+    val durationMs: Long? = null,
+    val expiresAtMs: Long? = null
+)
 
 @Serializable
 data class VoiceCallTurn(
