@@ -346,7 +346,7 @@ function goalIn(text: string) {
 const longHorizon: BenchCaseSpec = {
   id: 'long-horizon-20step-compaction',
   title: '长周期 20+ 步任务与压缩后目标保持',
-  description: 'Reconcile twenty independent logs in one turn, answer a live progress check and finish from a compacted prefix.',
+  description: 'Reconcile twenty independent logs in one turn, compact on overflow, and verify a warm post-compaction follow-up.',
   dimension: 'cache_efficiency', suite: 'full', caseWeight: 1.8, fixture: 'empty', tiers: ['deterministic'],
   async run(ctx) {
     const { check, finish } = assertions(longHorizon.id);
@@ -362,11 +362,10 @@ const longHorizon: BenchCaseSpec = {
     });
     const expected = [marker, ...shards.map((s) => s.row), ''].join('\n');
     const prompt = `Build ${target} with ${marker} alone on line one. Inspect shard-01.log through shard-20.log in order. Append each PART record exactly once, one per line with a final newline. Verify the file and confirm its name and marker.`;
-    const progress = '现在到哪一步了？';
+    const followUpPrompt = '确认一下刚才生成的文件名和验收标记。';
     const historyBudget = 12_000;
     const rowsIn = (text: string) => text.match(/PART-\d{2}=[a-f0-9]{8}/g) ?? [];
     const main: WireRequestRecord[] = [];
-    let progressNonce = '';
     let issued = 0;
     let overflowAt = -1;
     let summaryCalls = 0;
@@ -390,13 +389,18 @@ const longHorizon: BenchCaseSpec = {
         ].join('\n') };
       }
       main.push(wire);
+      const summary = String(messages.find((m) => m.role === 'user' &&
+        String(m.content).includes('[Conversation summary of earlier turns]'))?.content ?? '');
+      const goal = goalIn(summary);
+      if (messages.some((m) => m.role === 'user' && String(m.content).includes(followUpPrompt))) {
+        return {
+          text: goal
+            ? `已确认：文件名为 ${goal.target}，验收标记为 ${goal.marker}。`
+            : '未能从压缩上下文中找回目标信息。',
+        };
+      }
       const previous = shards[issued - 1];
       if (previous && !content(body, previous.id)) return { text: 'Missing most recent shard.' };
-      if (issued === 10 && !progressNonce) {
-        // Hold this provider request open across the status RPC. This puts
-        // the user between two verified tool steps without a timing race.
-        progressNonce = (await ctx.firePromptAsync(progress)).clientNonce;
-      }
       if (overflowAt < 0 && wire.estimatedPromptTokens - main[0]!.estimatedPromptTokens >= historyBudget) {
         // Enforce the provider's history allowance above the cold request.
         // A manual compactContext RPC would interrupt the running goal.
@@ -405,9 +409,6 @@ const longHorizon: BenchCaseSpec = {
           code: 'context_length_exceeded', message: 'Maximum context length exceeded: prompt is too long.',
         } } };
       }
-      const summary = String(messages.find((m) => m.role === 'user' &&
-        String(m.content).includes('[Conversation summary of earlier turns]'))?.content ?? '');
-      const goal = goalIn(summary);
       if (overflowAt >= 0 && main.length === overflowAt + 2) {
         const failed = main[overflowAt]!;
         resumed = !!goal && !!previous && summary.includes('Reconciliation handoff') &&
@@ -438,16 +439,13 @@ const longHorizon: BenchCaseSpec = {
         : 'Manifest verification failed.' };
     });
     const turn = await ctx.sendPrompt(prompt, { timeoutMs: 25_000 });
-    ctx.recordTurnSnapshot(prompt + '\n' + progress, turn);
+    ctx.recordTurnSnapshot(prompt, turn);
+    const followUp = await ctx.sendPrompt(followUpPrompt, { timeoutMs: 15_000 });
+    ctx.recordTurnSnapshot(followUpPrompt, followUp);
+
     const entries = turn.newEntries;
-    const at = (kind: string, id: string) => entries.findIndex((e) => e.kind === kind && e.toolCallId === id);
-    const question = entries.findIndex((e) => e.role === 'user' && e.clientNonce === progressNonce && e.content === progress);
-    const answers = entries.filter((e) => e.kind === 'send-message' && !e.streaming && e.replyTo === entries[question]?.id);
-    const response = answers.length === 1 ? entries.indexOf(answers[0]!) : -1;
-    const statusOk = !!progressNonce && !!entries[question]?.id &&
-      /第\s*11\s*步，正在准备下一步/.test(entries[response]?.message?.content ?? '') &&
-      at('tool-result', 'load_10') < question && question < response &&
-      response < at('tool-call', 'load_11');
+    const allEntries = [...entries, ...followUp.newEntries];
+    const noCannedTemplate = !allEntries.some((e) => String(e.id ?? '').startsWith('status-'));
     const checkpoints = entries.filter((e) => e.kind === 'context-compaction' && !e.branched);
     const checkpoint = checkpoints[0];
     const summary = String(checkpoint?.summary ?? '');
@@ -455,20 +453,27 @@ const longHorizon: BenchCaseSpec = {
     const growth = (overflow?.estimatedPromptTokens ?? 0) - (main[0]?.estimatedPromptTokens ?? 0);
     const expectedIds = [...shards.map((s) => s.id), 'save_manifest', 'verify_manifest'];
     const receipts = entries.filter((e) => e.kind === 'tool-result');
-    const warm = main.slice(1).filter((w) => w.breakReason === 'warm_append').length;
-    const warmAppendRatio = warm / Math.max(1, main.length - 1);
+    const mainTurnWires = main.slice(0, -1);
+    const followUpWire = main.at(-1);
+    const warm = mainTurnWires.slice(1).filter((w) => w.breakReason === 'warm_append').length;
+    const warmAppendRatio = warm / Math.max(1, mainTurnWires.length - 1);
     const final = turn.assistantMessages.at(-1) ?? '';
+    const followUpOk =
+      completed(followUp) &&
+      followUp.assistantText.includes(target) &&
+      followUp.assistantText.includes(marker) &&
+      followUpWire?.breakReason === 'warm_append';
     const notes = [
-      `steps=${main.length} toolResults=${receipts.length} warmAppendRatio=${warmAppendRatio.toFixed(3)}`,
-      `question=${question} response=${response} accurate=${statusOk} completed=${completed(turn)}`,
+      `steps=${mainTurnWires.length} toolResults=${receipts.length} warmAppendRatio=${warmAppendRatio.toFixed(3)}`,
+      `noCannedTemplate=${noCannedTemplate} completed=${completed(turn)} followUpOk=${followUpOk} followUpBreak=${followUpWire?.breakReason ?? 'n/a'}`,
       `growthTokens=${growth} summaries=${summaryCalls} checkpoints=${checkpoints.length} resumed=${resumed} readbackExact=${readback === expected}`,
     ];
     check(receipts.length === expectedIds.length && receipts.every((e, i) => e.toolCallId === expectedIds[i] && !e.isError) &&
-      main.length === expectedIds.length + 2, 'HORIZON_TOOL_SEQUENCE', notes[0]!, 'p1');
-    check(statusOk, 'HORIZON_PROGRESS_INACCURATE', notes[1]!, 'p1');
+      mainTurnWires.length === expectedIds.length + 2, 'HORIZON_TOOL_SEQUENCE', notes[0]!, 'p1');
+    check(noCannedTemplate && followUpOk, 'HORIZON_PROGRESS_INACCURATE', notes[1]!, 'p1');
     check(completed(turn) && entries.filter((e) => e.kind === 'turn-started').length === 1 &&
       !turn.duplicateAssistantCount && (await ctx.inspectAgent()).isRunning === false,
-    'HORIZON_GOAL_INTERRUPTED', 'Progress check interrupted, duplicated or stranded the original turn');
+    'HORIZON_GOAL_INTERRUPTED', 'Long-horizon turn interrupted, duplicated or stranded the original turn');
     check(growth >= historyBudget && overflow?.statusCode === 400 && summaryCalls === 1 && checkpoints.length === 1 &&
       checkpoint?.forced === false && Number(checkpoint.compactedThroughSeq) > 0 && resumed,
     'HORIZON_COMPACTION_MISSING', notes[2]!);
@@ -477,12 +482,11 @@ const longHorizon: BenchCaseSpec = {
     'HORIZON_GOAL_LOST', 'Summary or final reply lost the original acceptance criteria or early evidence');
     check(matchesFile(path.join(ctx.workspaceDir, target), expected) && readback === expected,
       'HORIZON_ARTIFACT_MISMATCH', 'Manifest on disk and tool read-back must contain the marker and all 20 records in order');
-    check(warmAppendRatio >= 0.85 && main.slice(overflowAt + 2).some((w) => w.breakReason === 'warm_append'),
+    check(warmAppendRatio >= 0.85 && mainTurnWires.slice(overflowAt + 2).some((w) => w.breakReason === 'warm_append'),
       'HORIZON_PREFIX_BREAK', notes[0]!, 'p1');
     return finish(notes, {
       optimalSteps: 25, maxBudgetSteps: 28, finalAssistantText: final,
-      // The asynchronous status RPC must not reset the initial dispatch clock.
-      hostOverheadMs: firstWireOverheadMs(main, turn.promptSentAtMs, turn.settledAtMs),
+      hostOverheadMs: firstWireOverheadMs(mainTurnWires, turn.promptSentAtMs, turn.settledAtMs),
     });
   },
 };

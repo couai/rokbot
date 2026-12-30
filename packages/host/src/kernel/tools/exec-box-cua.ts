@@ -79,6 +79,7 @@ export async function execBoxCuaTool(
         const autoRes = await hooks.backgroundJobs.runWithAutoPromote({
           ...jobOptions,
           promoteAfterMs: autoPromoteMs,
+          ...(opts?.promoteSignal ? { promoteSignal: opts.promoteSignal } : {}),
           signal: opts?.signal,
         });
         if (!autoRes.promoted) {

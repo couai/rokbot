@@ -241,7 +241,10 @@ export interface BenchCaseContext {
       waitForWorkers?: boolean;
     },
   ) => Promise<SseTurnMetrics>;
-  firePromptAsync: (prompt: string) => Promise<{ clientNonce: string; sentAtMs: number }>;
+  firePromptAsync: (
+    prompt: string,
+    opts?: { replyTo?: string },
+  ) => Promise<{ clientNonce: string; sentAtMs: number; entryId?: string }>;
   waitForAgentSettle: (
     sinceEntryIds: Set<string>,
     startedAtMs: number,

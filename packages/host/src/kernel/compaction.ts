@@ -5,6 +5,7 @@ import { uuid } from '../util/ids.js';
 import type { SummarizableEntry, SummarizationOrchestrator, WarmCompactionPrefix } from './engine/summarization-orchestrator.js';
 import type { ChatMessage } from './providers/types.js';
 import type { ResolvedCandidate } from './router.js';
+import { loadModelVisibleActiveTranscript } from './transcript-filter.js';
 
 /** A configured numeric threshold can be retained while automatic summaries are disabled. */
 export function autoCompactionThreshold(
@@ -75,7 +76,7 @@ export class AutoCompactionController {
   private liveContextEntries(agentId: string): TolerantTranscriptEntry[] {
     const latest = this.db.getLatestActiveCompaction(agentId);
     const boundary = latest ? (latest.compactedThroughSeq ?? latest.seq) : 0;
-    return this.db.getActiveTranscriptAfterSeq(agentId, boundary, 2000);
+    return loadModelVisibleActiveTranscript(this.db, agentId, boundary, 2000);
   }
 
   compactIfNeeded(params: {

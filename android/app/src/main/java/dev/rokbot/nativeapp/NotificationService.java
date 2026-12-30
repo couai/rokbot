@@ -69,7 +69,7 @@ public class NotificationService extends Service {
     public static final String PREF_CUSTOM_SOUND_REV = "custom_notification_sound_rev";
     public static final String SOUND_KEY_CUSTOM = "custom";
     private static final String DEFAULT_SOUND_KEY = "ping_1_open_blip";
-    private static final String CHANNEL_VERSION = "v2";
+    private static final String CHANNEL_VERSION = "v3";
     private static final String[] BUILTIN_SOUND_KEYS = {
         "ping_1_open_blip",
         "ping_2_tick",
@@ -199,7 +199,27 @@ public class NotificationService extends Service {
     private static Uri resolveBuiltinSoundUri(Context context, String soundKey) {
         String resName = normalizeSoundKey(soundKey);
         if (SOUND_KEY_CUSTOM.equals(resName)) resName = DEFAULT_SOUND_KEY;
-        int resId = context.getResources().getIdentifier(resName, "raw", context.getPackageName());
+        int resId;
+        switch (resName) {
+            case "ping_1_open_blip":
+                resId = R.raw.ping_1_open_blip;
+                break;
+            case "ping_2_tick":
+                resId = R.raw.ping_2_tick;
+                break;
+            case "ping_3_double_tick":
+                resId = R.raw.ping_3_double_tick;
+                break;
+            case "ping_4_chime_a":
+                resId = R.raw.ping_4_chime_a;
+                break;
+            case "ping_5_chime_b":
+                resId = R.raw.ping_5_chime_b;
+                break;
+            default:
+                resId = context.getResources().getIdentifier(resName, "raw", context.getPackageName());
+                break;
+        }
         if (resId == 0) return null;
         return Uri.parse(ContentResolver.SCHEME_ANDROID_RESOURCE + "://" + context.getPackageName() + "/" + resId);
     }
@@ -265,6 +285,8 @@ public class NotificationService extends Service {
             CHANNEL_ATTENTION,
             CHANNEL_MESSAGES + "_silent",
             CHANNEL_ATTENTION + "_silent",
+            CHANNEL_MESSAGES + "_v2_silent",
+            CHANNEL_ATTENTION + "_v2_silent",
             CHANNEL_MESSAGES + "_" + CHANNEL_VERSION + "_silent",
             CHANNEL_ATTENTION + "_" + CHANNEL_VERSION + "_silent",
             "voice_call"
@@ -278,6 +300,8 @@ public class NotificationService extends Service {
             String[] candidates = {
                 CHANNEL_MESSAGES + "_" + key,
                 CHANNEL_ATTENTION + "_" + key,
+                CHANNEL_MESSAGES + "_v2_" + key,
+                CHANNEL_ATTENTION + "_v2_" + key,
                 CHANNEL_MESSAGES + "_" + CHANNEL_VERSION + "_" + key,
                 CHANNEL_ATTENTION + "_" + CHANNEL_VERSION + "_" + key
             };
@@ -621,7 +645,7 @@ public class NotificationService extends Service {
 
             final Closeable[] myStream = new Closeable[1];
             try {
-                if (Storage.getNotificationCursor(appCtx) == null) {
+                if (!Storage.isNotificationsSeeded(appCtx)) {
                     JSONArray history = HostApiClient.getNotifications(appCtx);
                     Storage.seedNotifications(appCtx, deviceId, history);
                 }
@@ -1204,27 +1228,31 @@ public class NotificationService extends Service {
             String deviceId = Storage.getDeviceId(this);
             if (token == null || deviceId == null) break;
 
+            boolean fgTransitioned = false;
+            boolean sendFg = AppContextHolder.isForeground();
             try {
-                if (Storage.getNotificationCursor(this) == null) {
+                if (!Storage.isNotificationsSeeded(this)) {
                     JSONArray history = HostApiClient.getNotifications(this);
                     Storage.seedNotifications(this, deviceId, history);
                 }
 
-                final boolean sendFg;
                 synchronized (mLock) {
                     if (mDestroyed || myToken != mRunToken) break;
                     sendFg = AppContextHolder.isForeground();
                     mDesiredForeground = sendFg;
                     mLastForegroundSent = sendFg;
                 }
+                final boolean expectedFg = sendFg;
 
                 final Closeable[] myStream = new Closeable[1];
                 PowerManager.WakeLock wl = acquireWakeLock("RokBot:NotifyStream", 10000L);
                 try {
                     HostApiClient.openLiveSseStream(
                         this, "/notifications/events",
-                        Storage.getNotificationCursor(this), sendFg,
-                        () -> !mDestroyed && myToken == mRunToken && Storage.isBackgroundNotificationsEnabled(this),
+                        Storage.getNotificationCursor(this), expectedFg,
+                        () -> !mDestroyed && myToken == mRunToken
+                                && Storage.isBackgroundNotificationsEnabled(this)
+                                && expectedFg == AppContextHolder.isForeground(),
                         new HostApiClient.SseListener() {
                             @Override
                             public void onOpening(Closeable stream) {
@@ -1241,7 +1269,7 @@ public class NotificationService extends Service {
                             @Override
                             public void onConnected() {
                                 releaseWakeLock(wl);
-                                if (sendFg != AppContextHolder.isForeground()) {
+                                if (expectedFg != AppContextHolder.isForeground()) {
                                     closeStreamAsync(myStream[0]);
                                     return;
                                 }
@@ -1281,10 +1309,18 @@ public class NotificationService extends Service {
                 Log.i(TAG, "Notification stream HTTP error: " + apiEx.statusCode);
             } catch (Throwable t) {
                 if (mDestroyed || myToken != mRunToken) break;
-                Log.i(TAG, "Notification stream error: " + t.getClass().getSimpleName());
+                if (sendFg != AppContextHolder.isForeground()) {
+                    fgTransitioned = true;
+                } else {
+                    Log.i(TAG, "Notification stream error: " + t.getClass().getSimpleName());
+                }
             }
 
             if (mDestroyed || myToken != mRunToken || !Storage.isBackgroundNotificationsEnabled(this)) break;
+            if (fgTransitioned || sendFg != AppContextHolder.isForeground()) {
+                failures = 0;
+                continue;
+            }
             updateForegroundNotification(true);
             long delay = Math.min(1000L << Math.min(failures++, 5), 30000L);
             try {

@@ -1,6 +1,6 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { AgentSummary } from '@rokbot/protocol';
 import { CloudComputerModal } from '@/components/computer/CloudComputerModal';
@@ -107,13 +107,19 @@ describe('Round 70: CloudComputerModal legacy unbridged fallback & viewOnly race
         value: { postMessage: postMessageMock },
       });
 
-      // Bridge announces readiness
-      window.dispatchEvent(
-        new MessageEvent('message', {
-          data: { rokbotVnc: 1, phase: 'connected', connected: true, viewOnly: true },
-        }),
-      );
+      // Flush passive effects on stageVncSrc before announcing bridge readiness
+      await act(async () => {});
+      await act(async () => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            data: { rokbotVnc: 1, phase: 'connected', connected: true, viewOnly: true },
+          }),
+        );
+      });
 
+      await waitFor(() => {
+        expect(postMessageMock).toHaveBeenCalledWith({ rokbotVncCmd: 'setViewOnly', value: true }, '*');
+      });
       postMessageMock.mockClear();
 
       await userEvent.click(screen.getByTestId('computer-take-control-btn'));
@@ -148,13 +154,19 @@ describe('Round 70: CloudComputerModal legacy unbridged fallback & viewOnly race
         value: { postMessage: postMessageMock },
       });
 
-      // Bridge handshake in watch mode
-      window.dispatchEvent(
-        new MessageEvent('message', {
-          data: { rokbotVnc: 1, phase: 'connected', connected: true, viewOnly: true },
-        }),
-      );
+      // Flush passive effects on stageVncSrc before bridge handshake
+      await act(async () => {});
+      await act(async () => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            data: { rokbotVnc: 1, phase: 'connected', connected: true, viewOnly: true },
+          }),
+        );
+      });
 
+      await waitFor(() => {
+        expect(postMessageMock).toHaveBeenCalledWith({ rokbotVncCmd: 'setViewOnly', value: true }, '*');
+      });
       await userEvent.click(screen.getByTestId('computer-take-control-btn'));
       expect(modal.dataset.state).toBe('control');
       expect(screen.queryByTestId('computer-watch-overlay')).not.toBeInTheDocument();
@@ -162,11 +174,13 @@ describe('Round 70: CloudComputerModal legacy unbridged fallback & viewOnly race
       postMessageMock.mockClear();
 
       // Stale in-flight message reporting viewOnly: true must NOT kick user back to watch mode
-      window.dispatchEvent(
-        new MessageEvent('message', {
-          data: { rokbotVnc: 1, phase: 'connected', connected: true, viewOnly: true },
-        }),
-      );
+      await act(async () => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            data: { rokbotVnc: 1, phase: 'connected', connected: true, viewOnly: true },
+          }),
+        );
+      });
 
       expect(modal.dataset.state).toBe('control');
       expect(screen.queryByTestId('computer-watch-overlay')).not.toBeInTheDocument();

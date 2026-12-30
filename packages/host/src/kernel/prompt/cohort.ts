@@ -228,7 +228,7 @@ export function buildCohortSections(
         baseContent = baseContent.replace(/^- 可逆且在授权范围内的事直接做；真正需用户选择时用 `emit_widget`[^\n]*\n?/m, '');
       }
       if (!keepDelegation) {
-        baseContent = baseContent.replace(/^- 独立多步重活可交 `Task`\/`spawn_subagent`[^\n]*\n?/m, '');
+        baseContent = baseContent.replace(/^- (?:\*\*主线程快问快答，重活下沉分支\*\*|独立多步重活可交)[^\n]*\n?/m, '');
       }
       if (!keepTeams) {
         baseContent = baseContent.replace(/^- 协作 Bot 用 `message_agent`[^\n]*\n?/m, '');

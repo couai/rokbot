@@ -598,4 +598,66 @@ class TailcatRoutingAndUploadSpeedTest {
             fallbackServer.shutdown()
         }
     }
+
+    @Test
+    fun `onRequestFailure and stopFailoverTunnelIfDirectPreferred respect preferTailcat false`() {
+        val tm = TailcatManager.get()
+        val tcLink = "tailcat://connect/tc" + "c".repeat(42) + "?port=8000"
+        seedPairedCredentials("https://prokbot.cosfoc.com", "tok-direct-123456", "dev-direct")
+        Storage.setTailcatLink(context, tcLink, true)
+        Storage.setReportedGatewayUrl(context, "https://prokbot.cosfoc.com")
+        Storage.setPreferTailcat(context, false)
+
+        assertFalse(tm.isFallbackActive())
+        tm.onRequestFailure(context)
+        assertFalse(
+            "onRequestFailure must not activate Tailcat fallback when preferTailcat is false",
+            tm.isFallbackActive()
+        )
+        assertEquals("direct", tm.getRouteDescriptor(context))
+
+        tm.markDirectFallbackUnhealthy(15_000L)
+        assertTrue(tm.isDirectFallbackUnhealthy())
+        assertFalse(tm.stopFailoverTunnelIfDirectPreferred(context))
+        assertFalse(
+            "stopFailoverTunnelIfDirectPreferred must clear unhealthy direct cooldown",
+            tm.isDirectFallbackUnhealthy()
+        )
+    }
+
+    @Test
+    fun `non-idempotent RPC POST is not replayed when loopback response drops`() = runBlocking {
+        val createAgentCalls = AtomicInteger(0)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.requestUrl?.encodedPath == "/api/createAgent") {
+                    createAgentCalls.incrementAndGet()
+                    return MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+                }
+                return MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val base = server.url("/").toString().trimEnd('/')
+            seedPairedCredentials(base, "tok-post-noidem-123456", "dev-post")
+            Storage.setReportedGatewayUrl(context, "https://prokbot.cosfoc.com")
+            val api = HostApiService(
+                context = context,
+                okHttpClient = OkHttpClient(),
+                gatewayUrlProvider = { base },
+                tokenProvider = { "tok-post-noidem-123456" }
+            )
+            try {
+                api.createAgent(name = "TestBot")
+                fail("Expected IOException when non-idempotent POST drops after request")
+            } catch (_: IOException) {
+                // expected
+            }
+            assertEquals(1, createAgentCalls.get())
+        } finally {
+            server.shutdown()
+        }
+    }
 }

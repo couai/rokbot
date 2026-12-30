@@ -616,4 +616,47 @@ describe('Suggestions context tracking, quote hashing, prefetch dedupe, and refr
     expect(compRes.status).toBe(200);
     expect(mockLlm.getCalls()).toBe(3);
   });
+  it('master switch: enabled=false returns no items, no frequent suggestions and no completion candidates', async () => {
+    const { server, token, postSug } = await setupServerWithMockLlm(() =>
+      JSON.stringify(['Option 1', 'Option 2', 'Option 3']),
+    );
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    };
+    const putRes = await fetch(`${server.url}/local/suggestions/settings`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(putRes.status).toBe(200);
+    const sugRes = await postSug({ agentId: 'main', locale: 'en' });
+    expect(sugRes.status).toBe(200);
+    expect(sugRes.json.enabled).toBe(false);
+    expect(sugRes.json.quickPhrases).toEqual([]);
+    expect(sugRes.json.items).toEqual([]);
+    expect(sugRes.json.aiSuggestions).toEqual([]);
+    expect(sugRes.json.frequentSuggestions).toEqual([]);
+    expect(sugRes.json.completionCandidates).toEqual([]);
+    expect(sugRes.json.source).toBe('disabled');
+  });
+
+  it('persists runningChipsEnabled and returns it on /local/suggestions', async () => {
+    const { server, token, postSug } = await setupServerWithMockLlm(() =>
+      JSON.stringify(['Option 1', 'Option 2', 'Option 3']),
+    );
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    };
+    const putRes = await fetch(`${server.url}/local/suggestions/settings`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ runningChipsEnabled: false }),
+    });
+    expect(putRes.status).toBe(200);
+    expect(((await putRes.json()) as Record<string, any>).runningChipsEnabled).toBe(false);
+    const sugRes = await postSug({ agentId: 'main', locale: 'en' });
+    expect(sugRes.json.runningChipsEnabled).toBe(false);
+  });
 });

@@ -7,7 +7,6 @@ import {
   CORE_ALWAYS_ON_TOOLS,
   classifyWorkerToolDomain,
   filterToolsForWorkerDomain,
-  isPureStopOnlyMessage,
   partitionDeferredTools,
 } from '../src/kernel/engine/index.js';
 import { sortToolsDeterministically } from '../src/kernel/providers/canonical-json.js';
@@ -347,12 +346,7 @@ describe('Worker domain filtering, approvals, stop-vs-pivot, and image forwardin
     expect(execSpy).not.toHaveBeenCalled();
   });
 
-  it('distinguishes pure stop from pivot directive while background worker is running', async () => {
-    expect(isPureStopOnlyMessage('停')).toBe(true);
-    expect(isPureStopOnlyMessage('stop')).toBe(true);
-    expect(isPureStopOnlyMessage('停一下，改成查 B')).toBe(false);
-    expect(isPureStopOnlyMessage('stop and run tests instead')).toBe(false);
-
+  it('routes stop and pivot messages to the real main LLM with live worker awareness instead of regex interception', async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-abort-pivot-'));
     tmpDirs.push(dataDir);
     const server = createHostServer({ dataDir, port: 0, forceDemoLlm: true });
@@ -377,7 +371,6 @@ describe('Worker domain filtering, approvals, stop-vs-pivot, and image forwardin
     ]);
     const execTurnSpy = vi.spyOn(server.kernel as unknown as { executeTurn: () => Promise<void> }, 'executeTurn').mockResolvedValue(undefined);
 
-    // Pure stop: aborts worker and does NOT enqueue a new turn
     server.kernel.sendPrompt({
       agentId: bot.id,
       userId: admin.id,
@@ -385,10 +378,9 @@ describe('Worker domain filtering, approvals, stop-vs-pivot, and image forwardin
       prompt: '停',
     });
     await server.kernel.drainAgent(bot.id);
-    expect(abortSpy).toHaveBeenCalledTimes(1);
-    expect(execTurnSpy).not.toHaveBeenCalled();
+    expect(abortSpy).not.toHaveBeenCalled();
+    expect(execTurnSpy).toHaveBeenCalledTimes(1);
 
-    // Pivot instruction: aborts old worker AND enqueues a new turn to handle the redirect
     server.kernel.sendPrompt({
       agentId: bot.id,
       userId: admin.id,
@@ -396,8 +388,8 @@ describe('Worker domain filtering, approvals, stop-vs-pivot, and image forwardin
       prompt: '停一下，改成查 B',
     });
     await server.kernel.drainAgent(bot.id);
-    expect(abortSpy).toHaveBeenCalledTimes(2);
-    expect(execTurnSpy).toHaveBeenCalledTimes(1);
+    expect(abortSpy).not.toHaveBeenCalled();
+    expect(execTurnSpy).toHaveBeenCalledTimes(2);
   });
 
   it('forwards recent turn images to non-forked workers', async () => {

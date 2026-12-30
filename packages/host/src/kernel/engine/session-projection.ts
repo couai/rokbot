@@ -19,6 +19,7 @@ export interface SessionProjection {
     isRunning: boolean;
     awaitingUserResponse: unknown | null;
   };
+  pendingWakeup?: boolean;
   plan: AgentPlanRecord | null;
   goal: AgentGoalRecord | null;
   workingState: WorkingStateData;
@@ -47,6 +48,7 @@ export function buildSessionProjection(params: {
   pendingApprovalsCount?: number;
   fileSnapshotsCount?: number;
   recentSpans?: TraceSpan[];
+  pendingWakeup?: boolean;
   cacheMetrics?: SessionProjection['cacheMetrics'];
   now?: number;
 }): SessionProjection {
@@ -58,6 +60,7 @@ export function buildSessionProjection(params: {
       isRunning: params.isRunning,
       awaitingUserResponse: params.awaitingUserResponse ?? null,
     },
+    ...(params.pendingWakeup !== undefined ? { pendingWakeup: params.pendingWakeup } : {}),
     plan: params.plan ?? null,
     goal: params.goal ?? null,
     workingState: params.workingState,

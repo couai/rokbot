@@ -224,14 +224,14 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
       return true;
     }
 
-    const habits = cfg.learningEnabled ? deps.db.listSuggestionHabits(auth.user.id, agentId || undefined, 60) : [];
-    const frequentSuggestions = cfg.learningEnabled
+    const habits = cfg.enabled && cfg.learningEnabled ? deps.db.listSuggestionHabits(auth.user.id, agentId || undefined, 60) : [];
+    const frequentSuggestions = cfg.enabled && cfg.learningEnabled
       ? habits
           .filter((h) => h.sendCount + h.tapCount > h.dismissCount)
           .map((h) => h.text)
           .slice(0, 5)
       : [];
-    const completionCandidates = cfg.learningEnabled ? habits.map((h) => h.text).slice(0, 60) : [];
+    const completionCandidates = cfg.enabled && cfg.learningEnabled ? habits.map((h) => h.text).slice(0, 60) : [];
 
     const isBusy = Boolean(agentRec && (agentRec.isRunning || agentRec.isComposingMessage));
     let aiSuggestions: string[] = [];
@@ -288,16 +288,19 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
       return true;
     }
 
-    const items = [
-      ...phrases.map((p) => ({ type: 'phrase' as const, id: p.id, text: p.text })),
-      ...frequentSuggestions.map((t) => ({ type: 'frequent' as const, text: t })),
-      ...aiSuggestions.map((t) => ({ type: 'ai' as const, text: t })),
-    ];
+    const items = cfg.enabled
+      ? [
+          ...phrases.map((p) => ({ type: 'phrase' as const, id: p.id, text: p.text })),
+          ...frequentSuggestions.map((t) => ({ type: 'frequent' as const, text: t })),
+          ...aiSuggestions.map((t) => ({ type: 'ai' as const, text: t })),
+        ]
+      : [];
 
     sendJson(res, 200, {
       enabled: cfg.enabled,
       aiEnabled: cfg.aiEnabled,
-      quickPhrases: phrases,
+      runningChipsEnabled: cfg.runningChipsEnabled,
+      quickPhrases: cfg.enabled ? phrases : [],
       aiSuggestions,
       frequentSuggestions,
       completionCandidates,
@@ -443,6 +446,7 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
       completionEnabled: cur.completionEnabled,
       learningEnabled: cur.learningEnabled,
       localCompletionEnabled: cur.localCompletionEnabled,
+      runningChipsEnabled: cur.runningChipsEnabled,
       quickPhrases: cur.quickPhrases,
       aiPrompt: cur.aiPrompt,
       completionPrompt: cur.completionPrompt,
@@ -465,6 +469,7 @@ export async function handleLocalSuggestionsMessagesRoutes(ctx: LocalRouteContex
     if (typeof patch.completionEnabled === 'boolean') nextStored.completionEnabled = patch.completionEnabled;
     if (typeof patch.learningEnabled === 'boolean') nextStored.learningEnabled = patch.learningEnabled;
     if (typeof patch.localCompletionEnabled === 'boolean') nextStored.localCompletionEnabled = patch.localCompletionEnabled;
+    if (typeof patch.runningChipsEnabled === 'boolean') nextStored.runningChipsEnabled = patch.runningChipsEnabled;
     if (patch.displayStyle !== undefined) {
       if (patch.displayStyle !== 'popover' && patch.displayStyle !== 'strip') {
         throw badRequest("displayStyle must be 'popover' or 'strip'");

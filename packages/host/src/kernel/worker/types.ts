@@ -11,8 +11,8 @@ import type {
   ToolExecutionJournal, ToolSpillStore, WorkingStateProjector, WorktreeInfo,
 } from '../engine/index.js';
 import type { PromptAssembler, PromptRole } from '../prompt-assembler.js';
-import type { ChatMessage } from '../providers/types.js';
-import type { ModelRouter } from '../router.js';
+import type { ChatMessage, ToolSpec } from '../providers/types.js';
+import type { ModelRouter, TurnRouteSnapshot } from '../router.js';
 import type { SummaryStreams } from '../summary-streams.js';
 import type { ToolResultPublisher } from '../tool-results.js';
 import type { ToolRunner } from '../tools.js';
@@ -75,6 +75,17 @@ export interface WorkerParams {
   /** Optional explicit routing scenario override (e.g. 'review' for independent model reviews). */
   scenario?: ScenarioKey;
   initialImages?: Array<{ mimeType: string; base64: string }>;
+  /** Seamless main-turn hand-off state (preserves messages, tools, route, and warm KV cache prefix). */
+  handoff?: {
+    messages: ChatMessage[];
+    sentState: SentPrefixState | null;
+    tools: ToolSpec[];
+    routeSnapshot: TurnRouteSnapshot;
+    providerId?: string;
+    profileId?: string;
+    model?: string;
+    maxRemainingSteps: number;
+  };
 }
 
 export interface WorkerHandle {

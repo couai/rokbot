@@ -64,6 +64,7 @@ interface ToolStep extends ToolInteraction {
   timeoutSuspension: ToolTimeoutSuspension;
   delivery: TurnDelivery;
   verificationTracker: TurnVerificationTracker;
+  onActivateDeferredTools?: (names: string[]) => void;
 }
 
 type ToolOutcomePayload =
@@ -717,7 +718,11 @@ export function createTurnToolBatch(deps: TurnToolBatchDeps, step: ToolStep) {
     if (tc.name === 'ToolSearch' && !execRes.isError) {
       const names = toolOutcomeRawById.get(tc.id)?.activated;
       if (Array.isArray(names)) {
-        deps.history.activateDeferredTools(convId, names, speaker.id !== convId ? speaker.id : undefined);
+        if (step.onActivateDeferredTools) {
+          step.onActivateDeferredTools(names);
+        } else {
+          deps.history.activateDeferredTools(convId, names, speaker.id !== convId ? speaker.id : undefined);
+        }
       }
     }
     openCalls.delete(tc.id);
@@ -806,7 +811,9 @@ export function createTurnToolBatch(deps: TurnToolBatchDeps, step: ToolStep) {
     })),
     dispose() {
       stepTools.discardAll();
-      for (const tc of toolCalls) releaseOrder(tc.id);
+      for (const tc of toolCalls) {
+        releaseOrder(tc.id);
+      }
       if (!steerHandle) {
         clearGroupCallEntries(new Set(toolCalls.map((tc) => `${batchOwnerTag}:${tc.id}`)));
       }

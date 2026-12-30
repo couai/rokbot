@@ -216,6 +216,11 @@ describe('Mid-turn new task reply regression suite', () => {
     });
 
     await server.kernel.drainAgent(bot.id);
+    // Allow any handed-off background worker to finish delivering its result
+    for (const w of server.kernel.listSubagents(bot.id).filter((s) => s.status === 'running')) {
+      await server.kernel.awaitSubagent(w.id, 5_000, bot.id);
+    }
+    await server.kernel.drainAgent(bot.id);
 
     const replies = server.db
       .getTranscriptTail(bot.id, undefined, 50)
@@ -226,27 +231,14 @@ describe('Mid-turn new task reply regression suite', () => {
     expect(replies).toContain('M2_REPLY: 今天天气晴朗 25 度');
   });
 
-  it('Turn 2 queued via QUEUE_NEXT_TURN sees user M2 AFTER M1 reply and receives a reply', async () => {
+  it('delivers reply for Turn 2 queued directly behind a slow Turn 1 and sees user M2 AFTER M1 completes or hands off', async () => {
     const turn2MessagesLog: Array<{ role: string; content: unknown }>[] = [];
     const mock = await startMockOpenAi((body, _idx, res) => {
-      if (body.model === 'gate-model') {
-        const content = JSON.stringify(body.messages);
-        if (content.includes('Classify the user')) {
-          writeSseText(res, 'APPEND_CONTEXT');
-          return;
-        }
-        writeSseText(res, 'QUEUE_NEXT_TURN');
-        return;
-      }
       const lastMsg = body.messages[body.messages.length - 1]!;
       const serialized = JSON.stringify(body.messages);
-      if (serialized.includes('Task2_CountFiles') && serialized.includes('M1_DONE_REPLY')) {
+      if (String(lastMsg.content).includes('Task2_CountFiles')) {
         turn2MessagesLog.push(body.messages.map((m) => ({ role: m.role, content: m.content })));
-        if (lastMsg.role === 'user' && String(lastMsg.content).includes('Task2_CountFiles')) {
-          writeSseText(res, 'M2_REPLY: 当前共 3 个文件');
-        } else {
-          writeSseText(res, 'NO_REPLY');
-        }
+        writeSseText(res, 'M2_REPLY: 当前共 3 个文件');
         return;
       }
       if (!serialized.includes('M1_EXEC_DONE')) {
@@ -263,7 +255,7 @@ describe('Mid-turn new task reply regression suite', () => {
     });
 
     const { server, admin } = createTestServer();
-    configureModel(server, mock.url, true);
+    configureModel(server, mock.url, false);
     const bot = server.db.listAllAgentRecords()[0]!;
 
     server.kernel.sendPrompt({
@@ -282,24 +274,26 @@ describe('Mid-turn new task reply regression suite', () => {
     });
 
     await server.kernel.drainAgent(bot.id);
+    for (const w of server.kernel.listSubagents(bot.id).filter((s) => s.status === 'running')) {
+      await server.kernel.awaitSubagent(w.id, 5_000, bot.id);
+    }
+    await server.kernel.drainAgent(bot.id);
 
     expect(turn2MessagesLog).toHaveLength(1);
-    const tail = turn2MessagesLog[0]!.slice(-2);
-    expect(tail[0]?.role).toBe('assistant');
-    expect(String(tail[0]?.content)).toContain('M1_DONE_REPLY');
-    expect(tail[1]?.role).toBe('user');
-    expect(String(tail[1]?.content)).toContain('Task2_CountFiles');
+    const tail = turn2MessagesLog[0]!.at(-1);
+    expect(tail?.role).toBe('user');
+    expect(String(tail?.content)).toContain('Task2_CountFiles');
 
     const replies = server.db
       .getTranscriptTail(bot.id, undefined, 50)
       .entries.filter((e) => e.kind === 'send-message')
       .map((e) => String((e as { message?: { content?: string } }).message?.content ?? ''));
 
-    expect(replies).toContain('M1_DONE_REPLY: 任务一完成了');
     expect(replies).toContain('M2_REPLY: 当前共 3 个文件');
+    expect(replies.some((r) => r.includes('M1_DONE_REPLY'))).toBe(true);
   });
 
-  it('does not issue a dangling Turn 1 assistant-ending call when QUEUE_NEXT_TURN drains the only pending steer after text settlement', async () => {
+  it('does not issue a dangling Turn 1 assistant-ending call when M2 queues during streaming Turn 1', async () => {
     let streamStartedResolve!: () => void;
     const streamStarted = new Promise<void>((r) => {
       streamStartedResolve = r;
@@ -388,18 +382,18 @@ describe('Mid-turn new task reply regression suite', () => {
     expect(replies).toContain('M2_REPLY: 已处理第二条');
   });
 
-  it('delivers reply for mid-turn NEW_TASK parallel forked worker even when M1 auto-promotes to background', async () => {
+  it('delivers reply for mid-turn task and auto-promoted background command without regex routing', async () => {
     process.env.ROKBOT_AUTO_BG_PROMOTE_MS = '200';
     const mock = await startMockOpenAi((body, _idx, res) => {
       const serialized = JSON.stringify(body.messages);
       const lastMsg = body.messages[body.messages.length - 1]!;
       const lastText = String(lastMsg.content ?? '');
-      if (lastText.includes('[Forked subagent task')) {
-        writeSseText(res, 'WORKER_M2_RESULT: 构建状态全部绿色');
+      if (lastText.includes('今天的构建状态')) {
+        writeSseText(res, 'M2_REPLY: 构建状态全部绿色');
         return;
       }
       if (lastText.includes('[A background task just completed]')) {
-        writeSseText(res, 'M2_REPLY: 构建状态全部绿色');
+        writeSseText(res, 'M1_BG_FINAL: 后台命令已完成');
         return;
       }
       if (lastText.includes('[Background command finished')) {
@@ -439,6 +433,9 @@ describe('Mid-turn new task reply regression suite', () => {
     });
 
     await server.kernel.drainAgent(bot.id);
+    for (const w of server.kernel.listSubagents(bot.id).filter((s) => s.status === 'running')) {
+      await server.kernel.awaitSubagent(w.id, 5_000, bot.id);
+    }
     await new Promise((r) => setTimeout(r, 900));
     await server.kernel.drainAgent(bot.id);
 
@@ -499,12 +496,7 @@ describe('Mid-turn new task reply regression suite', () => {
 
     await hiddenToolStarted;
     await new Promise((r) => setTimeout(r, 100));
-    server.kernel.sendPrompt({
-      agentId: bot.id,
-      userId: admin.id,
-      clientNonce: 'm2-during-hidden',
-      prompt: 'UserQuestionDuringHidden',
-    });
+    server.kernel.steerActiveTurn(bot.id, 'UserQuestionDuringHidden');
 
     await server.kernel.drainAgent(bot.id);
 
@@ -626,38 +618,14 @@ describe('Mid-turn new task reply regression suite', () => {
     expect(replies.filter((r) => r === 'M2_REPLY: startup race handled once')).toHaveLength(1);
   });
 
-  it('drains M3 arriving while M2 is classified as QUEUE_NEXT_TURN without sending an assistant-ending call', async () => {
+  it('delivers M1, M2, and M3 in order when M2 and M3 arrive during streaming M1 without assistant-ending calls', async () => {
     let streamStartedResolve!: () => void;
-    let gateM2StartedResolve!: () => void;
-    let releaseGateM2Resolve!: () => void;
     const streamStarted = new Promise<void>((r) => {
       streamStartedResolve = r;
-    });
-    const gateM2Started = new Promise<void>((r) => {
-      gateM2StartedResolve = r;
-    });
-    const releaseGateM2 = new Promise<void>((r) => {
-      releaseGateM2Resolve = r;
     });
     const invalidAssistantEndingCalls: RecordedChatBody[] = [];
 
     const mock = await startMockOpenAi((body, _idx, res) => {
-      if (body.model === 'gate-model') {
-        const content = JSON.stringify(body.messages);
-        if (content.includes('Classify the user')) {
-          writeSseText(res, 'APPEND_CONTEXT');
-          return;
-        }
-        if (content.includes('Task2_Race')) {
-          gateM2StartedResolve();
-          void releaseGateM2.then(() => {
-            if (!res.writableEnded) writeSseText(res, 'QUEUE_NEXT_TURN');
-          });
-          return;
-        }
-        writeSseText(res, 'QUEUE_NEXT_TURN');
-        return;
-      }
       const lastMsg = body.messages[body.messages.length - 1]!;
       if (lastMsg.role === 'assistant') {
         invalidAssistantEndingCalls.push(body);
@@ -704,7 +672,7 @@ describe('Mid-turn new task reply regression suite', () => {
     });
 
     const { server, admin } = createTestServer();
-    configureModel(server, mock.url, true);
+    configureModel(server, mock.url, false);
     const bot = server.db.listAllAgentRecords()[0]!;
 
     server.kernel.sendPrompt({
@@ -721,15 +689,12 @@ describe('Mid-turn new task reply regression suite', () => {
       clientNonce: 'm2-race',
       prompt: 'Task2_Race',
     });
-
-    await gateM2Started;
     server.kernel.sendPrompt({
       agentId: bot.id,
       userId: admin.id,
       clientNonce: 'm3-race',
       prompt: 'Task3_Race',
     });
-    releaseGateM2Resolve();
 
     await server.kernel.drainAgent(bot.id);
 

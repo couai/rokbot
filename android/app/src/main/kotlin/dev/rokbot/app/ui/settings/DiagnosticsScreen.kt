@@ -102,68 +102,126 @@ fun DiagnosticsSubpage(
         reported ?: saved
     }
 
+    suspend fun resolveDiagnosticsTargetForUi(
+        preferTailcatRoute: Boolean,
+        tailcatEnabled: Boolean,
+        fallbackDirect: String?,
+        allowFallbackOnTailcatUnreachable: Boolean
+    ): Pair<String?, String> = withContext(Dispatchers.IO) {
+        val tm = TailcatManager.get()
+        if (!preferTailcatRoute && !fallbackDirect.isNullOrBlank()) {
+            // Probe the user's preferred Public HTTPS URL directly without tearing down
+            // any active failover tunnel until Public HTTPS is verified healthy.
+            return@withContext resolveDiagnosticsTarget(
+                preferTailcatRoute = false,
+                tailcatEnabled = tailcatEnabled,
+                fallbackDirect = fallbackDirect,
+                resolvedGatewayUrl = fallbackDirect,
+                liveRouteDescriptor = "direct",
+                homeRouteLabel = homeState.routeLabel,
+                isTailcatFallbackActive = false,
+                recoveredTailcatUrl = null,
+                allowFallbackOnTailcatUnreachable = allowFallbackOnTailcatUnreachable
+            )
+        }
+        val wasFallbackActive = tm.isFallbackActive()
+        var recoveredUrl: String? = null
+        var resolvedGatewayUrl: String? = null
+        if (tailcatEnabled && preferTailcatRoute && wasFallbackActive) {
+            val probe = runCatching { tm.probeAndRecover(context, 4_000, false) }.getOrNull()
+            if (probe != null && probe.reachable && probe.localUrl.isNotBlank()) {
+                repository.api.invalidateGatewayCache()
+                recoveredUrl = probe.localUrl
+            }
+        } else {
+            resolvedGatewayUrl = runCatching { repository.api.resolveGatewayUrl(forceRefresh = true) }.getOrNull()
+        }
+        val desc = runCatching { tm.getRouteDescriptor(context) }.getOrDefault("direct")
+        resolveDiagnosticsTarget(
+            preferTailcatRoute = preferTailcatRoute,
+            tailcatEnabled = tailcatEnabled,
+            fallbackDirect = fallbackDirect,
+            resolvedGatewayUrl = resolvedGatewayUrl,
+            liveRouteDescriptor = desc,
+            homeRouteLabel = homeState.routeLabel,
+            isTailcatFallbackActive = wasFallbackActive,
+            recoveredTailcatUrl = recoveredUrl,
+            allowFallbackOnTailcatUnreachable = allowFallbackOnTailcatUnreachable
+        )
+    }
+
+    suspend fun retireFailoverTunnelIfDirectVerified(
+        preferTailcatRoute: Boolean,
+        probedUrl: String?,
+        probeSucceeded: Boolean
+    ) {
+        if (preferTailcatRoute || !probeSucceeded || probedUrl.isNullOrBlank() || isLoopbackUrl(probedUrl)) return
+        val retired = withContext(Dispatchers.IO) {
+            val tm = TailcatManager.get()
+            val hadFailover = tm.isDirectFallbackUnhealthy() || tm.hasActiveTunnel()
+            tm.clearDirectFallbackUnhealthy()
+            val stopped = tm.stopFailoverTunnelIfDirectPreferred(context)
+            if (hadFailover || stopped) {
+                repository.api.invalidateGatewayCache()
+            }
+            stopped
+        }
+        if (retired) {
+            repository.eventStream.triggerReconnect(forceRefresh = true)
+        }
+    }
+
     fun runDiagnostics() {
         if (diagRunning) return
         diagRunning = true
         scope.launch {
+            val tailcatEnabled = withContext(Dispatchers.IO) { Storage.isTailcatEnabled(context) }
+            val fallbackDirect = resolveFallbackDirectUrl()
+            hasDirectFallback = !fallbackDirect.isNullOrBlank()
             val currentPreferTailcat = withContext(Dispatchers.IO) {
                 TailcatManager.shouldUseTailcatRoute(
-                    Storage.isTailcatEnabled(context),
+                    tailcatEnabled,
                     Storage.isPreferTailcat(context),
-                    Storage.getDirectFallbackUrl(context)
+                    fallbackDirect.orEmpty()
                 )
             }
             preferTailcat = currentPreferTailcat
-            val fallbackDirect = resolveFallbackDirectUrl()
-            hasDirectFallback = !fallbackDirect.isNullOrBlank()
-            val tailcatSnapBefore = collectTailcatSnapshot()
-            val effectiveUrl = withContext(Dispatchers.IO) {
-                if (tailcatSnapBefore?.enabled == true && currentPreferTailcat) {
-                    val tm = TailcatManager.get()
-                    if (tm.isFallbackActive()) {
-                        val probe = runCatching { tm.probeAndRecover(context, 4_000, false) }.getOrNull()
-                        if (probe != null && probe.reachable && probe.localUrl.isNotBlank()) {
-                            repository.api.invalidateGatewayCache()
-                            probe.localUrl
-                        } else {
-                            // Report Tailcat as unreachable when preferTailcat is active so Diagnostics
-                            // also tests fallbackDirectUrl and displays the direct-reachable hint.
-                            null
-                        }
-                    } else {
-                        runCatching { repository.api.resolveGatewayUrl(forceRefresh = true) }.getOrNull()
-                    }
-                } else {
-                    runCatching { repository.api.resolveGatewayUrl(forceRefresh = true) }.getOrNull()
-                }
-            }
-            val tailcatSnap = collectTailcatSnapshot()
+            val (effectiveUrl, routeHint) = resolveDiagnosticsTargetForUi(
+                preferTailcatRoute = currentPreferTailcat,
+                tailcatEnabled = tailcatEnabled,
+                fallbackDirect = fallbackDirect,
+                allowFallbackOnTailcatUnreachable = false
+            )
+            var tailcatSnap = collectTailcatSnapshot()
             val gatewayUrl = withContext(Dispatchers.IO) {
                 val raw = if (tailcatSnap?.enabled == true) {
                     fallbackDirect?.takeIf { it.isNotBlank() }
                         ?: Storage.getReportedGatewayUrl(context)?.takeIf { it.isNotBlank() }
-                        ?: "tailcat:// (${tailcatSnap.relayHint ?: "relay"})"
+                        ?: "tailcat:// (${tailcatSnap?.relayHint ?: "relay"})"
                 } else {
                     Storage.getGatewayUrl(context)
                 }
                 raw?.takeIf { it.isNotBlank() }
             }
             val token = withContext(Dispatchers.IO) { Storage.getToken(context) }
-            val liveRouteDescriptor = withContext(Dispatchers.IO) {
-                runCatching { TailcatManager.get().getRouteDescriptor(context) }.getOrDefault("direct")
-            }
             val result = MobileNetworkDiagnosticsRunner.runFourCategoryDiagnostics(
                 baseClient = repository.api.okHttpClient,
                 effectiveUrl = effectiveUrl,
                 gatewayUrl = gatewayUrl,
                 fallbackDirectUrl = fallbackDirect,
                 token = token,
-                routeLabel = if (liveRouteDescriptor != "direct") liveRouteDescriptor else (homeState.routeLabel ?: "direct"),
+                routeLabel = routeHint,
                 liveSseState = homeState.connectionState,
                 lastEventId = repository.eventStream.currentLastEventId(),
                 tailcat = tailcatSnap
             )
-            report = result
+            retireFailoverTunnelIfDirectVerified(
+                preferTailcatRoute = currentPreferTailcat,
+                probedUrl = result.effectiveUrl,
+                probeSucceeded = result.api.ok
+            )
+            tailcatSnap = collectTailcatSnapshot()
+            report = result.copy(tailcat = tailcatSnap)
             diagRunning = false
             if (result.ok) haptics.confirm() else haptics.reject()
         }
@@ -184,7 +242,6 @@ fun DiagnosticsSubpage(
                 repository.api.invalidateGatewayCache()
             }
             preferTailcat = prefer
-            repository.reconnectNow()
             haptics.confirm()
             Toast.makeText(
                 context,
@@ -195,6 +252,7 @@ fun DiagnosticsSubpage(
                 },
                 Toast.LENGTH_SHORT
             ).show()
+            repository.reconnectAndAwait()
             runDiagnostics()
         }
     }
@@ -203,14 +261,36 @@ fun DiagnosticsSubpage(
         if (speedRunning) return
         speedRunning = true
         scope.launch {
-            val effectiveUrl = withContext(Dispatchers.IO) {
-                runCatching { repository.api.resolveGatewayUrl(forceRefresh = false) }.getOrNull()
+            val tailcatEnabled = withContext(Dispatchers.IO) { Storage.isTailcatEnabled(context) }
+            val fallbackDirect = resolveFallbackDirectUrl()
+            hasDirectFallback = !fallbackDirect.isNullOrBlank()
+            val currentPreferTailcat = withContext(Dispatchers.IO) {
+                TailcatManager.shouldUseTailcatRoute(
+                    tailcatEnabled,
+                    Storage.isPreferTailcat(context),
+                    fallbackDirect.orEmpty()
+                )
             }
+            preferTailcat = currentPreferTailcat
+            val (effectiveUrl, routeHint) = resolveDiagnosticsTargetForUi(
+                preferTailcatRoute = currentPreferTailcat,
+                tailcatEnabled = tailcatEnabled,
+                fallbackDirect = fallbackDirect,
+                allowFallbackOnTailcatUnreachable = true
+            )
+            val tailcatSnap = collectTailcatSnapshot()
             val token = withContext(Dispatchers.IO) { Storage.getToken(context) }
             val res = MobileNetworkDiagnosticsRunner.runSpeedtest(
                 baseClient = repository.api.okHttpClient,
                 effectiveUrl = effectiveUrl,
-                token = token
+                token = token,
+                routeLabel = routeHint,
+                tailcat = tailcatSnap
+            )
+            retireFailoverTunnelIfDirectVerified(
+                preferTailcatRoute = currentPreferTailcat,
+                probedUrl = effectiveUrl,
+                probeSucceeded = res.ok
             )
             speedtest = res
             speedRunning = false
@@ -281,7 +361,12 @@ fun DiagnosticsSubpage(
                     InsetDivider()
                     DiagKvRow(
                         label = tr("连接路由", "Route"),
-                        value = report?.routeLabel ?: if (tailcatEnabled) "tailcat" else (homeState.routeLabel ?: "direct")
+                        value = report?.routeLabel
+                            ?: if (tailcatEnabled && preferTailcat) {
+                                "tailcat"
+                            } else {
+                                homeState.routeLabel?.takeUnless { !preferTailcat && it.startsWith("tailcat") } ?: "direct"
+                            }
                     )
                     InsetDivider()
                     DiagKvRow(
@@ -302,10 +387,15 @@ fun DiagnosticsSubpage(
                         InsetDivider()
                         DiagKvRow(
                             label = "Tailcat",
-                            value = if (!preferTailcat && hasDirectFallback) {
-                                tr("已暂停（当前优先公网 HTTPS）", "Paused (preferring public HTTPS)")
-                            } else {
-                                "${tc.state} · ${tc.path}" + if (tc.listening) " (listening)" else ""
+                            value = when {
+                                report?.probedViaTailcat == true ->
+                                    "${tc.state} · ${tc.path}" +
+                                        (if (tc.listening) " (listening)" else "") +
+                                        (if (!preferTailcat && hasDirectFallback) tr("（临时故障转移）", " (failover)") else "")
+                                !preferTailcat && hasDirectFallback ->
+                                    tr("已暂停（当前优先公网 HTTPS）", "Paused (preferring public HTTPS)")
+                                else ->
+                                    "${tc.state} · ${tc.path}" + if (tc.listening) " (listening)" else ""
                             }
                         )
                         if (!tc.relayHint.isNullOrBlank()) {
@@ -555,7 +645,9 @@ fun DiagnosticsSubpage(
 
                 // 5. Speedtest Results
                 speedtest?.let { st ->
-                    SectionLabel(tr("测速结果", "Speedtest"))
+                    SectionLabel(
+                        tr("测速结果", "Speedtest") + (st.route?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty())
+                    )
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = colors.bgCard,

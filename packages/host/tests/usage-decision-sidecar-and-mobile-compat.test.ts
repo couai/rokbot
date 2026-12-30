@@ -122,9 +122,19 @@ describe('Usage accounting for decision & sidecar + mobile promptCache compat', 
       usage: { input: 210, output: 18 },
     });
 
-    // 2. Sidecar quick reply recorded as kind = 'sidecar'
-    const ok = await server.kernel.runSidecarQuickReply(bot, admin.id, '今晚吃啥');
-    expect(ok).toBe(true);
+    // 2. Legacy sidecar usage rows remain readable in usage_ledger
+    server.db.recordUsage({
+      userId: admin.id,
+      agentId: bot.id,
+      providerId: 'p-mock',
+      profileId: 'prof-mock',
+      model: 'mock-gpt',
+      kind: 'sidecar',
+      status: 'ok',
+      input: 180,
+      output: 24,
+      latencyMs: 95,
+    });
 
     const ledgerRows = server.db.db
       .prepare('SELECT kind, model, input_tokens, output_tokens FROM usage_ledger WHERE agent_id = ? ORDER BY created_at_ms ASC')

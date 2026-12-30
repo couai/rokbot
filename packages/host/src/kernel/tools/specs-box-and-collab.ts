@@ -55,7 +55,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'doc_extract_text',
     readOnlyHint: true,
-    description: 'Read DOCX, XLSX, PPTX, PDF or text attachments.',
+    description: 'Read DOCX/XLSX/PPTX/PDF/text.',
     parameters: {
       type: 'object',
       properties: { path: { type: 'string' }, maxChars: { type: 'number' } },
@@ -66,7 +66,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
     name: 'search_transcripts',
     readOnlyHint: true,
     promptReferenceGroup: 'Past chat',
-    description: 'Search accessible bot transcripts.',
+    description: 'Search bot transcripts.',
     parameters: {
       type: 'object',
       properties: {
@@ -137,8 +137,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'ReadSpilledOutput',
     readOnlyHint: true,
-    description:
-      'Read spill from line 1 or grep by regex/substring. Default 200 lines, max 500 or 32 KiB.',
+    description: 'Read/grep spill (def 200, max 500 lines/32 KiB).',
     parameters: {
       type: 'object',
       properties: {
@@ -154,8 +153,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'ToolSearch',
     readOnlyHint: true,
-    description:
-      'Load extras by name or query.',
+    description: 'Load deferred tools.',
     parameters: {
       type: 'object',
       properties: {
@@ -226,7 +224,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'ReadBackgroundJob',
     readOnlyHint: true,
-    description: 'Read job status and buffered output.',
+    description: 'Read job status/output.',
     parameters: {
       type: 'object',
       properties: {
@@ -242,7 +240,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'StopBackgroundJob',
     readOnlyHint: false,
-    description: 'Terminate a running managed background shell job.',
+    description: 'Stop background shell job.',
     parameters: {
       type: 'object',
       properties: {
@@ -425,7 +423,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
     name: 'DispatchWorkerTask',
     readOnlyHint: false,
     description:
-      'Delegate in parallel. Background by default (reply briefly then stop). Completion wakes you. Fork shares context. Worktree isolates files. Approvals bubble by default.',
+      'Offload genuinely heavy/long/parallel work (broad refactors, full builds/tests, long shell, deep research, browser/GUI) to bg branch; handle quick focused edits/searches directly. Default: background=true, fork=true (shared cache); reply briefly, stop. Wakes on done.',
     parameters: {
       type: 'object',
       properties: {
@@ -434,7 +432,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
         fork: { type: 'boolean' },
         worktree: { type: 'boolean' },
         background: { type: 'boolean' },
-        reuseSticky: { type: 'boolean', description: 'Resume recent worker.' },
+        reuseSticky: { type: 'boolean' },
         maxSteps: { type: 'number' },
         bubbleApprovals: { type: 'boolean' },
       },
@@ -444,30 +442,26 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'CheckWorkerStatus',
     readOnlyHint: true,
-    description: 'Check live status, active activity, elapsed time, and recent steps of running or recent worker tasks.',
+    description: 'Check worker status and recent steps.',
     parameters: {
       type: 'object',
       properties: {
-        subagentId: { type: 'string', description: 'Optional specific worker/subagent ID.' },
+        subagentId: { type: 'string' },
       },
     },
   },
   {
     name: 'MessageWorker',
     readOnlyHint: false,
-    description:
-      'Steer a running worker or resume the latest sticky worker with NEW instructions. Never use this to wait or say "继续". Completion wakes the parent automatically.',
+    description: 'Steer running or resume sticky worker with new instructions (never to wait). Wakes on done.',
     parameters: {
       type: 'object',
       properties: {
-        subagentId: { type: 'string', description: 'Optional worker ID; defaults to the latest sticky worker.' },
-        message: { type: 'string', description: 'Follow-up instruction for the worker.' },
-        awaitResult: { type: 'boolean', description: 'When true, wait for steered worker completion instead of returning early.' },
+        subagentId: { type: 'string' },
+        message: { type: 'string' },
+        awaitResult: { type: 'boolean' },
         timeoutMs: { type: 'number' },
-        bubbleApprovals: {
-          type: 'boolean',
-          description: 'When true, interactive approval requests raise a card in the conversation instead of failing the tool.',
-        },
+        bubbleApprovals: { type: 'boolean' },
       },
       required: ['message'],
     },
@@ -475,7 +469,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'CancelWorker',
     readOnlyHint: false,
-    description: 'Cancel a running worker (or the active worker for this conversation when subagentId is omitted).',
+    description: 'Cancel running worker (active if omitted).',
     parameters: {
       type: 'object',
       properties: {
@@ -488,7 +482,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'ListAgents',
     readOnlyHint: true,
-    description: 'List accessible bots and groups with IDs.',
+    description: 'List bots/groups and IDs.',
     parameters: {
       type: 'object',
       properties: {},
@@ -625,7 +619,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'CreateGroupChat',
     readOnlyHint: false,
-    description: 'Group 1-6 accessible non-group bots from ListAgents.',
+    description: 'Group 1-6 bots from ListAgents.',
     parameters: {
       type: 'object',
       properties: {
@@ -643,7 +637,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
     name: 'ListGroupBots',
     readOnlyHint: true,
     promptReferenceGroup: 'Teams',
-    description: 'List accessible groups and members.',
+    description: 'List groups/members.',
     parameters: {
       type: 'object',
       properties: {},
@@ -653,7 +647,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
     name: 'ReadGroupChat',
     readOnlyHint: true,
     promptReferenceGroup: 'Teams',
-    description: 'Recent group messages (20, max 50).',
+    description: 'Group history (20, max 50).',
     parameters: {
       type: 'object',
       properties: {
@@ -667,14 +661,14 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
     name: 'PostToGroupChat',
     readOnlyHint: false,
     promptReferenceGroup: 'Teams',
-    description: 'Post as this bot. replyTo quotes an entry ID.',
+    description: 'Post to group; replyTo quotes ID.',
     parameters: {
       type: 'object',
       properties: {
         groupId: { type: 'string' },
         message: { type: 'string' },
         replyTo: { type: 'string' },
-        triggerReplies: { type: 'boolean', description: 'Wake group members.' },
+        triggerReplies: { type: 'boolean' },
       },
       required: ['groupId', 'message'],
     },
@@ -683,7 +677,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
     name: 'ManageGroupMembers',
     readOnlyHint: false,
     promptReferenceGroup: 'Teams',
-    description: 'Change group membership (1-6 non-group bots).',
+    description: 'Edit group members (1-6 bots).',
     parameters: {
       type: 'object',
       properties: {
@@ -722,7 +716,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
     name: 'WriteNote',
     readOnlyHint: false,
     promptReferenceGroup: 'Notes',
-    description: 'Save or update a conversation note.',
+    description: 'Save/update note.',
     parameters: {
       type: 'object',
       properties: {
@@ -752,7 +746,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
     name: 'DeleteNote',
     readOnlyHint: false,
     promptReferenceGroup: 'Notes',
-    description: 'Delete a conversation note.',
+    description: 'Delete note.',
     parameters: {
       type: 'object',
       properties: {
@@ -814,8 +808,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'box_edit_file',
     readOnlyHint: false,
-    description:
-      'Exact UTF-8 edit. Unique unless replaceAll. Optional SHA covers whole file.',
+    description: 'Exact UTF-8 edit (unique unless replaceAll). Optional SHA.',
     parameters: {
       type: 'object',
       properties: {
@@ -824,7 +817,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
         newString: { type: 'string' },
         replaceAll: { type: 'boolean' },
         expectedSha256: { type: 'string' },
-        force: { type: 'boolean', description: 'Bypass stale/read-first guard.' },
+        force: { type: 'boolean' },
       },
       required: ['path', 'oldString', 'newString'],
     },
@@ -883,7 +876,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'box_glob',
     readOnlyHint: true,
-    description: 'Glob under path. Defaults to /workspace, 100 results (max 500).',
+    description: 'Glob path (def /workspace, 100, max 500).',
     parameters: {
       type: 'object',
       properties: {
@@ -897,7 +890,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'box_grep',
     readOnlyHint: true,
-    description: 'Extended regex over file/dir. Defaults to /workspace, 100 lines (max 300).',
+    description: 'Regex search (def /workspace, 100, max 300).',
     parameters: {
       type: 'object',
       properties: {
@@ -906,7 +899,7 @@ export const EXTENDED_KERNEL_TOOL_SPECS: ToolSpec[] = [
         glob: { type: 'string' },
         caseInsensitive: { type: 'boolean' },
         contextLines: { type: 'number' },
-        filesOnly: { type: 'boolean', description: 'Return matching file paths only.' },
+        filesOnly: { type: 'boolean' },
         maxResults: { type: 'number' },
       },
       required: ['pattern'],

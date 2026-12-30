@@ -141,7 +141,6 @@ export function createReplyBuffer(
     draft.seq = created.seq ?? null;
     lastSseAtMs = lastDbAtMs = Date.now();
     db.updateAgentFields(agentId, { isComposingMessage: true });
-    delivery.notifyStreamingVisible();
     bus.publish('transcript', { type: 'appended', agentId, entry: created }, audience);
   }
 
@@ -154,7 +153,6 @@ export function createReplyBuffer(
     draft.entryId = null;
     draft.seq = null;
     draft.timestampMs = null;
-    delivery.clearStreamingVisible();
     db.deleteTranscriptEntries(agentId, [removedId]);
     bus.publish('transcript', { type: 'removed', agentId, entryIds: [removedId] }, audience);
   }

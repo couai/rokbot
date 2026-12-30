@@ -163,6 +163,8 @@ describe('Milestone M3c — Deep R3 UX Alignment', () => {
       lightbox: null,
       computerModal: null,
       composerSuggestionsVisible: false,
+      suggestionsEnabled: true,
+      runningChipsEnabled: true,
     });
     useChatStore.setState({
       entriesByAgent: {},
@@ -310,14 +312,14 @@ describe('Milestone M3c — Deep R3 UX Alignment', () => {
     useRosterStore.setState({ agents: [bot], selectedAgentId: 'bot-ime' });
 
     vi.spyOn(api, 'getSuggestions').mockResolvedValue({
-      enabled: false,
+      enabled: true,
       aiEnabled: false,
       quickPhrases: [],
       aiSuggestions: [],
       frequentSuggestions: [],
       suggestions: [],
       items: [],
-      source: 'disabled',
+      source: 'empty',
       cached: false,
       lang: 'en',
       agentId: 'bot-ime',

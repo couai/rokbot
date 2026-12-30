@@ -4,7 +4,6 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
 import { decideSemanticLoopProgress } from '../src/kernel/engine/loop-detector.js';
-import { decideMidTurnSteerIntent } from '../src/kernel/engine/turn-steer.js';
 import { arbitrateUnmentionedGroupSpeakers } from '../src/kernel/group-orchestrator.js';
 import { classifyModelModality } from '../src/kernel/model-catalog.js';
 import { quickConnectPreset } from '../src/kernel/model-presets.js';
@@ -600,7 +599,7 @@ describe('Phase 2C: kernel decision hooks & telemetry', () => {
     expect(triggers).toHaveLength(1);
   });
 
-  it('classifies mid-turn steer intent and semantic loop progress fail-safely', async () => {
+  it('classifies semantic loop progress fail-safely', async () => {
     const mk = (label: string | null, kind: DecisionProvider['kind'] = 'google-decision', fail = false): DecisionProvider => ({
       id: 'f',
       kind,
@@ -610,23 +609,6 @@ describe('Phase 2C: kernel decision hooks & telemetry', () => {
         return { label, providerKind: kind, model: 'm', latencyMs: 5 };
       },
     });
-
-    expect(
-      (await decideMidTurnSteerIntent(mk('INTERRUPT_STEER'), { activeTurnSummary: 'edit file', incomingMessage: 'stop!' }))
-        .decision,
-    ).toBe('INTERRUPT_STEER');
-    expect(
-      (await decideMidTurnSteerIntent(mk('QUEUE_NEXT_TURN'), { activeTurnSummary: 'edit file', incomingMessage: 'new topic' }))
-        .decision,
-    ).toBe('QUEUE_NEXT_TURN');
-    expect(
-      (await decideMidTurnSteerIntent(mk('QUEUE_NEXT_TURN', 'openai-moderation'), { activeTurnSummary: 'a', incomingMessage: 'b' }))
-        .decision,
-    ).toBeNull();
-    expect(
-      (await decideMidTurnSteerIntent(mk(null, 'google-decision', true), { activeTurnSummary: 'a', incomingMessage: 'b' }))
-        .decision,
-    ).toBeNull();
 
     expect((await decideSemanticLoopProgress(mk('STUCK_LOOP'), { recentSteps: ['s1', 's2'] })).decision).toBeNull();
     expect((await decideSemanticLoopProgress(mk('STUCK_LOOP'), { recentSteps: ['s1', 's2', 's3'] })).decision).toBe('STUCK_LOOP');

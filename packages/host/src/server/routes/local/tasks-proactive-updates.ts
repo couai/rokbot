@@ -357,7 +357,12 @@ export async function handleLocalTasksProactiveUpdatesRoutes(ctx: LocalRouteCont
   if (pathname === '/local/speedtest/download' && method === 'GET') {
     const bytes = Math.max(0, Math.min(16 * 1024 * 1024, Number(url.searchParams.get('bytes') ?? '65536') || 65536));
     const buf = buildSpeedtestPayload(bytes);
-    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': buf.length });
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': buf.length,
+      'Cache-Control': 'no-store',
+      'x-rokbot-speedtest-bytes': String(buf.length),
+    });
     res.end(buf);
     return true;
   }

@@ -49,6 +49,7 @@ import {
 } from './widget-selection.js';
 import { DEMO_ONLY_TOOL_NAMES, type ToolRunner } from './tools.js';
 import { capToolResultContent } from './tool-results.js';
+import { loadModelVisibleActiveTranscript } from './transcript-filter.js';
 import type { TurnAttachments, RawAttachmentRef } from './turn-attachments.js';
 
 export function computeActiveTranscriptWindow(
@@ -341,6 +342,21 @@ export function reorderUnsteeredMidTurnEntries(
   return result;
 }
 
+const pendingDeferredToolCommits = new WeakMap<object, () => void>();
+
+/** Stage deferred-tool activation commit until turn exclusion is finalized. */
+export function registerPendingDeferredToolCommit(turnOutcomeKey: object, commit: () => void): void {
+  pendingDeferredToolCommits.set(turnOutcomeKey, commit);
+}
+
+/** Commit staged deferred-tool activations only when the turn is NOT excluded from context. */
+export function settlePendingDeferredToolCommit(turnOutcomeKey: object, exclude: boolean): void {
+  const commit = pendingDeferredToolCommits.get(turnOutcomeKey);
+  if (!commit) return;
+  pendingDeferredToolCommits.delete(turnOutcomeKey);
+  if (!exclude) commit();
+}
+
 export class ChatHistory {
   // A plan/goal can expose a schema before ToolSearch. Record its position
   // until that mode ends, unless an explicit lookup pins it for the session.
@@ -376,7 +392,7 @@ export class ChatHistory {
     try {
       const latestCmp = this.deps.db.getLatestActiveCompaction(convId);
       const afterSeq = latestCmp ? (latestCmp.compactedThroughSeq ?? latestCmp.seq) : 0;
-      const entries = this.deps.db.getActiveTranscriptAfterSeq(convId, afterSeq, 1200, {
+      const entries = loadModelVisibleActiveTranscript(this.deps.db, convId, afterSeq, 1200, {
         excludeTurnMarkers: true,
       });
       const isGroup = Boolean(scopedSpeakerId || this.deps.db.getAgentRecord(convId)?.isGroup);
@@ -459,15 +475,24 @@ export class ChatHistory {
     return false;
   }
 
-  getEffectiveActivatedTools(convId: string, speakerId?: string): Set<string> {
+  getEffectiveActivatedTools(
+    convId: string,
+    speakerId?: string,
+    opts?: { includeBgControls?: boolean },
+  ): Set<string> {
     const key = this.activatedToolsKey(convId, speakerId);
     this.hydrateActivatedDeferredTools(convId, speakerId);
     const planActive = this.deps.planMode.get(convId).status !== 'inactive';
     const goal = this.deps.db.getAgentGoal(convId);
     const goalActive = goal?.status === 'active' || goal?.status === 'paused';
+    const checkBg = !speakerId && opts?.includeBgControls !== false;
+    const hasRunningWorkers = checkBg && (this.deps.db.getLiveWorkersForAgent?.(convId)?.length ?? 0) > 0;
+    const hasRunningBgJobs =
+      checkBg &&
+      (this.deps.db.getLiveBackgroundJobsForAgent?.(convId)?.some((j) => j.status === 'running') ?? false);
     let active = this.activatedDeferredTools.get(key);
     if (!active) {
-      if (!planActive && !goalActive) return new Set();
+      if (!planActive && !goalActive && !hasRunningWorkers && !hasRunningBgJobs) return new Set();
       active = new Map();
       this.activatedDeferredTools.set(key, active);
     }
@@ -476,8 +501,19 @@ export class ChatHistory {
       if (enabled) active.set(name, 'automatic');
       else active.delete(name);
     };
+    const activateSticky = (name: string, enabled: boolean) => {
+      if (!enabled) return;
+      if (active.get(name) === 'explicit') return;
+      active.set(name, 'automatic');
+    };
     sync('ManagePlan', planActive);
     sync('ManageGoal', goalActive);
+    if (checkBg) {
+      activateSticky('CheckWorkerStatus', hasRunningWorkers);
+      activateSticky('MessageWorker', hasRunningWorkers);
+      activateSticky('CancelWorker', hasRunningWorkers);
+      activateSticky('StopBackgroundJob', hasRunningBgJobs);
+    }
     return new Set(active.keys());
   }
 
@@ -718,11 +754,17 @@ export class ChatHistory {
     });
     const baselineKey = `${conversationAgentId}:${speaker.id}:${effectiveRole}:${opts?.voiceCallMode ? 'voice' : 'chat'}`;
     let windowStepped = false;
-    const rawEntries = this.deps.db.getActiveTranscriptAfterSeq(conversationAgentId, afterSeq, transcriptWin.limit, {
-      windowStride: transcriptWin.windowStride,
-      excludeTurnMarkers: true,
-      onWindowStepped: () => { windowStepped = true; },
-    });
+    const rawEntries = loadModelVisibleActiveTranscript(
+      this.deps.db,
+      conversationAgentId,
+      afterSeq,
+      transcriptWin.limit,
+      {
+        windowStride: transcriptWin.windowStride,
+        excludeTurnMarkers: true,
+        onWindowStepped: () => { windowStepped = true; },
+      },
+    );
     const firstSeq = rawEntries[0]?.seq;
     const markers =
       typeof firstSeq === 'number' && typeof this.deps.db.getTurnMarkersInRange === 'function'
@@ -1330,9 +1372,6 @@ export class ChatHistory {
       }
 
       if (e.kind === 'send-message') {
-        if (typeof e.id === 'string' && e.id.startsWith('kickoff-')) {
-          continue;
-        }
         flushPending();
         if (typeof e.id === 'string' && e.id.startsWith('err-')) {
           flushToolCalls();

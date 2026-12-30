@@ -1213,8 +1213,8 @@ class ChatRepository(
                 }
                 val resolvedRouteLabel = runCatching {
                     val desc = TailcatManager.get().getRouteDescriptor(context)
-                    if (desc != "direct") desc else (route ?: _homeState.value.routeLabel)
-                }.getOrElse { route ?: _homeState.value.routeLabel }
+                    if (desc != "direct") desc else (route ?: "direct")
+                }.getOrElse { route ?: "direct" }
                 _homeState.update {
                     it.copy(
                         isLoading = false,
@@ -2338,7 +2338,9 @@ class ChatRepository(
         markAllNotificationsRead()
         _homeState.update { it.copy(notifications = emptyList(), unreadNotificationCount = 0) }
         return try {
-            api.deleteNotifications()
+            val cleared = api.deleteNotifications()
+            runCatching { Storage.onNotificationsCleared(context) }
+            cleared
         } catch (e: Throwable) {
             _homeState.update { it.copy(notifications = before.notifications, unreadNotificationCount = before.unreadNotificationCount) }
             throw e
@@ -4640,6 +4642,11 @@ class ChatRepository(
         }
     }
 
+    suspend fun reconnectAndAwait() {
+        reconnectNow()
+        manualReconnectJob?.join()
+    }
+
     fun reconnectNow() {
         if (_homeState.value.isManualReconnecting) return
         offlineGraceCheckJob?.cancel()
@@ -4688,6 +4695,10 @@ class ChatRepository(
                 return@launch
             }
             val routeHdr = healthResult.getOrNull()?.second?.takeIf { it.isNotBlank() }
+            val resolvedRouteLabel = runCatching {
+                val desc = TailcatManager.get().getRouteDescriptor(context)
+                if (desc != "direct") desc else (routeHdr ?: "direct")
+            }.getOrElse { routeHdr ?: "direct" }
             _homeState.update {
                 it.copy(
                     isLoading = false,
@@ -4695,7 +4706,7 @@ class ChatRepository(
                     isStaleSnapshot = false,
                     isManualReconnecting = false,
                     reconnectErrorMessage = null,
-                    routeLabel = routeHdr ?: it.routeLabel
+                    routeLabel = resolvedRouteLabel
                 )
             }
             launch { runCatching { refreshHomeFromHost() } }

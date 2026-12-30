@@ -195,8 +195,26 @@ describe('TaskCapsule & computeActiveBackgroundTaskCount', () => {
 
   it('sanitizes legacy raw tool labels and formats subagent summary in Sidebar', () => {
     expect(humanizeProgressText('第 3 步 · computer_window · bash', 'zh')).toBe('正在远程电脑执行命令');
+    expect(humanizeProgressText('第 3 步 · computer_window · bash', 'zh-CN')).toBe('正在远程电脑执行命令');
     expect(humanizeProgressText('Step 2 · box_exec · bash', 'en')).toBe('Running command');
     expect(humanizeProgressText('整理发布日志', 'zh')).toBe('整理发布日志');
+    expect(humanizeProgressText('整理发布日志', 'zh-CN')).toBe('整理发布日志');
+    expect(humanizeProgressText('执行命令', 'en')).toBe('Running command');
+    expect(humanizeProgressText('执行命令 · npm test', 'en')).toBe('Running command · npm test');
+    expect(humanizeProgressText('读取文件 · a.ts', 'en')).toBe('Reading file · a.ts');
+    expect(humanizeProgressText('执行命令', 'zh')).toBe('执行命令');
+    expect(humanizeProgressText('执行命令', 'zh-CN')).toBe('执行命令');
+    expect(humanizeProgressText('运行测试 · vitest', 'en')).toBe('Running tests · vitest');
+    expect(humanizeProgressText('在远程电脑运行测试', 'en')).toBe('Running remote tests');
+    expect(humanizeProgressText('待确认操作（2）', 'en')).toBe('Needs approval (2)');
+    expect(humanizeProgressText('计划待确认：Refactor auth', 'en')).toBe('Plan awaiting approval: Refactor auth');
+    expect(humanizeProgressText('等待你的回复', 'en')).toBe('Waiting for your reply');
+    expect(humanizeProgressText('正在制定计划', 'en')).toBe('Planning');
+    expect(humanizeProgressText('执行命令…', 'en', { preserveEllipsis: true })).toBe('Running command…');
+    expect(humanizeProgressText('正在整理會議紀要…', 'zh-TW')).toBe('正在整理會議紀要…');
+    expect(humanizeProgressText('正在執行命令', 'zh-TW')).toBe('正在執行命令');
+    expect(humanizeProgressText('コマンドを実行中', 'ja')).toBe('コマンドを実行中');
+    expect(humanizeProgressText('整理发布日志', 'en')).toBe('整理发布日志');
 
     expect(
       resolveCommandAwareToolLabel('computer_window', null, 'zh', {

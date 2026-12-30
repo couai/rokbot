@@ -1719,9 +1719,9 @@ class HostApiService(
     private val directTransferReachableUntilByBase = ConcurrentHashMap<String, Long>()
     private val streamProbeClient: OkHttpClient by lazy {
         okHttpClient.newBuilder()
-            .connectTimeout(3, TimeUnit.SECONDS)
-            .readTimeout(4, TimeUnit.SECONDS)
-            .writeTimeout(4, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
             .build()
     }
 
@@ -5217,12 +5217,18 @@ class HostApiService(
                     .header("Authorization", "Bearer $token")
                     .header("x-sand-slim-avatars", "1")
                     .header("x-rokbot-client", "rokbot-android-native/${BuildConfig.VERSION_NAME}")
+                val bodyBytes = (jsonBody ?: "{}").toByteArray(StandardCharsets.UTF_8)
+                val reqBody = if (isSafeToRetryOnTransportFailure(method, path, IOException())) {
+                    bodyBytes.toRequestBody(jsonMediaType)
+                } else {
+                    oneShotBody(bodyBytes, jsonMediaType)
+                }
                 when (method) {
                     "GET" -> reqBuilder.get()
-                    "POST" -> reqBuilder.post((jsonBody ?: "{}").toRequestBody(jsonMediaType))
-                    "PUT" -> reqBuilder.put((jsonBody ?: "{}").toRequestBody(jsonMediaType))
-                    "DELETE" -> reqBuilder.delete(jsonBody?.toRequestBody(jsonMediaType))
-                    else -> reqBuilder.method(method, jsonBody?.toRequestBody(jsonMediaType))
+                    "POST" -> reqBuilder.post(reqBody)
+                    "PUT" -> reqBuilder.put(reqBody)
+                    "DELETE" -> reqBuilder.delete(if (jsonBody != null) reqBody else null)
+                    else -> reqBuilder.method(method, reqBody)
                 }
                 val call = client.newCall(reqBuilder.build())
                 if (fastInteractive) {
@@ -5242,7 +5248,7 @@ class HostApiService(
                 } catch (e: IOException) {
                     if (e is HostHttpException) throw e
                     if (call.isCanceled()) throw e
-                    if (attempt == 0 && (isSafeToRetryOnTransportFailure(method, path, e) || isLoopbackFailureWithDirectFallback(base, e))) {
+                    if (attempt == 0 && isSafeToRetryOnTransportFailure(method, path, e)) {
                         base = recoverTransportAndRefreshGateway(base) ?: throw e
                         continue
                     }

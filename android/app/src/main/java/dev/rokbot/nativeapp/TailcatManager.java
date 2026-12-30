@@ -168,7 +168,10 @@ public final class TailcatManager {
                             @Override
                             public boolean isTailcatEnabled() {
                                 Context ctx = appContext;
-                                return ctx != null && Storage.isTailcatEnabled(ctx);
+                                return ctx != null && TailcatManager.shouldUseTailcatRoute(
+                                        Storage.isTailcatEnabled(ctx),
+                                        Storage.isPreferTailcat(ctx),
+                                        Storage.getDirectFallbackUrl(ctx));
                             }
 
                             @Override
@@ -983,11 +986,57 @@ public final class TailcatManager {
         return System.currentTimeMillis() >= nextRecoveryAttemptMs;
     }
 
-    public String getRouteDescriptor(Context context) {
-        if (context == null || !shouldUseTailcatRoute(
+    public boolean hasActiveTunnel() {
+        synchronized (lock) {
+            return active != null;
+        }
+    }
+
+    /**
+     * Stops any lingering Tailcat failover tunnel once the user's preferred direct HTTPS route
+     * is healthy again, returning true if an active tunnel handle was stopped.
+     */
+    public boolean stopFailoverTunnelIfDirectPreferred(Context context) {
+        if (context == null) return false;
+        if (shouldUseTailcatRoute(
                 Storage.isTailcatEnabled(context),
                 Storage.isPreferTailcat(context),
                 Storage.getDirectFallbackUrl(context))) {
+            return false;
+        }
+        clearDirectFallbackUnhealthy();
+        TunnelSession old;
+        synchronized (lock) {
+            old = active;
+            if (old == null) {
+                return false;
+            }
+            active = null;
+            unhealthySinceMs = 0L;
+            wasReady = false;
+            lastAttemptMs = 0L;
+            failures = 0;
+            lastHealthyProbeAtMs = 0L;
+            lastHealthyProbeResult = null;
+        }
+        TailcatBridge.safeStop(old.handle);
+        return true;
+    }
+
+    public String getRouteDescriptor(Context context) {
+        if (context == null) {
+            return "direct";
+        }
+        boolean useTailcat = shouldUseTailcatRoute(
+                Storage.isTailcatEnabled(context),
+                Storage.isPreferTailcat(context),
+                Storage.getDirectFallbackUrl(context));
+        boolean failoverActive = !useTailcat
+                && Storage.isTailcatEnabled(context)
+                && isDirectFallbackUnhealthy()
+                && !isFallbackActive()
+                && hasActiveTunnel();
+        if (!useTailcat && !failoverActive) {
             return "direct";
         }
         String link = Storage.getTailcatLink(context);
@@ -1076,8 +1125,14 @@ public final class TailcatManager {
     }
 
     public void onRequestFailure(Context context) {
-        if (context == null || !Storage.isPaired(context) || !Storage.isTailcatEnabled(context)) return;
+        if (context == null || !Storage.isPaired(context)) return;
         String directFallback = Storage.getDirectFallbackUrl(context);
+        if (!shouldUseTailcatRoute(
+                Storage.isTailcatEnabled(context),
+                Storage.isPreferTailcat(context),
+                directFallback)) {
+            return;
+        }
         if (directFallback != null && !directFallback.isEmpty()) {
             markFallbackActive(20_000L);
         }

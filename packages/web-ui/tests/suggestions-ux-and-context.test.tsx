@@ -47,6 +47,8 @@ describe('Smart Input Suggestions UX, context invalidation, gestures & preview',
     useUiStore.setState({
       composerSuggestionsVisible: false,
       suggestionsDisplayStyle: 'strip',
+      suggestionsEnabled: true,
+      runningChipsEnabled: true,
       voiceCallAgentId: null,
       pendingComposerQuote: null,
     });
@@ -605,5 +607,145 @@ describe('Smart Input Suggestions UX, context invalidation, gestures & preview',
     prefetchAgentSuggestions({ agentId: 'bot-cache-b', activitySig: '100', lang: 'zh', isBusy: true });
     expect(sugSpy.mock.calls.length).toBe(callsBeforePrefetch + 1);
     expect(sugSpy).toHaveBeenLastCalledWith({ agentId: 'bot-cache-b', locale: 'zh', prefetch: true });
+  });
+  it('hides every suggestion surface (popup chips, AI, frequent, running chips) when enabled=false', async () => {
+    const bot = makeAgent('bot-master', 'BotMaster', { isRunning: true });
+    useRosterStore.setState({ agents: [bot] });
+    vi.spyOn(api, 'listPlugins').mockResolvedValue({ ok: true, machines: [] });
+    vi.spyOn(api, 'getSuggestions').mockResolvedValue({
+      enabled: false,
+      aiEnabled: true,
+      runningChipsEnabled: true,
+      quickPhrases: [{ id: 'q1', text: 'Привет' }],
+      aiSuggestions: ['AI chip'],
+      frequentSuggestions: ['freq chip'],
+      suggestions: ['s1'],
+      items: [{ type: 'phrase', id: 'q1', text: 'Привет' }],
+      completionCandidates: ['cand'],
+      source: 'disabled',
+      cached: false,
+      lang: 'zh',
+      agentId: 'bot-master',
+      requestId: 'rm',
+      historyId: 'hm',
+    } as never);
+    render(<Composer agent={bot} />);
+    fireEvent.focus(screen.getByTestId('composer-input'));
+    await waitFor(() => expect(api.getSuggestions).toHaveBeenCalled());
+    expect(screen.queryByTestId('suggestions-bar')).toBeNull();
+    expect(screen.queryByText('Привет')).toBeNull();
+    expect(screen.queryByText('AI chip')).toBeNull();
+  });
+
+  it('shows the running Quick actions bar only when runningChipsEnabled=true', async () => {
+    const bot = makeAgent('bot-run-off', 'BotRunOff', { isRunning: true });
+    useRosterStore.setState({ agents: [bot] });
+    vi.spyOn(api, 'listPlugins').mockResolvedValue({ ok: true, machines: [] });
+    vi.spyOn(api, 'getSuggestions').mockResolvedValue({
+      enabled: true,
+      aiEnabled: true,
+      runningChipsEnabled: false,
+      quickPhrases: [],
+      aiSuggestions: [],
+      frequentSuggestions: [],
+      suggestions: [],
+      items: [],
+      completionCandidates: [],
+      source: 'busy',
+      cached: false,
+      lang: 'zh',
+      agentId: 'bot-run-off',
+      requestId: 'rr',
+      historyId: 'hh',
+    } as never);
+    render(<Composer agent={bot} />);
+    fireEvent.focus(screen.getByTestId('composer-input'));
+    await waitFor(() => expect(api.getSuggestions).toHaveBeenCalled());
+    expect(screen.queryByText('进展如何')).toBeNull();
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('rokbot:suggestions-settings-changed', {
+          detail: { enabled: true, runningChipsEnabled: true },
+        }),
+      );
+    });
+    await waitFor(() => expect(screen.getByText('进展如何')).toBeInTheDocument());
+  });
+
+  it('applies the master switch from the settings event immediately (no refetch)', async () => {
+    const bot = makeAgent('bot-evt', 'BotEvt', { isRunning: false });
+    useRosterStore.setState({ agents: [bot] });
+    vi.spyOn(api, 'listPlugins').mockResolvedValue({ ok: true, machines: [] });
+    vi.spyOn(api, 'getSuggestions').mockResolvedValue({
+      enabled: true,
+      aiEnabled: true,
+      runningChipsEnabled: true,
+      quickPhrases: [{ id: 'q1', text: 'Привет' }],
+      aiSuggestions: ['AI chip'],
+      frequentSuggestions: [],
+      suggestions: ['Привет', 'AI chip'],
+      items: [
+        { type: 'phrase', id: 'q1', text: 'Привет' },
+        { type: 'ai', text: 'AI chip' },
+      ],
+      completionCandidates: [],
+      source: 'model',
+      cached: false,
+      lang: 'zh',
+      agentId: 'bot-evt',
+      requestId: 're',
+      historyId: 'he',
+    } as never);
+    render(<Composer agent={bot} />);
+    fireEvent.focus(screen.getByTestId('composer-input'));
+    await waitFor(() => expect(screen.getByTestId('suggestions-bar')).toBeInTheDocument());
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('rokbot:suggestions-settings-changed', { detail: { enabled: false } }),
+      );
+    });
+    expect(screen.queryByTestId('suggestions-bar')).toBeNull();
+  });
+
+  it('renders a master switch label and toggles it through the API', async () => {
+    vi.spyOn(api, 'getSuggestionsSettings').mockResolvedValue({
+      enabled: true,
+      aiEnabled: true,
+      completionEnabled: true,
+      learningEnabled: true,
+      localCompletionEnabled: true,
+      runningChipsEnabled: true,
+      displayStyle: 'popover',
+      aiPrompt: '',
+      completionPrompt: '',
+      tenantAiPrompt: '',
+      tenantCompletionPrompt: '',
+      effectiveAiPrompt: '',
+      effectiveCompletionPrompt: '',
+      quickPhrases: [],
+      updatedAt: null,
+    } as never);
+    const updateSpy = vi.spyOn(api, 'updateSuggestionsSettings').mockImplementation(async (patch) => ({
+      enabled: patch.enabled !== undefined ? patch.enabled : true,
+      aiEnabled: true,
+      completionEnabled: true,
+      learningEnabled: true,
+      localCompletionEnabled: true,
+      runningChipsEnabled: true,
+      displayStyle: 'popover',
+      aiPrompt: '',
+      completionPrompt: '',
+      tenantAiPrompt: '',
+      tenantCompletionPrompt: '',
+      effectiveAiPrompt: '',
+      effectiveCompletionPrompt: '',
+      quickPhrases: [],
+      updatedAt: new Date().toISOString(),
+    }) as never);
+    render(<SuggestionsSettingsPanel />);
+    const sw = await screen.findByTestId('suggestions-switch-enabled');
+    fireEvent.click(sw);
+    expect(updateSpy).toHaveBeenCalledWith({ enabled: false });
   });
 });

@@ -111,7 +111,11 @@ public final class AppContextHolder {
             notifyTransportChanged(true);
         });
         TailcatManager.get().registerNetworkMonitor(app, hasInternet -> {
-            if (hasInternet && Storage.isPaired(app) && !Storage.isTailcatEnabled(app)) {
+            if (hasInternet && Storage.isPaired(app)
+                    && !TailcatManager.shouldUseTailcatRoute(
+                            Storage.isTailcatEnabled(app),
+                            Storage.isPreferTailcat(app),
+                            Storage.getDirectFallbackUrl(app))) {
                 NotificationService.poke(app);
                 HostProfile.refresh(app, true);
                 notifyTransportChanged(true);

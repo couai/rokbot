@@ -76,7 +76,7 @@ export async function handleLocalDevicesAudioVoiceRoutes(ctx: LocalRouteContext)
         JSON.stringify(push),
         auth.device.id,
       );
-    if (harmony && typeof body.foreground === 'boolean') deps.bus.setDeviceForeground(auth.device.id, body.foreground);
+    if (typeof body.foreground === 'boolean') deps.bus.setDeviceForeground(auth.device.id, body.foreground);
     const updated = deps.db.getDeviceById(auth.device.id)!;
     sendJson(res, 200, {
       deviceId: updated.id,

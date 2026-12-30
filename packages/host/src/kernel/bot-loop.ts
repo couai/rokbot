@@ -1,7 +1,8 @@
 import type { AgentRecord } from '../storage/db.js';
 import type { ChatHistory } from './chat-history.js';
 import { contextReminder, isContextReminder, stablePrefixMessageDigest } from './context-planner.js';
-import type { Usage } from './providers/types.js';
+import { formatSemanticToolStep } from './engine/index.js';
+import type { ChatMessage, Usage } from './providers/types.js';
 import { formatReplyToContext } from './reply-context.js';
 import type { TurnAttachments } from './turn-attachments.js';
 import { finishBotTurn } from './turn-completion.js';
@@ -109,6 +110,51 @@ export async function runBotLoop(
   const isHiddenTurn = Boolean(turnOpts?.hiddenPrompt);
   const isSilenceAllowedTurn =
     isHiddenTurn || isGroup || Boolean(turnOpts?.isOnboarding) || turnOpts?.role === 'automation';
+  if (!isGroup && !isHiddenTurn && !turnOpts?.isOnboarding && turnOpts?.role !== 'automation') {
+    const liveWorkers = deps.db.getLiveWorkersForAgent?.(convId) ?? [];
+    const liveJobs = (deps.db.getLiveBackgroundJobsForAgent?.(convId) ?? []).filter((j) => j.status === 'running');
+    if (liveWorkers.length > 0 || liveJobs.length > 0) {
+      const now = Date.now();
+      const lines: string[] = [
+        '<system-reminder>',
+        'Active background work is currently running for this conversation:',
+      ];
+      for (const w of liveWorkers.slice(0, 8)) {
+        const sec = Math.max(1, Math.round(w.elapsedMs / 1000));
+        const stepInfo = w.toolCallCount > 0 ? `, step ${w.toolCallCount}` : '';
+        const actInfo = w.lastActivity ? `, activity: ${w.lastActivity}` : '';
+        lines.push(`- Worker \`${w.workId}\`: "${w.title}" (${sec}s elapsed${stepInfo}${actInfo})`);
+      }
+      for (const j of liveJobs.slice(0, 8)) {
+        const sec = Math.max(1, Math.round((now - j.startedAtMs) / 1000));
+        const label = formatSemanticToolStep('box_exec', j.command, 'en');
+        lines.push(`- Background shell job \`${j.jobId}\`: ${label} (${sec}s elapsed)`);
+      }
+      lines.push(
+        '',
+        'Guidelines:',
+        '- Do NOT duplicate or redo work already running in the background unless explicitly asked.',
+        '- If the user asks about progress or why an earlier request has not replied yet, answer naturally in first person from the live status above (never expose internal IDs, raw tool names, or worker jargon like "子任务"/"worker").',
+        '- To modify or add instructions to a running task, call `MessageWorker` (or `CancelWorker` / `StopBackgroundJob` to stop it).',
+        '- If the user asks an unrelated question or new task, handle it directly right now; background work continues independently and wakes you automatically when done.',
+        '</system-reminder>',
+      );
+      const bgReminder: ChatMessage = contextReminder({ role: 'user', content: lines.join('\n') });
+      let lastUserIdx = -1;
+      for (let mi = messages.length - 1; mi >= 0; mi--) {
+        const m = messages[mi]!;
+        if (m.role === 'user' && !isContextReminder(m)) {
+          lastUserIdx = mi;
+          break;
+        }
+      }
+      if (lastUserIdx >= 0) {
+        messages.splice(lastUserIdx, 0, bgReminder);
+      } else {
+        messages.push(bgReminder);
+      }
+    }
+  }
   const author = isGroup ? { id: speaker.id, name: speaker.name, kind: 'agent' as const } : undefined;
   // Pin the main conversation thread's effective route at turn start (KV cache + persona stability).
   // Adaptive difficulty routing runs strictly when launching delegated/background worker sub-threads.
@@ -128,13 +174,16 @@ export async function runBotLoop(
   }
   const routeSnapshot = deps.router.snapshotRoute(speaker.id, scenario);
 
-  const { loopBrokeEarly, sentState, agg } = await runTurnSteps(deps, {
+  const { loopBrokeEarly, sentState, agg, allToolsReadOnly } = await runTurnSteps(deps, {
     conversation, speaker, userId, requestId, isGroup, author, regeneratedFromEntryId, turn, turnOpts,
     messages, scenario, prefixCacheScenario: shareParentPrefixForAutomation ? undefined : scenario,
     shareParentPrefixForAutomation,
     ephemeralTailHash,
     routeSnapshot, lastUserPromptText, isHiddenTurn, isSilenceAllowedTurn,
   });
+  if (turnOpts?.turnOutcome) {
+    turnOpts.turnOutcome.allToolsReadOnly = allToolsReadOnly;
+  }
 
   finishBotTurn(deps, {
     conversation, userId, signal, loopBrokeEarly, isHiddenTurn, isCron: turnOpts?.role === 'automation',

@@ -28,6 +28,7 @@ public class Storage {
     private static final String AES_GCM_NO_PADDING = "AES/GCM/NoPadding";
     private static final int GCM_TAG_BITS = 128;
     private static final int MAX_SEEN_IDS = 256;
+    private static final String PREF_NOTIFICATIONS_SEEDED = "notificationsSeeded";
 
     private static volatile String sLastError = null;
     private static String sCachedTokenCiphertext = null;
@@ -229,6 +230,7 @@ public class Storage {
         ed.remove("reportedGatewayUrl");
         ed.remove("notificationCursor");
         ed.remove("seenNotificationIds");
+        ed.remove(PREF_NOTIFICATIONS_SEEDED);
         ed.remove("profileCache");
         ed.remove("accountUserId");
         ed.remove("accountUsername");
@@ -263,6 +265,7 @@ public class Storage {
         ed.remove("reportedGatewayUrl");
         ed.remove("notificationCursor");
         ed.remove("seenNotificationIds");
+        ed.remove(PREF_NOTIFICATIONS_SEEDED);
         ed.remove("profileCache");
         ed.remove("accountUserId");
         ed.remove("accountUsername");
@@ -317,6 +320,7 @@ public class Storage {
         }
         ed.remove("notificationCursor");
         ed.remove("seenNotificationIds");
+        ed.remove(PREF_NOTIFICATIONS_SEEDED);
         ed.remove("profileCache");
         ed.remove("accountUserId");
         ed.remove("accountUsername");
@@ -486,6 +490,7 @@ public class Storage {
             .remove("tailcatIdentity")
             .remove("notificationCursor")
             .remove("seenNotificationIds")
+            .remove(PREF_NOTIFICATIONS_SEEDED)
             .remove("profileCache")
             .remove("pushProvider")
             .remove("unifiedPushDistributor")
@@ -565,6 +570,18 @@ public class Storage {
 
     public static String getNotificationCursor(Context context) {
         return prefs(context).getString("notificationCursor", null);
+    }
+
+    public static boolean isNotificationsSeeded(Context context) {
+        return prefs(context).getBoolean(PREF_NOTIFICATIONS_SEEDED, false)
+                || getNotificationCursor(context) != null;
+    }
+
+    public static synchronized void onNotificationsCleared(Context context) {
+        prefs(context).edit()
+                .remove("notificationCursor")
+                .putBoolean(PREF_NOTIFICATIONS_SEEDED, true)
+                .apply();
     }
 
     public static synchronized void seedNotifications(Context context, String deviceId, JSONArray items) {
@@ -676,7 +693,9 @@ public class Storage {
     private static void saveSeen(Context context, LinkedHashSet<String> seen, String cursor) {
         JSONArray arr = new JSONArray();
         for (String id : seen) arr.put(id);
-        SharedPreferences.Editor ed = prefs(context).edit().putString("seenNotificationIds", arr.toString());
+        SharedPreferences.Editor ed = prefs(context).edit()
+                .putString("seenNotificationIds", arr.toString())
+                .putBoolean(PREF_NOTIFICATIONS_SEEDED, true);
         if (cursor != null && !cursor.isEmpty()) ed.putString("notificationCursor", cursor);
         ed.apply();
     }

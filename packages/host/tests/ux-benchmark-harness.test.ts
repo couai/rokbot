@@ -45,10 +45,10 @@ afterEach(async () => {
 });
 
 describe('architecture regression benchmark', () => {
-  it('registers all 62 distinct cases with valid dimensions, weights and suite membership', () => {
+  it('registers all 63 distinct cases with valid dimensions, weights and suite membership', () => {
     const all = selectBenchCases({ suite: 'full' });
-    expect(all).toHaveLength(62);
-    expect(new Set(all.map((c) => c.id)).size).toBe(62);
+    expect(all).toHaveLength(63);
+    expect(new Set(all.map((c) => c.id)).size).toBe(63);
     for (const c of all) {
       expect(c.id).toMatch(/^[a-z0-9-]+$/);
       expect(UX_BENCHMARK_DIMENSIONS).toContain(c.dimension);

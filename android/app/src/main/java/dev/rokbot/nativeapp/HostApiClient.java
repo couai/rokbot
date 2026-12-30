@@ -1626,8 +1626,11 @@ public class HostApiClient {
         }
         try {
             return openSseStream(server, token, path, lastEventId, foregroundHeader, active, listener);
+        } catch (ApiException ae) {
+            throw ae;
         } catch (IOException e) {
-            if (Storage.isTailcatEnabled(context)) {
+            boolean stillActive = active == null || active.isActive();
+            if (stillActive && Storage.isTailcatEnabled(context)) {
                 TailcatManager.get().onRequestFailure(context);
                 GatewayEndpointRouter.recoverAfterTransportFailure(context, server);
             }

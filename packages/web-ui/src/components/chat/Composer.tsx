@@ -584,6 +584,13 @@ export const Composer: React.FC<ComposerProps> = ({
   const [isComposing, setIsComposing] = useState(false);
   const [caretAtEnd, setCaretAtEnd] = useState(true);
   const [suggestions, setSuggestions] = useState<SuggestionChipItem[]>([]);
+  // Kept in the UI store (sync from Settings panel + fetchSuggestions) so the flags survive
+  // Composer unmounts/remounts — e.g. opening Settings while a bot is streaming.
+  const runningChipsEnabled = useUiStore((s) => s.runningChipsEnabled);
+  const setRunningChipsEnabled = useUiStore((s) => s.setRunningChipsEnabled);
+  // Master switch from host settings (`enabled`): when false, no suggestion surface renders at all.
+  const suggestionsEnabled = useUiStore((s) => s.suggestionsEnabled);
+  const setSuggestionsEnabled = useUiStore((s) => s.setSuggestionsEnabled);
   const [completionCandidates, setCompletionCandidates] = useState<string[]>([]);
   const [suggestionsLoading, setSuggestionsLoading] = useState(false);
   const [suggestionsRefreshing, setSuggestionsRefreshing] = useState(false);
@@ -867,6 +874,17 @@ export const Composer: React.FC<ComposerProps> = ({
           if (res.displayStyle === 'popover' || res.displayStyle === 'strip') {
             setSuggestionsDisplayStyle(res.displayStyle);
           }
+          if (typeof res.runningChipsEnabled === 'boolean') {
+            setRunningChipsEnabled(res.runningChipsEnabled);
+          }
+          if (res.enabled === false) {
+            setSuggestionsEnabled(false);
+            setSuggestions([]);
+            setCompletionCandidates([]);
+            setGhostCompletion('');
+            return;
+          }
+          setSuggestionsEnabled(true);
           suggestionsSourceRef.current = res.source ?? '';
           setCompletionCandidates(Array.isArray(res.completionCandidates) ? res.completionCandidates : []);
           if (res.source === 'busy') {
@@ -899,6 +917,20 @@ export const Composer: React.FC<ComposerProps> = ({
                   return;
                 }
                 if (fresh.agentId && fresh.agentId !== targetAgentId) return;
+                if (fresh.displayStyle === 'popover' || fresh.displayStyle === 'strip') {
+                  setSuggestionsDisplayStyle(fresh.displayStyle);
+                }
+                if (typeof fresh.runningChipsEnabled === 'boolean') {
+                  setRunningChipsEnabled(fresh.runningChipsEnabled);
+                }
+                if (fresh.enabled === false) {
+                  setSuggestionsEnabled(false);
+                  setSuggestions([]);
+                  setCompletionCandidates([]);
+                  setGhostCompletion('');
+                  return;
+                }
+                setSuggestionsEnabled(true);
                 suggestionsSourceRef.current = fresh.source ?? '';
                 setCompletionCandidates(Array.isArray(fresh.completionCandidates) ? fresh.completionCandidates : []);
                 if (fresh.source === 'model') {
@@ -952,13 +984,30 @@ export const Composer: React.FC<ComposerProps> = ({
 
   // Clear inline completion & client suggestion caches immediately when suggestion prompts/settings change
   useEffect(() => {
-    const onSettingsChanged = () => {
+    const onSettingsChanged = (e: Event) => {
       inlineCompletionCache.clear();
       clearClientSuggestionsCache();
+      // Apply the new settings immediately when the panel includes them in the event detail.
+      const detail = (e as CustomEvent).detail as
+        | { enabled?: boolean; runningChipsEnabled?: boolean; displayStyle?: string }
+        | undefined;
+      if (!detail) return;
+      if (typeof detail.enabled === 'boolean') {
+        setSuggestionsEnabled(detail.enabled);
+        if (!detail.enabled) {
+          setSuggestions([]);
+          setCompletionCandidates([]);
+          setGhostCompletion('');
+        }
+      }
+      if (typeof detail.runningChipsEnabled === 'boolean') setRunningChipsEnabled(detail.runningChipsEnabled);
+      if (detail.displayStyle === 'popover' || detail.displayStyle === 'strip') {
+        setSuggestionsDisplayStyle(detail.displayStyle);
+      }
     };
     window.addEventListener('rokbot:suggestions-settings-changed', onSettingsChanged);
     return () => window.removeEventListener('rokbot:suggestions-settings-changed', onSettingsChanged);
-  }, []);
+  }, [setSuggestionsDisplayStyle]);
 
   useEffect(() => {
     setSuggestionsSuppressed(false);
@@ -1068,6 +1117,7 @@ export const Composer: React.FC<ComposerProps> = ({
     completionAbortRef.current?.abort();
     const text = draft.text;
     if (
+      !suggestionsEnabled ||
       isComposing ||
       !caretAtEnd ||
       text.trim().length < COMPLETION_MIN_CHARS ||
@@ -1111,7 +1161,7 @@ export const Composer: React.FC<ComposerProps> = ({
       clearTimeout(timer);
       completionAbortRef.current?.abort();
     };
-  }, [agent.id, draft.text, lang, isComposing, caretAtEnd, dismissedGhostForText]);
+  }, [agent.id, draft.text, lang, isComposing, caretAtEnd, dismissedGhostForText, suggestionsEnabled]);
 
   // Caret-aware `@` mention, `/` slash, and `:` emoji triggers
   const activeTrigger = useMemo(() => {
@@ -1833,8 +1883,8 @@ export const Composer: React.FC<ComposerProps> = ({
   ]);
 
   const runningControlChips = useMemo(
-    () => (isRunning ? buildRunningSuggestionChips(lang) : []),
-    [isRunning, lang],
+    () => (isRunning && runningChipsEnabled && suggestionsEnabled ? buildRunningSuggestionChips(lang) : []),
+    [isRunning, lang, runningChipsEnabled, suggestionsEnabled],
   );
 
   const showRunningChipsBar =
@@ -1852,16 +1902,17 @@ export const Composer: React.FC<ComposerProps> = ({
   const displayedSuggestions = showRunningChipsBar ? runningControlChips : localMatchedSuggestions;
 
   const showSuggestionsBar =
-    showRunningChipsBar ||
-    (!compact &&
-      composerFocused &&
-      !suggestionsDismissed &&
-      !suggestionsSuppressed &&
-      mentionCandidates.length === 0 &&
-      slashCandidates.length === 0 &&
-      emojiCandidates.length === 0 &&
-      ((draft.text.trim().length === 0 && suggestionsRefreshing && activeSuggestions.length === 0) ||
-        localMatchedSuggestions.length > 0));
+    suggestionsEnabled &&
+    (showRunningChipsBar ||
+      (!compact &&
+        composerFocused &&
+        !suggestionsDismissed &&
+        !suggestionsSuppressed &&
+        mentionCandidates.length === 0 &&
+        slashCandidates.length === 0 &&
+        emojiCandidates.length === 0 &&
+        ((draft.text.trim().length === 0 && suggestionsRefreshing && activeSuggestions.length === 0) ||
+          localMatchedSuggestions.length > 0)));
 
   const clearHoverPreviewTimers = useCallback(() => {
     if (hoverPreviewTimerRef.current) {

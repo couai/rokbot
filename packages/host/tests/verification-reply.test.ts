@@ -46,7 +46,7 @@ it.each([
       host.kernel.sendPrompt({ agentId: 'main', userId, clientNonce, prompt });
     const execute = host.kernel.tools.execute.bind(host.kernel.tools);
     vi.spyOn(host.kernel.tools, 'execute').mockImplementationOnce((...args) => {
-      send('append', supplement);
+      host.kernel.steerActiveTurn('main', supplement);
       return execute(...args);
     });
     const events = vi.spyOn(host.bus, 'publish');

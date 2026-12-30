@@ -162,7 +162,7 @@ describe('generation-fenced turn cancellation', () => {
     }, { timeout: 3000, interval: 10 });
     expect(kernel.turnSteer.isActive(agentId)).toBe(true);
     if (phase === 'undrained steer') {
-      submit(recovery);
+      kernel.steerActiveTurn(agentId, recovery);
       expect(kernel.turnSteer.hasPending(agentId)).toBe(true);
     }
 
@@ -179,8 +179,10 @@ describe('generation-fenced turn cancellation', () => {
     const sealed = !kernel.turnSteer.isActive(agentId);
     const toolAborted = toolSignal?.aborted;
     // No event loop yield between interrupt, admission and duplicate retry.
-    if (phase !== 'undrained steer') submit(recovery);
-    submit(recovery);
+    if (phase !== 'undrained steer') {
+      submit(recovery);
+      submit(recovery);
+    }
     // Even a tool that ignores its signal must not block the next model request.
     await vi.waitFor(() => expect(messages).toHaveLength(2), { timeout: 3000, interval: 10 });
     release();
@@ -199,7 +201,7 @@ describe('generation-fenced turn cancellation', () => {
       { turnId: starts[0], status: 'interrupted' },
       { turnId: starts[1], status: 'completed' },
     ]);
-    expect(entries.filter((e) => e.clientNonce === 'follow-up')).toHaveLength(1);
+    expect(entries.filter((e) => e.clientNonce === 'follow-up')).toHaveLength(phase === 'undrained steer' ? 0 : 1);
     expect(entries.filter((e) => e.kind === 'send-message' && !e.streaming &&
       (e.message as { content?: string } | undefined)?.content === answer)).toHaveLength(1);
     expect(entries.filter((e) => e.kind === 'tool-call' && e.status === 'running')).toEqual([]);
@@ -290,7 +292,8 @@ describe('generation-fenced turn cancellation', () => {
     }, { timeout: 3000, interval: 10 });
 
     const pivot = '停，换方式，直接总结。';
-    submit(pivot);
+    kernel.steerActiveTurn(agentId, pivot);
+    kernel.turnSteer.pivot(agentId);
     await vi.waitFor(() => expect(requests).toHaveLength(2), { timeout: 3000, interval: 10 });
     expect(requests[1]).toContain(pivot);
     release();
@@ -364,7 +367,7 @@ describe('generation-fenced turn cancellation', () => {
     const { requests, tools } = holdCommand('always');
     submit(first);
     await vi.waitFor(() => expect(tools).toHaveBeenCalledTimes(1), { timeout: 3000, interval: 10 });
-    submit(recovery);
+    kernel.steerActiveTurn(agentId, recovery);
     expect(kernel.turnSteer.hasPending(agentId)).toBe(true);
     const response = await fetch(server.url + '/api/' + method, {
       method: 'POST',

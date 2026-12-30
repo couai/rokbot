@@ -250,8 +250,15 @@ function modelParity(rows: TaskResult[]) {
   ) ? 'MATCH' as const : 'MISMATCH' as const;
 }
 
-function apiFormatParity(rows: TaskResult[]): 'MATCH' | 'MIXED' {
-  const formats = new Set(rows.map(apiFormat).filter((f): f is NonNullable<ReturnType<typeof apiFormat>> => f != null));
+export function apiFormatParity(rows: TaskResult[]): 'MATCH' | 'MIXED' | 'UNKNOWN' {
+  if (!rows.length) return 'UNKNOWN';
+  const formats = new Set<NonNullable<ReturnType<typeof apiFormat>>>();
+  for (const row of rows) {
+    const fmt = apiFormat(row);
+    if (fmt == null) return 'UNKNOWN';
+    formats.add(fmt);
+  }
+  if (formats.size === 0) return 'UNKNOWN';
   return formats.size > 1 ? 'MIXED' : 'MATCH';
 }
 
@@ -547,7 +554,7 @@ export interface CompetitorReport {
   warmup?: WarmupMetadata;
   config?: ReportConfig;
   parity: ReturnType<typeof modelParity>;
-  apiFormatParity: 'MATCH' | 'MIXED';
+  apiFormatParity: 'MATCH' | 'MIXED' | 'UNKNOWN';
   summary: ReturnType<typeof aggregate>;
   winners: ReturnType<typeof computeWinners>;
   results: ReturnType<typeof scoreResults>;
@@ -624,7 +631,11 @@ export function markdown(report: Report) {
   const sweepCount = report.runs?.length ?? 1;
   const runDetailSuffix = isMultiSweep ? ` (Run 1 of ${sweepCount})` : '';
   const distinctFormats = [...new Set(summary.map(s => s.apiFormat).filter((f): f is NonNullable<typeof f> => f != null))].sort();
-  const apiFormatNote = report.apiFormatParity === 'MIXED' ? ` (MIXED_API_FORMATS: ${distinctFormats.join(', ')})` : '';
+  const apiFormatNote = report.apiFormatParity === 'MIXED'
+    ? ` (MIXED_API_FORMATS: ${distinctFormats.join(', ')})`
+    : report.apiFormatParity === 'UNKNOWN'
+      ? ' (UNKNOWN_API_FORMAT)'
+      : '';
   const winner = (w: Report['winners'][number]['fastest'], percent = false) => w
     ? w.runners.join(', ') + ' (' + (percent ? pct(w.value) : num(w.value)) + ')' : '—';
   const columns = ['Wall ms', 'First ms', 'TTFT ms', 'Calls', 'Steps', 'Input', 'Cached', 'Cache writes', 'Output', 'Reasoning tokens',

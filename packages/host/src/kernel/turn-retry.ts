@@ -17,6 +17,7 @@ import {
 import { isInputTokenLimitError, ProviderError } from './providers/index.js';
 import type { ChatMessage } from './providers/types.js';
 import type { SummaryStreams } from './summary-streams.js';
+import { loadModelVisibleActiveTranscript } from './transcript-filter.js';
 import type { TurnDelivery } from './turn-delivery.js';
 import type { TurnOptions } from './turn-options.js';
 import type { ReplyDraft } from './turn-reply-buffer.js';
@@ -68,6 +69,9 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     isDuplicateHiddenReply,
   } = params;
   const convId = conversation.id;
+  const isPotentiallyExcludableAutomation =
+    turnOpts?.role === 'automation' && Boolean(turnOpts?.hiddenPrompt) && !conversation.isGroup;
+  let turnLocalCompacted = false;
   let hiddenTurn = Boolean(isHiddenTurn);
   let silenceAllowed = isSilenceAllowedTurn;
   let verificationReply: string | undefined;
@@ -103,7 +107,8 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     // Reuse the retained transcript slice across repeated overflows in this turn so
     // prompts or attachments admitted during an earlier summary are never swept into
     // `compactedThroughSeq` when they were absent from `messages`.
-    const previousCmp = !conversation.isGroup && !lastCompactionSnapshot
+    const skipSharedPersistence = conversation.isGroup || isPotentiallyExcludableAutomation;
+    const previousCmp = !skipSharedPersistence && !lastCompactionSnapshot
       ? deps.db.getLatestActiveCompaction(convId)
       : null;
     const previousBoundary = lastCompactionSnapshot
@@ -111,14 +116,10 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       : (previousCmp?.compactedThroughSeq ?? previousCmp?.seq ?? 0);
     const activeBeforeCmp = lastCompactionSnapshot
       ? lastCompactionSnapshot.entries
-      : !conversation.isGroup
-        ? deps.db
-            .getActiveTranscriptAfterSeq(convId, previousBoundary, 500, {
-              excludeTurnMarkers: true,
-            })
-            .filter(
-              (e) => !(e.kind === 'send-message' && typeof e.id === 'string' && e.id.startsWith('kickoff-')),
-            )
+      : !skipSharedPersistence
+        ? loadModelVisibleActiveTranscript(deps.db, convId, previousBoundary, 500, {
+            excludeTurnMarkers: true,
+          })
         : [];
     return compactMessagesInPlaceForOverflow({
       agentId: convId,
@@ -144,9 +145,14 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
     }, 0);
     clearMidStreamContinuation();
     messages.splice(0, messages.length, ...compacted.messages);
-    // A member's in-flight context can contain private reminders and tool
-    // results. Only normal room compaction may advance the shared checkpoint.
+    // A member's or hidden automation's in-flight context can contain private reminders,
+    // hidden prompts, and tool results. Only normal interactive DM compaction may advance
+    // the shared checkpoint or invalidate parent prefix state.
     if (conversation.isGroup) return;
+    if (isPotentiallyExcludableAutomation) {
+      turnLocalCompacted = true;
+      return;
+    }
     deps.invalidateSentPrefixState(convId, 'overflow');
     // Map the retained message count back onto the transcript snapshot captured
     // before asynchronous summarization began, so any prompt or attachment
@@ -242,7 +248,7 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
   function settle(
     stream: StepStream,
     offeredToolNames: ReadonlySet<string>,
-    opts?: { hasDeferredTools?: boolean },
+    opts?: { hasDeferredTools?: boolean; toolResults?: ReadonlyMap<string, Record<string, unknown>> },
   ): 'retry' | 'stop' | 'tools' {
     const { reply, toolCalls, loopDetected: stepLoopDetected, stopReason: stepStopReason } = stream;
     const raw = reply.draft.text;
@@ -460,5 +466,6 @@ export function createTurnRetries(deps: TurnRetryDeps, params: {
       return draft;
     },
     get verifyingReply() { return verificationReply !== undefined; },
+    get turnLocalCompacted() { return turnLocalCompacted; },
   };
 }

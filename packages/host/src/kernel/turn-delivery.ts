@@ -167,7 +167,7 @@ export type SilentToolContagionReason =
 
 export function detectRecentSilentToolContagion(
   messages: readonly ChatMessage[],
-  opts?: { estimatedTokens?: number },
+  opts?: { estimatedTokens?: number; reusablePrefixMessages?: readonly ChatMessage[] },
 ): { shouldReinforce: boolean; reason?: SilentToolContagionReason } {
   let lastUserIdx = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -187,12 +187,19 @@ export function detectRecentSilentToolContagion(
   }
   if (lastUserIdx <= 0) return { shouldReinforce: false };
 
-  const recentWindowStart = Math.max(0, messages.length - 6);
-  for (let i = recentWindowStart; i < messages.length; i++) {
-    const txt = messageTextOf(messages[i]!);
-    if (txt.includes(STEP_ZERO_KICKOFF_MARKER_EN) || txt.includes(STEP_ZERO_KICKOFF_MARKER_ZH)) {
-      return { shouldReinforce: false };
+  const hasStepZeroMarker = (list: readonly ChatMessage[] | undefined): boolean => {
+    if (!list || list.length === 0) return false;
+    const start = Math.max(0, list.length - 6);
+    for (let i = start; i < list.length; i++) {
+      const txt = messageTextOf(list[i]!);
+      if (txt.includes(STEP_ZERO_KICKOFF_MARKER_EN) || txt.includes(STEP_ZERO_KICKOFF_MARKER_ZH)) {
+        return true;
+      }
     }
+    return false;
+  };
+  if (hasStepZeroMarker(messages) || hasStepZeroMarker(opts?.reusablePrefixMessages)) {
+    return { shouldReinforce: false };
   }
 
   interface PriorTurnSummary {
@@ -299,17 +306,13 @@ export class TurnDelivery {
   private lastInvisibleNudgeAtMs = 0;
   private stepBudgetWarningInjected = false;
   private readonly sentTexts: string[] = [];
-  private readonly kickoffTexts: string[] = [];
   private readonly voiceTranscripts: string[] = [];
-  private readonly visibleListeners = new Set<() => void>();
   private jobReports?: BackgroundJobReports;
   private endAfterBatch = false;
   toolDeliveries = 0;
   explicitDeliveries = 0;
   workAfterDelivery = false;
   visible = false;
-  streamingVisible = false;
-  inFlightKickoffSent = false;
 
   constructor(
     private readonly turns: TurnLifecycle,
@@ -322,21 +325,6 @@ export class TurnDelivery {
   get hasVoiceReply(): boolean { return this.voiceTranscripts.length > 0; }
   get shouldEndTurn(): boolean { return this.endAfterBatch && !this.workAfterDelivery; }
 
-  onVisible(listener: () => void): () => void {
-    this.visibleListeners.add(listener);
-    return () => { this.visibleListeners.delete(listener); };
-  }
-
-  private notifyVisible(): void {
-    for (const listener of [...this.visibleListeners]) {
-      try {
-        listener();
-      } catch {
-        // non-fatal listener error
-      }
-    }
-  }
-
   resetJobReports(): void { this.jobReports = undefined; }
   reportDelivered(step: number): void { this.jobReports?.delivered(step); }
 
@@ -347,10 +335,7 @@ export class TurnDelivery {
     this.explicitDeliveries = 0;
     this.workAfterDelivery = false;
     this.visible = false;
-    this.streamingVisible = false;
-    this.inFlightKickoffSent = false;
     this.sentTexts.length = 0;
-    this.kickoffTexts.length = 0;
     this.voiceTranscripts.length = 0;
     this.invisibleAckNudges = 0;
     this.lastInvisibleNudgeAtMs = 0;
@@ -363,26 +348,6 @@ export class TurnDelivery {
     this.visible = true;
     this.lastVisibleAtMs = Date.now();
     this.stepsSinceVisible = 0;
-    this.notifyVisible();
-  }
-
-  notifyStreamingVisible(): void {
-    this.streamingVisible = true;
-    this.notifyVisible();
-  }
-
-  clearStreamingVisible(): void {
-    this.streamingVisible = false;
-  }
-
-  recordInFlightKickoff(text: string): void {
-    this.inFlightKickoffSent = true;
-    this.visible = true;
-    this.lastVisibleAtMs = Date.now();
-    this.stepsSinceVisible = 0;
-    const norm = normalizeReplyTextForRecentDedupe(text);
-    if (norm) this.kickoffTexts.push(norm);
-    this.notifyVisible();
   }
 
   recordToolResult(tc: ToolCall, execRes: ToolExecutionResult): void {
@@ -424,7 +389,6 @@ export class TurnDelivery {
         this.lastVisibleAtMs = Date.now();
         this.stepsSinceVisible = 0;
       }
-      this.notifyVisible();
     }
   }
 
@@ -446,23 +410,27 @@ export class TurnDelivery {
         }
       }
       if (ok && EXPLICIT_MESSAGE_DELIVERY_TOOLS.has(tc.name)) {
+        const outRec = tc.name === 'SendToUser' ? toolOutcomeRawById.get(tc.id) : undefined;
+        if (tc.name === 'SendToUser' && outRec?.suppressedSilent === true) {
+          if (outRec.endTurn === true) {
+            this.explicitDeliveries += 1;
+            this.workAfterDelivery = false;
+            this.endAfterBatch = true;
+          }
+          continue;
+        }
         this.explicitDeliveries += 1;
         this.workAfterDelivery = false;
         if (tc.name === 'SendToUser') {
-          const outRec = toolOutcomeRawById.get(tc.id);
-          if (outRec?.suppressedSilent === true) {
+          const norm = normalizeDeliveredTextForDedupe(
+            stripThinkTagBlocks(String(tc.arguments.content ?? tc.arguments.message ?? '')),
+          );
+          if (norm) {
+            this.sentTexts.push(norm);
+            this.jobReports?.delivered(step);
+          }
+          if (tc.arguments.end_turn === true) {
             this.endAfterBatch = true;
-          } else {
-            const norm = normalizeDeliveredTextForDedupe(
-              stripThinkTagBlocks(String(tc.arguments.content ?? tc.arguments.message ?? '')),
-            );
-            if (norm) {
-              this.sentTexts.push(norm);
-              this.jobReports?.delivered(step);
-            }
-            if (tc.arguments.end_turn === true) {
-              this.endAfterBatch = true;
-            }
           }
         }
       } else if (!NON_SUBSTANTIVE_BOOKKEEPING_TOOLS.has(tc.name)) {
@@ -473,14 +441,10 @@ export class TurnDelivery {
   }
 
   alreadyDelivered(textAccum: string): boolean {
-    if (!this.sentTexts.length && !this.kickoffTexts.length && !this.voiceTranscripts.length) return false;
+    if (!this.sentTexts.length && !this.voiceTranscripts.length) return false;
     const norm = normalizeDeliveredTextForDedupe(textAccum);
     if (!norm) return false;
     if (this.sentTexts.some((s) => s === norm || s.includes(norm))) return true;
-    if (this.kickoffTexts.length) {
-      const kickoffNorm = normalizeReplyTextForRecentDedupe(textAccum);
-      if (kickoffNorm && this.kickoffTexts.some((k) => k === kickoffNorm)) return true;
-    }
     if (!this.voiceTranscripts.length) return false;
     const unwrapped = stripVoiceEchoWrapper(norm);
     if (!unwrapped) return true;

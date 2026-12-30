@@ -1,31 +1,15 @@
 /**
- * Optional JEV-accelerated Frontdesk Triage, 4-Way Running-Turn Interjection,
- * Worker Tool-Domain Narrowing, Persona-Aware Status Formatting, and Exclusive
- * Worker Resource Locks.
+ * Optional JEV-accelerated Voice Screen Intent Triage, Worker Tool-Domain
+ * Narrowing, Exclusive Worker Resource Locks, and Phantom-Dispatch Detection.
  *
  * Design rules:
  * - Every `DecisionProvider` (e.g. JEV) call is 100% OPTIONAL.
- * - Deterministic 0ms heuristics run first.
- * - Optional decision calls enforce a tight fail-safe timeout (`<= 450ms`).
+ * - Optional decision calls enforce a tight fail-safe timeout.
  * - Any missing provider, error, or timeout falls back safely with zero impact.
  */
 
-import type { ProactiveArchetype } from '../proactive.js';
 import type { DecisionProvider } from '../providers/decision.js';
 import type { ToolSpec } from '../providers/types.js';
-import {
-  formatLiveStatusReply,
-  isCancelOrRedirectToolMessage,
-  isStatusCheckMessage,
-  type ActiveTurnSnapshot,
-} from './turn-steer.js';
-
-export type RunningInterjectionKind =
-  | 'STATUS_CHECK'
-  | 'ABORT_AND_PIVOT'
-  | 'APPEND_CONTEXT'
-  | 'UNRELATED_CHAT'
-  | 'NEW_TASK';
 
 export type VoiceScreenIntent =
   | 'FRESH_SCREEN_QA'
@@ -170,90 +154,15 @@ function clampTimeoutMs(timeoutMs?: number): number {
   return Math.max(50, Math.min(2000, Math.floor(timeoutMs)));
 }
 
-export function isUnrelatedChatMessage(text: string): boolean {
+function isVoiceCasualChat(text: string): boolean {
   const s = text.trim();
   if (!s || s.length > 48 || s.includes('\n')) return false;
   if (TASK_REFERENCE_HINT_RE.test(s)) return false;
-  return UNRELATED_CHAT_ZH_RE.test(s) || UNRELATED_CHAT_EN_RE.test(s);
-}
-
-/**
- * Classify a message sent by the user while a turn or background worker is active.
- */
-export async function classifyRunningTurnInterjection(params: {
-  incomingText: string;
-  activeTaskSummary?: string;
-  activeToolName?: string;
-  decisionProvider?: DecisionProvider | null;
-  timeoutMs?: number;
-  signal?: AbortSignal;
-}): Promise<{
-  kind: RunningInterjectionKind;
-  source: 'heuristic' | 'decision' | 'fallback';
-  latencyMs?: number;
-  usage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
-}> {
-  const text = String(params.incomingText ?? '').trim();
-  if (!text) return { kind: 'APPEND_CONTEXT', source: 'fallback' };
-
-  if (isStatusCheckMessage(text)) {
-    return { kind: 'STATUS_CHECK', source: 'heuristic' };
-  }
-  if (isCancelOrRedirectToolMessage(text)) {
-    return { kind: 'ABORT_AND_PIVOT', source: 'heuristic' };
-  }
-  if (isUnrelatedChatMessage(text)) {
-    return { kind: 'UNRELATED_CHAT', source: 'heuristic' };
-  }
-  if (isIndependentNewTaskHeuristic(text)) {
-    return { kind: 'NEW_TASK', source: 'heuristic' };
-  }
-
-  if (!isUsableDecisionProvider(params.decisionProvider)) {
-    return { kind: 'APPEND_CONTEXT', source: 'fallback' };
-  }
-
-  try {
-    const res = await params.decisionProvider.decide({
-      instruction: [
-        'A bot is currently executing a task for the user. Classify the user\'s new message into exactly ONE label:',
-        '- NEW_TASK: asking the bot to look up, inspect, check, or perform a separate/independent task or query about a different topic, bot, tool, or project (e.g., while checking linux.do the user asks "反重力现在在做什么任务" or "顺便查一下天气").',
-        '- APPEND_CONTEXT: adding requirements, clarifying, or modifying instructions for the active task itself.',
-        '- UNRELATED_CHAT: ONLY pure casual chat, greeting, or sharing a brief update that needs NO tools and NO action (e.g. "tts已经好了", "晚安", "谢谢", "对了明天会议是几点来着" when no tool action is requested).',
-        '- STATUS_CHECK: ONLY when directly asking for progress/ETA on the currently running task itself (e.g. "进展如何", "好了吗", "how is it going?", "done yet?"). NEVER choose STATUS_CHECK when the user names a different bot, tool, or entity.',
-        '- ABORT_AND_PIVOT: asking to stop, cancel, skip the current slow step, or switch approach immediately.',
-        'Reply with only the label.',
-      ].join('\n'),
-      input: [
-        params.activeTaskSummary ? `Active task: ${params.activeTaskSummary.slice(0, 400)}` : '',
-        params.activeToolName ? `Active tool: ${params.activeToolName}` : '',
-        `New user message: ${text.slice(0, 600)}`,
-      ]
-        .filter(Boolean)
-        .join('\n'),
-      candidates: ['NEW_TASK', 'APPEND_CONTEXT', 'UNRELATED_CHAT', 'STATUS_CHECK', 'ABORT_AND_PIVOT'],
-      timeoutMs: clampTimeoutMs(params.timeoutMs),
-      signal: params.signal,
-    });
-    const label = res.label;
-    if (
-      label === 'NEW_TASK' ||
-      label === 'STATUS_CHECK' ||
-      label === 'ABORT_AND_PIVOT' ||
-      label === 'APPEND_CONTEXT' ||
-      label === 'UNRELATED_CHAT'
-    ) {
-      return {
-        kind: label,
-        source: 'decision',
-        latencyMs: res.latencyMs,
-        ...(res.usage ? { usage: res.usage } : {}),
-      };
-    }
-  } catch {
-    // Fail-safe fallback to APPEND_CONTEXT
-  }
-  return { kind: 'APPEND_CONTEXT', source: 'fallback' };
+  return (
+    UNRELATED_CHAT_ZH_RE.test(s) ||
+    UNRELATED_CHAT_EN_RE.test(s) ||
+    (s.length <= 32 && VOICE_SIMPLE_CHAT_RE.test(s))
+  );
 }
 
 function raceWithDeadline<T>(
@@ -325,10 +234,7 @@ export async function classifyVoiceScreenIntent(params: {
   if (VOICE_SCREEN_QA_RE.test(text)) {
     return { intent: 'FRESH_SCREEN_QA', source: 'heuristic' };
   }
-  if (
-    isUnrelatedChatMessage(text) ||
-    (text.length <= 32 && !text.includes('\n') && !TASK_REFERENCE_HINT_RE.test(text) && VOICE_SIMPLE_CHAT_RE.test(text))
-  ) {
+  if (isVoiceCasualChat(text)) {
     return { intent: 'NO_SCREEN', source: 'heuristic' };
   }
 
@@ -478,85 +384,6 @@ export function filterToolsForWorkerDomain(tools: ToolSpec[], domain: WorkerTool
   return hasDomainTool ? filtered : tools;
 }
 
-export interface RunningWorkerStatusSummary {
-  elapsedMs: number;
-  // Older callers may supply diagnostics. The public formatter ignores them.
-  id?: string;
-  title?: string;
-  lastActivity?: string;
-}
-
-/**
- * Format live status concisely in the Bot's persona voice, reporting both
- * main-thread active tool and any running background workers.
- */
-export function formatPersonaStatusReply(params: {
-  snapshot: ActiveTurnSnapshot | null;
-  runningWorkers: RunningWorkerStatusSummary[];
-  incomingText: string;
-  archetype?: ProactiveArchetype;
-}): string {
-  const isZh = /[\u4e00-\u9fff]/.test(params.incomingText);
-  const archetype = params.archetype ?? 'executive';
-  const snap = params.snapshot;
-  const workers = params.runningWorkers ?? [];
-
-  if (!snap && workers.length === 0) {
-    if (isZh) {
-      if (archetype === 'companion') return '这边刚空下来啦，没有卡在后台的任务，随时跟我说～';
-      if (archetype === 'coach') return '当前没有在跑的耗时任务，我们直接往下走吧。';
-      return '当前没有正在执行的耗时步骤，马上为你处理。';
-    }
-    if (archetype === 'companion') return "All clear right now — nothing running in the background. What's next?";
-    return 'No active long-running step right now — handling your message shortly.';
-  }
-
-  const lines: string[] = [];
-  if (snap) lines.push(formatLiveStatusReply(snap, params.incomingText));
-  if (workers.length > 0) {
-    // Titles and last activities can include full prompts, commands or private IDs.
-    const longest = workers.reduce((ms, worker) => Math.max(ms, worker.elapsedMs), 0);
-    const sec = Math.max(1, Math.round(longest / 1000));
-    const count = workers.length;
-    lines.push(
-      isZh
-        ? `正在后台处理 ${count} 项任务，${count > 1 ? '最长' : ''}已用 ${sec} 秒。`
-        : count === 1
-          ? `One task is running in the background (${sec}s elapsed).`
-          : `${count} tasks are running in the background (longest running ${sec}s).`,
-    );
-  }
-  const detail = lines.join('\n');
-  if (isZh) {
-    switch (archetype) {
-      case 'companion':
-        return `在忙着呢，给你汇报一下～\n${detail}`;
-      case 'coach':
-        return `进度同步一下，正在推进中：\n${detail}`;
-      case 'researcher':
-        return `当前进度：\n${detail}\n弄完马上整理发你。`;
-      case 'concise':
-        return `${detail}`;
-      case 'executive':
-      default:
-        return `正在处理中：\n${detail}\n好了马上发你。`;
-    }
-  }
-  switch (archetype) {
-    case 'companion':
-      return `Still on it! Here's where things stand:\n${detail}`;
-    case 'coach':
-      return `Quick progress check:\n${detail}`;
-    case 'researcher':
-      return `Current progress:\n${detail}\nI'll share the findings once finished.`;
-    case 'concise':
-      return `${detail}`;
-    case 'executive':
-    default:
-      return `In progress:\n${detail}\nI'll report back as soon as it's done.`;
-  }
-}
-
 /**
  * Exclusive in-memory resource lock for shared worker resources such as
  * `desktop-gui` or `workspace:<root>`. Read-only and git-worktree workers
@@ -595,27 +422,6 @@ export class WorkerResourceLock {
   getHolder(resourceKey: string): string | undefined {
     return this.holders.get(resourceKey);
   }
-}
-
-const NEW_TASK_ZH_RE =
-  /^(?:另外|顺便|顺带|同时|与此同时|对了|顺手|别忘了)[，,、\s]*(?:帮我|请|去|再|查|看|搜|统计|写|跑|检查|问|测|查一下|看一下|搜一下|找一下|拉一下|查查|看看|算一下)/;
-const NEW_TASK_EN_RE =
-  /^(?:also|by the way|btw|meanwhile|separately|in parallel)[,\s]+(?:can you |could you |please )?(?:check|look up|search|inspect|find|run|count|fetch|summarize|investigate|test|query|list)\b/i;
-const MODIFY_ACTIVE_TASK_RE =
-  /(?:改成|换成|修改成|改一下刚才|不对|不是这个|漏了|少了个|加上这个|别用|不要用|取消刚才|先停|停一下|\b(?:instead|change that|modify that|wrong one|not that|add this to it)\b)/i;
-
-/**
- * Conservative 0ms heuristic for obvious independent new tasks sent while the main turn
- * is busy, used when no `decisionGate` model is configured.
- */
-export function isIndependentNewTaskHeuristic(incomingText: string): boolean {
-  const s = String(incomingText ?? '').trim();
-  if (s.length < 6 || s.length > 500) return false;
-  if (isStatusCheckMessage(s) || isCancelOrRedirectToolMessage(s) || isUnrelatedChatMessage(s)) {
-    return false;
-  }
-  if (MODIFY_ACTIVE_TASK_RE.test(s)) return false;
-  return NEW_TASK_ZH_RE.test(s) || NEW_TASK_EN_RE.test(s);
 }
 
 const PHANTOM_DISPATCH_ZH_RE =

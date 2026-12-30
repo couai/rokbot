@@ -31,4 +31,6 @@ export interface TurnOptions {
   /** In a group: the members this turn is for, instead of those its prompt mentions. */
   groupSpeakerIds?: string[];
   groupRelay?: GroupRelay;
+  /** Mutable outcome populated by `runBotLoop` so turn settlement knows whether every executed tool was read-only. */
+  turnOutcome?: { allToolsReadOnly: boolean };
 }

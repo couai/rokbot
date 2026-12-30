@@ -27,16 +27,18 @@ class NotificationChannelsDedupeTest {
         assertNotNull(nm)
         nm!!
 
-        // Pre-seed legacy/stale duplicate channels mirroring the user's screenshot
+        // Pre-seed legacy/stale duplicate channels (including v2) mirroring upgraded devices
         val staleIds = listOf(
             "messages",
             "messages_v2_ping_1_open_blip",
             "messages_v2_ping_2_tick",
             "messages_v2_ping_3_double_tick",
             "messages_v2_silent",
+            "messages_v3_ping_1_open_blip",
             "attention_v2_ping_1_open_blip",
             "attention_v2_ping_4_chime_a",
             "attention_v2_silent",
+            "attention_v3_ping_1_open_blip",
             "voice_call"
         )
         for (id in staleIds) {
@@ -58,8 +60,8 @@ class NotificationChannelsDedupeTest {
         val messageChannels = ids.filter { it == "messages" || it.startsWith("messages_") }
         val attentionChannels = ids.filter { it == "attention" || it.startsWith("attention_") }
 
-        assertEquals(listOf("messages_v2_ping_5_chime_b"), messageChannels)
-        assertEquals(listOf("attention_v2_ping_5_chime_b"), attentionChannels)
+        assertEquals(listOf("messages_v3_ping_5_chime_b"), messageChannels)
+        assertEquals(listOf("attention_v3_ping_5_chime_b"), attentionChannels)
         assertTrue(ids.contains(NotificationService.CHANNEL_CONNECTION))
         assertTrue(ids.contains(NotificationService.CHANNEL_VOICE_CALL))
         assertTrue(ids.contains(NotificationService.CHANNEL_INCOMING_CALL))
@@ -92,11 +94,11 @@ class NotificationChannelsDedupeTest {
         Storage.setStringPref(context, "play_notification_sound", "0")
         NotificationService.createChannels(context)
         assertEquals(
-            listOf("messages_v2_silent"),
+            listOf("messages_v3_silent"),
             nm.notificationChannels.map { it.id }.filter { it == "messages" || it.startsWith("messages_") }
         )
         assertEquals(
-            listOf("attention_v2_silent"),
+            listOf("attention_v3_silent"),
             nm.notificationChannels.map { it.id }.filter { it == "attention" || it.startsWith("attention_") }
         )
 
@@ -114,11 +116,11 @@ class NotificationChannelsDedupeTest {
             NotificationService.createChannels(context)
 
             assertEquals(
-                listOf("messages_v2_custom_2"),
+                listOf("messages_v3_custom_2"),
                 nm.notificationChannels.map { it.id }.filter { it == "messages" || it.startsWith("messages_") }
             )
             assertEquals(
-                listOf("attention_v2_custom_2"),
+                listOf("attention_v3_custom_2"),
                 nm.notificationChannels.map { it.id }.filter { it == "attention" || it.startsWith("attention_") }
             )
         } finally {

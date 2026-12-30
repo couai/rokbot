@@ -7,9 +7,6 @@ import { DEFAULT_TIMEOUT_MS } from '../src/box/host-local-box.js';
 import { detectHostSecretScanCommand } from '../src/box/os-sandbox.js';
 import {
   ExplorationBudgetTracker,
-  formatLiveStatusReply,
-  isCancelOrRedirectToolMessage,
-  isStatusCheckMessage,
   summarizeToolDetail,
 } from '../src/kernel/engine/index.js';
 import { KERNEL_TOOL_SPECS } from '../src/kernel/tools.js';
@@ -247,22 +244,28 @@ describe('turn responsiveness, SendVoiceNote summary delivery, convergence guard
     expect(barePrefixEcho).toBe(false);
   });
 
-  it('replies instantly to mid-turn status checks and immediately cancels hanging box_exec on stop/redirect', async () => {
+  it('promotes hanging box_exec to background on user interjection and delivers natural LLM replies without canned status templates', async () => {
+    process.env.ROKBOT_AUTO_BG_PROMOTE_ON_INTERJECT_MS = '120';
     let call = 0;
-    let sawCancelResult = false;
     const mock = await createMockOpenAi((body) => {
       call += 1;
+      const serialized = JSON.stringify(body.messages);
       if (call === 1) {
-        return { toolCalls: [{ id: 'exec-hang', name: 'box_exec', arguments: { command: 'sleep 30', timeoutMs: 25_000 } }] };
+        return { toolCalls: [{ id: 'exec-hang', name: 'box_exec', arguments: { command: 'sleep 5 && echo BG_OK', timeoutMs: 25_000 } }] };
       }
-      const toolMsgs = (body.messages as Array<{ role: string; content?: string }>).filter((m) => m.role === 'tool');
-      sawCancelResult = toolMsgs.some((m) => String(m.content ?? '').includes('cancelledByUserSteer'));
-      return { text: '已停止扫描并改为直接测试。' };
+      if (serialized.includes('现在到哪一步了')) {
+        return { text: '命令还在后台跑，我帮你盯着。' };
+      }
+      return { text: '已收到后台结果。' };
     });
-    cleanups.push(mock.close);
+    cleanups.push(async () => {
+      delete process.env.ROKBOT_AUTO_BG_PROMOTE_ON_INTERJECT_MS;
+      await mock.close();
+    });
 
     const { server, dir, userId } = await bootServer(mock.url);
     cleanups.push(async () => {
+      server.kernel.backgroundJobs.shutdownAll();
       await server.stop();
       fs.rmSync(dir, { recursive: true, force: true });
     });
@@ -272,96 +275,31 @@ describe('turn responsiveness, SendVoiceNote summary delivery, convergence guard
     const startedAt = Date.now();
     const turnPromise = server.kernel.executeTurn('main', userId, '帮我查一下延迟');
 
-    // Wait until box_exec is registered as the active tool
     for (let i = 0; i < 40; i++) {
       if (server.kernel.turnSteer.getTurnSnapshot('main')?.activeTool?.toolName === 'box_exec') break;
       await new Promise((r) => setTimeout(r, 50));
     }
     expect(server.kernel.turnSteer.getTurnSnapshot('main')?.activeTool?.toolName).toBe('box_exec');
 
-    // 1. Instant non-blocking status reply (zero LLM call, does NOT cancel sleep)
     server.kernel.sendPrompt({ agentId: 'main', userId, prompt: '现在到哪一步了？', clientNonce: 'nonce-status-1' });
-    const afterStatus = server.db.getTranscriptTail('main', undefined, 30).entries;
-    const statusMsgs = afterStatus.filter((e) => e.kind === 'send-message' && e.id.startsWith('status-'));
-    expect(statusMsgs).toHaveLength(1);
-    expect(statusMsgs[0]).toMatchObject({ message: { content: expect.stringContaining('正在执行命令') } });
-    expect(JSON.stringify(statusMsgs[0])).not.toMatch(/box_exec|sleep 30|exec-hang/);
-    expect(call).toBe(1);
-    expect(server.kernel.turnSteer.getTurnSnapshot('main')?.activeTool?.toolName).toBe('box_exec');
-
-    // 2. Explicit stop/redirect immediately interrupts the hanging sleep 30
-    server.kernel.sendPrompt({ agentId: 'main', userId, prompt: '停，换方式', clientNonce: 'nonce-stop-1' });
+    await server.kernel.drainAgent('main');
     await turnPromise;
-    expect(Date.now() - startedAt).toBeLessThan(5_000);
-    expect(sawCancelResult).toBe(true);
+    expect(Date.now() - startedAt).toBeLessThan(4_000);
 
     const finalEntries = server.db.getTranscriptTail('main', undefined, 40).entries;
+    expect(finalEntries.filter((e) => e.id.startsWith('status-'))).toHaveLength(0);
     expect(
       finalEntries.some(
         (e) =>
           e.kind === 'send-message' &&
-          String((e as { message?: { content?: string } }).message?.content ?? '').includes('已停止扫描并改为直接测试'),
+          String((e as { message?: { content?: string } }).message?.content ?? '').includes('命令还在后台跑'),
       ),
     ).toBe(true);
+    expect(server.kernel.backgroundJobs.listJobs('main').some((j) => j.status === 'running')).toBe(true);
   });
 
-  it('recognizes short progress checks in both languages without swallowing tasks or redirects', () => {
-    for (const prompt of [
-      '现在到哪一步了？', '目前进展如何', '做到哪了', '跑得怎么样', '做到第几步了？', '请问，现在进行到哪一步了？', '进度怎么样？',
-      'how far along', 'How far along are you?', 'what step are you on', 'Status update, please.', 'Any updates?',
-    ]) expect(isStatusCheckMessage(prompt), prompt).toBe(true);
-    for (const prompt of [
-      '现在到哪一步了？顺便修改超时', '停止执行', '停一下，改成查进度', '帮我查一下小王的进度', '测试新的进度条',
-      'status update for task B', 'update the status page', 'stop and send a status update', 'how far along is the build?',
-      'what step are you on?\nCancel that', 'status update and run tests',
-    ]) expect(isStatusCheckMessage(prompt), prompt).toBe(false);
-  });
-
-  it.each([
-    ['box_read_file', '正在读取文件', 'Reading file'],
-    ['box_apply_patch', '正在修改代码', 'Editing file'],
-    ['box_browser_open', '正在操作浏览器', 'Using browser'],
-    ['unknown_private_tool', '正在执行操作', 'Running action'],
-  ])('uses fixed public vocabulary for %s despite untrusted activity metadata', (toolName, zh, en) => {
-    const snapshot = {
-      stepIndex: 2,
-      turnElapsedMs: 10_000,
-      activeTool: {
-        toolName, toolCallId: 'tc-112233', label: 'box_exec · run SECRET', detail: 'cat /private/data.csv',
-        startedAtMs: 0, elapsedMs: 8_000, stepIndex: 2,
-      },
-    };
-    for (const [prompt, label] of [['目前进展如何', zh], ['what step are you on?', en]] as const) {
-      const status = formatLiveStatusReply(snapshot, prompt);
-      expect(status).toContain(label);
-      expect(status).not.toContain(toolName);
-      expect(status).not.toMatch(/112233|box_exec|SECRET|private|data.csv/);
-    }
-  });
-
-  it('classifies status/cancel phrases, triggers ExplorationBudgetTracker reminders, and blocks credential-scanning commands', () => {
-    expect(isStatusCheckMessage('进展如何')).toBe(true);
-    expect(isStatusCheckMessage('status?')).toBe(true);
-    expect(isStatusCheckMessage('帮我检查一下进展如何并顺便改一下脚本里的日志输出格式和超时时间配置')).toBe(false);
-
-    expect(isCancelOrRedirectToolMessage('停')).toBe(true);
-    expect(isCancelOrRedirectToolMessage('别扫了，直接测')).toBe(true);
-    expect(isCancelOrRedirectToolMessage('stop searching')).toBe(true);
-    expect(isCancelOrRedirectToolMessage('帮我写一篇关于停止内耗的短文')).toBe(false);
-
+  it('scrubs secrets in summarizeToolDetail, triggers ExplorationBudgetTracker reminders, and blocks credential-scanning commands', () => {
     expect(summarizeToolDetail('box_exec', { command: 'curl -H "Authorization: Bearer sk-1234567890abcdef" https://x' })).not.toContain('sk-1234567890');
-    const formatted = formatLiveStatusReply(
-      {
-        stepIndex: 12,
-        turnElapsedMs: 45_000,
-        activeTool: { toolCallId: 't1', toolName: 'box_exec', detail: 'ssh mbp ...', startedAtMs: 0, elapsedMs: 25_000, stepIndex: 12 },
-      },
-      '进展如何',
-    );
-    expect(formatted).toContain('第 12 步');
-    expect(formatted).toContain('正在执行命令');
-    expect(formatted).not.toMatch(/box_exec|ssh|mbp|换方式/);
-    expect(formatted).toContain('25 秒');
 
     // ExplorationBudgetTracker
     const tracker = new ExplorationBudgetTracker();

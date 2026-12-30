@@ -149,6 +149,22 @@ export const HEAVY_ORCHESTRATION_TOOLS: ReadonlySet<string> = new Set([
  */
 export const SPILL_ON_DEMAND_TOOLS: ReadonlySet<string> = new Set();
 
+export const MANAGED_SHELL_JOB_TOOLS: ReadonlySet<string> = new Set([
+  'ReadBackgroundJob',
+  'StopBackgroundJob',
+]);
+
+export const WORKER_CONTROL_TOOLS: ReadonlySet<string> = new Set([
+  'CheckWorkerStatus',
+  'MessageWorker',
+  'CancelWorker',
+]);
+
+export const MANAGED_SHELL_CONTROL_TOOLS: ReadonlySet<string> = new Set([
+  ...MANAGED_SHELL_JOB_TOOLS,
+  ...WORKER_CONTROL_TOOLS,
+]);
+
 /**
  * Utility tools that stay deferred until needed via ToolSearch or explicit activation.
  */
@@ -261,7 +277,12 @@ export function partitionDeferredTools(
         (aboveThreshold && (GROUP_TOOLS.test(tool.name) || DIRECT_CHAT_ON_DEMAND.has(tool.name)))
       ))
     );
-    if ((offerJobReader && tool.name === 'ReadBackgroundJob' && builtin(tool)) ||
+    const autoActivateControlTool =
+      offerJobReader &&
+      builtin(tool) &&
+      (MANAGED_SHELL_JOB_TOOLS.has(tool.name) ||
+        (opts.isGroup !== true && WORKER_CONTROL_TOOLS.has(tool.name)));
+    if (autoActivateControlTool ||
         (!onDemand && !isAlwaysDeferred(tool.name) && (!aboveThreshold || CORE_ALWAYS_ON_TOOLS.has(tool.name)))) {
       activeTools.push(tool);
     } else if (activatedNames.has(tool.name)) {

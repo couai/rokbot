@@ -84,6 +84,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
     tools: [
       {
         name: 'plugin_coding_workbench_status',
+        readOnlyHint: true,
         description: 'Inspect connected Coding Workbench desktop status, Codex/Claude availability, runningCount, and waitingCount.',
         parameters: {
           type: 'object',
@@ -94,11 +95,13 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_coding_workbench_list_machines',
+        readOnlyHint: true,
         description: 'List all connected Coding Workbench desktop machines reachable over reverse tunnel.',
         parameters: { type: 'object', properties: {} },
       },
       {
         name: 'plugin_coding_workbench_projects',
+        readOnlyHint: true,
         description: 'List all Coding Workbench projects with IDs, names, paths, and branches.',
         parameters: {
           type: 'object',
@@ -109,6 +112,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_coding_workbench_threads',
+        readOnlyHint: true,
         description: 'List Coding Workbench threads filtered by projectId or status (all/running/waiting/completed/failed/idle).',
         parameters: {
           type: 'object',
@@ -122,6 +126,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_coding_workbench_read_thread',
+        readOnlyHint: true,
         description: 'Read a Coding Workbench thread detail including recent items, pending approvals/questions, and clickable URL.',
         parameters: {
           type: 'object',
@@ -135,6 +140,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_coding_workbench_start_task',
+        readOnlyHint: false,
         description: 'Create a new Coding Workbench thread and immediately send the initial coding prompt (supports optional images and notifyOnDone=true).',
         parameters: {
           type: 'object',
@@ -166,6 +172,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_coding_workbench_send_message',
+        readOnlyHint: false,
         description: 'Send a follow-up prompt and/or images to an existing Coding Workbench thread. Supports notifyOnDone=true.',
         parameters: {
           type: 'object',
@@ -189,6 +196,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_coding_workbench_cancel_task',
+        readOnlyHint: false,
         description: 'Interrupt a running Coding Workbench thread turn.',
         parameters: {
           type: 'object',
@@ -201,6 +209,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_coding_workbench_respond_approval',
+        readOnlyHint: false,
         description: 'Approve/decline a pending command/file/permissions approval or answer a user_input question in Coding Workbench.',
         parameters: {
           type: 'object',
@@ -215,6 +224,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_coding_workbench_get_diff',
+        readOnlyHint: true,
         description: 'Inspect uncommitted Git diff summary (staged, unstaged, untracked) for a Coding Workbench thread.',
         parameters: {
           type: 'object',
@@ -227,6 +237,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_coding_workbench_watch',
+        readOnlyHint: false,
         description: 'Register a watch/trigger rule that wakes a Bot or notifies when Coding Workbench threads finish (task_done) or wait for approval (waiting_for_user).',
         parameters: {
           type: 'object',
@@ -247,6 +258,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_coding_workbench_triggers',
+        readOnlyHint: false,
         description: 'Manage Coding Workbench Bot reminder triggers: list, delete, toggle, test, history, or list_bots.',
         parameters: {
           type: 'object',
@@ -499,16 +511,19 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
     tools: [
       {
         name: 'plugin_agy_remote_status',
+        readOnlyHint: true,
         description: 'Inspect local Antigravity Remote (agy-remote) hub status, runningTasks, waitingTasks, recentTasks, Mac anti-sleep state, and discovered local LAN ports.',
         parameters: { type: 'object', properties: {} },
       },
       {
         name: 'plugin_agy_remote_projects',
+        readOnlyHint: true,
         description: 'List all Antigravity projects with IDs, names, workspace folders, default branches, and clickable /plugins/agy-remote/?project=<id> URLs.',
         parameters: { type: 'object', properties: {} },
       },
       {
         name: 'plugin_agy_remote_conversations',
+        readOnlyHint: true,
         description: 'List, filter, or search Antigravity conversations/tasks with real titles, run states, waiting flags, project names, and clickable links.',
         parameters: {
           type: 'object',
@@ -524,6 +539,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_agy_remote_read_conversation',
+        readOnlyHint: true,
         description: 'Read an Antigravity conversation detail: metadata, latestReply excerpt, recent messages/tool steps, and pendingInteractions.',
         parameters: {
           type: 'object',
@@ -538,6 +554,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_agy_remote_start_task',
+        readOnlyHint: false,
         description: 'Create and start a new Antigravity task/conversation inside a project. Supports optional images (local/attachment/workspace image file paths) and notifyOnDone=true to register a one-shot Bot reminder when it completes or waits.',
         parameters: {
           type: 'object',
@@ -563,6 +580,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_agy_remote_send_message',
+        readOnlyHint: false,
         description: 'Send a follow-up prompt and/or images to an existing Antigravity conversation. Supports optional images (local/attachment/workspace image file paths) and notifyOnDone=true to wake a RokBot Bot when finished.',
         parameters: {
           type: 'object',
@@ -585,6 +603,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_agy_remote_cancel_task',
+        readOnlyHint: false,
         description: 'Cancel or force-stop a running Antigravity conversation.',
         parameters: {
           type: 'object',
@@ -598,6 +617,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_agy_remote_respond_interaction',
+        readOnlyHint: false,
         description: 'Approve/deny a pending permission request or answer a waiting ask_question prompt in an Antigravity conversation.',
         parameters: {
           type: 'object',
@@ -617,6 +637,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_agy_remote_update_conversation',
+        readOnlyHint: false,
         description: 'Rename, pin, star, archive/unarchive, or update tags on an Antigravity conversation.',
         parameters: {
           type: 'object',
@@ -633,6 +654,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_agy_remote_watch',
+        readOnlyHint: false,
         description: 'Register a watch/trigger rule that wakes a RokBot Bot (defaults to calling Bot) or notifies when Antigravity tasks complete (task_done) or wait for user input (waiting_for_user).',
         parameters: {
           type: 'object',
@@ -654,6 +676,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_agy_remote_triggers',
+        readOnlyHint: false,
         description: 'Manage AGY Remote Bot reminder triggers: list, delete, toggle, test, history, or list_bots.',
         parameters: {
           type: 'object',
@@ -668,6 +691,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_agy_remote_plugin_control',
+        readOnlyHint: false,
         description: 'Control the AGY Remote plugin directly from chat: caffeinate, get_config, update_config, or test_push.',
         parameters: {
           type: 'object',
@@ -687,6 +711,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_agy_remote_caffeinate',
+        readOnlyHint: false,
         description: 'Toggle or set Mac anti-sleep (caffeinate) via the local agy-remote proxy.',
         parameters: {
           type: 'object',
@@ -697,11 +722,13 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_agy_remote_list_machines',
+        readOnlyHint: true,
         description: 'List all discovered Antigravity Remote machines across Tailcat P2P, reverse tunnels, and local hub.',
         parameters: { type: 'object', properties: {} },
       },
       {
         name: 'plugin_agy_remote_list_ports',
+        readOnlyHint: true,
         description: 'List auto-discovered local development server ports reachable via Antigravity Remote proxy.',
         parameters: {
           type: 'object',
@@ -712,6 +739,7 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
       },
       {
         name: 'plugin_agy_remote_handoff',
+        readOnlyHint: false,
         description: 'Generate a deep link and handoff payload to send a task prompt to Antigravity Remote.',
         parameters: {
           type: 'object',

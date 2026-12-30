@@ -51,7 +51,8 @@ data class SpeedtestReport(
     val rttMs: Long,
     val downloadMbps: Double?,
     val uploadMbps: Double?,
-    val error: String? = null
+    val error: String? = null,
+    val route: String? = null
 )
 
 data class TailcatDiagnosticSnapshot(
@@ -301,6 +302,41 @@ internal fun resolveEffectiveRouteLabel(
         routeLabel.isNotBlank() -> routeLabel
         else -> "direct"
     }
+}
+
+internal fun resolveDiagnosticsTarget(
+    preferTailcatRoute: Boolean,
+    tailcatEnabled: Boolean,
+    fallbackDirect: String?,
+    resolvedGatewayUrl: String?,
+    liveRouteDescriptor: String,
+    homeRouteLabel: String?,
+    isTailcatFallbackActive: Boolean,
+    recoveredTailcatUrl: String?,
+    allowFallbackOnTailcatUnreachable: Boolean
+): Pair<String?, String> {
+    if (!preferTailcatRoute && !fallbackDirect.isNullOrBlank()) {
+        val cleanRoute = homeRouteLabel?.takeUnless { it.startsWith("tailcat") || it == "fallback" } ?: "direct"
+        return fallbackDirect to cleanRoute
+    }
+    if (tailcatEnabled && preferTailcatRoute) {
+        if (!recoveredTailcatUrl.isNullOrBlank()) {
+            return recoveredTailcatUrl to (liveRouteDescriptor.takeIf { it != "direct" } ?: "tailcat-connecting")
+        }
+        if (isTailcatFallbackActive) {
+            if (allowFallbackOnTailcatUnreachable && !fallbackDirect.isNullOrBlank()) {
+                return fallbackDirect to "fallback"
+            }
+            return null to "tailcat"
+        }
+        return resolvedGatewayUrl to (liveRouteDescriptor.takeIf { it != "direct" } ?: "tailcat")
+    }
+    val hint = if (liveRouteDescriptor != "direct") {
+        liveRouteDescriptor
+    } else {
+        homeRouteLabel?.takeUnless { it.startsWith("tailcat") } ?: "direct"
+    }
+    return resolvedGatewayUrl to hint
 }
 
 private fun roundMbps(bytes: Long, elapsedMs: Long): Double {
@@ -627,20 +663,24 @@ object MobileNetworkDiagnosticsRunner {
     suspend fun runSpeedtest(
         baseClient: OkHttpClient,
         effectiveUrl: String?,
-        token: String?
+        token: String?,
+        routeLabel: String? = null,
+        tailcat: TailcatDiagnosticSnapshot? = null
     ): SpeedtestReport = withContext(Dispatchers.IO) {
         val base = effectiveUrl?.trim()?.trimEnd('/')
+        val resolvedRoute = routeLabel?.let { resolveEffectiveRouteLabel(base, it, tailcat) }
         if (base.isNullOrBlank()) {
             return@withContext SpeedtestReport(
                 ok = false,
                 rttMs = 0L,
                 downloadMbps = null,
                 uploadMbps = null,
-                error = "No reachable Host URL"
+                error = "No reachable Host URL",
+                route = resolvedRoute
             )
         }
         val pingClient = diagClient(baseClient, timeoutSec = 4L)
-        val xferClient = diagClient(baseClient, timeoutSec = 8L)
+        val xferClient = diagClient(baseClient, timeoutSec = 15L)
 
         // Ping median (3 samples)
         val samples = mutableListOf<Long>()
@@ -680,7 +720,8 @@ object MobileNetworkDiagnosticsRunner {
                 rttMs = 0L,
                 downloadMbps = null,
                 uploadMbps = null,
-                error = lastError ?: "Ping failed"
+                error = lastError ?: "Ping failed",
+                route = resolvedRoute
             )
         }
         val sorted = samples.sorted()
@@ -744,7 +785,8 @@ object MobileNetworkDiagnosticsRunner {
             rttMs = medianRtt,
             downloadMbps = downloadMbps,
             uploadMbps = uploadMbps,
-            error = null
+            error = null,
+            route = resolvedRoute
         )
     }
 
@@ -913,6 +955,7 @@ object MobileNetworkDiagnosticsRunner {
         speedtest?.let { st ->
             sb.appendLine()
             sb.appendLine("[Speedtest]")
+            st.route?.takeIf { it.isNotBlank() }?.let { sb.appendLine("- Route: $it") }
             if (st.ok) {
                 sb.appendLine("- Ping: ${st.rttMs} ms")
                 sb.appendLine("- Download: ${st.downloadMbps?.let { "$it Mbps" } ?: "—"}")

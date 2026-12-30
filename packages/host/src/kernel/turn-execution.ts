@@ -2,8 +2,9 @@ import type { TolerantTranscriptEntry } from '@rokbot/protocol';
 import type { EventBus } from '../events/bus.js';
 import type { PushDispatcher } from '../notifications/push.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
+import { isVisibleBotChatEntry, safeJsonParse } from '../storage/db-helpers.js';
 import { uuid } from '../util/ids.js';
-import type { ChatHistory } from './chat-history.js';
+import { settlePendingDeferredToolCommit, type ChatHistory } from './chat-history.js';
 import { autoCompactionThreshold, type AutoCompactionController } from './compaction.js';
 import type { ContextObservations } from './context-observations.js';
 import { formatUserFacingTurnError, type MemoryExtractionController } from './engine/index.js';
@@ -12,6 +13,7 @@ import type { Usage } from './providers/types.js';
 import type { ModelRouter } from './router.js';
 import type { SummaryStreams } from './summary-streams.js';
 import type { ToolResultPublisher } from './tool-results.js';
+import { isKickoffEntry } from './transcript-filter.js';
 import type { PendingWorkLedger } from './turn-continuity.js';
 import type { TurnGeneration, TurnLifecycle } from './turn-lifecycle.js';
 import type { TurnOptions } from './turn-options.js';
@@ -104,7 +106,12 @@ export async function runTurn(
     timestampMs: turnStart,
   });
   const turnStartSeq = typeof startedEntry.seq === 'number' ? startedEntry.seq : 0;
-  const turnRunOpts = turnStartSeq > 0 ? { ...effectiveTurnOpts, turnStartSeq } : effectiveTurnOpts;
+  const turnOutcome = { allToolsReadOnly: false };
+  const turnRunOpts: TurnOptions = {
+    ...effectiveTurnOpts,
+    ...(turnStartSeq > 0 ? { turnStartSeq } : {}),
+    turnOutcome,
+  };
   deps.bus.publish(
     'transcript',
     { type: 'appended', agentId, entry: startedEntry },
@@ -192,6 +199,82 @@ export async function runTurn(
   // A fresh conversation or rollback can have removed the entire interrupted turn.
   if (turn.signal.aborted && !deps.results.hasActiveEntry(agentId, `ts-${turnId}`)) return;
 
+  const latestVisibleBotTs = deps.db.getLatestVisibleBotEntryTimestampMsAfterSeq(agentId, turnStartSeq);
+  const latestTurnReply = deps.db.getLatestVisibleBotReplyAfterSeq(agentId, turnStartSeq);
+  let shouldExcludeSilentAutomation = false;
+  if (
+    turnOpts?.role === 'automation' &&
+    Boolean(turnOpts?.hiddenPrompt) &&
+    !agent.isGroup &&
+    status === 'completed' &&
+    turnOutcome.allToolsReadOnly === true &&
+    deps.db.db?.open
+  ) {
+    const turnRows = deps.db.db
+      .prepare(
+        `SELECT id, kind, request_id, payload_json FROM transcript_entries
+         WHERE agent_id = ? AND seq > ? AND branched = 0`,
+      )
+      .all(agentId, turnStartSeq) as Array<{
+        id: string;
+        kind: string;
+        request_id: string | null;
+        payload_json: string;
+      }>;
+    const automationRunId = turnOpts?.automationRun?.runId;
+    const turnEntryIds = new Set<string>();
+    let hasDisqualifyingEntry = false;
+    for (const row of turnRows) {
+      const belongsToTurn =
+        row.request_id === requestId ||
+        (Boolean(automationRunId) && row.payload_json.includes(automationRunId!));
+      if (belongsToTurn) turnEntryIds.add(row.id);
+      if (
+        row.kind === 'render-card' ||
+        row.kind === 'voice-call' ||
+        row.kind === 'voice-call-receipt' ||
+        row.kind === 'approval' ||
+        row.kind === 'form' ||
+        row.kind === 'agent-message'
+      ) {
+        if (belongsToTurn || !row.request_id) {
+          hasDisqualifyingEntry = true;
+          break;
+        }
+      } else if (row.kind === 'send-message' && !row.id.startsWith('kickoff-')) {
+        if (belongsToTurn || !row.request_id) {
+          hasDisqualifyingEntry = true;
+          break;
+        }
+      } else if (belongsToTurn && (row.kind === 'message' || row.kind === 'user-attachment')) {
+        hasDisqualifyingEntry = true;
+        break;
+      } else {
+        const parsed = safeJsonParse<TolerantTranscriptEntry | null>(row.payload_json, null);
+        if (parsed && isVisibleBotChatEntry(parsed) && !isKickoffEntry(parsed)) {
+          hasDisqualifyingEntry = true;
+          break;
+        }
+      }
+    }
+    if (!hasDisqualifyingEntry && turnEntryIds.size > 0) {
+      const pendingApprovals = deps.db.db
+        .prepare(`SELECT entry_id FROM approvals WHERE agent_id = ? AND status = 'pending'`)
+        .all(agentId) as Array<{ entry_id: string }>;
+      if (pendingApprovals.some((p) => turnEntryIds.has(p.entry_id))) {
+        hasDisqualifyingEntry = true;
+      }
+    }
+    if (!hasDisqualifyingEntry && automationRunId) {
+      const runApproval = deps.db.db
+        .prepare(`SELECT id FROM approvals WHERE agent_id = ? AND status = 'pending' AND entry_id = ? LIMIT 1`)
+        .get(agentId, automationRunId);
+      if (runApproval) hasDisqualifyingEntry = true;
+    }
+    shouldExcludeSilentAutomation = !hasDisqualifyingEntry;
+  }
+  settlePendingDeferredToolCommit(turnOutcome, shouldExcludeSilentAutomation);
+
   const endMs = Date.now();
   let endedEntry: TolerantTranscriptEntry;
   try {
@@ -201,6 +284,7 @@ export async function runTurn(
       turnId,
       requestId,
       status,
+      ...(shouldExcludeSilentAutomation ? { contextExcluded: true } : {}),
       steeredEntryIds: [...turn.steeredEntryIds],
       ...(turnOpts?.targetUserSeq ? { targetUserSeq: turnOpts.targetUserSeq } : {}),
       ...(errorMsg ? { error: errorMsg } : {}),
@@ -213,7 +297,7 @@ export async function runTurn(
         total: totalUsage.input + totalUsage.output,
       },
       timestampMs: endMs,
-    });
+    } as TolerantTranscriptEntry);
   } catch (endErr) {
     if (deps.isAgentGoneForeignKeyError(endErr) && !deps.db.getAgentRecord(agentId)) {
       return;
@@ -230,8 +314,6 @@ export async function runTurn(
   const activeForegroundView = Boolean(
     latest && latest.isActive && deps.bus.hasForegroundClient(latest.ownerUserId),
   );
-  const latestVisibleBotTs = deps.db.getLatestVisibleBotEntryTimestampMsAfterSeq(agentId, turnStartSeq);
-  const latestTurnReply = deps.db.getLatestVisibleBotReplyAfterSeq(agentId, turnStartSeq);
   const hasVisibleError = status === 'error' && !turnOpts?.isOnboarding;
   const effectiveOutputTs = hasVisibleError
     ? Math.max(latestVisibleBotTs ?? 0, endMs)
@@ -291,11 +373,14 @@ export async function runTurn(
     const replyFreq = userNotifPrefs.frequency ?? hostNotifSettings?.notifications?.frequency ?? 'every-reply';
     const replyPreview = latestTurnReply?.preview ?? '';
     const isAutomationTurn = turnOpts?.role === 'automation';
+    const hasBackgroundSubscriber = deps.bus.hasBackgroundNotificationClient(syncedFinal.ownerUserId);
+    const deliverToBackgroundOnly =
+      !isAutomationTurn && activeForegroundView && !userViewedAfterOutput && hasBackgroundSubscriber;
     const allowReplyNotif =
       globalNotifsEnabled &&
       syncedFinal.notifyOnUpdatesEnabled &&
       replyFreq !== 'action-needed' &&
-      (isAutomationTurn || (!activeForegroundView && !userViewedAfterOutput)) &&
+      (isAutomationTurn || (!userViewedAfterOutput && (!activeForegroundView || hasBackgroundSubscriber))) &&
       status === 'completed' &&
       latestTurnReply !== null &&
       replyPreview.length > 0;
@@ -311,7 +396,7 @@ export async function runTurn(
         )
         .run(notifId, syncedFinal.ownerUserId, agentId, syncedFinal.name, replyPreview, deepLink, createdAt, endMs);
 
-      deps.bus.publishNotification(syncedFinal.ownerUserId, {
+      const notifPayload = {
         id: notifId,
         type: 'reply',
         kind: 'agent-done',
@@ -321,19 +406,26 @@ export async function runTurn(
         body: replyPreview,
         createdAt,
         deepLink,
-      });
+      };
+      if (deliverToBackgroundOnly) {
+        deps.bus.publishNotification(syncedFinal.ownerUserId, notifPayload, { backgroundOnly: true });
+      } else {
+        deps.bus.publishNotification(syncedFinal.ownerUserId, notifPayload);
+      }
 
-      void deps.push
-        ?.dispatchToUserDevices(syncedFinal.ownerUserId, {
-          title: syncedFinal.name,
-          body: replyPreview,
-          agentId,
-          deepLink,
-          notificationId: notifId,
-          type: 'reply',
-          priority: 'normal',
-        })
-        .catch(() => {});
+      const pushPayload = {
+        title: syncedFinal.name,
+        body: replyPreview,
+        agentId,
+        deepLink,
+        notificationId: notifId,
+        type: 'reply',
+        priority: 'normal' as const,
+      };
+      void (deliverToBackgroundOnly
+        ? deps.push?.dispatchToUserDevices(syncedFinal.ownerUserId, pushPayload, { skipForegroundDevices: true })
+        : deps.push?.dispatchToUserDevices(syncedFinal.ownerUserId, pushPayload)
+      )?.catch(() => {});
     }
   }
 

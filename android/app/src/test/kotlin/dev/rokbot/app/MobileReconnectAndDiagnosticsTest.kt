@@ -7,6 +7,7 @@ import dev.rokbot.app.data.remote.TailcatDiagnosticSnapshot
 import dev.rokbot.app.data.remote.extractTailcatRelayHint
 import dev.rokbot.app.data.remote.isLoopbackUrl
 import dev.rokbot.app.data.remote.redactDiagnosticsText
+import dev.rokbot.app.data.remote.resolveDiagnosticsTarget
 import dev.rokbot.app.data.remote.resolveEffectiveRouteLabel
 import dev.rokbot.app.data.repo.humanizeReconnectFailure
 import kotlinx.coroutines.runBlocking
@@ -396,14 +397,119 @@ class MobileReconnectAndDiagnosticsTest {
         server.start()
         try {
             val base = server.url("/").toString().trimEnd('/')
-            val st = MobileNetworkDiagnosticsRunner.runSpeedtest(OkHttpClient(), base, "tok")
+            val st = MobileNetworkDiagnosticsRunner.runSpeedtest(OkHttpClient(), base, "tok", routeLabel = "direct")
             assertTrue(st.ok)
             assertEquals(1, dlCalls)
             assertEquals(1, ulCalls)
             assertNull(st.downloadMbps)
             assertNull(st.uploadMbps)
+            assertEquals("direct", st.route)
+            val txt = MobileNetworkDiagnosticsRunner.formatReportText(
+                MobileNetworkDiagnosticsRunner.runFourCategoryDiagnostics(
+                    baseClient = OkHttpClient(),
+                    effectiveUrl = base,
+                    gatewayUrl = "https://prokbot.cosfoc.com",
+                    fallbackDirectUrl = "https://prokbot.cosfoc.com",
+                    token = "tok",
+                    routeLabel = "direct",
+                    liveSseState = StreamConnectionState.CONNECTED,
+                    lastEventId = null,
+                    tailcat = null
+                ),
+                st,
+                "0.3.10",
+                true
+            )
+            assertTrue(txt.contains("- Route: direct"))
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun `resolveDiagnosticsTarget forces direct HTTPS when preferTailcat is false even if stale tailcat route cached`() {
+        val (targetUrl, routeHint) = resolveDiagnosticsTarget(
+            preferTailcatRoute = false,
+            tailcatEnabled = true,
+            fallbackDirect = "https://prokbot.cosfoc.com",
+            resolvedGatewayUrl = "http://127.0.0.1:45678",
+            liveRouteDescriptor = "tailcat-relay",
+            homeRouteLabel = "tailcat-relay",
+            isTailcatFallbackActive = false,
+            recoveredTailcatUrl = null,
+            allowFallbackOnTailcatUnreachable = true
+        )
+        assertEquals("https://prokbot.cosfoc.com", targetUrl)
+        assertEquals("direct", routeHint)
+        val tc = TailcatDiagnosticSnapshot(
+            enabled = true,
+            state = "ready",
+            listening = true,
+            path = "relay",
+            error = null,
+            relayHint = "tc304a.ipn.dev"
+        )
+        assertEquals("direct", resolveEffectiveRouteLabel(targetUrl, routeHint, tc))
+
+        // Successful Tailcat recovery clears fallbackActive before resolveDiagnosticsTarget runs:
+        // recoveredTailcatUrl must still take precedence even when resolvedGatewayUrl is null.
+        val (recoveredUrl, recoveredHint) = resolveDiagnosticsTarget(
+            preferTailcatRoute = true,
+            tailcatEnabled = true,
+            fallbackDirect = "https://prokbot.cosfoc.com",
+            resolvedGatewayUrl = null,
+            liveRouteDescriptor = "tailcat-relay",
+            homeRouteLabel = "fallback",
+            isTailcatFallbackActive = false,
+            recoveredTailcatUrl = "http://127.0.0.1:48570",
+            allowFallbackOnTailcatUnreachable = false
+        )
+        assertEquals("http://127.0.0.1:48570", recoveredUrl)
+        assertEquals("tailcat-relay", recoveredHint)
+
+        // Legitimate HTTP relay route label on Public HTTPS is preserved.
+        val (relayHttpUrl, relayHttpHint) = resolveDiagnosticsTarget(
+            preferTailcatRoute = false,
+            tailcatEnabled = false,
+            fallbackDirect = "https://relay.example.com",
+            resolvedGatewayUrl = "https://relay.example.com",
+            liveRouteDescriptor = "direct",
+            homeRouteLabel = "relay",
+            isTailcatFallbackActive = false,
+            recoveredTailcatUrl = null,
+            allowFallbackOnTailcatUnreachable = true
+        )
+        assertEquals("https://relay.example.com", relayHttpUrl)
+        assertEquals("relay", relayHttpHint)
+
+        // When preferTailcatRoute=true and Tailcat is in fallback, speedtest can fall back to direct HTTPS
+        // while diagnostics reports unreachable so the user sees the fallback probe hint.
+        val (diagWhenTcDown, diagHint) = resolveDiagnosticsTarget(
+            preferTailcatRoute = true,
+            tailcatEnabled = true,
+            fallbackDirect = "https://prokbot.cosfoc.com",
+            resolvedGatewayUrl = "https://prokbot.cosfoc.com",
+            liveRouteDescriptor = "fallback",
+            homeRouteLabel = "fallback",
+            isTailcatFallbackActive = true,
+            recoveredTailcatUrl = null,
+            allowFallbackOnTailcatUnreachable = false
+        )
+        assertNull(diagWhenTcDown)
+        assertEquals("tailcat", diagHint)
+
+        val (speedWhenTcDown, speedHint) = resolveDiagnosticsTarget(
+            preferTailcatRoute = true,
+            tailcatEnabled = true,
+            fallbackDirect = "https://prokbot.cosfoc.com",
+            resolvedGatewayUrl = "https://prokbot.cosfoc.com",
+            liveRouteDescriptor = "fallback",
+            homeRouteLabel = "fallback",
+            isTailcatFallbackActive = true,
+            recoveredTailcatUrl = null,
+            allowFallbackOnTailcatUnreachable = true
+        )
+        assertEquals("https://prokbot.cosfoc.com", speedWhenTcDown)
+        assertEquals("fallback", speedHint)
     }
 }

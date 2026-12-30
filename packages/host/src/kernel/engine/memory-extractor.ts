@@ -3,6 +3,8 @@ import type { EventBus } from '../../events/bus.js';
 import type { HostDatabase, MemoryItemRow } from '../../storage/db.js';
 import { scrubSecrets } from '../../util/vault-crypto.js';
 import { truncateUtf16Safe } from '../../util/text-safe.js';
+import type { TolerantTranscriptEntry } from '@rokbot/protocol';
+import { EXCLUDE_INTERNAL_PEER_SQL, filterModelVisibleTranscriptEntries } from '../transcript-filter.js';
 import type { HybridMemoryEngine, HybridMemoryHit } from './memory-engine.js';
 import { containsSensitiveCredential, evaluateMemoryWrite, sanitizeExternalMemoryHits } from './memory-guard.js';
 import type { MemoryRuntimeManager } from './memory-manager.js';
@@ -180,36 +182,159 @@ export class MemoryExtractionController {
     agentId: string,
     afterSeq: number,
   ): { lines: string[]; maxSeq: number; entryIds: string[]; meaningfulChars: number } {
-    const entries = this.deps.db.getActiveTranscriptAfterSeq(agentId, afterSeq, 60);
-    const lines: string[] = [];
-    const entryIds: string[] = [];
-    let maxSeq = afterSeq;
-    let meaningfulChars = 0;
+    const TARGET_VISIBLE = 40;
+    const PAGE_SIZE = 100;
+    const MAX_SCAN_ROWS = 5000;
 
-    for (const e of entries.slice(-40)) {
-      const seq = typeof e.seq === 'number' ? e.seq : 0;
-      if (seq > maxSeq) maxSeq = seq;
+    const toCandidate = (
+      e: TolerantTranscriptEntry,
+    ): { seq: number; line: string; id?: string; chars: number } | null => {
       if (e.kind === 'runtime-context' || e.kind === 'thinking' || e.kind === 'reasoning' || e.kind === 'tool-result') {
-        continue;
+        return null;
       }
+      const seq = typeof e.seq === 'number' ? e.seq : 0;
       if (e.kind === 'message') {
         const msg = e as { id?: string; role?: string; content?: unknown };
         const role = msg.role === 'assistant' ? 'assistant' : 'user';
         const text = typeof msg.content === 'string' ? msg.content.trim() : '';
-        if (!text) continue;
-        lines.push(`${role}: ${truncateUtf16Safe(text, 800)}`);
-        if (msg.id) entryIds.push(msg.id);
-        meaningfulChars += text.length;
-      } else if (e.kind === 'send-message') {
+        if (!text) return null;
+        return { seq, line: `${role}: ${truncateUtf16Safe(text, 800)}`, id: msg.id, chars: text.length };
+      }
+      if (e.kind === 'send-message') {
         const sm = e as { id?: string; message?: { content?: unknown; text?: unknown } };
         const text = String(sm.message?.content ?? sm.message?.text ?? '').trim();
-        if (!text) continue;
-        lines.push(`assistant: ${truncateUtf16Safe(text, 800)}`);
-        if (sm.id) entryIds.push(sm.id);
-        meaningfulChars += text.length;
+        if (!text) return null;
+        return { seq, line: `assistant: ${truncateUtf16Safe(text, 800)}`, id: sm.id, chars: text.length };
       }
+      return null;
+    };
+
+    const sqlite = (this.deps.db as {
+      db?: {
+        prepare: (sql: string) => {
+          all: (...params: unknown[]) => Array<{ seq: number; payload_json: string }>;
+        };
+      };
+    }).db;
+
+    if (!sqlite) {
+      const rawEntries = this.deps.db.getActiveTranscriptAfterSeq(agentId, afterSeq, 60);
+      let maxSeq = afterSeq;
+      for (const e of rawEntries) {
+        const seq = typeof e.seq === 'number' ? e.seq : 0;
+        if (seq > maxSeq) maxSeq = seq;
+      }
+      const entries = filterModelVisibleTranscriptEntries(rawEntries);
+      const lines: string[] = [];
+      const entryIds: string[] = [];
+      let meaningfulChars = 0;
+      for (const e of entries.slice(0, TARGET_VISIBLE)) {
+        const cand = toCandidate(e);
+        if (!cand) continue;
+        lines.push(cand.line);
+        if (cand.id) entryIds.push(cand.id);
+        meaningfulChars += cand.chars;
+      }
+      return { lines, maxSeq, entryIds: entryIds.slice(-10), meaningfulChars };
     }
-    return { lines, maxSeq, entryIds: entryIds.slice(-10), meaningfulChars };
+
+    const candidates: Array<{ seq: number; line: string; id?: string; chars: number }> = [];
+    let scanAfterSeq = afterSeq;
+    let inspectedMaxSeq = afterSeq;
+    let scannedRows = 0;
+    let rawBatch: TolerantTranscriptEntry[] = [];
+
+    const stmt = sqlite.prepare(
+      `SELECT seq, payload_json FROM transcript_entries
+       WHERE agent_id = ? AND branched = 0 AND seq > ?
+         AND kind NOT IN ('reasoning', 'thinking', 'context-compaction')
+         AND ${EXCLUDE_INTERNAL_PEER_SQL}
+       ORDER BY seq ASC
+       LIMIT ?`,
+    );
+
+    const findSafePrefixLen = (entries: readonly TolerantTranscriptEntry[]): number => {
+      const openReqIds = new Set<string>();
+      let lastClosed = 0;
+      for (let i = 0; i < entries.length; i += 1) {
+        const e = entries[i]!;
+        const reqId = (e as { requestId?: unknown }).requestId;
+        if (typeof reqId === 'string' && reqId) {
+          if (e.kind === 'turn-started') {
+            openReqIds.add(reqId);
+          } else if (e.kind === 'turn-ended') {
+            openReqIds.delete(reqId);
+          }
+        }
+        if (openReqIds.size === 0) {
+          lastClosed = i + 1;
+        }
+      }
+      return lastClosed;
+    };
+
+    while (scannedRows < MAX_SCAN_ROWS && candidates.length < TARGET_VISIBLE) {
+      const rows = stmt.all(agentId, scanAfterSeq, PAGE_SIZE);
+      const hasMore = rows.length === PAGE_SIZE;
+      scannedRows += rows.length;
+      if (rows.length > 0) {
+        scanAfterSeq = rows[rows.length - 1]!.seq;
+        for (const r of rows) {
+          rawBatch.push(JSON.parse(r.payload_json) as TolerantTranscriptEntry);
+        }
+      }
+
+      if (rawBatch.length === 0) break;
+
+      const hitScanCap = scannedRows >= MAX_SCAN_ROWS;
+      const safePrefixLen = hasMore && !hitScanCap ? findSafePrefixLen(rawBatch) : rawBatch.length;
+      if (safePrefixLen === 0 && hasMore && !hitScanCap) {
+        // Still inside an unclosed turn; fetch the next page before filtering.
+        continue;
+      }
+
+      const safeRaw = rawBatch.slice(0, safePrefixLen);
+      rawBatch = rawBatch.slice(safePrefixLen);
+
+      const safeEndSeq = safeRaw.reduce(
+        (m, item) => (typeof item.seq === 'number' && item.seq > m ? item.seq : m),
+        inspectedMaxSeq,
+      );
+      const filtered = filterModelVisibleTranscriptEntries(safeRaw);
+      let overflowed = false;
+      for (const e of filtered) {
+        const cand = toCandidate(e);
+        if (!cand) continue;
+        if (candidates.length >= TARGET_VISIBLE) {
+          overflowed = true;
+          break;
+        }
+        candidates.push(cand);
+      }
+
+      if (overflowed) {
+        // Advance strictly to the last included candidate so remaining entries are extracted next time.
+        inspectedMaxSeq = candidates[candidates.length - 1]!.seq;
+        break;
+      }
+      inspectedMaxSeq = safeEndSeq;
+      if (!hasMore) break;
+    }
+
+    const lines: string[] = [];
+    const entryIds: string[] = [];
+    let meaningfulChars = 0;
+    for (const c of candidates) {
+      lines.push(c.line);
+      if (c.id) entryIds.push(c.id);
+      meaningfulChars += c.chars;
+    }
+    return {
+      lines,
+      maxSeq: inspectedMaxSeq,
+      entryIds: entryIds.slice(-10),
+      meaningfulChars,
+    };
   }
 
   private applyOperations(params: {
@@ -367,6 +492,9 @@ export class MemoryExtractionController {
       const cursor = this.deps.db.getMemoryExtractionCursor(agentId);
       const delta = this.collectTranscriptDelta(agentId, cursor.lastExtractedSeq);
       if (delta.lines.length === 0 || delta.maxSeq <= cursor.lastExtractedSeq) {
+        if (delta.maxSeq > cursor.lastExtractedSeq) {
+          this.deps.db.upsertMemoryExtractionCursor(agentId, { lastExtractedSeq: delta.maxSeq });
+        }
         return { ok: true, added: 0, superseded: 0, reinforced: 0, archived: 0, skippedReason: 'no_new_messages' };
       }
 

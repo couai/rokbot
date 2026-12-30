@@ -378,8 +378,9 @@ describe('Phase 3 P0 closures vs Cursor original Host', () => {
     await step1Ready;
     await new Promise((r) => setTimeout(r, 40));
 
-    // User steers mid-turn while step 1 only emitted hidden reasoning.
-    await client.sendPrompt({ agentId: agent.id, clientNonce: 'steer-2', prompt: 'actually answer blue' });
+    // Programmatic steer preempts the idle reasoning sample and injects follow-up into the same turn.
+    const steerRes = server.kernel.steerActiveTurn(agent.id, 'actually answer blue');
+    expect(steerRes.steered).toBe(true);
     await sendPromise;
     await server.kernel.drainAgent(agent.id);
 

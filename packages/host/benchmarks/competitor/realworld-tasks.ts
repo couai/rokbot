@@ -912,7 +912,7 @@ test('latest client ignores stale responses', async () => {
           `and multi-line stacktraces). Patch only triage.mjs so extractFatalRecords(text) strips a leading BOM, ` +
           `handles CRLF/LF newlines, ignores truncated/malformed JSON lines and non-FATAL entries, and returns an ` +
           `array of { code, module } objects for every FATAL record (preferring top-level error_code/code then ` +
-          `details.error_code, and extracting the first module path from stacktrace lines matching ` +
+          `details.error_code, ignoring FATAL records with no error code, and extracting the first module path from stacktrace lines matching ` +
           `\`at ... (path:line:col)\` or \`at path:line:col\`). Reply with JSON matching ` +
           `{"code":"...","module":"..."} for the FATAL record in service.log (raw JSON or a single fenced json block).`,
         ],
@@ -1732,6 +1732,9 @@ async function verifyPythonPipeline(ws: Workspace, signal?: AbortSignal): Promis
     `]`,
     `got2 = summarize_orders(extra, 'zz', '2025-06-01', '2025-06-02')`,
     `assert got2 == {'region': 'zz', 'count': 3, 'total': '0.36', 'skipped': 1}, f'extra mismatch: {got2!r}'`,
+    `for amt, exp in [('0.025', '0.03'), ('0.035', '0.04'), ('0.024', '0.02'), ('0.026', '0.03')]:`,
+    `  got_r = summarize_orders([{'region': 'zz', 'status': 'paid', 'amount': amt, 'created_at': '2025-06-01T12:00:00Z'}], 'zz', '2025-06-01', '2025-06-02')`,
+    `  assert got_r == {'region': 'zz', 'count': 1, 'total': exp, 'skipped': 0}, f'rounding mismatch for {amt}: {got_r!r}'`,
     `print('ok')`,
   ].join('\n');
   const hidden = await runProcess(py.command, [...py.prefixArgs, '-c', hiddenPy, ws.dir], {
@@ -1805,6 +1808,22 @@ async function verifyBilingualCheckout(ws: Workspace, check: RealworldCheck): Pr
       isMember: true,
     });
     assert.equal(roundCase.totalCents, Math.round(10 * ${p.memberRate}));
+
+    // Deterministic rounding probes covering exact .5 on BOTH even and odd integers
+    // (distinguishing HALF_UP vs HALF_EVEN) plus .4 / .6 fractional parts (distinguishing Math.round vs Math.floor/ceil).
+    const roundCo = createCheckout();
+    const roundProbes = ${p.memberRate === 0.9
+      ? '[{ cents: 5, expected: 5 }, { cents: 15, expected: 14 }, { cents: 6, expected: 5 }, { cents: 4, expected: 4 }]'
+      : '[{ cents: 10, expected: 9 }, { cents: 30, expected: 26 }, { cents: 4, expected: 3 }, { cents: 16, expected: 14 }]'};
+    for (const rp of roundProbes) {
+      const got = roundCo.settle({
+        orderId: '${p.orderId}-RP-' + rp.cents,
+        unitPriceYuan: rp.cents / 100,
+        qty: 1,
+        isMember: true,
+      });
+      assert.equal(got.totalCents, rp.expected, 'rounding mismatch for ' + rp.cents + ' cents');
+    }
 
     // Below threshold no coupon
     const below = co.settle({

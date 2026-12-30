@@ -18,6 +18,7 @@ interface StepToolContext extends Pick<ToolInteraction, 'speaker' | 'userId' | '
   approvalExpiredFallback?: boolean;
   offeredToolNames: ReadonlySet<string>;
   stepSignal: AbortSignal;
+  promoteSignal?: AbortSignal;
 }
 
 /** Use one execution context for streamed reads, normal reads and journaled writes.
@@ -42,6 +43,7 @@ export function createStepTools(tools: ToolRunner, context: StepToolContext) {
       automationRun: context.automationRun,
       approvalExpiredFallback: context.approvalExpiredFallback,
       ...(activeModel ? { activeModel } : {}),
+      ...(context.promoteSignal ? { promoteSignal: context.promoteSignal } : {}),
       signal,
     });
   }

@@ -93,7 +93,6 @@ import { ScreenIntelligence } from './screen-intelligence.js';
 import { VoiceBridge } from './voice-bridge.js';
 import { ContextMaintenance } from './context-maintenance.js';
 import { createAgentToolHooks } from './agent-tool-hooks.js';
-import { runSidecarQuickReply } from './sidecar-reply.js';
 import { createToolEventHooks } from './tool-event-hooks.js';
 import { attachLiveProgress, getSessionProjection, syncActiveProgress } from './live-progress.js';
 import { createApprovalExpiry, createBackgroundServices, createIdleCompaction, createProactiveEngine } from './runtime-services.js';
@@ -207,7 +206,6 @@ export class AgentKernel {
   readonly tracer: SpanCollector;
   readonly workerResourceLock = new WorkerResourceLock();
   private readonly goalContinuationTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly pendingSidecars = new Set<Promise<void>>();
   private readonly autoReviewCache = new Map<string, AutoReviewCacheEntry>();
   private readonly externalWorkerProviders: Array<(agentId: string) => LiveWorkerSummary[]> = [];
 
@@ -314,7 +312,7 @@ export class AgentKernel {
       workerActivity: this.workerActivity,
       backgroundJobs: this.backgroundJobs,
       drainAgent: (id) => this.drainAgent(id),
-      hasPendingWakeup: (id) => this.workerCompletion.hasPendingWakeup(id) || this.backgroundWakeups.hasPending(id),
+      hasPendingWakeup: (id) => this.hasPendingBackgroundWakeup(id),
       isAgentBusy: (id) => this.isAgentBusy(id),
     });
     this.groupTurns = new GroupTurns({
@@ -367,7 +365,8 @@ export class AgentKernel {
         fsGuard: this.fsGuard,
         runWorkflowFn: (params) => this.runWorkflow(params),
         activateDeferredToolsFn: (convId, names) => this.history.activateDeferredTools(convId, names),
-        getActivatedDeferredToolsFn: (convId) => this.history.getEffectiveActivatedTools(convId),
+        getActivatedDeferredToolsFn: (convId) =>
+          this.history.getEffectiveActivatedTools(convId, undefined, { includeBgControls: false }),
         dispatchAgentMessageAsyncFn: (params) => this.agentMessages.dispatchAsync(params),
         ...createAgentToolHooks({
           db, bus, boxManager,
@@ -593,15 +592,6 @@ export class AgentKernel {
     this.backgroundJobs.shutdownAll();
     this.subagents.abortAll('Host shutting down');
     const stopping = this.turns.shutdown();
-    if (this.pendingSidecars.size > 0) {
-      await Promise.race([
-        Promise.allSettled([...this.pendingSidecars]),
-        new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 2000);
-          t.unref?.();
-        }),
-      ]);
-    }
     await Promise.race([
       stopping,
       new Promise<void>((resolve) => setTimeout(resolve, 5000).unref?.()),
@@ -682,19 +672,13 @@ export class AgentKernel {
 
   sendPrompt(input: SendPromptInput): { accepted: true } {
     return dispatchPrompt({
-      db: this.db, bus: this.bus, router: this.router, turns: this.turns,
-      pendingWorkLedger: this.pendingWorkLedger, turnSteer: this.turnSteer, subagents: this.subagents,
-      onboardingInFlight: this.onboardingInFlight, pendingSidecars: this.pendingSidecars,
+      db: this.db, bus: this.bus, turns: this.turns,
+      pendingWorkLedger: this.pendingWorkLedger, turnSteer: this.turnSteer,
+      onboardingInFlight: this.onboardingInFlight,
       executeTurn: (...args) => this.executeTurn(...args),
       cancelOnboarding: (id) => this.cancelOnboarding(id),
       emitWebhookEvent: (...args) => this.emitWebhookEvent(...args),
-      interruptAgentRun: (...args) => this.interruptAgentRun(...args),
-      syncActiveProgress: (...args) => this.syncActiveProgress(...args),
-      dispatchWorkerTask: (params) => this.dispatchWorkerTask(params),
-      appendReplyToPrompt: (...args) => this.appendReplyToPrompt(...args),
-      isDemoLlmMode: () => this.isDemoLlmMode(),
       onUserTurnAdmitted: (id) => this.backgroundWakeups.noteUserTurn(id),
-      runSidecarQuickReply: (...args) => this.runSidecarQuickReply(...args),
     }, input);
   }
 
@@ -809,21 +793,13 @@ export class AgentKernel {
     return this.turns.busy(agentId) || Boolean(agent?.isRunning);
   }
 
-  /** Wait until all queued turns and detached sidecars for an agent finish (useful in tests). */
+  /** Wait until all queued turns for an agent finish (useful in tests). */
   async drainAgent(agentId: string): Promise<void> {
     if (this.backgroundWakeups.hasPending(agentId)) {
       const hasRunningJobs = this.backgroundJobs.listJobs(agentId).some((j) => j.status === 'running');
       if (!hasRunningJobs) this.backgroundWakeups.flushPending(agentId);
     }
     await this.turns.drain(agentId);
-    if (this.pendingSidecars.size > 0) {
-      await Promise.allSettled([...this.pendingSidecars]);
-      if (this.backgroundWakeups.hasPending(agentId)) {
-        const hasRunningJobs = this.backgroundJobs.listJobs(agentId).some((j) => j.status === 'running');
-        if (!hasRunningJobs) this.backgroundWakeups.flushPending(agentId);
-      }
-      await this.turns.drain(agentId);
-    }
   }
 
   private executeTurn(
@@ -969,6 +945,7 @@ export class AgentKernel {
       cancelScheduledGoalRound: (id) => this.cancelScheduledGoalRound(id),
       syncTurnAttachmentsToBox: (...args) => this.syncTurnAttachmentsToBox(...args),
       buildChatHistory: (...args) => this.buildChatHistory(...args),
+      handOffMainTurnToBackground: (params) => this.handOffMainTurnToBackground(params),
     }, conversation, speaker, userId, requestId, turn, isGroup, regeneratedFromEntryId, turnOpts);
   }
 
@@ -1032,11 +1009,16 @@ export class AgentKernel {
     return rollbackFilesForRequests(this.db, this.boxManager, agentId, userId, requestIds);
   }
 
+  hasPendingBackgroundWakeup(agentId: string): boolean {
+    return this.workerCompletion.hasPendingWakeup(agentId) || this.backgroundWakeups.hasPending(agentId);
+  }
+
   getSessionProjection(agentId: string): SessionProjection {
     return getSessionProjection({
       db: this.db, turns: this.turns, planMode: this.planMode, workingState: this.workingState,
       listSubagents: (id) => this.listSubagents(id), subagentLiveActivity: this.subagentLiveActivity,
       backgroundJobs: this.backgroundJobs, tracer: this.tracer,
+      hasPendingWakeup: (id) => this.hasPendingBackgroundWakeup(id),
     }, agentId);
   }
 
@@ -1049,22 +1031,6 @@ export class AgentKernel {
     if (!rid) return text;
     const note = formatReplyToContext(this.db, agentId, rid);
     return text ? `${text}\n\n${note}` : note;
-  }
-
-  runSidecarQuickReply(
-    agent: AgentRecord,
-    userId: string,
-    promptText: string,
-    signal?: AbortSignal,
-    liveStatusContext?: string,
-    replyTo?: string,
-    interjectionTargetId?: string,
-  ): Promise<boolean> {
-    return runSidecarQuickReply({
-      db: this.db, bus: this.bus, router: this.router,
-      isDemoLlmMode: () => this.isDemoLlmMode(),
-      appendReplyToPrompt: (...args) => this.appendReplyToPrompt(...args),
-    }, agent, userId, promptText, signal, liveStatusContext, replyTo, interjectionTargetId);
   }
 
   cancelActiveTool(agentId: string): { ok: boolean; cancelled: boolean } {
@@ -1210,6 +1176,10 @@ export class AgentKernel {
 
   spawnBackgroundSubagent(params: Parameters<WorkerDelegation['spawnBackgroundSubagent']>[0]) {
     return this.delegation.spawnBackgroundSubagent(params);
+  }
+
+  handOffMainTurnToBackground(params: Parameters<WorkerDelegation['handOffMainTurnToBackground']>[0]) {
+    return this.delegation.handOffMainTurnToBackground(params);
   }
 
   messageSubagent(params: Parameters<WorkerDelegation['messageSubagent']>[0]) {

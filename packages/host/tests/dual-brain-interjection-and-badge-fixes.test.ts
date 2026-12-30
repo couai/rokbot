@@ -3,11 +3,6 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  classifyRunningTurnInterjection,
-  formatPersonaStatusReply,
-} from '../src/kernel/engine/frontdesk-triage.js';
-import type { DecisionProvider } from '../src/kernel/providers/decision.js';
 import { createHostServer, type HostServer } from '../src/server/app.js';
 
 const servers: HostServer[] = [];
@@ -137,58 +132,6 @@ function createServerAndAdmin() {
 }
 
 describe('Interjection replies, awaitSubagent wakeup, and activity_inbox badges', () => {
-  it('supports NEW_TASK label in classifyRunningTurnInterjection', async () => {
-    let seenCandidates: readonly string[] | undefined;
-    const mockProvider: DecisionProvider = {
-      id: 'jev',
-      kind: 'systemone-decision',
-      model: 'jev-latest',
-      async decide(req) {
-        seenCandidates = req.candidates;
-        return { label: 'NEW_TASK', providerKind: 'systemone-decision', model: 'jev-latest', latencyMs: 11 };
-      },
-    };
-    const cls = await classifyRunningTurnInterjection({
-      incomingText: '反重力现在在做什么任务',
-      activeTaskSummary: '查看 linux.do 最新帖子',
-      decisionProvider: mockProvider,
-    });
-    expect(cls.kind).toBe('NEW_TASK');
-    expect(seenCandidates?.[0]).toBe('NEW_TASK');
-  });
-
-  it('removes robotic keyword command boilerplate from formatPersonaStatusReply and prioritizes non-STATUS_CHECK candidates', async () => {
-    const snap = {
-      stepIndex: 4,
-      turnElapsedMs: 14_000,
-    };
-    for (const archetype of ['executive', 'companion', 'coach', 'researcher', 'concise'] as const) {
-      const zh = formatPersonaStatusReply({ snapshot: snap, incomingText: '进展如何', archetype });
-      expect(zh).not.toContain('换方式');
-      expect(zh).not.toContain('说「停」');
-      const en = formatPersonaStatusReply({ snapshot: snap, incomingText: 'status', archetype });
-      expect(en).not.toContain('try another way');
-    }
-
-    let seenCandidates: readonly string[] | undefined;
-    const mockProvider: DecisionProvider = {
-      id: 'jev',
-      kind: 'systemone-decision',
-      model: 'jev-latest',
-      async decide(req) {
-        seenCandidates = req.candidates;
-        return { label: 'UNRELATED_CHAT', providerKind: 'systemone-decision', model: 'jev-latest', latencyMs: 12 };
-      },
-    };
-    const cls = await classifyRunningTurnInterjection({
-      incomingText: 'tts已经好了',
-      activeTaskSummary: '查一下上个版本以来rokbot的更新内容',
-      decisionProvider: mockProvider,
-    });
-    expect(cls.kind).toBe('UNRELATED_CHAT');
-    expect(seenCandidates?.[0]).not.toBe('STATUS_CHECK');
-  });
-
   it('suppresses duplicate background wakeup and marks activity item read when awaitSubagent consumes a worker', async () => {
     const { server, admin } = createServerAndAdmin();
     const bot = server.db.listAllAgentRecords()[0]!;
@@ -221,47 +164,6 @@ describe('Interjection replies, awaitSubagent wakeup, and activity_inbox badges'
     expect(unread.filter((i) => i.kind === 'subagent-completed')).toHaveLength(0);
     const all = server.db.listActivityInbox(admin.id, { status: 'all', agentId: bot.id });
     expect(all.some((i) => i.kind === 'subagent-completed' && i.status === 'read')).toBe(true);
-  });
-
-  it('filters status-* entries out of runSidecarQuickReply history and injects liveStatusContext', async () => {
-    const mock = await startMockOpenAi((_body, _idx, res) => {
-      writeSseText(res, '目前是在主线直接查的，还没另开子任务。');
-    });
-    const { server, admin } = createServerAndAdmin();
-    server.db.saveModelConfig(
-      {
-        version: 1,
-        providers: [{ id: 'p-mock', name: 'Mock', apiFormat: 'openai', baseUrl: mock.url, apiKey: 'sk-test' }],
-        profiles: [{ id: 'prof-1', name: 'Fast', providerId: 'p-mock', model: 'test-model' }],
-        defaultRoute: { profileId: 'prof-1', effort: 'default', fallbacks: [] },
-        botRoutes: {},
-        botVoiceRoutes: {},
-        scenarioRoutes: {},
-      },
-      'ok',
-      null,
-    );
-    const bot = server.db.listAllAgentRecords()[0]!;
-    server.db.appendTranscriptEntry(bot.id, {
-      kind: 'send-message',
-      id: 'status-robotic-old',
-      streaming: false,
-      message: { type: 'text', content: '正在执行中：主线第 4 步。如需打断当前步骤可说「停」或「换方式」。' },
-      timestampMs: Date.now() - 1000,
-    });
-
-    const ok = await server.kernel.runSidecarQuickReply(
-      bot,
-      admin.id,
-      '现在是开子任务做的吗',
-      undefined,
-      'Main thread is actively running step 4. Active background worker sub-tasks: none.',
-    );
-    expect(ok).toBe(true);
-    expect(mock.calls).toHaveLength(1);
-    const serialized = JSON.stringify(mock.calls[0]!.messages);
-    expect(serialized).not.toContain('主线第 4 步');
-    expect(String(mock.calls[0]!.messages[0]!.content)).toContain('Active background worker sub-tasks: none.');
   });
 
   it('resolves approval-needed inbox items on approval expiry/resolution and clears agent inbox on markAgentViewed', async () => {

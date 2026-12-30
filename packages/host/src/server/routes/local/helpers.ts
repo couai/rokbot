@@ -127,6 +127,7 @@ export const DEFAULT_SUGGESTIONS_SETTINGS = {
   completionEnabled: true,
   learningEnabled: true,
   localCompletionEnabled: true,
+  runningChipsEnabled: true,
   displayStyle: 'strip' as 'popover' | 'strip',
   aiPrompt: '',
   completionPrompt: '',
@@ -487,6 +488,7 @@ export function getUserSuggestionsSettings(db: HostDatabase, userId: string): {
   completionEnabled: boolean;
   learningEnabled: boolean;
   localCompletionEnabled: boolean;
+  runningChipsEnabled: boolean;
   displayStyle: 'popover' | 'strip';
   quickPhrases: { id: string; text: string }[];
   aiPrompt: string;
@@ -559,6 +561,7 @@ export function getUserSuggestionsSettings(db: HostDatabase, userId: string): {
     completionEnabled: pickBool('completionEnabled'),
     learningEnabled: pickBool('learningEnabled'),
     localCompletionEnabled: pickBool('localCompletionEnabled'),
+    runningChipsEnabled: pickBool('runningChipsEnabled'),
     displayStyle: rawDisplayStyle === 'popover' ? 'popover' : 'strip',
     quickPhrases: phrases,
     aiPrompt: userAiPrompt,

@@ -1,18 +1,10 @@
 /**
- * Mid-turn user steering, instant non-blocking status responses, and
+ * Mid-turn user steering, yield-to-background handoff signaling, and
  * idle model-sample / active-tool preemption controller.
  *
- * When a user sends a follow-up message while a bot turn is already running:
- * - Short status/progress queries ("进展如何", "status") get an instant
- *   non-blocking reply from the live turn snapshot without interrupting work.
- * - Explicit stop/cancel/redirect messages ("停", "换方式", "stop") enqueue
- *   the steer AND cancel the currently hanging tool via AbortSignal so the
- *   model immediately picks up the new directive on the next step.
- * - Other follow-up instructions enqueue onto the active turn and preempt
- *   any idle model sample before visible output begins.
+ * Also provides user-facing semantic tool step labels and task summaries
+ * for live progress capsules and widgets.
  */
-
-import type { DecisionProvider } from '../providers/decision.js';
 
 export interface SteerMessage {
   text: string;
@@ -56,6 +48,10 @@ interface ActiveTurnSlot {
   queue: SteerMessage[];
   preemptIdleSample?: () => boolean;
   pivotStep?: () => void;
+  hadToolWork: boolean;
+  yieldRequested: boolean;
+  onYieldRequested?: () => void;
+  canYieldHandoff?: () => boolean;
   stepIndex: number;
   startedAtMs: number;
   taskSummary?: string;
@@ -162,7 +158,6 @@ export function summarizeTaskIntent(raw: string, maxLen = 44): string {
   const input = String(raw ?? '').trim();
   if (!input) return '';
   if (INTERNAL_PROMPT_PREFIX_RE.test(input)) return '';
-  if (isStatusCheckMessage(input)) return '';
 
   let text = input
     .replace(FORKED_HEADER_RE, '')
@@ -204,7 +199,6 @@ export function summarizeTaskIntent(raw: string, maxLen = 44): string {
 
   if (!text) return '';
   if (CHITCHAT_ONLY_RE.test(text)) return '';
-  if (isStatusCheckMessage(text)) return '';
   if (isBareShellToken(text) || BARE_SCRIPT_INVOCATION_RE.test(text)) return '';
   if (RAW_TOOL_ID_RE.test(text)) return '';
 
@@ -594,87 +588,6 @@ export function formatSemanticToolStep(
   return isZh ? '执行操作' : 'Running action';
 }
 
-// Match the whole utterance. A progress question followed by a new requirement
-// or a stop directive must still reach the normal steering path.
-const ZH_STATUS_LEAD = /^(?:(?:请问|喂|嘿)[，,]?)?你?(?:现在|目前|当前)?(?:任务|测试)?(?:进展|进度|情况)?/;
-const ZH_STEP_QUESTION = /^(?:哪一步了|(?:跑|做|进行|执行|处理)?到(?:哪(?:儿|里|一步)?|第几步)了?)$/;
-const ZH_PROGRESS_QUESTION =
-  /^(?:(?:(?:跑|做|进行|执行|处理)得)?(?:如何|怎么样|咋样)了?|好了吗|好了没|弄好了吗|做完了吗|搞定了吗|完成了吗|卡住了吗|卡了吗|还在跑吗|还在做吗|还在弄吗|在干嘛|在做什么|什么情况|还要多久|多久)$/;
-
-const EN_STATUS_QUESTION =
-  /^(?:status(?: update)?|progress(?: update)?|update|any (?:updates?|progress)|how(?:['’]s| is) it (?:going|coming along)|how far along(?: are (?:you|we))?|(?:what|which) step are (?:you|we) on(?: (?:now|right now))?|are you done(?: yet)?|done yet|(?:are you )?still (?:running|working)|stuck|what are you doing|eta)(?:,? please)?$/i;
-
-/** Deterministic zero-LLM detector for short inquiries during an active turn. */
-export function isStatusCheckMessage(text: string): boolean {
-  const s = String(text ?? '').trim();
-  if (!s || s.length > 48 || /[\r\n]/.test(s)) return false;
-  const question = s.replace(/[？?！!。.\s]+$/, '');
-  if (/[\u4e00-\u9fff]/.test(question)) {
-    const core = question.replace(/\s+/g, '').replace(ZH_STATUS_LEAD, '');
-    return ZH_STEP_QUESTION.test(core) || ZH_PROGRESS_QUESTION.test(core);
-  }
-  return EN_STATUS_QUESTION.test(question.replace(/\s+/g, ' '));
-}
-
-const CANCEL_OR_REDIRECT_ZH_RE =
-  /^(?:停|停止|停下|停下来|停一下|停一停|先停一下|暂停|先停|别扫了|别搜了|别找了|别查了|别跑了|不用查了|不用找了|不用扫了|取消|中止|终止|打断|换个方法|换方式|换个方式|换个思路|换个快办法|直接测|直接发|直接回复|跳过这步|跳过|别弄了)(?:[，,。.！!？?\s].*)?$/i;
-
-const CANCEL_OR_REDIRECT_EN_RE =
-  /^(?:stop|cancel|abort|halt|kill it|stop searching|stop scanning|stop that|skip that|skip this step|never ?mind|try another way|try a faster way|switch approach|just test it)(?:[,.\s!?].*)?$/i;
-
-const PURE_STOP_ONLY_ZH_RE =
-  /^(?:停|停止|停下|停下来|停一下|停一停|先停一下|暂停|先停|别扫了|别搜了|别找了|别查了|别跑了|不用查了|不用找了|不用扫了|取消|中止|终止|打断|别弄了|算了)[，,。.！!？?\s]*$/i;
-
-const PURE_STOP_ONLY_EN_RE =
-  /^(?:stop|cancel|abort|halt|kill it|stop searching|stop scanning|stop that|never ?mind)[,.\s!?]*$/i;
-
-/**
- * Deterministic zero-LLM detector for explicit stop/cancel/redirect directives that should
- * abort a hanging tool immediately rather than waiting for its timeout.
- */
-export function isCancelOrRedirectToolMessage(text: string): boolean {
-  const s = String(text ?? '').trim();
-  if (!s || s.length > 64) return false;
-  return CANCEL_OR_REDIRECT_ZH_RE.test(s) || CANCEL_OR_REDIRECT_EN_RE.test(s);
-}
-
-/**
- * Deterministic detector for standalone stop/cancel messages with NO follow-up pivot instruction.
- * Returns false for redirect phrases like "停一下，改成查 B" or "stop and run tests instead".
- */
-export function isPureStopOnlyMessage(text: string): boolean {
-  const s = String(text ?? '').trim();
-  if (!s || s.length > 32) return false;
-  return PURE_STOP_ONLY_ZH_RE.test(s) || PURE_STOP_ONLY_EN_RE.test(s);
-}
-
-/** Status bubbles expose only fixed activity vocabulary and numeric progress.
- * The richer task-card label, tool arguments and previews can contain user data. */
-export function formatLiveStatusReply(
-  snapshot: ActiveTurnSnapshot | null,
-  incomingText: string,
-): string {
-  const isZh = /[\u4e00-\u9fff]/.test(incomingText);
-  if (!snapshot) {
-    return isZh
-      ? '当前没有正在执行的耗时步骤，马上为你处理。'
-      : 'No active long-running step right now — handling your message shortly.';
-  }
-  const step = Math.max(1, snapshot.stepIndex);
-  const turnSec = Math.max(1, Math.round(snapshot.turnElapsedMs / 1000));
-  if (snapshot.activeTool) {
-    const tool = snapshot.activeTool;
-    const toolSec = Math.max(1, Math.round(tool.elapsedMs / 1000));
-    const activity = formatSemanticToolStep(tool.toolName, undefined, isZh ? 'zh' : 'en');
-    return isZh
-      ? `第 ${step} 步，正在${activity}。这一步已用 ${toolSec} 秒，累计 ${turnSec} 秒。`
-      : `Main step ${step} · ${activity} (${toolSec}s on this step, ${turnSec}s total).`;
-  }
-  return isZh
-    ? `第 ${step} 步，正在准备下一步，已用 ${turnSec} 秒。`
-    : `Main step ${step} · Preparing the next step (${turnSec}s elapsed).`;
-}
-
 export class TurnSteerController {
   private readonly slots = new Map<string, ActiveTurnSlot>();
 
@@ -684,6 +597,8 @@ export class TurnSteerController {
     this.slots.set(agentId, {
       handle,
       queue: [],
+      hadToolWork: false,
+      yieldRequested: false,
       stepIndex: 0,
       startedAtMs: Date.now(),
       ...(cleanSummary ? { taskSummary: cleanSummary } : {}),
@@ -701,6 +616,76 @@ export class TurnSteerController {
 
   isActive(agentId: string): boolean {
     return this.slots.has(agentId);
+  }
+
+  setHadToolWork(agentId: string, handle: TurnSteerHandle): void {
+    const slot = this.slots.get(agentId);
+    if (!slot || slot.handle.id !== handle.id) return;
+    slot.hadToolWork = true;
+  }
+
+  setYieldNotifier(
+    agentId: string,
+    handle: TurnSteerHandle,
+    notifier: (() => void) | undefined,
+  ): void {
+    const slot = this.slots.get(agentId);
+    if (!slot || slot.handle.id !== handle.id) return;
+    slot.onYieldRequested = notifier;
+    if (notifier && slot.yieldRequested) {
+      try {
+        notifier();
+      } catch {
+        // non-fatal yield notifier error
+      }
+    }
+  }
+
+  setCanYieldHandoff(
+    agentId: string,
+    handle: TurnSteerHandle,
+    checker: (() => boolean) | undefined,
+  ): void {
+    const slot = this.slots.get(agentId);
+    if (!slot || slot.handle.id !== handle.id) return;
+    slot.canYieldHandoff = checker;
+  }
+
+  isYieldRequested(agentId: string, handle: TurnSteerHandle): boolean {
+    const slot = this.slots.get(agentId);
+    return Boolean(slot && slot.handle.id === handle.id && slot.yieldRequested);
+  }
+
+  /**
+   * Ask the active turn to yield its main-thread slot to a queued user message
+   * by handing ongoing work off to a background worker cleanly.
+   * Preempts an idle LLM sample only after at least one tool batch has completed
+   * so hand-off always occurs at a clean message boundary.
+   */
+  requestYield(agentId: string): { active: boolean; preemptedIdleSample: boolean } {
+    const slot = this.slots.get(agentId);
+    if (!slot) return { active: false, preemptedIdleSample: false };
+    slot.yieldRequested = true;
+    if (slot.onYieldRequested) {
+      try {
+        slot.onYieldRequested();
+      } catch {
+        // non-fatal yield notifier error
+      }
+    }
+    let preemptedIdleSample = false;
+    if (
+      slot.hadToolWork &&
+      slot.preemptIdleSample &&
+      (!slot.canYieldHandoff || slot.canYieldHandoff())
+    ) {
+      try {
+        preemptedIdleSample = slot.preemptIdleSample();
+      } catch {
+        preemptedIdleSample = false;
+      }
+    }
+    return { active: true, preemptedIdleSample };
   }
 
   setStepIndex(agentId: string, handle: TurnSteerHandle, stepIndex: number): void {
@@ -826,41 +811,5 @@ export class TurnSteerController {
   hasPending(agentId: string): boolean {
     const slot = this.slots.get(agentId);
     return Boolean(slot && slot.queue.length > 0);
-  }
-}
-
-export type MidTurnSteerDecision = 'INTERRUPT_STEER' | 'QUEUE_NEXT_TURN';
-
-/**
- * Fail-safe mid-turn intent classifier: determines whether an incoming user message
- * during an active turn should interrupt/steer the running step or queue as the next turn.
- * Content-safety-only moderation models are skipped and errors return `null`.
- */
-export async function decideMidTurnSteerIntent(
-  provider: DecisionProvider,
-  params: {
-    activeTurnSummary: string;
-    incomingMessage: string;
-    timeoutMs?: number;
-    signal?: AbortSignal;
-  },
-): Promise<{ decision: MidTurnSteerDecision | null; latencyMs?: number }> {
-  if (provider.kind === 'openai-moderation') {
-    return { decision: null };
-  }
-  try {
-    const res = await provider.decide({
-      instruction:
-        'A bot is currently executing an active turn. Decide whether the incoming user message should steer the active turn immediately (INTERRUPT_STEER: correction, stop, constraint, clarification for the current task) or wait as a separate follow-up turn (QUEUE_NEXT_TURN: unrelated new request). Reply with exactly one label.',
-      input: `Active turn:\n${params.activeTurnSummary.slice(0, 1200)}\n\nIncoming user message:\n${params.incomingMessage.slice(0, 1200)}`,
-      candidates: ['INTERRUPT_STEER', 'QUEUE_NEXT_TURN'],
-      timeoutMs: params.timeoutMs ?? 1500,
-      signal: params.signal,
-    });
-    const decision =
-      res.label === 'INTERRUPT_STEER' || res.label === 'QUEUE_NEXT_TURN' ? res.label : null;
-    return { decision, latencyMs: res.latencyMs };
-  } catch {
-    return { decision: null };
   }
 }

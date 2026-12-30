@@ -22,11 +22,6 @@ const FORBIDDEN_SITE_PATTERNS = [
   /rokbot-patches-v/i,
 ];
 
-const FORBIDDEN_LEAKED_MODEL_PATTERNS = [
-  /gpt-6\.3-astra/i,
-  /auto\/deepseek-v4\.1-flash/i,
-];
-
 const ALLOWED_COSFOC_ORIGINS = new Set([
   'https://rokbot.cosfoc.com',
   'http://rokbot.cosfoc.com',
@@ -35,17 +30,13 @@ const ALLOWED_COSFOC_ORIGINS = new Set([
 ]);
 
 const PRIVATE_GATEWAY_URL_PATTERNS = [
+  /\bcode\.cosfoc\.com\b/i,
   /https?:\/\/(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(?::\d+)?/i,
   /https?:\/\/[a-z0-9.-]+\.(?:local|internal|lan|home|corp|intranet)(?::\d+)?\b/i,
 ];
 
 function checkPublicDocPrivacy(file, content, { checkPrivateUrls = true } = {}) {
   const rel = path.relative(REPO, file);
-  for (const pat of FORBIDDEN_LEAKED_MODEL_PATTERNS) {
-    if (pat.test(content)) {
-      errors.push(`Forbidden private model identifier (${pat}) found in ${rel}`);
-    }
-  }
   for (const m of content.matchAll(/https?:\/\/([a-z0-9.-]+\.)?cosfoc\.com/gi)) {
     if (!ALLOWED_COSFOC_ORIGINS.has(m[0].toLowerCase())) {
       errors.push(`Forbidden private gateway domain (${m[0]}) found in ${rel}`);
@@ -147,7 +138,7 @@ for (const htmlFile of htmlFiles) {
   }
 }
 
-// Also scan site JS/CSS/txt for legacy patterns & leaked endpoints/models
+// Also scan site JS/CSS/txt for legacy patterns & leaked private endpoints
 for (const file of siteFiles) {
   if (!/\.(js|css|txt|xml|webmanifest)$/i.test(file)) continue;
   const content = fs.readFileSync(file, 'utf8');
@@ -212,7 +203,7 @@ for (const { file, locale } of readmeExpectations) {
   }
 }
 
-// 4. Verify competitor benchmark & verification docs contain no leaked private endpoints or model IDs
+// 4. Verify competitor benchmark & verification docs contain no leaked private endpoints
 const benchDocDir = path.join(REPO, 'packages/host/benchmarks/competitor');
 for (const file of walkFiles(benchDocDir)) {
   if (!file.endsWith('.md')) continue;

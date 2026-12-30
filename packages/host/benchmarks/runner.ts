@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -365,7 +366,19 @@ async function executeSingleCaseRun(params: {
         observedTurns.push(turn);
         return turn;
       },
-      firePromptAsync: async (prompt) => {
+      firePromptAsync: async (prompt, opts) => {
+        if (opts?.replyTo) {
+          const clientNonce = `bench-${randomUUID()}`;
+          const sentAtMs = Date.now();
+          await client.rpc('sendPrompt', {
+            agentId,
+            clientNonce,
+            prompt,
+            replyTo: opts.replyTo,
+          });
+          asyncSends.push(sentAtMs);
+          return { clientNonce, sentAtMs };
+        }
         const sent = await client.firePromptAsync(agentId, prompt);
         asyncSends.push(sent.sentAtMs);
         return sent;

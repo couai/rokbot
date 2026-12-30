@@ -10,6 +10,7 @@ import dev.rokbot.app.data.remote.HostEventStream
 import dev.rokbot.nativeapp.HostApiClient
 import dev.rokbot.nativeapp.NotificationService
 import dev.rokbot.nativeapp.Storage
+import dev.rokbot.nativeapp.TailcatManager
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -36,6 +37,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -47,12 +49,14 @@ class BackgroundNotificationReliabilityTest {
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
+        TailcatManager.get().clear()
         Storage.clearCredentials(context)
         resetCachedToken()
     }
 
     @After
     fun tearDown() {
+        TailcatManager.get().clear()
         Storage.clearCredentials(context)
         resetCachedToken()
         HostApiClient.setSharedOkHttpClient(null)
@@ -68,6 +72,28 @@ class BackgroundNotificationReliabilityTest {
             .putBoolean("tailcatEnabled", false)
             .remove("notificationCursor")
             .remove("seenNotificationIds")
+            .remove("notificationsSeeded")
+            .commit()
+        val cipherField = Storage::class.java.getDeclaredField("sCachedTokenCiphertext").apply { isAccessible = true }
+        val plainField = Storage::class.java.getDeclaredField("sCachedTokenPlaintext").apply { isAccessible = true }
+        cipherField.set(null, fakeCipher)
+        plainField.set(null, token)
+    }
+
+    private fun seedDualPathCredentials(httpGatewayUrl: String, tailcatLink: String, token: String, deviceId: String) {
+        val prefs = context.getSharedPreferences("dev.rokbot.nativeapp.prefs", Context.MODE_PRIVATE)
+        val fakeCipher = "test-cipher-$token"
+        prefs.edit()
+            .putString("token", fakeCipher)
+            .putString("gatewayUrl", httpGatewayUrl)
+            .putString("reportedGatewayUrl", httpGatewayUrl)
+            .putString("tailcatLink", tailcatLink)
+            .putBoolean("tailcatEnabled", true)
+            .putBoolean("preferTailcat", false)
+            .putString("deviceId", deviceId)
+            .remove("notificationCursor")
+            .remove("seenNotificationIds")
+            .remove("notificationsSeeded")
             .commit()
         val cipherField = Storage::class.java.getDeclaredField("sCachedTokenCiphertext").apply { isAccessible = true }
         val plainField = Storage::class.java.getDeclaredField("sCachedTokenPlaintext").apply { isAccessible = true }
@@ -460,5 +486,187 @@ class BackgroundNotificationReliabilityTest {
             stream.stop()
             server.shutdown()
         }
+    }
+
+    @Test
+    fun openLiveSseStream_intentionalCancelAndApiExceptionSkipFailover_genuineIoErrorTriggersIt() {
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/notifications/hang" -> MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "text/event-stream")
+                        .setBodyDelay(5, TimeUnit.SECONDS)
+                        .setBody(": heartbeat\n\n")
+                    "/notifications/401" -> MockResponse()
+                        .setResponseCode(401)
+                        .setHeader("Content-Type", "application/json")
+                        .setBody("{\"error\":\"unauthorized\"}")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val baseUrl = server.url("").toString().trimEnd('/')
+            val fakeTailcatLink = "tailcat://connect/tc" + "a".repeat(40) + "?port=8000"
+            seedDualPathCredentials(baseUrl, fakeTailcatLink, "tok-dual", "dev-dual")
+            TailcatManager.get().clearDirectFallbackUnhealthy()
+            TailcatManager.get().clearFallback()
+
+            // 1. Intentional cancellation (active.isActive() == false) must NOT mark direct HTTPS unhealthy
+            val activeFlag = AtomicBoolean(true)
+            val openedLatch = CountDownLatch(1)
+            val doneLatch = CountDownLatch(1)
+            val streamRef = AtomicReference<Closeable?>()
+            executor.submit {
+                try {
+                    HostApiClient.openLiveSseStream(
+                        context,
+                        "/notifications/hang",
+                        null,
+                        true,
+                        { activeFlag.get() },
+                        object : HostApiClient.SseListener {
+                            override fun onOpening(stream: Closeable) {
+                                streamRef.set(stream)
+                                openedLatch.countDown()
+                            }
+                            override fun onConnected() {}
+                            override fun onEvent(id: String?, event: String?, data: String?) {}
+                        }
+                    )
+                } catch (_: Throwable) {
+                    // Expected cancel IOException
+                } finally {
+                    doneLatch.countDown()
+                }
+            }
+            assertTrue("SSE stream should open", openedLatch.await(3, TimeUnit.SECONDS))
+            activeFlag.set(false)
+            streamRef.get()?.close()
+            assertTrue("SSE stream should exit promptly on cancel", doneLatch.await(3, TimeUnit.SECONDS))
+            assertFalse(
+                "Intentional cancel must not mark direct HTTPS fallback unhealthy",
+                TailcatManager.get().isDirectFallbackUnhealthy
+            )
+            assertFalse(
+                "Intentional cancel must not activate Tailcat fallback",
+                TailcatManager.get().isFallbackActive
+            )
+
+            // 2. ApiException (401) must NOT trigger failover
+            try {
+                HostApiClient.openLiveSseStream(
+                    context,
+                    "/notifications/401",
+                    null,
+                    false,
+                    { true },
+                    object : HostApiClient.SseListener {
+                        override fun onConnected() {}
+                        override fun onEvent(id: String?, event: String?, data: String?) {}
+                    }
+                )
+                fail("Expected ApiException(401)")
+            } catch (e: HostApiClient.ApiException) {
+                assertEquals(401, e.statusCode)
+            }
+            assertFalse(
+                "HTTP 401 ApiException must not mark direct HTTPS fallback unhealthy",
+                TailcatManager.get().isDirectFallbackUnhealthy
+            )
+
+            // 3. Genuine IOException while still active SHOULD trigger failover marking
+            val deadUrl = "http://127.0.0.1:${server.port}/"
+            server.shutdown()
+            seedDualPathCredentials(deadUrl, fakeTailcatLink, "tok-dual", "dev-dual")
+            TailcatManager.get().clearDirectFallbackUnhealthy()
+            try {
+                HostApiClient.openLiveSseStream(
+                    context,
+                    "/notifications/hang",
+                    null,
+                    false,
+                    { true },
+                    object : HostApiClient.SseListener {
+                        override fun onConnected() {}
+                        override fun onEvent(id: String?, event: String?, data: String?) {}
+                    }
+                )
+                fail("Expected IOException against closed server")
+            } catch (_: java.io.IOException) {
+                // Expected transport failure
+            }
+            assertTrue(
+                "Genuine IOException while active should trigger failover recovery",
+                TailcatManager.get().isDirectFallbackUnhealthy || TailcatManager.get().isFallbackActive
+            )
+        } finally {
+            executor.shutdownNow()
+            runCatching { server.shutdown() }
+        }
+    }
+
+    @Test
+    fun seedNotifications_emptyArrayMarksSeeded_andOnNotificationsClearedKeepsSeededWithoutCursor() {
+        val deviceId = "dev-empty-seed"
+        seedPairedCredentials("http://127.0.0.1:18990", "tok-empty", deviceId)
+        assertFalse(Storage.isNotificationsSeeded(context))
+        assertNull(Storage.getNotificationCursor(context))
+
+        Storage.seedNotifications(context, deviceId, JSONArray())
+        assertTrue("Empty initial seed must still mark notifications as seeded", Storage.isNotificationsSeeded(context))
+        assertNull(Storage.getNotificationCursor(context))
+
+        // Seeding non-empty sets cursor and stays seeded
+        Storage.seedNotifications(
+            context,
+            deviceId,
+            JSONArray().put(JSONObject().put("id", "n-100").put("createdAtMs", 5000L))
+        )
+        assertEquals("n-100", Storage.getNotificationCursor(context))
+        assertTrue(Storage.isNotificationsSeeded(context))
+
+        // Clearing removes cursor while staying seeded so new notifications are never swallowed
+        Storage.onNotificationsCleared(context)
+        assertNull(Storage.getNotificationCursor(context))
+        assertTrue(Storage.isNotificationsSeeded(context))
+        assertTrue(Storage.acceptNotification(context, deviceId, "n-101", true))
+        assertEquals("n-101", Storage.getNotificationCursor(context))
+    }
+
+    @Test
+    fun createChannels_usesV3AndDeletesStaleV2Channels() {
+        val nm = context.getSystemService(NotificationManager::class.java)!!
+        nm.createNotificationChannel(
+            android.app.NotificationChannel(
+                "messages_v2_ping_1_open_blip",
+                "RokBot Messages",
+                NotificationManager.IMPORTANCE_HIGH
+            )
+        )
+        nm.createNotificationChannel(
+            android.app.NotificationChannel(
+                "attention_v2_ping_1_open_blip",
+                "RokBot Attention",
+                NotificationManager.IMPORTANCE_HIGH
+            )
+        )
+
+        Storage.setStringPref(context, "play_notification_sound", "1")
+        Storage.setStringPref(context, "notification_sound_key", "ping_1_open_blip")
+        NotificationService.createChannels(context)
+
+        val msgId = NotificationService.activeChannelId(context, false)
+        val attId = NotificationService.activeChannelId(context, true)
+        assertEquals("messages_v3_ping_1_open_blip", msgId)
+        assertEquals("attention_v3_ping_1_open_blip", attId)
+        assertNull(nm.getNotificationChannel("messages_v2_ping_1_open_blip"))
+        assertNull(nm.getNotificationChannel("attention_v2_ping_1_open_blip"))
+        assertNotNull(nm.getNotificationChannel(msgId))
+        assertNotNull(nm.getNotificationChannel(attId))
     }
 }

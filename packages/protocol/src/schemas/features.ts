@@ -823,6 +823,7 @@ export const SuggestionsSettingsSchema = z.object({
   completionEnabled: z.boolean(),
   learningEnabled: z.boolean(),
   localCompletionEnabled: z.boolean(),
+  runningChipsEnabled: z.boolean().optional(),
   displayStyle: SuggestionsDisplayStyleSchema.optional(),
   aiPrompt: z.string().optional(),
   completionPrompt: z.string().optional(),
@@ -844,6 +845,7 @@ export const SuggestionItemSchema = z.object({
 export const SuggestionsResponseSchema = z.object({
   enabled: z.boolean(),
   aiEnabled: z.boolean(),
+  runningChipsEnabled: z.boolean().optional(),
   quickPhrases: z.array(QuickPhraseSchema),
   aiSuggestions: z.array(z.string()),
   frequentSuggestions: z.array(z.string()).optional(),

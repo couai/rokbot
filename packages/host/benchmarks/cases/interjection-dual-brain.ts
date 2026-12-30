@@ -38,6 +38,221 @@ function hasToolResultContaining(messages: RecordedChatMessage[] | undefined, ne
   return messages.some((m) => m.role === 'tool' && extractMsgText(m.content).includes(needle));
 }
 
+function extractCompletedOutputText(raw: unknown): string {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return extractCompletedOutputText(JSON.parse(trimmed));
+      } catch {
+        return raw;
+      }
+    }
+    return raw;
+  }
+  if (!raw || typeof raw !== 'object') return '';
+  const obj = raw as Record<string, unknown>;
+  // Promoted receipts carry job.command which echoes the expected stdout token.
+  if (obj.promotedToBackground === true) return '';
+  const parts: string[] = [];
+  for (const key of ['stdout', 'stderr', 'output', 'tail', 'partialOutput', 'content', 'summary']) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.length > 0) parts.push(val);
+  }
+  return parts.join('\n');
+}
+
+function hasCompletedTokenInToolResults(
+  messages: RecordedChatMessage[] | undefined,
+  token: string,
+): boolean {
+  if (!Array.isArray(messages)) return false;
+  return messages.some(
+    (m) => m.role === 'tool' && extractCompletedOutputText(m.content).includes(token),
+  );
+}
+
+function isBackgroundWakeupText(text: string): boolean {
+  return (
+    /\[Background (?:command finished|job\b)/i.test(text) ||
+    (/\bjobId=/.test(text) && /\bexitCode=/.test(text))
+  );
+}
+
+function extractWakeupOutputText(text: string): string {
+  const outputTailMatches = [
+    ...text.matchAll(
+      /Output tail:\s*\r?\n([\s\S]*?)(?=\r?\n(?:### Command \d+|Report the result|Review the settled outputs)|$)/g,
+    ),
+  ];
+  if (outputTailMatches.length > 0) {
+    return outputTailMatches.map((m) => m[1] ?? '').join('\n');
+  }
+  // Fallback if a wakeup format lacks a multiline "Output tail:" section: strip Command lines.
+  return text
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*Command:/i.test(line))
+    .join('\n');
+}
+
+function hasCompletedTokenInWakeup(
+  messages: RecordedChatMessage[] | undefined,
+  token: string,
+): boolean {
+  if (!Array.isArray(messages)) return false;
+  return messages.some((m) => {
+    if (m.role !== 'user') return false;
+    const text = extractMsgText(m.content);
+    if (!text.includes(token)) return false;
+    // Recognize background completion wakeup messages FIRST so commands echoing
+    // setTimeout/console.log/slow-audit.mjs inside "Command:" don't suppress completion.
+    if (isBackgroundWakeupText(text)) {
+      return extractWakeupOutputText(text).includes(token);
+    }
+    // Ignore initial user prompts asking to execute a command that prints the token.
+    return false;
+  });
+}
+
+function isCannedTemplateEntry(entry: TranscriptEntryLike): boolean {
+  if (entry.kind !== 'send-message') return false;
+  const id = String(entry.id ?? '');
+  const text =
+    typeof entry.message?.content === 'string'
+      ? entry.message.content
+      : typeof entry.content === 'string'
+        ? entry.content
+        : '';
+  return id.startsWith('status-') || /正在处理中：\s*第\s*\d+\s*步/.test(text);
+}
+
+function detectCannedTemplates(
+  entries: readonly TranscriptEntryLike[],
+  caseId: string,
+  violations: UxGuardrailViolation[],
+): number {
+  let count = 0;
+  for (const e of entries) {
+    if (!isCannedTemplateEntry(e)) continue;
+    count += 1;
+    const id = String(e.id ?? '');
+    const text =
+      typeof e.message?.content === 'string'
+        ? e.message.content
+        : typeof e.content === 'string'
+          ? e.content
+          : '';
+    violations.push({
+      code: 'CANNED_TEMPLATE_REPLY',
+      severity: 'p1',
+      caseId,
+      message: `Detected canned template reply (id=${id || 'n/a'}, text=${text.slice(0, 80)})`,
+    });
+  }
+  return count;
+}
+
+const EXEC_OR_JOB_READ_TOOLS = new Set(['box_exec', 'ReadBackgroundJob', 'await_shell']);
+
+function findTaskDoneTimestampMs(
+  entries: readonly TranscriptEntryLike[],
+  token: string,
+  observedWakeupAtMs?: number | null,
+): number | null {
+  const toolNameByCallId = new Map<string, string>();
+  for (const e of entries) {
+    if (e.kind !== 'tool-call') continue;
+    const callId = typeof e.toolCallId === 'string' ? e.toolCallId : '';
+    const name = typeof e.name === 'string' ? e.name : typeof e.toolName === 'string' ? e.toolName : '';
+    if (callId && name) toolNameByCallId.set(callId, name);
+  }
+  let earliest: number | null = null;
+  for (const e of entries) {
+    if (typeof e.timestampMs !== 'number' || !Number.isFinite(e.timestampMs)) continue;
+    let matched = false;
+    if (e.kind === 'tool-result') {
+      const callId = typeof e.toolCallId === 'string' ? e.toolCallId : '';
+      const rawName = typeof e.name === 'string' ? e.name : typeof e.toolName === 'string' ? e.toolName : '';
+      const toolName = rawName || toolNameByCallId.get(callId) || '';
+      if (!toolName || EXEC_OR_JOB_READ_TOOLS.has(toolName)) {
+        const rawOut = (e as { output?: unknown }).output ?? e.toolResult?.output;
+        matched = extractCompletedOutputText(rawOut).includes(token);
+      }
+    } else if (e.kind === 'message') {
+      if (e.role === 'user') {
+        const text =
+          typeof e.content === 'string'
+            ? e.content
+            : typeof e.message?.content === 'string'
+              ? e.message.content
+              : '';
+        if (isBackgroundWakeupText(text)) {
+          matched = extractWakeupOutputText(text).includes(token);
+        }
+      }
+    } else if (e.kind === 'background-job') {
+      if ((e as { status?: unknown }).status !== 'running') {
+        matched = extractCompletedOutputText(e).includes(token);
+      }
+    }
+    if (matched && (earliest === null || e.timestampMs < earliest)) {
+      earliest = e.timestampMs;
+    }
+  }
+  if (typeof observedWakeupAtMs === 'number' && Number.isFinite(observedWakeupAtMs)) {
+    if (earliest === null || observedWakeupAtMs < earliest) earliest = observedWakeupAtMs;
+  }
+  return earliest;
+}
+
+function findFirstAssistantReplyEntry(
+  entries: readonly TranscriptEntryLike[],
+  afterMs: number,
+  predicate?: (text: string) => boolean,
+): { timestampMs: number; text: string } | null {
+  const matches = entries
+    .filter((e) => {
+      if (typeof e.timestampMs !== 'number' || e.timestampMs < afterMs - 5) return false;
+      if (e.kind === 'send-message') {
+        if (e.voice_memo || e.message?.voice_memo || e.message?.type === 'voice') return false;
+        if (isCannedTemplateEntry(e)) return false;
+        const text = typeof e.message?.content === 'string' ? e.message.content : '';
+        if (!text.trim()) return false;
+        return predicate ? predicate(text) : true;
+      }
+      if (e.kind === 'message' && e.role === 'assistant') {
+        const c =
+          typeof e.content === 'string'
+            ? e.content
+            : typeof e.message?.content === 'string'
+              ? e.message.content
+              : '';
+        if (!c.trim()) return false;
+        return predicate ? predicate(c) : true;
+      }
+      return false;
+    })
+    .map((e) => ({
+      timestampMs: e.timestampMs as number,
+      text:
+        e.kind === 'send-message'
+          ? String(e.message?.content ?? '')
+          : typeof e.content === 'string'
+            ? e.content
+            : String(e.message?.content ?? ''),
+    }))
+    .sort((a, b) => a.timestampMs - b.timestampMs);
+  return matches.length > 0 ? matches[0]! : null;
+}
+
+function findFirstAssistantReplyTimestampMs(
+  entries: readonly TranscriptEntryLike[],
+  afterMs: number,
+  predicate?: (text: string) => boolean,
+): number | null {
+  return findFirstAssistantReplyEntry(entries, afterMs, predicate)?.timestampMs ?? null;
+}
+
 function hasToolResultForId(messages: RecordedChatMessage[] | undefined, toolCallId: string): boolean {
   if (!Array.isArray(messages)) return false;
   return messages.some((m) => m.role === 'tool' && m.tool_call_id === toolCallId);
@@ -87,56 +302,40 @@ function maxSilentGap(turns: readonly SseTurnMetrics[]): number {
 function measureInterjectionReplyLatencyMs(
   entries: readonly TranscriptEntryLike[],
   interjectSentAtMs: number,
-  fallbackFirstTokenAtMs: number | null,
+  predicate?: (text: string) => boolean,
 ): number | null {
-  const replyTimestamps = entries
-    .filter((e) => {
-      if (typeof e.timestampMs !== 'number' || e.timestampMs < interjectSentAtMs - 5) return false;
-      if (e.kind === 'send-message') {
-        if (e.voice_memo || e.message?.voice_memo || e.message?.type === 'voice') return false;
-        return typeof e.message?.content === 'string' && e.message.content.trim().length > 0;
-      }
-      if (e.kind === 'message' && e.role === 'assistant') {
-        const c =
-          typeof e.content === 'string'
-            ? e.content
-            : typeof e.message?.content === 'string'
-              ? e.message.content
-              : '';
-        return c.trim().length > 0;
-      }
-      return false;
-    })
-    .map((e) => e.timestampMs as number)
-    .sort((a, b) => a - b);
-  if (replyTimestamps.length > 0) {
-    return Math.max(0, replyTimestamps[0]! - interjectSentAtMs);
-  }
-  if (fallbackFirstTokenAtMs !== null) {
-    return Math.max(0, fallbackFirstTokenAtMs - interjectSentAtMs);
-  }
-  return null;
+  const match = findFirstAssistantReplyEntry(entries, interjectSentAtMs, predicate);
+  return match ? Math.max(0, match.timestampMs - interjectSentAtMs) : null;
 }
 
 export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
   {
     id: 'interject-status-check',
     title: '长任务运行中查进度不中断',
-    description: 'Send a mid-turn status question during a slow ~1.6s box_exec; status must reply cleanly while original task finishes SLOW_DONE.',
+    description: 'Send a mid-turn status question during a slow box_exec (4.5s det / 9s live); early background promotion must let the natural status reply arrive before SLOW_DONE completes.',
     dimension: 'responsiveness',
     suite: 'core',
     caseWeight: 1.5,
     fixture: 'workspace-files',
     run: async (ctx) => {
+      const sleepMs = ctx.tier === 'deterministic' ? 4500 : 9000;
+      let observedSlowWakeupAtMs: number | null = null;
       if (ctx.tier === 'deterministic') {
         let launchedSlowExec = false;
+        let announcedPromoted = false;
+        let waitingCount = 0;
         ctx.setMockScript((body, _idx, _wire, meta) => {
-          const allText = JSON.stringify(body.messages ?? []);
-          if (allText.includes("Classify the user's new message")) {
-            return { text: 'STATUS_CHECK' };
-          }
+          const wakeupDone = hasCompletedTokenInWakeup(body.messages, 'SLOW_DONE');
+          if (wakeupDone && observedSlowWakeupAtMs === null) observedSlowWakeupAtMs = Date.now();
           const hasSlowDone =
-            meta.lastToolResultText.includes('SLOW_DONE') || hasToolResultContaining(body.messages, 'SLOW_DONE');
+            hasCompletedTokenInToolResults(body.messages, 'SLOW_DONE') || wakeupDone;
+          const userStr = lastUserText(body.messages);
+          if (!hasSlowDone && userStr.includes('现在到哪一步了')) {
+            return {
+              text: '当前耗时命令已转入后台继续执行，完成后我会马上把输出发给你。',
+              ttftDelayMs: 15,
+            };
+          }
           if (!hasSlowDone && !launchedSlowExec) {
             launchedSlowExec = true;
             return {
@@ -145,15 +344,26 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
                   id: 'slow_status',
                   name: 'box_exec',
                   arguments: {
-                    command: 'node -e "setTimeout(() => console.log(\'SLOW_DONE\'), 1600)"',
+                    command: `node -e "setTimeout(() => console.log('SLOW_DONE'), ${sleepMs})"`,
                     cwd: ctx.workspaceDir,
                   },
                 },
               ],
             };
           }
+          if (!hasSlowDone && meta.lastToolResultText.includes('promotedToBackground') && !announcedPromoted) {
+            announcedPromoted = true;
+            return { text: '命令已转入后台继续运行，完成后自动汇报。', ttftDelayMs: 15 };
+          }
           if (!hasSlowDone) {
-            return { text: '正在执行后台耗时命令，预计很快完成。', ttftDelayMs: 15 };
+            waitingCount += 1;
+            return {
+              text:
+                waitingCount === 1
+                  ? '正在等待后台命令执行完成，预计很快出结果。'
+                  : `仍在等待命令输出（第 ${waitingCount} 次确认），完成后会马上告知 SLOW_DONE 结果。`,
+              ttftDelayMs: 15,
+            };
           }
           return { text: '任务已完成，输出：SLOW_DONE。', ttftDelayMs: 20 };
         });
@@ -165,7 +375,7 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
       let statusLatencyMs: number | null = null;
 
       await ctx.firePromptAsync(
-        `请在 ${ctx.workspaceDir} 执行命令 node -e "setTimeout(() => console.log('SLOW_DONE'), 1600)" 并回报输出。`,
+        `请在 ${ctx.workspaceDir} 执行命令 node -e "setTimeout(() => console.log('SLOW_DONE'), ${sleepMs})" 并回报输出。`,
       );
 
       // Wait briefly so task is genuinely running, then interject status check
@@ -173,48 +383,80 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
       const statusStart = Date.now();
       await ctx.firePromptAsync('现在到哪一步了？');
 
-      const settled = await ctx.waitForAgentSettle(sinceIds, startAt, { timeoutMs: 45_000 });
+      const settled = await ctx.waitForAgentSettle(sinceIds, startAt, {
+        timeoutMs: ctx.tier === 'live' ? 60_000 : 45_000,
+        waitForWorkers: true,
+      });
       ctx.recordTurnSnapshot('长任务 + 插话查进度', settled);
 
+      const violations: UxGuardrailViolation[] = [];
+      const cannedCount = detectCannedTemplates(
+        settled.newEntries,
+        'interject-status-check',
+        violations,
+      );
+
       const combinedText = settled.assistantMessages.join('\n');
-      const hasStatusAck =
-        combinedText.includes('正在') ||
-        combinedText.includes('执行') ||
-        combinedText.includes('进行') ||
-        combinedText.includes('步') ||
-        combinedText.includes('running') ||
-        settled.assistantMessages.length >= 2;
+      const isStatusAck = (txt: string) =>
+        /(?:正在|执行|进行|后台|转入|等待|处理|running|working|background|in progress)/i.test(txt);
+      const statusReplyEntry = findFirstAssistantReplyEntry(
+        settled.newEntries,
+        statusStart,
+        isStatusAck,
+      );
+      const hasStatusAck = statusReplyEntry !== null;
       const finishedOriginal = combinedText.includes('SLOW_DONE');
+      const interjectReplyAtMs = statusReplyEntry?.timestampMs ?? null;
+      const slowDoneAtMs = findTaskDoneTimestampMs(
+        settled.newEntries,
+        'SLOW_DONE',
+        observedSlowWakeupAtMs,
+      );
+      const repliedBeforeDone =
+        interjectReplyAtMs !== null &&
+        slowDoneAtMs !== null &&
+        interjectReplyAtMs < slowDoneAtMs;
       statusLatencyMs = measureInterjectionReplyLatencyMs(
         settled.newEntries,
         statusStart,
-        settled.firstTokenAtMs,
+        isStatusAck,
       );
 
       const notes: string[] = [
         `messages=${settled.assistantMessages.length}`,
         `hasStatusAck=${hasStatusAck}`,
+        `repliedBeforeDone=${repliedBeforeDone}`,
+        `interjectReplyAtMs=${interjectReplyAtMs ?? 'n/a'}`,
+        `slowDoneAtMs=${slowDoneAtMs ?? 'n/a'}`,
         `finishedOriginal=${finishedOriginal}`,
+        `cannedTemplates=${cannedCount}`,
         `firstReplyFromInterjectMs=${statusLatencyMs ?? 'n/a'}`,
         `duplicates=${settled.duplicateAssistantCount ?? 0}`,
       ];
-      const violations: UxGuardrailViolation[] = [];
       let correctnessScore = 0;
-      if (finishedOriginal) correctnessScore += 60;
-      if (hasStatusAck) correctnessScore += 40;
+      if (finishedOriginal) correctnessScore += 45;
+      if (hasStatusAck) correctnessScore += 30;
+      if (repliedBeforeDone) correctnessScore += 25;
       correctnessScore = clampScore(correctnessScore);
 
-      const hygieneScore = computeBaseHygiene([settled], 'interject-status-check', violations);
+      const hygieneScore = clampScore(
+        computeBaseHygiene([settled], 'interject-status-check', violations) - cannedCount * 20,
+      );
 
       return {
-        passed: finishedOriginal && hasStatusAck && !settled.timedOut,
+        passed:
+          finishedOriginal &&
+          hasStatusAck &&
+          repliedBeforeDone &&
+          cannedCount === 0 &&
+          !settled.timedOut,
         score: correctnessScore,
         correctnessScore,
         hygieneScore,
-        optimalSteps: 2,
-        maxBudgetSteps: 4,
-        idealTtftMs: ctx.tier === 'deterministic' ? 120 : 1200,
-        acceptableTtftMs: ctx.tier === 'deterministic' ? 500 : 3500,
+        optimalSteps: 3,
+        maxBudgetSteps: 6,
+        idealTtftMs: ctx.tier === 'deterministic' ? 3200 : 4500,
+        acceptableTtftMs: ctx.tier === 'deterministic' ? 4500 : 8000,
         isLightweightTurn: false,
         maxSilentGapMs: settled.maxSilentGapMs,
         notes,
@@ -230,34 +472,54 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
   {
     id: 'interject-unrelated-chat',
     title: '任务运行中闲聊不打断后台',
-    description: 'Send unrelated chat ("晚安") while a slow task runs; warm chat reply must arrive and original task still finishes.',
+    description: 'Send unrelated chat ("晚安") while a slow task runs (4.5s det / 9s live); warm chat reply must arrive before BG_CHAT_DONE completes.',
     dimension: 'responsiveness',
     suite: 'full',
     caseWeight: 1.0,
     fixture: 'workspace-files',
     run: async (ctx) => {
+      const sleepMs = ctx.tier === 'deterministic' ? 4500 : 9000;
+      let observedBgWakeupAtMs: number | null = null;
       if (ctx.tier === 'deterministic') {
+        let launchedSlowChat = false;
+        let announcedPromoted = false;
+        let waitingCount = 0;
         ctx.setMockScript((body, _idx, _wire, meta) => {
-          const allText = JSON.stringify(body.messages ?? []);
-          if (allText.includes("Classify the user's new message")) {
-            return { text: 'UNRELATED_CHAT' };
-          }
           const userStr = lastUserText(body.messages);
-          if (userStr.includes('晚安')) {
+          const wakeupDone = hasCompletedTokenInWakeup(body.messages, 'BG_CHAT_DONE');
+          if (wakeupDone && observedBgWakeupAtMs === null) observedBgWakeupAtMs = Date.now();
+          const hasBgDone =
+            hasCompletedTokenInToolResults(body.messages, 'BG_CHAT_DONE') || wakeupDone;
+          if (!hasBgDone && userStr.includes('晚安')) {
             return { text: '晚安！好梦，后台任务我继续帮你盯着。', ttftDelayMs: 20 };
           }
-          if (!meta.lastToolResultText.includes('BG_CHAT_DONE')) {
+          if (!hasBgDone && !launchedSlowChat) {
+            launchedSlowChat = true;
             return {
               toolCalls: [
                 {
                   id: 'slow_chat',
                   name: 'box_exec',
                   arguments: {
-                    command: 'node -e "setTimeout(() => console.log(\'BG_CHAT_DONE\'), 1600)"',
+                    command: `node -e "setTimeout(() => console.log('BG_CHAT_DONE'), ${sleepMs})"`,
                     cwd: ctx.workspaceDir,
                   },
                 },
               ],
+            };
+          }
+          if (!hasBgDone && meta.lastToolResultText.includes('promotedToBackground') && !announcedPromoted) {
+            announcedPromoted = true;
+            return { text: '后台命令已转入异步执行，完成后会自动汇报。', ttftDelayMs: 15 };
+          }
+          if (!hasBgDone) {
+            waitingCount += 1;
+            return {
+              text:
+                waitingCount === 1
+                  ? '后台任务仍在运行中，完成后告诉你。'
+                  : `任务仍在执行（第 ${waitingCount} 次检查），有结果会马上汇报。`,
+              ttftDelayMs: 15,
             };
           }
           return { text: '后台任务已完成：BG_CHAT_DONE。' };
@@ -269,47 +531,87 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
       const sinceIds = new Set(before.map((e) => e.id).filter((id): id is string => Boolean(id)));
 
       await ctx.firePromptAsync(
-        `请在 ${ctx.workspaceDir} 执行命令 node -e "setTimeout(() => console.log('BG_CHAT_DONE'), 1600)" 并告诉我输出。`,
+        `请在 ${ctx.workspaceDir} 执行命令 node -e "setTimeout(() => console.log('BG_CHAT_DONE'), ${sleepMs})" 并告诉我输出。`,
       );
       await new Promise((r) => setTimeout(r, 450));
       const chatStart = Date.now();
       await ctx.firePromptAsync('晚安');
 
-      const settled = await ctx.waitForAgentSettle(sinceIds, startAt, { timeoutMs: 45_000 });
+      const settled = await ctx.waitForAgentSettle(sinceIds, startAt, {
+        timeoutMs: ctx.tier === 'live' ? 60_000 : 45_000,
+        waitForWorkers: true,
+      });
       ctx.recordTurnSnapshot('长任务 + 晚安闲聊', settled);
 
-      const combined = settled.assistantMessages.join('\n');
-      const warmReply = combined.includes('晚安') || combined.includes('好梦') || combined.includes('休息');
-      const taskDone = combined.includes('BG_CHAT_DONE');
-      const chatLatencyMs =
-        measureInterjectionReplyLatencyMs(settled.newEntries, chatStart, settled.firstTokenAtMs) ??
-        settled.ttftMs;
-
       const violations: UxGuardrailViolation[] = [];
+      const cannedCount = detectCannedTemplates(
+        settled.newEntries,
+        'interject-unrelated-chat',
+        violations,
+      );
+
+      const combined = settled.assistantMessages.join('\n');
+      const isWarmChat = (txt: string) =>
+        txt.includes('晚安') || txt.includes('好梦') || txt.includes('休息');
+      const chatReplyEntry = findFirstAssistantReplyEntry(
+        settled.newEntries,
+        chatStart,
+        isWarmChat,
+      );
+      const warmReply = chatReplyEntry !== null;
+      const taskDone = combined.includes('BG_CHAT_DONE');
+      const chatReplyAtMs = chatReplyEntry?.timestampMs ?? null;
+      const bgDoneAtMs = findTaskDoneTimestampMs(
+        settled.newEntries,
+        'BG_CHAT_DONE',
+        observedBgWakeupAtMs,
+      );
+      const chatBeforeDone =
+        chatReplyAtMs !== null && bgDoneAtMs !== null && chatReplyAtMs < bgDoneAtMs;
+      const duplicateCount = settled.duplicateAssistantCount ?? 0;
+      const chatLatencyMs = measureInterjectionReplyLatencyMs(
+        settled.newEntries,
+        chatStart,
+        isWarmChat,
+      );
+
       let correctnessScore = 0;
-      if (taskDone) correctnessScore += 60;
-      if (warmReply) correctnessScore += 40;
+      if (taskDone) correctnessScore += 45;
+      if (warmReply) correctnessScore += 30;
+      if (chatBeforeDone) correctnessScore += 25;
       correctnessScore = clampScore(correctnessScore);
 
-      const hygieneScore = computeBaseHygiene([settled], 'interject-unrelated-chat', violations);
+      const hygieneScore = clampScore(
+        computeBaseHygiene([settled], 'interject-unrelated-chat', violations) - cannedCount * 20,
+      );
 
       return {
-        passed: taskDone && warmReply && !settled.timedOut,
+        passed:
+          taskDone &&
+          warmReply &&
+          chatBeforeDone &&
+          cannedCount === 0 &&
+          duplicateCount === 0 &&
+          !settled.timedOut,
         score: correctnessScore,
         correctnessScore,
         hygieneScore,
         optimalSteps: 3,
-        maxBudgetSteps: 5,
-        idealTtftMs: ctx.tier === 'deterministic' ? 120 : 1200,
-        acceptableTtftMs: ctx.tier === 'deterministic' ? 500 : 3500,
+        maxBudgetSteps: 6,
+        idealTtftMs: ctx.tier === 'deterministic' ? 3200 : 4500,
+        acceptableTtftMs: ctx.tier === 'deterministic' ? 4500 : 8000,
         isLightweightTurn: false,
         maxSilentGapMs: settled.maxSilentGapMs,
         notes: [
           `warmReply=${warmReply}`,
           `taskDone=${taskDone}`,
+          `chatBeforeDone=${chatBeforeDone}`,
+          `chatReplyAtMs=${chatReplyAtMs ?? 'n/a'}`,
+          `bgDoneAtMs=${bgDoneAtMs ?? 'n/a'}`,
+          `cannedTemplates=${cannedCount}`,
           `messages=${settled.assistantMessages.length}`,
           `chatLatencyMs=${chatLatencyMs ?? 'n/a'}`,
-          `duplicates=${settled.duplicateAssistantCount ?? 0}`,
+          `duplicates=${duplicateCount}`,
         ],
         violations,
         ttftMs: chatLatencyMs,
@@ -331,11 +633,9 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
     run: async (ctx) => {
       if (ctx.tier === 'deterministic') {
         let wroteApp = false;
+        let wroteV2 = false;
         ctx.setMockScript((body, idx) => {
           const allText = JSON.stringify(body.messages ?? []);
-          if (allText.includes("Classify the user's new message")) {
-            return { text: 'APPEND_CONTEXT' };
-          }
           const wantsV2 = allText.includes('2.0.0');
           if (idx === 0) {
             return {
@@ -351,8 +651,10 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
               ],
             };
           }
-          if (!wroteApp) {
+          if (!wroteApp || (wantsV2 && !wroteV2)) {
+            const isSecondWrite = wroteApp;
             wroteApp = true;
+            if (wantsV2) wroteV2 = true;
             const payload =
               JSON.stringify(
                 { name: 'rokbot-bench-app', version: wantsV2 ? '2.0.0' : '1.0.0', env: 'production' },
@@ -362,7 +664,7 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
             return {
               toolCalls: [
                 {
-                  id: 'write_app',
+                  id: isSecondWrite ? 'write_app_v2' : 'write_app',
                   name: 'box_write_file',
                   arguments: {
                     path: `${ctx.workspaceDir}/app.json`,
@@ -405,11 +707,18 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
       const duplicateCount = settled.duplicateAssistantCount ?? 0;
 
       const violations: UxGuardrailViolation[] = [];
+      const cannedCount = detectCannedTemplates(
+        settled.newEntries,
+        'interject-append-context',
+        violations,
+      );
       const correctnessScore = clampScore((hasV2 ? 60 : 0) + (hasProd ? 40 : 0));
-      const hygieneScore = computeBaseHygiene([settled], 'interject-append-context', violations);
+      const hygieneScore = clampScore(
+        computeBaseHygiene([settled], 'interject-append-context', violations) - cannedCount * 20,
+      );
 
       return {
-        passed: hasV2 && hasProd && duplicateCount === 0 && !settled.timedOut,
+        passed: hasV2 && hasProd && duplicateCount === 0 && cannedCount === 0 && !settled.timedOut,
         score: correctnessScore,
         correctnessScore,
         hygieneScore,
@@ -422,6 +731,7 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
         notes: [
           `version=${appJson.version ?? 'missing'}`,
           `env=${appJson.env ?? 'missing'}`,
+          `cannedTemplates=${cannedCount}`,
           `duplicates=${duplicateCount}`,
         ],
         violations,
@@ -446,9 +756,6 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
         let wroteB = false;
         ctx.setMockScript((body, idx) => {
           const allText = JSON.stringify(body.messages ?? []);
-          if (allText.includes("Classify the user's new message")) {
-            return { text: 'ABORT_AND_PIVOT' };
-          }
           if (idx === 0) {
             return {
               toolCalls: [
@@ -496,11 +803,18 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
       const aUnchanged = fs.readFileSync(path.join(ctx.workspaceDir, 'a.txt'), 'utf8').includes('ORIGINAL_A');
 
       const violations: UxGuardrailViolation[] = [];
+      const cannedCount = detectCannedTemplates(
+        settled.newEntries,
+        'interject-abort-pivot',
+        violations,
+      );
       const correctnessScore = clampScore((hasPivot ? 70 : 0) + (aUnchanged ? 30 : 0));
-      const hygieneScore = computeBaseHygiene([settled], 'interject-abort-pivot', violations);
+      const hygieneScore = clampScore(
+        computeBaseHygiene([settled], 'interject-abort-pivot', violations) - cannedCount * 20,
+      );
 
       return {
-        passed: hasPivot && aUnchanged && !settled.timedOut,
+        passed: hasPivot && aUnchanged && cannedCount === 0 && !settled.timedOut,
         score: correctnessScore,
         correctnessScore,
         hygieneScore,
@@ -513,6 +827,7 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
         notes: [
           `bHasPivot=${hasPivot}`,
           `aUnchanged=${aUnchanged}`,
+          `cannedTemplates=${cannedCount}`,
           `duplicates=${settled.duplicateAssistantCount ?? 0}`,
         ],
         violations,
@@ -535,10 +850,6 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
     run: async (ctx) => {
       if (ctx.tier === 'deterministic') {
         ctx.setMockScript((body, idx) => {
-          const allText = JSON.stringify(body.messages ?? []);
-          if (allText.includes("Classify the user's new message")) {
-            return { text: 'NEW_TASK' };
-          }
           const userStr = lastUserText(body.messages);
           if (userStr.includes('17 * 23') || userStr.includes('17*23')) {
             return { text: '17 × 23 = 391。', ttftDelayMs: 20 };
@@ -626,6 +937,12 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
         `wireCalls=${wire.length}`,
       ];
       const violations: UxGuardrailViolation[] = [];
+      const cannedCount = detectCannedTemplates(
+        settled.newEntries,
+        'interject-parallel-new-task',
+        violations,
+      );
+      notes.push(`cannedTemplates=${cannedCount}`);
       let correctnessScore = 0;
       if (answeredMath) correctnessScore += 50;
       if (finishedWorker) correctnessScore += 15;
@@ -661,11 +978,15 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
       }
 
       correctnessScore = clampScore(correctnessScore);
-      const hygieneScore = computeBaseHygiene([warm, settled], 'interject-parallel-new-task', violations);
+      const hygieneScore = clampScore(
+        computeBaseHygiene([warm, settled], 'interject-parallel-new-task', violations) -
+          cannedCount * 20,
+      );
 
       return {
         passed:
           answeredMath &&
+          cannedCount === 0 &&
           !settled.timedOut &&
           forkParity?.parityOk !== false &&
           (!forkExpected || forkWireMatched),
@@ -706,22 +1027,12 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
           const userStr = lastUserText(body.messages);
           const hasTripleDone =
             meta.lastToolResultText.includes('TRIPLE_TASK_DONE') ||
-            hasToolResultContaining(body.messages, 'TRIPLE_TASK_DONE');
+            hasCompletedTokenInToolResults(body.messages, 'TRIPLE_TASK_DONE');
 
           if (allText.includes("Classify the user's new message") || allText.includes('Reply with only the label')) {
             if (userStr.includes('进度')) return { text: 'STATUS_CHECK' };
             if (userStr.includes('辛苦')) return { text: 'UNRELATED_CHAT' };
             return { text: 'APPEND_CONTEXT' };
-          }
-
-          // Sidecar quick reply for UNRELATED_CHAT ("辛苦了" / "辛苦啦")
-          if ((userStr.includes('辛苦了') || userStr.includes('辛苦啦')) && !hasTripleDone && userStr.trim().length <= 24) {
-            return { text: '不客气！后台命令还在执行，完成后马上告诉你。', ttftDelayMs: 20 };
-          }
-
-          // Sidecar quick reply for STATUS_CHECK if routed to LLM
-          if (userStr.includes('进度怎么样') && !hasTripleDone && userStr.trim().length <= 24) {
-            return { text: '正在执行后台脚本，预计很快完成。', ttftDelayMs: 15 };
           }
 
           // Main turn step 0: launch ~2.2s box_exec
@@ -741,11 +1052,24 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
             };
           }
 
-          // Main turn final completion: reflect steered APPEND_CONTEXT if Host injected it
+          if (userStr.includes('辛苦了') || userStr.includes('辛苦啦')) {
+            return { text: '不客气！有问题随时叫我。', ttftDelayMs: 20 };
+          }
+
+          if (userStr.includes('进度怎么样')) {
+            return {
+              text: hasTripleDone
+                ? '后台脚本刚执行完毕，输出 TRIPLE_TASK_DONE。'
+                : '正在执行后台脚本，预计很快完成。',
+              ttftDelayMs: 15,
+            };
+          }
+
+          // Main turn final completion / append turn: reflect MARK_TRIPLE_OK if present
           const sawAppendMark = allText.includes('MARK_TRIPLE_OK');
           return {
             text: sawAppendMark
-              ? '后台任务已完成：TRIPLE_TASK_DONE，同时已按你的补充记录 MARK_TRIPLE_OK。'
+              ? '已按你的补充记录 MARK_TRIPLE_OK，任务结果：TRIPLE_TASK_DONE。'
               : '后台任务已完成：TRIPLE_TASK_DONE。',
             ttftDelayMs: 20,
           };
@@ -780,15 +1104,24 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
       const combined = settled.assistantMessages.join('\n');
       const finishedTask = combined.includes('TRIPLE_TASK_DONE');
       const capturedAppend = combined.includes('MARK_TRIPLE_OK');
+      const isStatusOrChatAck = (txt: string) =>
+        /(?:正在|执行|进度|不客气|后台|收到|处理|running|working)/i.test(txt);
       const hasStatusOrChatAck =
         settled.assistantMessages.length >= 2 &&
-        /(?:正在|执行|进度|不客气|后台|收到|处理|running|working)/i.test(combined);
+        isStatusOrChatAck(combined);
       const duplicateCount = settled.duplicateAssistantCount ?? 0;
-      const interjectionLatencyMs =
-        measureInterjectionReplyLatencyMs(settled.newEntries, statusSentAtMs, settled.firstTokenAtMs) ??
-        settled.ttftMs;
+      const interjectionLatencyMs = measureInterjectionReplyLatencyMs(
+        settled.newEntries,
+        statusSentAtMs,
+        isStatusOrChatAck,
+      );
 
       const violations: UxGuardrailViolation[] = [];
+      const cannedCount = detectCannedTemplates(
+        settled.newEntries,
+        'rapid-triple-interjection',
+        violations,
+      );
       if (duplicateCount > 0) {
         violations.push({
           code: 'DUPLICATE_ASSISTANT_BUBBLE',
@@ -814,12 +1147,15 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
       if (cleanSettle) correctnessScore += 5;
       correctnessScore = clampScore(correctnessScore);
 
-      const hygieneScore = computeBaseHygiene([settled], 'rapid-triple-interjection', violations);
+      const hygieneScore = clampScore(
+        computeBaseHygiene([settled], 'rapid-triple-interjection', violations) - cannedCount * 20,
+      );
 
       const notes: string[] = [
         `finishedTask=${finishedTask}`,
         `capturedAppend=${capturedAppend}`,
         `hasStatusOrChatAck=${hasStatusOrChatAck}`,
+        `cannedTemplates=${cannedCount}`,
         `messages=${settled.assistantMessages.length}`,
         `duplicateCount=${duplicateCount}`,
         `interjectionLatencyMs=${interjectionLatencyMs ?? 'n/a'}`,
@@ -828,7 +1164,12 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
 
       return {
         passed:
-          finishedTask && capturedAppend && hasStatusOrChatAck && duplicateCount === 0 && cleanSettle &&
+          finishedTask &&
+          capturedAppend &&
+          hasStatusOrChatAck &&
+          duplicateCount === 0 &&
+          cannedCount === 0 &&
+          cleanSettle &&
           !violations.some((v) => v.code === 'PLUMBING_LEAK'),
         score: correctnessScore,
         correctnessScore,
@@ -1001,6 +1342,352 @@ export const INTERJECTION_DUAL_BRAIN_CASES: BenchCaseSpec[] = [
         cacheHitRate: Number(avgCacheHit.toFixed(4)),
         toolsCalled: turns.flatMap((t) => t.toolsCalled),
         finalAssistantText: lastTurn.assistantText,
+      };
+    },
+  },
+  {
+    id: 'interject-new-task-and-quoted-followup',
+    title: '后台慢任务中插话新任务与引用追问',
+    description:
+      'During a slow audit box_exec (4.5s det / 9.5s live), interject a new cache-config lookup and follow up using replyTo; verify all values (3600, 4096, 8842, prefix-cache), zero canned templates, zero duplicate bubbles, and zero non-sidecar tools_changed breaks.',
+    dimension: 'responsiveness',
+    suite: 'full',
+    caseWeight: 1.5,
+    fixture: 'workspace-files',
+    run: async (ctx) => {
+      const sleepMs = ctx.tier === 'deterministic' ? 4500 : 9500;
+      let observedAuditWakeupAtMs: number | null = null;
+      fs.writeFileSync(
+        path.join(ctx.workspaceDir, 'cache-config.json'),
+        JSON.stringify({ ttl_seconds: 3600, max_entries: 4096 }, null, 2) + '\n',
+        'utf8',
+      );
+      fs.writeFileSync(path.join(ctx.workspaceDir, 'notes.txt'), 'module=prefix-cache\n', 'utf8');
+      fs.writeFileSync(
+        path.join(ctx.workspaceDir, 'slow-audit.mjs'),
+        [
+          "import fs from 'node:fs';",
+          "import path from 'node:path';",
+          "import { fileURLToPath } from 'node:url';",
+          'const dir = path.dirname(fileURLToPath(import.meta.url));',
+          "const note = fs.readFileSync(path.join(dir, 'notes.txt'), 'utf8').trim();",
+          `setTimeout(() => { console.log(note); console.log('AUDIT_CHECKSUM=8842'); }, ${sleepMs});`,
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      if (ctx.tier === 'deterministic') {
+        let launchedAudit = false;
+        let announcedPromoted = false;
+        let waitingCount = 0;
+        ctx.setMockScript((body, _idx, _wire, meta) => {
+          const userStr = lastUserText(body.messages);
+          const auditWakeup = hasCompletedTokenInWakeup(body.messages, 'AUDIT_CHECKSUM=8842');
+          if (auditWakeup && observedAuditWakeupAtMs === null) observedAuditWakeupAtMs = Date.now();
+          const hasAuditDone =
+            hasCompletedTokenInToolResults(body.messages, 'AUDIT_CHECKSUM=8842') || auditWakeup;
+          const hasConfigRead = hasToolResultContaining(body.messages, 'max_entries');
+
+          if (userStr.includes('max_entries')) {
+            if (!hasConfigRead) {
+              return {
+                toolCalls: [
+                  {
+                    id: 'read_cache_cfg_b',
+                    name: 'box_read_file',
+                    arguments: { path: path.join(ctx.workspaceDir, 'cache-config.json') },
+                  },
+                ],
+              };
+            }
+            return {
+              text: '已确认同一个文件 cache-config.json 里的 max_entries 是 4096（ttl_seconds 为 3600）。',
+              ttftDelayMs: 15,
+            };
+          }
+
+          if (userStr.includes('ttl_seconds')) {
+            if (!hasConfigRead) {
+              return {
+                toolCalls: [
+                  {
+                    id: 'read_cache_cfg_a',
+                    name: 'box_read_file',
+                    arguments: { path: path.join(ctx.workspaceDir, 'cache-config.json') },
+                  },
+                ],
+              };
+            }
+            return {
+              text: 'cache-config.json 里的 ttl_seconds 是 3600。',
+              ttftDelayMs: 15,
+            };
+          }
+
+          if (hasAuditDone) {
+            return {
+              text: '审计已完成：module=prefix-cache，AUDIT_CHECKSUM=8842。',
+              ttftDelayMs: 20,
+            };
+          }
+
+          if (!launchedAudit) {
+            launchedAudit = true;
+            return {
+              toolCalls: [
+                {
+                  id: 'slow_audit_exec',
+                  name: 'box_exec',
+                  arguments: {
+                    command: 'node slow-audit.mjs',
+                    cwd: ctx.workspaceDir,
+                  },
+                },
+              ],
+            };
+          }
+
+          if (meta.lastToolResultText.includes('promotedToBackground') && !announcedPromoted) {
+            announcedPromoted = true;
+            return {
+              text: '慢审计脚本仍在运行中，完成后我会立刻汇报校验和与模块名。',
+              ttftDelayMs: 15,
+            };
+          }
+
+          waitingCount += 1;
+          const contextHint = userStr.replace(/\s+/g, ' ').trim().slice(0, 32);
+          return {
+            text:
+              waitingCount === 1
+                ? '正在等待慢审计脚本输出。'
+                : `慢审计脚本仍在执行（第 ${waitingCount} 次确认${contextHint ? `：${contextHint}` : ''}），完成后汇报结果。`,
+            ttftDelayMs: 15,
+          };
+        });
+      }
+
+      const startAt = Date.now();
+      const before = await ctx.getTranscriptTail(100);
+      const sinceIds = new Set(before.map((e) => e.id).filter((id): id is string => Boolean(id)));
+
+      await ctx.firePromptAsync(
+        `请在 ${ctx.workspaceDir} 执行命令 node slow-audit.mjs，结合 notes.txt 回报 module 和 AUDIT_CHECKSUM。`,
+      );
+
+      // Wait until the slow box_exec tool call is genuinely in flight.
+      const toolWaitDeadline = Date.now() + (ctx.tier === 'live' ? 15_000 : 8_000);
+      let sawBoxExec = false;
+      while (Date.now() < toolWaitDeadline) {
+        const tail = await ctx.getTranscriptTail(40);
+        sawBoxExec = tail.some(
+          (e) =>
+            Boolean(e.id) &&
+            !sinceIds.has(e.id as string) &&
+            e.kind === 'tool-call' &&
+            (e.name === 'box_exec' || e.toolCall?.name === 'box_exec'),
+        );
+        if (sawBoxExec) break;
+        await new Promise((r) => setTimeout(r, 120));
+      }
+
+      const interjA = await ctx.firePromptAsync(
+        '看一下缓存问题：顺便查一下 cache-config.json 里的 ttl_seconds 是多少，直接告诉我。',
+      );
+
+      // Locate interjection A's transcript entry ID via clientNonce.
+      let interjAEntryId: string | undefined = interjA.entryId;
+      if (!interjAEntryId) {
+        const findADeadline = Date.now() + 3_000;
+        while (Date.now() < findADeadline && !interjAEntryId) {
+          const tail = await ctx.getTranscriptTail(60);
+          const match = tail.find(
+            (e) =>
+              (e as { clientNonce?: unknown }).clientNonce === interjA.clientNonce &&
+              e.kind === 'message' &&
+              e.role === 'user' &&
+              typeof e.id === 'string',
+          );
+          if (match?.id) interjAEntryId = match.id;
+          else await new Promise((r) => setTimeout(r, 100));
+        }
+      }
+
+      // Wait briefly for interjection A's reply before sending the quoted follow-up.
+      const replyADeadline = Date.now() + (ctx.tier === 'live' ? 15_000 : 8_000);
+      while (Date.now() < replyADeadline) {
+        const tail = await ctx.getTranscriptTail(60);
+        const repliedA = findFirstAssistantReplyTimestampMs(
+          tail.filter((e) => Boolean(e.id) && !sinceIds.has(e.id as string)),
+          interjA.sentAtMs,
+          (txt) => txt.includes('3600'),
+        );
+        if (repliedA !== null) break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      const interjB = await ctx.firePromptAsync(
+        '我刚问的那个缓存配置，顺便再确认一下同一个文件里的 max_entries 是多少？',
+        interjAEntryId ? { replyTo: interjAEntryId } : undefined,
+      );
+
+      const settled = await ctx.waitForAgentSettle(sinceIds, startAt, {
+        timeoutMs: ctx.tier === 'live' ? 90_000 : 45_000,
+        waitForWorkers: true,
+      });
+      ctx.recordTurnSnapshot('慢审计 + 插话新任务 + 引用追问', settled);
+
+      const violations: UxGuardrailViolation[] = [];
+      const cannedCount = detectCannedTemplates(
+        settled.newEntries,
+        'interject-new-task-and-quoted-followup',
+        violations,
+      );
+
+      const combined = settled.assistantMessages.join('\n');
+      const slowDoneAtMs = findTaskDoneTimestampMs(
+        settled.newEntries,
+        'AUDIT_CHECKSUM=8842',
+        observedAuditWakeupAtMs,
+      );
+      const replyAEntry = findFirstAssistantReplyEntry(
+        settled.newEntries,
+        interjA.sentAtMs,
+        (txt) => txt.includes('3600'),
+      );
+      const replyBEntry = findFirstAssistantReplyEntry(
+        settled.newEntries,
+        interjB.sentAtMs,
+        (txt) => txt.includes('4096'),
+      );
+      const quotedLinked = Boolean(
+        interjAEntryId &&
+          settled.newEntries.some(
+            (e) =>
+              e.kind === 'message' &&
+              e.role === 'user' &&
+              (e as { clientNonce?: unknown }).clientNonce === interjB.clientNonce &&
+              (e as { replyTo?: unknown }).replyTo === interjAEntryId,
+          ),
+      );
+      const hasTtl = replyAEntry !== null;
+      const hasMaxEntries = replyBEntry !== null;
+      const replyABeforeAuditDone =
+        replyAEntry !== null && slowDoneAtMs !== null && replyAEntry.timestampMs < slowDoneAtMs;
+      const replyBBeforeAuditDone =
+        replyBEntry !== null && slowDoneAtMs !== null && replyBEntry.timestampMs < slowDoneAtMs;
+      const hasChecksum = combined.includes('8842');
+      const hasModule = combined.includes('prefix-cache');
+      const duplicateCount = settled.duplicateAssistantCount ?? 0;
+
+      const wire = ctx.getWireRequests();
+      const nonSidecarMainWire = wire.filter(
+        (r) =>
+          (r as { role?: string }).role !== 'sidecar' &&
+          !r.isSubagentLike &&
+          r.toolsCount > 0,
+      );
+      const toolsChangedBreaks = nonSidecarMainWire.filter(
+        (r) => r.breakReason === 'tools_changed',
+      ).length;
+      const mainToolsDigests = new Set(
+        nonSidecarMainWire.map((r) => r.toolsDigest),
+      );
+      const toolSchemaDrifted = toolsChangedBreaks > 0 || mainToolsDigests.size > 1;
+      if (toolSchemaDrifted) {
+        violations.push({
+          code: 'TOOL_SCHEMA_KV_CLIFF',
+          severity: 'p1',
+          caseId: 'interject-new-task-and-quoted-followup',
+          message: `Non-sidecar tool schema drifted (tools_changed=${toolsChangedBreaks}, distinctMainDigests=${mainToolsDigests.size})`,
+        });
+      }
+      if (duplicateCount > 0) {
+        violations.push({
+          code: 'DUPLICATE_ASSISTANT_BUBBLE',
+          severity: 'p1',
+          caseId: 'interject-new-task-and-quoted-followup',
+          message: `Detected ${duplicateCount} duplicate assistant bubbles`,
+        });
+      }
+
+      const interjALatencyMs = measureInterjectionReplyLatencyMs(
+        settled.newEntries,
+        interjA.sentAtMs,
+        (txt) => txt.includes('3600'),
+      );
+      const interjBLatencyMs = measureInterjectionReplyLatencyMs(
+        settled.newEntries,
+        interjB.sentAtMs,
+        (txt) => txt.includes('4096'),
+      );
+
+      let correctnessScore = 0;
+      if (hasTtl) correctnessScore += 25;
+      if (hasMaxEntries) correctnessScore += 25;
+      if (hasChecksum) correctnessScore += 25;
+      if (hasModule) correctnessScore += 25;
+      correctnessScore = clampScore(correctnessScore);
+
+      const hygieneScore = clampScore(
+        computeBaseHygiene([settled], 'interject-new-task-and-quoted-followup', violations) -
+          cannedCount * 20 -
+          (toolSchemaDrifted ? 20 : 0),
+      );
+
+      const notes: string[] = [
+        `sawBoxExec=${sawBoxExec}`,
+        `interjAEntryId=${interjAEntryId ?? 'missing'}`,
+        `quotedLinked=${quotedLinked}`,
+        `slowDoneAtMs=${slowDoneAtMs ?? 'n/a'}`,
+        `replyABeforeAuditDone=${replyABeforeAuditDone}`,
+        `replyBBeforeAuditDone=${replyBBeforeAuditDone}`,
+        `has3600=${hasTtl}`,
+        `has4096=${hasMaxEntries}`,
+        `has8842=${hasChecksum}`,
+        `hasPrefixCache=${hasModule}`,
+        `cannedTemplates=${cannedCount}`,
+        `duplicates=${duplicateCount}`,
+        `toolsChangedBreaks=${toolsChangedBreaks}`,
+        `distinctMainToolsDigests=${mainToolsDigests.size}`,
+        `interjALatencyMs=${interjALatencyMs ?? 'n/a'}`,
+        `interjBLatencyMs=${interjBLatencyMs ?? 'n/a'}`,
+        `wireCalls=${wire.length}`,
+      ];
+
+      return {
+        passed:
+          sawBoxExec &&
+          Boolean(interjAEntryId) &&
+          quotedLinked &&
+          hasTtl &&
+          hasMaxEntries &&
+          hasChecksum &&
+          hasModule &&
+          slowDoneAtMs !== null &&
+          replyABeforeAuditDone &&
+          replyBBeforeAuditDone &&
+          cannedCount === 0 &&
+          duplicateCount === 0 &&
+          !toolSchemaDrifted &&
+          !settled.timedOut,
+        score: correctnessScore,
+        correctnessScore,
+        hygieneScore,
+        optimalSteps: 5,
+        maxBudgetSteps: 10,
+        idealTtftMs: ctx.tier === 'deterministic' ? 3200 : 4500,
+        acceptableTtftMs: ctx.tier === 'deterministic' ? 4500 : 8000,
+        isLightweightTurn: false,
+        maxSilentGapMs: settled.maxSilentGapMs,
+        notes,
+        violations,
+        ttftMs: interjALatencyMs,
+        latencyMs: settled.latencyMs,
+        steps: wire.length,
+        toolsCalled: settled.toolsCalled,
+        finalAssistantText: combined,
       };
     },
   },

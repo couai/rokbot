@@ -19,6 +19,32 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.3.11',
+    date: '2026-12-31',
+    highlightsZh: [
+      '智能建议总开关与快捷动作开关（#687）：新增建议功能总开关（关闭后隐藏并停用所有建议浮层、快捷短语、习惯学习与补全）以及运行中快捷动作条开关，状态持久同步至本地与服务端。',
+      '非简中界面的 Host 进度文案本地化与 CJK 标题保留（#690、#694）：在英文及其他非简中界面中自动翻译 Host 下发的简中步骤标签，同时保留繁体中文、日文与自然语言任务标题。',
+      '后台调度校准、静默自动化隔离与移动端通知/HTTPS 修复（#685、#689、#691–#693、#695–#697）：重任务自动移交后台执行并稳定工具 Schema 缓存，隔离静默只读自动化不干扰主对话，并修复 Android 后台通知游标初始化与直连 HTTPS 偏好路由。',
+    ],
+    highlightsEn: [
+      'Suggestions Master Switch & Running-Chips Toggle (#687): Adds a master suggestions switch (turning off all suggestion surfaces, quick phrases, habits, and completions) plus a running-chips toggle persisted in UI state and Host settings.',
+      'Localized Host Progress Labels & CJK Preservation (#690, #694): Translates Host-generated Simplified Chinese progress labels in non-zh-CN UIs while preserving Traditional Chinese, Japanese, and natural-language CJK titles.',
+      'Background Delegation, Silent Automation Isolation & Mobile Reliability (#685, #689, #691–#693, #695–#697): Auto-handoffs heavy turns to background workers with stable tool schemas, isolates silent read-only automations, and fixes Android background notification cursor seeding and direct HTTPS routing.',
+    ],
+    items: [
+      {
+        zh: '新增建议功能总开关与运行中快捷动作条开关，并在界面状态与设置中持久化（#687）。',
+        en: 'Adds a master suggestions switch and running-chips toggle persisted in UI state and settings (#687).',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '为非简体中文界面翻译 Host 简中步骤标签，同时保留繁体中文、日文与自然语言任务标题（#690、#694）。',
+        en: 'Localizes Host-generated Simplified Chinese step labels for non-zh-CN UIs while preserving zh-TW, Japanese, and natural-language CJK titles (#690, #694).',
+        platforms: ['desktop', 'web'],
+      },
+    ],
+  },
+  {
     version: '0.3.10',
     date: '2026-12-30',
     highlightsZh: [

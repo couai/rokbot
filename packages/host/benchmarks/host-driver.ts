@@ -626,6 +626,17 @@ export class HostBenchClient {
     return (await resp.json()) as Record<string, unknown>;
   }
 
+  async getSessionProjection(agentId: string): Promise<Record<string, unknown>> {
+    try {
+      const res = (await this.rpc('getSessionProjection', { agentId })) as {
+        projection?: Record<string, unknown>;
+      };
+      return res?.projection ?? {};
+    } catch {
+      return {};
+    }
+  }
+
   async compactContext(
     agentId: string,
     scope: 'main' | 'workers' | 'all' = 'main',
@@ -912,16 +923,24 @@ export class HostBenchClient {
 
         if (!isRunning) {
           let workersRunning = 0;
+          let bgJobsRunning = 0;
           if (waitForWorkers) {
-            const ctx = await this.inspectContext(agentId);
+            const [ctx, proj] = await Promise.all([
+              this.inspectContext(agentId),
+              this.getSessionProjection(agentId),
+            ]);
             const workers = Array.isArray(ctx.workers)
               ? (ctx.workers as Array<{ status?: string; inFlight?: boolean }>)
               : [];
             workersRunning = workers.filter(
               (w) => w.inFlight === true || w.status === 'running' || w.status === 'queued',
             ).length;
+            const bgJobs = Array.isArray(proj.backgroundJobs)
+              ? (proj.backgroundJobs as Array<{ status?: string }>)
+              : [];
+            bgJobsRunning = bgJobs.filter((j) => j.status === 'running').length;
           }
-          if (workersRunning === 0) {
+          if (workersRunning === 0 && bgJobsRunning === 0) {
             const settleWindowMs =
               sawRunning || firstTokenAtMs !== null || firstActivityAtMs !== null ? 280 : 1200;
             if (idleSinceMs === null) {

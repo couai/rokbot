@@ -2,18 +2,18 @@ import type { ScenarioKey, TolerantTranscriptEntry } from '@rokbot/protocol';
 import { sleepAbortable } from '../util/fetch-retry.js';
 import { uuid } from '../util/ids.js';
 import { hasVisibleText } from '../util/silent-reply.js';
-import type { ChatHistory } from './chat-history.js';
+import { registerPendingDeferredToolCommit, type ChatHistory } from './chat-history.js';
 import { autoCompactionThreshold } from './compaction.js';
 import { isContextReminder, turnReminder, type SentPrefixState } from './context-planner.js';
 import {
   checkForAgentMessageLooping, createLoopReminderMessage, createMaxStepsFallbackNotice,
-  decideMidTurnSteerIntent, decideSemanticLoopProgress, estimateChatMessagesSize,
-  ExplorationBudgetTracker, isCancelOrRedirectToolMessage, isStatusCheckMessage,
+  decideSemanticLoopProgress, estimateChatMessagesSize,
+  ExplorationBudgetTracker,
   RepeatToolReminderTracker, resolveMaxSteps, summarizeTaskIntent, ToolTimeoutSuspension,
   TurnStateHandle, TurnVerificationTracker,
   type SummarizableEntry, type TurnSteerHandle,
 } from './engine/index.js';
-import type { ChatMessage, ToolCall, Usage } from './providers/types.js';
+import type { ChatMessage, ToolCall, ToolSpec, Usage } from './providers/types.js';
 import type { TurnRouteSnapshot } from './router.js';
 import type { TurnAttachments } from './turn-attachments.js';
 import {
@@ -21,17 +21,55 @@ import {
   HIDDEN_REPLY_DEDUPE_WINDOW_MS, isDuplicateOfRecentBotReply, isExactConstrainedReplyPrompt,
   TurnDelivery,
 } from './turn-delivery.js';
-import { createInFlightKickoffGuard } from './turn-kickoff.js';
 import type { TurnGeneration, TurnLifecycle } from './turn-lifecycle.js';
 import type { TurnOptions } from './turn-options.js';
 import { createTurnRetries, type TurnRetryDeps } from './turn-retry.js';
-import { prepareStepRequest, type StepRequestDeps } from './turn-step-request.js';
+import { prepareStepRequest, type StepCandidate, type StepRequestDeps } from './turn-step-request.js';
 import { createStepStream } from './turn-stream.js';
 import { createTurnToolBatch, type TurnToolBatchDeps, type TurnToolResult } from './turn-tool-batch.js';
 import { appendToolFeedback, recentToolSteps } from './turn-tool-feedback.js';
 import type { ToolInteraction } from './turn-tool-pause.js';
 import { addUsage, createStepUsage, type StepUsageDeps } from './turn-usage.js';
 import { runMaxStepsWrapUp } from './turn-wrap-up.js';
+import type { WorkerDelegation } from './worker-delegation.js';
+
+const NO_HANDOFF_TOOL_NAMES = new Set([
+  'DispatchWorkerTask',
+  'CheckWorkerStatus',
+  'MessageWorker',
+  'CancelWorker',
+  'Task',
+  'spawn_subagent',
+  'await_subagent',
+  'steer_subagent',
+  'stop_subagent',
+  'list_subagents',
+]);
+
+function hasCleanToolResultBoundary(msgs: readonly ChatMessage[]): boolean {
+  let idx = msgs.length - 1;
+  while (idx >= 0) {
+    const m = msgs[idx]!;
+    if (m.role === 'user' && isContextReminder(m)) {
+      idx -= 1;
+      continue;
+    }
+    break;
+  }
+  if (idx < 0 || msgs[idx]!.role !== 'tool') return false;
+  const answeredIds = new Set<string>();
+  while (idx >= 0) {
+    const m = msgs[idx]!;
+    if (m.role !== 'tool') break;
+    if (m.toolCallId) answeredIds.add(m.toolCallId);
+    idx -= 1;
+  }
+  const asst = idx >= 0 ? msgs[idx] : undefined;
+  if (!asst || asst.role !== 'assistant') return false;
+  const tcs = asst.toolCalls;
+  if (!Array.isArray(tcs) || tcs.length === 0) return false;
+  return tcs.every((tc) => !tc.id || answeredIds.has(tc.id));
+}
 
 interface TurnStepsDeps extends TurnToolBatchDeps, StepRequestDeps, StepUsageDeps, TurnRetryDeps {
   turns: TurnLifecycle;
@@ -43,6 +81,7 @@ interface TurnStepsDeps extends TurnToolBatchDeps, StepRequestDeps, StepUsageDep
   appendReplyToPrompt: (agentId: string, text: string, replyTo?: string) => string;
   executeTurn: (agentId: string, userId: string, prompt: string, regeneratedFromEntryId?: string,
     options?: TurnOptions) => Promise<void>;
+  handOffMainTurnToBackground?: WorkerDelegation['handOffMainTurnToBackground'];
   getLastUserTurnAtMs?: (agentId: string) => number;
   onBackgroundJobReported?: (agentId: string, jobId: string) => void;
 }
@@ -156,23 +195,21 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
     });
   };
   if (steerHandle) turn.setSteeringSeal(sealSteering);
+  const isPotentiallyExcludableAutomation =
+    turnOpts?.role === 'automation' && Boolean(turnOpts?.hiddenPrompt) && !isGroup;
+  const stagedActivatedTools = isPotentiallyExcludableAutomation ? new Set<string>() : null;
+  if (stagedActivatedTools && turnOpts?.turnOutcome) {
+    const speakerId = speaker.id !== convId ? speaker.id : undefined;
+    registerPendingDeferredToolCommit(turnOpts.turnOutcome, () => {
+      if (stagedActivatedTools.size > 0) {
+        deps.history.activateDeferredTools(convId, [...stagedActivatedTools], speakerId);
+      }
+    });
+  }
   const retries = createTurnRetries(deps, {
     conversation, speaker, turnOpts, signal, messages, turnToolNamesUsed, addReminder, steerHandle,
     turnState, delivery, verificationTracker, isHiddenTurn: dedupeHiddenReplies, isSilenceAllowedTurn,
     isDuplicateHiddenReply,
-  });
-  const kickoffGuard = createInFlightKickoffGuard(deps, {
-    conversation,
-    speaker,
-    userId,
-    requestId,
-    author,
-    isGroup,
-    isHiddenTurn: Boolean(isHiddenTurn),
-    turnOpts,
-    turnSignal: signal,
-    delivery,
-    getUserPrompt: () => progressPrompt,
   });
   if (
     !isHiddenTurn &&
@@ -182,7 +219,10 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
     !isExactConstrainedReplyPrompt(progressPrompt)
   ) {
     const estimatedTokens = sentState?.rebuiltTokens ?? estimateChatMessagesSize(messages).tokens;
-    const contagion = detectRecentSilentToolContagion(messages, { estimatedTokens });
+    const contagion = detectRecentSilentToolContagion(messages, {
+      estimatedTokens,
+      reusablePrefixMessages: sentState?.messages,
+    });
     if (contagion.shouldReinforce) {
       let lastUserIdx = -1;
       for (let mi = messages.length - 1; mi >= 0; mi--) {
@@ -211,11 +251,57 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
     }
   }
   let loopBrokeEarly = false;
+  let allToolsReadOnly = true;
   let lastStepExecutedToolCalls = false;
-  let lastBatchToolCalls: ToolCall[] = [];
   let lastStepWasCuaVisual = false;
   let steeredByUser = false;
   let pendingSteerOnlyRetry = false;
+  let completedToolSteps = 0;
+  let lastOfferedTools: ToolSpec[] = [];
+  let lastCandidateForHandoff: StepCandidate | null = null;
+
+  const autoHandoffEnabled = process.env.ROKBOT_AUTO_BG_TURN_HANDOFF !== '0';
+  const autoHandoffSteps = Math.max(1, Number(process.env.ROKBOT_AUTO_BG_TURN_STEPS ?? 4));
+  const autoHandoffMinElapsedMs = Math.max(0, Number(process.env.ROKBOT_AUTO_BG_TURN_MIN_ELAPSED_MS ?? 12_000));
+  const autoHandoffMaxElapsedMs = Math.max(0, Number(process.env.ROKBOT_AUTO_BG_TURN_MS ?? 20_000));
+
+  const isHandoffEligible = (justRanTools?: readonly ToolCall[]): boolean => {
+    if (!autoHandoffEnabled || !deps.handOffMainTurnToBackground) return false;
+    if (isGroup || isHiddenTurn || turnOpts?.isOnboarding || turnOpts?.role === 'automation') return false;
+    if (deps.isDemoLlmMode() || signal.aborted || delivery.shouldEndTurn) return false;
+    if (completedToolSteps < 1 || lastOfferedTools.length === 0) return false;
+    if (isExactConstrainedReplyPrompt(progressPrompt)) return false;
+    const goal = deps.db.getAgentGoal(convId);
+    if (goal && goal.mode === 'same_session' && goal.status === 'active') return false;
+    if (turnState.maxSteps - turnState.stepIndex - 1 < 1) return false;
+    if (justRanTools?.some((tc) => NO_HANDOFF_TOOL_NAMES.has(tc.name))) return false;
+    return hasCleanToolResultBoundary(messages);
+  };
+
+  const tryHandOffToBackground = (): boolean => {
+    if (!deps.handOffMainTurnToBackground) return false;
+    const res = deps.handOffMainTurnToBackground({
+      parentAgentId: speaker.id,
+      conversationAgentId: convId,
+      userId,
+      prompt: turnTaskIntent || progressPrompt.slice(0, 300),
+      handoff: {
+        messages: messages.map((m) => ({ ...m })),
+        sentState,
+        tools: lastOfferedTools,
+        routeSnapshot,
+        ...(lastCandidateForHandoff?.providerId ? { providerId: lastCandidateForHandoff.providerId } : {}),
+        ...(lastCandidateForHandoff?.profileId ? { profileId: lastCandidateForHandoff.profileId } : {}),
+        ...(lastCandidateForHandoff?.model ? { model: lastCandidateForHandoff.model } : {}),
+        maxRemainingSteps: Math.max(1, turnState.maxSteps - turnState.stepIndex - 1),
+      },
+    });
+    return res.ok;
+  };
+
+  if (steerHandle) {
+    deps.turnSteer.setCanYieldHandoff(convId, steerHandle, () => isHandoffEligible());
+  }
 
   try {
     for (turnState.stepIndex = 0; turnState.stepIndex < turnState.maxSteps; turnState.stepIndex++) {
@@ -228,66 +314,12 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       if (steerHandle) {
         deps.turnSteer.setStepIndex(convId, steerHandle, turnState.stepIndex + 1);
         if (deps.turnSteer.hasPending(convId)) {
-          const activeTurnSummary =
-            [...messages]
-              .reverse()
-              .find(
-                (m) =>
-                  m.role === 'user' &&
-                  !isContextReminder(m) &&
-                  typeof m.content === 'string' &&
-                  m.content.trim().length > 0,
-              )?.content ?? '';
-          let steerGateResolved = false;
-          let steerGate: Awaited<ReturnType<typeof deps.router.resolveDecisionProvider>> | null = null;
           let steeredAny = false;
           while (true) {
             const steers = deps.turnSteer.pending(convId, steerHandle);
             if (steers.length === 0) break;
-            const needsSteerIntent =
-              Boolean(activeTurnSummary) &&
-              steers.some((s) => !(isCancelOrRedirectToolMessage(s.text) || isStatusCheckMessage(s.text)));
-            if (needsSteerIntent && !steerGateResolved && !deps.isDemoLlmMode()) {
-              steerGateResolved = true;
-              steerGate = await deps.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null);
-              turn.assertLive();
-            }
             for (const s of steers) {
               const steerPrompt = deps.appendReplyToPrompt(convId, s.text, s.replyTo);
-              const urgentSteer = isCancelOrRedirectToolMessage(s.text) || isStatusCheckMessage(s.text);
-              if (!urgentSteer && steerGate && steerGate.provider.kind !== 'openai-moderation' && activeTurnSummary) {
-                const intent = await decideMidTurnSteerIntent(steerGate.provider, {
-                  activeTurnSummary,
-                  incomingMessage: steerPrompt,
-                  signal,
-                });
-                deps.router.recordDecisionLog({
-                  agentId: convId,
-                  scenario: 'steerIntent',
-                  providerId: steerGate.providerId,
-                  model: steerGate.model,
-                  ok: intent.decision !== null,
-                  label: intent.decision,
-                  ...(intent.latencyMs !== undefined ? { latencyMs: intent.latencyMs } : {}),
-                });
-                turn.assertLive();
-                if (intent.decision === 'QUEUE_NEXT_TURN') {
-                  if (!deps.turnSteer.consume(convId, steerHandle, s)) continue;
-                  const queuedWorkKey = s.pendingWorkKey ?? deps.pendingWorkLedger.beginTurn(
-                    convId,
-                    `queued-${uuid().slice(0, 12)}`,
-                    s.text,
-                    Date.now(),
-                    { userId, role: 'parent', resumeAttempts: 0 },
-                  );
-                  const targetSeq = s.entryId ? deps.db.getTranscriptEntry(convId, s.entryId)?.seq : undefined;
-                  void deps.executeTurn(convId, userId, s.text, undefined, {
-                    pendingWorkKey: queuedWorkKey,
-                    ...(typeof targetSeq === 'number' && targetSeq > 0 ? { targetUserSeq: targetSeq } : {}),
-                  });
-                  continue;
-                }
-              }
               if (!deps.turnSteer.consume(convId, steerHandle, s)) continue;
               messages.push({ role: 'user', content: steerPrompt });
               progressPrompt = s.text;
@@ -311,9 +343,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
           pendingSteerOnlyRetry = false;
           if (steeredAny) {
             steeredByUser = true;
-            lastBatchToolCalls = [];
             delivery.onSteer();
-            kickoffGuard.resetForSteer();
             retries.onSteer(isGroup);
             explorationTracker.reset();
             repeatTracker.reset();
@@ -324,12 +354,9 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         }
       }
 
-      if (turnState.stepIndex >= 2 && lastBatchToolCalls.length > 0) {
-        kickoffGuard.maybeTriggerForMultiStep(turnState.stepIndex, lastBatchToolCalls);
-      }
-
       const stepStartMs = Date.now();
       const stepAbort = new AbortController();
+      const promoteAbort = new AbortController();
       // Composition outlives model streaming and remains attached through every
       // prefetched read, tool, approval decision and result in this step.
       const stepSignal = AbortSignal.any([signal, stepAbort.signal]);
@@ -340,14 +367,23 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         stepAbort.abort(new DOMException('User redirected this step', 'AbortError'));
       });
 
-      const requestDeps = isGroup ? {
+      const requestDeps = isGroup || stagedActivatedTools ? {
         ...deps,
         history: Object.assign(Object.create(deps.history), {
-          getEffectiveActivatedTools: (id: string) => deps.history.getEffectiveActivatedTools(id, speaker.id),
+          getEffectiveActivatedTools: (id: string) => {
+            const base = deps.history.getEffectiveActivatedTools(id, isGroup ? speaker.id : undefined);
+            if (!stagedActivatedTools || stagedActivatedTools.size === 0) return base;
+            const merged = new Set(base);
+            for (const name of stagedActivatedTools) merged.add(name);
+            return merged;
+          },
         }) as typeof deps.history,
       } : deps;
-      const request = prepareStepRequest(requestDeps, { ...params, sentState, lastStepWasCuaVisual, stepSignal, dedupeHiddenReplies });
+      const request = prepareStepRequest(requestDeps, {
+        ...params, sentState, lastStepWasCuaVisual, stepSignal, promoteSignal: promoteAbort.signal, dedupeHiddenReplies,
+      });
       const { stepScenario, stepRouteSnapshot, stepEffortOverride, offeredTools, offeredToolNames, hasDeferredTools, stepTools } = request;
+      lastOfferedTools = offeredTools;
       const plan = await request.plan.catch((error) => {
         // A pivot can arrive while an image is being compressed, before the
         // provider stream's error handler has been installed.
@@ -396,7 +432,8 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       const usage = createStepUsage(deps, {
         convId, userId, requestId, botId: speaker.id, stepIndex: turnState.stepIndex, stepStartMs,
         stepScenario, stepEffortOverride, stepCompactionSeq: request.stepCompactionSeq,
-        offeredTools, prefixCacheKey, ephemeralTailHash: params.ephemeralTailHash, plan, agg,
+        offeredTools, prefixCacheKey, ephemeralTailHash: params.ephemeralTailHash,
+        skipPrefixCommit: retries.turnLocalCompacted, plan, agg,
       });
       let retryProgressSnap: {
         retryTag: string;
@@ -568,6 +605,7 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         )) {
           stepSignal.throwIfAborted();
           lastCandidateInfo = candidate;
+          lastCandidateForHandoff = candidate;
           if (event.type === 'usage') usage.record(candidate, event.usage, stream.reply.firstTokenMs);
           else stream.accept(event, candidate);
           if (stream.loopDetected) break;
@@ -578,6 +616,17 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         stepTools.discardAll();
         if ((pivoted || stream.preempted) && !signal.aborted) {
           usage.preempt();
+          if (
+            !pivoted &&
+            stream.preempted &&
+            steerHandle &&
+            deps.turnSteer.isYieldRequested(convId, steerHandle) &&
+            isHandoffEligible() &&
+            tryHandOffToBackground()
+          ) {
+            loopBrokeEarly = true;
+            break;
+          }
           turnState.stepIndex--;
           continue;
         }
@@ -619,6 +668,17 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
 
       turn.assertLive();
       if (pivoted || stream.preempted) {
+        if (
+          !pivoted &&
+          stream.preempted &&
+          steerHandle &&
+          deps.turnSteer.isYieldRequested(convId, steerHandle) &&
+          isHandoffEligible() &&
+          tryHandOffToBackground()
+        ) {
+          loopBrokeEarly = true;
+          break;
+        }
         turnState.stepIndex--;
         continue;
       }
@@ -656,9 +716,41 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         turn, stepSignal, turnState, steerHandle, turnTaskIntent, pendingWorkKey: turnOpts?.pendingWorkKey,
         toolCallCount: turnToolNamesUsed.length, messages, toolCalls, stepTools, timeoutSuspension,
         delivery, verificationTracker,
+        ...(stagedActivatedTools ? {
+          onActivateDeferredTools: (names: string[]) => {
+            for (const name of names) {
+              if (typeof name === 'string' && name) stagedActivatedTools.add(name);
+            }
+          },
+        } : {}),
       });
+      for (const tc of toolCalls) {
+        if (!deps.tools.isReadOnlyTool(speaker.id, tc.name, tc.arguments, { userId })) {
+          allToolsReadOnly = false;
+        }
+      }
       let batchResult: TurnToolResult;
-      const cancelBatchKickoff = kickoffGuard.armForToolBatch(toolCalls);
+      const batchStartMs = Date.now();
+      let interjectPromoteTimer: ReturnType<typeof setTimeout> | undefined;
+      if (steerHandle) {
+        deps.turnSteer.setYieldNotifier(convId, steerHandle, () => {
+          const interjectPromoteMs = Number(process.env.ROKBOT_AUTO_BG_PROMOTE_ON_INTERJECT_MS ?? 3_000);
+          if (!Number.isFinite(interjectPromoteMs) || interjectPromoteMs < 0) return;
+          if (promoteAbort.signal.aborted || interjectPromoteTimer) return;
+          const delay = Math.max(0, interjectPromoteMs - (Date.now() - batchStartMs));
+          if (delay === 0) {
+            promoteAbort.abort();
+          } else {
+            interjectPromoteTimer = setTimeout(() => {
+              interjectPromoteTimer = undefined;
+              if (!promoteAbort.signal.aborted && !stepSignal.aborted) {
+                promoteAbort.abort();
+              }
+            }, delay);
+            interjectPromoteTimer.unref?.();
+          }
+        });
+      }
       try {
         batchResult = await batch.run();
         batch.assertStepLive();
@@ -668,7 +760,11 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         if (signal.aborted || !pivoted) throw err;
         continue;
       } finally {
-        cancelBatchKickoff();
+        if (interjectPromoteTimer) {
+          clearTimeout(interjectPromoteTimer);
+          interjectPromoteTimer = undefined;
+        }
+        if (steerHandle) deps.turnSteer.setYieldNotifier(convId, steerHandle, undefined);
         batch.dispose();
       }
 
@@ -702,6 +798,10 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         sentMessages: plan.messages, addReminder,
         buildVisionObservationMessage: deps.buildVisionObservationMessage,
       });
+      if (toolCalls.length > 0) {
+        completedToolSteps += 1;
+        if (steerHandle) deps.turnSteer.setHadToolWork(convId, steerHandle);
+      }
       lastStepWasCuaVisual = cuaVisual;
       if (repeatHardBreak) {
         appendStopNotice(/[\u4e00-\u9fff]/.test(lastUserPromptText)
@@ -761,6 +861,20 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         }
       }
 
+      if (toolCalls.length > 0) {
+        const yieldRequested = Boolean(steerHandle && deps.turnSteer.isYieldRequested(convId, steerHandle));
+        const elapsedMs = Date.now() - delivery.startedAtMs;
+        const heavyTrigger =
+          (completedToolSteps >= autoHandoffSteps && elapsedMs >= autoHandoffMinElapsedMs) ||
+          elapsedMs >= autoHandoffMaxElapsedMs;
+        if (isHandoffEligible(toolCalls) && (yieldRequested || heavyTrigger)) {
+          if (tryHandOffToBackground()) {
+            loopBrokeEarly = true;
+            break;
+          }
+        }
+      }
+
       delivery.remindProgress(toolCalls, turnState, turnOpts, () => deps.isDemoLlmMode(), addReminder, progressPrompt);
 
       // Best-effort speculative background summarization once context crosses 85% threshold.
@@ -783,7 +897,6 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         }
       }
       lastStepExecutedToolCalls = toolCalls.length > 0;
-      lastBatchToolCalls = toolCalls;
     }
 
     const hitMaxSteps = !loopBrokeEarly && !signal.aborted && lastStepExecutedToolCalls;
@@ -794,7 +907,6 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       !deps.pendingWorkLedger.shuttingDown &&
       deps.isAgentAlive(convId)
     ) {
-      kickoffGuard.dispose();
       let wrapUpText = '';
       let wrapUpSuppressedSilent = false;
       try {
@@ -829,7 +941,6 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
       }
     }
   } finally {
-    kickoffGuard.dispose();
     const obs = deps.lastObservedContext.get(convId);
     if (obs && obs.inFlight) {
       deps.lastObservedContext.set(convId, { ...obs, inFlight: false });
@@ -841,7 +952,8 @@ export async function runTurnSteps(deps: TurnStepsDeps, params: TurnSteps) {
         // non-fatal during shutdown
       }
     }
+    if (steerHandle) deps.turnSteer.setCanYieldHandoff(convId, steerHandle, undefined);
     sealSteering();
   }
-  return { loopBrokeEarly, sentState, agg };
+  return { loopBrokeEarly, sentState, agg, allToolsReadOnly };
 }

@@ -76,6 +76,8 @@ export class WorkerSession {
   tokensUsed = 0;
   stepsCompleted = 0;
   toolCallCount = 0;
+  deliveredToUser = false;
+  endAfterSendToUser = false;
 
   constructor(
     readonly deps: WorkerLoopDeps,
@@ -232,6 +234,9 @@ export class WorkerSession {
       }
     }
     const result = finalText || 'Subagent task completed.';
+    if (this.deliveredToUser && this.params.background) {
+      this.deps.workerActivity.backgroundWakeSkip.add(ctx.subagentId);
+    }
     this.persist(ctx, 'done', messages, { result });
     return { ok: true, result };
   }

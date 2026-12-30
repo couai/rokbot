@@ -58,6 +58,7 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
   turnOpts?: TurnOptions;
   shareParentPrefixForAutomation?: boolean;
   stepSignal: AbortSignal;
+  promoteSignal?: AbortSignal;
 }) {
   const { speaker, userId, requestId, author, messages, stepSignal,
     sentState, lastStepWasCuaVisual, scenario, routeSnapshot } = params;
@@ -170,6 +171,7 @@ export function prepareStepRequest(deps: StepRequestDeps, params: ToolInteractio
     speaker, userId, convId, requestId, author,
     isHiddenTurn: params.dedupeHiddenReplies ?? Boolean(params.turnOpts?.hiddenPrompt),
     offeredTools, offeredToolNames, stepSignal,
+    ...(params.promoteSignal ? { promoteSignal: params.promoteSignal } : {}),
     modelSupportsVision: visionKey,
     proactiveTurn: isProactiveTurn,
     role: params.turnOpts?.role,

@@ -248,7 +248,7 @@ export class PushDispatcher {
         const soundSlug = normalizePushSoundSlug(msg.sound);
         const muted = msg.playSound === false || soundSlug === 'none';
         const soundUnderscored = soundSlug.replace(/-/g, '_');
-        const channelId = muted ? 'messages_v2_silent' : `messages_v2_${soundUnderscored}`;
+        const channelId = muted ? 'messages_v3_silent' : `messages_v3_${soundUnderscored}`;
         const resp = await this.fetchImpl(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`, {
           method: 'POST',
           redirect: 'error',
@@ -383,9 +383,11 @@ export class PushDispatcher {
   async dispatchToUserDevices(
     userId: string,
     msg: PushPayload | ((device: DeviceRow) => PushPayload),
+    opts?: { skipForegroundDevices?: boolean },
   ): Promise<PushDispatchResult[]> {
     const devices = this.db.listDevices(userId).filter((dev) => {
       if (dev.revokedAtMs != null || !dev.pushCapable) return false;
+      if (opts?.skipForegroundDevices && this.harmonyDeviceForeground?.(dev.id)) return false;
       const prov = String(dev.pushConfig?.provider ?? 'none');
       return prov !== 'none' && prov !== 'sse';
     });

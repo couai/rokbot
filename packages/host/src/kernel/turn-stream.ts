@@ -221,6 +221,7 @@ export function createStepStream(deps: StreamDeps, options: ReplyOptions & {
         acceptParts(splitter.finish());
         continuationFilter.flush();
         if (loopDetected) break;
+        if (event.call.name === 'SendToUser') sawSendToUserStart = true;
         if (event.call.name !== 'SendToUser') emitFirstSignal('tool-progress', event.call.name);
         if (event.call.name !== 'SendToUser' && !sawSendToUserStart) reply.flushPreTool();
         reply.clearComposing();

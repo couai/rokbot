@@ -10,9 +10,7 @@ import {
   verifyForkPrefixParity,
 } from '../src/kernel/engine/fork-prefix.js';
 import {
-  classifyRunningTurnInterjection,
   detectPhantomDispatchText,
-  isIndependentNewTaskHeuristic,
 } from '../src/kernel/engine/frontdesk-triage.js';
 import {
   computeCodexSessionId,
@@ -316,8 +314,8 @@ describe('RokBot Harness v4: Unified Adaptive Engine', () => {
     });
   });
 
-  describe('4. Invariant 3 — No Phantom Dispatch & 5-Way Running-Turn Interjection', () => {
-    it('detects phantom dispatch promises accurately and classifies independent NEW_TASK heuristics', () => {
+  describe('4. Invariant 3 — No Phantom Dispatch & Busy-Turn Queueing', () => {
+    it('detects phantom dispatch promises accurately', () => {
       expect(detectPhantomDispatchText('好的，我先去统计 MBP 上这个仓库的代码量，再告诉你结果。')).toBe(true);
       expect(detectPhantomDispatchText('上一条派出的统计任务没有真正跑起来，我重新派一次，随后立刻把结果发给你。')).toBe(true);
       expect(detectPhantomDispatchText("I'll go check the logs and get back to you shortly.")).toBe(true);
@@ -334,14 +332,6 @@ describe('RokBot Harness v4: Unified Adaptive Engine', () => {
       expect(detectPhantomDispatchText('我已经帮你查过了，状态正常。')).toBe(false);
       expect(detectPhantomDispatchText('我看一下午都在忙这个，没来得及。')).toBe(false);
       expect(detectPhantomDispatchText('在的，有什么需要我做的？')).toBe(false);
-
-      // Independent NEW_TASK heuristics
-      expect(isIndependentNewTaskHeuristic('另外帮我查一下今天的部署日志')).toBe(true);
-      expect(isIndependentNewTaskHeuristic('Also check the latest git commit status')).toBe(true);
-      expect(isIndependentNewTaskHeuristic('好了吗')).toBe(false);
-      expect(isIndependentNewTaskHeuristic('停一下')).toBe(false);
-      expect(isIndependentNewTaskHeuristic('另外改成用 sqlite 存储')).toBe(false);
-      expect(isIndependentNewTaskHeuristic('晚安')).toBe(false);
     });
 
     it('retries once when model emits a phantom dispatch promise without calling tools', async () => {
@@ -424,9 +414,10 @@ describe('RokBot Harness v4: Unified Adaptive Engine', () => {
       expect(replies).toEqual(['直接给出结论：构建已通过。']);
     });
 
-    it('launches parallel forked worker for busy-turn NEW_TASK', async () => {
-      const mock = await startMockOpenAi((_body, _idx, res) => {
-        writeSseDelayedText(res, 'Task completed.', 250);
+    it('queues busy-turn user message directly to the real LLM without regex interception or canned status replies', async () => {
+      const mock = await startMockOpenAi((body, _idx, res) => {
+        const lastText = String(body.messages[body.messages.length - 1]?.content ?? '');
+        writeSseDelayedText(res, lastText.includes('构建状态') ? 'Build green.' : 'Task 1 completed.', 180);
       });
       const { server, admin } = createServerAndAdmin();
       server.db.saveModelConfig(
@@ -443,7 +434,6 @@ describe('RokBot Harness v4: Unified Adaptive Engine', () => {
         null,
       );
       const bot = server.db.listAllAgentRecords()[0]!;
-      const dispatchSpy = vi.spyOn(server.kernel, 'dispatchWorkerTask');
 
       server.kernel.sendPrompt({ agentId: bot.id, userId: admin.id, clientNonce: 'busy-1', prompt: 'Running task 1' });
       await new Promise((r) => setTimeout(r, 30));
@@ -453,13 +443,13 @@ describe('RokBot Harness v4: Unified Adaptive Engine', () => {
         clientNonce: 'busy-2',
         prompt: '另外帮我查一下今天的构建状态',
       });
-      expect(dispatchSpy).toHaveBeenCalledTimes(1);
-      expect(dispatchSpy.mock.calls[0]?.[0]).toMatchObject({
-        fork: true,
-        background: true,
-      });
       await server.kernel.drainAgent(bot.id);
-      await new Promise((r) => setTimeout(r, 300));
+      const replies = server.db
+        .getTranscriptTail(bot.id, undefined, 20)
+        .entries.filter((e) => e.kind === 'send-message')
+        .map((e) => String((e as { message?: { content?: string } }).message?.content ?? ''));
+      expect(replies).toContain('Task 1 completed.');
+      expect(replies).toContain('Build green.');
     });
   });
 
@@ -656,7 +646,7 @@ describe('RokBot Harness v4: Unified Adaptive Engine', () => {
     });
   });
 
-  describe('8. Real-token bug regressions — fork cache key, 0ms NEW_TASK & multi-endpoint testProfile', () => {
+  describe('8. Real-token bug regressions — fork cache key & multi-endpoint testProfile', () => {
     it('shares parent prompt_cache_key and codex sessionId when forkShareParentCache=true', () => {
       const parentMeta = { agentId: 'bot-1', botId: 'bot-1' };
       const forkMeta = { agentId: 'bot-1', botId: 'bot-1', subagentId: 'sub-xyz', forkShareParentCache: true };
@@ -671,22 +661,6 @@ describe('RokBot Harness v4: Unified Adaptive Engine', () => {
       expect(computeSessionPromptCacheKey('codex/gpt-6.3-astra', 'sys', 'hi', isolatedMeta)).not.toBe(
         computeSessionPromptCacheKey('codex/gpt-6.3-astra', 'sys', 'hi', parentMeta),
       );
-    });
-
-    it('returns NEW_TASK in 0ms heuristic even when a slow decisionProvider is configured', async () => {
-      const decideSpy = vi.fn(async () => {
-        await new Promise((r) => setTimeout(r, 200));
-        return { label: 'APPEND_CONTEXT', providerKind: 'systemone-decision' as const, model: 'jev', latencyMs: 200 };
-      });
-      const res = await classifyRunningTurnInterjection({
-        incomingText: '另外帮我用 box_exec 列出目录',
-        activeTaskSummary: 'Running sleep 12',
-        decisionProvider: { id: 'p', model: 'jev', kind: 'systemone-decision', decide: decideSpy },
-        timeoutMs: 1200,
-      });
-      expect(res.kind).toBe('NEW_TASK');
-      expect(res.source).toBe('heuristic');
-      expect(decideSpy).not.toHaveBeenCalled();
     });
 
     it('routes chat models to /chat/completions and decision models to /decisions on providers with extraEndpoints.decision', async () => {

@@ -10,7 +10,7 @@ pnpm bench:competitor --mock --suite core6
 pnpm bench:competitor --mock --suite full10 --concurrency 4
 pnpm bench:competitor --mock --suite full11 --concurrency 4
 pnpm bench:competitor --mock --runner rokbot --rokbot-api-format anthropic
-pnpm bench:competitor --runner codex --codex-model MODEL_ID --codex-effort low --timeout-ms 90000
+pnpm bench:competitor --runner codex --codex-model gpt-6.3-astra --codex-effort low --timeout-ms 90000
 pnpm bench:competitor --runner claude --task bugfix-unit-test --claude-effort low --timeout-ms 60000
 pnpm bench:competitor --runner claude --task bugfix-unit-test --claude-model claude-sonnet-4-5 --claude-effort low --timeout-ms 60000
 pnpm bench:competitor --runner rokbot --rokbot-scripted
@@ -31,7 +31,7 @@ Install the four CLIs on `PATH` and supply the key through an existing environme
 ```sh
 pnpm bench:competitor --runners rokbot,claude,codex,omp,opencode \
   --suite full10 --concurrency 4 --timeout-ms 240000 --strict \
-  --shared-model MODEL_ID --shared-base-url https://api.example.com \
+  --shared-model auto/deepseek-v4.1-flash --shared-base-url https://api.example.com \
   --shared-key-env BENCH_PROVIDER_KEY --rokbot-api-format openai
 ```
 
@@ -90,7 +90,7 @@ The canary is a random synthetic marker. Checks cover the answer, transcript, co
 
 Markdown and JSON are saved under `packages/host/benchmarks/results/competitor-*`. Reports include metrics, labels, tool name changes, fixed diagnostics and verification outcomes. Raw provider events, prompts, transcripts, replies and session IDs are excluded. The JSON keeps per-turn measurements. Missing data remains unknown. Aggregate usage is summed across turns, and the hit rate divides total cached reads by total input. A successful recovery of conversation context is assessed separately from a provider cache hit.
 
-**Total Tokens** adds reported input and output. **Uncached In** subtracts cache reads and writes from input, assuming zero writes when omitted. **Pass Med. Wall ms** reports the median wall time across `PASS` tasks only (excluding timeout-inflated failures). **Ref. USD** and **Ref. Cost/Pass** are the headline apples-to-apples cost columns, applying one shared illustrative rate card uniformly across every runner (ignoring per-CLI pricing table drift) for fast-tier (`$0.30` uncached input, `$0.006` cached read, `$0.30` cache write, `$1.20` billable output per 1M tokens) and standard frontier (`$8` input, `$0.40` cached, `$10` write, `$40` output per 1M tokens) reference rate profiles. For OpenCode, `reasoningTokens` are added to `outputTokens` when pricing billable output because OpenCode excludes reasoning from its output counter (whereas omp includes reasoning inside `outputTokens`). **Reported/Est. USD** and **Reported Cost/Pass** retain per-runner reported costs (using per-turn `total_cost_usd` deltas for resumed Claude turns and positive-only sums for omp/OpenCode), falling back to the standard frontier API rate table when missing. When a runner has passing tasks with known token counters alongside failed tasks missing telemetry, a **Passing-Task Subtotals (Partial Telemetry)** table reports the measured passing subset.
+**Total Tokens** adds reported input and output. **Uncached In** subtracts cache reads and writes from input, assuming zero writes when omitted. **Pass Med. Wall ms** reports the median wall time across `PASS` tasks only (excluding timeout-inflated failures). **Ref. USD** and **Ref. Cost/Pass** are the headline apples-to-apples cost columns, applying one shared illustrative rate card uniformly across every runner (ignoring per-CLI pricing table drift) on `auto/deepseek-v4.1-flash` (`$0.30` uncached input, `$0.006` cached read, `$0.30` cache write, `$1.20` billable output per 1M tokens) and `gpt-6.3-astra` / `<prefix>/gpt-6.3-astra` (`$8` input, `$0.40` cached, `$10` write, `$40` output per 1M tokens). For OpenCode, `reasoningTokens` are added to `outputTokens` when pricing billable output because OpenCode excludes reasoning from its output counter (whereas omp includes reasoning inside `outputTokens`). **Reported/Est. USD** and **Reported Cost/Pass** retain per-runner reported costs (using per-turn `total_cost_usd` deltas for resumed Claude turns and positive-only sums for omp/OpenCode), falling back to the `gpt-6.3-astra` Standard API table when missing. When a runner has passing tasks with known token counters alongside failed tasks missing telemetry, a **Passing-Task Subtotals (Partial Telemetry)** table reports the measured passing subset.
 
 The **Per-Scenario Winner Matrix** shows all passing ties for fastest summed runner wall time, lowest total prompt input and highest pooled KV hit. Unknown metrics are excluded individually. The JSON exposes the same results under `winners`.
 

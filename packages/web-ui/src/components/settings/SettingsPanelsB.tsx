@@ -453,6 +453,8 @@ export const SuggestionsSettingsPanel: React.FC = () => {
   const setUiStreamingReplies = useUiStore((s) => s.setStreamingReplies);
   const suggestionsDisplayStyle = useUiStore((s) => s.suggestionsDisplayStyle);
   const setSuggestionsDisplayStyle = useUiStore((s) => s.setSuggestionsDisplayStyle);
+  const setSuggestionsEnabled = useUiStore((s) => s.setSuggestionsEnabled);
+  const setRunningChipsEnabled = useUiStore((s) => s.setRunningChipsEnabled);
   const pushToast = useUiStore((s) => s.pushToast);
   const [settings, setSettings] = useState<SuggestionsSettings | null>(null);
   const streamingEnabled = Boolean(
@@ -483,6 +485,8 @@ export const SuggestionsSettingsPanel: React.FC = () => {
         if (res.displayStyle === 'popover' || res.displayStyle === 'strip') {
           setSuggestionsDisplayStyle(res.displayStyle);
         }
+        setSuggestionsEnabled(res.enabled !== false);
+        setRunningChipsEnabled(res.runningChipsEnabled !== false);
       })
       .catch(() => setSettings(null));
   };
@@ -637,10 +641,10 @@ export const SuggestionsSettingsPanel: React.FC = () => {
               [
                 {
                   key: 'enabled' as const,
-                  zh: '输入建议',
-                  en: 'Input suggestions',
-                  descZh: '输入框聚焦时显示常用语与智能建议（自定义常用语点击直接发送，AI 建议点击填入编辑）',
-                  descEn: 'Show quick phrases and smart replies on focus (quick phrases send on tap; AI suggestions fill input)',
+                  zh: '输入建议（总开关）',
+                  en: 'Suggestions (master switch)',
+                  descZh: '关闭后彻底停用所有建议：弹出建议、AI 建议、常用语、行内补全和运行中快捷操作',
+                  descEn: 'Turns off ALL suggestions: popup chips, AI suggestions, quick phrases, inline completion and the running quick actions bar',
                 },
                 {
                   key: 'aiEnabled' as const,
@@ -670,12 +674,21 @@ export const SuggestionsSettingsPanel: React.FC = () => {
                   descZh: '参考你常发的话和点选记录，仅保存在你的 Host 上',
                   descEn: 'Learn from your frequently sent phrases locally on your Host',
                 },
+                {
+                  key: 'runningChipsEnabled' as const,
+                  zh: '运行中快捷操作',
+                  en: 'Quick actions while running',
+                  descZh: 'Bot 回答过程中在输入框上方显示快捷操作（进展 / 换快办法 / 停一下）',
+                  descEn: 'Show the quick action chips above the composer while a Bot is working',
+                },
               ] as const
             ).map((row) => (
               <React.Fragment key={row.key}>
                 <div
                   data-setting-item-id={row.key === 'completionEnabled' ? 'suggestions.completion' : undefined}
-                  className="flex items-center justify-between gap-3 py-1 first:pt-0 last:pb-0"
+                  className={`flex items-center justify-between gap-3 py-1 first:pt-0 last:pb-0 ${
+                    row.key !== 'enabled' && !settings.enabled ? 'opacity-50' : ''
+                  }`}
                 >
                   <div className="min-w-0">
                     <div className="text-sm font-medium">{bi(row.zh, row.en, lang)}</div>
@@ -685,12 +698,23 @@ export const SuggestionsSettingsPanel: React.FC = () => {
                   </div>
                   <RokBotSwitch
                     testId={`suggestions-switch-${row.key}`}
-                    checked={Boolean(settings[row.key])}
-                    onChange={(checked) =>
+                    checked={
+                      row.key === 'runningChipsEnabled'
+                        ? settings.runningChipsEnabled !== false
+                        : Boolean(settings[row.key as keyof SuggestionsSettings])
+                    }
+                    onChange={(checked) => {
                       void api
                         .updateSuggestionsSettings({ [row.key]: checked })
-                        .then(setSettings)
-                    }
+                        .then((updated) => {
+                          setSettings(updated);
+                          setSuggestionsEnabled(updated.enabled !== false);
+                          setRunningChipsEnabled(updated.runningChipsEnabled !== false);
+                          window.dispatchEvent(
+                            new CustomEvent('rokbot:suggestions-settings-changed', { detail: updated }),
+                          );
+                        });
+                    }}
                   />
                 </div>
                 {row.key === 'enabled' && (
@@ -736,6 +760,11 @@ export const SuggestionsSettingsPanel: React.FC = () => {
                                   if (updated.displayStyle === 'strip' || updated.displayStyle === 'popover') {
                                     setSuggestionsDisplayStyle(updated.displayStyle);
                                   }
+                                  setSuggestionsEnabled(updated.enabled !== false);
+                                  setRunningChipsEnabled(updated.runningChipsEnabled !== false);
+                                  window.dispatchEvent(
+                                    new CustomEvent('rokbot:suggestions-settings-changed', { detail: updated }),
+                                  );
                                 })
                                 .catch(() => load());
                             }}

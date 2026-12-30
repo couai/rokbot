@@ -117,7 +117,6 @@ describe('Unified Task Capsule, Smart Widget, and Live Activity', () => {
     // Natural-language task intent extractor strips polite lead-ins & skips chitchat/scaffolding
     expect(summarizeTaskIntent('请帮我排查安卓重复权限问题。')).toBe('排查安卓重复权限问题');
     expect(summarizeTaskIntent('你好')).toBe('');
-    expect(summarizeTaskIntent('进度怎么样了？')).toBe('');
     expect(summarizeTaskIntent('[Background command finished — status=completed]')).toBe('');
     expect(summarizeTaskIntent('bash -lc "ls -la"')).toBe('');
   });

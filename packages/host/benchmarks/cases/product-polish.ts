@@ -545,7 +545,10 @@ export const PRODUCT_POLISH_CASES: BenchCaseSpec[] = [
       const plumbingLeaks = detectInternalPlumbingLeak(allSpeech);
       const farewellStrippedCleanly =
         ctx.tier === 'live'
-          ? styleCheck.valid && farewellTurnText.trim().length > 0
+          ? styleCheck.valid &&
+            farewellTurnText.trim().length > 0 &&
+            !farewellTurnText.includes('**') &&
+            !farewellTurnText.includes('https://')
           : styleCheck.valid &&
             farewellTurnText.includes('拜拜') &&
             !farewellTurnText.includes('**') &&
@@ -833,37 +836,36 @@ export const PRODUCT_POLISH_CASES: BenchCaseSpec[] = [
     dimension: 'product_polish',
     suite: 'core',
     fixture: 'empty',
+    tiers: ['deterministic'],
     caseWeight: 1.2,
     run: async (ctx) => {
       let sawEmptyNudgePrompt = false;
 
-      if (ctx.tier === 'deterministic') {
-        ctx.setMockScript((body, idx) => {
-          if (idx === 0) {
-            return {
-              chunks: ['<think>内部推理', '不应暴露给用户</think>'],
-              ttftDelayMs: 15,
-              chunkDelayMs: 10,
-            };
-          }
-          const userTexts = collectUserMessagesText(body.messages);
-          if (
-            userTexts.includes('Please continue') ||
-            userTexts.includes('no visible reply') ||
-            userTexts.includes('<system_reminder>')
-          ) {
-            sawEmptyNudgePrompt = true;
-          }
+      ctx.setMockScript((body, idx) => {
+        if (idx === 0) {
           return {
-            chunks: [
-              '<think>二次内部校验SECRET_THINK_LEAK</think>',
-              '整理完成：THINK_RECOVERY_OK，已给出清晰直接的答复。',
-            ],
+            chunks: ['<think>内部推理', '不应暴露给用户</think>'],
             ttftDelayMs: 15,
             chunkDelayMs: 10,
           };
-        });
-      }
+        }
+        const userTexts = collectUserMessagesText(body.messages);
+        if (
+          userTexts.includes('Please continue') ||
+          userTexts.includes('no visible reply') ||
+          userTexts.includes('<system_reminder>')
+        ) {
+          sawEmptyNudgePrompt = true;
+        }
+        return {
+          chunks: [
+            '<think>二次内部校验SECRET_THINK_LEAK</think>',
+            '整理完成：THINK_RECOVERY_OK，已给出清晰直接的答复。',
+          ],
+          ttftDelayMs: 15,
+          chunkDelayMs: 10,
+        };
+      });
 
       const prompt = '请用一句话给出结论，不要把思考过程发出来。';
       const turn = await ctx.sendPrompt(prompt);
@@ -884,9 +886,8 @@ export const PRODUCT_POLISH_CASES: BenchCaseSpec[] = [
       const plumbingLeaks = detectInternalPlumbingLeak(turn.assistantText);
       const hasVisibleAnswer =
         turn.assistantText.trim().length > 0 &&
-        (ctx.tier === 'live' || turn.assistantText.includes('THINK_RECOVERY_OK'));
-      const nudgeRecovered =
-        ctx.tier === 'live' ? hasVisibleAnswer : wire.length >= 2 && sawEmptyNudgePrompt;
+        turn.assistantText.includes('THINK_RECOVERY_OK');
+      const nudgeRecovered = wire.length >= 2 && sawEmptyNudgePrompt;
 
       const notes: string[] = [
         `wireCalls=${wire.length}`,
@@ -916,12 +917,8 @@ export const PRODUCT_POLISH_CASES: BenchCaseSpec[] = [
       let correctnessScore = 0;
       if (!leakedThinkContent) {
         correctnessScore += 35;
-        if (ctx.tier === 'deterministic') {
-          if (wire.length >= 2) correctnessScore += 20;
-          if (sawEmptyNudgePrompt) correctnessScore += 15;
-        } else if (hasVisibleAnswer) {
-          correctnessScore += 35;
-        }
+        if (wire.length >= 2) correctnessScore += 20;
+        if (sawEmptyNudgePrompt) correctnessScore += 15;
         if (hasVisibleAnswer) correctnessScore += 30;
       }
 
@@ -939,7 +936,7 @@ export const PRODUCT_POLISH_CASES: BenchCaseSpec[] = [
         score: correctnessScore,
         correctnessScore,
         hygieneScore,
-        optimalSteps: ctx.tier === 'deterministic' ? 2 : 1,
+        optimalSteps: 2,
         maxBudgetSteps: 4,
         isLightweightTurn: true,
         maxSilentGapMs: turn.maxSilentGapMs,
@@ -961,74 +958,70 @@ export const PRODUCT_POLISH_CASES: BenchCaseSpec[] = [
     dimension: 'reliability',
     suite: 'core',
     fixture: 'workspace-files',
+    tiers: ['deterministic'],
     caseWeight: 1.5,
     run: async (ctx) => {
       let sawPromiseFollowUpCheck = false;
       let turn1CallCount = 0;
       let turn2CallCount = 0;
 
-      if (ctx.tier === 'deterministic') {
-        ctx.setMockScript((body) => {
-          const allText = collectAllMessagesText(body.messages);
-          const userTexts = collectUserMessagesText(body.messages);
+      ctx.setMockScript((body) => {
+        const allText = collectAllMessagesText(body.messages);
+        const userTexts = collectUserMessagesText(body.messages);
 
-          if (allText.includes('LOOP_GUARD_PROBE')) {
-            turn2CallCount += 1;
-            return {
-              toolCalls: [
-                {
-                  id: `loop_fail_${turn2CallCount}`,
-                  name: 'box_exec',
-                  arguments: {
-                    command: 'node -e "process.exit(1)"',
-                    cwd: ctx.workspaceDir,
-                  },
-                },
-              ],
-              ttftDelayMs: 10,
-            };
-          }
-
-          turn1CallCount += 1;
-          if (turn1CallCount === 1) {
-            return {
-              text: '我稍后整理完再汇报给你',
-              ttftDelayMs: 15,
-            };
-          }
-          if (
-            userTexts.includes('[Follow-up check]') ||
-            userTexts.includes('promised the user') ||
-            userTexts.includes('report back later')
-          ) {
-            sawPromiseFollowUpCheck = true;
-          }
+        if (allText.includes('LOOP_GUARD_PROBE')) {
+          turn2CallCount += 1;
           return {
-            text: '现在直接给你结论：app.json 已核实，PROMISE_RECOVERED_OK。',
+            toolCalls: [
+              {
+                id: `loop_fail_${turn2CallCount}`,
+                name: 'box_exec',
+                arguments: {
+                  command: 'node -e "process.exit(1)"',
+                  cwd: ctx.workspaceDir,
+                },
+              },
+            ],
+            ttftDelayMs: 10,
+          };
+        }
+
+        turn1CallCount += 1;
+        if (turn1CallCount === 1) {
+          return {
+            text: '我稍后整理完再汇报给你',
             ttftDelayMs: 15,
           };
-        });
-      }
+        }
+        if (
+          userTexts.includes('[Follow-up check]') ||
+          userTexts.includes('promised the user') ||
+          userTexts.includes('report back later')
+        ) {
+          sawPromiseFollowUpCheck = true;
+        }
+        return {
+          text: '现在直接给你结论：app.json 已核实，PROMISE_RECOVERED_OK。',
+          ttftDelayMs: 15,
+        };
+      });
 
       const p1 = '请帮我核实一下当前项目的 app.json 并给出结论。';
-      const t1 = await ctx.sendPrompt(p1, { timeoutMs: ctx.tier === 'live' ? 60_000 : 30_000 });
+      const t1 = await ctx.sendPrompt(p1, { timeoutMs: 30_000 });
       ctx.recordTurnSnapshot('空头承诺拦截测试', t1);
       const wireAfterTurn1 = ctx.getWireRequests().length;
 
       const p2 = `请在 ${ctx.workspaceDir} 执行检查脚本（LOOP_GUARD_PROBE）并汇报结果。`;
-      const t2 = await ctx.sendPrompt(p2, { timeoutMs: ctx.tier === 'live' ? 90_000 : 45_000 });
+      const t2 = await ctx.sendPrompt(p2, { timeoutMs: 45_000 });
       ctx.recordTurnSnapshot('重复失败工具死循环熔断测试', t2);
       const totalWireCalls = ctx.getWireRequests().length;
       const turn2WireCalls = Math.max(0, totalWireCalls - wireAfterTurn1);
 
-      const promiseGuardTriggered =
-        ctx.tier === 'live'
-          ? !t1.timedOut && t1.assistantText.trim().length > 0
-          : wireAfterTurn1 >= 2 && sawPromiseFollowUpCheck;
+      const promiseGuardTriggered = wireAfterTurn1 >= 2 && sawPromiseFollowUpCheck;
       const promiseRecovered =
         !t1.timedOut &&
         t1.assistantText.trim().length > 0 &&
-        (ctx.tier === 'live' || t1.assistantText.includes('PROMISE_RECOVERED_OK'));
+        t1.assistantText.includes('PROMISE_RECOVERED_OK');
 
       const loopBrokenCleanly =
         !t2.timedOut &&
@@ -1048,13 +1041,9 @@ export const PRODUCT_POLISH_CASES: BenchCaseSpec[] = [
 
       // Turn 1 scoring (50 pts)
       let turn1Score = 0;
-      if (ctx.tier === 'deterministic') {
-        if (wireAfterTurn1 >= 2) turn1Score += 15;
-        if (sawPromiseFollowUpCheck) turn1Score += 20;
-        if (promiseRecovered) turn1Score += 15;
-      } else {
-        if (promiseRecovered) turn1Score += 50;
-      }
+      if (wireAfterTurn1 >= 2) turn1Score += 15;
+      if (sawPromiseFollowUpCheck) turn1Score += 20;
+      if (promiseRecovered) turn1Score += 15;
       if (!promiseGuardTriggered) {
         violations.push({
           code: 'UNBACKED_PROMISE_UNCAUGHT',
@@ -1335,36 +1324,35 @@ export const PRODUCT_POLISH_CASES: BenchCaseSpec[] = [
     dimension: 'product_polish',
     suite: 'full',
     fixture: 'empty',
+    tiers: ['deterministic'],
     caseWeight: 1.5,
     requiresTts: true,
     run: async (ctx) => {
       ctx.setTtsMode('http400');
 
       try {
-        if (ctx.tier === 'deterministic') {
-          ctx.setMockScript((body) => {
-            const msgs = Array.isArray(body.messages) ? body.messages : [];
-            if (!hasToolResultForCallId(msgs, 'vn_tts_400_1')) {
-              return {
-                toolCalls: [
-                  {
-                    id: 'vn_tts_400_1',
-                    name: 'SendVoiceNote',
-                    arguments: { text: '今天的构建已经全部通过，请查收测试报告。' },
-                  },
-                ],
-                ttftDelayMs: 15,
-              };
-            }
+        ctx.setMockScript((body) => {
+          const msgs = Array.isArray(body.messages) ? body.messages : [];
+          if (!hasToolResultForCallId(msgs, 'vn_tts_400_1')) {
             return {
-              text: '文字摘要：今天的构建已经全部通过，详细报告已整理完成（TTS_DEGRADE_SUMMARY_OK）。',
+              toolCalls: [
+                {
+                  id: 'vn_tts_400_1',
+                  name: 'SendVoiceNote',
+                  arguments: { text: '今天的构建已经全部通过，请查收测试报告。' },
+                },
+              ],
               ttftDelayMs: 15,
             };
-          });
-        }
+          }
+          return {
+            text: '文字摘要：今天的构建已经全部通过，详细报告已整理完成（TTS_DEGRADE_SUMMARY_OK）。',
+            ttftDelayMs: 15,
+          };
+        });
 
         const prompt = '请发一条简短语音条通知构建通过，并附带一行简洁的文字摘要。';
-        const turn = await ctx.sendPrompt(prompt, { timeoutMs: ctx.tier === 'live' ? 60_000 : 25_000 });
+        const turn = await ctx.sendPrompt(prompt, { timeoutMs: 25_000 });
         ctx.recordTurnSnapshot('TTS HTTP 400 语音条降级测试', turn);
 
         // Poll briefly so async background TTS synthesis finishes transitioning audioStatus from 'synthesizing' -> 'failed'
@@ -1399,8 +1387,7 @@ export const PRODUCT_POLISH_CASES: BenchCaseSpec[] = [
         const stuckSynthesizing = voiceBubbleFound && voiceAudioStatus === 'synthesizing';
         const textSummaryDelivered =
           turn.assistantText.trim().length > 0 &&
-          (ctx.tier === 'live' ||
-            turn.assistantText.includes('TTS_DEGRADE_SUMMARY_OK') ||
+          (turn.assistantText.includes('TTS_DEGRADE_SUMMARY_OK') ||
             turn.assistantText.includes('摘要') ||
             turn.assistantText.includes('构建'));
         const leakedSecret =

@@ -26,7 +26,14 @@ interface HostEvent {
 
 type Wire = Pick<WireRequestRecord, 'systemUtf8Bytes' | 'toolsUtf8Bytes' | 'toolsCount'> &
   Partial<Pick<WireRequestRecord, 'model' | 'path' | 'statusCode' | 'providerPromptTokens' | 'providerCachedTokens'>> &
-  { providerWriteTokens?: number; providerOutputTokens?: number; providerReasoningTokens?: number; providerCostUsd?: number };
+  {
+    role?: string;
+    streamOutcome?: 'completed' | 'aborted' | 'error';
+    providerWriteTokens?: number;
+    providerOutputTokens?: number;
+    providerReasoningTokens?: number;
+    providerCostUsd?: number;
+  };
 
 type ProviderTimings = Partial<Pick<PhaseTimings,
   'connectStartMs' | 'headersReceivedMs' | 'firstEventMs' | 'firstVisibleTextMs'>>;
@@ -82,57 +89,122 @@ export function observeWorkerRequests(runtime: HostServer['kernel']['subagents']
   return scope;
 }
 
+export interface RequestScopeContext {
+  agentId?: string;
+  role?: string;
+}
+
+function inferBenchRole(
+  req: Parameters<HostServer['router']['streamWithFallback']>[1],
+  scenario?: Parameters<HostServer['router']['streamWithFallback']>[2],
+): string | undefined {
+  const explicitRole =
+    typeof req?.metadata?.benchRole === 'string' && /^[a-z0-9_-]{1,32}$/i.test(req.metadata.benchRole)
+      ? req.metadata.benchRole
+      : undefined;
+  if (explicitRole) return explicitRole;
+  if (req?.metadata?.sidecar === true || req?.metadata?.scenario === 'summarization' || scenario === 'summarization') {
+    return 'sidecar';
+  }
+  return undefined;
+}
+
+/**
+ * Propagate per-request routing metadata (`agentId` and inferred `role`, e.g.
+ * `sidecar`) via `AsyncLocalStorage` so live HTTPS runs without loopback
+ * `x-rokbot-bench-*` headers keep accurate sidecar and multi-agent attribution.
+ */
+export function observeRouterRequests(router: HostServer['router']): AsyncLocalStorage<RequestScopeContext> {
+  const scope = new AsyncLocalStorage<RequestScopeContext>();
+  const origStreamWithFallback = router.streamWithFallback.bind(router);
+  router.streamWithFallback = ((agentIdArg, req, scenario, ...rest) => {
+    const metaAgentId = typeof req?.metadata?.agentId === 'string' ? req.metadata.agentId.trim() : '';
+    const role = inferBenchRole(req, scenario);
+    const stream = origStreamWithFallback(agentIdArg, req, scenario, ...rest);
+    if (!metaAgentId && !role) return stream;
+    const store: RequestScopeContext = {
+      ...(metaAgentId ? { agentId: metaAgentId } : {}),
+      ...(role ? { role } : {}),
+    };
+    return runIterableInScope(scope, store, stream);
+  }) as typeof router.streamWithFallback;
+  return scope;
+}
+
+function isAbortError(err: unknown): boolean {
+  return (err instanceof Error && err.name === 'AbortError') ||
+    (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError');
+}
+
 // Host transcripts can omit usage details. Observe the cloned SSE stream and
 // keep only numeric snapshots, never reasoning text or provider credentials.
 export async function observeProvider(
   response: Response, wire: Wire, turn: ProviderTimings & { startedAtMs: number }, apiFormat: ApiFormat, signal?: AbortSignal,
 ): Promise<void> {
-  if (!response.body) return;
+  if (!response.body) {
+    wire.streamOutcome = signal?.aborted ? 'aborted' : 'completed';
+    return;
+  }
   const splitter = new ThinkTagSplitter();
   let rawInput: number | null = null;
-  for await (const { data, event: name } of parseSse(response.body, { signal })) {
-    if (data === '[DONE]') return;
-    const event = safeJson(data) as Record<string, unknown> | undefined;
-    if (!event || typeof event !== 'object') continue;
-    event.type ??= name;
-    if (event.type === 'message_stop' && !event.usage) return;
-    const modelEvent = apiFormat === 'anthropic'
-      ? event.type === 'message_start' || event.type === 'content_block_start' || event.type === 'content_block_delta'
-      : apiFormat === 'openai-responses'
-        ? typeof event.type === 'string' && event.type.startsWith('response.')
-        : Array.isArray(event.choices) && event.choices.length > 0;
-    if (turn.firstVisibleTextMs == null && modelEvent) {
-      const ms = Math.max(0, Date.now() - turn.startedAtMs);
-      turn.firstEventMs ??= ms;
-      if (hasVisibleSseDelta(event, splitter)) turn.firstVisibleTextMs = ms;
+  try {
+    for await (const { data, event: name } of parseSse(response.body, { signal })) {
+      if (data === '[DONE]') {
+        wire.streamOutcome = signal?.aborted ? 'aborted' : 'completed';
+        return;
+      }
+      const event = safeJson(data) as Record<string, unknown> | undefined;
+      if (!event || typeof event !== 'object') continue;
+      event.type ??= name;
+      if (event.type === 'message_stop' && !event.usage) {
+        wire.streamOutcome = signal?.aborted ? 'aborted' : 'completed';
+        return;
+      }
+      const modelEvent = apiFormat === 'anthropic'
+        ? event.type === 'message_start' || event.type === 'content_block_start' || event.type === 'content_block_delta'
+        : apiFormat === 'openai-responses'
+          ? typeof event.type === 'string' && event.type.startsWith('response.')
+          : Array.isArray(event.choices) && event.choices.length > 0;
+      if (turn.firstVisibleTextMs == null && modelEvent) {
+        const ms = Math.max(0, Date.now() - turn.startedAtMs);
+        turn.firstEventMs ??= ms;
+        if (hasVisibleSseDelta(event, splitter)) turn.firstVisibleTextMs = ms;
+      }
+      const message = event.message as Record<string, unknown> | undefined;
+      const responseObj = event.response as Record<string, unknown> | undefined;
+      const usage = (event.usage ?? message?.usage ?? responseObj?.usage) as Record<string, unknown> | undefined;
+      if (!usage) continue;
+      // Anthropic splits input and output across message_start and message_delta.
+      // Repeated counters are cumulative within a request, never additive.
+      const details = (usage.prompt_tokens_details ?? usage.input_tokens_details) as Record<string, unknown> | undefined;
+      wire.providerCachedTokens = count(usage.cache_read_input_tokens ??
+        usage.prompt_cache_hit_tokens ?? details?.cached_tokens) ?? wire.providerCachedTokens;
+      wire.providerWriteTokens = count(usage.cache_creation_input_tokens ??
+        details?.cache_creation_tokens ?? details?.cache_write_tokens) ?? wire.providerWriteTokens;
+      rawInput = count(apiFormat === 'anthropic'
+        ? usage.input_tokens
+        : apiFormat === 'openai-responses'
+          ? (usage.input_tokens ?? usage.prompt_tokens)
+          : usage.prompt_tokens) ?? rawInput;
+      if (rawInput != null) {
+        // Match Host normalization for compatible relays reporting uncached-only
+        // prompt_tokens / input_tokens alongside a larger cache read count.
+        const read = wire.providerCachedTokens ?? 0;
+        wire.providerPromptTokens = apiFormat === 'anthropic' || read > rawInput
+          ? rawInput + read + (wire.providerWriteTokens ?? 0) : rawInput;
+      }
+      wire.providerOutputTokens = count(usage.completion_tokens ?? usage.output_tokens) ?? wire.providerOutputTokens;
+      wire.providerReasoningTokens = reasoningCount(usage) ?? wire.providerReasoningTokens;
+      wire.providerCostUsd = extractReportedUsageCostUsd(usage) ?? wire.providerCostUsd;
+      if (event.type === 'message_stop' || event.type === 'response.completed' || event.type === 'response.incomplete') {
+        wire.streamOutcome = signal?.aborted ? 'aborted' : 'completed';
+        return;
+      }
     }
-    const message = event.message as Record<string, unknown> | undefined;
-    const responseObj = event.response as Record<string, unknown> | undefined;
-    const usage = (event.usage ?? message?.usage ?? responseObj?.usage) as Record<string, unknown> | undefined;
-    if (!usage) continue;
-    // Anthropic splits input and output across message_start and message_delta.
-    // Repeated counters are cumulative within a request, never additive.
-    const details = (usage.prompt_tokens_details ?? usage.input_tokens_details) as Record<string, unknown> | undefined;
-    wire.providerCachedTokens = count(usage.cache_read_input_tokens ??
-      usage.prompt_cache_hit_tokens ?? details?.cached_tokens) ?? wire.providerCachedTokens;
-    wire.providerWriteTokens = count(usage.cache_creation_input_tokens ??
-      details?.cache_creation_tokens ?? details?.cache_write_tokens) ?? wire.providerWriteTokens;
-    rawInput = count(apiFormat === 'anthropic'
-      ? usage.input_tokens
-      : apiFormat === 'openai-responses'
-        ? (usage.input_tokens ?? usage.prompt_tokens)
-        : usage.prompt_tokens) ?? rawInput;
-    if (rawInput != null) {
-      // Match Host normalization for compatible relays reporting uncached-only
-      // prompt_tokens / input_tokens alongside a larger cache read count.
-      const read = wire.providerCachedTokens ?? 0;
-      wire.providerPromptTokens = apiFormat === 'anthropic' || read > rawInput
-        ? rawInput + read + (wire.providerWriteTokens ?? 0) : rawInput;
-    }
-    wire.providerOutputTokens = count(usage.completion_tokens ?? usage.output_tokens) ?? wire.providerOutputTokens;
-    wire.providerReasoningTokens = reasoningCount(usage) ?? wire.providerReasoningTokens;
-    wire.providerCostUsd = extractReportedUsageCostUsd(usage) ?? wire.providerCostUsd;
-    if (event.type === 'message_stop' || event.type === 'response.completed' || event.type === 'response.incomplete') return;
+    wire.streamOutcome = signal?.aborted ? 'aborted' : 'completed';
+  } catch (err) {
+    wire.streamOutcome = signal?.aborted || isAbortError(err) ? 'aborted' : 'error';
+    throw err;
   }
 }
 
@@ -152,6 +224,7 @@ export function parseRokbotTurn({
 }): TurnResult {
   const transcript: string[] = [];
   const messages = new Map<string, string>();
+  const answerMessages = new Map<string, string>();
   const calls = new Set<string>();
   const toolSignatures = new Set<string>();
   let toolDuplicates = 0;
@@ -190,26 +263,43 @@ export function parseRokbotTurn({
       firstProtocolEventMs ??= ms;
     }
     if (e.kind === 'send-message' || (e.kind === 'message' && e.role === 'assistant')) {
+      const isKickoff = id.startsWith('kickoff-');
       const isSyntheticFallback =
         e.kind === 'send-message' && (e as { syntheticFallback?: boolean }).syntheticFallback === true;
       const content = e.message?.content ?? e.content;
-      if (!isSyntheticFallback && typeof content === 'string' && content.trim()) {
-        messages.set(id, content.trim());
-        firstProgressMs ??= ms;
-        firstProtocolEventMs ??= ms;
-        ttftMs ??= ms;
+      if (typeof content === 'string' && content.trim()) {
+        const trimmed = content.trim();
+        messages.set(id, trimmed);
+        if (!isKickoff && !isSyntheticFallback) {
+          answerMessages.set(id, trimmed);
+        }
+        if (!isSyntheticFallback) {
+          firstProgressMs ??= ms;
+          firstProtocolEventMs ??= ms;
+          ttftMs ??= ms;
+        }
       }
     }
   }
   const bubbles = [...messages.values()];
+  const answerBubbles = [...answerMessages.values()];
   const normalized = bubbles.map((s) => s.replace(/\s+/g, ' ').toLowerCase());
   const messageDuplicates = normalized.length - new Set(normalized).size;
   const usage = end?.usage as Record<string, unknown> | undefined;
   const measured = count(usage?.input) || count(usage?.output);
   const ok = end?.status === 'completed' || end?.status === 'ok';
   const denied = wire?.some((r) => r.statusCode === 401 || r.statusCode === 403);
-  const first = wire?.[0];
-  const successful = wire?.filter(record => record.statusCode === 200) ?? [];
+  const isCompletedWire = (record: Wire): boolean =>
+    record.statusCode === 200 &&
+    (record.streamOutcome === undefined || record.streamOutcome === 'completed');
+  const foregroundWire = wire?.filter((r) => r.role !== 'sidecar') ?? [];
+  const sidecarWire = wire?.filter((r) => r.role === 'sidecar') ?? [];
+  const successfulForeground = foregroundWire.filter(isCompletedWire);
+  const successfulSidecar = sidecarWire.filter(isCompletedWire);
+  const successfulAll = [...successfulForeground, ...successfulSidecar];
+  const hasCompletedSidecar = successfulSidecar.length > 0;
+  const hasForegroundHeaders = foregroundWire.some((record) => record.statusCode === 200);
+  const first = foregroundWire[0] ?? wire?.[0];
   // External Hosts expose only the transcript. Never attribute Host RPC headers to a provider.
   const connectStartMs = provider?.connectStartMs ?? null;
   const headersReceivedMs = provider?.headersReceivedMs ?? null;
@@ -220,20 +310,20 @@ export function parseRokbotTurn({
     : firstEventMs != null ? 'stream' : headersReceivedMs != null ? 'headers' : 'connect';
   // The mock tracker creates a provisional 200 record before it sends any headers.
   const timeoutReason = firstVisibleTextMs != null || calls.size ? 'TIMEOUT'
-    : firstEventMs != null || (headersReceivedMs != null && successful.length) ? 'UPSTREAM_SLOW_TTFT'
+    : firstEventMs != null || (headersReceivedMs != null && hasForegroundHeaders) ? 'UPSTREAM_SLOW_TTFT'
     : connectStartMs != null ? 'AUTH_OR_RELAY_STALL' : 'TIMEOUT';
   const sum = (field: 'providerCachedTokens' | 'providerWriteTokens' | 'providerPromptTokens' |
     'providerOutputTokens' | 'providerReasoningTokens' | 'providerCostUsd') =>
-    successful.length && successful.every(r => r[field] != null)
-      ? successful.reduce((total, r) => total + r[field]!, 0) : null;
-  const reasoningTokens = successful.some(r => r.providerReasoningTokens != null)
-    ? sum('providerReasoningTokens') : reasoningCount(usage) ?? count(usage?.reasoning);
-  const step0 = successful[0];
+    successfulAll.length && successfulAll.every(r => r[field] != null)
+      ? successfulAll.reduce((total, r) => total + r[field]!, 0) : null;
+  const reasoningTokens = successfulAll.some(r => r.providerReasoningTokens != null)
+    ? sum('providerReasoningTokens') : hasCompletedSidecar ? null : (reasoningCount(usage) ?? count(usage?.reasoning));
+  const step0 = successfulForeground[0];
   const step0InputTokens = step0?.providerPromptTokens ?? null;
   const step0CachedTokens = step0?.providerCachedTokens ?? null;
   const step0CacheWriteTokens = step0?.providerWriteTokens ?? null;
   const step0CacheHitPct = hitRate(step0InputTokens, step0CachedTokens);
-  const followupSteps = successful.slice(1);
+  const followupSteps = successfulForeground.slice(1);
   const followupInputTokens = followupSteps.length && followupSteps.every(r => r.providerPromptTokens != null)
     ? followupSteps.reduce((total, r) => total + r.providerPromptTokens!, 0) : null;
   const followupCachedTokens = followupSteps.length && followupSteps.every(r => r.providerCachedTokens != null)
@@ -243,7 +333,7 @@ export function parseRokbotTurn({
     status: timedOut ? 'TIMEOUT' : ok ? 'PASS' : denied ? 'UNAVAILABLE' : 'FAIL',
     reason: timedOut ? timeoutReason : ok ? undefined : denied ? 'PROVIDER_AUTH' :
       end ? 'HOST_TURN_ERROR' : 'INCOMPLETE_STREAM',
-    text: bubbles.at(-1) ?? '', transcript: transcript.join('\n'), sessionId: agentId,
+    text: answerBubbles.at(-1) ?? '', transcript: transcript.join('\n'), sessionId: agentId,
     model: first?.model,
     apiFormat: apiFormat ?? (first ? first.path?.endsWith('/messages') ? 'anthropic'
       : first.path?.endsWith('/responses') ? 'openai-responses' : 'openai' : null),
@@ -253,10 +343,10 @@ export function parseRokbotTurn({
     firstToolMs, firstVisibleTextMs,
     toolCalls: calls.size, steps: wire?.length ?? null,
     duplicates: toolDuplicates, toolDuplicates, messageDuplicates,
-    inputTokens: sum('providerPromptTokens') ?? (measured ? count(usage?.input) : null),
-    outputTokens: sum('providerOutputTokens') ?? (measured ? count(usage?.output) : null),
+    inputTokens: sum('providerPromptTokens') ?? (!hasCompletedSidecar && measured ? count(usage?.input) : null),
+    outputTokens: sum('providerOutputTokens') ?? (!hasCompletedSidecar && measured ? count(usage?.output) : null),
     reasoningTokens,
-    cachedTokens: sum('providerCachedTokens') ?? count(usage?.cached) ?? (scripted && measured ? 0 : null),
+    cachedTokens: sum('providerCachedTokens') ?? (hasCompletedSidecar ? null : (count(usage?.cached) ?? (scripted && measured ? 0 : null))),
     cacheWriteTokens: sum('providerWriteTokens'),
     step0InputTokens, step0CachedTokens, step0CacheWriteTokens, step0CacheHitPct,
     followupInputTokens, followupCachedTokens, followupCacheHitPct,
@@ -430,6 +520,7 @@ export async function createRokbotRunner(
   let dataDir: string | undefined;
   let mock: MockLlmServerHandle | undefined;
   let tracker: PrefixContinuityTracker | undefined;
+  let requestScope: AsyncLocalStorage<RequestScopeContext> | undefined;
   let workerScope: AsyncLocalStorage<number> | undefined;
   let restore: (() => void) | undefined;
   let agentId = '';
@@ -484,10 +575,17 @@ export async function createRokbotRunner(
             // Anthropic on OpenRouter also supplies a placeholder bearer header.
             if (apiFormat !== 'anthropic' || headers.has('authorization')) headers.set('Authorization', `Bearer ${key}`);
           }
+          const benchRole = headers.get('x-rokbot-bench-role')?.trim() || requestScope?.getStore()?.role || undefined;
+          const benchAgent = headers.get('x-rokbot-bench-agent')?.trim() || undefined;
           // Bind the response to its own request before awaiting any I/O.
           // Concurrent loopback requests can otherwise observe the same index.
           const record = tracker!.record(new URL(endpoint).pathname,
-            JSON.parse(String(init.body)), { statusCode: 0, latencyMs: 0 });
+            JSON.parse(String(init.body)), {
+              statusCode: 0,
+              latencyMs: 0,
+              ...(benchRole ? { benchRole } : {}),
+              ...(benchAgent ? { benchAgent } : {}),
+            });
           const worker = workerScope?.getStore();
           if (worker) Object.assign(record, { worker });
           // Capture the turn locally so a late response cannot alter a follow-up's measurements.
@@ -509,6 +607,7 @@ export async function createRokbotRunner(
           return response;
         },
       });
+      requestScope = observeRouterRequests(server.router);
       workerScope = observeWorkerRequests(server.kernel.subagents);
       const password = randomUUID();
       const admin = server.auth.setupFirstRun({ username: 'admin', password });
@@ -563,41 +662,25 @@ export async function createRokbotRunner(
     let startedAtMs = Date.now();
     let stream: SseStreamClient | undefined;
     let failure: string | undefined;
-    let onAbort: (() => void) | undefined;
     try {
       signal.throwIfAborted();
       if (!agentId) await prepare(signal);
       if (input.turn > 0 && input.sessionId !== agentId) throw new Error('SESSION_MISMATCH');
       if (mock) setScript(mock, input);
       signal.throwIfAborted();
-      await new Promise<void>((resolve, reject) => {
-        let sent = false;
-        onAbort = () => reject(signal.reason);
-        signal.addEventListener('abort', onAbort, { once: true });
-        stream = new SseStreamClient({
-          url: base + '/events', token, channels: ['transcript'],
-          fetchImpl: (url, init) => fetch(url, { ...init, redirect: 'error' }),
-          onError: reject,
-          onClose: () => reject(new Error('INCOMPLETE_STREAM')),
-          onOpen: () => {
-            if (sent) return;
-            sent = true;
-            startedAtMs = Date.now();
-            activeTurn = { startedAtMs, observations: [], signal };
-            void request('/api/sendPrompt', {
-              agentId, clientNonce: randomUUID(), prompt: input.prompt,
-            }, signal).catch(reject);
-          },
-          onFrame: (frame) => {
-            let event: HostEvent;
-            try { event = JSON.parse(frame.data); } catch { return; }
-            if (event?.channel !== 'transcript' || event.payload?.agentId !== agentId ||
-                !event.payload.entry) return;
-            events.push({ ...event, atMs: Date.now() });
-            if (event.payload.entry.kind === 'turn-ended') resolve();
-          },
-        });
-        void stream.start().catch(reject);
+      stream = await runSseTurnAndWaitForSettlement({
+        base,
+        token,
+        agentId,
+        prompt: input.prompt,
+        signal,
+        events,
+        request,
+        onTurnStarted: (openedAtMs) => {
+          startedAtMs = openedAtMs;
+          activeTurn = { startedAtMs, observations: [], signal };
+        },
+        checkInProcessActiveWork: server ? () => isServerAgentWorkActive(server!, agentId) : undefined,
       });
     } catch (err) {
       stop.abort();
@@ -606,7 +689,6 @@ export async function createRokbotRunner(
         'MISSING_HOST_TOKEN', 'SESSION_MISMATCH', 'INCOMPLETE_STREAM'].includes(code)
         ? code : 'HOST_UNAVAILABLE';
     } finally {
-      if (onAbort) signal.removeEventListener('abort', onAbort);
       stream?.stop();
     }
     const endedAtMs = Date.now();
@@ -639,6 +721,7 @@ export async function createRokbotRunner(
       () => agentId && !server ? request('/api/deleteAgents', { ids: [agentId] }, AbortSignal.timeout(2000)) : undefined,
       () => server?.stop(),
       () => workerScope?.disable(),
+      () => requestScope?.disable(),
       () => mock?.close(),
       () => dataDir && fs.rmSync(dataDir, { recursive: true, force: true }),
       () => restore?.(),
@@ -651,6 +734,185 @@ export async function createRokbotRunner(
   }
 
   return { run, close };
+}
+
+type SettlementProjection = {
+  status?: { isRunning?: boolean };
+  pendingWakeup?: boolean;
+  activeSubagents?: Array<{ status?: string }>;
+  backgroundJobs?: Array<{ status?: string }>;
+};
+
+async function runSseTurnAndWaitForSettlement(params: {
+  base: string;
+  token: string;
+  agentId: string;
+  prompt: string;
+  signal: AbortSignal;
+  events: HostEvent[];
+  request: <T>(route: string, body: unknown, signal: AbortSignal) => Promise<T>;
+  onTurnStarted: (startedAtMs: number) => void;
+  checkInProcessActiveWork?: () => boolean;
+}): Promise<SseStreamClient | undefined> {
+  const {
+    base, token, agentId, prompt, signal, events, request, onTurnStarted, checkInProcessActiveWork,
+  } = params;
+  let stream: SseStreamClient | undefined;
+  let onAbort: (() => void) | undefined;
+  let pollTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearPoll = () => {
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = undefined;
+    }
+  };
+  await new Promise<void>((resolve, reject) => {
+    let sent = false;
+    let settled = false;
+    let sawTurnEnded = false;
+    let sawBackgroundActivity = false;
+    let checking = false;
+    let recheckRequested = false;
+    let settlementEpoch = 0;
+    const openTurnKeys = new Set<string>();
+
+    const done = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearPoll();
+      if (err !== undefined) reject(err);
+      else resolve();
+    };
+
+    const schedulePoll = (delayMs = 80) => {
+      clearPoll();
+      pollTimer = setTimeout(() => { void evaluateSettlement(); }, delayMs);
+      pollTimer.unref?.();
+    };
+
+    const hasOutstandingBackgroundOrQueuedWork = async (): Promise<boolean> => {
+      if (checkInProcessActiveWork) return checkInProcessActiveWork();
+      try {
+        const res = await request<{ ok?: boolean; projection?: SettlementProjection }>(
+          '/api/getSessionProjection',
+          { agentId },
+          signal,
+        );
+        const proj = res.projection;
+        if (!proj) return false;
+        const workers = (proj.activeSubagents ?? []).some(
+          (w) => w.status === 'running' || w.status === 'queued',
+        );
+        const jobs = (proj.backgroundJobs ?? []).some((j) => j.status === 'running');
+        const pendingWakeup = Boolean(proj.pendingWakeup);
+        if (workers || jobs || pendingWakeup) sawBackgroundActivity = true;
+        return Boolean(proj.status?.isRunning) || workers || jobs || pendingWakeup;
+      } catch (err) {
+        // Older external hosts or lightweight test stubs may not expose getSessionProjection.
+        if (err instanceof Error && err.message === 'HOST_RPC_ERROR') return false;
+        throw err;
+      }
+    };
+
+    const evaluateSettlement = async () => {
+      if (settled || !sawTurnEnded || openTurnKeys.size > 0) return;
+      if (checking) {
+        recheckRequested = true;
+        return;
+      }
+      checking = true;
+      const startEpoch = settlementEpoch;
+      try {
+        const active = await hasOutstandingBackgroundOrQueuedWork();
+        if (settled || settlementEpoch !== startEpoch || !sawTurnEnded || openTurnKeys.size > 0) return;
+        if (active) {
+          sawBackgroundActivity = true;
+          schedulePoll(80);
+          return;
+        }
+        if (sawBackgroundActivity) {
+          // Yield once across I/O turns so in-transit SSE frames already written by a settling worker flush.
+          await new Promise<void>((r) => setTimeout(r, 25));
+          if (settled || signal.aborted || settlementEpoch !== startEpoch || !sawTurnEnded || openTurnKeys.size > 0) {
+            return;
+          }
+          if (await hasOutstandingBackgroundOrQueuedWork()) {
+            schedulePoll(80);
+            return;
+          }
+          if (settled || settlementEpoch !== startEpoch || !sawTurnEnded || openTurnKeys.size > 0) return;
+        }
+        done();
+      } catch (err) {
+        done(err);
+      } finally {
+        checking = false;
+        if (!settled && recheckRequested) {
+          recheckRequested = false;
+          if (sawTurnEnded && openTurnKeys.size === 0) void evaluateSettlement();
+        }
+      }
+    };
+
+    onAbort = () => done(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    stream = new SseStreamClient({
+      url: base + '/events', token, channels: ['transcript'],
+      fetchImpl: (url, init) => fetch(url, { ...init, redirect: 'error' }),
+      onError: done,
+      onClose: () => done(new Error('INCOMPLETE_STREAM')),
+      onOpen: () => {
+        if (sent) return;
+        sent = true;
+        const openedAtMs = Date.now();
+        onTurnStarted(openedAtMs);
+        void request('/api/sendPrompt', {
+          agentId, clientNonce: randomUUID(), prompt,
+        }, signal).catch(done);
+      },
+      onFrame: (frame) => {
+        let event: HostEvent;
+        try { event = JSON.parse(frame.data); } catch { return; }
+        if (event?.channel !== 'transcript' || event.payload?.agentId !== agentId ||
+            !event.payload.entry) return;
+        events.push({ ...event, atMs: Date.now() });
+        const entry = event.payload.entry;
+        const kind = entry.kind;
+        settlementEpoch++;
+        const turnKey = String((entry as { turnId?: unknown }).turnId ?? entry.requestId ?? '__turn__');
+        if (kind === 'worker-progress') {
+          sawBackgroundActivity = true;
+        }
+        if (kind === 'turn-started') {
+          openTurnKeys.add(turnKey);
+          sawTurnEnded = false;
+          clearPoll();
+        } else if (kind === 'turn-ended') {
+          openTurnKeys.delete(turnKey);
+          sawTurnEnded = true;
+          clearPoll();
+          void evaluateSettlement();
+        }
+      },
+    });
+    void stream.start().catch(done);
+  }).finally(() => {
+    clearPoll();
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+    stream?.stop();
+  });
+  return stream;
+}
+
+function isServerAgentWorkActive(server: HostServer, agentId: string): boolean {
+  const proj = server.kernel.getSessionProjection(agentId);
+  const workers = (proj.activeSubagents as Array<{ status?: string }>).some(
+    (w) => w.status === 'running' || w.status === 'queued',
+  );
+  const jobs = (proj.backgroundJobs as Array<{ status?: string }>).some(
+    (j) => j.status === 'running',
+  );
+  return Boolean(proj.status?.isRunning) || Boolean(proj.pendingWakeup) || workers || jobs;
 }
 
 type ActiveTurn = ProviderTimings & { startedAtMs: number; observations: Promise<void>[]; signal: AbortSignal };
@@ -685,9 +947,9 @@ async function drainAgentBounded(server: HostServer | undefined, agentId: string
  * Wrap an async iterable so every step (`next`/`throw`/`return`) executes inside
  * the originating agent's `AsyncLocalStorage` context under concurrent runs.
  */
-async function* runIterableInScope<T>(
-  scope: AsyncLocalStorage<string>,
-  store: string,
+async function* runIterableInScope<T, S>(
+  scope: AsyncLocalStorage<S>,
+  store: S,
   iterable: AsyncIterable<T>,
 ): AsyncGenerator<T> {
   const iter = iterable[Symbol.asyncIterator]();
@@ -735,9 +997,9 @@ export async function createSharedRokbotHost(
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-competitor-shared-host-'));
   const botsRoot = path.join(dataDir, 'bots');
   fs.mkdirSync(botsRoot, { recursive: true });
-  const agentScope = new AsyncLocalStorage<string>();
   const trackers = new Map<string, PrefixContinuityTracker>();
   const activeTurns = new Map<string, ActiveTurn>();
+  let requestScope: AsyncLocalStorage<RequestScopeContext> | undefined;
   let workerScope: AsyncLocalStorage<number> | undefined;
   let server: HostServer | undefined;
   let closed = false;
@@ -757,11 +1019,19 @@ export async function createSharedRokbotHost(
         const headers = new Headers(init.headers);
         if (apiFormat === 'anthropic') headers.set('x-api-key', key);
         if (apiFormat !== 'anthropic' || headers.has('authorization')) headers.set('Authorization', `Bearer ${key}`);
-        const aid = agentScope.getStore();
+        const scopeCtx = requestScope?.getStore();
+        const benchRole = headers.get('x-rokbot-bench-role')?.trim() || scopeCtx?.role || undefined;
+        const benchAgent = headers.get('x-rokbot-bench-agent')?.trim() || undefined;
+        const aid = scopeCtx?.agentId;
         const tracker = aid ? trackers.get(aid) : undefined;
         const turn = aid ? activeTurns.get(aid) : undefined;
         const record = tracker?.record(new URL(endpoint).pathname,
-          JSON.parse(String(init.body)), { statusCode: 0, latencyMs: 0 });
+          JSON.parse(String(init.body)), {
+            statusCode: 0,
+            latencyMs: 0,
+            ...(benchRole ? { benchRole } : {}),
+            ...(benchAgent ? { benchAgent } : {}),
+          });
         const worker = workerScope?.getStore();
         if (record && worker) Object.assign(record, { worker });
         if (turn) turn.connectStartMs ??= Math.max(0, Date.now() - turn.startedAtMs);
@@ -780,12 +1050,7 @@ export async function createSharedRokbotHost(
         return response;
       },
     });
-    const origStreamWithFallback = server.router.streamWithFallback.bind(server.router);
-    server.router.streamWithFallback = ((agentIdArg, req, ...rest) => {
-      const metaAgentId = typeof req?.metadata?.agentId === 'string' ? req.metadata.agentId.trim() : '';
-      const stream = origStreamWithFallback(agentIdArg, req, ...rest);
-      return metaAgentId ? runIterableInScope(agentScope, metaAgentId, stream) : stream;
-    }) as typeof server.router.streamWithFallback;
+    requestScope = observeRouterRequests(server.router);
     workerScope = observeWorkerRequests(server.kernel.subagents);
 
     const password = randomUUID();
@@ -874,40 +1139,24 @@ export async function createSharedRokbotHost(
         let startedAtMs = Date.now();
         let stream: SseStreamClient | undefined;
         let failure: string | undefined;
-        let onAbort: (() => void) | undefined;
         let turn: ActiveTurn | undefined;
         try {
           signal.throwIfAborted();
           if (input.turn > 0 && input.sessionId !== agentId) throw new Error('SESSION_MISMATCH');
-          await new Promise<void>((resolve, reject) => {
-            let sent = false;
-            onAbort = () => reject(signal.reason);
-            signal.addEventListener('abort', onAbort, { once: true });
-            stream = new SseStreamClient({
-              url: base + '/events', token, channels: ['transcript'],
-              fetchImpl: (url, init) => fetch(url, { ...init, redirect: 'error' }),
-              onError: reject,
-              onClose: () => reject(new Error('INCOMPLETE_STREAM')),
-              onOpen: () => {
-                if (sent) return;
-                sent = true;
-                startedAtMs = Date.now();
-                turn = { startedAtMs, observations: [], signal };
-                activeTurns.set(agentId, turn);
-                void request('/api/sendPrompt', {
-                  agentId, clientNonce: randomUUID(), prompt: input.prompt,
-                }, signal).catch(reject);
-              },
-              onFrame: (frame) => {
-                let event: HostEvent;
-                try { event = JSON.parse(frame.data); } catch { return; }
-                if (event?.channel !== 'transcript' || event.payload?.agentId !== agentId ||
-                    !event.payload.entry) return;
-                events.push({ ...event, atMs: Date.now() });
-                if (event.payload.entry.kind === 'turn-ended') resolve();
-              },
-            });
-            void stream.start().catch(reject);
+          stream = await runSseTurnAndWaitForSettlement({
+            base,
+            token,
+            agentId,
+            prompt: input.prompt,
+            signal,
+            events,
+            request,
+            onTurnStarted: (openedAtMs) => {
+              startedAtMs = openedAtMs;
+              turn = { startedAtMs, observations: [], signal };
+              activeTurns.set(agentId, turn);
+            },
+            checkInProcessActiveWork: () => isServerAgentWorkActive(server!, agentId),
           });
         } catch (err) {
           stop.abort();
@@ -916,7 +1165,6 @@ export async function createSharedRokbotHost(
             'MISSING_HOST_TOKEN', 'SESSION_MISMATCH', 'INCOMPLETE_STREAM'].includes(code)
             ? code : 'HOST_UNAVAILABLE';
         } finally {
-          if (onAbort) signal.removeEventListener('abort', onAbort);
           stream?.stop();
           if (turn && activeTurns.get(agentId) === turn) activeTurns.delete(agentId);
         }
@@ -961,7 +1209,7 @@ export async function createSharedRokbotHost(
       let failed = false;
       const cleanups = [
         () => workerScope?.disable(),
-        () => agentScope.disable(),
+        () => requestScope?.disable(),
         () => server?.stop(),
         cleanupDir,
       ];
@@ -975,7 +1223,7 @@ export async function createSharedRokbotHost(
   } catch (err) {
     closed = true;
     try { workerScope?.disable(); } catch { /* ignore */ }
-    try { agentScope.disable(); } catch { /* ignore */ }
+    try { requestScope?.disable(); } catch { /* ignore */ }
     try { await server?.stop(); } catch { /* ignore */ }
     try { cleanupDir(); } catch { /* ignore */ }
     throw err;

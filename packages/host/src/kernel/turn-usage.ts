@@ -54,6 +54,7 @@ export function createStepUsage(deps: StepUsageDeps, params: {
   offeredTools: ToolSpec[];
   prefixCacheKey: string;
   ephemeralTailHash?: string;
+  skipPrefixCommit?: boolean;
   plan: ContextPlan;
   agg: Usage;
 }) {
@@ -169,7 +170,10 @@ export function createStepUsage(deps: StepUsageDeps, params: {
     };
     const sentFingerprint = requestFingerprint(candidate);
     const cut = ephemeralTailHash ? sentState.sourceHashes.lastIndexOf(ephemeralTailHash) : -1;
-    if (cut >= 1) {
+    if (params.skipPrefixCommit) {
+      // Turn-local overflow compaction rewrote messages for this hidden automation turn;
+      // do not overwrite the shared parent sentPrefixState or lastRequestFingerprint.
+    } else if (cut >= 1) {
       deps.setSentPrefixState(prefixCacheKey, {
         ...sentState,
         messages: sentState.messages.slice(0, cut),

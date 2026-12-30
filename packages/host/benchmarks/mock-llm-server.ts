@@ -785,6 +785,8 @@ export class PrefixContinuityTracker {
         rawCacheKey.includes('subagent'),
       toolNames: toolsMeta.names,
     };
+    const resolvedRole = benchRole ?? (isSidecar ? 'sidecar' : undefined);
+    if (resolvedRole) Object.assign(record, { role: resolvedRole });
     this.records.push(record);
     return record;
   }

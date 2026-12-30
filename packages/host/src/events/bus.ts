@@ -154,6 +154,13 @@ export class EventBus {
     return false;
   }
 
+  hasBackgroundNotificationClient(userId: string): boolean {
+    for (const sub of this.notifSubscribers) {
+      if (sub.userId === userId && !sub.foreground) return true;
+    }
+    return false;
+  }
+
   isDeviceForeground(deviceId: string): boolean {
     return [...this.notifSubscribers].some((sub) => sub.deviceId === deviceId && sub.foreground);
   }
@@ -290,6 +297,7 @@ export class EventBus {
       deepLink: string;
       [key: string]: unknown;
     },
+    opts?: { backgroundOnly?: boolean },
   ): void {
     const frame =
       `id: ${notification.id}\n` +
@@ -297,6 +305,7 @@ export class EventBus {
       `data: ${JSON.stringify(notification)}\n\n`;
     for (const sub of [...this.notifSubscribers]) {
       if (sub.userId === userId) {
+        if (opts?.backgroundOnly && sub.foreground) continue;
         if (!this.writeSseFrame(sub.res, frame)) {
           this.dropSubscriber(this.notifSubscribers, sub);
         }
@@ -454,6 +463,14 @@ export class EventBus {
       return;
     }
 
+    if (deviceId && !foreground) {
+      for (const existing of this.notifSubscribers) {
+        if (existing.deviceId === deviceId && existing.foreground) {
+          existing.foreground = false;
+        }
+      }
+    }
+
     const sub: NotificationSubscriber = {
       id: uuid(),
       res,
@@ -479,8 +496,9 @@ export class EventBus {
       const target = this.db.db
         .prepare('SELECT rowid, created_at_ms FROM notifications WHERE id = ? AND user_id = ?')
         .get(lastEventId.trim(), userId) as { rowid: number; created_at_ms: number } | undefined;
+      let missed: Record<string, unknown>[] = [];
       if (target) {
-        const missed = this.db.db
+        missed = this.db.db
           .prepare(
             `SELECT id, type, agent_id, title, body, created_at_iso, deep_link
              FROM notifications
@@ -489,20 +507,36 @@ export class EventBus {
              LIMIT 100`,
           )
           .all(userId, target.created_at_ms, target.created_at_ms, target.rowid) as Record<string, unknown>[];
-        for (const r of missed) {
-          const notif = {
-            id: String(r.id),
-            type: String(r.type),
-            agentId: String(r.agent_id),
-            title: String(r.title),
-            body: String(r.body),
-            createdAt: String(r.created_at_iso),
-            deepLink: String(r.deep_link),
-          };
-          if (!this.writeSseFrame(res, `id: ${notif.id}\nevent: notification\ndata: ${JSON.stringify(notif)}\n\n`)) {
-            this.dropSubscriber(this.notifSubscribers, sub);
-            return;
-          }
+      } else {
+        const cleared = this.db.getJsonScope<{ clearedAtMs?: number }>(`notifications-cleared:${userId}`, {});
+        const clearedAtMs = typeof cleared?.clearedAtMs === 'number' && Number.isFinite(cleared.clearedAtMs)
+          ? cleared.clearedAtMs
+          : 0;
+        if (clearedAtMs > 0) {
+          missed = this.db.db
+            .prepare(
+              `SELECT id, type, agent_id, title, body, created_at_iso, deep_link
+               FROM notifications
+               WHERE user_id = ? AND created_at_ms >= ?
+               ORDER BY created_at_ms ASC, rowid ASC
+               LIMIT 100`,
+            )
+            .all(userId, clearedAtMs) as Record<string, unknown>[];
+        }
+      }
+      for (const r of missed) {
+        const notif = {
+          id: String(r.id),
+          type: String(r.type),
+          agentId: String(r.agent_id),
+          title: String(r.title),
+          body: String(r.body),
+          createdAt: String(r.created_at_iso),
+          deepLink: String(r.deep_link),
+        };
+        if (!this.writeSseFrame(res, `id: ${notif.id}\nevent: notification\ndata: ${JSON.stringify(notif)}\n\n`)) {
+          this.dropSubscriber(this.notifSubscribers, sub);
+          return;
         }
       }
     }

@@ -911,6 +911,7 @@ export function normalizeSuggestionsSettings(
 ): SuggestionsSettings {
   return {
     ...raw,
+    runningChipsEnabled: raw.runningChipsEnabled !== false,
     updatedAt: normalizeSuggestionUpdatedAt(raw.updatedAt),
   };
 }

@@ -113,7 +113,7 @@ export async function prepareWorkerContext(
   const getWorkerActivatedTools = (): Set<string> => {
     // Non-forks have their own prompt and discovery history. Only
     // conversation-wide plan and goal state carry over from the parent.
-    const activated = new Set<string>([...deps.history.getEffectiveActivatedTools(scopeAgentId)]
+    const activated = new Set<string>([...deps.history.getEffectiveActivatedTools(scopeAgentId, undefined, { includeBgControls: false })]
       .filter(name => name === 'ManagePlan' || name === 'ManageGoal'));
     if (params.subagentType === 'computerUse') {
       for (const name of COMPUTER_USE_SPECIALIST_TOOLS) activated.add(name);
@@ -134,11 +134,40 @@ export async function prepareWorkerContext(
       }
     }
   };
-  if (params.resumeMessages && params.resumeMessages.length > 0) {
+  if (params.handoff) {
+    messages = params.handoff.messages.map((m) => ({ ...m }));
+    tools = refreshWorkerSchemas(params.handoff.tools, allPermitted);
+    const parity = verifyForkPrefixParity({
+      parentMessages: params.handoff.messages,
+      forkMessages: messages,
+      parentTools: params.handoff.tools,
+      forkTools: tools,
+    });
+    deps.observations.lastForkParityByAgent.set(conv.id, {
+      ...parity,
+      atMs: Date.now(),
+      subagentId: ctx.subagentId,
+    });
+    shareParentCacheKey = parity.parityOk;
+    const prevSent = params.handoff.sentState;
+    if (prevSent && prevSent.messages.length > 0) {
+      initialForkSentState = {
+        sourceHashes: [...prevSent.sourceHashes],
+        messages: prevSent.messages.map((m) => ({ ...m })),
+        rebuiltTokens: prevSent.rebuiltTokens,
+        appends: prevSent.appends,
+        ...(prevSent.tools ? { tools } : {}),
+        ...(prevSent.model ? { model: prevSent.model } : {}),
+        ...(prevSent.providerId ? { providerId: prevSent.providerId } : {}),
+      };
+    }
+  } else if (params.resumeMessages && params.resumeMessages.length > 0) {
     messages = params.resumeMessages.map((m) => ({ ...m }));
     tools = partitionDeferredTools(
       isFork ? allPermitted : buildWorkerCandidateTools(),
-      isFork ? deps.history.getEffectiveActivatedTools(conv.id) : getWorkerActivatedTools(),
+      isFork
+        ? deps.history.getEffectiveActivatedTools(conv.id, undefined, { includeBgControls: false })
+        : getWorkerActivatedTools(),
       partitionOptions,
     ).activeTools;
     // Restore discoveries from the worker's own retained tool results.
@@ -178,7 +207,7 @@ export async function prepareWorkerContext(
     // Keep the parent's recursive tools masked at execution, preserving a warm fork when policy is unchanged.
     const fallbackParentTools = partitionDeferredTools(
       allPermitted,
-      deps.history.getEffectiveActivatedTools(conv.id),
+      deps.history.getEffectiveActivatedTools(conv.id, undefined, { includeBgControls: false }),
       partitionOptions,
     ).activeTools;
     tools =

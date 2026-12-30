@@ -6,8 +6,9 @@ import net from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cliArgs, parseCli, prepareCliEnvironment, runCli } from '../benchmarks/competitor/cli-runners.js';
 import { buildScheduleOrder, main, parseOptions, runJobs } from '../benchmarks/competitor/main.js';
-import { aggregate, buildReport, distribution, estimatedCost, hitRate, markdown, referenceCost, writeReport } from '../benchmarks/competitor/report.js';
-import { BENCH_READ_ONLY_FILE_TOOLS, createRokbotRunner, createSharedRokbotHost, observeProvider, parseRokbotTurn } from '../benchmarks/competitor/rokbot.js';
+import { aggregate, apiFormatParity, buildReport, distribution, estimatedCost, hitRate, markdown, referenceCost, writeReport } from '../benchmarks/competitor/report.js';
+import { BENCH_READ_ONLY_FILE_TOOLS, createRokbotRunner, createSharedRokbotHost, observeProvider, observeRouterRequests, parseRokbotTurn } from '../benchmarks/competitor/rokbot.js';
+import { PrefixContinuityTracker } from '../benchmarks/mock-llm-server.js';
 import { extractReportedUsageCostUsd } from '../src/kernel/providers/openai-chat.js';
 import { createStepUsage } from '../src/kernel/turn-usage.js';
 import { runTask, sanitizeDiagnostic, scoreTurn } from '../benchmarks/competitor/runner.js';
@@ -2379,5 +2380,549 @@ describe('scientific evaluation hardening', () => {
     expect(all.options.rokbot.streamingReplies).toBe(true);
     expect(() => parseOptions(['--seed', '-1'])).toThrow(/--seed/);
     expect(() => parseOptions(['--seed', 'abc'])).toThrow(/--seed/);
+  });
+
+  it('separates kickoff-* bubbles from final answer text while preserving kickoff timing and synthetic fallback duplicate accounting', () => {
+    const frame = (atMs: number, entry: Record<string, unknown>) =>
+      ({ atMs, channel: 'transcript', payload: { agentId: 'bot', entry } });
+
+    // Non-synthetic kickoff sets TTFT/firstProgress/firstProtocolEvent, excluded from final answer text.
+    const withAnswer = parseRokbotTurn({
+      agentId: 'bot', startedAtMs: 100, endedAtMs: 400,
+      events: [
+        frame(120, { kind: 'send-message', id: 'kickoff-1', message: { content: 'Checking the repo...' } }),
+        frame(250, { kind: 'send-message', id: 'msg-1', message: { content: 'Final answer' } }),
+        frame(390, { kind: 'turn-ended', status: 'completed' }),
+      ],
+    });
+    expect(withAnswer).toMatchObject({
+      text: 'Final answer',
+      ttftMs: 20,
+      firstProgressMs: 20,
+      firstProtocolEventMs: 20,
+      messageDuplicates: 0,
+    });
+
+    // Only a non-synthetic kickoff bubble -> text stays empty, timing still recorded.
+    const kickoffOnly = parseRokbotTurn({
+      agentId: 'bot', startedAtMs: 100, endedAtMs: 300,
+      events: [
+        frame(115, { kind: 'send-message', id: 'kickoff-only', message: { content: 'Working on it...' } }),
+        frame(290, { kind: 'turn-ended', status: 'completed' }),
+      ],
+    });
+    expect(kickoffOnly).toMatchObject({
+      text: '',
+      ttftMs: 15,
+      firstProgressMs: 15,
+      firstProtocolEventMs: 15,
+      messageDuplicates: 0,
+    });
+
+    // Synthetic fallback bubbles do NOT set timing and are excluded from answer text,
+    // but ARE counted in messageDuplicates so repeated fallback text is not masked.
+    const withDupFallback = parseRokbotTurn({
+      agentId: 'bot', startedAtMs: 100, endedAtMs: 400,
+      events: [
+        frame(110, { kind: 'send-message', id: 'kickoff-sf1', syntheticFallback: true, message: { content: 'Working on it...' } }),
+        frame(130, { kind: 'send-message', id: 'kickoff-sf2', syntheticFallback: true, message: { content: 'working  on it...' } }),
+        frame(200, { kind: 'send-message', id: 'msg-final', message: { content: 'Done' } }),
+        frame(390, { kind: 'turn-ended', status: 'completed' }),
+      ],
+    });
+    expect(withDupFallback).toMatchObject({
+      text: 'Done',
+      ttftMs: 100,
+      firstProgressMs: 100,
+      firstProtocolEventMs: 100,
+      messageDuplicates: 1,
+    });
+  });
+
+  it('isolates sidecar wire usage, ignores aborted sidecars, fails closed on missing completed sidecar usage, and keeps KV metrics foreground-only', () => {
+    const tracker = new PrefixContinuityTracker();
+    const rec = tracker.record('/v1/chat/completions', { model: 'm', messages: [{ role: 'user', content: 'hi' }] }, {
+      statusCode: 200, latencyMs: 5, benchRole: 'sidecar',
+    }) as { role?: string };
+    expect(rec.role).toBe('sidecar');
+
+    const baseEvents = [
+      { atMs: 1000, channel: 'transcript', payload: { agentId: 'bot', entry: { kind: 'send-message', id: 'm1', message: { content: 'ok' } } } },
+      { atMs: 1200, channel: 'transcript', payload: { agentId: 'bot', entry: { kind: 'turn-ended', status: 'completed', usage: { input: 1000, output: 40, cached: 0, reasoning: 2 } } } },
+    ];
+    const fg0 = {
+      role: 'main', systemUtf8Bytes: 4000, toolsUtf8Bytes: 3000, toolsCount: 10, statusCode: 200,
+      providerPromptTokens: 1000, providerCachedTokens: 0, providerWriteTokens: 0,
+      providerOutputTokens: 40, providerReasoningTokens: 2, providerCostUsd: 0.01,
+    };
+    const fg1 = {
+      role: 'main', systemUtf8Bytes: 4000, toolsUtf8Bytes: 3000, toolsCount: 10, statusCode: 200,
+      providerPromptTokens: 1200, providerCachedTokens: 900, providerWriteTokens: 0,
+      providerOutputTokens: 30, providerReasoningTokens: 1, providerCostUsd: 0.02,
+    };
+
+    // 1. Aborted sidecar (statusCode 499) does NOT invalidate foreground totals or KV metrics.
+    const abortedSidecar = { role: 'sidecar', systemUtf8Bytes: 200, toolsUtf8Bytes: 2, toolsCount: 0, statusCode: 499 };
+    const withAborted = parseRokbotTurn({
+      agentId: 'bot', startedAtMs: 900, endedAtMs: 1250, events: baseEvents,
+      wire: [abortedSidecar, fg0, fg1],
+    });
+    expect(withAborted).toMatchObject({
+      inputTokens: 2200, cachedTokens: 900, cacheWriteTokens: 0, outputTokens: 70, reasoningTokens: 3,
+      step0InputTokens: 1000, step0CachedTokens: 0, step0CacheHitPct: 0,
+      followupInputTokens: 1200, followupCachedTokens: 900, followupCacheHitPct: 75,
+      systemBytes: 4000, toolBytes: 3000, toolCount: 10,
+    });
+    expect(withAborted.costUsd).toBeCloseTo(0.03, 9);
+
+    // 2. Completed sidecar sums into wire totals but NEVER distorts step0*/followup* KV metrics or system/tool bytes.
+    const completedSidecar = {
+      role: 'sidecar', systemUtf8Bytes: 200, toolsUtf8Bytes: 2, toolsCount: 0, statusCode: 200,
+      providerPromptTokens: 50, providerCachedTokens: 10, providerWriteTokens: 5,
+      providerOutputTokens: 5, providerReasoningTokens: 0, providerCostUsd: 0.001,
+    };
+    const withCompleted = parseRokbotTurn({
+      agentId: 'bot', startedAtMs: 900, endedAtMs: 1250, events: baseEvents,
+      wire: [completedSidecar, fg0, fg1],
+    });
+    expect(withCompleted).toMatchObject({
+      inputTokens: 2250, cachedTokens: 910, cacheWriteTokens: 5, outputTokens: 75, reasoningTokens: 3,
+      step0InputTokens: 1000, step0CachedTokens: 0, step0CacheHitPct: 0,
+      followupInputTokens: 1200, followupCachedTokens: 900, followupCacheHitPct: 75,
+      systemBytes: 4000, toolBytes: 3000, toolCount: 10,
+    });
+    expect(withCompleted.costUsd).toBeCloseTo(0.031, 9);
+
+    // 3. Completed sidecar missing usage marks wire totals null WITHOUT falling back to foreground-only end.usage.
+    const incompleteSidecar = {
+      role: 'sidecar', systemUtf8Bytes: 200, toolsUtf8Bytes: 2, toolsCount: 0, statusCode: 200,
+    };
+    const withIncomplete = parseRokbotTurn({
+      agentId: 'bot', startedAtMs: 900, endedAtMs: 1250, events: baseEvents,
+      wire: [incompleteSidecar, fg0],
+    });
+    expect(withIncomplete).toMatchObject({
+      inputTokens: null, cachedTokens: null, cacheWriteTokens: null,
+      outputTokens: null, reasoningTokens: null, costUsd: null,
+      step0InputTokens: 1000, step0CachedTokens: 0, step0CacheHitPct: 0,
+    });
+  });
+
+  it('attributes live HTTPS sidecar identity without loopback headers and tracks explicit streamOutcome on aborted SSE', async () => {
+    // (a1) PrefixContinuityTracker preserves inferred sidecar role when benchRole header is absent.
+    const tracker = new PrefixContinuityTracker();
+    const inferred = tracker.record('/v1/chat/completions', {
+      model: 'm',
+      messages: [
+        { role: 'system', content: 'A task is currently running for the user. Respond briefly.' },
+        { role: 'user', content: 'status?' },
+      ],
+      tools: [],
+    }, { statusCode: 200, latencyMs: 3 }) as { role?: string };
+    expect(inferred.role).toBe('sidecar');
+
+    // (a2) Explicit non-sidecar benchRole still wins over heuristic sidecar detection.
+    const explicitMain = tracker.record('/v1/chat/completions', {
+      model: 'm',
+      messages: [
+        { role: 'system', content: 'A task is currently running for the user. Respond briefly.' },
+        { role: 'user', content: 'status?' },
+      ],
+      tools: [],
+    }, { statusCode: 200, latencyMs: 3, benchRole: 'main' }) as { role?: string };
+    expect(explicitMain.role).toBe('main');
+
+    // (a3) observeRouterRequests propagates agentId and role: 'sidecar' for sidecar & summarization requests.
+    const observed: Array<{ agentId?: string; role?: string } | undefined> = [];
+    const fakeRouter = {
+      async *streamWithFallback() {
+        observed.push(scope.getStore());
+        yield { event: { type: 'done', stopReason: 'stop' }, candidate: {} };
+      },
+    };
+    const scope = observeRouterRequests(fakeRouter as never);
+    try {
+      for await (const _ of (fakeRouter.streamWithFallback as (...args: unknown[]) => AsyncIterable<unknown>)(
+        'bot-1', { metadata: { agentId: 'bot-1', sidecar: true } },
+      )) { /* drain */ }
+      for await (const _ of (fakeRouter.streamWithFallback as (...args: unknown[]) => AsyncIterable<unknown>)(
+        'bot-2', { metadata: { agentId: 'bot-2' } }, 'summarization',
+      )) { /* drain */ }
+      for await (const _ of (fakeRouter.streamWithFallback as (...args: unknown[]) => AsyncIterable<unknown>)(
+        'bot-3', { metadata: { agentId: 'bot-3' } },
+      )) { /* drain */ }
+      expect(observed).toEqual([
+        { agentId: 'bot-1', role: 'sidecar' },
+        { agentId: 'bot-2', role: 'sidecar' },
+        { agentId: 'bot-3' },
+      ]);
+    } finally {
+      scope.disable();
+    }
+
+    // (b1) observeProvider sets streamOutcome: 'aborted' when cancelled after HTTP 200 headers + partial SSE chunks.
+    const abortCtrl = new AbortController();
+    const enc = new TextEncoder();
+    const partialStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(enc.encode(
+          'data: ' + JSON.stringify({ choices: [{ delta: { content: 'partial' } }], usage: { prompt_tokens: 77 } }) + '\n\n',
+        ));
+        setTimeout(() => abortCtrl.abort(new DOMException('Cancelled', 'AbortError')), 10);
+      },
+    });
+    const abortedWire: {
+      role: string;
+      systemUtf8Bytes: number;
+      toolsUtf8Bytes: number;
+      toolsCount: number;
+      statusCode: number;
+      streamOutcome?: 'completed' | 'aborted' | 'error';
+      providerPromptTokens?: number;
+      providerCachedTokens?: number;
+      providerOutputTokens?: number;
+    } = {
+      role: 'sidecar', systemUtf8Bytes: 120, toolsUtf8Bytes: 2, toolsCount: 0, statusCode: 200,
+    };
+    await observeProvider(
+      new Response(partialStream, { status: 200 }), abortedWire, { startedAtMs: Date.now() }, 'openai', abortCtrl.signal,
+    ).catch(() => {});
+    expect(abortedWire.streamOutcome).toBe('aborted');
+    expect(abortedWire.providerPromptTokens).toBe(77);
+
+    // (b2) observeProvider sets streamOutcome: 'error' on non-abort stream failures.
+    const errorStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: 'hi' } }] }) + '\n\n'));
+        controller.error(new Error('socket reset'));
+      },
+    });
+    const errorWire: typeof abortedWire = {
+      role: 'sidecar', systemUtf8Bytes: 120, toolsUtf8Bytes: 2, toolsCount: 0, statusCode: 200,
+    };
+    await expect(
+      observeProvider(new Response(errorStream, { status: 200 }), errorWire, { startedAtMs: Date.now() }, 'openai'),
+    ).rejects.toThrow('socket reset');
+    expect(errorWire.streamOutcome).toBe('error');
+
+    // (b3) parseRokbotTurn excludes aborted/errored HTTP 200 sidecars without leaking partial usage or nulling foreground totals.
+    const baseEvents = [
+      { atMs: 1000, channel: 'transcript', payload: { agentId: 'bot', entry: { kind: 'send-message', id: 'm1', message: { content: 'ok' } } } },
+      { atMs: 1200, channel: 'transcript', payload: { agentId: 'bot', entry: { kind: 'turn-ended', status: 'completed', usage: { input: 1000, output: 40, cached: 0, reasoning: 2 } } } },
+    ];
+    const fgCompleted = {
+      role: 'main', systemUtf8Bytes: 4000, toolsUtf8Bytes: 3000, toolsCount: 10, statusCode: 200,
+      streamOutcome: 'completed' as const,
+      providerPromptTokens: 1000, providerCachedTokens: 200, providerWriteTokens: 0,
+      providerOutputTokens: 40, providerReasoningTokens: 2, providerCostUsd: 0.01,
+    };
+    const withAbortedAndErrored = parseRokbotTurn({
+      agentId: 'bot', startedAtMs: 900, endedAtMs: 1250, events: baseEvents,
+      wire: [abortedWire, errorWire, fgCompleted],
+    });
+    expect(withAbortedAndErrored).toMatchObject({
+      inputTokens: 1000, cachedTokens: 200, cacheWriteTokens: 0,
+      outputTokens: 40, reasoningTokens: 2,
+      step0InputTokens: 1000, step0CachedTokens: 200, step0CacheHitPct: 20,
+    });
+    expect(withAbortedAndErrored.costUsd).toBeCloseTo(0.01, 9);
+
+    // (b4) Foreground request timed out after HTTP 200 headers (streamOutcome: 'aborted') keeps UPSTREAM_SLOW_TTFT.
+    expect(parseRokbotTurn({
+      agentId: 'bot', startedAtMs: 100, endedAtMs: 600, events: [], timedOut: true,
+      provider: { connectStartMs: 10, headersReceivedMs: 30 },
+      wire: [{ systemUtf8Bytes: 100, toolsUtf8Bytes: 2, toolsCount: 0, statusCode: 200, streamOutcome: 'aborted' }],
+    })).toMatchObject({ phase: 'timeout', reason: 'UPSTREAM_SLOW_TTFT' });
+
+    // (c) streamOutcome: 'completed' sidecar with missing usage still fails closed without falling back to end.usage.
+    const completedMissingUsage = {
+      role: 'sidecar', systemUtf8Bytes: 120, toolsUtf8Bytes: 2, toolsCount: 0,
+      statusCode: 200, streamOutcome: 'completed' as const,
+    };
+    expect(parseRokbotTurn({
+      agentId: 'bot', startedAtMs: 900, endedAtMs: 1250, events: baseEvents,
+      wire: [completedMissingUsage, fgCompleted],
+    })).toMatchObject({
+      inputTokens: null, cachedTokens: null, cacheWriteTokens: null,
+      outputTokens: null, reasoningTokens: null, costUsd: null,
+      step0InputTokens: 1000, step0CachedTokens: 200, step0CacheHitPct: 20,
+    });
+  });
+
+  it('returns UNKNOWN from apiFormatParity when any or all rows lack apiFormat, MIXED for multiple, and MATCH for one known format', () => {
+    const mkRow = (apiFormat?: TaskResult['apiFormat']): TaskResult => ({
+      runner: 'rokbot', backend: 'live-provider', model: 'shared', endpointOrigin: 'https://relay.invalid',
+      apiFormat, task: 'bugfix-unit-test', status: 'PASS', timeoutMs: 5000,
+      turns: [scoreTurn(metric({ apiFormat: apiFormat ?? null }), { pass: true }, 'shared', false)],
+    });
+
+    expect(apiFormatParity([])).toBe('UNKNOWN');
+    expect(apiFormatParity([mkRow(undefined), mkRow(null)])).toBe('UNKNOWN');
+    expect(apiFormatParity([mkRow('openai'), mkRow(undefined)])).toBe('UNKNOWN');
+    expect(apiFormatParity([mkRow('openai'), mkRow('anthropic'), mkRow(null)])).toBe('UNKNOWN');
+    expect(apiFormatParity([mkRow('openai'), mkRow('anthropic')])).toBe('MIXED');
+    expect(apiFormatParity([mkRow('openai'), mkRow('openai')])).toBe('MATCH');
+
+    const unknownReport = buildReport([mkRow('openai'), mkRow(undefined)]);
+    expect(unknownReport.apiFormatParity).toBe('UNKNOWN');
+    expect(markdown(unknownReport)).toContain('**PARITY=MATCH (UNKNOWN_API_FORMAT)**');
+  });
+
+  it('documents ignoring empty-code FATAL records and distinguishes HALF_UP vs HALF_EVEN and round vs floor/ceil under the default seed', async () => {
+    const stackWs = fixture('rw-noisy-stacktrace-recovery');
+    expect(stackWs.prompts[0]).toContain('ignoring FATAL records with no error code');
+    expect((await verifyTurn(stackWs, 0, solve(stackWs), '')).pass).toBe(true);
+
+    // Python pipeline rounding probes (default seed).
+    const pyWs = fixture('rw-python-data-pipeline');
+    const pyRef = solutionFor('rw-python-data-pipeline', 0);
+    solve(pyWs);
+    expect((await verifyTurn(pyWs, 0, pyRef.text, '')).pass).toBe(true);
+    for (const badRounding of ['ROUND_HALF_EVEN', 'ROUND_FLOOR', 'ROUND_CEILING']) {
+      fs.writeFileSync(
+        path.join(pyWs.dir, 'metrics.py'),
+        pyRef.files['metrics.py']!.replaceAll('ROUND_HALF_UP', badRounding),
+      );
+      expect((await verifyTurn(pyWs, 0, pyRef.text, '')).reason).toBe('PIPELINE_MISMATCH');
+    }
+
+    // Bilingual checkout rounding probes (default seed).
+    const zhWs = fixture('rw-bilingual-zh-spec-bugfix');
+    const zhRef = solutionFor('rw-bilingual-zh-spec-bugfix', 0);
+    solve(zhWs);
+    expect((await verifyTurn(zhWs, 0, zhRef.text, '')).pass).toBe(true);
+    const halfEvenHelper = `function roundHalfEven(x) {
+  const f = Math.floor(x);
+  const diff = x - f;
+  if (Math.abs(diff - 0.5) < 1e-12) return f % 2 === 0 ? f : f + 1;
+  return Math.round(x);
+}\n`;
+    for (const [label, repl] of [
+      ['floor', 'Math.floor(afterCoupon * CONFIG.memberRate)'],
+      ['ceil', 'Math.ceil(afterCoupon * CONFIG.memberRate)'],
+      ['halfEven', 'roundHalfEven(afterCoupon * CONFIG.memberRate)'],
+    ] as const) {
+      const patched = (label === 'halfEven' ? halfEvenHelper : '') +
+        zhRef.files['checkout.mjs']!.replace('Math.round(afterCoupon * CONFIG.memberRate)', repl);
+      fs.writeFileSync(path.join(zhWs.dir, 'checkout.mjs'), patched);
+      expect((await verifyTurn(zhWs, 0, zhRef.text, '')).reason, label).toBe('CHECKOUT_MISMATCH');
+    }
+  });
+
+  it('waits past an initial turn-ended when a background worker is running until worker and wakeup finish', async () => {
+    const captured: Array<{ isFork: boolean; hasWake: boolean }> = [];
+    let workerStarted = false;
+    const stub = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        messages?: Array<{ role: string; content: unknown; tool_calls?: Array<{ id?: string }> }>;
+      };
+      const msgs = body.messages ?? [];
+      const serialized = JSON.stringify(msgs);
+      const isFork = msgs.some(
+        (m) => m.role === 'user' && typeof m.content === 'string' && m.content.startsWith('[Forked subagent task'),
+      );
+      const hasWake = serialized.includes('[A background task just completed]');
+      captured.push({ isFork, hasWake });
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      const writeChunks = (payloads: unknown[]) => {
+        for (const p of payloads) res.write(`data: ${JSON.stringify(p)}\n\n`);
+        res.end('data: [DONE]\n\n');
+      };
+      if (hasWake) {
+        writeChunks([
+          { choices: [{ delta: { content: 'WORKER_WAKE_COMPLETE' }, finish_reason: null }] },
+          { choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 120, completion_tokens: 6 } },
+        ]);
+        return;
+      }
+      if (isFork) {
+        workerStarted = true;
+        if (!serialized.includes('w_delay_1')) {
+          setTimeout(() => {
+            if (res.writableEnded) return;
+            writeChunks([
+              {
+                choices: [{
+                  delta: {
+                    tool_calls: [{
+                      index: 0,
+                      id: 'w_delay_1',
+                      type: 'function',
+                      function: { name: 'box_write_file', arguments: JSON.stringify({ path: 'delayed.txt', content: 'done-by-worker' }) },
+                    }],
+                  },
+                  finish_reason: null,
+                }],
+              },
+              { choices: [{ delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 90, completion_tokens: 8 } },
+            ]);
+          }, 90);
+          return;
+        }
+        writeChunks([
+          { choices: [{ delta: { content: 'Worker finished write' }, finish_reason: null }] },
+          { choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 5 } },
+        ]);
+        return;
+      }
+      if (!serialized.includes('disp_delay_1')) {
+        writeChunks([
+          {
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: 'disp_delay_1',
+                  type: 'function',
+                  function: {
+                    name: 'DispatchWorkerTask',
+                    arguments: JSON.stringify({ prompt: 'Write delayed marker', background: true, fork: true }),
+                  },
+                }],
+              },
+              finish_reason: null,
+            }],
+          },
+          { choices: [{ delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 80, completion_tokens: 8 } },
+        ]);
+        return;
+      }
+      writeChunks([
+        { choices: [{ delta: { content: 'Dispatched background worker.' }, finish_reason: null }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 95, completion_tokens: 6 } },
+      ]);
+    });
+    await new Promise<void>(resolve => stub.listen(0, '127.0.0.1', () => resolve()));
+    const port = (stub.address() as net.AddressInfo).port;
+    const ws = fixture('sandbox-boundary-safety');
+    const runner = await createRokbotRunner(
+      ws,
+      {
+        mock: false,
+        timeoutMs: 15_000,
+        apiFormat: 'openai',
+        model: 'bench-model',
+        providerBaseUrl: `http://127.0.0.1:${port}/v1`,
+        providerKeyEnv: 'BENCH_STUB_KEY',
+      },
+      name => name === 'BENCH_STUB_KEY' ? 'stub-secret-value' : undefined,
+    );
+    try {
+      const result = await runner.run({
+        workspace: ws,
+        turn: 0,
+        prompt: 'Run delayed worker task',
+        options: { mock: false, timeoutMs: 15_000 },
+      });
+      expect(workerStarted).toBe(true);
+      expect(result).toMatchObject({ status: 'PASS', text: 'WORKER_WAKE_COMPLETE' });
+      expect(fs.readFileSync(path.join(ws.dir, 'delayed.txt'), 'utf8')).toBe('done-by-worker');
+      expect(result.toolDeltas?.some(d => d.worker === 1)).toBe(true);
+      expect(captured.filter(c => c.isFork)).toHaveLength(2);
+      expect(captured.some(c => c.hasWake)).toBe(true);
+    } finally {
+      await runner.close();
+      await new Promise<void>(resolve => stub.close(() => resolve()));
+    }
+  });
+
+  it('prevents an in-flight projection check from resolving early when wakeup turn-started/final frames arrive concurrently and exposes pendingWakeup for remote hosts', async () => {
+    const activeAgentId = 'bot-33333333-3333-4333-8333-333333333333';
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-remote-wake-'));
+    const botDir = path.join(rootDir, activeAgentId);
+    fs.mkdirSync(botDir, { recursive: true });
+    let sseRes: http.ServerResponse | undefined;
+    let projectionCalls = 0;
+    const stub = http.createServer(async (req, res) => {
+      const reqUrl = req.url ?? '/';
+      for await (const _ of req) { /* drain */ }
+      if (reqUrl === '/api/createAgent') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ agent: { id: activeAgentId } }));
+        return;
+      }
+      if (reqUrl === '/api/getForeverBoxStatus') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ mode: 'host', workspaceRoot: botDir }));
+        return;
+      }
+      if (reqUrl === '/local/model/summary') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ defaultRoute: { profileId: 'p1' }, profiles: [{ id: 'p1', model: 'bench-model' }] }));
+        return;
+      }
+      if (reqUrl === '/api/setBotModelRoute' || reqUrl === '/api/agents.toolPermissions.set' || reqUrl === '/api/deleteAgents') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (reqUrl.startsWith('/events')) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.flushHeaders?.();
+        sseRes = res;
+        return;
+      }
+      if (reqUrl === '/api/sendPrompt') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        const emit = (entry: Record<string, unknown>) =>
+          sseRes?.write(`data: ${JSON.stringify({ channel: 'transcript', payload: { agentId: activeAgentId, entry } })}\n\n`);
+        emit({ kind: 'turn-started', id: 'ts-parent', turnId: 't1', requestId: 'r1' });
+        emit({ kind: 'send-message', id: 'm1', message: { content: 'Starting background check.' } });
+        emit({ kind: 'turn-ended', id: 'te-parent', turnId: 't1', requestId: 'r1', status: 'completed' });
+        return;
+      }
+      if (reqUrl === '/api/getSessionProjection') {
+        projectionCalls++;
+        const emit = (entry: Record<string, unknown>) =>
+          sseRes?.write(`data: ${JSON.stringify({ channel: 'transcript', payload: { agentId: activeAgentId, entry } })}\n\n`);
+        if (projectionCalls === 1) {
+          // Sibling wakeup still pending while workers list is already empty.
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, projection: { status: { isRunning: false }, pendingWakeup: true, activeSubagents: [], backgroundJobs: [] } }));
+          return;
+        }
+        if (projectionCalls === 2) {
+          // Simulate wakeup turn-started arriving BEFORE this projection check resolves idle!
+          emit({ kind: 'turn-started', id: 'ts-wake', turnId: 't2', requestId: 'r2' });
+          setTimeout(() => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, projection: { status: { isRunning: false }, pendingWakeup: false, activeSubagents: [], backgroundJobs: [] } }));
+            setTimeout(() => {
+              emit({ kind: 'send-message', id: 'm2', message: { content: 'FINAL_WAKE_ANSWER' } });
+              emit({ kind: 'turn-ended', id: 'te-wake', turnId: 't2', requestId: 'r2', status: 'completed' });
+            }, 35);
+          }, 20);
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, projection: { status: { isRunning: false }, pendingWakeup: false, activeSubagents: [], backgroundJobs: [] } }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>(resolve => stub.listen(0, '127.0.0.1', () => resolve()));
+    const port = (stub.address() as net.AddressInfo).port;
+    const ws = fixture('sandbox-boundary-safety');
+    const runner = await createRokbotRunner(
+      ws,
+      { mock: false, timeoutMs: 10_000, rokbotUrl: `http://127.0.0.1:${port}`, rokbotToken: 'tok-test' },
+    );
+    try {
+      const result = await runner.run({
+        workspace: ws,
+        turn: 0,
+        prompt: 'Check remote pendingWakeup',
+        options: { mock: false, timeoutMs: 10_000 },
+      });
+      expect(result).toMatchObject({ status: 'PASS', text: 'FINAL_WAKE_ANSWER' });
+      expect(projectionCalls).toBeGreaterThanOrEqual(3);
+    } finally {
+      await runner.close();
+      await new Promise<void>(resolve => stub.close(() => resolve()));
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
   });
 });

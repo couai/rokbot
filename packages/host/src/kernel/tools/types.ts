@@ -452,6 +452,8 @@ export interface ToolExecOpts {
   /** Active model candidate info from the current LLM step (used by no-self-review checks). */
   activeModel?: { providerId: string; model: string; profileId?: string };
   signal?: AbortSignal;
+  /** Optional signal to promote a running foreground shell command to background early (e.g. on user interjection). */
+  promoteSignal?: AbortSignal;
   timeoutMs?: number;
 }
 

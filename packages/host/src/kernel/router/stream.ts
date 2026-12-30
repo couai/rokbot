@@ -207,7 +207,7 @@ export async function* streamWithFallback(
           }
           ctx.providerCooldownUntil.delete(cand.providerId);
           ctx.routeCooldownUntil.delete(cand.profileId);
-          if (ctx.routePinUsers.get(pinKey) === users) {
+          if (req.metadata?.sidecar !== true && ctx.routePinUsers.get(pinKey) === users) {
             ctx.pinnedCandidate.delete(pinKey);
             ctx.pinnedCandidate.set(pinKey, {
               profileId: cand.profileId,

@@ -134,6 +134,7 @@ export async function handleDeviceRoutes(ctx: RequestContext, auth: AuthContext)
 
   if (pathname === '/notifications' && method === 'DELETE') {
     const res0 = services.db.db.prepare('DELETE FROM notifications WHERE user_id = ?').run(auth.user.id);
+    services.db.setJsonScope(`notifications-cleared:${auth.user.id}`, { clearedAtMs: Date.now() });
     sendJson(res, 200, { ok: true, cleared: res0.changes });
     return;
   }

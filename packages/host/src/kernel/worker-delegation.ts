@@ -12,7 +12,9 @@ import {
   type WorktreeInfo,
 } from './engine/index.js';
 import type { PromptRole } from './prompt-assembler.js';
-import type { ChatMessage } from './providers/types.js';
+import type { ChatMessage, ToolSpec } from './providers/types.js';
+import type { SentPrefixState } from './context-planner.js';
+import type { TurnRouteSnapshot } from './router.js';
 import type { PendingWorkLedger } from './turn-continuity.js';
 import type { WorkerActivity } from './worker-activity.js';
 import type { TurnAttachments } from './turn-attachments.js';
@@ -92,7 +94,7 @@ export class WorkerDelegation {
       };
     }
     if (live && live.status === 'running') {
-      if (live.conversationAgentId !== params.conversationAgentId && live.parentAgentId !== params.parentAgentId) {
+      if (live.conversationAgentId !== params.conversationAgentId) {
         return { ok: false, error: 'forbidden' };
       }
       const steered = this.deps.subagents.steerSubagent(params.subagentId, params.message);
@@ -109,7 +111,7 @@ export class WorkerDelegation {
     if (!session) {
       return { ok: false, error: `Subagent session not found: ${params.subagentId}` };
     }
-    if (session.conversationAgentId !== params.conversationAgentId && session.parentAgentId !== params.parentAgentId) {
+    if (session.conversationAgentId !== params.conversationAgentId) {
       return { ok: false, error: 'forbidden' };
     }
     if (session.subagentType === 'peer-internal') {
@@ -335,6 +337,39 @@ export class WorkerDelegation {
     return rec;
   }
 
+  handOffMainTurnToBackground(params: {
+    parentAgentId: string;
+    conversationAgentId: string;
+    userId: string;
+    prompt: string;
+    handoff: {
+      messages: ChatMessage[];
+      sentState: SentPrefixState | null;
+      tools: ToolSpec[];
+      routeSnapshot: TurnRouteSnapshot;
+      providerId?: string;
+      profileId?: string;
+      model?: string;
+      maxRemainingSteps: number;
+    };
+  }): { ok: boolean; subagentId: string; error?: string } {
+    const { record } = this.deps.executeSubagentLoop({
+      parentAgentId: params.parentAgentId,
+      conversationAgentId: params.conversationAgentId,
+      userId: params.userId,
+      prompt: params.prompt,
+      subagentType: 'generalPurpose',
+      background: true,
+      bubbleApprovals: true,
+      handoff: params.handoff,
+    });
+    if (record.status === 'error') {
+      return { ok: false, subagentId: record.id, error: record.error ?? 'Worker rejected' };
+    }
+    this.deps.syncActiveProgress(params.conversationAgentId, { publish: true });
+    return { ok: true, subagentId: record.id };
+  }
+
   async dispatchWorkerTask(params: {
     parentAgentId: string;
     conversationAgentId: string;
@@ -425,7 +460,9 @@ export class WorkerDelegation {
     subagentId?: string;
   }): Record<string, unknown> {
     const now = Date.now();
-    const list = this.deps.subagents.listSubagents(params.parentAgentId);
+    const list = this.deps.subagents
+      .listSubagents(params.parentAgentId)
+      .filter((r) => r.conversationAgentId === params.conversationAgentId);
     const filtered = params.subagentId ? list.filter((r) => r.id === params.subagentId) : list;
     const sticky = this.getRecentStickyWorker(params.conversationAgentId);
     return {
@@ -458,7 +495,9 @@ export class WorkerDelegation {
   }): Promise<Record<string, unknown>> {
     const targetId =
       params.subagentId ||
-      this.deps.subagents.listRunningSubagents(params.parentAgentId)[0]?.id ||
+      this.deps.subagents
+        .listRunningSubagents(params.parentAgentId)
+        .find((r) => r.conversationAgentId === params.conversationAgentId)?.id ||
       this.getRecentStickyWorker(params.conversationAgentId)?.subagentId;
     if (!targetId) {
       return { ok: false, error: 'No active or recent sticky worker found for this conversation.' };
@@ -481,9 +520,18 @@ export class WorkerDelegation {
     subagentId?: string;
     reason?: string;
   }): Record<string, unknown> {
-    const targetId = params.subagentId || this.deps.subagents.listRunningSubagents(params.parentAgentId)[0]?.id;
+    const runningInConv = this.deps.subagents
+      .listRunningSubagents(params.parentAgentId)
+      .filter((r) => r.conversationAgentId === params.conversationAgentId);
+    const targetId = params.subagentId || runningInConv[0]?.id;
     if (!targetId) {
       return { ok: false, status: 'not-running' };
+    }
+    if (params.subagentId) {
+      const target = this.deps.subagents.getSubagent(params.subagentId);
+      if (target && target.conversationAgentId !== params.conversationAgentId) {
+        return { ok: false, subagentId: targetId, status: 'not-running' };
+      }
     }
     const stopped = this.deps.subagents.abortSubagent(targetId, params.reason, params.parentAgentId);
     if (stopped) this.deps.workerResourceLock.release(targetId);
