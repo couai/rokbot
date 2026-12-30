@@ -496,6 +496,7 @@ export class BoxManager {
               ...(targetEndpoint.edgeCookie ? { edgeCookie: targetEndpoint.edgeCookie } : {}),
             },
             this.getFetchImpl(),
+            String(row.fork_id),
           );
         }
       } catch {

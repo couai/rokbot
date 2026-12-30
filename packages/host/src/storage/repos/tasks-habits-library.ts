@@ -46,7 +46,14 @@ export function recomputeActiveProgress(self: TaskStore, agentId: string): Recor
   const agent = self.getAgentRecord(agentId);
   if (!agent) return null;
   const tasks = self.listAgentTasks(agentId);
-  const done = tasks.filter((t) => t.status === 'done' || t.done).length;
+  const doneTotal = tasks.filter((t) => t.status === 'done' || t.done).length;
+  const RECENT_DONE_WINDOW_MS = 24 * 60 * 60 * 1000;
+  const doneCutoffMs = Date.now() - RECENT_DONE_WINDOW_MS;
+  const done = tasks.filter((t) => {
+    const isDone = t.status === 'done' || t.done;
+    if (!isDone) return false;
+    return Number(t.updatedAtMs ?? 0) >= doneCutoffMs;
+  }).length;
   const blocked = tasks.filter((t) => t.status === 'for_review').length;
   const open = tasks.filter((t) => t.status === 'queued' || t.status === 'in_progress' || t.status === 'for_review').length;
   const total = done + open;
@@ -303,6 +310,7 @@ export function recomputeActiveProgress(self: TaskStore, agentId: string): Recor
         ...(lane ? { lane } : {}),
         ...(workerModel ? { workerModel } : {}),
         done,
+        doneTotal,
         total,
         open,
         blocked,

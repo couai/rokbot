@@ -129,10 +129,16 @@ export function resolveCandidates(
             provider: provCfg,
             syncedCatalogs,
           }).inputModalities;
-    const visionCapability: ModelVisionCapability =
+    const inferredVision: ModelVisionCapability =
       useDemo || provCfg.baseUrl === 'demo://local'
         ? 'unsupported'
         : inferModelVisionCapability(profile.model, { inputModalities: refInputModalities });
+    const visionCapability: ModelVisionCapability =
+      useDemo || provCfg.baseUrl === 'demo://local' || profile.supportsVision === false
+        ? 'unsupported'
+        : profile.supportsVision === true && inferredVision === 'unknown'
+          ? 'supported'
+          : inferredVision;
     const supportsVision = visionCapability === 'supported';
 
     const cand: ResolvedCandidate = {

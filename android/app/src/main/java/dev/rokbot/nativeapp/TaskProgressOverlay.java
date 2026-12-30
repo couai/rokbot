@@ -369,8 +369,7 @@ final class TaskProgressOverlay {
                 boolean hasVisibleWorker = snap.workers.stream().anyMatch(w -> w != null && !"turn".equals(w.kind));
                 boolean hasVisibleProgress = snap.isRunning
                         || hasVisibleWorker
-                        || (snap.activeProgress != null && (snap.activeProgress.open > 0 || snap.activeProgress.total > 0))
-                        || !snap.tasks.isEmpty();
+                        || (snap.activeProgress != null && snap.activeProgress.open > 0);
                 if (hasVisibleProgress) {
                     String titleName = !screen.botName.isEmpty() ? screen.botName : sLastBotName;
                     renderHeaderCapsule(act, (ViewGroup) decor, agentId, titleName, snap, screen, topInset);

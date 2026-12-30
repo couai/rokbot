@@ -545,14 +545,24 @@ export function parseModelConfig(
       throw new HttpError(400, `invalid profile entry: ${id || 'missing id'}`);
     }
     const prevPr = oldProfilesById.get(id);
+    const sameTarget = Boolean(prevPr && prevPr.model === model && prevPr.providerId === providerId);
     const contextMode = pr.contextMode === 'auto' || pr.contextMode === 'manual' ? pr.contextMode : prevPr?.contextMode;
     const effortsMode = pr.effortsMode === 'auto' || pr.effortsMode === 'manual' ? pr.effortsMode : prevPr?.effortsMode;
     const pricing = pr.pricing === null ? undefined : (parseProfilePricing(pr.pricing) ?? prevPr?.pricing);
+    const supportsVision =
+      typeof pr.supportsVision === 'boolean'
+        ? pr.supportsVision
+        : pr.supportsVision === null
+          ? undefined
+          : sameTarget
+            ? prevPr?.supportsVision
+            : undefined;
     return {
       id,
       name,
       providerId,
       model,
+      ...(typeof supportsVision === 'boolean' ? { supportsVision } : {}),
       ...(Array.isArray(pr.efforts) ? { efforts: pr.efforts.map((e) => String(e) as EffortLevel) } : {}),
       ...(effortsMode ? { effortsMode } : {}),
       ...(typeof pr.contextWindowTokens === 'number' ? { contextWindowTokens: pr.contextWindowTokens } : {}),

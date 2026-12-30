@@ -365,6 +365,7 @@ export class AgentKernel {
           return c ? `${c.providerId}/${c.model}` : 'default';
         },
         getPromptLocale: () => this.prompts.settingsStore.getLocale(),
+        getSyncedBoxAttachmentPath: (convId, hostAbsPath) => this.turnAttachments.getSyncedBoxPath(convId, hostAbsPath),
         isDemoLlmMode: () => this.isDemoLlmMode(),
       },
     );

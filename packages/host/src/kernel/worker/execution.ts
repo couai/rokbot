@@ -26,6 +26,7 @@ export function createWorkerToolStep(
   const toolOptions = {
     conversationAgentId: scopeAgentId,
     ...(params.peerDelegation ? { disableBackgroundShell: true } : {}),
+    ...(session.activeWorktree?.worktreePath ? { isolatedWorktree: true } : {}),
     sessionTools: tools, excludedTools, hostApproved: true, signal: ctx.signal,
     modelSupportsVision: context.modelSupportsVision,
   };

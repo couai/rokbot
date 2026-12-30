@@ -378,7 +378,7 @@ export function formatDeferredToolCatalog(catalog: readonly DeferredToolCatalogE
 
   const lines = [
     `## Additional tools (${catalog.length} on demand)`,
-    'Use offered tools directly. Load only needed extras via `ToolSearch({names:["tool"]})` or `ToolSearch({query:"group"})` before calling.',
+    'Load extras via `ToolSearch({names})` or `ToolSearch({query})` before calling.',
   ];
   const sortedGroups = [...grouped.entries()].sort((a, b) => a[0].localeCompare(b[0]));
   for (const [group, entries] of sortedGroups) {

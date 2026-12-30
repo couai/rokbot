@@ -231,5 +231,43 @@ describe('capability-aware system prompt', () => {
         expect(prompt, `${locale}: ${omitted}`).not.toContain(omitted);
       }
     }
+
+    const fillerTools = Array.from({ length: 36 }, (_, i) => ({ name: `extra_tool_${i}` }));
+    const restrictedWithDeferred = [
+      ...fileOnly,
+      { name: 'ToolSearch' },
+      { name: 'GenerateImage' },
+      { name: 'CreateRoutine' },
+      { name: 'canvas_create' },
+      { name: 'vault_list_secrets' },
+      { name: 'emit_widget' },
+      { name: 'DispatchWorkerTask' },
+      ...fillerTools,
+    ];
+    const deferredCatalog = '## Additional tools (6 on demand)\n**Media & Documents** `GenerateImage`';
+    const { prompt: slimPrompt } = assemble({
+      permittedTools: restrictedWithDeferred,
+      extraRuntimeSections: [{ key: 'deferred_tools', content: deferredCatalog }],
+    });
+    expect(slimPrompt).toContain('## 7. Code changes');
+    expect(slimPrompt).toContain(deferredCatalog);
+    for (const omitted of ['## 8. Files & media', '## 9. Cards & apps', '## 12. Tasks & proactive routines', '## 13. Vault', '## 14. Decisions', '## 16. Delegation']) {
+      expect(slimPrompt).not.toContain(omitted);
+    }
+
+    // Small catalogs (<= threshold) with only always-deferred heavy tools keep active media/canvas guidance.
+    const smallCatalogWithHeavyDeferred = [
+      ...fileOnly,
+      { name: 'ToolSearch' },
+      { name: 'GenerateImage' },
+      { name: 'canvas_create' },
+      { name: 'RunWorkflow' },
+    ];
+    const { prompt: smallPrompt } = assemble({
+      permittedTools: smallCatalogWithHeavyDeferred,
+      extraRuntimeSections: [{ key: 'deferred_tools', content: '## Additional tools (1 on demand)\n**Orchestration & Jobs** `RunWorkflow`' }],
+    });
+    expect(smallPrompt).toContain('## 8. Files & media');
+    expect(smallPrompt).toContain('## 9. Cards & apps');
   });
 });

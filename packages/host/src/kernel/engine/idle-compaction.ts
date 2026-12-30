@@ -37,6 +37,8 @@ export class IdleCompactionScheduler {
       isRunning: (agentId: string) => boolean;
       /** Null disables all scheduled work, including bloat-only micro-compaction. */
       getContextWindowTokens: (agentId: string) => number | null;
+      /** Configured summary threshold (profile summaryThresholdTokens) in tokens; null/0 = unset. */
+      getSummaryThresholdTokens?: (agentId: string) => number | null;
       getMinIdleMs?: (agentId: string) => number;
       hasMicroCompactableBloat?: (agentId: string) => boolean;
       compactAgent: (agentId: string, estimatedTokens: number) => Promise<boolean>;
@@ -86,6 +88,11 @@ export class IdleCompactionScheduler {
     const pct = (st.estimatedTokens / windowTokens) * 100;
     const grewEnough = st.estimatedTokens - st.lastCompactedTokens >= this.cfg.minGrowthTokens;
     if (pct >= this.cfg.capPercent) return true;
+    const configuredThreshold = this.handlers.getSummaryThresholdTokens?.(agentId) ?? 0;
+    if (configuredThreshold > 0 && st.estimatedTokens >= configuredThreshold) {
+      const ttlIdleMs = Math.max(this.cfg.idleMs, this.handlers.getMinIdleMs?.(agentId) ?? 0);
+      return now - st.lastActivityAtMs >= ttlIdleMs;
+    }
     if (grewEnough && pct >= 55) {
       const ttlIdleMs = Math.max(this.cfg.idleMs, this.handlers.getMinIdleMs?.(agentId) ?? 0);
       return now - st.lastActivityAtMs >= ttlIdleMs;

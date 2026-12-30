@@ -507,12 +507,14 @@ class OpenAiChatDecoder implements StreamDecoder {
   finish(): { events: StreamEvent[]; stopReason: DoneReason } {
     const sorted = [...this.pendingCalls.values()].sort((a, b) => a.index - b.index);
     const events: StreamEvent[] = [...this.thinkSplitter.finish()];
+    let hasToolCalls = false;
     for (const tc of sorted) {
       const args = this.finishReason === 'length' ? parseCompleteToolArgs(tc.args) : parseToolArgs(tc.args);
       if (!args) continue;
       if (!isValidFunctionName(tc.name)) {
         throw new ProviderError('Model response included an invalid function name', 502, false, this.providerId);
       }
+      hasToolCalls = true;
       events.push({
         type: 'tool-call',
         call: {
@@ -523,7 +525,6 @@ class OpenAiChatDecoder implements StreamDecoder {
         },
       });
     }
-    const hasToolCalls = events.some((ev) => ev.type === 'tool-call');
     if (this.pendingUsage) {
       events.push({ type: 'usage', usage: this.pendingUsage });
     }

@@ -1,11 +1,13 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { HostLocalBoxClient } from '../../box/host-local-box.js';
 import { compileCanvasTsx } from '../../server/canvas-compiler.js';
 import { extractDocumentText } from '../../util/doc-extract.js';
 import { uuid } from '../../util/ids.js';
 import { makeDemoPng } from '../../util/png.js';
 import { buildRokBotAppUiDirective, isBuiltinRokBotAppUiSkillRef, ROKBOT_APP_UI_SKILL_ID, type PromptLocale, type PromptRole } from '../prompt-assembler.js';
+import { computeBoxAttachmentPath } from '../attachment-paths.js';
 import type { ToolExecutionResult, ToolExecOpts, ToolRunnerAccess } from './types.js';
 
 export async function execContentSubagentsTool(
@@ -193,7 +195,7 @@ export async function execContentSubagentsTool(
     const fetchLimit = kindFilter === 'all' ? limit : 200;
     const rows = runner.db.db
       .prepare(
-        'SELECT id, file_name, file_path, mime_type, size_bytes, created_at_ms FROM attachments WHERE agent_id = ? ORDER BY created_at_ms DESC LIMIT ?',
+        'SELECT id, file_name, file_path, mime_type, size_bytes, sha256, created_at_ms FROM attachments WHERE agent_id = ? ORDER BY created_at_ms DESC LIMIT ?',
       )
       .all(convId, fetchLimit) as Array<{
       id: string;
@@ -201,6 +203,7 @@ export async function execContentSubagentsTool(
       file_path: string;
       mime_type: string;
       size_bytes: number;
+      sha256: string | null;
       created_at_ms: number;
     }>;
     const classifyKind = (fileName: string, mimeType: string): 'audio' | 'image' | 'video' | 'document' => {
@@ -217,23 +220,172 @@ export async function execContentSubagentsTool(
       }
       return 'document';
     };
-    const items = rows
-      .map((r) => {
-        const itemKind = classifyKind(r.file_name, r.mime_type);
-        return {
-          id: r.id,
-          fileName: r.file_name,
-          path: r.file_path,
-          mimeType: r.mime_type,
-          kind: itemKind,
-          sizeBytes: r.size_bytes,
-          createdAtMs: r.created_at_ms,
-          exists: fs.existsSync(r.file_path),
-        };
-      })
+    const convRecord = runner.db.getAgentRecord(convId);
+    const ownerUserId = convRecord?.ownerUserId;
+    const boxAgentId = convId !== agentId && Boolean(convRecord?.isGroup) ? agentId : convId;
+    const sharedWorkspace = boxAgentId === convId && !opts?.isolatedWorktree;
+    let boxClient: ReturnType<typeof runner.boxManager.getClientForAgent> = null;
+    if (sharedWorkspace) {
+      try {
+        if (!runner.boxManager.isBoxDisabledForAgent(boxAgentId)) {
+          boxClient = runner.boxManager.getClientForAgent(boxAgentId, userId);
+        }
+      } catch {
+        boxClient = null;
+      }
+    }
+    const localBoxClient = boxClient instanceof HostLocalBoxClient ? boxClient : null;
+    const usedBoxPaths = new Set<string>();
+    const MAX_HASH_BYTES = 1024 * 1024;
+    const MAX_HASH_ATTEMPTS = 6;
+    let hashAttempts = 0;
+    const filtered = rows
+      .map((r) => ({
+        row: r,
+        kind: classifyKind(r.file_name, r.mime_type),
+      }))
       .filter((it) => kindFilter === 'all' || it.kind === kindFilter)
       .slice(0, limit);
-    return { output: { ok: true, attachments: items } };
+    const items = [];
+    for (const { row: r, kind: itemKind } of filtered) {
+      if (opts?.signal?.aborted) break;
+      const exists = fs.existsSync(r.file_path);
+      let srcStat: fs.Stats | null = null;
+      if (exists) {
+        try {
+          srcStat = await fs.promises.stat(r.file_path);
+        } catch {
+          srcStat = null;
+        }
+      }
+      const srcExists = Boolean(srcStat?.isFile());
+      let cachedSrcHash: string | undefined;
+      const getLiveSrcHash = async (): Promise<string | undefined> => {
+        if (cachedSrcHash !== undefined) return cachedSrcHash;
+        if (!srcStat || srcStat.size > MAX_HASH_BYTES) return undefined;
+        cachedSrcHash = createHash('sha256').update(await fs.promises.readFile(r.file_path)).digest('hex');
+        return cachedSrcHash;
+      };
+      let knownBoxPath: string | undefined;
+      if (sharedWorkspace && localBoxClient && srcExists) {
+        try {
+          knownBoxPath = hooks.getSyncedBoxAttachmentPath?.(convId, r.file_path);
+        } catch {
+          knownBoxPath = undefined;
+        }
+      }
+      let workspacePath: string | undefined;
+      let workspaceSynced = false;
+      const checkedDiskPaths = new Set<string>();
+      if (localBoxClient && srcStat && srcStat.size <= MAX_HASH_BYTES && hashAttempts < MAX_HASH_ATTEMPTS) {
+        const verifyCandidate = async (cand: string): Promise<boolean> => {
+          if (hashAttempts >= MAX_HASH_ATTEMPTS || opts?.signal?.aborted) return false;
+          try {
+            const diskPath = localBoxClient.resolvePath(cand);
+            if (checkedDiskPaths.has(diskPath)) return false;
+            const st = await fs.promises.stat(diskPath);
+            if (!st.isFile() || st.size !== srcStat.size) return false;
+            checkedDiskPaths.add(diskPath);
+            hashAttempts++;
+            const [srcHash, diskHash] = await Promise.all([
+              getLiveSrcHash(),
+              fs.promises.readFile(diskPath).then((buf) => createHash('sha256').update(buf).digest('hex')),
+            ]);
+            return Boolean(srcHash && srcHash === diskHash);
+          } catch {
+            return false;
+          }
+        };
+        if (knownBoxPath && await verifyCandidate(knownBoxPath)) {
+          workspacePath = knownBoxPath;
+          workspaceSynced = true;
+        }
+        if (!workspaceSynced && hashAttempts < MAX_HASH_ATTEMPTS) {
+          const storageBase = path.basename(r.file_path);
+          const nameVariants = r.file_name && r.file_name !== storageBase ? [r.file_name, storageBase] : [r.file_name || storageBase];
+          const candidates: string[] = [];
+          for (const variant of nameVariants) {
+            const primary = computeBoxAttachmentPath({
+              ownerUserId,
+              conversationAgentId: convId,
+              fileName: variant,
+              hostAbsPath: r.file_path,
+              usedBoxPaths,
+            });
+            candidates.push(primary);
+            const rawBase = path.basename(variant);
+            const sanitized = rawBase.replace(/[^A-Za-z0-9._-]/g, '_') || 'attachment.bin';
+            if (sanitized === rawBase) {
+              candidates.push(
+                computeBoxAttachmentPath({
+                  ownerUserId,
+                  conversationAgentId: convId,
+                  fileName: variant,
+                  hostAbsPath: r.file_path,
+                  usedBoxPaths: new Set([primary]),
+                }),
+              );
+            }
+          }
+          for (const cand of candidates) {
+            if (await verifyCandidate(cand)) {
+              workspacePath = cand;
+              workspaceSynced = true;
+              break;
+            }
+          }
+        }
+      }
+      items.push({
+        id: r.id,
+        fileName: r.file_name,
+        path: r.file_path,
+        ...(workspaceSynced && workspacePath ? { workspacePath, workspaceSynced: true } : { workspaceSynced: false }),
+        mimeType: r.mime_type,
+        kind: itemKind,
+        sizeBytes: r.size_bytes,
+        createdAtMs: r.created_at_ms,
+        exists: srcExists,
+      });
+    }
+    const hasSynced = items.some((it) => it.workspaceSynced);
+    let usageHint: string | undefined;
+    if (hasSynced && !opts?.frontdeskOnly) {
+      try {
+        const offered = new Set(
+          runner
+            .getToolsForAgent(agentId, {
+              conversationAgentId: convId,
+              userId,
+              modelSupportsVision: opts?.modelSupportsVision,
+              proactiveTurn: opts?.proactiveTurn,
+            })
+            .filter((t) => !t.source || t.source === 'builtin')
+            .map((t) => t.name),
+        );
+        const wsTools = ['box_read_files', 'box_read_file', 'send_file'].filter((n) => offered.has(n));
+        const hostTools = ['TranscribeAudio', 'doc_extract_text'].filter((n) => offered.has(n));
+        if (wsTools.length > 0 || hostTools.length > 0) {
+          const parts: string[] = [];
+          if (wsTools.length > 0) {
+            parts.push(`Use workspacePath with ${wsTools.join(' / ')} when workspaceSynced is true`);
+          }
+          if (hostTools.length > 0) {
+            parts.push(`use path (host storage) for ${hostTools.join(' / ')}`);
+          }
+          usageHint = parts.join('; ') + '.';
+        }
+      } catch {
+        usageHint = undefined;
+      }
+    }
+    return {
+      output: {
+        ok: true,
+        attachments: items,
+        ...(usageHint ? { usageHint } : {}),
+      },
+    };
   }
 
   if (toolName === 'generate_demo_image') {

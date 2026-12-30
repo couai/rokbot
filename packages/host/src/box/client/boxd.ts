@@ -30,7 +30,12 @@ export class BoxdClient implements BoxClientLike {
   constructor(
     private readonly endpoint: BoxdEndpoint,
     private readonly fetchImpl: typeof fetch = fetch,
+    readonly forkId?: string,
   ) {}
+
+  get endpointUrl(): string {
+    return this.endpoint.execBaseUrl;
+  }
 
   private authHeaders(extra: Record<string, string> = {}): Record<string, string> {
     const out: Record<string, string> = { ...extra };

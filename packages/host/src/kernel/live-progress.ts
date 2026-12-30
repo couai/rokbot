@@ -101,7 +101,9 @@ export function syncActiveProgress(
     hasLiveJobs ||
     hasPlan ||
     hasGoal ||
-    db.listAgentTasks(agentId).length > 0
+    db.listAgentTasks(agentId).some(
+      (t) => t.status === 'queued' || t.status === 'in_progress' || t.status === 'for_review',
+    )
   ) {
     db.recomputeActiveProgress(agentId);
   }

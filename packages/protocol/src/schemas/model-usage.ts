@@ -97,6 +97,7 @@ export const ModelProfileSchema = z.object({
   name: z.string().min(1),
   providerId: z.string().min(1),
   model: z.string().min(1),
+  supportsVision: z.boolean().optional(),
   efforts: z.array(EffortLevelSchema).optional(),
   effortsMode: z.enum(['auto', 'manual']).optional(),
   contextWindowTokens: z.number().int().nonnegative().optional(),

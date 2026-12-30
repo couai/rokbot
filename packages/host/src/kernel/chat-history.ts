@@ -414,6 +414,11 @@ export class ChatHistory {
         return false;
       }
     }
+    const baseVision = this.deps.router.resolveCandidates(speaker.id)[0]?.visionCapability;
+    const autoVision = this.deps.router.resolveCandidates(speaker.id, 'automation')[0]?.visionCapability;
+    if (baseVision !== autoVision) {
+      return false;
+    }
     return true;
   }
 
